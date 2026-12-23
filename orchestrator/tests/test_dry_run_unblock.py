@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _agent_result_fakes import make_agent_result as _make_agent_result
+from _dispatch_argv import assert_uncalled_builtins_denied
 from _orch_helpers import (
     pydantic_spec,
     skip_role_config_layer,
@@ -33,6 +34,7 @@ from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CapHit
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_elision import ends_in_elided
@@ -41,6 +43,7 @@ from shared.usage_gate import AccountVerdict, Decision
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
+from orchestrator.agents.tool_surface import named_surfaces
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
@@ -273,9 +276,13 @@ class TestHappyPath:
         assert 'mcp__fused-memory__update_task' in disallowed
 
 
-class TestDryRunSkillDenied:
+class TestDryRunSkillNotGranted:
+    """Skill is never pre-granted; its deny rides on the spawn argv
+    (TestInvestigationPermissionEnvelope), since invoke_agent denies the
+    uncalled built-ins for every spawn (task 14135)."""
+
     @pytest.mark.asyncio
-    async def test_dry_run_invocation_denies_skill_tool(self, tmp_path):
+    async def test_dry_run_invocation_never_grants_skill_tool(self, tmp_path):
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
         agent_result = _make_agent_result(structured_output={
@@ -299,7 +306,6 @@ class TestDryRunSkillDenied:
             )
 
         invoke_kwargs = mock_invoke.call_args.kwargs
-        assert 'Skill' in invoke_kwargs['disallowed_tools']
         granted = [
             t for t in invoke_kwargs['allowed_tools']
             if t == 'Skill' or t.startswith('Skill(')
@@ -3464,6 +3470,35 @@ class TestInvestigationPermissionEnvelope:
         argv, _ = await _capture_investigation_spawn(tmp_path)
 
         assert argv[argv.index('--permission-mode') + 1] == 'dontAsk', argv
+
+    @pytest.mark.asyncio
+    async def test_the_uncalled_builtins_are_denied_but_glob_is_granted(self, tmp_path):
+        """PRD plans/tool-surface-slimming-prd.md §5 'Investigator spawn': the
+        six uncalled built-ins are denied together, and Glob stays usable
+        (83 of 305 investigator sessions called it)."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+
+        assert_uncalled_builtins_denied(argv, 'unblock_auto')
+        assert 'Glob' not in _flag_values(argv, '--disallowed-tools')
+        assert 'Glob' in _flag_values(argv, '--allowed-tools')
+
+    @pytest.mark.asyncio
+    async def test_every_catalogue_tool_outside_the_allow_list_is_denied(self, tmp_path):
+        """Task 14137: the investigator's allow list is its visible set."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+        denied = set(_flag_values(argv, '--disallowed-tools'))
+
+        visible = named_surfaces()['investigator']
+        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in visible}
+        missing = sorted(expected - denied)
+        assert not missing, f'investigator spawn does not deny {missing}'
+        assert 'mcp__fused-memory__list_tickets' in denied
+        assert 'mcp__escalation__resolve_issue' in denied
+        for kept in (
+            'mcp__fused-memory__search', 'mcp__fused-memory__get_task',
+            'mcp__fused-memory__get_tasks', 'Glob',
+        ):
+            assert kept not in denied, kept
 
     @pytest.mark.asyncio
     async def test_every_builtin_file_writing_tool_is_denied(self, tmp_path):

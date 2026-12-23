@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -45,6 +46,7 @@ from orchestrator.flake_ledger import (
     read_occurrences,
 )
 from orchestrator.main_health_actions import MainHealthNextAction
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_lane.main_health_probe import (
     MAIN_HEALTH_RED_REASON_PREFIX,
@@ -353,7 +355,7 @@ class TestSpawnForwardsOriginIsLocal:
     """
 
     @staticmethod
-    def _red_signals(tmp_path: Path, **spawn_kwargs: bool) -> list[dict]:
+    def _red_signals(tmp_path: Path, **spawn_kwargs: Any) -> list[dict]:
         """Drive the real spawn to completion; return its main_health_red data.
 
         The probe verdict is forced positive so the signal is emitted at all;
@@ -368,8 +370,8 @@ class TestSpawnForwardsOriginIsLocal:
         async def _run() -> None:
             handles = MainHealthProbeHandles(background_tasks=set())
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 spawned = spawn_main_health_probe(
                     handles, git_ops, req, COMPILE_ERROR_RESULT,
@@ -425,8 +427,8 @@ class TestDeferredProbeHappyPath:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -487,8 +489,8 @@ class TestDeferredProbeHappyPath:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(False, '')),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.NOT_MAIN)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -509,7 +511,7 @@ class TestDeferredProbeHappyPath:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
                 new=AsyncMock(side_effect=RuntimeError('boom')),
             ):
                 await _run_deferred_main_health_probe(
@@ -547,8 +549,8 @@ class TestDeferredProbeStaleCheck:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, STALE_PROBE_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, STALE_PROBE_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -571,8 +573,8 @@ class TestDeferredProbeStaleCheck:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -595,8 +597,8 @@ class TestDeferredProbeStaleCheck:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -651,8 +653,8 @@ class TestDeferredProbeDedupeFold:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1164,8 +1166,8 @@ class TestDeferredProbeRoutesToAutoHeal:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1226,8 +1228,8 @@ class TestDeferredProbeRoutesToAutoHeal:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1258,8 +1260,8 @@ class TestDeferredProbeRoutesToAutoHeal:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(False, '')),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.NOT_MAIN)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1285,7 +1287,7 @@ class TestDeferredProbeRoutesToAutoHeal:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
                 new=AsyncMock(side_effect=RuntimeError('boom')),
             ):
                 await _run_deferred_main_health_probe(
@@ -1312,8 +1314,8 @@ class TestDeferredProbeRoutesToAutoHeal:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, STALE_PROBE_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, STALE_PROBE_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1399,8 +1401,8 @@ class TestDeferredProbeOriginHostTelemetry:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1435,8 +1437,8 @@ class TestDeferredProbeOriginHostTelemetry:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, MAIN_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1471,8 +1473,8 @@ class TestDeferredProbeOriginHostTelemetry:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(False, '')),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.NOT_MAIN)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1502,7 +1504,7 @@ class TestDeferredProbeOriginHostTelemetry:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
                 new=AsyncMock(side_effect=RuntimeError('boom')),
             ):
                 await _run_deferred_main_health_probe(
@@ -1533,8 +1535,8 @@ class TestDeferredProbeOriginHostTelemetry:
 
         async def _run() -> None:
             with patch(
-                'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
-                new=AsyncMock(return_value=(True, STALE_PROBE_SHA)),
+                'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
+                new=AsyncMock(return_value=MainProbeVerdict(MainProbeAnswer.PREEXISTING, STALE_PROBE_SHA)),
             ):
                 await _run_deferred_main_health_probe(
                     git_ops, req, COMPILE_ERROR_RESULT,
@@ -1580,7 +1582,7 @@ def _classifier_that_suppresses() -> AsyncMock:
             ),
             _PROBED_MAIN_SHA,
         )
-        return False, ''
+        return MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
 
     return AsyncMock(side_effect=classify)
 
@@ -1598,7 +1600,7 @@ class TestTheMuForkFlakeSinkIsWired:
         escalation_queue = EscalationQueue(tmp_path / 'escalations')
 
         with patch(
-            'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
+            'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
             new=_classifier_that_suppresses(),
         ):
             asyncio.run(_run_deferred_main_health_probe(
@@ -1627,7 +1629,7 @@ class TestTheMuForkFlakeSinkIsWired:
             ]
 
         with patch(
-            'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
+            'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
             new=_classifier_that_suppresses(),
         ):
             outcomes = asyncio.run(_five_suppressions())
@@ -1656,7 +1658,7 @@ class TestTheMuForkFlakeSinkIsWired:
                 )
 
         with patch(
-            'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
+            'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
             new=_classifier_that_suppresses(),
         ):
             asyncio.run(_five_red_merges())

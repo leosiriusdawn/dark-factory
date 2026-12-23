@@ -85,10 +85,9 @@ def _submit_l2(queue: EscalationQueue, task_id: str, severity: str) -> Escalatio
 
 class TestGatingAgreesWithThePinClassifier:
     @pytest.mark.parametrize('level', [2, 3])
-    @pytest.mark.parametrize(
-        'severity',
-        ['info', 'INFO', ' info ', 'blocking', 'critical', 'urgent', 'warn', ''],
-    )
+    # The severity vocabulary only: a real Escalation cannot hold another
+    # spelling (task 9687 parses severity at construction).
+    @pytest.mark.parametrize('severity', ['info', 'blocking', 'critical', 'urgent'])
     def test_a_human_level_record_gates_iff_it_pins(self, severity, level):
         e = _escalation(severity, level)
 
@@ -96,9 +95,9 @@ class TestGatingAgreesWithThePinClassifier:
             '42', [e], live_claimant=True,
         ).pins
 
-    def test_info_never_gates_and_an_unknown_severity_fails_safe(self):
+    def test_info_never_gates_and_blocking_does(self):
         assert _is_gating_escalation(_escalation('info', 2)) is False
-        assert _is_gating_escalation(_escalation('warn', 2)) is True
+        assert _is_gating_escalation(_escalation('blocking', 2)) is True
 
 
 @pytest.mark.asyncio
@@ -161,7 +160,7 @@ class TestInfoL2DoesNotGateTheMergeEntry:
 
 @pytest.mark.asyncio
 class TestNonInfoL2StillGatesTheMergeEntry:
-    @pytest.mark.parametrize('severity', ['blocking', 'warn'])
+    @pytest.mark.parametrize('severity', ['blocking'])
     async def test_non_info_l2_blocks_without_merging(
         self, config, git_ops, task_assignment, monkeypatch, tmp_path, severity,
     ):

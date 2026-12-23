@@ -20,7 +20,8 @@ import os
 import shutil
 import sqlite3
 import threading
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+import time
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,7 @@ from dashboard.app import lifespan
 from dashboard.background_loops import BackgroundLoops
 from dashboard.config import DashboardConfig
 from dashboard.data.db import DbPool
+from dashboard.data.ttl_cache import SlotPhase, TTLCache
 from dashboard.loops import MetricsStore, metrics_loop
 
 
@@ -110,7 +112,7 @@ def apply_isolated_env(mp: pytest.MonkeyPatch, root: Path) -> None:
     Also DELETES ``DASHBOARD_KNOWN_PROJECT_ROOTS``.  ``project_root`` is not the
     only root the app fans out over: ``from_env()`` reads that var into
     ``known_project_roots``, and ``project_dbs.py::project_scoped_dbs`` /
-    ``project_dbs.py::cost_dbs`` / ``app.py::_performance_resources`` plus
+    ``project_dbs.py::cost_dbs`` / ``api/performance.py::_performance_resources`` plus
     ``data/burndown.py`` then ``DbPool.get(root / 'data/orchestrator/runs.db')``
     for EVERY entry.  Left ambient, that reopens live WAL databases in whatever
     checkouts the operator registered — the same task-3466
@@ -203,67 +205,79 @@ def enable_samplers(mp: pytest.MonkeyPatch) -> None:
 # Detached bypass-refresh wedging (task 5185)
 #
 # ONE definition of "put a genuinely in-flight bypass refresh on a TTLCache",
-# shared by test_mcp_fanout.py (the reaper's own unit tests) and
-# test_app_lifespan_reap.py (the lifespan that calls the reaper).  The idiom
-# reaches into TTLCache's bypass bookkeeping -- ``_locks``, ``_bypass_tasks``
-# -- which is exactly why it is confined to one place: when that bookkeeping
-# moves there is a single definition to re-verify, not one copy per test
-# module drifting apart from the other.
+# shared by test_ttl_cache.py (the reaper's own unit tests) and
+# test_app_lifespan_reap.py (the lifespan that calls the reaper).  It drives
+# only the cache's public seams -- get_or_refresh and key_state -- and the
+# cache's own CachePolicy bounds the wait it outlasts.
 # ---------------------------------------------------------------------------
 
 
-def never_resolving_refresh() -> tuple[Callable[[], Awaitable[Any]], asyncio.Event]:
+def never_resolving_refresh() -> tuple[
+    Callable[[], Awaitable[Any]], asyncio.Event, asyncio.Event,
+]:
     """Build a refresh stub that enters, signals, and then never resolves.
 
     A genuinely unresolved ``asyncio.Event``, never a sleep: a sleeping stub
     finishes on its own account and so proves nothing about whether the thing
-    under test ended it.  Returns ``(refresh, entered)``, where *entered*
-    fires once the refresh body is actually running.
+    under test ended it.  Returns ``(refresh, entered, cancelled)``: *entered*
+    fires once the refresh body is running, and *cancelled* once the refresh
+    itself has observed its cancellation.
     """
     entered = asyncio.Event()
+    cancelled = asyncio.Event()
     wedged = asyncio.Event()
 
     async def _refresh() -> Any:
         entered.set()
-        await wedged.wait()  # never set -- genuinely unresolved
+        try:
+            await wedged.wait()  # never set -- genuinely unresolved
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         raise AssertionError('unreachable: the wedged event is never set')
 
-    return _refresh, entered
+    return _refresh, entered, cancelled
+
+
+@dataclass(frozen=True)
+class WedgedBypass:
+    """One in-flight bypass refresh put on a cache by :func:`wedge_one_bypass`.
+
+    *callers* are the lock holder and the caller whose bypass it is; neither
+    returns on its own, so hand them to :func:`drain` once done.  *entered*
+    and *cancelled* are the bypass refresh's own events.
+    """
+
+    callers: tuple[asyncio.Task[Any], ...]
+    entered: asyncio.Event
+    cancelled: asyncio.Event
 
 
 async def wedge_one_bypass(
-    cache: Any,
+    cache: TTLCache[Any, Any],
     key: str = 'k',
-    refresh_and_entered: tuple[Callable[[], Awaitable[Any]], asyncio.Event] | None = None,
-) -> tuple[asyncio.Task[Any], asyncio.Task[Any]]:
-    """Put exactly one genuinely in-flight bypass task on *cache* for *key*.
+    wedged_refresh: tuple[Callable[[], Awaitable[Any]], asyncio.Event, asyncio.Event] | None = None,
+) -> WedgedBypass:
+    """Put exactly one genuinely in-flight bypass refresh on *cache* for *key*.
 
-    Holds *key*'s lock so the caller's bounded acquisition times out and it
-    takes the bypass path -- the REAL public route, through
-    ``TTLCache.get_or_refresh`` -- then waits until the bypass refresh has
-    actually been ENTERED, not merely scheduled, so the task is in flight by
-    construction rather than by timing luck.  Callers monkeypatch
-    ``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS`` down first so that bounded
-    wait is quick.
+    A first caller holds *key*'s lock with a refresh that never returns, so
+    a second caller's bounded acquisition -- the cache's own
+    ``lock_acquire_timeout_seconds``, which the test builds short -- times out
+    and takes the bypass.  Returns once the bypass refresh has been ENTERED,
+    so it is in flight by construction rather than by timing luck.
 
-    *refresh_and_entered* substitutes any other ``(refresh, entered)`` pair of
-    the same shape for the parked-forever default, which is how a test can
-    vary only how a refresh ENDS while reusing this wedging idiom rather than
-    re-deriving it.
-
-    Returns ``(bypass_task, caller_task)``.  The caller is parked on the
-    shielded bypass and never returns on its own; hand it to :func:`drain`
-    once the assertions are done.
+    *wedged_refresh* substitutes any ``(refresh, entered, cancelled)`` triple
+    of the shape :func:`never_resolving_refresh` returns, which is how a test
+    varies only how the bypass refresh ENDS.
     """
-    refresh, entered = refresh_and_entered or never_resolving_refresh()
-    lock = cache._locks.setdefault(key, asyncio.Lock())
-    await lock.acquire()
-    try:
-        caller = asyncio.create_task(cache.get_or_refresh(key, refresh))
-        await asyncio.wait_for(entered.wait(), timeout=5.0)
-    finally:
-        lock.release()
-    return cache._bypass_tasks[key][1], caller
+    refresh, entered, cancelled = wedged_refresh or never_resolving_refresh()
+    hold, held, _ = never_resolving_refresh()
+    holder = asyncio.create_task(cache.get_or_refresh(key, hold))
+    await held.wait()
+    caller = asyncio.create_task(cache.get_or_refresh(key, refresh))
+    await entered.wait()
+    assert cache.key_state(key).phase is SlotPhase.BYPASSING, cache.key_state(key)
+    return WedgedBypass(callers=(holder, caller), entered=entered, cancelled=cancelled)
 
 
 async def drain(*tasks: asyncio.Task[Any]) -> None:
@@ -430,7 +444,7 @@ def mcp_notify_response() -> httpx.Response:
     return httpx.Response(202, headers={'mcp-session-id': MCP_SESSION_ID})
 
 
-def _tool_result_envelope(inner: dict, request_id: int) -> dict:
+def _tool_result_envelope(inner: object, request_id: int) -> dict:
     """The JSON-RPC ``tools/call`` result carrying *inner* as JSON text content.
 
     MCP nests the tool's own payload as a JSON *string* inside
@@ -446,7 +460,7 @@ def _tool_result_envelope(inner: dict, request_id: int) -> dict:
     }
 
 
-def mcp_tool_response(inner: dict, request_id: int = 1) -> httpx.Response:
+def mcp_tool_response(inner: object, request_id: int = 1) -> httpx.Response:
     """A ``tools/call`` result carrying *inner*, framed as a JSON body."""
     return httpx.Response(
         200,
@@ -621,6 +635,116 @@ class SessionAwareHandler:
         if self.make_raw_tool_response is not None:
             return self.make_raw_tool_response()
         return mcp_tool_response(self.tool_response, request_id)
+
+
+class PerPortMcpHandler:
+    """Mock escalation MCP servers, one per port, for the escalation-URL probes.
+
+    Knobs, all keyed by port:
+
+    - ``replies``: the value every tool answers (any JSON value).
+    - ``tool_replies``: a per-``(port, tool)`` override of ``replies``.
+    - ``default_reply``: the value for a port and tool with no reply set.
+    - ``fail_ports``: raise ``httpx.ConnectError('refused')`` before dispatch.
+    - ``raise_ports``: raise that exception instance before dispatch.
+    - ``slow_ports``: ``asyncio.sleep`` that many seconds before dispatch.
+    - ``stall_ports``: ``time.sleep`` on the ``initialize`` leg only.
+    - ``error_status_ports``: answer ``tools/call`` with that HTTP status.
+    - ``hang_ports``: park ``tools/call`` forever after the handshake.
+    - ``raw_tool_responses``: answer ``tools/call`` with that factory's response.
+    - ``envelope``: how a reply is framed, ``(reply, request_id) -> Response``.
+
+    ``tool_calls`` lists each dispatched ``tools/call`` as ``(port, tool,
+    arguments)``; ``initializes(port)`` counts that port's handshakes.
+    """
+
+    def __init__(
+        self,
+        *,
+        replies: Mapping[int, object] | None = None,
+        tool_replies: Mapping[tuple[int, str], object] | None = None,
+        default_reply: object = None,
+        fail_ports: Collection[int] = (),
+        raise_ports: Mapping[int, BaseException] | None = None,
+        slow_ports: Mapping[int, float] | None = None,
+        stall_ports: Mapping[int, float] | None = None,
+        error_status_ports: Mapping[int, int] | None = None,
+        hang_ports: Collection[int] = (),
+        raw_tool_responses: Mapping[int, Callable[[], httpx.Response]] | None = None,
+        envelope: Callable[[object, int], httpx.Response] = mcp_tool_response,
+    ) -> None:
+        self.replies = dict(replies or {})
+        self.tool_replies = dict(tool_replies or {})
+        self.default_reply = {} if default_reply is None else default_reply
+        self.fail_ports = set(fail_ports)
+        self.raise_ports = dict(raise_ports or {})
+        self.slow_ports = dict(slow_ports or {})
+        self.stall_ports = dict(stall_ports or {})
+        self.error_status_ports = dict(error_status_ports or {})
+        self.hang_ports = set(hang_ports)
+        self.raw_tool_responses = dict(raw_tool_responses or {})
+        self.envelope = envelope
+        self.requests: list[tuple[int, dict]] = []
+        self._never = asyncio.Event()
+
+    @property
+    def tool_calls(self) -> list[tuple[int, str, dict]]:
+        return [
+            (port, (body.get('params') or {}).get('name', ''),
+             (body.get('params') or {}).get('arguments') or {})
+            for port, body in self.requests if body.get('method') == 'tools/call'
+        ]
+
+    def initializes(self, port: int) -> int:
+        return sum(
+            1 for p, body in self.requests
+            if p == port and body.get('method') == 'initialize'
+        )
+
+    def _reply_for(self, port: int, tool: str) -> object:
+        if (port, tool) in self.tool_replies:
+            return self.tool_replies[(port, tool)]
+        return self.replies.get(port, self.default_reply)
+
+    @pytest.mark.timing(
+        reason='slow_ports and stall_ports exist to outrun a probe deadline, the behaviour under test'
+    )
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        port = request.url.port
+        assert port is not None, f'Request to {request.url} has no port'
+        body = json.loads(request.content)
+        method = body.get('method', '')
+        request_id = body.get('id', 1)
+        if port in self.stall_ports and method == 'initialize':
+            time.sleep(self.stall_ports[port])
+        if port in self.fail_ports:
+            raise httpx.ConnectError('refused')
+        if port in self.raise_ports:
+            raise self.raise_ports[port]
+        if port in self.slow_ports:
+            await asyncio.sleep(self.slow_ports[port])
+        self.requests.append((port, body))
+        if method == 'initialize':
+            return mcp_init_response(request_id)
+        if method.startswith('notifications/'):
+            return mcp_notify_response()
+        if port in self.error_status_ports:
+            return httpx.Response(
+                self.error_status_ports[port], json={'error': 'boom'},
+                headers={'mcp-session-id': MCP_SESSION_ID},
+            )
+        if port in self.hang_ports:
+            await self._never.wait()
+            raise AssertionError('unreachable')
+        if port in self.raw_tool_responses:
+            return self.raw_tool_responses[port]()
+        tool = (body.get('params') or {}).get('name', '')
+        return self.envelope(self._reply_for(port, tool), request_id)
+
+
+def escalation_urls(*ports: int) -> dict[str, str]:
+    """``{'proj<port>': 'http://127.0.0.1:<port>/mcp'}`` for each port."""
+    return {f'proj{p}': f'http://127.0.0.1:{p}/mcp' for p in ports}
 
 
 def record_invalidations(mp: pytest.MonkeyPatch, module: ModuleType) -> list[str]:

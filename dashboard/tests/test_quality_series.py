@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import TypeVar
 
 import pytest
+from _project_runs_db import EventRow
 from _quality_rows import (
     NO_COST,
     NO_OUTCOMES,
@@ -20,7 +21,6 @@ from _quality_rows import (
     write_landing_events,
     write_quality_db,
 )
-from _runs_db_fixture import EventRow
 from shared.project_id import project_id_for_root
 from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import GitCrossCheck, Landing, LinesBase

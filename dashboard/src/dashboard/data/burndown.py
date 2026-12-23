@@ -39,7 +39,6 @@ from shared.task_statuses import TaskStatus
 from dashboard.config import DashboardConfig
 from dashboard.data.census import SERIES_KEYS, TaskCensus
 from dashboard.data.datum import DatumState
-from dashboard.data.mcp_fanout import LOCK_ACQUIRE_TIMEOUT_SECONDS
 from dashboard.data.orchestrator import (
     find_running_orchestrators,
     read_project_root_from_config,
@@ -54,6 +53,7 @@ from dashboard.data.task_snapshot import (
     acquire_snapshot,
     as_served,
 )
+from dashboard.data.ttl_cache import TASK_SNAPSHOT_POLICY
 from dashboard.data.utils import resolve_now
 
 logger = logging.getLogger(__name__)
@@ -64,7 +64,8 @@ logger = logging.getLogger(__name__)
 # terminal-window stage of task_snapshot.PER_PROJECT_MCP_STAGES is not counted,
 # because acquire_snapshot never spends it.
 _SNAPSHOT_UNIT_WORST_CASE_SECONDS = (
-    LOCK_ACQUIRE_TIMEOUT_SECONDS + PER_CALL_TIMEOUT * len(UNIT_MCP_STAGES)
+    TASK_SNAPSHOT_POLICY.lock_acquire_timeout_seconds
+    + PER_CALL_TIMEOUT * len(UNIT_MCP_STAGES)
 )
 
 # Wall-clock-aligned sampling tick for the burndown (and metrics) collectors.

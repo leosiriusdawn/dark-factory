@@ -6,7 +6,7 @@ connection parked in NEW or ACTIVE state satisfies none of the three
 predicates httpcore reclaims on, so it holds a pool slot and a socket for the
 life of the process. The dashboard mints those routinely because it cancels
 in-flight requests by design (``active_tasks``'s per-project and total
-budgets, ``task_runtime``'s probe budget, ``mcp_fanout``'s lock-acquire
+budgets, ``task_runtime``'s probe budget, ``ttl_cache``'s lock-acquire
 timeout).
 
 WHY THE REPRODUCTION IS DETERMINISTIC. The trigger is a cancellation landing

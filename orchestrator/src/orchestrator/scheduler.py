@@ -161,6 +161,7 @@ from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
+from orchestrator.passed_over import PassedOverCounter
 from orchestrator.pause_holds import ActiveHolds, PauseHold
 from orchestrator.pause_policy import PauseClass, PausePolicy, policy_for
 from orchestrator.pending_age import AnchorReading, read_pending_age
@@ -2016,6 +2017,9 @@ class Scheduler:
         # The starvation watchdog and get_state_snapshot().skip_counts read the
         # counter; no skip count installs a park (task 12326).
         self._skip_count: dict[str, int] = {}  # task_id -> consecutive top-skip count
+        # Scans that dispatched a lower-ranked winner while the task waited
+        # above it: observability only, never a dispatch-policy input (PRD C8).
+        self._passed_over_count = PassedOverCounter()
         # Per-candidate pin_blocked cadence (task 6040): a pinned-tier
         # candidate's blocked episode ends when it dispatches or leaves the
         # pinned tier.
@@ -2068,12 +2072,12 @@ class Scheduler:
         # --- Park-eviction store (task 1871) ---
         self._park_eviction_store: ParkEvictionRequestStore | None = park_eviction_store
         # Consecutive fm-read-failure streak (task 2704, survey finding C3).
-        # A plain scheduler-global int, NOT a StreakCounter/StreakRegistry
-        # entry: the failure is scheduler-wide (the whole task read failed),
-        # not per-task-id, and the registry GCs by task-id — a plain int
-        # reset-on-success cannot leak. Bumped by _note_fm_read_failure,
-        # zeroed by _reset_fm_read_failure_streak on any successful read.
-        self._fm_read_failure_streak: int = 0
+        # Scheduler-wide (the whole task read failed), so keyed None: no
+        # task-id sweep ever names it. The threshold is caller-owned
+        # (>= with has_open_l1 dedup, so a premature resolve re-files).
+        # Bumped by _note_fm_read_failure, cleared by
+        # _reset_fm_read_failure_streak on any successful read.
+        self._streak_fm_read_failure = StreakCounter()
         # The I-6 arming gate and its storm-escape state (task 3819, PRD D12).
         self._anchor_gate = AnchorCoverageGate()
         # The continuity work-product probe (task 3820, PRD C3).  The lambdas
@@ -2111,18 +2115,29 @@ class Scheduler:
         self._park_stop_trip_evidence_ts: float | None = None
         # --- Consecutive-tick streak counters (task 2124) ---
         # Backed by StreakCounter/StreakRegistry (orchestrator.streaks).  The
-        # registry owns COUNTING + GC only; fire/escalate/block decisions stay
-        # at the call sites below, which keep reading thresholds fresh from
-        # self.config each tick (hot-reload-safe).  The legacy dict/set
-        # attributes further down are ALIASED to each counter's backing
-        # container (same object, never rebound — see StreakCounter.gc's
-        # docstring) so every existing call site and test that reads/writes
-        # them directly keeps working unchanged.
+        # registry owns GC only; counting is StreakCounter's, and
+        # fire/escalate/block decisions stay at the call sites below, which
+        # keep reading thresholds fresh from self.config each tick
+        # (hot-reload-safe).
+        #
+        # _streak_external_unresolved: per-(task_id, dep_string) consecutive
+        # ticks where the dep resolved to a sentinel (unknown_project /
+        # unknown_task / malformed).  _streak_local_backfill: the same for a
+        # LOCAL dep whose backfill get_statuses call degraded.  _streak_hold:
+        # per-task consecutive ticks the external-dep gate held dispatch, with
+        # the hold's cause — a cause change tick-over-tick restarts the run, so
+        # external_dep_gate_held.cause reflects one consecutive-run reason.
+        # _streak_resolver_degraded: per-task consecutive ticks the resolver was
+        # degraded; at threshold the task escalates via
+        # _on_external_dep_block(category='infra_issue') so a PERMANENT
+        # resolver failure reaches a human (task 1855).  All process-local (a
+        # restart is an acceptable implicit reset) and GC'd by the per-tick
+        # _streak_registry sweep.
         self._streak_external_unresolved = StreakCounter(key_fn=lambda k: k[0])
         self._streak_local_backfill = StreakCounter(key_fn=lambda k: k[0])
         self._streak_hold = StreakCounter()
         self._streak_resolver_degraded = StreakCounter()
-        self._streak_starvation = StreakCounter()
+        self._streak_starvation: StreakCounter[str] = StreakCounter()
         # Delivered-check dep-gate hold-visibility streak (task 2580, delta
         # of the capability-delivered-checks PRD). Dedicated counter — kept
         # separate from _streak_hold (the external-dep gate's own hold
@@ -2183,10 +2198,16 @@ class Scheduler:
         # check (bad regex/path, missing/non-executable script) is
         # observable in logs even though row 7 deliberately withholds the
         # delivered_check_gate_held EVENT/streak for errored (that stays a
-        # pure fail-safe wait — no dispatch-gate visibility spam). Popped
-        # once the dep resolves definitively (DELIVERED/FAILED cached) so a
-        # later, unrelated error episode starts its own count from zero.
-        self._delivered_check_error_streak: dict[str, int] = {}
+        # pure fail-safe wait — no dispatch-gate visibility spam). The fixed
+        # threshold reports fired once per run; cleared once the dep
+        # resolves definitively (DELIVERED/FAILED cached) so a later,
+        # unrelated error episode starts its own count from zero.
+        # Deliberately NOT registered on _streak_registry: it is keyed by dep
+        # id, and a dep is terminal by construction, so a task-id GC sweep
+        # would end every error run early.  The run ends only on resolve.
+        self._streak_delivered_check_error = StreakCounter(
+            threshold=_DELIVERED_CHECK_ERROR_LOG_THRESHOLD,
+        )
         # Cross-tick cache of fetched TERMINAL dep records, keyed by
         # dep_id (task 2692, reviewer_comprehensive performance amendment).
         # Populated by _phase_backfill_terminal_dep_records and consulted
@@ -2218,6 +2239,7 @@ class Scheduler:
         self._streak_registry.register('resolver_degraded', self._streak_resolver_degraded)
         self._streak_registry.register('delivered_hold', self._streak_delivered_hold)
         self._streak_registry.register('delivered_fail', self._streak_delivered_fail)
+        self._streak_registry.register('fm_read_failure', self._streak_fm_read_failure)
         self._streak_registry.register(
             'starvation', self._streak_starvation, on_gc=self._starvation_gc_resolve
         )
@@ -2237,43 +2259,6 @@ class Scheduler:
             'park_install_blocked', self._streak_park_install_blocked
         )
 
-        # Per-(task_id, dep_string) count of consecutive ticks where the dep
-        # resolved to a sentinel (unknown_project/unknown_task/malformed).
-        # Process-local — a scheduler restart is an acceptable implicit reset,
-        # matching _requeue_counts/_skip_count idioms above.
-        # ALIASED to _streak_external_unresolved.counts (task 2124).
-        self._external_unresolved_counts = self._streak_external_unresolved.counts
-        # Per-(task_id, dep_id) count of consecutive ticks where the LOCAL dep
-        # backfill get_statuses call degraded (parse failure or empty result).
-        # Mirrors _external_unresolved_counts for local deps.  GC'd in the
-        # per-tick stale-id sweep alongside _external_unresolved_counts.
-        # ALIASED to _streak_local_backfill.counts (task 2124).
-        self._local_backfill_unresolved_counts = self._streak_local_backfill.counts
-        # Per-task_id count of consecutive ticks where the external-dep gate
-        # held dispatch (either because the resolver was degraded, or because
-        # all deps returned live non-done statuses).  Keyed by task_id (str).
-        # Process-local — same rationale as _external_unresolved_counts.
-        # GC'd alongside _external_unresolved_counts in the per-tick stale-id sweep.
-        # ALIASED to _streak_hold.counts (task 2124).
-        self._external_hold_streak = self._streak_hold.counts
-        # Tracks the most-recent cause for _external_hold_streak[task_id].
-        # Reset alongside the streak.  When the cause changes tick-over-tick
-        # (e.g. resolver degraded → dep live) the streak resets to zero so the
-        # emitted external_dep_gate_held.cause always reflects the dominant
-        # (consecutive-run) reason, not a mixed accumulation.
-        # ALIASED to _streak_hold.causes (task 2124).
-        self._external_hold_cause = self._streak_hold.causes
-        # Per-task_id count of CONSECUTIVE ticks where the resolver was degraded
-        # (external_err is not None).  Keyed by task_id (str) — whole-tick
-        # granularity (the resolver fails for every dep on a tick, so per-dep
-        # keying is unnecessary).  At threshold, the task is escalated via
-        # _on_external_dep_block(category='infra_issue') so a PERMANENT
-        # resolver/parse/transport failure reaches a human instead of waiting
-        # silently forever (prefer-loud backstop, task 1855).
-        # Process-local; GC'd in the per-tick stale-id sweep alongside
-        # _external_hold_streak / _external_hold_cause.
-        # ALIASED to _streak_resolver_degraded.counts (task 2124).
-        self._external_resolver_degraded_counts = self._streak_resolver_degraded.counts
         # --- Starvation watchdog state (tasks 1880, 3821, 9636, 12331) ---
         # The eligibility age lives in self._eligibility and the lock
         # refusals, announced tasks, cap cohort and each task's latest
@@ -2281,8 +2266,6 @@ class Scheduler:
         # counter holds the escalated set, seeded from the durable announced
         # set so a restart re-announces nothing.  Cleared when the task
         # dispatches or is GC'd.
-        # ALIASED to _streak_starvation.escalated (task 2124).
-        self._starvation_escalated = self._streak_starvation.escalated
         for tid in self._watchdog_state.announced():
             self._streak_starvation.mark_escalated(tid)
         # Whether the escalated set has been seeded from the open watchdog
@@ -2835,7 +2818,7 @@ class Scheduler:
         (``fused-memory/src/fused_memory/middleware/done_provenance_authz.py``)
         refuses the write as unidentified. The done-write journal row records
         this value. These writes now classify as ORCHESTRATOR rather than
-        HUMAN in ``shared/src/shared/task_transitions.py::derive_actor_class``.
+        HUMAN in ``shared/src/shared/agent_identity.py::AgentIdentity.actor_class``.
         Both classes map to the same ``_UNION``, so no legality verdict
         changes.
 
@@ -3341,7 +3324,7 @@ class Scheduler:
         first time the streak reaches ``threshold`` and on each subsequent
         ``threshold``-multiple tick, so the event is durable and bounded.
 
-        Does NOT touch ``_external_unresolved_counts`` (sentinel-counter)
+        Does NOT touch ``_streak_external_unresolved`` (sentinel-counter)
         — that counter is owned by the sentinel-escalation path.
         """
         # Reset when the cause changes so emitted events always reflect a
@@ -3457,7 +3440,7 @@ class Scheduler:
             # - Bump hold streak for every pending task with external deps so the
             #   hold becomes dashboard-visible once it persists too long.
             # - Also bump the per-task resolver-degraded consecutive-tick counter
-            #   (_external_resolver_degraded_counts).  At threshold, escalate via
+            #   (_streak_resolver_degraded).  At threshold, escalate via
             #   _on_external_dep_block(category='infra_issue') — a PERMANENT
             #   resolver/parse/transport failure must reach a human (task 1855).
             #
@@ -3750,7 +3733,7 @@ class Scheduler:
 
         A dep left uncached because at least one check ERRORED (and none
         FAILED) bumps a separate, diagnostic-only
-        ``self._delivered_check_error_streak[dep_id]`` counter and logs at
+        ``self._streak_delivered_check_error`` counter (keyed by dep_id) and logs at
         WARNING once ``_DELIVERED_CHECK_ERROR_LOG_THRESHOLD`` consecutive
         sweeps are reached (DEBUG below that / after) — reviewer_comprehensive
         amendment: a persistently-misconfigured check (bad regex/path,
@@ -4013,17 +3996,12 @@ class Scheduler:
             self._delivered_check_cache[key] = True
 
         for dep_id in sweep.resolved:
-            self._delivered_check_error_streak.pop(dep_id, None)
+            self._streak_delivered_check_error.clear(dep_id)
         for dep in sweep.errored:
             # Diagnostic only, separate from the hold streak (row 7): a
             # persistently errored check surfaces in the logs.
-            error_streak = self._delivered_check_error_streak.get(dep.dep_id, 0) + 1
-            self._delivered_check_error_streak[dep.dep_id] = error_streak
-            error_log = (
-                logger.warning
-                if error_streak == _DELIVERED_CHECK_ERROR_LOG_THRESHOLD
-                else logger.debug
-            )
+            step = self._streak_delivered_check_error.failure(dep.dep_id)
+            error_log = logger.warning if step.fired else logger.debug
             error_log(
                 'Delivered-check dep %s: at least one check has ERRORED for '
                 '%d consecutive sweep(s) (checks=%r, not check descriptors=%r) '
@@ -4031,7 +4009,7 @@ class Scheduler:
                 'per row 7). This may indicate a misconfigured check (bad '
                 'regex/path, or a missing/non-executable script) or a '
                 'malformed metadata.delivered_checks.',
-                dep.dep_id, error_streak, list(dep.check_names), dep.unreadable,
+                dep.dep_id, step.count, list(dep.check_names), dep.unreadable,
             )
 
         # Hold-visibility + grace-streak escalation per dependent, from this
@@ -4111,6 +4089,7 @@ class Scheduler:
                 dep_id=dep_id,
                 dep_metadata=dep_task.get('metadata') or {},
                 check_name=check_name,
+                project_root=self._project_root,
             )
             if isinstance(check_name, str) and check_name
             else None
@@ -6107,26 +6086,26 @@ class Scheduler:
     def _note_fm_read_failure(self) -> None:
         """Record one more consecutive fm-read-failure tick (survey C3).
 
-        Bumps ``self._fm_read_failure_streak`` and emits
+        Bumps ``self._streak_fm_read_failure`` and emits
         ``park_eviction_deferred_fm_unavailable`` (cheap, append-only
         observability — one per deferred drain) so operators can see the
         outage window in the event store.  Once the streak crosses
         ``_FM_READ_FAILURE_ESCALATION_THRESHOLD`` the loud storm-escape L1 is
         filed (deduped — see ``_file_fm_read_storm_escalation``).
         """
-        self._fm_read_failure_streak += 1
+        count = self._streak_fm_read_failure.bump(None)
         if self.event_store:
             self.event_store.emit(
                 EventType.park_eviction_deferred_fm_unavailable,
                 task_id=None,
-                data={'consecutive_failures': self._fm_read_failure_streak},
+                data={'consecutive_failures': count},
             )
-        if self._fm_read_failure_streak >= _FM_READ_FAILURE_ESCALATION_THRESHOLD:
-            self._file_fm_read_storm_escalation(self._fm_read_failure_streak)
+        if count >= _FM_READ_FAILURE_ESCALATION_THRESHOLD:
+            self._file_fm_read_storm_escalation(count)
 
     def _reset_fm_read_failure_streak(self) -> None:
-        """Zero the fm-read-failure streak after a successful task read."""
-        self._fm_read_failure_streak = 0
+        """End the fm-read-failure run after a successful task read."""
+        self._streak_fm_read_failure.clear(None)
 
     def _file_fm_read_storm_escalation(self, streak: int) -> None:
         """File a loud L1 escalation once the fm-read-failure streak persists.
@@ -6764,8 +6743,8 @@ class Scheduler:
 
         Reads: ``ctx.status_map``, ``ctx.tasks_by_id``. Writes:
         ``ctx.stale_ids``. Drops ``_last_dispatch_at`` / ``_skip_count`` /
-        ``_module_cache`` entries and the age anchors for tasks that are
-        (a) in a terminal status, or (b) absent from tasks_by_id
+        ``_passed_over_count`` / ``_module_cache`` entries and the age anchors
+        for tasks that are (a) in a terminal status, or (b) absent from tasks_by_id
         (active-only filter dropped them), recording each dropped id in
         ``ctx.stale_ids``; ``AgeAnchors.record_departures`` records each
         anchor so a return restores it. Then sweeps every
@@ -6799,6 +6778,7 @@ class Scheduler:
         all_tracked: set[str] = (
             set(self._last_dispatch_at)
             | set(self._skip_count)
+            | self._passed_over_count.tracked()
             | set(self._module_cache)
             | self.age_anchors.tracked_ids()
         )
@@ -6811,11 +6791,12 @@ class Scheduler:
                 self._skip_count.pop(tid_str, None)
                 self._module_cache.pop(tid_str, None)
                 stale_ids.add(tid_str)
+        self._passed_over_count.forget(stale_ids)
         self.age_anchors.record_departures(stale_ids)
         self._forget_starvation_inputs(ctx.status_map)
         await self._end_finished_tracked_state(ctx)
         starvation_non_eligible = {
-            tid for tid in self._starvation_escalated
+            tid for tid in self._streak_starvation.escalated_keys()
             if ctx.status_map.get(tid) in _STARVATION_NON_ELIGIBLE
         }
         # The FOUR escalating streaks — delivered_fail/delivered_hold
@@ -7856,12 +7837,20 @@ class Scheduler:
     async def _phase_empty_candidate_gate(self, ctx: TickContext) -> object:
         """End the tick now if no candidates survived the gates.
 
-        Reads: ``ctx.candidates``. Writes: none. Kept as a distinct phase
+        Reads: ``ctx.candidates``. Writes: none on ctx. Kept as a distinct phase
         (rather than folded into ``_phase_starvation`` or
         ``_phase_psi_gate``) to preserve the "empty check BEFORE the PSI
         sample is read" contract — an idle tick never pays for a PSI read.
-        Terminal only on the empty path.
+        On an ANY tick it first ends the passed-over count of every task
+        that is no longer a candidate: this is the first phase that sees the
+        final candidate list, and it runs before every select phase, so an
+        empty tick, or one a select phase ends before the scored phase, still
+        ends them. Terminal only on the empty path.
         """
+        # A scoped tick's candidates are filtered (task 8480), so only an ANY
+        # tick can tell that a task has left candidacy.
+        if ctx.scope is DispatchScope.ANY:
+            self._passed_over_count.retain(str(t.get('id', '')) for t in ctx.candidates)
         if not ctx.candidates:
             return TickOutcome(None)
         return _CONTINUE
@@ -8252,6 +8241,7 @@ class Scheduler:
         self._dispatched_priority[task_id] = tier
         self._settle_fairness_on_dispatch(task_id, modules, tier)
         self._settle_queued_work_on_start(task_id)
+        self._passed_over_count.forget([task_id])
 
     def _settle_queued_work_on_start(self, task_id: str) -> None:
         """*task_id* started: end its storm escape and its escalation, and drop its refusals (PRD 5.4, 5.5)."""
@@ -8463,6 +8453,9 @@ class Scheduler:
         refused for the starvation watchdog. With *top* given, a winner other
         than it bumps its skip. An entry its own plan refuses is recorded in
         ``ctx.refused_by_plan``, which every later bump this tick consults.
+        A winner records every live candidate ranked above it in the tick's
+        dispatch order as passed over (:meth:`_note_passed_over`); a scan with
+        no winner records none.
         Returns the dispatch's ``TickOutcome`` (``TickOutcome(None)`` when the
         store re-read fails), else None: the scan dispatched nothing.
         """
@@ -8524,6 +8517,7 @@ class Scheduler:
                         await self._settle_dispatch(task_id, modules, tier=entry.tier, signal=winner.signal)
                         if top is not None and task_id != top.task_id:
                             self._bump_passed_over_top(ctx, top.task_id, top_modules, top.tier)
+                        self._note_passed_over(ctx, task_id)
                         if grant is not None:
                             self._record_backfill_grant(grant)
                         return await self._finish_dispatch(task_id, winner, modules, tier=entry.tier)
@@ -8597,6 +8591,45 @@ class Scheduler:
         ):
             return
         self._bump_skip(top_id, top_modules, top_pri)
+
+    def _note_passed_over(self, ctx: TickContext, winner: str) -> None:
+        """Count one pass-over for every live candidate ranked above *winner* in the tick's dispatch order.
+
+        Observability only (plans/scheduler-dispatch-scoring-and-lock-layer-prd.md
+        C8): nothing here feeds a skip count, a lock refusal, a park or a pin.
+        Rank is the 1-based position in ``by_rank``, so a pinned-tier
+        candidate blocked in the pin phase is passed over by a scored winner.
+        Each count reaching a multiple of ``passed_over_event_stride``, read
+        at each call, emits ``task_passed_over``.
+        Fail-open: a failure is logged and never aborts the claimed dispatch.
+        """
+        try:
+            passed: list[tuple[int, str]] = []
+            for rank, entry in enumerate(self._ranking(ctx).by_rank, start=1):
+                if entry.task_id == winner:
+                    break
+                if self._live(ctx, entry.task_id):
+                    passed.append((rank, entry.task_id))
+            stride = self.config.passed_over_event_stride
+            crossings = self._passed_over_count.record_scan(passed, stride=stride)
+            if self.event_store:
+                for crossing in crossings:
+                    self.event_store.emit(
+                        EventType.task_passed_over,
+                        task_id=crossing.task_id,
+                        data={
+                            'passed_over_count': crossing.count,
+                            'stride': stride,
+                            'rank': crossing.rank,
+                            'dispatched_task_id': winner,
+                        },
+                    )
+        except Exception:
+            logger.warning(
+                'Passed-over recording for winner task_id=%s raised — dispatch continues normally',
+                winner,
+                exc_info=True,
+            )
 
     def _claim(
         self,
@@ -9250,6 +9283,7 @@ class Scheduler:
         held_by_task = self.lock_table.snapshot_held_by_task()
         return SchedulerStateSnapshot(
             skip_counts=dict(self._skip_count),
+            passed_over_counts=self._passed_over_count.snapshot(),
             parks=_park_records(self.lock_table.snapshot_parks()),
             park_stacks={
                 module: tuple(entries)

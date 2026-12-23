@@ -9,7 +9,7 @@ route unregistered, or make a new module reach back into `app.py` for a
 symbol — and every behavioural test would still pass, because the
 behaviour is what the move deliberately did not change.
 
-So this module asserts the *structure* rather than the behaviour, in four
+So this module asserts the *structure* rather than the behaviour, in five
 parts, parsing the real tree with `ast` the way
 `test_clock_discipline.py` does:
 
@@ -17,7 +17,7 @@ parts, parsing the real tree with `ast` the way
 2. `app.py` defines none of them. This is the executable form of "no moved
    handler or loop body remains in app.py". `app.py` legitimately
    *imports* several of these names back (`lifespan` constructs the stores
-   and spawns the loops; `api_costs` still parses a window), so only
+   and spawns the loops, and installs the health probe), so only
    definition nodes count — an `Import`/`ImportFrom` is never a definition.
    Module-level control flow is descended into, because a definition
    tucked inside an `if TYPE_CHECKING:` or a `try:`/`except ImportError:`
@@ -27,7 +27,11 @@ parts, parsing the real tree with `ast` the way
    its `endpoint` is the function object from the module that owns it — so
    a route dropped during registration, or served by a stale copy left
    behind in `app.py`, fails loudly.
-4. No extracted module imports `dashboard.app` (code-quality heuristic 13:
+4. The only routes `app.py` serves from its own module are its shell routes,
+   `/` and `/api/health` (`APP_SHELL_ROUTES`). Checks 1 to 3 catch a moved
+   name coming back; this one catches a new route added under an
+   `@app.<verb>` decorator, which none of those tables names.
+5. No extracted module imports `dashboard.app` (code-quality heuristic 13:
    a file makes sense in isolation, and a reach-back here would also be a
    circular import). Matched on `Import`/`ImportFrom` nodes, not on source
    substrings, so a mention of `app.py` inside a docstring is not a false
@@ -78,7 +82,6 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
     'dashboard.api.burndown': ('_BURNDOWN_WINDOWS', 'api_burndown'),
     'dashboard.api.merge_queue': ('api_merge_queue',),
     'dashboard.api.escalations': (
-        '_analytics_memo',
         '_analytics_memo_clear',
         'api_escalations',
         'api_escalation_analytics',
@@ -91,6 +94,46 @@ MOVED_SYMBOLS: dict[str, tuple[str, ...]] = {
         '_sleep_to_aligned_tick',
         'burndown_loop',
         'metrics_loop',
+    ),
+    'dashboard.api.health': (
+        'THREAD_LIMIT',
+        'ProbeVerdict',
+        'HealthBudget',
+        'DEFAULT_HEALTH_BUDGET',
+        'HealthReport',
+        'HealthProbe',
+        'db_targets',
+        'traverse_task_read',
+        'build_health_probe',
+        'install_health',
+        'app_health',
+        'healthz',
+    ),
+    'dashboard.api.costs': ('api_costs',),
+    'dashboard.api.performance': ('_performance_resources', 'api_performance'),
+    'dashboard.api.recon': ('api_recon',),
+    'dashboard.api.memory_graphs': ('api_memory_graphs',),
+    'dashboard.api.load': ('api_load',),
+    'dashboard.api.curator': ('_CURATOR_ENDPOINT_TIMEOUT_SECONDS', 'api_curator'),
+    'dashboard.api.scheduler': ('api_scheduler',),
+    'dashboard.api.memory_evals': (
+        '_memory_evals_cache_clear',
+        'api_memory_evals',
+    ),
+    'dashboard.api.write_proxy': (
+        '_MCP_WRITE_DETAIL_CHAR_LIMIT',
+        '_mcp_write_proxy',
+        'api_curator_cancel',
+        'api_scheduler_override',
+        'api_scheduler_clear_override',
+        'api_scheduler_reorder_pin_queue',
+        'api_scheduler_evict_park',
+        'OverrideBody',
+        'ClearOverrideBody',
+        'ClearableField',
+        'ReorderPinQueueBody',
+        'EvictParkBody',
+        'CancelTicketBody',
     ),
 }
 
@@ -105,7 +148,37 @@ MOVED_ROUTES: dict[str, tuple[str, str]] = {
     '/api/v2/dashboard/memory': ('dashboard.api.memory', 'api_memory'),
     '/api/v2/dashboard/orchestrators': ('dashboard.api.orchestrators', 'api_orchestrators'),
     '/api/v2/dashboard/tasks': ('dashboard.api.tasks', 'api_tasks'),
+    '/healthz': ('dashboard.api.health', 'healthz'),
+    '/api/v2/dashboard/costs': ('dashboard.api.costs', 'api_costs'),
+    '/api/v2/dashboard/performance': ('dashboard.api.performance', 'api_performance'),
+    '/api/v2/dashboard/recon': ('dashboard.api.recon', 'api_recon'),
+    '/api/v2/dashboard/memory-graphs': (
+        'dashboard.api.memory_graphs', 'api_memory_graphs',
+    ),
+    '/api/load': ('dashboard.api.load', 'api_load'),
+    '/api/v2/dashboard/curator': ('dashboard.api.curator', 'api_curator'),
+    '/api/v2/dashboard/scheduler': ('dashboard.api.scheduler', 'api_scheduler'),
+    '/api/v2/dashboard/memory-evals': (
+        'dashboard.api.memory_evals', 'api_memory_evals',
+    ),
+    '/api/v2/dashboard/curator/cancel': ('dashboard.api.write_proxy', 'api_curator_cancel'),
+    '/api/v2/dashboard/scheduler/override': (
+        'dashboard.api.write_proxy', 'api_scheduler_override',
+    ),
+    '/api/v2/dashboard/scheduler/clear-override': (
+        'dashboard.api.write_proxy', 'api_scheduler_clear_override',
+    ),
+    '/api/v2/dashboard/scheduler/reorder-pin-queue': (
+        'dashboard.api.write_proxy', 'api_scheduler_reorder_pin_queue',
+    ),
+    '/api/v2/dashboard/scheduler/evict-park': (
+        'dashboard.api.write_proxy', 'api_scheduler_evict_park',
+    ),
 }
+
+# The only routes app.py may register from its own module: the SPA shell and
+# the liveness ping. Every other route lives in a dashboard.api.* router.
+APP_SHELL_ROUTES: frozenset[str] = frozenset({'/', '/api/health'})
 
 # Repo-relative path of every file this extraction created.
 NEW_MODULES: tuple[str, ...] = (
@@ -119,6 +192,16 @@ NEW_MODULES: tuple[str, ...] = (
     'dashboard/src/dashboard/project_dbs.py',
     'dashboard/src/dashboard/loops.py',
     'dashboard/src/dashboard/api/tasks.py',
+    'dashboard/src/dashboard/api/health.py',
+    'dashboard/src/dashboard/api/costs.py',
+    'dashboard/src/dashboard/api/performance.py',
+    'dashboard/src/dashboard/api/recon.py',
+    'dashboard/src/dashboard/api/memory_graphs.py',
+    'dashboard/src/dashboard/api/load.py',
+    'dashboard/src/dashboard/api/curator.py',
+    'dashboard/src/dashboard/api/scheduler.py',
+    'dashboard/src/dashboard/api/memory_evals.py',
+    'dashboard/src/dashboard/api/write_proxy.py',
 )
 
 _REACH_BACK = 'dashboard.app'
@@ -281,6 +364,35 @@ def test_every_extracted_route_is_registered_from_its_own_module():
     assert not problems, (
         'Extracted routes are not registered from the modules that own them:\n'
         + '\n'.join(problems)
+    )
+
+
+def test_app_py_serves_only_the_shell_routes_itself():
+    """The only routes whose handler is defined in `app.py` are `/` and `/api/health`.
+
+    Equality, not a subset check: a set that shrank to nothing would pass a
+    subset check vacuously, and a route quietly re-added under an
+    `@app.<verb>` decorator is exactly what this exists to catch.
+    """
+    from dashboard.app import app
+
+    # path -> handler name, for every route whose handler app.py defines.
+    served_by_app: dict[str, str] = {}
+    for route in app.routes:
+        endpoint = getattr(route, 'endpoint', None)
+        path = getattr(route, 'path', None)
+        if isinstance(path, str) and getattr(endpoint, '__module__', None) == 'dashboard.app':
+            served_by_app[path] = getattr(endpoint, '__name__', repr(endpoint))
+    extra = sorted(
+        f'{path} (handler {name})'
+        for path, name in served_by_app.items()
+        if path not in APP_SHELL_ROUTES
+    )
+    assert set(served_by_app) == APP_SHELL_ROUTES, (
+        'app.py serves routes other than its shell routes; move each into a '
+        'dashboard.api.* router:\n'
+        + '\n'.join(extra)
+        + f'\nmissing shell routes: {sorted(APP_SHELL_ROUTES - set(served_by_app))}'
     )
 
 

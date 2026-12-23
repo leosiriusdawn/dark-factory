@@ -1,7 +1,7 @@
 """cockpit.registry_reader — pure-consumer read path over the C1 session registry.
 
 Fleet Cockpit C5a (plans/fleet-cockpit-prd.md §9). Imports the frozen
-orchestrator.session_records contract (PRD §6 G5: consumers import, never
+shared.session.records contract (PRD §6 G5: consumers import, never
 re-derive the record shape). This module is read-only: it never calls
 write_record/write_decision/update_decision_state/set_manual_boost.
 
@@ -31,8 +31,9 @@ import logging
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from orchestrator import decision_registry, session_records
 from shared.project_id import fold_project_token
+from shared.session import decisions as decision_registry
+from shared.session import records as session_records
 
 logger = logging.getLogger(__name__)
 

@@ -18,7 +18,7 @@ from _merge_test_schedule_fixtures import SchedRepo, module_configs, tree_for
 from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 
 from orchestrator.config import ModuleConfig
-from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict
+from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict, ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
 from orchestrator.merge_test_schedule.plan import (
@@ -28,24 +28,35 @@ from orchestrator.merge_test_schedule.plan import (
     ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
+    excluded_bits,
     is_bound_due,
     plan_selection,
     uncovered_moves,
 )
 from orchestrator.merge_test_schedule.state import (
     BoundBreach,
+    LeakRow,
+    MainMove,
     ModeState,
     ScheduleStore,
+    WouldLeakRow,
     advance_cursor,
     cache_guard_flags,
     effective_mode,
     last_green_main_commit,
     left_out_at,
+    read_leaks,
     read_mode_state,
     read_model_fit,
+    read_model_fits,
+    read_newest_moves,
     read_snapshot,
+    read_would_leaks,
+    recent_red_rows,
     record_move,
     record_verdict,
+    record_would_leaks,
+    settle_would_leaks,
     write_model_fit,
 )
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
@@ -794,3 +805,337 @@ class TestModeState:
         for configured in Mode:
             assert effective_mode(configured, untripped) is configured
             assert order.index(effective_mode(configured, tripped)) <= order.index(Mode.LOG)
+
+
+_A1_DDL = """
+CREATE TABLE IF NOT EXISTS file_coverage (
+    path TEXT PRIMARY KEY,
+    covered_commit TEXT NOT NULL,
+    covered_at TEXT NOT NULL,
+    run_key TEXT
+);
+CREATE TABLE IF NOT EXISTS main_move (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    tip_commit TEXT NOT NULL UNIQUE,
+    moved_at TEXT NOT NULL,
+    members INTEGER NOT NULL,
+    run_key TEXT,
+    mode TEXT NOT NULL,
+    enumeration_digest TEXT,
+    excluded_bits TEXT
+);
+CREATE TABLE IF NOT EXISTS rotation_cursor (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS model_fit (
+    fit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fitted_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    source_counts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS would_leak (
+    run_key TEXT NOT NULL,
+    file TEXT NOT NULL,
+    cls TEXT,
+    cursor INTEGER,
+    heat_from_cursor INTEGER,
+    settled INTEGER,
+    joined_to TEXT,
+    PRIMARY KEY (run_key, file)
+);
+CREATE TABLE IF NOT EXISTS leak (
+    episode_id TEXT PRIMARY KEY,
+    file TEXT,
+    leak_class TEXT,
+    cause_sha TEXT,
+    cause_task_id TEXT,
+    detected_by TEXT,
+    move_seq INTEGER,
+    members_exposed INTEGER
+);
+CREATE TABLE IF NOT EXISTS mode_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    tripped_at TEXT,
+    trip_reason TEXT,
+    rearmed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS guard_flag (
+    blob_id TEXT PRIMARY KEY,
+    guard INTEGER NOT NULL
+);
+"""
+
+
+def _leak(run_key, file=F, *, at=NOW, cursor=1, heat=2, requests=('req-1',), tasks=('1',)) -> WouldLeakRow:
+    return WouldLeakRow(
+        run_key=run_key, file=file, cls=FileClass.REST.value, cursor=cursor, heat_from_cursor=heat,
+        settled=False, joined_to=None, observed_at=at, request_ids=frozenset(requests), task_ids=frozenset(tasks),
+    )
+
+
+@pytest.mark.asyncio
+class TestWouldLeaks:
+    async def test_writes_one_unsettled_row_per_file(self, store):
+        await record_would_leaks(store, [_leak('k1', F, cursor=3, heat=5), _leak('k1', G, cursor=3, heat=4)])
+        rows = {row.file: row for row in await read_would_leaks(store)}
+        assert set(rows) == {F, G}
+        assert rows[F] == _leak('k1', F, cursor=3, heat=5)
+        assert (rows[G].cursor, rows[G].heat_from_cursor, rows[G].settled) == (3, 4, False)
+
+    async def test_a_later_red_sharing_a_request_joins_the_earlier(self, store):
+        await record_would_leaks(store, [_leak('k1', at=NOW)])
+        await record_would_leaks(store, [_leak('k2', at=NOW + timedelta(days=3), tasks=('9',))])
+        await record_would_leaks(store, [_leak('k3', at=NOW + timedelta(days=7, seconds=1))])
+        joined = {row.run_key: row.joined_to for row in await read_would_leaks(store)}
+        assert joined == {'k1': None, 'k2': 'k1', 'k3': None}
+
+    async def test_another_file_or_disjoint_members_do_not_join(self, store):
+        await record_would_leaks(store, [_leak('k1', at=NOW)])
+        later = NOW + timedelta(days=1)
+        await record_would_leaks(
+            store, [_leak('k2', G, at=later), _leak('k3', at=later, requests=('req-9',), tasks=('9',))],
+        )
+        assert all(row.joined_to is None for row in await read_would_leaks(store))
+
+    async def test_settle_flips_only_that_run_keys_rows(self, store):
+        await record_would_leaks(store, [_leak('k1', F), _leak('k1', G), _leak('k2', F, requests=('x',), tasks=('x',))])
+        assert await settle_would_leaks(store, 'k1') == 2
+        settled = {(row.run_key, row.file): row.settled for row in await read_would_leaks(store)}
+        assert settled == {('k1', F): True, ('k1', G): True, ('k2', F): False}
+
+    async def test_an_a1_store_gains_the_columns_and_keeps_its_rows(self, store):
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(store.path) as conn:
+            conn.executescript(_A1_DDL)
+            conn.execute(
+                "INSERT INTO would_leak VALUES ('old', ?, 'rest', 1, 2, 0, NULL)", (F,),
+            )
+        conn.close()
+        await record_would_leaks(store, [_leak('new', G)])
+        rows = {row.run_key: row for row in await read_would_leaks(store)}
+        assert set(rows) == {'old', 'new'}
+        assert (rows['old'].file, rows['old'].observed_at, rows['old'].request_ids) == (F, None, frozenset())
+        assert rows['new'] == _leak('new', G)
+
+    async def test_an_absent_store_reads_no_rows_and_is_not_created(self, store):
+        assert await read_would_leaks(store) == ()
+        assert not store.path.exists()
+
+
+@pytest.mark.asyncio
+class TestHeat:
+    @pytest.fixture
+    def tree(self, repo):
+        return tree_for(_tip_above(repo), repo.head())
+
+    async def test_an_unheated_would_leak_hides_later_reds_of_its_file(self, git, store, tree):
+        await record_would_leaks(store, [_leak('k1', F, at=NOW - timedelta(days=3), cursor=0, heat=2)])
+        red_at = NOW - timedelta(days=1)
+        rows = [_red(f'{F}::t', red_at), _red(f'{G}::t', red_at)]
+        states = await _states(store, git, tree, flake_rows=rows)
+        assert states[F].last_red_at is None
+        assert states[G].last_red_at == red_at
+
+    async def test_a_red_before_the_would_leak_still_counts(self, git, store, tree):
+        await record_would_leaks(store, [_leak('k1', F, at=NOW - timedelta(days=1), cursor=0, heat=2)])
+        red_at = NOW - timedelta(days=2)
+        states = await _states(store, git, tree, flake_rows=[_red(f'{F}::t', red_at)])
+        assert states[F].last_red_at == red_at
+
+    async def test_at_the_heat_cursor_the_reds_count_again(self, git, store, tree):
+        await record_would_leaks(store, [_leak('k1', F, at=NOW - timedelta(days=3), cursor=0, heat=2)])
+        assert await advance_cursor(store) == 1
+        assert await advance_cursor(store) == 2
+        red_at = NOW - timedelta(days=1)
+        snapshot = await _ready(store, git, tree, flake_rows=[_red(f'{F}::t', red_at)])
+        assert snapshot.cursor == 2
+        states = {state.path: state for state in snapshot.files}
+        assert states[F].last_red_at == red_at
+
+    async def test_a_store_without_the_columns_heats_nothing(self, git, store, tree):
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(store.path) as conn:
+            conn.executescript(_A1_DDL)
+            conn.execute("INSERT INTO would_leak VALUES ('old', ?, 'rest', 0, 9, 0, NULL)", (F,))
+        conn.close()
+        red_at = NOW - timedelta(days=1)
+        states = await _states(store, git, tree, flake_rows=[_red(f'{F}::t', red_at)])
+        assert states[F].last_red_at == red_at
+
+
+class TestRecentRedRows:
+    def test_no_runs_db_is_no_rows_and_is_never_created(self, tmp_path):
+        assert recent_red_rows(tmp_path, NOW - timedelta(days=28)) == []
+        assert not ledger_db_path(tmp_path).exists()
+
+
+@pytest.mark.asyncio
+class TestReadNewestMoves:
+    """The public reader of main_move rows (task 12428), seeded only through record_move."""
+
+    async def test_rows_come_newest_first_with_every_field(self, repo, git, store):
+        seed = repo.head()
+        tip1 = repo.commit({'README.md': '1\n'})
+        await _move(store, git, tip1, 'k1', moved_from=seed)
+        tip2 = repo.commit({'README.md': '2\n'})
+        selection = _selection(tip2, {F: None, G: RunReason.VALUE})
+        later = NOW + timedelta(hours=1)
+        await record_move(
+            store, git, tip2, members=3, run_key='k2', mode=Mode.OFF, selection=selection, now=later, config=CONFIG,
+        )
+
+        moves = await read_newest_moves(store, 10)
+
+        assert isinstance(moves, tuple)
+        assert [move.tip_commit for move in moves] == [tip2, tip1, seed]
+        assert moves[0] == MainMove(
+            seq=3, tip_commit=tip2, moved_at=later, members=3, run_key='k2', mode=Mode.OFF,
+            enumeration_digest='d', excluded_bits=excluded_bits(selection),
+        )
+        assert moves[1] == MainMove(
+            seq=2, tip_commit=tip1, moved_at=NOW, members=1, run_key='k1', mode=Mode.LOG,
+            enumeration_digest=None, excluded_bits=None,
+        )
+        assert moves[2].run_key is None
+        assert moves[2].members == 1
+        assert all(move.moved_at.tzinfo is not None for move in moves)
+
+    async def test_limit_bounds_the_count(self, repo, git, store):
+        tips = [repo.commit({'README.md': f'{n}\n'}) for n in range(3)]
+        for n, tip in enumerate(tips):
+            await _move(store, git, tip, f'k{n}')
+
+        moves = await read_newest_moves(store, 2)
+
+        assert isinstance(moves, tuple)
+        assert [move.tip_commit for move in moves] == [tips[2], tips[1]]
+
+    async def test_a_store_that_does_not_exist_reads_as_no_moves(self, store):
+        assert await read_newest_moves(store, 5) == ()
+        assert not store.path.exists()
+
+    async def test_an_unreadable_store_is_state_unreadable(self, store):
+        store.path.write_bytes(b'this is not a database ' * 64)
+
+        result = await read_newest_moves(store, 5)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+        assert result.detail
+
+    async def test_a_naive_stored_move_time_is_state_unreadable(self, repo, git, store):
+        await _move(store, git, repo.head(), 'k1')
+        with sqlite3.connect(store.path) as conn:
+            conn.execute('UPDATE main_move SET moved_at = ?', (NOW.replace(tzinfo=None).isoformat(),))
+
+        result = await read_newest_moves(store, 5)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+        assert 'moved_at' in result.detail
+
+    async def test_a_naive_move_time_is_refused_at_construction(self):
+        with pytest.raises(ValueError, match='MainMove.moved_at'):
+            MainMove(
+                seq=1, tip_commit='c' * 40, moved_at=NOW.replace(tzinfo=None), members=1, run_key=None,
+                mode=Mode.LOG, enumeration_digest=None, excluded_bits=None,
+            )
+
+
+@pytest.mark.asyncio
+class TestReadModelFits:
+    """The fits named by id (task 12430), seeded only through write_model_fit."""
+
+    async def test_the_asked_ids_come_back_decoded_as_read_model_fit_decodes(self, store):
+        first = await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        second = await write_model_fit(
+            store, _fit(fit_id=0, fitted_at=NOW + timedelta(days=1), flake_rate={F: 0.5}), source_counts={},
+        )
+        third = await write_model_fit(store, _fit(fit_id=0, fitted_at=NOW + timedelta(days=2)), source_counts={})
+
+        fits = await read_model_fits(store, {first.fit_id, second.fit_id})
+
+        assert fits == {first.fit_id: first, second.fit_id: second}
+        assert await read_model_fit(store) == third
+
+    async def test_an_id_not_stored_is_absent(self, store):
+        stored = await write_model_fit(store, _fit(fit_id=0), source_counts={})
+
+        fits = await read_model_fits(store, {stored.fit_id, stored.fit_id + 100})
+
+        assert fits == {stored.fit_id: stored}
+
+    async def test_no_ids_is_an_empty_mapping(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        assert await read_model_fits(store, set()) == {}
+
+    async def test_a_store_that_does_not_exist_is_empty_and_never_created(self, store):
+        assert await read_model_fits(store, {1, 2}) == {}
+        assert await read_model_fits(store, set()) == {}
+        assert not store.path.exists()
+
+    async def test_a_payload_that_does_not_decode_is_state_unreadable_naming_the_fit(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        with sqlite3.connect(store.path) as conn:
+            bad = conn.execute(
+                "INSERT INTO model_fit (fitted_at, payload, source_counts) VALUES (?, 'not json', '{}')",
+                (NOW.isoformat(),),
+            ).lastrowid
+        assert bad is not None
+
+        result = await read_model_fits(store, {bad})
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+        assert f'model fit {bad}' in result.detail
+
+
+def _insert_leak(store: ScheduleStore, *row) -> None:
+    """Leaf B4 writes the leak table; until then a test inserts its rows by hand."""
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            'INSERT INTO leak (episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
+            'members_exposed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            row,
+        )
+
+
+@pytest.mark.asyncio
+class TestReadLeaks:
+    """The leak table's rows (task 12430); no producer writes them before leaf B4."""
+
+    async def test_rows_come_back_in_write_order_with_every_column(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        _insert_leak(store, 'ep-z', F, 'SCHEDULE', 'c' * 40, '777', 'probe', 4, 2)
+        _insert_leak(store, 'ep-a', G, 'MAIN', None, None, 'lane', None, None)
+
+        leaks = await read_leaks(store)
+
+        assert leaks == (
+            LeakRow(
+                episode_id='ep-z', file=F, leak_class='SCHEDULE', cause_sha='c' * 40, cause_task_id='777',
+                detected_by='probe', move_seq=4, members_exposed=2,
+            ),
+            LeakRow(
+                episode_id='ep-a', file=G, leak_class='MAIN', cause_sha=None, cause_task_id=None,
+                detected_by='lane', move_seq=None, members_exposed=None,
+            ),
+        )
+
+    async def test_a_leak_row_is_frozen(self):
+        row = LeakRow(
+            episode_id='e', file=F, leak_class='SCHEDULE', cause_sha=None, cause_task_id=None, detected_by=None,
+            move_seq=None, members_exposed=None,
+        )
+        field = 'file'
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(row, field, G)
+
+    async def test_an_empty_table_is_no_rows(self, repo, git, store):
+        await _move(store, git, repo.head(), 'k1')
+        assert await read_leaks(store) == ()
+
+    async def test_a_store_that_does_not_exist_is_no_rows_and_never_created(self, store):
+        assert await read_leaks(store) == ()
+        assert not store.path.exists()

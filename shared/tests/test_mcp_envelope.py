@@ -924,3 +924,17 @@ class TestErrorEnvelope:
         assert type(env['error']) is str
         assert type(wire_error_type(exc)) is str
         assert json.loads(json.dumps(env)) == env
+
+    @pytest.mark.defect('review:9195:dc8d145063d2')
+    @pytest.mark.parametrize(
+        'exc',
+        [TimeoutError(), AssertionError(), NotImplementedError(), Declared()],
+        ids=lambda e: type(e).__name__,
+    )
+    def test_a_message_less_exception_renders_its_class_name_so_it_never_reads_as_success(
+        self, exc
+    ):
+        env = error_envelope(exc)
+        assert env['error'] == type(exc).__name__
+        assert env['error_type'] == wire_error_type(exc)
+        assert write_failure_reason(env) is not None

@@ -12,8 +12,10 @@ for a malformed task id, recognised by :func:`is_invalid_task_id`.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Sequence
-from typing import Any, ClassVar
+from pathlib import Path
+from typing import Any, ClassVar, Literal
 
 from shared.cancel_dispositions import CANCEL_REASON_KEY, CancelReasonRefusalCode
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, StampViolation
@@ -27,6 +29,7 @@ from shared.legacy_cancel_reason import LegacyRestampRefusal
 from shared.mcp_envelope import McpErrorType
 from shared.task_deferral import DeferralRefusalCode
 from shared.task_priorities import pinned_storage_refusal
+from shared.task_transitions import ActorClass, TransitionVerdict
 
 TASKMASTER_TOOL_ERROR: str = 'TASKMASTER_TOOL_ERROR'
 TASKMASTER_UNAVAILABLE: str = 'TASKMASTER_UNAVAILABLE'
@@ -67,6 +70,31 @@ class TaskmasterError(Exception):
         self.raw = raw
 
 
+StatusCensusCause = Literal['store_absent', 'read_failed']
+
+
+class StatusCensusUnavailable(TaskmasterError):
+    """Raised by ``sqlite_task_backend.py::SqliteTaskBackend.get_statuses_fresh`` when it has no census.
+
+    ``store_absent``: the project's tasks.db does not exist (the census never
+    creates one). ``read_failed``: opening or reading the store raised; the
+    underlying error is on ``__cause__``. A caller skips the census for this
+    read and must never treat the failure as an empty census.
+    """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.STATUS_CENSUS_UNAVAILABLE
+
+    def __init__(self, project_root: str, db_path: Path, cause: StatusCensusCause) -> None:
+        self.project_root = project_root
+        self.db_path = db_path
+        self.cause: StatusCensusCause = cause
+        super().__init__(
+            'STATUS_CENSUS_UNAVAILABLE',
+            f'status census unavailable for project_root={project_root!r} '
+            f'(db_path={str(db_path)!r}): {cause}',
+        )
+
+
 def is_invalid_task_id(exc: BaseException) -> bool:
     """Return True when *exc* rejects a malformed task id (code ``INVALID_TASK_ID``)."""
     return isinstance(exc, TaskmasterError) and exc.code == INVALID_TASK_ID
@@ -82,11 +110,14 @@ class DuplicateCandidateKeyError(TaskmasterError):
     explicitly and return a ``'combined'``-style result pointing at
     ``existing_id``.
 
+    The SQLite backend raises it only after reading a survivor
+    (``sqlite_task_backend.py::_raise_if_candidate_key_survivor``); any other
+    ``sqlite3.IntegrityError``, a survivorless UNIQUE violation included,
+    propagates unchanged.
+
     Attributes:
-        existing_id: The surviving row's task id (``int``), or ``None`` if
-            the post-collision lookup somehow found no matching row.
-        existing_status: The surviving row's current status, or ``None``
-            under the same fallback condition.
+        existing_id: The surviving row's task id (``int``).
+        existing_status: The surviving row's current status.
         tag: The tag the collision occurred under.
         candidate_key: The colliding ``candidate_key`` value.
     """
@@ -239,6 +270,75 @@ def done_provenance_via_update_task_error(task_id: str) -> dict[str, Any]:
         'task_id': task_id,
         'hint': _DONE_PROVENANCE_HINT,
     }
+
+
+class IllegalTransitionError(TaskmasterError):
+    """Raised by a backend status writer when the transition verdict refuses the write.
+
+    The one enforcement point is
+    ``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify``,
+    which applies ``shared/src/shared/task_transitions.py::transition_verdict``
+    inside the write unit, so a refusal rolls back and writes nothing. Only
+    the two refusing verdicts can be raised. :meth:`to_error_dict` is the
+    historical wire dict: ``error`` is the verdict's token,
+    ``terminal_exit_rejected`` or ``illegal_transition``, and only the latter
+    carries ``actor``. Callers such as the orchestrator scheduler branch on
+    ``error`` and ``from_status``, so the dict carries no ``error_type`` key.
+    """
+
+    error_type: ClassVar[McpErrorType] = McpErrorType.ILLEGAL_TRANSITION
+
+    def __init__(
+        self,
+        task_id: str,
+        from_status: str,
+        to_status: str,
+        actor: ActorClass,
+        verdict: TransitionVerdict,
+    ) -> None:
+        if not verdict.refuses:
+            raise ValueError(
+                f'IllegalTransitionError needs a refusing verdict, got {verdict.value!r}'
+            )
+        # str() so a TaskStatus member renders as its value in the hint.
+        self.task_id = str(task_id)
+        self.from_status = str(from_status)
+        self.to_status = str(to_status)
+        self.actor = actor
+        self.verdict = verdict
+        super().__init__(TASKMASTER_TOOL_ERROR, self._hint())
+
+    def _hint(self) -> str:
+        if self.verdict is TransitionVerdict.TERMINAL_EXIT_WITHOUT_REOPEN:
+            return (
+                f'Cannot transition task from {self.from_status!r} to {self.to_status!r} '
+                'without reopen_reason. Terminal statuses (done, cancelled) are '
+                'server-side frozen; pass reopen_reason="<short explanation>" to '
+                "override — e.g. 'un-defer script', 'manual re-scope', "
+                "'reconciliation: re-implementation required'. The reason is "
+                'persisted as task metadata for audit.'
+            )
+        return (
+            f'Transition from {self.from_status!r} to {self.to_status!r} is not permitted '
+            f'for actor {str(self.actor)!r} (task-status-authority Table A). This is '
+            'enforced because task_status.enforce_transitions=True; during the '
+            'phased log-mode rollout the same verdict only logs a warning and '
+            'proceeds. If this transition should be legal, the shared Table A '
+            '(shared/src/shared/task_transitions.py) needs updating, not this gate.'
+        )
+
+    def to_error_dict(self) -> dict[str, Any]:
+        error: dict[str, Any] = {
+            'success': False,
+            'error': self.verdict.value,
+            'task_id': self.task_id,
+            'from_status': self.from_status,
+            'to_status': self.to_status,
+        }
+        if self.verdict is TransitionVerdict.ILLEGAL_EDGE:
+            error['actor'] = str(self.actor)
+        error['hint'] = self.message
+        return error
 
 
 class StatusWriteAuthorityError(TaskmasterError):
@@ -640,8 +740,28 @@ class MetadataNotAnObjectError(TaskmasterError):
             f'{_METADATA_NOT_AN_OBJECT_HINT}',
         )
 
+    @classmethod
+    def for_payload(cls, payload: object, task_id: str | None) -> MetadataNotAnObjectError:
+        """The refusal of *payload*: ``received`` is ``'invalid_json'`` for text that does not parse, else its JSON type."""
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except ValueError:
+                return cls(task_id, 'invalid_json')
+        return cls(task_id, _JSON_TYPE_NAMES.get(type(payload), 'invalid_json'))
+
     def to_error_dict(self) -> dict[str, Any]:
         return metadata_not_an_object_error(self.task_id, self.received)
+
+
+_JSON_TYPE_NAMES: dict[type, str] = {
+    list: 'array',
+    str: 'string',
+    bool: 'boolean',
+    int: 'number',
+    float: 'number',
+    type(None): 'null',
+}
 
 
 class MetadataTooDeepError(TaskmasterError):
@@ -650,9 +770,9 @@ class MetadataTooDeepError(TaskmasterError):
     The write is refused and nothing is written: the stored metadata,
     ``done_provenance`` included, is left unchanged. Keeps the
     ``TASKMASTER_TOOL_ERROR`` code. Like :class:`AppendUnsupportedFieldError`
-    it has no ``to_error_dict()`` and reaches callers raw through
-    ``server/tool_errors.py::mcp_tool_errors``, which reports its declared
-    code, ``McpErrorType.METADATA_TOO_DEEP``.
+    it has no ``to_error_dict()``: ``TaskInterceptor.update_task`` returns it
+    as ``shared.mcp_envelope.error_envelope``, its declared code
+    ``McpErrorType.METADATA_TOO_DEEP``.
 
     Attributes:
         task_id: The task the rejected write targeted (``None`` if not supplied).
@@ -669,26 +789,19 @@ class MetadataTooDeepError(TaskmasterError):
             'to merge recursively (beyond the interpreter recursion limit). '
             'Nothing was written; the stored metadata, done_provenance included, '
             'is unchanged. Flatten the payload, or pass metadata_mode=\'merge\' '
-            '(without append=True) to overwrite each supplied top-level key '
+            'to overwrite each supplied top-level key '
             'wholesale.',
         )
 
 
 class AppendUnsupportedFieldError(TaskmasterError):
-    """Raised when ``update_task`` combines ``append=True`` with a REPLACE-ONLY column.
+    """Raised when ``update_task`` combines ``text_mode='append'`` with a REPLACE-ONLY column.
 
-    ``title``, ``description`` and ``priority`` can only ever be REPLACED —
-    ``append`` has never governed them; it governs only the ``details`` /
-    ``prompt`` concatenation and the metadata merge mode. Before task 4039
-    the pair was accepted silently and the incoming text OVERWROTE the
-    column, destroying multi-KB authored prose with no error and no warning.
-
-    This mirrors the loud-over-silent guards
-    ``sqlite_task_backend.py::_resolve_metadata_mode`` already applies to the
-    two destructive metadata flag combinations (the task-2180 metadata-wipe
-    and the task-3581 nested-metadata clobber) — same method, same shape of
-    destructive combination, same principle — for the text columns that
-    cannot append at all.
+    ``title``, ``description`` and ``priority`` can only ever be REPLACED;
+    ``text_mode`` governs only the ``details`` / ``prompt`` concatenation.
+    Before task 4039 the pair was accepted silently and the incoming text
+    OVERWROTE the column, destroying multi-KB authored prose with no error
+    and no warning.
 
     Keeps ``code='TASKMASTER_TOOL_ERROR'`` so every existing ``except
     TaskmasterError`` site and ``err.code == 'TASKMASTER_TOOL_ERROR'`` branch
@@ -697,12 +810,12 @@ class AppendUnsupportedFieldError(TaskmasterError):
     discrimination and so the MCP boundary reports its declared
     ``error_type`` code, ``McpErrorType.APPEND_UNSUPPORTED_FIELD``. Deliberately has no
     ``to_error_dict()`` — unlike the two write-authority errors above it has
-    no historical ``success: False`` wire shape to reproduce, and it reaches
-    callers by propagating raw to ``server/tool_errors.py::mcp_tool_errors``.
+    no historical ``success: False`` wire shape to reproduce, so
+    ``TaskInterceptor.update_task`` returns it as ``shared.mcp_envelope.error_envelope``.
 
     Attributes:
         fields: The offending replace-only field name(s), in
-            ``sqlite_task_backend.py::_REPLACE_ONLY_FIELDS`` order.
+            ``shared/src/shared/task_metadata_wire.py::REPLACE_ONLY_FIELDS`` order.
         task_id: The task the rejected write targeted (``None`` if not supplied).
     """
 
@@ -715,18 +828,17 @@ class AppendUnsupportedFieldError(TaskmasterError):
         plural = 's' if len(fields) > 1 else ''
         super().__init__(
             'TASKMASTER_TOOL_ERROR',
-            f'Refusing an append=True write to {named}: append has NEVER applied '
-            f'to the {named} column{plural} and never will — these columns are '
-            'REPLACE-ONLY, so this write would OVERWRITE the current value, not '
-            'concatenate onto it. Accepting it silently destroyed authored prose '
-            'in four recorded live repros, including reify task 6586 and reify '
-            'task 5791, the latter wiping ~17KB of a human-ratified decomposition '
-            'record that existed nowhere else. To EXTEND the field, read-modify-'
-            'write: call get_task to read the current text, concatenate locally, '
-            f'then resend the COMPLETE new {named} with append omitted. To '
-            'REPLACE it deliberately, drop append (or pass append=False) to '
-            'confirm the overwrite. If the append=True was meant for details/'
-            'prompt/metadata, split it into a separate update_task call.',
+            f"Refusing a text_mode='append' write to {named}: text_mode='append' "
+            f'applies only to details/prompt; the {named} column{plural} '
+            f"{'are' if plural else 'is'} REPLACE-ONLY, so this write would "
+            'OVERWRITE the current value, not concatenate onto it. Accepting it '
+            'silently destroyed authored prose in four recorded live repros, '
+            'including reify task 6586 and reify task 5791, the latter wiping '
+            '~17KB of a human-ratified decomposition record that existed nowhere '
+            'else. To EXTEND the field, read-modify-write: call get_task to read '
+            'the current text, concatenate locally, then resend the COMPLETE new '
+            f"{named} with text_mode left at 'replace'. If the append was meant "
+            'for details/prompt, send it in a separate update_task call.',
         )
 
 
@@ -742,9 +854,11 @@ class NoFieldsToUpdateError(TaskmasterError):
     (``update_task``, ``stamp_audit_metadata``), so callers branch on one type.
 
     Keeps ``code='TASKMASTER_TOOL_ERROR'`` and, like
-    :class:`AppendUnsupportedFieldError`, has no ``to_error_dict()``: it
-    reaches callers by propagating raw to ``server/tool_errors.py::mcp_tool_errors``,
-    which reports its declared code, ``McpErrorType.NO_FIELDS_TO_UPDATE``.
+    :class:`AppendUnsupportedFieldError`, has no ``to_error_dict()``:
+    ``TaskInterceptor.update_task`` returns it as
+    ``shared.mcp_envelope.error_envelope``, and from ``stamp_audit_metadata`` it
+    propagates to ``server/tool_errors.py::mcp_tool_errors``, which answers the
+    same keys, its declared code ``McpErrorType.NO_FIELDS_TO_UPDATE``.
 
     Attributes:
         operation: The writer that refused the call, e.g. ``'update_task'``.
@@ -789,6 +903,7 @@ __all__ = [
     'LeakedEnvelopeMarkupError',
     'TaskmasterError',
     'TaskNotFoundError',
+    'IllegalTransitionError',
     'StatusWriteAuthorityError',
     'DoneProvenanceWriteAuthorityError',
     'DefectRecordsWriteAuthorityError',

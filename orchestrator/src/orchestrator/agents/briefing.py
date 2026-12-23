@@ -364,11 +364,11 @@ _DELIVERED_CHECK_FIELDS_BY_KIND = {
     'script': ('script', 'args', 'timeout_secs'),
 }
 """Descriptor fields to render per ``kind``, mirroring
-``shared.capability_manifest.DeliveredCheckMeta``'s mutually exclusive
+``shared.delivered_check.DeliveredCheckMeta``'s mutually exclusive
 grep/script slices. Single source for BOTH the recognised-kind bullet and the
 unrecognised-kind fallback (which renders whichever of the union is present),
 so the two paths cannot drift. ``test_briefing.py`` pins the union against the
-live model's ``model_fields``, so a field added to ``_CheckFieldsBase`` and not
+live model's ``model_fields``, so a field added to ``CheckFieldsBase`` and not
 added here fails there rather than vanishing silently from every prompt.
 ``premise`` is the one cross-kind field, rendered by :func:`_delivered_check_premise`.
 """
@@ -387,7 +387,7 @@ def _format_delivered_checks(declared: DeclaredChecks) -> str:
     omit the whole section on the common path (most tasks declare no capability).
 
     One bullet per descriptor, field-labelled so the rendered text names every
-    field of :class:`shared.capability_manifest.DeliveredCheckMeta` — a field
+    field of :class:`shared.delivered_check.DeliveredCheckMeta` — a field
     added to that model must not vanish silently from the prompt, which
     ``test_briefing.py::TestFormatDeliveredChecks`` pins against the live
     schema. Output is capped at ``DELIVERED_CHECK_BULLET_LIMIT`` with a visible

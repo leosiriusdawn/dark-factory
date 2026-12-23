@@ -16,8 +16,11 @@ import pytest
 from polarity_fixture_repo import commit_all, init_git_repo, run_git
 
 from shared.capability_manifest import (
+    MD_TWIN_SUFFIX,
     SIDECAR_SUFFIX,
     ManifestDiscoveryUnavailable,
+    md_twin_path,
+    prd_key_for_sidecar,
     sidecar_for,
     sidecar_path,
     tracked_sidecar_paths,
@@ -70,6 +73,61 @@ class TestSidecarFor:
     def test_the_suffix_is_public_and_is_the_one_sidecar_path_appends(self):
         assert SIDECAR_SUFFIX == '.capability-manifest.yaml'
         assert sidecar_path('plans/x-prd.md').endswith(SIDECAR_SUFFIX)
+
+
+class TestPrdFamilyPathRule:
+    """The inverse of :func:`sidecar_path`, and the ``.md`` twin derived by the same stem rule."""
+
+    @pytest.mark.parametrize('prd_key', ['plans/x-prd.md', 'docs/prds/v0_6/y.md', 'plans/x.prd.md'])
+    def test_the_inverse_recovers_the_prd_key(self, prd_key):
+        assert prd_key_for_sidecar(sidecar_path(prd_key)) == prd_key
+
+    @pytest.mark.parametrize(
+        'sidecar',
+        [
+            'plans/x-prd.capability-manifest.yaml',
+            'docs/prds/y.capability-manifest.yaml',
+            'plans/x.prd.capability-manifest.yaml',
+        ],
+    )
+    def test_the_rule_recovers_the_sidecar(self, sidecar):
+        prd_key = prd_key_for_sidecar(sidecar)
+        assert prd_key is not None
+        assert sidecar_path(prd_key) == sidecar
+
+    def test_the_inverse_names_the_md_prd_key(self):
+        assert prd_key_for_sidecar('plans/x-prd.capability-manifest.yaml') == 'plans/x-prd.md'
+
+    @pytest.mark.parametrize(
+        'path',
+        [
+            pytest.param('plans/x-prd.md', id='prd'),
+            pytest.param('plans/x-prd.capability-manifest.md', id='md-twin'),
+            pytest.param('plans/x.capability-manifest.yml', id='yml'),
+            pytest.param('', id='empty'),
+        ],
+    )
+    def test_the_inverse_is_none_for_a_non_sidecar(self, path):
+        assert prd_key_for_sidecar(path) is None
+
+    def test_the_stem_rule_strips_only_a_final_md(self):
+        # A regex '\.md$' also matches before a trailing newline.
+        prd_key = 'plans/x-prd.md\n'
+        assert sidecar_path(prd_key) == prd_key + SIDECAR_SUFFIX
+        assert md_twin_path(prd_key) == prd_key + MD_TWIN_SUFFIX
+
+    def test_the_twin_suffix_is_public_and_is_the_one_md_twin_path_appends(self):
+        assert MD_TWIN_SUFFIX == '.capability-manifest.md'
+        assert md_twin_path('plans/x-prd.md') == 'plans/x-prd.capability-manifest.md'
+
+    @pytest.mark.parametrize(
+        'prd_key',
+        ['plans/x-prd.md', 'docs/prds/v0_6/y.md', 'plans/x.prd.md', 'plans/x-prd', 'docs/prds/v1.2'],
+    )
+    def test_the_twin_and_the_sidecar_share_one_stem(self, prd_key):
+        assert md_twin_path(prd_key).removesuffix(MD_TWIN_SUFFIX) == sidecar_path(prd_key).removesuffix(
+            SIDECAR_SUFFIX
+        )
 
 
 _TWO_TRACKED_SIDECARS = {

@@ -25,8 +25,8 @@ from pathlib import Path
 import pytest
 from legibility import check_transcript_persistence as mod
 from legibility.config import load_config
-
-from orchestrator import session_reaper, session_records
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
 SCRIPT = Path(__file__).parent.parent / "legibility" / "check_transcript_persistence.py"
 

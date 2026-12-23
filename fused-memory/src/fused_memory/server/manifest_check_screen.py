@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from pydantic import ValidationError
-from shared.capability_manifest import DeliveredCheckMeta
+from shared.delivered_check import DeliveredCheckMeta
 from shared.delivered_check_polarity import GATE_REF, CheckFinding, lint_delivered_checks
 
 logger = logging.getLogger(__name__)

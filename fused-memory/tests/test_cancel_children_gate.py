@@ -45,6 +45,7 @@ from shared.cancel_dispositions import (
     parse_entries,
 )
 from shared.task_metadata import parse_metadata
+from shared.task_transitions import ActorClass
 
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import FusedMemoryConfig
@@ -557,7 +558,7 @@ async def test_a_refusal_is_not_recorded_for_idempotent_replay(build_stack: Stac
 
     refused = await _cancel(stack, family.parent, client_op_id='op-refused-once')
     for child in (family.spawned, family.dependent):
-        await stack.backend.set_task_status(child, 'done', stack.root)
+        await stack.backend.set_task_status(child, 'done', stack.root, actor=ActorClass.HUMAN)
     retried = await _cancel(stack, family.parent, client_op_id='op-refused-once')
 
     assert refused['error'] == 'cancel_children_undispositioned'
@@ -1073,7 +1074,7 @@ async def _late_family(stack: Stack) -> LateFamily:
         superseder=await stack.seed('pending', 'S'),
         unrelated=await stack.seed('pending', 'X'),
     )
-    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root, actor=ActorClass.HUMAN)
     return family
 
 

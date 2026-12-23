@@ -2,7 +2,7 @@
 capability-delivered-checks PRD: plans/capability-delivered-checks-prd.md).
 
 Evaluates a single ``metadata.delivered_checks`` entry (PRD §Contract;
-schema defined by ``shared.capability_manifest.DeliveredCheckMeta``, task
+schema defined by ``shared.delivered_check.DeliveredCheckMeta``, task
 alpha) and returns a :class:`DeliveredCheckResult`. Three kinds:
 
 - ``grep`` — file CONTENTS, evaluated against the COMMITTED tree at *ref*
@@ -42,8 +42,9 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from pydantic import ValidationError
-from shared.capability_manifest import CHECK_SUBJECT_FIELD, DeliveredCheckMeta
+from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.declared_checks import declared_checks
+from shared.delivered_check import DeliveredCheckMeta
 from shared.delivered_check_polarity import (
     GATE_REF,
     CheckOutcome,
@@ -140,7 +141,7 @@ async def run_delivered_check(
 
     *check* is a raw ``metadata.delivered_checks`` entry dict (as stored on
     a task record) — defensively re-validated here via
-    :class:`shared.capability_manifest.DeliveredCheckMeta` so a malformed
+    :class:`shared.delivered_check.DeliveredCheckMeta` so a malformed
     entry degrades to :attr:`DeliveredCheckResult.ERRORED` rather than
     raising. *ref* is consulted by the ``grep`` and ``path`` kinds, which
     both read the committed tree (the ``script`` kind always runs against

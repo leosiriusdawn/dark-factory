@@ -246,6 +246,10 @@ function unreadWireDatum(reason) {
   return wireDatum(null, { as_of: null, state: 'unknown', reason });
 }
 
+// The family mergeQueueBlock serves an outcome label its outcomeFamilies leaves
+// out: a member family, so a test that names no family draws no retired mark.
+export const OUTCOME_FAMILY_DEFAULT = 'terminal_success';
+
 // One MERGE_QUEUE[project] block, as data/redux_api.py::shape_merge_queue
 // serves it: a measured, empty queue whose depth series holds `buckets` labels
 // ending at WIRE_AS_OF, `bucketMinutes` apart (hourly when null), every count
@@ -253,20 +257,23 @@ function unreadWireDatum(reason) {
 // no trailing window): `rates` per point at labels spaced like the depth's, or,
 // when null, 1/day at each depth label, and serves `meanPerDay` as the window mean
 // the server counted over the whole window. `outcomes` counts the window's untimed
-// attempts by outcome. With `unread`, the project's runs.db could not be read,
+// attempts by outcome; `outcomeFamilies` names a label's served family
+// (outcome_colors.py::family_of's value, or 'retired' for a code no OutcomeKind
+// member names), and a label it leaves out is served OUTCOME_FAMILY_DEFAULT.
+// With `unread`, the project's runs.db could not be read,
 // so its depth, landing rate and attempts are unknown. With `noRunsDb`, the
 // project has no runs.db file at all: it is served runs_db_present false, its
 // depth, landing rate and attempts unknown saying so. `chains` is the window's
 // deep-chain telemetry as redux_api.py::_shape_chains serves it; when null, a
 // measured window with no deep chains (noDeepChains()). With `unread` or
 // `noRunsDb` it is unknown, as the depth is. `active`, `recent` and `metrics`
-// are served as given. `verifyingNow` is the live probe's verifying_now wire
+// are served as given, and so are `trainEvents` (mergeTrainEvent rows). `verifyingNow` is the live probe's verifying_now wire
 // Datum (verifyingNowValue below); the block carries the key ONLY when it is
 // given, so a test that has no reason to name the live reading leaves it out.
 export function mergeQueueBlock({
   bucketMinutes = null, buckets = 3, trailingMinutes = 1440, rates = null, meanPerDay = 1, outcomes = {},
-  unread = false, noRunsDb = false, active = [], recent = [], metrics = {}, chains = null,
-  verifyingNow = undefined,
+  outcomeFamilies = {}, unread = false, noRunsDb = false, active = [], recent = [], metrics = {}, chains = null,
+  verifyingNow = undefined, trainEvents = [],
 } = {}) {
   const labels = sampleLabels(buckets, bucketMinutes ?? 60);
   const rateLabels = rates ? sampleLabels(rates.length, bucketMinutes ?? 60) : labels;
@@ -290,7 +297,10 @@ export function mergeQueueBlock({
     attempts: unread
       ? unreadWireDatum(unreadReason)
       : wireDatum({
-        outcomes: { labels: outcomeLabels, values: outcomeValues, colors: outcomeLabels.map(() => '#888888') },
+        outcomes: {
+          labels: outcomeLabels, values: outcomeValues, colors: outcomeLabels.map(() => '#888888'),
+          families: outcomeLabels.map(label => outcomeFamilies[label] ?? OUTCOME_FAMILY_DEFAULT),
+        },
         latency: { p50: null, p95: null, p99: null, mean_ms: null, with_duration: 0, without_duration: attempts },
       }),
     recent,
@@ -301,7 +311,7 @@ export function mergeQueueBlock({
     runs_db_present: !noRunsDb,
     active_spark: { labels: [], values: [] },
     halt: { offline: true },
-    train_events: [],
+    train_events: trainEvents,
     train_throughput: wireDatum({}),
     chains: unread ? unreadWireDatum(unreadReason) : wireDatum(chains ?? noDeepChains()),
     metrics,
@@ -342,6 +352,17 @@ export function verifyingNowValue({ verifies = [], held = [] } = {}) {
 // One MERGE_QUEUE[project].active row: data/merge_queue.py::_normalize_entry plus redux_api.py::shape_merge_queue's title Datum.
 export function mergeActiveRow({ taskId = '1', state = 'queued' } = {}) {
   return { task_id: taskId, branch: `task/${taskId}`, state, age_secs: 60, position: 1, waiter_alive: true, title: wireDatum(`task ${taskId}`) };
+}
+
+// One MERGE_QUEUE[project].train_events row, the keys data/merge_queue.py::recent_train_events
+// serves: `badge` a merge_queue.py::TrainEventBadge value, `detail` merge_queue.py::train_event_detail's text.
+export function mergeTrainEvent({
+  eventType = 'train_started', badge = 'info', detail = '—', taskId = '1', trainId = 'train-1',
+} = {}) {
+  return {
+    task_id: taskId, run_id: `run-${taskId}`, event_type: eventType, timestamp: WIRE_AS_OF,
+    data: { train_id: trainId }, badge, detail,
+  };
 }
 
 // One MERGE_QUEUE[project].recent row: data/merge_queue.py::recent_merges plus redux_api.py::shape_merge_queue's title Datum.

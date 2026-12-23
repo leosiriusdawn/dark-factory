@@ -15,6 +15,8 @@ import module_budget_family
 import pytest
 import verify_budget_census
 import verify_budget_census_records
+import verify_budget_policy
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_budget_census_fixture import (
     FULL_SUITE,
     command_entry,
@@ -24,6 +26,7 @@ from verify_budget_census_fixture import (
     write_module_yaml,
     write_worktree_record,
 )
+from verify_budget_policy import census_budget_floor, gate_floor_rule
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -125,6 +128,20 @@ class TestTheCliContract:
         )
 
         assert json.loads(out)['overall']['durations']['max'] == 3300.0
+
+    def test_an_hours_window_is_accepted(self, tmp_path, capsys):
+        """The shared `<N>h | <N>d | <iso>..<iso>` grammar of scripts/_report_stats.py."""
+        write_corpus(tmp_path, command_entry(duration_secs=3300.0))
+
+        rc, out, _err = run_main(
+            capsys, '--root', str(tmp_path), '--module', 'orchestrator',
+            '--window', '6h', '--json',
+        )
+
+        assert rc == 0
+        lo, hi = json.loads(out)['window']
+        assert hi.startswith('2026-09-14T12:00:00')
+        assert lo.startswith('2026-09-14T06:00:00')
 
     def test_the_role_filter_reaches_the_selector(self, tmp_path, capsys):
         write_corpus(tmp_path, command_entry(duration_secs=3300.0))
@@ -408,13 +425,6 @@ class TestTheReportCarriesItsOwnProvenance:
         assert 'unstamped' in report['by_load_band']
 
 
-# An unmistakable stand-in for the family's answer, used by the delegation
-# guards below. Deliberately BELOW `REFUSAL_CEILING` (7200) so the section under
-# test stays in its ordinary arm and the guards do not accidentally assert the
-# escalation branch, and deliberately not a value `census_budget_floor` would
-# ever return for the fixtures here (those derive 5700-7500), so agreement with
-# it cannot be a coincidence.
-_SENTINEL_FLOOR = 4242
 
 
 class TestTheCensusAndTheGuardShareOneDerivation:
@@ -440,9 +450,7 @@ class TestTheCensusAndTheGuardShareOneDerivation:
         )
         return json.loads(out)
 
-    def test_the_printed_floor_equals_the_familys_expression(self, tmp_path, capsys):
-        from module_budget_family import census_budget_floor
-
+    def test_the_printed_floor_equals_the_policys_expression(self, tmp_path, capsys):
         report = self._report(tmp_path, capsys, command_entry(duration_secs=4626.166946739017))
 
         assert report['budget_check']['derived_floor'] == census_budget_floor(
@@ -453,8 +461,6 @@ class TestTheCensusAndTheGuardShareOneDerivation:
     def test_it_agrees_at_every_measured_figure(self, tmp_path, capsys, worst):
         """Agreement at one value could be coincidence; at the three that
         matter it is the shared expression."""
-        from module_budget_family import census_budget_floor
-
         report = self._report(tmp_path, capsys, command_entry(duration_secs=worst))
 
         assert report['budget_check']['derived_floor'] == census_budget_floor(worst)
@@ -468,7 +474,7 @@ class TestTheCensusAndTheGuardShareOneDerivation:
         """
         check = self._report(tmp_path, capsys, command_entry(duration_secs=4626.0))['budget_check']
         feeds = check['feeds']
-        resolver = 'scripts/verify_budget_census.py::gate_floor_rule'
+        resolver = 'scripts/verify_budget_policy.py::RULED_CENSUS_HOME'
 
         assert check['rule'] == 'd17_census'
         assert (REPO_ROOT / feeds['path']).resolve() == Path(
@@ -491,7 +497,7 @@ class TestTheCensusAndTheGuardShareOneDerivation:
         report = self._report(tmp_path, capsys, command_entry(duration_secs=4991.13326132996))
 
         check = report['budget_check']
-        assert check['refusal_ceiling'] == 7200
+        assert check['refusal_ceiling'] == verify_budget_policy.CENSUS_FLOOR_REFUSAL_CEILING
         assert check['exceeds_refusal_ceiling'] is True
         assert 'escalate' in check['note'].lower()
 
@@ -517,89 +523,18 @@ class TestTheCensusAndTheGuardShareOneDerivation:
         assert '7000' in out
         assert "RULED_BUDGET_CENSUS['orchestrator']" in out
 
-    def test_the_floor_is_whatever_the_family_returns(
-        self, tmp_path, capsys, monkeypatch,
-    ):
-        """Delegation asserted by BEHAVIOUR: patch the family, and the report
-        follows it anywhere.
-
-        The import is the mechanism, so its absence is the failure mode — but
-        the absence is only observable by running the thing. `gate_floor_rule`
-        imports `module_budget_family` at CALL time and reads
-        `census_budget_floor` off the module object, so this patch is seen. A
-        census that re-spelled the multiple for itself — `1.5 * worst`,
-        `worst * 1.5`, `3 * worst / 2`, `Fraction(3, 2) * worst`, any of them —
-        would keep returning the real floor here and go red, which no
-        source-text pattern over this file reliably distinguishes.
-        """
-        import module_budget_family
-
-        monkeypatch.setattr(
-            module_budget_family,
-            'census_budget_floor',
-            lambda _worst: _SENTINEL_FLOOR,
-        )
-
-        report = self._report(tmp_path, capsys, command_entry(duration_secs=4626.166946739017))
-
-        assert report['budget_check']['derived_floor'] == _SENTINEL_FLOOR
-
-    def test_the_text_rendering_follows_the_family_too(
-        self, tmp_path, capsys, monkeypatch,
-    ):
+    def test_the_text_rendering_prints_the_policys_floor(self, tmp_path, capsys):
         """`format_report` is a second consumer of the same key, and the
-        operator-facing one — the floor an operator copies out of the text
-        report has to be the family's number, not a second opinion."""
-        import module_budget_family
-
-        monkeypatch.setattr(
-            module_budget_family,
-            'census_budget_floor',
-            lambda _worst: _SENTINEL_FLOOR,
-        )
-        write_corpus(tmp_path, command_entry(duration_secs=4626.166946739017))
+        operator-facing one: the floor an operator copies out of the text
+        report has to be the policy's number, not a second opinion."""
+        worst = 4626.166946739017
+        write_corpus(tmp_path, command_entry(duration_secs=worst))
 
         _rc, out, _err = run_main(
             capsys, '--root', str(tmp_path), '--module', 'orchestrator',
         )
 
-        assert str(_SENTINEL_FLOOR) in out
-
-    def test_an_unreachable_family_derives_nothing_rather_than_guessing(
-        self, tmp_path, capsys, monkeypatch,
-    ):
-        """The `except ImportError` arm: no floor, and a note that says so.
-
-        A locally-recomputed fallback is the one thing that arm must not do,
-        so the ABSENCE of a number is the contract — a census run from a
-        partial checkout must report that it cannot derive the floor rather
-        than print one the gate never agreed to.
-
-        Evicting the module from `sys.modules` is not enough on its own:
-        `tests/scripts` sits on `sys.path` (conftest puts it there) and
-        `_import_from_family_dir` re-inserts `_FAMILY_DIR` itself, so both have to
-        go for the import to actually fail.
-        """
-        import sys
-
-        import verify_budget_census as mod
-
-        no_family = tmp_path / 'no-family'
-        no_family.mkdir()
-        monkeypatch.setattr(mod, '_FAMILY_DIR', no_family)
-        monkeypatch.setattr(sys, 'path', [
-            entry for entry in sys.path
-            if not (Path(entry or '.') / 'module_budget_family.py').exists()
-        ])
-        monkeypatch.delitem(sys.modules, 'module_budget_family', raising=False)
-
-        check = self._report(
-            tmp_path, capsys, command_entry(duration_secs=4626.166946739017),
-        )['budget_check']
-
-        assert check['derived_floor'] is None
-        assert 'unavailable' in check['note'].lower()
-        assert check['exceeds_refusal_ceiling'] is False
+        assert str(gate_floor_rule('orchestrator').derive(worst)) in _budget_section(out)
 
 
 class TestTheFloorSectionFollowsTheRuleTheGateApplies:
@@ -625,7 +560,7 @@ class TestTheFloorSectionFollowsTheRuleTheGateApplies:
         check = self._check(tmp_path, capsys, 'fused-memory')
 
         assert check['rule'] == 'min_budget'
-        assert check['derived_floor'] == module_budget_family.min_budget(worst)
+        assert check['derived_floor'] == verify_budget_policy.min_budget(worst)
         assert check['refusal_ceiling'] is None
         assert check['exceeds_refusal_ceiling'] is False
         assert check['provenance'] == 'fused-memory/orchestrator.yaml'
@@ -658,17 +593,6 @@ class TestTheFloorSectionFollowsTheRuleTheGateApplies:
             'D17', '1.5x', 'refusal ceiling', 'RULED_BUDGET_CENSUS', 'ORCHESTRATOR_BUDGET_CENSUS',
         ):
             assert absent not in section, section
-
-    def test_the_min_budget_floor_is_whatever_the_family_returns(
-        self, tmp_path, capsys, monkeypatch,
-    ):
-        monkeypatch.setattr(module_budget_family, 'min_budget', lambda _worst: 4343)
-        write_corpus(
-            tmp_path, command_entry(duration_secs=1695.0841336008161), prefix='fused-memory',
-        )
-
-        assert self._check(tmp_path, capsys, 'fused-memory')['derived_floor'] == 4343
-        assert '4343' in self._section(tmp_path, capsys, 'fused-memory')
 
     def test_a_degenerate_floor_of_zero_prints_as_zero(self, tmp_path, capsys):
         """min_budget legitimately returns 0 for a suite under ~50s."""
@@ -707,8 +631,8 @@ class TestTheFloorSectionFollowsTheRuleTheGateApplies:
         check = report['budget_check']
         feeds = check['feeds']
         assert check['rule'] == 'min_budget'
-        assert check['derived_floor'] == module_budget_family.min_budget(worst)
-        assert check['derived_floor'] != module_budget_family.census_budget_floor(worst)
+        assert check['derived_floor'] == verify_budget_policy.min_budget(worst)
+        assert check['derived_floor'] != verify_budget_policy.census_budget_floor(worst)
         assert check['refusal_ceiling'] is None
         publisher = module_budget_family.published_pairs()[module]
         assert (REPO_ROOT / feeds['path']).resolve() == publisher.path.resolve()
@@ -716,20 +640,41 @@ class TestTheFloorSectionFollowsTheRuleTheGateApplies:
         assert feeds['key'] is None
         assert 'MEASURED_MODULE_SUITE_WORST_SECS' not in self._section(tmp_path, capsys, module)
 
-    @pytest.mark.parametrize('module', sorted(module_budget_family.published_pairs()))
-    def test_a_sibling_guarded_floor_is_whatever_min_budget_returns(
-        self, tmp_path, capsys, monkeypatch, module,
+    @pytest.mark.parametrize(
+        ('module', 'worst'),
+        [
+            ('orchestrator', 4626.166946739017),
+            ('fused-memory', 1695.0841336008161),
+            ('scripts', 500.0),
+            ('tests/scripts', 500.0),
+        ],
+    )
+    def test_the_section_is_the_policys_rule_for_the_module(
+        self, tmp_path, capsys, module, worst,
     ):
-        monkeypatch.setattr(module_budget_family, 'min_budget', lambda _worst: 4343)
-        self._write_sibling_corpus(tmp_path, module, 500.0)
+        """Delegation asserted through the production policy's public functions:
+        the rule, the citation and the floor are exactly what
+        `verify_budget_policy.gate_floor_rule` says for this module."""
+        if module in verify_budget_policy.SIBLING_PUBLISHERS:
+            self._write_sibling_corpus(tmp_path, module, worst)
+        else:
+            write_corpus(tmp_path, command_entry(duration_secs=worst), prefix=module)
+        policy = gate_floor_rule(module)
 
-        assert self._check(tmp_path, capsys, module)['derived_floor'] == 4343
-        assert '4343' in self._section(tmp_path, capsys, module)
+        check = self._check(tmp_path, capsys, module)
+
+        assert check['rule'] == policy.rule.value
+        assert check['feeds'] == policy.feeds.to_record()
+        assert check['derived_floor'] == policy.derive(worst)
+        assert check['refusal_ceiling'] == policy.refusal_ceiling
+        assert str(policy.derive(worst)) in self._section(tmp_path, capsys, module)
 
     def test_only_the_unverified_gate_row_citation_says_it_is_unchecked(self, tmp_path, capsys):
-        """The ruled and sibling citations are resolved from what the census
-        imports; the gate-table row is not, so a module outside every table
-        (here an unregistered one with measured runs) cites a row that does not exist."""
+        """The ruled and sibling citations are static strings in
+        verify_budget_policy, pinned by the gate (the D17 key-set test) and by
+        module_budget_family's derivation of the publisher paths; the gate-table
+        row is pinned by neither, so a module outside every table (here an
+        unregistered one with measured runs) cites a row that does not exist."""
         write_corpus(tmp_path, command_entry(duration_secs=900.0), prefix='unregistered')
         write_corpus(tmp_path, command_entry(duration_secs=4626.166946739017))
         self._write_sibling_corpus(tmp_path, 'scripts', 500.0)
@@ -740,32 +685,44 @@ class TestTheFloorSectionFollowsTheRuleTheGateApplies:
         for module in ('orchestrator', 'scripts'):
             assert 'not check' not in self._check(tmp_path, capsys, module)['note'], module
 
-    def test_an_unreadable_ruled_table_derives_nothing_rather_than_guessing(
-        self, tmp_path, capsys, monkeypatch,
-    ):
-        """Without the ruled table the rule is unknowable, so no rule is assumed.
 
-        A min_budget guess would print 9200 for orchestrator; a D17 guess would
-        reproduce task 7929's defect for every other module.
-        """
+# The copy below globs every top-level scripts/*.py, a sweep, so it runs under
+# the registered sweep ceiling rather than the ordinary default.
+@pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)
+class TestTheCensusReadsNoTestTreePolicy:
+    """The floor policy is production code: the census derives it with no tests/scripts.
+
+    In-process tests cannot show this, because both conftests put tests/scripts
+    on sys.path. A copy of scripts/ with nothing beside it can.
+    """
+
+    @pytest.mark.medium
+    def test_the_census_derives_its_floor_with_no_tests_scripts_present(self, tmp_path):
+        import os
+        import shutil
+        import subprocess
         import sys
 
-        import verify_budget_census as mod
+        scripts = tmp_path / 'checkout' / 'scripts'
+        scripts.mkdir(parents=True)
+        for source in (REPO_ROOT / 'scripts').glob('*.py'):
+            shutil.copy2(source, scripts / source.name)
+        corpus = tmp_path / 'corpus'
+        worst = 4626.166946739017
+        write_corpus(corpus, command_entry(duration_secs=worst))
+        env = {key: value for key, value in os.environ.items() if key != 'PYTHONPATH'}
 
-        no_records = tmp_path / 'no-records'
-        no_records.mkdir()
-        monkeypatch.setattr(mod, '_FAMILY_DIR', no_records)
-        monkeypatch.setattr(sys, 'path', [
-            entry for entry in sys.path
-            if not (Path(entry or '.') / 'verify_budget_census_records.py').exists()
-        ])
-        monkeypatch.delitem(sys.modules, 'verify_budget_census_records', raising=False)
-        write_corpus(tmp_path, command_entry(duration_secs=4626.166946739017))
+        completed = subprocess.run(
+            [
+                sys.executable, str(scripts / 'verify_budget_census.py'),
+                '--root', str(corpus), '--module', 'orchestrator', '--json',
+                '--window', '2026-09-01T00:00:00+00:00..2026-09-14T12:00:00+00:00',
+            ],
+            capture_output=True, text=True, timeout=60, cwd=tmp_path, env=env, check=False,
+        )
 
-        check = self._check(tmp_path, capsys, 'orchestrator')
-
-        assert check['rule'] is None
-        assert check['derived_floor'] is None
-        assert check['feeds'] is None
-        assert check['exceeds_refusal_ceiling'] is False
-        assert 'unavailable' in check['note'].lower()
+        assert completed.returncode == 0, completed.stderr
+        assert not (tmp_path / 'checkout' / 'tests').exists()
+        check = json.loads(completed.stdout)['budget_check']
+        assert check['rule'] == 'd17_census', check
+        assert check['derived_floor'] == verify_budget_policy.census_budget_floor(worst)

@@ -48,13 +48,13 @@ def encode_cwd(cwd: str) -> str:
     complete over the observed domain, and unverified outside it.
 
     This is a hand-written mirror of the canonical implementation,
-    ``orchestrator.session_records.encode_cwd`` (named, not line-cited, so
+    ``shared.session.records.encode_cwd`` (named, not line-cited, so
     this docstring doesn't drift as that file evolves). It is duplicated
-    rather than imported because this module is deliberately self-contained
-    — its ``__main__`` bootstrap puts only ``scripts/`` on ``sys.path``, so
-    a module-scope orchestrator import would break the standalone nightly
-    invocation. The "kept in lockstep" claim is therefore not left to
-    goodwill: ``scripts/tests/test_legibility_inventory.py``'s
+    rather than imported because this module deliberately stays
+    stdlib-only: it imports no workspace member, so it runs without binding
+    a checkout through ``scripts/_checkout.py``. The "kept in lockstep" claim
+    is therefore not left to goodwill:
+    ``scripts/tests/test_legibility_inventory.py``'s
     ``TestEncoderLockstep`` mechanically asserts this function, the
     canonical, and every other in-repo copy agree row-for-row with real
     on-disk dir names. Task 3272 added it after the ``_`` rule was found
@@ -750,5 +750,4 @@ def main(argv: Sequence[str]) -> int:
 
 
 if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     sys.exit(main(sys.argv[1:]))

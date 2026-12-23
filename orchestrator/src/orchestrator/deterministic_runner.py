@@ -721,6 +721,7 @@ class GateEscalationFields:
     detail: str
     options: tuple[str, ...]
     review_due: ReviewDueState | None
+    review_due_withheld: str | None
     pin: GatePin
 
 
@@ -736,21 +737,24 @@ def build_gate_escalation_fields(
     metadata: dict,
     human_gate: HumanGateFacts | ReviewDueWithheld | None,
     *,
+    task_id: str,
     escalation_id: str,
     fired_at: str,
 ) -> GateEscalationFields:
-    """The one builder both pure-gate producers file through.
+    """The task-dependent fields both pure-gate producers file through.
 
     ``DeterministicRunner._file_milestone_gate_and_block`` and
-    ``Harness._recover_stranded_deterministic_gate`` both call it with
-    *human_gate* from :func:`read_human_gate_facts`, so a recovered gate
-    matches the runner's filing. ``HumanGateFacts`` files ``review_due``
+    ``Harness._recover_stranded_deterministic_gate`` both reach it through
+    :func:`build_gate_escalation` with *human_gate* from
+    :func:`read_human_gate_facts`, so a recovered gate matches the runner's
+    filing. ``HumanGateFacts`` files ``review_due``
     (plans/completion-driven-triggers-prd.md C4); anything else files
-    ``milestone_gate``, a ``ReviewDueWithheld`` with a detail line saying why.
-    The operational-LLM token prefix applies to either.
+    ``milestone_gate``. A ``ReviewDueWithheld`` reason rides the record as
+    ``review_due_withheld``, and its detail line renders it for a human.
+    The operational-LLM token prefix applies to either. *task_id* is the
+    record's own, so the pin and ``review_due`` name the task the record does.
     """
     task = task or {}
-    task_id = str(task.get('id'))
     dep_ids = dependency_ids(task)
     detail_parts = [task.get('description', '')]
     if dep_ids:
@@ -758,7 +762,9 @@ def build_gate_escalation_fields(
     category = MILESTONE_GATE_CATEGORY
     summary = task.get('title', '')
     payload: ReviewDueState | None = None
+    withheld: str | None = None
     if isinstance(human_gate, ReviewDueWithheld):
+        withheld = human_gate.reason
         detail_parts.append(human_gate.detail_line())
     elif human_gate is not None:
         due = build_review_due(
@@ -785,7 +791,46 @@ def build_gate_escalation_fields(
         detail=detail,
         options=tuple(metadata.get('gate_options') or ()),
         review_due=payload,
+        review_due_withheld=withheld,
         pin=curator_gate_pin(task_id, metadata),
+    )
+
+
+def build_gate_escalation(
+    task: dict | None,
+    metadata: dict,
+    human_gate: HumanGateFacts | ReviewDueWithheld | None,
+    *,
+    task_id: str,
+    escalation_id: str,
+    fired_at: str,
+    filing_claimant_run_id: str | None = None,
+) -> Escalation:
+    """The born-at-L2 record both pure-gate producers file.
+
+    Wraps :func:`build_gate_escalation_fields`, so the runner's filing and
+    ``Harness._recover_stranded_deterministic_gate``'s re-file map the fields
+    onto the record in one place.
+    """
+    fields = build_gate_escalation_fields(
+        task, metadata, human_gate,
+        task_id=task_id, escalation_id=escalation_id, fired_at=fired_at,
+    )
+    return Escalation(
+        id=escalation_id,
+        task_id=task_id,
+        agent_role=DETERMINISTIC_AGENT_ROLE,
+        severity='critical',
+        category=fields.category,
+        summary=fields.summary,
+        detail=fields.detail,
+        options=list(fields.options),
+        level=2,
+        filing_claimant_run_id=filing_claimant_run_id,
+        review_due=fields.review_due,
+        review_due_withheld=fields.review_due_withheld,
+        pin_declared_by=list(fields.pin.declared_by),
+        pin_declared_reason=fields.pin.reason,
     )
 
 
@@ -794,7 +839,7 @@ async def read_human_gate_facts(
 ) -> HumanGateFacts | ReviewDueWithheld | None:
     """A human gate's chain and facts, or why it withholds ``review_due``; ``None`` for any other gate.
 
-    Both producers call it before :func:`build_gate_escalation_fields`, so
+    Both producers call it before :func:`build_gate_escalation`, so
     they cannot read the chain, the project or the completion gate
     differently. Nothing is read for a gate that is not a human gate.
     """
@@ -2022,7 +2067,7 @@ class DeterministicRunner:
     ) -> WorkflowOutcome:
         """File the gate's born-at-L2 escalation and block the task.
 
-        The record comes from :func:`build_gate_escalation_fields`:
+        The record comes from :func:`build_gate_escalation`:
         ``milestone_gate``, or ``review_due`` for a ``trigger_chain`` human gate.
 
         Encapsulates section 3's gate-filing logic for reuse by:
@@ -2095,27 +2140,14 @@ class DeterministicRunner:
             # The shared builder, so strand recovery re-files the same gate.
             human_gate = await read_human_gate_facts(self.scheduler, task, metadata)
             esc_id = self.escalation_queue.make_id(task_id)
-            fields = build_gate_escalation_fields(
-                task, metadata, human_gate, escalation_id=esc_id, fired_at=now_iso,
-            )
-            esc = Escalation(
-                id=esc_id,
-                task_id=task_id,
-                agent_role=DETERMINISTIC_AGENT_ROLE,
-                severity='critical',
-                category=fields.category,
-                summary=fields.summary,
-                detail=fields.detail,
-                options=list(fields.options),
-                level=2,
-                review_due=fields.review_due,
-                pin_declared_by=list(fields.pin.declared_by),
-                pin_declared_reason=fields.pin.reason,
+            esc = build_gate_escalation(
+                task, metadata, human_gate,
+                task_id=task_id, escalation_id=esc_id, fired_at=now_iso,
             )
             self.escalation_queue.submit(esc)
             logger.info(
                 'DeterministicRunner: filed L2 %s gate escalation %s for task %s',
-                fields.category, esc.id, task_id,
+                esc.category, esc.id, task_id,
             )
 
         # Stamp gate_escalated_at AFTER successful escalation submit.  ζ: on the

@@ -38,6 +38,7 @@ from shared.cli_result import CliSubtype
 from shared.process_cost import ProcessCostBasis
 from shared.secret_env import agent_subprocess_env
 from shared.sysprompt_digest import sysprompt_sha
+from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
 from orchestrator.agents.agent_run_home import require_operator_home
 from orchestrator.agents.agy_backend import (
@@ -144,6 +145,22 @@ def _estimate_cost(
     return price_tokens(entry, usage).cost_usd
 
 
+def _deny_uncalled_builtins(disallowed_tools: list[str] | None, backend: str) -> list[str]:
+    """*disallowed_tools* in order, then each uncalled built-in it lacks.
+
+    On the claude backend a list holding '*' is returned unchanged: there the
+    wildcard already denies every built-in (alone it empties the registry; with
+    an output schema ``shared.claude_argv.build_claude_argv`` renders
+    ``--tools ''``). No other backend reads '*' as a deny of each built-in (zcode
+    and mimo drop it as an inexpressible spec, codex reads it only as read-only
+    confinement), so there the six are appended to a '*' list too.
+    """
+    tools = list(disallowed_tools or ())
+    if backend == 'claude' and '*' in tools:
+        return tools
+    return [*tools, *(tool for tool in UNCALLED_BUILTIN_TOOLS if tool not in tools)]
+
+
 async def invoke_agent(
     prompt: str,
     system_prompt: str,
@@ -236,7 +253,13 @@ async def invoke_agent(
     *canon_root*, when set, is the canonical build path a sandboxed session
     sees its worktree at (``build_canon.root``, PRD C8); an unsandboxed
     launch ignores it.
+    Every backend that takes *disallowed_tools* (all but gemini, which is
+    never passed it) receives it with the uncalled built-ins
+    (``shared/src/shared/uncalled_builtins.py::UNCALLED_BUILTIN_TOOLS``)
+    appended once here, so no caller has to list them; see
+    ``_deny_uncalled_builtins`` for the claude-only '*' passthrough.
     """
+    disallowed_tools = _deny_uncalled_builtins(disallowed_tools, backend)
     if backend == 'claude':
         return await _invoke_claude_with_sandbox(
             prompt=prompt, system_prompt=system_prompt, cwd=cwd, model=model,
@@ -579,10 +602,8 @@ def _codex_sandbox_mode(
 
 _CODEX_HONOURED_TOOLS = _CODEX_WRITE_TOOLS | {'Read', 'Glob', 'Grep'}
 
-# Claude Code built-ins with no codex counterpart, so a deny of one already holds on codex.
-_CODEX_ABSENT_BUILTINS = frozenset({
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
-})
+# Every uncalled Claude built-in is one codex lacks, so invoke_agent's deny of it already holds on codex.
+_CODEX_ABSENT_BUILTINS = frozenset(UNCALLED_BUILTIN_TOOLS)
 
 
 def _codex_inexpressible_tool_specs(

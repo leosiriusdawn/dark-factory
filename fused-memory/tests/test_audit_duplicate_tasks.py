@@ -16,7 +16,10 @@ from _fm_helpers import (
     make_zero_byte_task_store,
 )
 from shared.task_priorities import PRIORITY_TIERS
+from shared.task_transitions import ActorClass
 
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.utils.target_store_preflight import TargetStoreUnpopulated
 
 SCRIPT_PATH = Path(__file__).parent.parent / 'scripts' / 'audit_duplicate_tasks.py'
@@ -754,6 +757,28 @@ class TestApplyChangesCancellations:
         for c in calls:
             assert c.args[2] == '/project'
             assert c.args[3] == 'master'
+            # The backend's transition verdict judges a named actor (task 9248).
+            assert c.kwargs['actor'] is ActorClass.HUMAN
+
+    async def test_cancels_land_on_a_real_backend(self, tmp_path):
+        """A real SqliteTaskBackend accepts the script's cancels from pending and in-progress."""
+        root = str(tmp_path)
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+        await backend.start()
+        try:
+            pending = (await backend.add_task(project_root=root, title='loser one'))['id']
+            live = (await backend.add_task(project_root=root, title='loser two'))['id']
+            await backend.set_task_status(live, 'in-progress', root, actor=ActorClass.HUMAN)
+
+            plan = {'cancellations': [pending, live], 'dependency_updates': []}
+            result = await apply_changes(backend, root, plan)
+
+            assert result['cancelled'] == 2
+            assert result['cancel_errors'] == 0
+            statuses = await backend.get_statuses(root)
+            assert (statuses[pending], statuses[live]) == ('cancelled', 'cancelled')
+        finally:
+            await backend.close()
 
     async def test_no_cancellations_set_task_status_not_called(self):
         """Empty cancellations list → set_task_status never awaited."""
@@ -826,7 +851,7 @@ class TestApplyChangesDependencyUpdates:
 
         backend = MagicMock()
 
-        async def _cancel(tid, status, pr, tag=None):
+        async def _cancel(tid, status, pr, tag=None, *, actor):
             call_order.append(f'cancel:{tid}')
             return {}
 

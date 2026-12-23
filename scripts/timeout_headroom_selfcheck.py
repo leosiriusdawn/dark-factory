@@ -44,7 +44,9 @@ from enum import Enum, StrEnum
 from pathlib import Path
 from typing import Any
 
+import _checkout as _checkout
 import mcp_servers
+from _report_stats import parse_instant
 from junit_case_marks import CaseMarks, Unresolved
 from mcp_servers import ToolCall
 from orchestrator.config import load_config
@@ -65,7 +67,7 @@ from shared.testing_ceiling_anchors import (
 )
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 from shared.testing_timeout_markers import TimeoutSite
-from verify_budget_census import Corpus, Record, load_records, parse_instant, sanitise_prefix
+from verify_budget_census import Corpus, Record, load_records, sanitise_prefix
 from verify_log_junits import JunitCorpus, JunitRun, TreeSource, read_runs
 
 __all__ = [

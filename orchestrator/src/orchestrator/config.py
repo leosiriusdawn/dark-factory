@@ -81,6 +81,7 @@ from orchestrator.mcp_connect_limit import (
     require_mcp_connect_limits_below_startup_grace,
 )
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
@@ -3508,6 +3509,19 @@ class MergeRejoinConfig(BaseModel):
     )
 
 
+class LandedOutboxConfig(BaseModel):
+    """Age bound on the landed rows RC-3 keeps for parked tasks (merge_lane/worker.py::reconcile_landed_row, 'skipped_parked')."""
+
+    parked_row_max_age_secs: float = Field(
+        default=86400,
+        gt=0,
+        description=(
+            'Seconds a landed-outbox row RC-3 keeps for a parked task may age '
+            'before one blocking L1 lists it; the row is kept either way.'
+        ),
+    )
+
+
 class FlakeLedgerConfig(BaseModel):
     """Flake-ledger health sweep: kill switch, cadence and thresholds (task 3792).
 
@@ -6442,6 +6456,16 @@ class OrchestratorConfig(BaseSettings):
             'dispatch candidates ends the episode.'
         ),
     )
+    passed_over_event_stride: int = Field(
+        default=100,
+        ge=1,
+        description=(
+            'task_passed_over is emitted each time a task\'s passed-over count '
+            'reaches a multiple of this stride. The state snapshot\'s '
+            'passed_over_counts carries every count regardless. Observability '
+            'only, never a dispatch-policy input (PRD C8, INV-4).'
+        ),
+    )
 
     # Escalation-watcher subprocess supervisor (AFK hardening, task 1326).
     # Keeps a fresh escalation-watcher-auto agent alive across multi-day AFK
@@ -6494,13 +6518,11 @@ class OrchestratorConfig(BaseSettings):
 
     # Invocation knobs for each watcher rotation (per UnblockAutoConfig precedent).
     # watcher_model defaults to sonnet (task 2629): the top-level rotation is
-    # cheap mechanical triage/orchestration; hard or investigation-class items
-    # are delegated to an opus subagent via the Task tool instead of running
-    # the whole rotation on opus (see SKILL.md). watcher_rotation_budget_usd
-    # is retained at its opus-era sizing — sonnet/high is ~5x cheaper, so the
-    # $40 ceiling now doubles as headroom for opus subagents spawned within a
-    # rotation; using invoke_agent's default $5 would exhaust within minutes
-    # and falsely trip the crashloop guard.
+    # cheap mechanical triage/orchestration; a hard or investigation-class item
+    # it cannot confirm is promoted to L2 with what it has (see SKILL.md).
+    # watcher_rotation_budget_usd is retained at its opus-era sizing; using
+    # invoke_agent's default $5 would exhaust within minutes and falsely trip
+    # the crashloop guard.
     watcher_model: str = Field(default='sonnet')
     watcher_rotation_budget_usd: float = Field(default=40.0)
     watcher_max_turns: int = Field(default=400)
@@ -6818,6 +6840,9 @@ class OrchestratorConfig(BaseSettings):
     # The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md). Off by default.
     merge_test_schedule: MergeTestScheduleConfig = Field(default_factory=MergeTestScheduleConfig)
 
+    # The known-red book (plans/rotating-merge-test-schedule-prd.md §6.11). Off by default.
+    merge_known_red: MergeKnownRedConfig = Field(default_factory=MergeKnownRedConfig)
+
     # Agent-transcript archival (task 2742, plans/agent-transcript-archival-prd.md
     # alpha). An absent stanza yields the enabled-by-default instance; the
     # producer hook lives in TaskWorkflow._invoke's finally and resolves its
@@ -6855,6 +6880,7 @@ class OrchestratorConfig(BaseSettings):
     # Flake-ledger health sweep (task 3792), plans/flake-ledger-prd.md §5.6.
     flake_ledger: FlakeLedgerConfig = Field(default_factory=FlakeLedgerConfig)
     merge_rejoin: MergeRejoinConfig = Field(default_factory=MergeRejoinConfig)
+    landed_outbox: LandedOutboxConfig = Field(default_factory=LandedOutboxConfig)
 
     # Zero-progress requeue backstop (task 3068). An absent stanza in
     # orchestrator.yaml yields the ENABLED-by-default instance — this is the
@@ -8332,6 +8358,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('flake_ledger', FlakeLedgerConfig),
     # Read at each rejoin-wait pass (rejoin_wait.py::RejoinWaitPass).
     _submodel_leaf_paths('merge_rejoin', MergeRejoinConfig),
+    # Read at each landed-outbox reconcile pass (Harness._reconcile_landed_outbox).
+    _submodel_leaf_paths('landed_outbox', LandedOutboxConfig),
     # Zero-progress requeue backstop (task 3068) — same whole-submodel-group
     # idiom.  Green-tier deliberately: an operator must be able to retune the
     # threshold or silence a noisy detector WITHOUT a fleet restart, because a
@@ -8369,6 +8397,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('verify_cache', VerifyCacheConfig),
     # Read per merge-verify dispatch, so green tier (PRD section 13 item 1).
     _submodel_leaf_paths('merge_test_schedule', MergeTestScheduleConfig),
+    # The known-red book (task 12435): read when the book acts, so green tier (PRD section 13 item 1).
+    _submodel_leaf_paths('merge_known_red', MergeKnownRedConfig),
     # Agent-transcript archival (task 2742, PRD alpha) — a new dedicated
     # submodel, same whole-submodel-group idiom: enabled/root and the atomic
     # .retention leaf are all green-tier hot-reloadable with no separate
@@ -8475,6 +8505,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         'pin_blocked_emit_interval_secs',
         # park_refused cadence (task 6328): the same flat, tick-time read.
         'park_refused_emit_interval_secs',
+        # passed-over event stride (task 3825): flat, read from self.config at each emission.
+        'passed_over_event_stride',
         # Digest + EWA breaker knobs (task 4559).  Explicit literals for the
         # same reason as the backfill_* group above: these are FLAT top-level
         # fields, not a submodel, so _submodel_leaf_paths does not apply.

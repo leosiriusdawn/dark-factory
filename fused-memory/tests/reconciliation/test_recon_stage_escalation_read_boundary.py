@@ -1,8 +1,10 @@
 """Row B8 of ``plans/escalation-store-ambiguity-prd.md`` §6.5: a recon stage cannot obtain an escalation read.
 
 Each real stage's ``run()`` spawns a fake ``claude``, reached through
-``CLAUDE_BINARY``, that records the argv and ``--mcp-config`` it was handed;
-those are checked against the tool surface of a real reconciliation-identity
+``CLAUDE_BINARY``, that records the argv and ``--mcp-config`` it was handed.
+Stages 1 and 3 get no escalation server at all (task 14138), so a read is
+structurally unobtainable there. Stage 2 is connected, and what it was handed
+is checked against the tool surface of a real reconciliation-identity
 escalation server. PRD §11 open question 4 was resolved during α (task 3163) as
 OMISSION — ``--disallowed-tools`` drops a tool from the agent's surface — so no
 rejection is asserted. The widened half of PRD §11 open question 3 (task
@@ -71,14 +73,13 @@ print(json.dumps({
 }))
 '''
 
-STAGES = pytest.mark.parametrize(
+UNCONNECTED_STAGES = pytest.mark.parametrize(
     ('stage_cls', 'stage_id'),
     [
         (MemoryConsolidator, StageId.memory_consolidator),
-        (TaskKnowledgeSync, StageId.task_knowledge_sync),
         (IntegrityCheck, StageId.integrity_check),
     ],
-    ids=['stage1', 'stage2', 'stage3'],
+    ids=['stage1', 'stage3'],
 )
 
 
@@ -156,16 +157,27 @@ def visible_escalation_tools(
     return key, {f'mcp__{key}__{name}' for name in registered} - denied_by(received['argv'])
 
 
-@STAGES
+@UNCONNECTED_STAGES
 @pytest.mark.asyncio
-async def test_b8_recon_stage_cannot_obtain_an_escalation_read_result(
+async def test_b8_stage1_and_stage3_spawn_with_no_escalation_server(
     stage_cls: type[BaseStage],
     stage_id: StageId,
     tmp_path: Path,
     fake_claude: Path,
-    recon_escalation_server: FastMCP,
 ) -> None:
     received = await spawn(stage_cls, stage_id, tmp_path, fake_claude)
+
+    servers = received['mcp_config']['mcpServers']
+    assert not [key for key, entry in servers.items() if entry.get('url') == ESCALATION_URL], servers
+
+
+@pytest.mark.asyncio
+async def test_b8_recon_stage_cannot_obtain_an_escalation_read_result(
+    tmp_path: Path,
+    fake_claude: Path,
+    recon_escalation_server: FastMCP,
+) -> None:
+    received = await spawn(TaskKnowledgeSync, StageId.task_knowledge_sync, tmp_path, fake_claude)
     async with Client(recon_escalation_server) as client:
         registered = {tool.name for tool in await client.list_tools()}
         answer = await client.call_tool('get_pending_escalations', {'task_id': '5534'})

@@ -20,6 +20,7 @@ from shared.cli_invoke import (
 )
 from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.transcript_archive import archive_before_delete, resolve_archive_root
+from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
 from fused_memory.models.invocation_ledger import (
     InvocationLedger,
@@ -51,15 +52,18 @@ logger = logging.getLogger(__name__)
 
 # ── Disallowed tool lists ──────────────────────────────────────────────
 
-# Non-MCP built-in tools no stage calls. Skill and Workflow go together: with Skill denied
-# alone, Workflow's description inlines a ~17,400-char reference (task 10451).
+# The dispatched-session uncalled built-ins plus the stage-only extras. Read and Grep had 0
+# calls in 3,538 stage sessions (plans/tool-surface-slimming-prd.md §4.3).
 DISALLOW_BUILTIN = [
-    'Bash', 'Edit', 'Write', 'NotebookEdit',
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+    *UNCALLED_BUILTIN_TOOLS,
+    'Bash', 'Edit', 'Write', 'NotebookEdit', 'Read', 'Grep',
     'CronCreate', 'CronDelete', 'CronList', 'DesignSync', 'EnterWorktree', 'ExitWorktree',
     'Monitor', 'PushNotification', 'RemoteTrigger', 'SendMessage', 'TaskStop', 'WebFetch',
     'WebSearch',
 ]
+
+# Denied in Stages 1 and 3; Stage 2 keeps it, having called it in 5 of 916 sessions (PRD §4.3).
+DISALLOW_GLOB = ['Glob']
 
 # Task write tools (disallowed in Stage 1 and Stage 3; Stage 2 files tasks).
 DISALLOW_TASK_WRITES = [
@@ -239,7 +243,8 @@ DISALLOW_DEFECT_RECORD_WRITES = [
 # A stage's `escalation` MCP server is wired to the RECONCILIATION escalation
 # queue, never to a project's queue: harness.py `_start_escalation_server`
 # builds it over `config.escalation_queue_dir` and publishes the resulting URL,
-# which stages/base.py injects as the stage's `escalation` server. So a stage
+# which stages/base.py injects as the `escalation` server of Stage 2 only
+# (BaseStage.CONNECTS_ESCALATION_SERVER, task 14138). So a stage
 # asking "was an escalation ever filed for task X?" gets [] CATEGORICALLY — the
 # per-task record it is looking for lives in a different store and was never in
 # this one. That is not a race, and three incidents read the empty result as
@@ -308,7 +313,8 @@ DISALLOW_ESCALATION_READS = [
 # list is the mechanical half of that clause. escalate_info rides along because
 # no recon prompt or stage references it. `--disallowed-tools` omits rather than
 # rejects (see above), and _ESCALATION_BOUNDARY_NO_ACTION already explains the
-# absence to a Stage 1/3 agent.
+# absence to a Stage 1/3 agent. Stages 1 and 3 also get no escalation server
+# (stages/base.py, task 14138); this list stays as the redundant second check.
 DISALLOW_ESCALATION_WRITES = [
     'mcp__escalation__escalate_blocker',
     'mcp__escalation__escalate_info',
@@ -339,6 +345,7 @@ STAGE1_DISALLOWED = (
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
+    + DISALLOW_GLOB
 )
 # Stage 2 keeps its memory + task write access except the consolidation op and
 # the proposal tool; built-ins, the escalation reads, operator merge-lane
@@ -367,6 +374,7 @@ STAGE3_DISALLOWED = (
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
+    + DISALLOW_GLOB
 )
 # NOTE: the IN-PROCESS-STATE `mcp__recon-report__*` tools (start_report, add_finding,
 # set_stat, cite_*, complete, …) are intentionally NOT in any disallow list: they write

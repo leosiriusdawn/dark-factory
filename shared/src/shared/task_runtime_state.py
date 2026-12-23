@@ -128,7 +128,7 @@ class TaskRuntimeSnapshot(BaseModel):
 
     ``offline_reason`` is the SAME species as ``offline``: always ``None`` as
     emitted by the server, synthesized client-side by the dashboard's
-    ``dashboard.data.task_runtime._probe_one`` alongside ``offline=True``. It
+    ``dashboard.data.task_runtime.fetch_task_runtime`` alongside ``offline=True``. It
     names the FAULT DOMAIN of the failed probe (task 3517):
 
     - ``'deadline_exceeded'`` — the probe's own deadline fired

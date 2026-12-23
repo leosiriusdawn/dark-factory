@@ -1,0 +1,18 @@
+{
+  "task_id": "14135",
+  "reason": "TestResettledAdjudicatorSpawn drives TaskWorkflow._adjudicate_resettled through the real _invoke to pin the adjudicator's MCP-closed, no-tool spawn kwargs and argv (task 14135 step-5); no public entry reaches the adjudicator dispatch, so the one added private read is a net-additive guard, not a refactor",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_agent_capability_wiring.py",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6088,
+      "current": 6089
+    }
+  ]
+}

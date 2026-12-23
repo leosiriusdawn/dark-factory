@@ -6,9 +6,8 @@ test_tab_escalation_analytics.py: static text checks against the served .jsx
 correctness lives in esc_flow_layout.js's node:test suite instead; see
 dashboard/tests/js/esc_flow_layout.test.mjs). This file checks wiring only:
 that esc_flow_diagram.jsx is served and exports window.DF_ESC_FLOW, that
-index.html loads everything in the right order (with the shared cache-buster
-bumped), and that tab_escalation_analytics.jsx mounts it in the esc-flow-slot
-seam. It deliberately does NOT assert on esc_flow_diagram.jsx's internal
+index.html loads everything in the right order, and that
+tab_escalation_analytics.jsx mounts it in the esc-flow-slot seam. It deliberately does NOT assert on esc_flow_diagram.jsx's internal
 implementation tokens (helper-call presence, hover-handler wiring,
 empty-state guard regex, etc.) — those lock implementation detail rather
 than behavior; a harmless refactor would break them while a real
@@ -98,7 +97,7 @@ def test_window_df_esc_flow_export_is_additive_and_not_clobbered(esc_flow_diagra
 
 # ---------------------------------------------------------------------------
 # step-7: index.html registers esc_flow_layout.js + esc_flow_diagram.jsx in
-# the correct load order, and the shared cache-buster version is bumped.
+# the correct load order.
 # ---------------------------------------------------------------------------
 
 
@@ -187,28 +186,6 @@ def test_index_html_registers_esc_flow_diagram_load_order(index_html_body: str) 
         'esc_flow_diagram.jsx',
         'tab_escalation_analytics.jsx',
         'esc_flow_diagram.jsx must load before tab_escalation_analytics.jsx so window.DF_ESC_FLOW is available to mount.',
-    )
-
-
-def test_index_html_cache_buster_not_reverted_below_esc_flow_floor(
-    index_html_body: str,
-) -> None:
-    """Every /static/redux/* asset must stay at or past the floor that
-    accompanied registering the two new esc_flow_* files.
-
-    This is an ANTI-REVERT PIN, not a live bump check: index.html is far past
-    33 today, so it fails only if someone rolls the cache-busters back below
-    what esc_flow_* registration needed. Whether the versions are UNIFORM, and
-    whether the newest bump landed, are both asserted in test_index_html.py.
-    """
-    versions = {int(v) for v in re.findall(r'/static/redux/[^"?]+\?v=(\d+)', index_html_body)}
-    assert versions, (
-        'index.html carries no /static/redux/*?v=<n> asset tags at all — the '
-        'cache-buster convention has been dropped or the URLs were rewritten.'
-    )
-    assert min(versions) >= 33, (
-        f'the oldest index.html cache-buster version is {min(versions)}, '
-        'expected >= 33 (the floor esc_flow_* registration landed at).'
     )
 
 

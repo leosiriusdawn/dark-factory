@@ -625,7 +625,7 @@ async def run_server():
     taskmaster = None
     task_interceptor = None
     if config.taskmaster:
-        taskmaster = await _build_task_backend(config.taskmaster, config.task_metadata)
+        taskmaster = await _build_task_backend(config)
         try:
             # start() opens SQLite connections lazily on first project access;
             # returns once the backend is usable.
@@ -1394,17 +1394,21 @@ async def run_server():
         )
 
 
-async def _build_task_backend(taskmaster_config, task_metadata_config):
+async def _build_task_backend(config: FusedMemoryConfig) -> SqliteTaskBackend:
     """Construct the configured task backend.
 
     The backend is :class:`SqliteTaskBackend` — the legacy Taskmaster MCP
     proxy and the dual-compare wrapper were retired after the SQLite
-    cutover (commit ``a3e966861c``). ``task_metadata_config.enforce`` is
-    RED-TIER / restart-only (task 2162, W3-β) — it is read once here at
-    backend construction time, not re-read on config hot-reload.
+    cutover (commit ``a3e966861c``). Both flags it takes are RED-TIER /
+    restart-only, read once here at construction and never re-read on config
+    hot-reload: ``task_metadata.enforce`` (task 2162, W3-β) and
+    ``task_status`` (task 9248), which governs the backend's status-transition
+    verdict, the one place that verdict is enforced.
     """
     return SqliteTaskBackend(
-        taskmaster_config, task_metadata_enforce=task_metadata_config.enforce,
+        config.taskmaster,
+        task_metadata_enforce=config.task_metadata.enforce,
+        task_status=config.task_status,
     )
 
 

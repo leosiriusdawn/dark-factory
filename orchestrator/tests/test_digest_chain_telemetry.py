@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -47,7 +48,24 @@ def _in_window(hour: int) -> str:
 
 
 def _read(db_path: Path) -> ChainTelemetry:
-    return digest.chain_telemetry_in_window(db_path, _WINDOW_START, _WINDOW_END)
+    return asyncio.run(digest.chain_telemetry_in_window(db_path, _WINDOW_START, _WINDOW_END))
+
+
+def _row_id(db_path: Path, data: str) -> int:
+    """The id of the one seeded events row whose stored data is *data*."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        [(row_id,)] = conn.execute('SELECT id FROM events WHERE data = ?', (data,)).fetchall()
+    finally:
+        conn.close()
+    return row_id
+
+
+def _digest_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.levelno >= logging.WARNING and r.name == 'orchestrator.digest'
+    ]
 
 
 class TestChainTelemetryInWindow:
@@ -113,23 +131,43 @@ class TestChainTelemetryInWindow:
         with caplog.at_level(logging.WARNING, logger='orchestrator.digest'):
             telemetry = _read(db_path)
         assert telemetry == ChainTelemetry(), f'{telemetry=}'
-        warnings = [
-            r for r in caplog.records
-            if r.levelno >= logging.WARNING and r.name == 'orchestrator.digest'
-        ]
+        warnings = _digest_warnings(caplog)
         assert len(warnings) == 1, f'{[r.message for r in warnings]}'
 
     @pytest.mark.parametrize('corrupt', ['{not json', '[2, 3]'], ids=['unparseable', 'not-an-object'])
-    def test_corrupt_payload_is_skipped_without_aborting(self, tmp_path: Path, corrupt: str) -> None:
+    def test_corrupt_payload_reads_neutral_and_warns_naming_the_row(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, corrupt: str,
+    ) -> None:
+        # The read model owns the malformed-row rule once: a row the producer
+        # could not have written is named, never skipped (amendment
+        # esc-10621-2 (a)). The digest maps it to its neutral section.
         db_path = tmp_path / 'events.db'
         _seed_chain_events_db(db_path, [
-            (_in_window(1), 'run-a', 'merge_verify', corrupt),
-            (_in_window(2), 'run-a', 'merge_verify', {'chain_items': 2, 'passed': True}),
-            (_in_window(3), 'run-a', 'merge_finalized', '[1]'),
-            (_in_window(4), 'run-a', 'merge_finalized', {'state': 'done', 'landed_via_chain': 1}),
+            (_in_window(1), 'run-a', 'merge_verify', {'chain_items': 2, 'passed': True}),
+            (_in_window(2), 'run-a', 'merge_verify', corrupt),
+            (_in_window(3), 'run-a', 'merge_finalized', {'state': 'done', 'landed_via_chain': 1}),
+        ])
+        corrupt_id = _row_id(db_path, corrupt)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.digest'):
+            telemetry = _read(db_path)
+        assert telemetry == ChainTelemetry(), f'{telemetry=}'
+        warnings = _digest_warnings(caplog)
+        assert len(warnings) == 1, f'{[r.getMessage() for r in warnings]}'
+        assert f'events row {corrupt_id}' in warnings[0].getMessage(), warnings[0].getMessage()
+
+    def test_the_window_is_half_open(self, tmp_path: Path) -> None:
+        # harness passes the last window's end as the next start, so
+        # consecutive digests tile and a boundary row counts exactly once.
+        db_path = tmp_path / 'events.db'
+        _seed_chain_events_db(db_path, [
+            (_WINDOW_START, 'run-a', 'merge_verify', {'chain_items': 2, 'passed': True}),
+            (_WINDOW_END, 'run-a', 'merge_verify', {'chain_items': 3, 'passed': False}),
+            (_WINDOW_START, 'run-a', 'merge_finalized', {'state': 'done', 'landed_via_chain': 1}),
+            (_WINDOW_END, 'run-a', 'merge_finalized', {'state': 'done', 'landed_via_chain': 1}),
         ])
         telemetry = _read(db_path)
-        assert telemetry.deep_verifies == 1, f'{telemetry=}'
+        assert telemetry.chain_items_histogram == {2: ChainBucket(1, 1)}, f'{telemetry=}'
+        assert (telemetry.deep_verifies, telemetry.deep_failures) == (1, 0), f'{telemetry=}'
         assert telemetry.items_landed_via_chain == 1, f'{telemetry=}'
 
 

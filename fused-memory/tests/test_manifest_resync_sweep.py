@@ -157,7 +157,7 @@ async def _diverged(stack: HermeticTaskStack, main: Path, tmp_path: Path) -> str
         'metadata': {'delivered_checks': [{
             'name': 'first_cap', 'kind': 'grep', 'pattern': 'RepairedFutureSymbol',
             'expect': 'present', 'paths': ['seed.txt'],
-        }]},
+        }]}, 'metadata_mode': 'merge',
     })
     assert 'error' not in updated, updated
     write_prd_family(main, 'foo', [('alpha', task_id, [FIRST, SECOND])])

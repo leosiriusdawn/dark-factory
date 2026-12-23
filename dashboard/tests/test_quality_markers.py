@@ -13,14 +13,13 @@ from pathlib import Path
 
 import pytest
 import yaml
+from _project_runs_db import EventRow, append_events, drop_tables, write_project_runs_db
 from _quality_fixture import (
-    append_events,
     config_reload,
     routing_decision,
     write_invocations,
     write_runs_rows,
 )
-from _runs_db_fixture import EventRow, write_runs_db
 from shared.cost_store import CostStore
 from shared.quality_series.stats import RegimeEvent
 from shared.run_events import EventType
@@ -449,7 +448,7 @@ def _t(minutes: float) -> datetime:
 
 
 def _runs(tmp_path: Path, events: list[EventRow], name: str = 'project') -> Path:
-    return write_runs_db(tmp_path / name, events)
+    return write_project_runs_db(tmp_path / name, events)
 
 
 def _fold(store: Path, fold: RoutingFold | None = None, *, batch: int | None = None) -> RoutingFold:
@@ -1034,8 +1033,8 @@ class TestOtherDerivedSources:
         assert all(m.source == MarkerSource(SourceType.DEPLOY) for m in markers)
 
     def test_no_runs_table_or_no_code_sha_column_is_no_deploy_marker(self, tmp_path: Path) -> None:
-        bare = _runs(tmp_path, [_decision(1, 'merger')], 'bare')
-        old = _runs(tmp_path, [_decision(1, 'merger')], 'old')
+        bare = drop_tables(_runs(tmp_path, [_decision(1, 'merger')], 'bare'), 'runs')
+        old = drop_tables(_runs(tmp_path, [_decision(1, 'merger')], 'old'), 'runs')
         with closing(sqlite3.connect(old)) as conn:
             conn.execute('CREATE TABLE runs (run_id TEXT PRIMARY KEY, started_at TEXT NOT NULL)')
             conn.execute("INSERT INTO runs VALUES ('r1', '2026-10-21T00:00:00+00:00')")
@@ -1061,10 +1060,10 @@ class TestOtherDerivedSources:
         assert marker.label == 'opus -> claude-opus-5-5'
 
     def test_no_invocations_table_is_no_model_marker(self, tmp_path: Path) -> None:
-        assert _derived(_runs(tmp_path, [_decision(1, 'merger')])) == []
+        assert _derived(drop_tables(_runs(tmp_path, [_decision(1, 'merger')]), 'invocations')) == []
 
     def test_an_invocations_table_without_model_id_is_no_model_marker(self, tmp_path: Path) -> None:
-        store = _runs(tmp_path, [_decision(1, 'merger')])
+        store = drop_tables(_runs(tmp_path, [_decision(1, 'merger')]), 'invocations')
         with closing(sqlite3.connect(store)) as conn:
             conn.execute('CREATE TABLE invocations (id INTEGER PRIMARY KEY, model TEXT, started_at TEXT)')
             conn.execute("INSERT INTO invocations (model, started_at) VALUES ('opus', ?)",

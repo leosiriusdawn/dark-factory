@@ -55,7 +55,8 @@ answers "is old->new legal for this actor class"; this module answers "may
 this recon-stage caller touch this task at all". The two compose
 independently; this module never imports/extends ``shared.task_transitions``.
 
-The recon-stage scoping (``agent_id.startswith('recon-stage-')``) lives at
+The recon-stage scoping
+(``shared/agent_identity.py::AgentIdentity.is_recon_stage``) lives at
 the call site in ``task_interceptor.py``, not here — :func:`check` is a pure
 function that always runs its gates when called.
 """
@@ -69,6 +70,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Literal, Protocol
 
+from shared.gate_declaration import gate_declaration
 from shared.task_fields import dependency_ids as task_dependency_ids
 from shared.task_statuses import TERMINAL as TERMINAL_STATUSES
 from shared.task_statuses import TaskStatus
@@ -80,7 +82,6 @@ from fused_memory.services.live_workflow_detector import (
     corroboration_verdict,
     external_dependency_ids,
     is_corroboration_gated,
-    is_pure_gate_metadata,
     is_unclaimed_awaiting_dependency,
     is_workflow_live_for_task,
     read_corroboration_inputs,
@@ -149,7 +150,8 @@ X_ANNOTATION_PREFIX = 'x_'
 # (is this key inside the ``metadata`` dict one the exemption may clear?).
 # The two compose: both must hold for the exemption to apply.
 #
-# ``metadata``/``metadata_mode``/``append`` are specially inspected below
+# ``metadata``/``metadata_mode`` are specially inspected below, and
+# ``text_mode`` alone writes nothing
 # (not merely ignored). ``tag`` selects the tag-scoped row
 # (``WHERE tag = ? AND id = ?`` in ``sqlite_task_backend.update_task``) and
 # is never itself written — addressing, not content. ``status`` is included
@@ -163,7 +165,7 @@ X_ANNOTATION_PREFIX = 'x_'
 # ``**kwargs``) — listed here only so a direct caller of this predicate is
 # not surprised.
 _ANNOTATION_CLEAR_ALLOWED_KWARGS: frozenset[str] = frozenset({
-    'metadata', 'metadata_mode', 'append', 'tag', 'status', 'agent_id',
+    'metadata', 'metadata_mode', 'text_mode', 'tag', 'status', 'agent_id',
 })
 
 # Frozen allowlist (task 2697) of non-load-bearing recon-stage
@@ -298,9 +300,10 @@ def _rule_6_applies_to_target(target_status: str | None) -> bool:
 
     Terminal targets only: since start on queued work (task 12586) the
     scheduler may start the task on a sealed dependency, and only a terminal
-    write refuses a dispatch write that raced it, at the interceptor's
-    terminal-exit gate
-    (tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
+    write refuses a dispatch write that raced it, through the backend's
+    transition verdict
+    (fused-memory/src/fused_memory/backends/sqlite_task_backend.py::SqliteTaskBackend._write_status_and_verify;
+    tests/test_recon_write_policy.py::TestGate2PendingAwaitingDependency::test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate).
     """
     return target_status in TERMINAL_STATUSES
 
@@ -394,7 +397,7 @@ async def check(
     """Decide whether a recon-stage caller may perform *op* on *task_id*.
 
     Pure function — always runs its gates; the recon-stage scoping
-    (``agent_id.startswith('recon-stage-')``) lives at the call site in
+    (``shared/agent_identity.py::AgentIdentity.is_recon_stage``) lives at the call site in
     ``task_interceptor.py``, not here.
 
     ASYNC, and intrinsically non-blocking (task 3778). Gate 2's
@@ -472,15 +475,15 @@ async def check(
       tests/test_recon_write_policy.py, including the differential
       worktree case, so the argument fails loudly if a detector rule
       changes underneath it.
-    * ``pure_gate`` — :func:`is_pure_gate_metadata`, carrying task 3751's
-      rule 5 (pending + deterministic + pure gate). This is the ONLY
-      behavior change task 3751 makes at this gate. A pure gate
-      (``always_escalates`` truthy, no ``before_done``) never acquires a
-      worktree or branch, so the bare lock is never evidence for it; a
-      pending deterministic task WITH ``before_done`` keeps the signal
-      because it may be mid-deploy inside ``DeterministicRunner``. See
-      :func:`is_pure_gate_metadata` for the residual escalate-then-block
-      write window this accepts.
+    * ``pure_gate`` — ``shared/src/shared/gate_declaration.py::GateDeclaration.is_pure_human_gate``,
+      carrying task 3751's rule 5 (pending + deterministic + pure gate).
+      This is the ONLY behavior change task 3751 makes at this gate. A pure
+      gate never acquires a worktree or branch, so the bare lock is never
+      evidence for it; a pending deterministic task WITH ``before_done``
+      keeps the signal because it may be mid-deploy inside
+      ``DeterministicRunner``. See the
+      ``services/live_workflow_detector.py`` module docstring for the
+      residual escalate-then-block write window this accepts.
 
     ``task_snapshot`` (task 2964) is the caller's FULL task dict, from which
     :func:`_corroboration_verdict` derives the detector's ``corroborated``
@@ -599,7 +602,7 @@ async def check(
             project_root,
             status=live_status,
             task_kind=parsed_metadata.get('task_kind'),
-            pure_gate=is_pure_gate_metadata(parsed_metadata),
+            pure_gate=gate_declaration(parsed_metadata).is_pure_human_gate,
             unclaimed_awaiting_dependency=(
                 _rule_6_applies_to_target(target_status)
                 and is_unclaimed_awaiting_dependency(task_snapshot, dependency_statuses)
@@ -730,17 +733,8 @@ def _pure_terminal_annotation_merge(update_kwargs: dict) -> dict | None:
         (any ``update_task`` parameter not on that allowlist, including a
         content-mutating field added after this predicate was written)
         disqualifies unconditionally: fail CLOSED, not open.
-    (b) The effective metadata merge mode is ``'merge'`` — classified inline
-        (``metadata_mode == 'merge'``, or both ``metadata_mode`` and ``append``
-        omitted → the merge default) WITHOUT importing the backend (keeps this
-        module dependency-light). Anything else — an explicit non-merge
-        ``metadata_mode``, or ``append`` in any non-``None`` state (incl.
-        ``append=False``) — is treated as non-merge and disqualifies here. NB:
-        ``sqlite_task_backend._resolve_metadata_mode`` now REJECTS a bare
-        ``append=False`` metadata write outright (the task-2180 metadata-wipe
-        guard) rather than mapping it to 'replace'; that does not affect this
-        predicate, whose own conservative classification already treats
-        ``append=False`` as non-merge → disqualify. ``replace`` would clobber
+    (b) ``metadata_mode == 'merge'``. Any other value, a missing mode
+        included, disqualifies: fail closed. ``replace`` would clobber
         load-bearing keys; ``additive`` cannot overwrite/clear the target key
         (scalar-collision old-wins) — only ``merge`` both preserves other keys
         and overwrites the target.
@@ -754,10 +748,7 @@ def _pure_terminal_annotation_merge(update_kwargs: dict) -> dict | None:
     ):
         return None
 
-    metadata_mode = update_kwargs.get('metadata_mode')
-    append = update_kwargs.get('append')
-    is_merge_mode = metadata_mode == 'merge' or (metadata_mode is None and append is None)
-    if not is_merge_mode:
+    if update_kwargs.get('metadata_mode') != 'merge':
         return None
 
     parsed = raw_metadata_dict(

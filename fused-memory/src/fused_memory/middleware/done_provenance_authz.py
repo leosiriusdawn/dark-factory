@@ -47,6 +47,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, get_args
 
+from shared.agent_identity import parse_agent_identity
 from shared.task_metadata import DoneProvenance
 
 # Fail-CLOSED module default, used whenever a config hop is missing, None, or
@@ -114,7 +115,7 @@ def resolve_deterministic_provenance_allowed_prefixes(config: Any) -> tuple[str,
     Returns :data:`_DEFAULT_ALLOWED_PREFIXES` (empty → deny everyone) unless
     the leaf is a real ``list`` of real ``str``. The ``isinstance(value, list)``
     check is load-bearing rather than defensive boilerplate: a bare STRING
-    would still satisfy the ``startswith`` call below, so accepting one would
+    would still satisfy the prefix match below, so accepting one would
     silently treat the whole string as a single prefix — a mis-typed config
     value that reads as working while gating on something the operator never
     wrote.
@@ -147,11 +148,7 @@ def resolve_deterministic_provenance_authorization(
     is config-free by design.
     """
     prefixes = resolve_deterministic_provenance_allowed_prefixes(config)
-    if (
-        isinstance(agent_id, str)
-        and agent_id
-        and any(agent_id.startswith(prefix) for prefix in prefixes)
-    ):
+    if parse_agent_identity(agent_id).matches_prefix(prefixes):
         return DoneProvenanceAuthzDecision(allowed=True)
 
     return DoneProvenanceAuthzDecision(

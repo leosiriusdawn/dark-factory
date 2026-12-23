@@ -63,6 +63,7 @@ from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
+import _checkout as _checkout
 from shared.dispatch_acquire import is_dispatch_acquire
 from shared.project_layout import default_project_root, runs_db, tasks_db
 from shared.run_events import EventType

@@ -1,11 +1,15 @@
-"""How a docs-lane request lands: verified alone on the main tip, landed through its own CAS.
+"""How a docs-lane request lands: down the code pipeline when it is busy, inline here when it is idle.
 
-A docs-lane request never joins the speculative chain (task 10996). It holds the
-local verify host, where a narrow gate's checks run, for the whole landing,
-merges onto the main tip, and runs the docs checks only when the narrow gate
-decides that real merge is docs-only; any other decision returns it to the
-normal lane. When main moves under it, the
-docs gate is decided again on the rebased tree against the new main tip, as a
+``docs_route`` decides once, at the pick. A docs-lane request picked while the
+pipeline is busy rides it: a chain link or batch member, verified by the full
+gate on whatever host it leases (task 14035). One picked while the lane is idle
+lands here, alone on the main tip, through its own CAS (task 10996).
+
+On the idle route the request holds the local verify host, where a narrow
+gate's checks run, for the whole landing, merges onto the main tip, and runs the
+docs checks only when the narrow gate decides that real merge is docs-only; any
+other decision returns it to the normal lane. When main moves under it, the docs
+gate is decided again on the rebased tree against the new main tip, as a
 fresh docs-lane merge onto that tip would be. Only a miss in the request's own
 change returns it. An operator or admission halt holds the landing before main
 advances. A landing that raises or is cancelled after its merge still discards
@@ -14,13 +18,14 @@ the merge worktree. Rationale: docs/narrow-merge-gate.md.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeVar
 
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.types import Decided, MergeOutcome, MergeRequest
+from orchestrator.merge_lane.types import Decided, MergeLaneName, MergeOutcome, MergeRequest
 from orchestrator.narrow_gate_class import GateMiss, MergeGateResolution, MissReason, is_docs_path
 from orchestrator.verify import narrow_merge_gate_decision
 
@@ -28,6 +33,29 @@ if TYPE_CHECKING:
     from orchestrator.git_ops import AdvanceOutcome
     from orchestrator.narrow_gate_plan import NarrowGateDecision
     from orchestrator.verify_runner import HostLease
+
+
+class DocsRoute(StrEnum):
+    """Where a picked docs-lane request goes: landed inline here, or down the code pipeline."""
+
+    INLINE = 'inline'
+    PIPELINE = 'pipeline'
+
+
+def docs_route(
+    *,
+    picked_id: str,
+    in_flight_ids: Collection[str],
+    waiting_by_lane: Mapping[MergeLaneName, int],
+    lane_halted: Callable[[MergeLaneName], bool],
+) -> DocsRoute:
+    """The busy/idle rule for a picked docs-lane request; rationale: docs/narrow-merge-gate.md."""
+    if any(request_id != picked_id for request_id in in_flight_ids):
+        return DocsRoute.PIPELINE
+    code_waiting = any(
+        count > 0 and lane != 'docs' and not lane_halted(lane) for lane, count in waiting_by_lane.items()
+    )
+    return DocsRoute.PIPELINE if code_waiting else DocsRoute.INLINE
 
 
 @dataclass(frozen=True)

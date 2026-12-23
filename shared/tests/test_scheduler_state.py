@@ -38,6 +38,7 @@ from shared.scheduler_state import (
 
 _SNAPSHOT_KEYS = {
     'skip_counts',
+    'passed_over_counts',
     'parks',
     'park_stacks',
     'pin_reservations',
@@ -85,6 +86,7 @@ _FAIRNESS_STACK_ENTRY = {
 def _populated() -> SchedulerStateSnapshot:
     return SchedulerStateSnapshot(
         skip_counts={'T3': 2},
+        passed_over_counts={'T5': 3},
         parks={'P': ParkRecord(modules=('pin/mod',), installed_at=_INSTALLED_AT)},
         park_stacks={'pin/mod': (_FAIRNESS_STACK_ENTRY, _PIN_STACK_ENTRY)},
         pin_reservations={'P': ParkRecord(modules=('pin/mod', 'pin/other'), installed_at=_INSTALLED_AT)},
@@ -139,6 +141,7 @@ class TestEmpty:
     def test_wire_form_values_are_empty(self) -> None:
         assert SchedulerStateSnapshot.empty().to_json() == {
             'skip_counts': {},
+            'passed_over_counts': {},
             'parks': {},
             'park_stacks': {},
             'pin_reservations': {},
@@ -281,6 +284,22 @@ class TestPinnedTier:
         assert snap.pin_orders == {}
         assert snap.base_tiers == {}
         assert snap.effective_priorities == {'A': 'low'}
+
+
+class TestPassedOverCounts:
+    """Each task's scans that dispatched a lower-ranked candidate while it waited (task 3825, PRD C8)."""
+
+    def test_the_counts_reach_the_wire_and_round_trip(self) -> None:
+        wire = _populated().to_json()
+        assert wire['passed_over_counts'] == {'T5': 3}
+        assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(wire))).passed_over_counts == {'T5': 3}
+
+    def test_an_older_producers_wire_form_parses_with_no_counts(self) -> None:
+        wire = SchedulerStateSnapshot(skip_counts={'A': 1}).to_json()
+        del wire['passed_over_counts']
+        snap = SchedulerStateSnapshot.from_json(wire)
+        assert snap.passed_over_counts == {}
+        assert snap.skip_counts == {'A': 1}
 
 
 class TestHolderRolesAndBuiltOn:

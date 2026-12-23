@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from _dispatch_argv import assert_uncalled_builtins_denied, claude_argv
+from _dispatch_argv import assert_uncalled_builtins_denied, invoke_agent_argv
 from _orch_helpers import pydantic_spec, stamp_stock_routing_config
 from _recording_event_store import _RecordingEventStore
 from _review_checkpoint_root import review_scratch_root
@@ -74,7 +74,7 @@ async def test_deep_reviewer_dispatch_argv(monkeypatch, strict):
     with review_scratch_root('review-dispatch-argv-') as project_root:
         await _make_checkpoint(strict_mcp_config=strict, project_root=project_root).run_focused()
 
-    argv = claude_argv(mock_invoke.call_args.kwargs)
+    argv = await invoke_agent_argv(mock_invoke.call_args.kwargs)
     assert_uncalled_builtins_denied(argv, 'deep_reviewer')
     assert ('--strict-mcp-config' in argv) is strict
 

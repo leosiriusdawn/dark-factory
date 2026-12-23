@@ -98,6 +98,7 @@ from _config_reload_gate import load_transport, transport_not_importable_remedy
 from git_env import scrubbed_git_env
 
 try:
+    import _checkout as _checkout
     from shared.merge_state import (
         LIVE_STATES,
         SUBMIT_NON_TERMINAL,
@@ -106,8 +107,11 @@ try:
         MergeSubmitStatus,
     )
 except ImportError as exc:
-    # Not stdlib. Under the venvless fallback interpreter this fails, and
-    # _MergeQueue.connect turns it into the remedy before any name is used.
+    # The bind or the import can still fail: an interpreter without tomllib,
+    # or a checkout _checkout cannot bind (CheckoutBindingError is an
+    # ImportError). _MergeQueue.connect turns that into the remedy before any
+    # name is used. Under the venvless fallback both succeed, and the remedy
+    # comes from load_transport's httpx import instead.
     _MERGE_STATE_UNAVAILABLE: ImportError | None = exc
 else:
     _MERGE_STATE_UNAVAILABLE = None

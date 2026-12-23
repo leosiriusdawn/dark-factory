@@ -20,6 +20,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, ValidationError
+from shared.agent_identity import parse_agent_identity
+from shared.external_dep import ExternalDep
 from shared.followup_hold_records import (
     FINDING_SET_HOLD_METADATA_KEY,
     FOLLOWUP_HOLD_METADATA_KEY,
@@ -32,10 +34,9 @@ from shared.followup_hold_records import (
 )
 from shared.mcp_envelope import McpErrorType
 from shared.project_id import normalize_project_id
-from shared.task_metadata import ExternalDep
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import ACTIVE, TaskStatus
-from shared.task_transitions import ActorClass, derive_actor_class
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.task_backend_errors import (
@@ -496,7 +497,7 @@ def releases_holder(task: Mapping[str, object], status: str, *, release_holder: 
 
 def may_strip_holder_edge(agent_id: str | None) -> bool:
     """Open question 2: only a human may drop a held task's holder edge through a dependency replacement."""
-    return derive_actor_class(agent_id) is ActorClass.HUMAN
+    return parse_agent_identity(agent_id).actor_class is ActorClass.HUMAN
 
 
 _HOLDER_EDGE_STRIP_HINT = (

@@ -29,7 +29,8 @@ from _manifest_resync_fixtures import (
     task_metadata,
     write_prd_family,
 )
-from shared.capability_manifest import DeliveredCheckMeta, DeliveredChecksStamp, checks_digest
+from shared.capability_manifest import checks_digest
+from shared.delivered_check import DeliveredCheckMeta, DeliveredChecksStamp
 
 from fused_memory.reconciliation import cli_stage_runner
 from fused_memory.server.manifest_resync import (
@@ -313,7 +314,7 @@ async def test_a_task_record_repair_is_never_overwritten(main_repo: Path) -> Non
         repaired = {**_grep_entry(FIRST), 'pattern': 'RepairedFutureSymbol'}
         updated = await stack.call('update_task', {
             'id': task_id, 'project_root': str(main_repo),
-            'metadata': {'delivered_checks': [repaired]},
+            'metadata': {'delivered_checks': [repaired]}, 'metadata_mode': 'merge',
         })
         assert updated.get('success', True) is not False and 'error' not in updated, updated
         _append(main_repo, 'foo', task_id, [FIRST, SECOND])
@@ -489,7 +490,7 @@ _RESYNC_LOGGER = 'fused_memory.server.manifest_resync'
 
 async def _repair(stack, root, task_id, entries):
     updated = await stack.call('update_task', {
-        'id': task_id, 'project_root': str(root), 'metadata': {'delivered_checks': entries},
+        'id': task_id, 'project_root': str(root), 'metadata': {'delivered_checks': entries}, 'metadata_mode': 'merge',
     })
     assert updated.get('success', True) is not False and 'error' not in updated, updated
 
@@ -546,7 +547,7 @@ async def test_a_repair_landing_during_the_pass_is_never_overwritten(main_repo: 
             if not landed:
                 landed.append(True)
                 await stack.interceptor.update_task(
-                    task_id, project_root, metadata=json.dumps({'delivered_checks': [repaired]}),
+                    task_id, project_root, metadata=json.dumps({'delivered_checks': [repaired]}), metadata_mode='merge',
                 )
             return task
 

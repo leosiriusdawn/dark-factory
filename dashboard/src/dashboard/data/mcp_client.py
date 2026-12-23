@@ -109,7 +109,7 @@ class _BoundSession:
 # Session cache: one per base URL, reused across poll cycles. A session has no
 # retry schedule, so a call is never re-posted after a failure that may have
 # reached the server; that is what keeps the dashboard's own writes
-# (app.py::_mcp_write_proxy, which carry no client_op_id) from double-applying,
+# (api/write_proxy.py::_mcp_write_proxy, which carry no client_op_id) from double-applying,
 # with mcp_fanout.py::first_success's ambiguous_result.
 _sessions: dict[str, _BoundSession] = {}
 
@@ -196,16 +196,17 @@ async def mcp_tool_call(
     instance method with no knowledge of ``_sessions``, so it cannot evict
     itself, while every MCP
     caller passes through here — which means callers in other modules are
-    covered too, notably ``task_runtime.py::_probe_one``, whose own ``wait_for``
-    cancels this call and which previously did not invalidate at all.
+    covered too, notably
+    ``dashboard/src/dashboard/data/escalation_probe.py::probe_escalation_urls``,
+    whose own enclosing deadline cancels this call.
 
     The guard catches ONLY the three hang-shaped exits and always re-raises:
     ``asyncio.CancelledError``, the builtin ``TimeoutError``, and
     ``httpx.TimeoutException`` — a per-request budget expiring. An equal outer
     ``wait_for`` used to convert that expiry into a cancellation; one sized by
     ``enclosing_deadline`` lets it arrive as itself, and evicting on it keeps
-    the task-4958 guarantee for ``task_runtime.py::_probe_one`` and the other
-    escalation-URL probes. It deliberately does
+    the task-4958 guarantee for
+    ``dashboard/src/dashboard/data/escalation_probe.py::probe_escalation_urls``. It deliberately does
     not catch ``httpx.HTTPStatusError`` / ``ValueError``: teardown policy for
     those already belongs to the callers (``mcp_fanout.first_success``
     invalidates a failed path), and a blanket handler would force a cold three-post handshake on every 500 while
@@ -239,6 +240,6 @@ def enclosing_deadline(per_request_timeout: float) -> float:
     only a bare ``TimeoutError``. A saturated pool fails the FIRST post's
     acquisition, so one budget plus headroom is enough for that failure to
     reach the caller's OWN except clause (``mcp_fanout.py::first_success``, or
-    a probe's) so ``mcp_fanout.py::describe_exc`` can name it.
+    ``escalation_probe.py::probe_escalation_urls``) so ``mcp_fanout.py::describe_exc`` can name it.
     """
     return per_request_timeout + _ENCLOSING_DEADLINE_HEADROOM_SECONDS

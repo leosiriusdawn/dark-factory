@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _fm_cancel_children_stack import Stack, StackFactory
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from escalation.store_identity import StoreIdentity
@@ -45,6 +45,7 @@ from shared.cancel_dispositions import (
     parse_entries,
 )
 from shared.project_layout import escalation_queue_dir
+from shared.task_transitions import ActorClass
 
 pytestmark = pytest.mark.medium
 
@@ -135,8 +136,8 @@ async def rig(tmp_path: Path) -> AsyncIterator[_Rig]:
             queue = EscalationQueue(escalation_queue_dir(root))
             harness._escalation_queue = queue
 
-            def resolved_on_the_loop(record: Escalation) -> None:
-                loop.call_soon_threadsafe(harness._on_escalation_resolved, record)
+            def resolved_on_the_loop(event: ResolutionEvent) -> None:
+                loop.call_soon_threadsafe(harness._on_escalation_resolved, event)
 
             queue.set_resolve_callback(resolved_on_the_loop)
             server = create_server(
@@ -341,7 +342,7 @@ async def test_abandoning_the_residue_record_of_a_cancelled_parent_is_refused(ri
     assert stack.reconciler is not None
     parent = await stack.seed('pending', 'P')
     child = await stack.seed('pending', 'C2', {'spawned_from': parent})
-    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root, actor=ActorClass.HUMAN)
     await stack.reconciler.reconcile_task(
         task_id=parent, transition='cancelled', project_id=stack.project_id,
         project_root=stack.root, task_before=await stack.read(parent),

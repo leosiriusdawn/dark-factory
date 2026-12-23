@@ -18,10 +18,19 @@ from typing import TYPE_CHECKING
 
 from shared.storm_counter import KeyedStormCounters
 
-from escalation.dedupe import file_or_fold_l1
+from escalation.categories import EscalationCategory
+from escalation.dedupe import DedupeConfig, compute_content_fingerprint
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingFailed,
+    FilingPolicy,
+    Folded,
+    SentinelSubject,
+)
+from escalation.models import Sentinel
 
 if TYPE_CHECKING:
-    from escalation.queue import EscalationQueue
     from escalation.store_identity import StoreIdentity
 
 logger = logging.getLogger(__name__)
@@ -29,9 +38,8 @@ logger = logging.getLogger(__name__)
 DEFAULT_MISMATCH_STREAK_THRESHOLD = 5
 DEFAULT_MISMATCH_STREAK_WINDOW_SECONDS = 3600.0
 
-_SUBJECT_PREFIX = 'mcp-project-root-mismatch'
 _AGENT_ROLE = 'harness-project-root-guard'
-_CATEGORY = 'infra_issue'
+_CATEGORY = EscalationCategory.INFRA_ISSUE
 _FINDING_CATEGORY = 'project_root_mismatch'
 _LOG_LABEL = 'project_root mismatch storm escape'
 _SUGGESTED_ACTION = (
@@ -69,13 +77,13 @@ class MismatchStreak:
 
     def __init__(
         self,
-        queue: EscalationQueue,
+        filer: EscalationFiler,
         *,
         threshold: int = DEFAULT_MISMATCH_STREAK_THRESHOLD,
         window_seconds: float = DEFAULT_MISMATCH_STREAK_WINDOW_SECONDS,
         time_provider: Callable[[], float] = time.monotonic,
     ) -> None:
-        self._queue = queue
+        self._filer = filer
         self._threshold = _require_positive_int(threshold)
         self._window_seconds = _require_positive_finite(window_seconds)
         self._now = time_provider
@@ -139,18 +147,11 @@ class MismatchStreak:
             f'suggested_action: {_SUGGESTED_ACTION}',
             f'refusal: {refusal}',
         ])
-        minted = file_or_fold_l1(
-            self._queue,
-            project_id=identity.project_id or identity.kind,
-            subject=f'{_SUBJECT_PREFIX}-{hashlib.sha256(bytes(resolved)).hexdigest()[:16]}',
-            category=_CATEGORY,
-            finding_category=_FINDING_CATEGORY,
-            agent_role=_AGENT_ROLE,
-            summary=summary,
-            detail=detail,
-            log=logger,
-            log_label=_LOG_LABEL,
+        project_id = identity.project_id or identity.kind
+        subject = SentinelSubject(
+            Sentinel.MCP_PROJECT_ROOT_MISMATCH, hashlib.sha256(bytes(resolved)).hexdigest()[:16],
         )
+        minted = self._file_draft(project_id, subject, summary, detail)
         logger.error(
             'project_root %s refused %d times within %s on escalation store %s: %s',
             asserted_root,
@@ -159,3 +160,48 @@ class MismatchStreak:
             identity.queue_dir,
             'filed a NEW infra_issue L1' if minted else 'folded into the open record or failed',
         )
+
+    def _file_draft(
+        self, project_id: str, subject: SentinelSubject, summary: str, detail: str,
+    ) -> bool:
+        """File the storm record, or fold it into the root's open one; True iff a record was minted.
+
+        The fold key is the ``(category, finding_category, project_id:subject)``
+        content fingerprint, so a storm recurring for days keeps ONE pending
+        record and raises its ``dedupe_count``.  The guard runs off the event
+        loop (FastMCP's threadpool for a sync tool, ``check_off_loop`` for an
+        async one), so this files with ``file_blocking``.  Only a failed write
+        (``FilingFailed``) is logged and swallowed; a misuse of the filer stays
+        loud.
+        """
+        draft = EscalationDraft(
+            subject=subject,
+            agent_role=_AGENT_ROLE,
+            severity='blocking',
+            category=_CATEGORY,
+            summary=summary,
+            detail=detail,
+            dedupe_fingerprint=compute_content_fingerprint(
+                _CATEGORY, _FINDING_CATEGORY, [f'{project_id}:{subject.task_id}'],
+            ),
+        )
+        try:
+            outcome = self._filer.file_blocking(
+                draft, FilingPolicy.folded(DedupeConfig.for_content_fingerprint(_CATEGORY)),
+            )
+        except FilingFailed as exc:
+            logger.warning(
+                '%s (%s): failed to escalate subject=%s: %s',
+                _LOG_LABEL, _FINDING_CATEGORY, subject.task_id, exc,
+                extra={'project_id': project_id},
+            )
+            return False
+        if isinstance(outcome, Folded):
+            logger.info(
+                '%s (%s): subject=%s folded into parent_id=%s (child_id=%s) '
+                '— the condition is recurring',
+                _LOG_LABEL, _FINDING_CATEGORY, subject.task_id, outcome.parent_id, outcome.child_id,
+                extra={'project_id': project_id},
+            )
+            return False
+        return True

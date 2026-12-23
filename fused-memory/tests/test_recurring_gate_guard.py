@@ -28,6 +28,22 @@ from shared.task_statuses import ACTIVE, TERMINAL
 _DEFAULT_METADATA = object()
 
 
+def _stored(**extra: Any) -> dict[str, Any]:
+    """A STORED human-gate carrier's metadata: the shape inject_operational_routing writes.
+
+    The C6 rule (``shared/src/shared/gate_declaration.py``) reads a stored row on
+    its stored shape, so a carrier must be deterministic and always escalate; a
+    bare ``execution_class='operational'`` row is a normal task, not a carrier.
+    """
+    return {
+        'execution_class': 'operational',
+        'operational_mode': 'gate',
+        'task_kind': 'deterministic',
+        'always_escalates': True,
+        **extra,
+    }
+
+
 def _row(
     task_id: str = '5902',
     status: str = 'pending',
@@ -49,10 +65,7 @@ def _row(
         'title': title,
         'status': status,
         'metadata': (
-            {'execution_class': 'operational', 'operational_mode': 'gate',
-             'gate_subject': '5879'}
-            if metadata is _DEFAULT_METADATA
-            else metadata
+            _stored(gate_subject='5879') if metadata is _DEFAULT_METADATA else metadata
         ),
     }
     payload.update(extra)
@@ -256,43 +269,47 @@ class TestExtractGateSubject:
 
 
 class TestIsGateSubmission:
-    """is_gate_submission(metadata) -> bool.
+    """is_gate_submission(metadata) -> bool: the C6 rule, read after inject_operational_routing.
 
-    | execution_class | operational_mode | is_gate_submission |
-    |-----------------|------------------|--------------------|
-    | operational     | 'gate'           | True               |
-    | operational     | absent           | True  (default)    |
-    | operational     | 'llm'            | False              |
-    | code_tdd        | (any)            | False              |
-    | decision        | (any)            | False              |
-    | absent          | (any)            | False              |
+    A submission is a human gate when, once the submit-time coercion has run,
+    ``task_kind == 'deterministic'`` and ``always_escalates is True``
+    (``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``).
+    The coercion turns every ``operational`` and ``decision`` submission into
+    a deterministic pure gate, whatever its ``operational_mode``.
+
+    | execution_class | other declared keys                         | is_gate_submission |
+    |-----------------|---------------------------------------------|--------------------|
+    | operational     | operational_mode 'gate' / absent / 'llm' /  | True               |
+    |                 | 1 / 'false'                                 |                    |
+    | decision        | (any)                                       | True               |
+    | code_tdd        | operational_mode 'gate'                     | False              |
+    | absent          | operational_mode 'gate'                     | False              |
+    | absent          | task_kind deterministic, always_escalates   | True (pre-declared)|
     """
 
-    def test_operational_with_explicit_gate_is_a_gate(self):
+    @pytest.mark.parametrize(
+        'operational_mode',
+        ['gate', 'llm', 1, 'false', None],
+        ids=['gate', 'llm', 'int-1', 'string-false', 'explicit-none'],
+    )
+    def test_operational_with_any_mode_is_a_gate(self, operational_mode):
         from fused_memory.middleware.recurring_gate_guard import is_gate_submission
 
-        assert (
-            is_gate_submission(
-                {'execution_class': 'operational', 'operational_mode': 'gate'}
-            )
-            is True
-        )
+        metadata = {'execution_class': 'operational', 'operational_mode': operational_mode}
+        assert is_gate_submission(metadata) is True
 
     def test_operational_with_absent_mode_is_a_gate(self):
         from fused_memory.middleware.recurring_gate_guard import is_gate_submission
 
-        # TaskMetadata.operational_mode is Literal['gate','llm'] = 'gate', and
-        # inject_operational_routing coerces operational+absent to a pure gate.
         assert is_gate_submission({'execution_class': 'operational'}) is True
 
-    def test_operational_llm_is_not_a_gate(self):
+    def test_decision_is_a_gate(self):
         from fused_memory.middleware.recurring_gate_guard import is_gate_submission
 
+        assert is_gate_submission({'execution_class': 'decision'}) is True
         assert (
-            is_gate_submission(
-                {'execution_class': 'operational', 'operational_mode': 'llm'}
-            )
-            is False
+            is_gate_submission({'execution_class': 'decision', 'operational_mode': 'gate'})
+            is True
         )
 
     def test_code_tdd_is_not_a_gate(self):
@@ -305,36 +322,29 @@ class TestIsGateSubmission:
             is False
         )
 
-    def test_decision_is_not_a_gate(self):
-        from fused_memory.middleware.recurring_gate_guard import is_gate_submission
-
-        assert (
-            is_gate_submission(
-                {'execution_class': 'decision', 'operational_mode': 'gate'}
-            )
-            is False
-        )
-
     def test_absent_execution_class_is_not_a_gate(self):
         from fused_memory.middleware.recurring_gate_guard import is_gate_submission
 
         assert is_gate_submission({'operational_mode': 'gate'}) is False
 
-    def test_truthy_non_matching_operational_mode_is_not_a_gate(self):
+    def test_a_pre_declared_deterministic_gate_is_a_gate(self):
         from fused_memory.middleware.recurring_gate_guard import is_gate_submission
 
-        # Value-sensitive, mirroring TaskInterceptor._is_gate_metadata: a
-        # truthy non-'gate' value must not satisfy the predicate.
         assert (
-            is_gate_submission(
-                {'execution_class': 'operational', 'operational_mode': 1}
-            )
+            is_gate_submission({'task_kind': 'deterministic', 'always_escalates': True})
+            is True
+        )
+
+    def test_a_pre_declared_gate_is_value_sensitive(self):
+        from fused_memory.middleware.recurring_gate_guard import is_gate_submission
+
+        # The rule tests ``always_escalates is True``: 'true' and 1 are not True.
+        assert (
+            is_gate_submission({'task_kind': 'deterministic', 'always_escalates': 'true'})
             is False
         )
         assert (
-            is_gate_submission(
-                {'execution_class': 'operational', 'operational_mode': 'false'}
-            )
+            is_gate_submission({'task_kind': 'deterministic', 'always_escalates': 1})
             is False
         )
 
@@ -405,6 +415,23 @@ class TestFindOpenGate:
         assert find_open_gate([code_tdd], '5879') is None
         assert find_open_gate([llm], '5879') is None
 
+    def test_a_stored_legacy_operational_normal_task_is_not_a_carrier(self):
+        """Stored rows are read on their stored shape, never re-coerced (D10).
+
+        reify 5376's shape, ``execution_class='operational'`` on a normal task,
+        dispatches to an agent, so it is no open human gate for its subject.
+        """
+        from fused_memory.middleware.recurring_gate_guard import find_open_gate
+
+        legacy = _row(
+            metadata={
+                'execution_class': 'operational',
+                'operational_mode': 'gate',
+                'gate_subject': '5879',
+            }
+        )
+        assert find_open_gate([legacy], '5879') is None
+
     def test_empty_corpus_returns_none(self):
         from fused_memory.middleware.recurring_gate_guard import find_open_gate
 
@@ -414,13 +441,7 @@ class TestFindOpenGate:
         from fused_memory.middleware.recurring_gate_guard import find_open_gate
 
         # The measured 5902/5916/5929 population keys its subject this way.
-        row = _row(
-            metadata={
-                'execution_class': 'operational',
-                'operational_mode': 'gate',
-                'stranded_task_id': '5879',
-            }
-        )
+        row = _row(metadata=_stored(stranded_task_id='5879'))
         hit = find_open_gate([row], '5879')
         assert hit is not None
         assert hit['id'] == '5902'
@@ -428,12 +449,7 @@ class TestFindOpenGate:
     def test_stored_carrier_keyed_by_related_task_id_alias_matches(self):
         from fused_memory.middleware.recurring_gate_guard import find_open_gate
 
-        row = _row(
-            metadata={
-                'execution_class': 'operational',
-                'related_task_id': '5879',
-            }
-        )
+        row = _row(metadata=_stored(related_task_id='5879'))
         hit = find_open_gate([row], '5879')
         assert hit is not None
         assert hit['id'] == '5902'
@@ -441,9 +457,7 @@ class TestFindOpenGate:
     def test_stored_int_subject_matches_incoming_string(self):
         from fused_memory.middleware.recurring_gate_guard import find_open_gate
 
-        row = _row(
-            metadata={'execution_class': 'operational', 'gate_subject': 5879}
-        )
+        row = _row(metadata=_stored(gate_subject=5879))
         hit = find_open_gate([row], '5879')
         assert hit is not None
         assert hit['id'] == '5902'
@@ -473,11 +487,7 @@ class TestFindOpenGate:
     def test_json_string_metadata_on_a_stored_row_still_matches(self):
         from fused_memory.middleware.recurring_gate_guard import find_open_gate
 
-        row = _row(
-            metadata=json.dumps(
-                {'execution_class': 'operational', 'gate_subject': '5879'}
-            )
-        )
+        row = _row(metadata=json.dumps(_stored(gate_subject='5879')))
         hit = find_open_gate([row], '5879')
         assert hit is not None
         assert hit['id'] == '5902'
@@ -543,7 +553,7 @@ class TestRecurringGateError:
         from fused_memory.middleware.recurring_gate_guard import recurring_gate_error
 
         hint = recurring_gate_error(self._existing(), '5879')['hint']
-        assert 'append=True' in hint
+        assert "text_mode='append'" in hint
         assert 'description' in hint
         assert 'updated_task' in hint
 
@@ -610,6 +620,20 @@ class TestRecurringGateGuardError:
         assert fetch.await_count == 0
 
     @pytest.mark.asyncio
+    async def test_alias_recon_spelling_is_not_exempt(self):
+        # 'reconciliation-stage-2' is a recon stage, so it is refused like one.
+        from fused_memory.middleware.recurring_gate_guard import (
+            recurring_gate_guard_error,
+        )
+
+        fetch = self._corpus(_row(task_id='5902'))
+        err = await recurring_gate_guard_error(
+            _gate_meta(), 'reconciliation-stage-2', '/p', fetch_tasks=fetch
+        )
+        assert err is not None
+        assert err['error_type'] == 'RecurringGateViolation'
+
+    @pytest.mark.asyncio
     async def test_non_gate_submission_does_no_io(self):
         from fused_memory.middleware.recurring_gate_guard import (
             recurring_gate_guard_error,
@@ -650,9 +674,7 @@ class TestRecurringGateGuardError:
             recurring_gate_guard_error,
         )
 
-        fetch = self._corpus(
-            _row(metadata={'execution_class': 'operational', 'gate_subject': '5858'})
-        )
+        fetch = self._corpus(_row(metadata=_stored(gate_subject='5858')))
         assert (
             await recurring_gate_guard_error(
                 _gate_meta(), 'recon-stage-task_knowledge_sync', '/p', fetch_tasks=fetch
@@ -662,19 +684,40 @@ class TestRecurringGateGuardError:
         assert fetch.await_count == 1
 
     @pytest.mark.asyncio
-    async def test_matching_open_carrier_is_rejected_naming_its_id(self):
+    @pytest.mark.parametrize('agent_id', ['recon-stage-memory_consolidator', 'reconciliation-stage-2'])
+    async def test_matching_open_carrier_is_rejected_naming_its_id(self, agent_id):
+        # Either recon-stage spelling is a recon caller (PRD S14 I5).
         from fused_memory.middleware.recurring_gate_guard import (
             recurring_gate_guard_error,
         )
 
         fetch = self._corpus(_row(task_id='5902'))
         err = await recurring_gate_guard_error(
-            _gate_meta(), 'recon-stage-task_knowledge_sync', '/p', fetch_tasks=fetch
+            _gate_meta(), agent_id, '/p', fetch_tasks=fetch
         )
         assert err is not None
         assert err['error_type'] == 'RecurringGateViolation'
         assert err['existing_gate_task_id'] == '5902'
         assert '5902' in err['error']
+        assert fetch.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_a_decision_submission_duplicating_an_open_carrier_is_rejected(self):
+        """``decision`` is coerced into a human gate at submit, so it is deduped like one."""
+        from fused_memory.middleware.recurring_gate_guard import (
+            recurring_gate_guard_error,
+        )
+
+        fetch = self._corpus(_row(task_id='5916'))
+        err = await recurring_gate_guard_error(
+            {'execution_class': 'decision', 'gate_subject': '5879'},
+            'recon-stage-task_knowledge_sync',
+            '/p',
+            fetch_tasks=fetch,
+        )
+        assert err is not None
+        assert err['error_type'] == 'RecurringGateViolation'
+        assert err['existing_gate_task_id'] == '5916'
         assert fetch.await_count == 1
 
     @pytest.mark.asyncio
@@ -745,14 +788,7 @@ class TestRecurringGateGuardError:
             recurring_gate_guard_error,
         )
 
-        stored = _row(
-            task_id='3463',
-            metadata={
-                'execution_class': 'operational',
-                'operational_mode': 'gate',
-                'related_task_id': '5879',
-            },
-        )
+        stored = _row(task_id='3463', metadata=_stored(related_task_id='5879'))
         err = await recurring_gate_guard_error(
             _gate_meta(),
             'recon-stage-task_knowledge_sync',
@@ -768,14 +804,7 @@ class TestRecurringGateGuardError:
             recurring_gate_guard_error,
         )
 
-        stored = _row(
-            task_id='5916',
-            metadata={
-                'execution_class': 'operational',
-                'operational_mode': 'gate',
-                'stranded_task_id': '5879',
-            },
-        )
+        stored = _row(task_id='5916', metadata=_stored(stranded_task_id='5879'))
         fetch = self._corpus(stored)
         err = await recurring_gate_guard_error(
             _gate_meta(), 'recon-stage-task_knowledge_sync', '/p', fetch_tasks=fetch

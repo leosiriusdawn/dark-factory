@@ -485,9 +485,53 @@ async def test_verify_logs_mistagged_stage_writes(journal, caplog):
     assert stats['memories_added'] == 1
 
     messages = [r.getMessage() for r in caplog.records]
-    assert any('matched no known stage' in m and run_id in m for m in messages), (
+    assert any("no stage's tally counted" in m and run_id in m for m in messages), (
         f'expected an INFO diagnostic naming the mis-tagged op count; got {messages}'
     )
+
+
+@pytest.mark.asyncio
+async def test_verify_reports_every_uncounted_recon_stage_spelling(journal, caplog):
+    """Both recon-stage spellings are recon-stage ops (PRD S14 I5). The tally
+    counts only the canonical 'recon-stage-<stage>' id, so an op in the
+    'reconciliation-stage' spelling -- of an unknown stage or of a known one --
+    is reported by the uncounted diagnostic rather than silently dropped. A
+    non-recon op is neither counted nor reported."""
+    run_id = str(uuid.uuid4())
+    now = datetime.now(UTC)
+
+    for index, agent_id in enumerate((
+        'reconciliation-stage-1',
+        'reconciliation-stage-memory_consolidator',
+        'claude-task-9',
+        'recon-stage-memory_consolidator',
+    )):
+        await _log_write(
+            journal, causation_id=run_id, operation='add_memory',
+            agent_id=agent_id,
+            result_summary={'memory_ids': [f'm{index}'], 'stores': ['mem0']},
+        )
+
+    reports: dict[str, StageReport | dict] = {
+        'memory_consolidator': _stage_report(
+            StageId.memory_consolidator,
+            now - timedelta(minutes=1), now + timedelta(minutes=1),
+        ),
+    }
+
+    with caplog.at_level(logging.INFO, logger='fused_memory.reconciliation.stats_verifier'):
+        await verify_and_rewrite_stats(run_id, reports, journal)
+
+    report = reports['memory_consolidator']
+    assert isinstance(report, StageReport)
+    assert report.stats['memories_added'] == 1
+
+    diagnostics = [
+        r.getMessage() for r in caplog.records
+        if "no stage's tally counted" in r.getMessage() and run_id in r.getMessage()
+    ]
+    assert len(diagnostics) == 1, diagnostics
+    assert diagnostics[0].startswith('stats_verifier: 2 write_op(s)'), diagnostics
 
 
 @pytest.mark.asyncio

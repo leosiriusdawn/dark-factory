@@ -808,7 +808,7 @@ class TestInterceptorReconWritePolicy:
             return_value={'id': self._TASK_ID, 'status': 'in-progress', 'title': 'T'},
         )
         return await interceptor.update_task(
-            self._TASK_ID, '/project', metadata={'snapshot_status': 'pending'}, agent_id=AGENT_ID,
+            self._TASK_ID, '/project', metadata={'snapshot_status': 'pending'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
 

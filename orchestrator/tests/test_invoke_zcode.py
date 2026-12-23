@@ -344,6 +344,23 @@ class TestInvokeZCode:
         assert 'Write' in disallowed
         assert 'Bash' not in disallowed
 
+    async def test_the_uncalled_builtins_zcode_offers_are_denied(self, fake_zcode, worktree):
+        """invoke_agent denies the uncalled built-ins before backend dispatch,
+        so a zcode spawn carries them too: ZCode offers Agent and Skill
+        (plans/zcode-harness-probe-2026-11.md, 'Observed')."""
+        await _invoke(fake_zcode, worktree, disallowed_tools=['Bash(git push:*)', 'Write'])
+        disallowed = _flag_value(fake_zcode.capture()['argv'], '--disallowed-tools').split()
+        for name in ('Agent', 'Skill', 'Workflow'):
+            assert name in disallowed, (name, disallowed)
+
+    async def test_a_wildcard_deny_still_denies_the_uncalled_builtins(self, fake_zcode, worktree):
+        """zcode drops '*' as inexpressible, so the '*' passthrough that holds
+        on claude must not apply here: the named built-ins are still denied."""
+        await _invoke(fake_zcode, worktree, disallowed_tools=['*'])
+        disallowed = _flag_value(fake_zcode.capture()['argv'], '--disallowed-tools').split()
+        for name in ('Agent', 'Skill', 'Workflow'):
+            assert name in disallowed, (name, disallowed)
+
     async def test_an_env_file_above_the_worktree_never_reaches_zcode(self, fake_zcode, tmp_path):
         checkout = tmp_path / 'checkout'
         checkout.mkdir()

@@ -385,15 +385,18 @@ def system_python_without_the_transport():
 def venvless_checkout_copy(tmp_path, script):
     """*script* copied into a fresh checkout at <tmp_path>/checkout that holds
     everything it sources and its landing and reload steps import -- the real
-    scripts/lib, scripts/_config_reload_gate.py, scripts/_merge_queue_landing.py
-    and the scripts/git_env.py that helper imports, symlinked; the gate binds `shared` from the checkout it really lives in --
-    but NO .venv, so the script's bare-`python3` interpreter fallback is the
-    leg taken. Returns the copy."""
+    scripts/lib, scripts/_config_reload_gate.py, scripts/_merge_queue_landing.py,
+    the scripts/git_env.py that helper imports and the scripts/_checkout.py both
+    bind through, symlinked; _checkout resolves its own real path, so it binds
+    the members of the checkout it really lives in -- but NO .venv, so the
+    script's bare-`python3` interpreter fallback is the leg taken. Returns the
+    copy."""
     scripts_dir = tmp_path / "checkout" / "scripts"
     scripts_dir.mkdir(parents=True)
     copy = scripts_dir / script.name
     shutil.copy2(script, copy)
-    for imported in ("lib", "_config_reload_gate.py", "_merge_queue_landing.py", "git_env.py"):
+    linked = ("lib", "_config_reload_gate.py", "_merge_queue_landing.py", "git_env.py", "_checkout.py")
+    for imported in linked:
         (scripts_dir / imported).symlink_to(script.parent / imported)
     return copy
 

@@ -283,7 +283,13 @@ def _reasons_for(
 
 def _streak(harness: Harness) -> int:
     """The current run of genuine session-resume failures."""
-    return harness._session_resume_fallback_streak
+    return harness._session_resume_failures.value(None)
+
+
+def _seed_streak(harness: Harness, n: int) -> None:
+    """Put a run of *n* genuine session-resume failures in progress."""
+    for _ in range(n):
+        harness._session_resume_failures.bump(None)
 
 
 def _chain_stamp(harness: Harness) -> float | None:
@@ -1405,7 +1411,7 @@ class TestAdoptFilesConfigDirAmbiguousL1:
         wt = self._ambiguous_worktree(harness)
         # A ``time.monotonic()`` reading, matching what _run_slot stamps.
         seeded_at = time.monotonic()
-        harness._session_resume_fallback_streak = 7
+        _seed_streak(harness, 7)
         harness._last_session_resume_fallback_at = seeded_at
 
         _adopt(harness, wt, '3464')
@@ -3911,7 +3917,7 @@ class TestSessionResumeGuard:
             'resume_count': 0,
         }
         _make_archive(harness.config.project_root, 'dz1', 'uuid-delta-e2e')
-        harness._session_resume_fallback_streak = 2  # a run in progress
+        _seed_streak(harness, 2)  # a run in progress
 
         resume_id = await _drive_session_slot(harness, 'dz1', session)  # no config_dir
 
@@ -4858,6 +4864,39 @@ class TestSessionResumeStorm:
         assert _streak(harness) == 4
         assert q.submit.call_count == 1
 
+    async def test_one_storm_l1_per_run_and_a_survival_rearms_the_next_run(
+        self, harness: Harness,
+    ):
+        """Genuine failures inside the window file exactly one storm L1 however
+        many follow (the dedup holds); one surviving resume retires the run, so
+        the next run reaches the threshold again from 1."""
+        # The window is not under test, and note_resume_failed reads the real
+        # monotonic clock, so make it one no run of this test can outlast
+        # (storm_window_secs has no upper bound).
+        harness.config.session_resume = SessionResumeConfig(
+            fallback_storm_threshold=3, storm_window_secs=10**9,
+        )
+        q = self._queue()
+        q.has_open_l1 = MagicMock(side_effect=lambda _s: q.submit.call_count > 0)
+        harness._escalation_queue = q
+
+        for i in range(6):
+            harness.note_resume_failed(self._report(i))
+        assert q.submit.call_count == 1
+
+        harness.note_resume_succeeded()
+        # The operator resolved the first storm L1: the dedup no longer holds.
+        q.has_open_l1 = MagicMock(side_effect=lambda _s: q.submit.call_count > 1)
+        harness.note_resume_failed(self._report(10))
+        assert _streak(harness) == 1
+        harness.note_resume_failed(self._report(11))
+        assert q.submit.call_count == 1, 'the survival must have ended the run'
+        harness.note_resume_failed(self._report(12))
+        assert q.submit.call_count == 2
+        for i in range(13, 16):
+            harness.note_resume_failed(self._report(i))
+        assert q.submit.call_count == 2
+
     @pytest.mark.parametrize('outcome', ['miss', 'disabled'])
     async def test_sink_ignores_by_design_restore_outcomes(
         self, harness: Harness, outcome: str,
@@ -5053,7 +5092,7 @@ class TestSessionResumeStorm:
         harness.note_resume_failed(self._report(0))
         assert _streak(harness) == 1
 
-        for field in ('_session_resume_fallback_streak',
+        for field in ('_session_resume_failures',
                       '_last_session_resume_fallback_at',
                       '_eligible_but_failed_resumes'):
             assert field in vars(harness), f'{field} must be per-instance state'

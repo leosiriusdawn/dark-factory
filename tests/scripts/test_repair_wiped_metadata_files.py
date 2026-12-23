@@ -33,8 +33,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from _plan_scope import FIDELITY_FILE_LEVEL, FIDELITY_LOCK_LEVEL
 
-# All three modules live in <repo>/scripts, which tests/scripts/conftest.py puts
+# All four modules (_plan_scope, _task_db_scan, the audit and the repair) live
+# in <repo>/scripts, which tests/scripts/conftest.py puts
 # on sys.path at collection time. As of task 3456, scripts/ is ALSO listed in
 # [tool.pyright] extraPaths in the root pyproject.toml — a precondition for the
 # `scripts` module's own declared type gate — so these imports resolve
@@ -43,38 +45,28 @@ import pytest
 # falsified it. Same correction in
 # tests/scripts/test_migrate_metadata_modules_to_files.py.
 #
-# The AUDIT_EXIT_* ladder is imported by the TEST only, never by
-# repair_wiped_metadata_files.py itself (whose one _task_db_scan import is
-# UNREADABLE_STORE_ERRORS) — see the lockstep guard at the bottom of this file
+# The AuditExit ladder is imported by the TEST only, never by
+# repair_wiped_metadata_files.py itself (whose three _task_db_scan imports are
+# discover_project_roots, UNREADABLE_STORE_ERRORS and
+# discover_or_report_no_default_root) — see the lockstep guard at the bottom of this file
 # for why that asymmetry is deliberate.
-from _task_db_scan import (
-    AUDIT_EXIT_FINDINGS,
-    AUDIT_EXIT_NO_ROOT,
-    AUDIT_EXIT_NOTHING_AUDITED,
-    AUDIT_EXIT_OK,
-)
+from _task_db_scan import AuditExit
 from audit_wiped_metadata_files import (
     CLEAN_MERGE_SHA,
     CONFIRMED_NULL_SHA_DONE_PATH,
     CONTRADICTED_REAL_MERGE_SHA,
-    FIDELITY_FILE_LEVEL,
-    FIDELITY_LOCK_LEVEL,
     NO_MERGE_EVENT,
     NO_SUCCESSFUL_MERGE_SHA,
     PLAN_EVENT_TYPES,
     PLAN_EVENTS_SQL,
     AuditCoverage,
     WipeCandidate,
+    format_coverage,
 )
 from repair_wiped_metadata_files import (
     _MAX_CONSECUTIVE_LIVE_READ_FAILURES,
     ALL_DISPOSITIONS,
-    EXIT_LIVE_READ_FAILED,
-    EXIT_NO_ROOT,
-    EXIT_NOTHING_SCANNED,
-    EXIT_OK,
-    EXIT_SERVER_UNREACHABLE,
-    EXIT_WRITE_FAILED,
+    EXIT_MEANINGS,
     FAILED,
     FAILED_LIVE_READ,
     PROVENANCE_KEY,
@@ -86,6 +78,7 @@ from repair_wiped_metadata_files import (
     SKIP_LOCK_LEVEL_FIDELITY,
     SKIP_MISSING,
     SKIP_NOT_TERMINAL,
+    RepairExit,
     RepairOutcome,
     RepairResult,
     _build_parser,
@@ -102,6 +95,7 @@ from repair_wiped_metadata_files import (
 )
 from shared.mcp_envelope import McpErrorType, write_failure_reason
 from shared.mcp_session import MCP_PROTOCOL_VERSION
+from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 from shared.testing_mcp_stub import StubAnswer, StubMcpServer
@@ -299,8 +293,8 @@ def test_the_gate_and_the_payload_read_one_sanitised_list(tmp_path):
     on the filtered ``["a.py"]``, and a payload built from the RAW tuple would
     then ship ``["a.py", "   "]``. Nothing downstream catches that —
     ``shared.locking.directory_locks`` skips blanks, so the interceptor accepts
-    the junk entry and it lands in metadata.files verbatim. The audit's
-    ``_coerce_file_list`` KEEPS whitespace-only entries by design (see
+    the junk entry and it lands in metadata.files verbatim. The shared
+    ``coerce_file_list`` KEEPS whitespace-only entries by design (see
     test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry),
     so this is a real reachable input, not a hypothetical.
 
@@ -458,6 +452,17 @@ def test_classify_live_task_terminal_set_is_an_allowlist_so_new_statuses_fail_cl
     assert classify_live_task(live, _candidate(22)) == SKIP_NOT_TERMINAL
 
 
+@pytest.mark.parametrize("status", list(TaskStatus), ids=str)
+def test_classify_live_task_partitions_every_shared_status_by_terminal(status):
+    """Over the WHOLE shared vocabulary — infra-hold, merge-deferred and review
+    included, which the hand-listed tests above omit: an empty-files live task
+    is repaired exactly when shared.task_statuses.TERMINAL holds its status."""
+    live = {"status": str(status), "metadata": {"files": []}}
+
+    expected = REPAIR if status in TERMINAL else SKIP_NOT_TERMINAL
+    assert classify_live_task(live, _candidate(28)) == expected
+
+
 def test_classify_live_task_skips_a_task_whose_files_are_already_present():
     """(c) someone else repaired it, or this is a re-run. This arm is what
     makes the script idempotent and makes the post-3113 second pass a cheap
@@ -474,7 +479,7 @@ def test_classify_live_task_skips_a_missing_or_empty_live_read():
 
 
 def test_classify_live_task_still_repairs_a_corrupt_files_value():
-    """(e) the emptiness predicate is the audit's _coerce_file_list, NOT bare
+    """(e) the emptiness predicate is the shared coerce_file_list, NOT bare
     truthiness. A non-list `files`, or a list of only blanks/non-strings, is
     corrupt data carrying no scope — the audit already nominated the task on
     exactly that reading, so a divergent predicate here would make the two
@@ -489,12 +494,12 @@ def test_classify_live_task_still_repairs_a_corrupt_files_value():
 def test_classify_live_task_agrees_with_the_audit_on_a_whitespace_only_entry():
     """THE BOUNDARY OF 'byte-identical', asserted rather than left implicit.
 
-    _coerce_file_list drops empty strings and non-strings but KEEPS a
+    coerce_file_list drops empty strings and non-strings but KEEPS a
     whitespace-only entry (`"  "` is a truthy str). A task whose files is
     `["  "]` therefore has non-empty metadata_files by the audit's reading and
     is never nominated as a candidate at all. The repair must read it the same
     way — treating it as 'no scope' here would make the repair claim damage the
-    audit does not see, which is the divergence reusing _coerce_file_list
+    audit does not see, which is the divergence reusing coerce_file_list
     exists to prevent."""
     live = {"status": "done", "metadata": {"files": ["  "]}}
 
@@ -894,11 +899,14 @@ def test_failed_live_read_is_a_registered_disposition():
 
 
 def test_format_summary_echoes_the_audit_coverage_block():
-    """(c) the coverage counts travel with the result, verbatim."""
+    """(c) the summary carries the audit's own coverage block, verbatim and
+    contiguous."""
     summary = format_summary(_result([_outcome(1, REPAIR)]))
 
-    for count in ("3363", "951", "135", "2277"):
-        assert count in summary, count
+    block = format_coverage(_COVERAGE)
+    lines = summary.splitlines()
+    start = lines.index(block[0])
+    assert lines[start:start + len(block)] == block
 
 
 def test_format_summary_states_the_observable_subset_caveat_even_with_zero_repairs():
@@ -1500,10 +1508,10 @@ def test_main_exit_0_on_a_clean_project_and_still_prints_coverage(tmp_path):
 
 def test_main_exit_2_when_no_project_root_resolves(tmp_path):
     """(d) 2 = no project root resolved to a readable tasks.db. Reusing the
-    audit's discover_project_roots, which already drops roots with none."""
+    _task_db_scan's discover_project_roots, which already drops roots with none."""
     result = _run_cli("--project-root", str(tmp_path / "no-such-project"))
 
-    assert result.returncode == EXIT_NO_ROOT
+    assert result.returncode == 2
     assert "no project root" in result.stderr.lower()
 
 
@@ -1526,7 +1534,7 @@ def test_main_apply_is_the_only_way_to_write(tmp_path):
         "--project-root", str(root), "--apply", "--server-url", _CLOSED_PORT_URL
     )
 
-    assert result.returncode == EXIT_SERVER_UNREACHABLE, result.stderr
+    assert result.returncode == 4, result.stderr
     assert "could not reach the fused-memory MCP server" in result.stderr
     assert _CLOSED_PORT_URL in result.stderr
     assert "NOTHING was written" in result.stderr
@@ -1558,7 +1566,7 @@ def test_main_one_unreadable_root_does_not_abort_the_other_roots(tmp_path):
         "--project-root", str(bad), "--project-root", str(good), "--json"
     )
 
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert [p["project_root"] for p in payload["projects"]] == [str(good)]
     assert [o["task_id"] for o in payload["projects"][0]["outcomes"]] == [11]
@@ -1587,7 +1595,7 @@ def test_main_skips_a_stub_root_naming_connect_ros_reason(tmp_path):
         "--project-root", str(stub), "--project-root", str(good), "--json"
     )
 
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     assert [p["project_root"] for p in payload["projects"]] == [str(good)]
     assert [o["task_id"] for o in payload["projects"][0]["outcomes"]] == [11]
@@ -1609,7 +1617,7 @@ def test_main_exit_3_when_every_resolved_root_is_unreadable(tmp_path):
 
     result = _run_cli("--project-root", str(bad))
 
-    assert result.returncode == EXIT_NOTHING_SCANNED, result.stdout
+    assert result.returncode == 3, result.stdout
     assert "NOTHING was examined" in result.stderr
     assert "not a clean result" in result.stderr
 
@@ -1675,7 +1683,7 @@ def test_apply_reports_an_is_error_write_as_failed_and_exits_write_failed(tmp_pa
     with StubMcpServer(stateful=False, tools=_fake_fused_memory(update_task=_refuse)) as server:
         exit_code = _apply(server, root)
 
-    assert exit_code == EXIT_WRITE_FAILED
+    assert exit_code is RepairExit.WRITE_FAILED
     assert _dispositions(capsys) == [(2464, FAILED)]
 
 
@@ -1687,7 +1695,7 @@ def test_apply_against_a_normal_server_repairs_with_a_merge_mode_write(tmp_path,
         exit_code = _apply(server, root)
         writes = server.tool_call_arguments("update_task")
 
-    assert exit_code == EXIT_OK
+    assert exit_code is RepairExit.OK
     assert _dispositions(capsys) == [(2464, REPAIR)]
     assert [w["metadata_mode"] for w in writes] == ["merge"]
 
@@ -1719,7 +1727,7 @@ def test_apply_files_an_is_error_live_read_as_failed_live_read_never_skip_missin
         exit_code = _apply(server, root)
         writes = server.tool_call_arguments("update_task")
 
-    assert exit_code == EXIT_LIVE_READ_FAILED
+    assert exit_code is RepairExit.LIVE_READ_FAILED
     assert _dispositions(capsys) == [(2464, FAILED_LIVE_READ)]
     assert writes == ()
 
@@ -1729,7 +1737,7 @@ def test_apply_files_a_task_not_found_live_read_as_skip_missing_and_exits_ok(tmp
     PREDICATE WERE EVER WIDENED: a live re-read the server ANSWERED by
     confirming the task itself is gone is a benign, named skip, not an
     unread candidate. A run whose only outcome is SKIP_MISSING must still
-    exit 0 — it must not be swept into EXIT_LIVE_READ_FAILED.
+    exit 0 — it must not be swept into RepairExit.LIVE_READ_FAILED.
     """
     root = _wiped_project(tmp_path)
 
@@ -1742,7 +1750,7 @@ def test_apply_files_a_task_not_found_live_read_as_skip_missing_and_exits_ok(tmp
     with StubMcpServer(stateful=False, tools=_fake_fused_memory(get_task=task_not_found)) as server:
         exit_code = _apply(server, root)
 
-    assert exit_code == EXIT_OK
+    assert exit_code is RepairExit.OK
     assert _dispositions(capsys) == [(2464, SKIP_MISSING)]
 
 
@@ -1757,34 +1765,16 @@ def test_apply_reports_a_mid_batch_transport_death_as_exit_live_read_failed(tmp_
     with StubMcpServer(stateful=False, answer=StubAnswer.REDIRECT_307) as server:
         exit_code = _apply(server, root)
 
-    assert exit_code == EXIT_LIVE_READ_FAILED
+    assert exit_code is RepairExit.LIVE_READ_FAILED
     assert _dispositions(capsys) == [(2464, FAILED_LIVE_READ)]
-
-
-def test_exit_live_read_failed_is_distinct_from_every_other_exit_code():
-    """(b) 5 must not be a fold into 1, or into anything else. main()'s own
-    docstring states EACH CODE DENOTES EXACTLY ONE OUTCOME, and 1 specifically
-    means a WRITE was attempted and rejected — mapping an unread candidate
-    onto it would send an operator hunting for a failed write that never
-    happened, the same reasoning that made 3 and 4 separate codes.
-    """
-    codes = (
-        EXIT_OK,
-        EXIT_WRITE_FAILED,
-        EXIT_NO_ROOT,
-        EXIT_NOTHING_SCANNED,
-        EXIT_SERVER_UNREACHABLE,
-        EXIT_LIVE_READ_FAILED,
-    )
-    assert len(set(codes)) == len(codes), codes
 
 
 def test_exit_write_failed_outranks_exit_live_read_failed(tmp_path, capsys):
     """(c) PRECEDENCE: a rejected write is the more actionable signal, and 5's
     own meaning — "candidates were left unexamined" — does not describe a
     failed write. Root A produces a genuine FAILED write; root B's live
-    re-read gets no usable reply. The run must report EXIT_WRITE_FAILED, not
-    EXIT_LIVE_READ_FAILED, even though root B's candidate really was never
+    re-read gets no usable reply. The run must report RepairExit.WRITE_FAILED,
+    not RepairExit.LIVE_READ_FAILED, even though root B's candidate really was never
     judged (both counts are still fully summarised above the exit code).
     """
     root_a = _wiped_project(tmp_path, name="a", task_id=11)
@@ -1800,16 +1790,16 @@ def test_exit_write_failed_outranks_exit_live_read_failed(tmp_path, capsys):
     with StubMcpServer(stateful=False, tools=tools) as server:
         exit_code = _apply(server, root_a, root_b)
 
-    assert exit_code == EXIT_WRITE_FAILED
+    assert exit_code is RepairExit.WRITE_FAILED
     assert _dispositions(capsys) == [(11, FAILED), (22, FAILED_LIVE_READ)]
 
 
 # ---------------------------------------------------------------------------
 # Lockstep guard for the task-3817 decision that this script keeps its own
-# EXIT_* ladder instead of adopting _task_db_scan.run_audit_cli — rationale in
-# _task_db_scan.py's module docstring. The shared constants are IMPORTED below,
-# never re-spelled as 0/1/2/3 literals, or the guard would drift exactly as the
-# thing it guards against.
+# RepairExit ladder instead of adopting _task_db_scan.run_audit_cli — rationale
+# in task 3817's record, plans/review-all-s25-scripts-instruments-prd.md D12.
+# The shared enum is IMPORTED below, never re-spelled as 0/1/2/3 literals, or
+# the guard would drift exactly as the thing it guards against.
 # ---------------------------------------------------------------------------
 
 
@@ -1817,52 +1807,36 @@ def test_exit_codes_stay_in_lockstep_with_the_shared_audit_ladder():
     """The four shared codes must keep the SAME integers as Tier 3's.
 
     Task 3817 decided repair_wiped_metadata_files.py keeps its own copy of the
-    ladder that _task_db_scan.py's AUDIT_EXIT_* constants own. The two copies
+    ladder that _task_db_scan.py's AuditExit enum owns. The two copies
     were kept numerically aligned BY CONVENTION — nothing in the repo reads an
     exit code from both tools today — and this test is what freezes that
     convention, since a hand-maintained alignment nothing checks agrees only by
     luck. Renumbering a copy deliberately is allowed; it must edit this test
     rather than drift past it unnoticed.
     """
-    assert EXIT_OK == AUDIT_EXIT_OK
-    assert EXIT_WRITE_FAILED == AUDIT_EXIT_FINDINGS
-    assert EXIT_NO_ROOT == AUDIT_EXIT_NO_ROOT
-    assert EXIT_NOTHING_SCANNED == AUDIT_EXIT_NOTHING_AUDITED
+    assert int(RepairExit.OK) == int(AuditExit.OK)
+    assert int(RepairExit.WRITE_FAILED) == int(AuditExit.FINDINGS)
+    assert int(RepairExit.NO_ROOT) == int(AuditExit.NO_ROOT)
+    assert int(RepairExit.NOTHING_SCANNED) == int(AuditExit.NOTHING_AUDITED)
 
 
-def test_exit_server_unreachable_is_this_scripts_own_extension():
-    """4 is this script's own code, with no Tier-3 counterpart.
+def test_repair_exit_values_are_the_frozen_contract():
+    """0-3 shadow Tier 3 (above); 4 and 5 are this script's own extensions.
 
-    Tier 3 has no fifth code, so EXIT_SERVER_UNREACHABLE cannot be checked for
-    lockstep; pinning the literal records that the value is this script's to
-    choose. Non-collision with the Tier-3 codes needs no assertion here — it is
-    already implied: the lockstep test above proves the four AUDIT_EXIT_* values
-    ARE this script's first four codes, and
-    test_repair_exit_constants_are_pairwise_distinct proves 4 differs from all
-    four of those.
+    RepairExit is @unique, so a duplicate value fails at import: this pin
+    subsumes the old pairwise-distinct test, and catches a renumber that
+    stays distinct.
     """
-    assert EXIT_SERVER_UNREACHABLE == 4
-
-
-def test_repair_exit_constants_are_pairwise_distinct():
-    """Each code denotes EXACTLY ONE outcome — mirroring the shared module's own
-    test_audit_exit_constants_are_pairwise_distinct in
-    scripts/tests/test_task_db_scan.py.
-
-    Collapsing any pair is the silent fail-soft docs/legibility/
-    design-invariants.md forbids: folding 3 into 0 reports "examined nothing at
-    all" as a clean sweep, and folding 4 into 1 sends an operator hunting for a
-    rejected write that was never attempted.
-    """
-    codes = [
-        EXIT_OK,
-        EXIT_WRITE_FAILED,
-        EXIT_NO_ROOT,
-        EXIT_NOTHING_SCANNED,
-        EXIT_SERVER_UNREACHABLE,
-        EXIT_LIVE_READ_FAILED,
+    assert [m.value for m in RepairExit] == [0, 1, 2, 3, 4, 5]
+    assert [m.name for m in RepairExit] == [
+        "OK", "WRITE_FAILED", "NO_ROOT", "NOTHING_SCANNED",
+        "SERVER_UNREACHABLE", "LIVE_READ_FAILED",
     ]
-    assert len(set(codes)) == len(codes), codes
+
+
+def test_repair_exit_meanings_cover_every_member():
+    assert set(EXIT_MEANINGS) == set(RepairExit)
+    assert not hasattr(EXIT_MEANINGS, "__setitem__")
 
 
 # ---------------------------------------------------------------------------
@@ -1899,7 +1873,7 @@ def test_apply_attributes_the_write_to_the_task_id_flag(tmp_path, capsys):
         exit_code = _apply(server, root, extra=("--task-id", "3427"))
         [write] = server.tool_call_arguments("update_task")
 
-    assert exit_code == EXIT_OK
+    assert exit_code is RepairExit.OK
     assert json.loads(write["metadata"])[PROVENANCE_KEY]["task"] == "3427"
 
 

@@ -14,8 +14,8 @@ from datetime import datetime, timedelta
 from itertools import groupby
 from pathlib import Path
 
+from _project_runs_db import EventRow
 from _quality_fixture import write_quality_runs_db
-from _runs_db_fixture import EventRow
 from shared.quality_series.git_lines import ModuleLines
 from shared.quality_series.landings import Landing, LandingSource, LinesBase
 from shared.quality_series.rows import Cost, LandingRow, Outcomes, SourceEpochs

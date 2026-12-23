@@ -641,7 +641,7 @@ class TestTransientResolverError:
     When the resolver raises (session.raise_on_external=True):
     - T is NOT dispatched (acquire_next returns None).
     - No escalation is filed (fail-safe wait, not a policy decision).
-    - scheduler._external_unresolved_counts has NO entry for (T, dep) — the grace
+    - scheduler._streak_external_unresolved has NO entry for (T, dep) — the grace
       counter must NOT be incremented on a transient error tick.
 
     After clearing raise_on_external (Tick B), the upstream is already 'done', so
@@ -679,10 +679,10 @@ class TestTransientResolverError:
 
         # (c) Grace counter must NOT be incremented on a transient error tick.
         count_key = ('T', dep_string)
-        assert count_key not in harness.scheduler._external_unresolved_counts, (
-            f'Transient error: _external_unresolved_counts must NOT have an entry '
+        assert count_key not in harness.scheduler._streak_external_unresolved.tracked(), (
+            f'Transient error: _streak_external_unresolved must NOT have an entry '
             f'for {count_key!r} after a transient error tick; '
-            f'got {harness.scheduler._external_unresolved_counts!r}'
+            f'got {harness.scheduler._streak_external_unresolved.tracked()!r}'
         )
 
         # Clear the transient error → resolver will answer on next call.
@@ -764,9 +764,9 @@ class TestMalformedExternalResult:
 
         # (c) Sentinel counter must NOT be bumped — degraded ticks are fail-safe.
         count_key = ('T', dep_string)
-        assert count_key not in harness.scheduler._external_unresolved_counts, (
-            f'Malformed resolver: _external_unresolved_counts must NOT have entry '
-            f'{count_key!r}; got {harness.scheduler._external_unresolved_counts!r}'
+        assert count_key not in harness.scheduler._streak_external_unresolved.tracked(), (
+            f'Malformed resolver: _streak_external_unresolved must NOT have entry '
+            f'{count_key!r}; got {harness.scheduler._streak_external_unresolved.tracked()!r}'
         )
 
         # (d) No escalation filed yet — a degraded resolver is not a policy escalation
@@ -829,14 +829,14 @@ class TestMalformedExternalResult:
             f'got {gate_held_events!r}'
         )
         # Specifically guard mechanism (2): after the threshold-escalation path the
-        # _external_hold_streak entry for T must be absent — popped by scheduler.py:1997,
-        # not merely never-reached.  If the pop were removed, this assertion catches it
+        # _streak_hold entry for T must be absent — cleared by the task-1855 suppression,
+        # not merely never-reached.  If the clear were removed, this assertion catches it
         # even when the surviving streak value doesn't satisfy the gate_held emission
         # condition, preventing the test from passing for the wrong reason.
-        assert 'T' not in harness.scheduler._external_hold_streak, (
-            f"After threshold degraded-resolver escalation: _external_hold_streak['T'] "
-            f"must be absent (popped by task-1855 suppression at scheduler.py:1997); "
-            f"got {harness.scheduler._external_hold_streak!r}"
+        assert 'T' not in harness.scheduler._streak_hold.tracked(), (
+            f"After threshold degraded-resolver escalation: _streak_hold['T'] "
+            f"must be absent (cleared by the task-1855 suppression); "
+            f"got {harness.scheduler._streak_hold.tracked()!r}"
         )
 
         # ── Recovery: re-pend T manually, fix resolver → T dispatches ───────────────

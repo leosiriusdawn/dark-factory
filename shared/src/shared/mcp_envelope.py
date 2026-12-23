@@ -149,7 +149,11 @@ class McpErrorType(enum.StrEnum):
     FOLLOWUP_HOLDER_PROTECTED = 'FollowupHolderProtectedError'
     HOLDER_PROTECTED = 'HolderProtectedError'
     PROMOTION_DEFERRED = 'PromotionDeferredError'
+    WRITE_MODE = 'WriteModeError'
     PATH_HOLD_UNAVAILABLE = 'PathHoldUnavailableError'
+    FILES_TO_MODIFY_RETIRED = 'FilesToModifyRetiredError'
+    ILLEGAL_TRANSITION = 'IllegalTransitionError'
+    STATUS_CENSUS_UNAVAILABLE = 'StatusCensusUnavailable'
 
 
 def wire_error_type(exc: BaseException) -> str:
@@ -168,8 +172,12 @@ def wire_error_type(exc: BaseException) -> str:
 
 
 def error_envelope(exc: BaseException) -> dict[str, str]:
-    """The ``{error, error_type}`` reply an MCP boundary answers for *exc*; both values are plain ``str``."""
-    return {'error': str(exc), 'error_type': wire_error_type(exc)}
+    """The ``{error, error_type}`` reply an MCP boundary answers for *exc*; both values are plain ``str``.
+
+    ``error`` is never empty: a message-less exception renders its class name,
+    so ``write_failure_reason`` can never read a rendered refusal as a success.
+    """
+    return {'error': str(exc) or type(exc).__name__, 'error_type': wire_error_type(exc)}
 
 
 # ---------------------------------------------------------------------------

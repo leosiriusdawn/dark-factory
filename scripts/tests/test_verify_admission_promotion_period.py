@@ -6,12 +6,12 @@ arrival is in [start, end).
 """
 from __future__ import annotations
 
-import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import _promotion_period
 import pytest
 import verify_admission_promotion_period as mod
+from shared.tasks_db_readonly import TaskDbProblem, TaskDbUnreadable
 
 END = datetime(2026, 11, 30, tzinfo=UTC)
 WINDOW = _promotion_period.window_ending(END, days=14)
@@ -117,6 +117,7 @@ def test_no_qualifying_legs_says_so_and_exits_non_zero(make_runs_db, capsys):
 def test_the_db_is_opened_read_only_so_a_missing_db_is_an_error_not_a_new_file(tmp_path):
     missing = tmp_path / 'absent.db'
 
-    with pytest.raises(sqlite3.OperationalError):
+    with pytest.raises(TaskDbUnreadable) as refused:
         mod.load_task_waits(missing, WINDOW)
+    assert refused.value.reason is TaskDbProblem.ABSENT
     assert not missing.exists()

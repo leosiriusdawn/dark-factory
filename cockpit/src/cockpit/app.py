@@ -57,16 +57,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
-from orchestrator.decision_registry import (
+from shared.session.decisions import (
     DecisionRecord,
     DecisionState,
     set_manual_boost,
     update_decision_state,
 )
-from orchestrator.fleet_files import (
+from shared.session.fleet_files import (
     fleet_root as resolve_fleet_root,
 )
-from orchestrator.session_records import SessionRecord, Status
+from shared.session.records import SessionRecord, Status
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding

@@ -14,7 +14,7 @@ from orchestrator.merge_lane.remerge_base import entry_successor_base
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import InflightEntry, InflightVerifyResult
 
-__all__ = ['contained_entries', 'entries_to_adopt', 'run_rests_on_main']
+__all__ = ['LANDED_STATUSES', 'built_on_commits', 'contained_entries', 'entries_to_adopt', 'run_rests_on_main']
 
 
 def _built_on_stack(tree: TestedTree) -> tuple[str, ...]:
@@ -22,7 +22,8 @@ def _built_on_stack(tree: TestedTree) -> tuple[str, ...]:
     return tuple(member.merge_commit for member in tree.members if not member.own)
 
 
-def _built_on_commits(tree: TestedTree) -> frozenset[str]:
+def built_on_commits(tree: TestedTree) -> frozenset[str]:
+    """The merge commits of *tree*'s built-on members: what it holds of the entries it was built on."""
     return frozenset(_built_on_stack(tree))
 
 
@@ -46,7 +47,7 @@ def contained_entries(
     Walked newest to oldest: a passthrough is skipped, and the first entry
     the tree does not hold ends the run.
     """
-    held = _built_on_commits(tree)
+    held = built_on_commits(tree)
     run: list[InflightEntry] = []
     for entry in reversed(ahead):
         base = entry_successor_base(entry)
@@ -64,7 +65,8 @@ class _Claim(enum.Enum):
     REFUSE = 'refuse'
 
 
-_LANDED = frozenset({'done', 'already_merged'})
+#: The outcome statuses of a request that landed.
+LANDED_STATUSES = frozenset({'done', 'already_merged'})
 
 
 def _delivered(entry: InflightEntry) -> _Claim | None:
@@ -77,7 +79,7 @@ def _delivered(entry: InflightEntry) -> _Claim | None:
         return None
     if future.cancelled() or future.exception() is not None:
         return _Claim.REFUSE
-    return _Claim.KEEP if future.result().status in _LANDED else _Claim.REFUSE
+    return _Claim.KEEP if future.result().status in LANDED_STATUSES else _Claim.REFUSE
 
 
 def _claim(entry: InflightEntry) -> _Claim:

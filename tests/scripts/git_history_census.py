@@ -54,17 +54,8 @@ MARKER = 'reads_git_history'
 HISTORY_SUBCOMMANDS = frozenset({'log', 'merge-base', 'rev-list', 'describe'})
 
 _SEEDS_ITS_OWN_REPO = 'every history call runs in a tmp_path repo or worktree the test seeds'
-_PARSES_CACHE_BUSTER_TEXT_ONLY = (
-    'imports only redux_cache_buster_versions from _cache_buster_helpers, a text parse; '
-    'no git runs'
-)
 
 READS_ONLY_THROWAWAY_REPOS: Mapping[str, str] = {
-    'dashboard/tests/test_cache_buster_freshness.py': (
-        'resolve_redux_base_state runs only on the repos _init_repo builds under tmp_path'
-    ),
-    'dashboard/tests/test_tab_tasks_deferral.py': _PARSES_CACHE_BUSTER_TEXT_ONLY,
-    'dashboard/tests/test_tab_tasks_invariant_chip.py': _PARSES_CACHE_BUSTER_TEXT_ONLY,
     'escalation/tests/_rebased_landing_git.py': (
         'every builder takes a caller-built repo root and caps discovery there'
     ),

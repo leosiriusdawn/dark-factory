@@ -14,7 +14,10 @@ and lose those resolutions (task 14699).  :func:`read_carry_evidence` reads,
 without moving anything, whether such a branch may instead be carried onto the
 main it merged as one commit of its own tree: every merge base, borrowed tip
 and off-main commit must be accounted for, or the answer is REJECTED naming
-the first that is not; UNDETERMINED when whether it merged main cannot be read.  :func:`carry_resolved_tree_onto_main` then makes that
+the first that is not; UNDETERMINED when whether it merged main cannot be read.
+A borrowed tip is accounted for by ancestry, or, for an edge whose task landed
+rebased (task 14988), by its task's recorded landing on that main plus a
+patch-equivalent on it of every commit the tip holds off it.  :func:`carry_resolved_tree_onto_main` then makes that
 one commit, preserves the original tip under :data:`CARRIED_TIP_REF_NAMESPACE`,
 moves the branch and drops the record each by compare-and-swap, and rolls the
 branch back when a read-back fails.  A carry interrupted after its branch moved
@@ -33,15 +36,18 @@ git_ops or merge_lane.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
 from orchestrator.branch_stack import (
+    BaseEdge,
     StackBaseLedger,
     StackBaseRead,
     StackRecordState,
     conflicted_paths,
+    read_cherry,
 )
 from orchestrator.rebase_drops import run_rebase_reporting_drops
 from orchestrator.rebase_recovery import (
@@ -374,6 +380,7 @@ class CarryEvidence:
 
 async def read_carry_evidence(
     run: GitRunner, worktree: Path, *, ledger: StackBaseLedger, branch: str, main_ref: str,
+    edge_landings: Mapping[str, str],
 ) -> CarryEvidence:
     """Whether *branch*, checked out in *worktree*, merged main above its
     recorded base and, if so, whether its resolved tree may be carried onto
@@ -382,7 +389,11 @@ async def read_carry_evidence(
     answers NO_MAIN_MERGE whatever its worktree, and the replay refuses it
     with its own reason; a detection that cannot read answers UNDETERMINED.
     Only a branch found to have merged main, or already carried, is checked
-    against the carry conditions, and a failed one answers REJECTED."""
+    against the carry conditions, and a failed one answers REJECTED.
+
+    *edge_landings* is the commit each edge task's recorded landing names, by
+    task id, read by the caller.  An edge whose tip is on the merged main needs
+    no entry; an edge whose task landed rebased is refused without one."""
     record = await ledger.read(branch)
     if record.base is None:
         return CarryEvidence(
@@ -402,7 +413,9 @@ async def read_carry_evidence(
     if isinstance(found, CarryEvidence):
         return found
     try:
-        return await _carry_conditions(run, worktree, ledger, branch, base, found)
+        return await _carry_conditions(
+            run, worktree, ledger, branch, base, found, edge_landings=edge_landings,
+        )
     except (GitReadError, _Unmet) as exc:
         return CarryEvidence(
             CarryEvidenceKind.REJECTED, branch, worktree, base=base, old_tip=found.tip,
@@ -444,7 +457,7 @@ async def _detect_main_merge(
 
 async def _carry_conditions(
     run: GitRunner, worktree: Path, ledger: StackBaseLedger, branch: str, base: str,
-    found: _MainMerge,
+    found: _MainMerge, *, edge_landings: Mapping[str, str],
 ) -> CarryEvidence:
     """CARRIED or CARRIABLE for a branch that merged main; raises naming the
     first carry condition that fails."""
@@ -460,7 +473,7 @@ async def _carry_conditions(
             f'bases ({", ".join(found.merge_bases)}); a carry needs exactly one',
         )
     [merged] = found.merge_bases
-    await _require_borrowed_tips_on(run, ledger, base, merged)
+    await _require_borrowed_tips_on(run, ledger, base, merged, edge_landings)
     await _require_own_line(run, worktree, branch, tip=found.tip, base=base, merged=merged)
     return CarryEvidence(
         CarryEvidenceKind.CARRIABLE, branch, worktree, base=base, old_tip=found.tip, main=merged,
@@ -483,9 +496,11 @@ async def _require_clean_on_branch(run: GitRunner, worktree: Path, branch: str) 
 
 async def _require_borrowed_tips_on(
     run: GitRunner, ledger: StackBaseLedger, base: str, merged: str,
+    edge_landings: Mapping[str, str],
 ) -> None:
-    """The base's origin main and every recorded edge tip are on *merged*, and
-    only the base's build commits are not."""
+    """The base's origin main is on *merged*; every recorded edge tip is on it,
+    or its task landed rebased onto it (:func:`_require_landed_rebased`); and,
+    apart from such rebased tips' commits, only the base's build commits are not."""
     root = ledger.repo_root
     edges = await ledger.edges_of(base)
     if not edges.edges:
@@ -493,18 +508,49 @@ async def _require_borrowed_tips_on(
     origin = await read_base_origin(run, root, base, merges=len(edges.edges))
     if isinstance(origin, BaseOriginUnreadable):
         raise _Unmet(f'the base {base} does not read back as a built base: {origin.detail}')
-    borrowed = [('the main the base was built on', origin.main)] + [
-        (f'the tip of task {edge.task}', edge.tip)
-        for edge in sorted(edges.edges, key=lambda edge: edge.task)
-    ]
-    for what, sha in borrowed:
-        if not await _is_ancestor(run, root, sha, merged):
-            raise _Unmet(f'{what}, {sha}, is not on the main {merged} the branch merged')
-    synthetic = int((await git_out(run, root, 'rev-list', '--count', base, f'^{merged}')).strip())
-    if synthetic != len(edges.edges):
+    if not await _is_ancestor(run, root, origin.main, merged):
         raise _Unmet(
-            f'{synthetic} commits of the base {base} are not on the main {merged} the branch '
+            f'the main the base was built on, {origin.main}, is not on the main {merged} '
+            'the branch merged',
+        )
+    accounted: set[str] = set()
+    for edge in sorted(edges.edges, key=lambda edge: edge.task):
+        if await _is_ancestor(run, root, edge.tip, merged):
+            continue
+        await _require_landed_rebased(run, root, edge, merged, edge_landings)
+        accounted.update((await git_out(run, root, 'rev-list', edge.tip, f'^{merged}')).split())
+    off_main = (await git_out(run, root, 'rev-list', base, f'^{merged}')).split()
+    synthetic = [sha for sha in off_main if sha not in accounted]
+    if len(synthetic) != len(edges.edges):
+        raise _Unmet(
+            f'{len(synthetic)} commits of the base {base} are not on the main {merged} the branch '
             f'merged; only its {len(edges.edges)} build commits may be',
+        )
+
+
+async def _require_landed_rebased(
+    run: GitRunner, root: Path, edge: BaseEdge, merged: str, edge_landings: Mapping[str, str],
+) -> None:
+    """*edge*'s tip, not on *merged*, is accounted for as its task's rebased
+    landing: the task's recorded landing commit is on *merged*, and git cherry
+    lists at least one commit of the tip off *merged* and every one of them as
+    patch-equivalent to a commit on it.  Merges are not listed, so an empty
+    list proves nothing landed."""
+    unmet = f'the tip of task {edge.task}, {edge.tip}, is not on the main {merged} the branch merged'
+    landing = edge_landings.get(edge.task)
+    if landing is None:
+        raise _Unmet(f'{unmet}, and no landing of task {edge.task} is recorded')
+    if not await _is_ancestor(run, root, landing, merged):
+        raise _Unmet(f'{unmet}, and its recorded landing {landing} is not on that main either')
+    cherry = await read_cherry(run, root, upstream=merged, head=edge.tip)
+    if cherry.missing:
+        raise _Unmet(
+            f'{unmet}, and its commits {", ".join(cherry.missing)} have no patch-equivalent on it',
+        )
+    if not cherry.equivalent:
+        raise _Unmet(
+            f'{unmet}, and none of its commits beyond that main has a patch-equivalent on it: '
+            'only merges are off it',
         )
 
 

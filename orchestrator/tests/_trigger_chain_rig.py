@@ -39,6 +39,7 @@ from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.tools import create_mcp_server
 from shared.mcp_envelope import parse_tool_result
 from shared.task_statuses import TERMINAL, TaskStatus
+from shared.task_transitions import ActorClass
 
 from orchestrator.config import (
     PREDICATE_RECHECK_STALL_CAP,
@@ -333,11 +334,11 @@ class TriggerChainRig:
             metadata=json.dumps({'x_finding_run': run_id}),
         )
         if status != 'pending':
-            await backend.set_task_status(added['id'], status, str(self.root))
+            await backend.set_task_status(added['id'], status, str(self.root), actor=ActorClass.HUMAN)
         return str(added['id'])
 
     async def set_finding_status(self, task_id: str, status: str) -> None:
-        await self.server.run(self.server.backend.set_task_status(task_id, status, str(self.root)))
+        await self.server.run(self.server.backend.set_task_status(task_id, status, str(self.root), actor=ActorClass.HUMAN))
 
     def runner(
         self,
@@ -395,6 +396,7 @@ class TriggerChainRig:
                 id=task_id,
                 project_root=str(self.root),
                 metadata={'trigger_chain': {**chain, 'superseded_by': new_run_id}},
+                metadata_mode='merge',
             )
         await self._retire_human_gate(old.human_id, new_run_id, launched_from)
         await self._retire_completion_gate(old.completion_id, new_run_id)

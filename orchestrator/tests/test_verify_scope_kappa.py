@@ -33,7 +33,7 @@ Spy helpers:
   ``TestRunScopedVerificationSkipsUntouched``'s ``fake_run_cmd`` (test_verify.py).
 
 Autouse fixtures (``_neutralize_verify_admission``, ``_clear_probe_cache``,
-``_mock_merge_queue_verification``, ...) live in ``orchestrator/tests/conftest.py``
+...) live in ``orchestrator/tests/conftest.py``
 and apply to this module automatically — nothing to import or opt into here.
 """
 

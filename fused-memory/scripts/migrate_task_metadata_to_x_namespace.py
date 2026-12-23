@@ -168,7 +168,7 @@ DEFAULT_KEYS: tuple[str, ...] = (
 # Duplicated as a literal here (rather than imported) to keep the heavy backend
 # package off this module's import path. The test suite imports the backend
 # constant and asserts they stay in lockstep.
-BACKEND_STRIPPED_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode'})
+BACKEND_STRIPPED_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode', 'text_mode'})
 
 
 class WriteRejectedError(RuntimeError):

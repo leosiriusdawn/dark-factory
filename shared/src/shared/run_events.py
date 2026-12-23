@@ -254,6 +254,9 @@ class EventType(StrEnum):
     # emitter such as shadow, the history leg or a train re-verify);
     # otherwise the wire shape of
     # orchestrator/src/orchestrator/merge_verify_facts.py::ChainDepthReason.wire.
+    # PLUS schedule (task 12427): absent in merge test schedule mode off; else the
+    # bounded block of orchestrator/src/orchestrator/merge_test_schedule/record.py::schedule_block
+    # (plans/rotating-merge-test-schedule-prd.md §6.5).
     merge_verify = 'merge_verify'
     # The merge lane cancelled a still-running merge verify (task 8523).
     # task_id-keyed, phase='merge'; emitted by
@@ -266,6 +269,14 @@ class EventType(StrEnum):
     # batch_size the entry's own member count (absent before task 11056).
     # verify_cancellation.py::read_merge_verify_cancelled decodes it.
     merge_verify_cancelled = 'merge_verify_cancelled'
+    # A landing moved main past a test file the merge test schedule left out
+    # although N-1 moves had missed it (plans/rotating-merge-test-schedule-prd.md
+    # S2, task 12427). One row per breaching move, task_id-keyed, phase='merge';
+    # emitted by orchestrator/src/orchestrator/merge_test_schedule/record.py::
+    # record_landing. data {run_key, tip_commit, count, breaches: [{path,
+    # uncovered, bound}]}: every breach, uncapped; uncovered is null when the
+    # file has no usable coverage.
+    merge_schedule_bound_breach = 'merge_schedule_bound_breach'
     # A merge-role scoped-verify red that the isolated-rerun-confirm gate
     # (verify.apply_merge_flake_suppression, PRD task α) demonstrated was a
     # CPU-starvation flake and suppressed so the merge could proceed.
@@ -559,6 +570,29 @@ class EventType(StrEnum):
     # abandoned, data built by merge_lane/scan_lane.py::merge_scan_data ({observation_id,
     # request_ids, outcome, reason, trees, verdict, waited_secs, probe}).
     merge_scan = 'merge_scan'
+    # Task 12435 (plans/rotating-merge-test-schedule-prd.md §6.7, §6.11): one row per (transition,
+    # episode, file) of the known-red book, data built by
+    # orchestrator/src/orchestrator/merge_lane/known_red.py::known_red_event_data ({transition, episode_id,
+    # file, module, test_ids, test_ids_overflow, first_red_sha, last_green_sha, source, reason, by, moved_sha,
+    # fix_task_id, passed_over, collects, replacements, armed_files_24h}); task_id is the fix task, or null.
+    main_known_red = 'main_known_red'
+    # Task 12435 (§6.7): one row per request released past checks that fail on main; produced by the
+    # red path of leaf B3 of the same PRD.
+    merge_main_red_release = 'merge_main_red_release'
+    # Task 12435 (§6.6): one row per root control, written when it ends; data built by
+    # orchestrator/src/orchestrator/merge_lane/root_control.py::control_run_data ({mode, detached, sha,
+    # request_id, checks, checks_overflow, secs, budget_secs, over_budget, problem, failed_twice, armed}),
+    # emitted by merge_lane/known_red_arm.py; task_id is the request's task. A start refused at
+    # known_red_arm.py's control cap writes no row and is counted in the known_red block's
+    # controls.skipped_at_cap.
+    control_run = 'control_run'
+    # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
+    # difference between today's base rules and the lineage judge, at a closed site (base_choice,
+    # launch, detector, death, cascade), plus not_judged and failed findings. Produced by
+    # orchestrator/src/orchestrator/merge_lane/lineage_shadow.py::LineageShadow; data is
+    # merge_lineage_shadow_data's shape {site, finding, at, ...site fields}, and
+    # read_merge_lineage_shadow decodes it. The lane's behaviour does not depend on it.
+    merge_lineage_shadow = 'merge_lineage_shadow'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -871,6 +905,13 @@ class EventType(StrEnum):
 
     # Scheduler fairness
     task_skipped = 'task_skipped'
+    # Producer: scheduler.py::Scheduler._note_passed_over, when a task's
+    # passed-over count reaches a multiple of `passed_over_event_stride` (the
+    # INV-4 storm escape; every count is in the snapshot's passed_over_counts).
+    # Payload {passed_over_count, stride, rank, dispatched_task_id}: the count,
+    # the stride it crossed, the task's 1-based rank in the scan, and the
+    # lower-ranked winner.  Observability only (PRD C8).
+    task_passed_over = 'task_passed_over'
     # Producer: scheduler.py::Scheduler._journal_age_resets, for each reset
     # age_anchors.py::AgeAnchors.observe returns.  Payload
     # {anchor: int, pending_since: str}: the max_id the task's age now counts

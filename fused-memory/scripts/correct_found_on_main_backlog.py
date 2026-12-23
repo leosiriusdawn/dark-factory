@@ -44,7 +44,7 @@ reviewed disposition rather than a silent skip. An ``ok`` verdict is left
 completely untouched.
 
 This script NEVER mutates ``done_provenance`` or ``files`` — every
-annotation is a ``metadata_mode='merge'`` (the default) write of a single
+annotation is an explicit ``metadata_mode='merge'`` write of a single
 ``x_provenance_audit`` key, which preserves every sibling metadata field.
 
 Usage
@@ -88,6 +88,8 @@ import sys
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+
+from shared.task_transitions import ActorClass
 
 from fused_memory.utils.target_store_preflight import assert_task_store_populated
 
@@ -350,8 +352,7 @@ async def _apply_annotate(
 ) -> None:
     """Merge-write *correction*'s reviewed disposition into metadata.x_provenance_audit.
 
-    Uses ``update_task``'s DEFAULT metadata_mode (``'merge'``) —
-    ``metadata_mode`` is never passed, let alone set to ``'replace'`` — so
+    Passes ``metadata_mode='merge'`` explicitly — never ``'replace'`` — so
     ``done_provenance``/``files`` and every sibling metadata key survive
     untouched. A corrective annotation must never destroy the very
     provenance record it documents.
@@ -359,6 +360,7 @@ async def _apply_annotate(
     await backend.update_task(
         correction.task_id, project_root,
         metadata=_annotation_metadata(correction),
+        metadata_mode='merge',
         tag=tag,
     )
     logger.info('Annotated task %s (label=%s)', correction.task_id, correction.label)
@@ -418,6 +420,7 @@ async def _apply_reopen(
     }
     result = await backend.set_status_and_stamp_audit(
         correction.task_id, 'pending', project_root, tag, audit_fields=audit_fields,
+        actor=ActorClass.HUMAN, reopen_reason=correction.reopen_reason,
     )
     write_persisted = (
         result.get('success') is not False

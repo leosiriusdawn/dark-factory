@@ -9,6 +9,8 @@ before.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 from collections.abc import Callable, Iterable
 from pathlib import Path
@@ -18,8 +20,8 @@ import _project_root_stores as stores
 import pytest
 from _pending_tool_fixtures import _file
 from _project_root_stores import storm_records
-from _tool_calls import call_tool
 from fastmcp import Client, FastMCP
+from fastmcp.tools import FunctionTool
 from mcp.types import TextContent
 
 from escalation.queue import EscalationQueue
@@ -33,6 +35,25 @@ TOOLS = READS + WRITES + RESOLVES
 FILED_TASK = '77'
 
 
+async def served_call(server: FastMCP, name: str, /, **kwargs: Any) -> Any:
+    """Call tool *name* in-process the way FastMCP serves it.
+
+    An ``async def`` tool runs on this loop; a plain-``def`` tool runs on a
+    worker thread, as ``FunctionTool.run``'s ``call_sync_fn_in_threadpool``
+    runs it in production.  The guard's mismatch storm files with
+    ``EscalationFiler.file_blocking``, which refuses a thread running an event
+    loop, so a sync tool called on this loop would not be the production shape.
+    """
+    tool = await server.get_tool(name)
+    assert isinstance(tool, FunctionTool), (
+        f'{name!r} is not registered on the server as a FunctionTool (got {tool!r})'
+    )
+    if inspect.iscoroutinefunction(tool.fn):
+        return await tool.fn(**kwargs)
+    result = await asyncio.to_thread(lambda: tool.fn(**kwargs))
+    return await result if inspect.isawaitable(result) else result
+
+
 def status_of(queue: EscalationQueue, escalation_id: str) -> str:
     record = queue.get(escalation_id)
     assert record is not None, escalation_id
@@ -43,7 +64,7 @@ async def assert_refused(
     server, kwargs_for: Callable[[str], dict[str, Any]], root: str, names: Iterable[str],
 ) -> None:
     for name in names:
-        result = await call_tool(server, name, **kwargs_for(name), project_root=root)
+        result = await served_call(server, name, **kwargs_for(name), project_root=root)
         assert set(result) == {'error'}, name
 
 
@@ -121,7 +142,7 @@ class TestProjectStoreMismatch:
         proj: Path,
         other: Path,
     ) -> None:
-        result = await call_tool(project_server, name, **kwargs_for(name), project_root=str(other))
+        result = await served_call(project_server, name, **kwargs_for(name), project_root=str(other))
 
         assert set(result) == {'error'}
         assert 'project_root mismatch' in result['error']
@@ -142,10 +163,10 @@ class TestProjectStoreMatch:
         kwargs_for: Callable[[str], dict[str, Any]],
         matching_spellings: list[str],
     ) -> None:
-        omitted = await call_tool(project_server, name, **kwargs_for(name))
+        omitted = await served_call(project_server, name, **kwargs_for(name))
 
         for spelling in matching_spellings:
-            asserted = await call_tool(project_server, name, **kwargs_for(name), project_root=spelling)
+            asserted = await served_call(project_server, name, **kwargs_for(name), project_root=spelling)
             assert asserted == omitted, spelling
 
     @pytest.mark.asyncio
@@ -159,7 +180,7 @@ class TestProjectStoreMatch:
         matching_spellings: list[str],
     ) -> None:
         for spelling in matching_spellings:
-            result = await call_tool(project_server, name, **kwargs_for(name), project_root=spelling)
+            result = await served_call(project_server, name, **kwargs_for(name), project_root=spelling)
             assert result['status'] == 'queued', spelling
             assert queue.get(result['id']) is not None
 
@@ -175,7 +196,7 @@ class TestProjectStoreMatch:
     ) -> None:
         for spelling in matching_spellings:
             fresh = _file(queue, '42')
-            result = await call_tool(
+            result = await served_call(
                 project_server, name, **kwargs_for(name) | {'escalation_id': fresh.id},
                 project_root=spelling,
             )
@@ -196,7 +217,7 @@ class TestReconciliationStore:
         other: Path,
     ) -> None:
         for asserted in (str(other), str(proj)):
-            result = await call_tool(recon_server, name, **kwargs_for(name), project_root=asserted)
+            result = await served_call(recon_server, name, **kwargs_for(name), project_root=asserted)
 
             assert set(result) == {'error'}
             assert 'reconciliation store' in result['error']
@@ -215,9 +236,9 @@ class TestIdentitylessServer:
         kwargs_for: Callable[[str], dict[str, Any]],
         other: Path,
     ) -> None:
-        omitted = await call_tool(bare_server, name, **kwargs_for(name))
+        omitted = await served_call(bare_server, name, **kwargs_for(name))
 
-        assert await call_tool(bare_server, name, **kwargs_for(name), project_root=str(other)) == omitted
+        assert await served_call(bare_server, name, **kwargs_for(name), project_root=str(other)) == omitted
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('name', WRITES)
@@ -229,7 +250,7 @@ class TestIdentitylessServer:
         kwargs_for: Callable[[str], dict[str, Any]],
         other: Path,
     ) -> None:
-        result = await call_tool(bare_server, name, **kwargs_for(name), project_root=str(other))
+        result = await served_call(bare_server, name, **kwargs_for(name), project_root=str(other))
 
         assert result['status'] == 'queued'
         assert queue.get(result['id']) is not None
@@ -245,7 +266,7 @@ class TestIdentitylessServer:
         seeded_id: str,
         other: Path,
     ) -> None:
-        result = await call_tool(bare_server, name, **kwargs_for(name), project_root=str(other))
+        result = await served_call(bare_server, name, **kwargs_for(name), project_root=str(other))
 
         assert 'error' not in result
         assert status_of(queue, seeded_id) == 'dismissed'
@@ -261,7 +282,7 @@ class TestOmittedAssertionIsUnchanged:
         bare_server: FastMCP,
         kwargs_for: Callable[[str], dict[str, Any]],
     ) -> None:
-        assert await call_tool(project_server, name, **kwargs_for(name)) == await call_tool(
+        assert await served_call(project_server, name, **kwargs_for(name)) == await served_call(
             bare_server, name, **kwargs_for(name)
         )
 
@@ -273,7 +294,7 @@ class TestOmittedAssertionIsUnchanged:
         project_server: FastMCP,
         kwargs_for: Callable[[str], dict[str, Any]],
     ) -> None:
-        assert await call_tool(project_server, name, **kwargs_for(name), project_root='') == await call_tool(
+        assert await served_call(project_server, name, **kwargs_for(name), project_root='') == await served_call(
             project_server, name, **kwargs_for(name)
         )
 
@@ -287,7 +308,7 @@ class TestOmittedAssertionIsUnchanged:
         kwargs_for: Callable[[str], dict[str, Any]],
         seeded_id: str,
     ) -> None:
-        result = await call_tool(project_server, name, **kwargs_for(name), project_root='')
+        result = await served_call(project_server, name, **kwargs_for(name), project_root='')
 
         assert 'error' not in result
         assert status_of(queue, seeded_id) == 'dismissed'
@@ -463,8 +484,8 @@ class TestMismatchStormEscape:
         proj: Path,
     ) -> None:
         for name in READS * 4:
-            await call_tool(project_server, name, **kwargs_for(name), project_root=str(proj))
-            await call_tool(project_server, name, **kwargs_for(name))
+            await served_call(project_server, name, **kwargs_for(name), project_root=str(proj))
+            await served_call(project_server, name, **kwargs_for(name))
 
         assert storm_records(queue) == []
 
@@ -477,6 +498,6 @@ class TestMismatchStormEscape:
         other: Path,
     ) -> None:
         for name in READS * 4:
-            await call_tool(bare_server, name, **kwargs_for(name), project_root=str(other))
+            await served_call(bare_server, name, **kwargs_for(name), project_root=str(other))
 
         assert storm_records(queue) == []

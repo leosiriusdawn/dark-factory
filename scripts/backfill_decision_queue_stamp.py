@@ -61,8 +61,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import _checkout as _checkout
-
-from orchestrator import decision_registry as dr
+from shared.session import decisions as dr
 
 # The measured provenance discriminator (see resolve_queue_for_decision).
 _WATCHER_SESSION_PREFIX = 'watcher-'

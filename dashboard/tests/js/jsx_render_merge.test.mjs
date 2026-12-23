@@ -14,6 +14,7 @@ import {
   mergeActiveRow,
   mergeQueueBlock,
   mergeRecentRow,
+  mergeTrainEvent,
   receiptsFor,
   servingEndpoint,
   verifyRow,
@@ -90,6 +91,35 @@ test('tabs.jsx::MergeTab counts a measured window\'s attempts with attemptCount'
   for (const prefix of ['Outcomes', 'Throughput']) {
     assert.notEqual(panelTitled(container, prefix).querySelector('svg'), null, `${prefix} draws no chart over a measured window`);
   }
+});
+
+// ── A retired outcome in the Outcomes legend (redux_api.py::_shape_outcomes families) ──
+// A recorded code no OutcomeKind member names is served the family 'retired',
+// and its legend row says so; a member's row carries no such mark.
+
+function outcomeLegendRow(container, label) {
+  const panel = panelTitled(container, 'Outcomes');
+  const cell = [...panel.querySelectorAll('span')].find(span => span.firstChild?.nodeValue === label);
+  assert.ok(cell, `no Outcomes legend entry reads ${label}`);
+  return cell.parentElement;
+}
+
+test('tabs.jsx::MergeTab marks a retired outcome\'s legend row retired, and a member\'s not at all', t => {
+  const block = mergeQueueBlock({
+    bucketMinutes: 60,
+    outcomes: { done: 3, superseded: 1 },
+    outcomeFamilies: { done: 'terminal_success', superseded: 'retired' },
+  });
+  const { container } = mountMergeTab(t, block);
+  const { labels, families } = block.attempts.value.outcomes;
+
+  const retired = labels[families.indexOf('retired')];
+  const retiredMark = outcomeLegendRow(container, retired).querySelector('.outcome-family-mark');
+  assert.ok(retiredMark, `the legend row of ${retired} carries no retired mark`);
+  assert.equal(retiredMark.textContent, families[labels.indexOf(retired)]);
+
+  const member = labels[families.indexOf('terminal_success')];
+  assert.equal(outcomeLegendRow(container, member).querySelector('.outcome-family-mark'), null);
 });
 
 // ── The headline totals over several projects (merge_queue.js::totalHint) ──
@@ -485,3 +515,34 @@ for (const queued of [true, false]) {
     }
   });
 }
+
+// ── The Train events table (data/merge_queue.py::recent_train_events) ──
+// The server decides each row's badge and detail, so the table draws them as
+// served and spells no event type: a type no tabs.jsx branch names still gets
+// its served badge.
+
+function trainEventRows(container) {
+  return [...panelTitled(container, 'Train events').querySelectorAll('tbody tr')];
+}
+
+test('tabs.jsx::MergeTab draws each train event with its served badge, type and detail', t => {
+  const long = `verify failed: ${'x'.repeat(200)}`;
+  const served = [
+    mergeTrainEvent({ eventType: 'train_future', badge: 'warn', detail: 'members: 4, 5', taskId: '5' }),
+    mergeTrainEvent({ eventType: 'train_future', badge: 'bad', detail: long, taskId: '6' }),
+  ];
+  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, trainEvents: served }));
+
+  const rows = trainEventRows(container);
+  assert.equal(rows.length, served.length);
+  rows.forEach((row, i) => {
+    const [eventCell, , , detailCell] = row.querySelectorAll('td');
+    const badge = eventCell.querySelector('span');
+    assert.equal(badge.className, `badge ${served[i].badge}`);
+    assert.equal(badge.textContent, served[i].event_type);
+    assert.equal(detailCell.title, served[i].detail);
+  });
+  const [short, truncated] = rows.map(row => row.querySelectorAll('td')[3].textContent);
+  assert.equal(short, served[0].detail);
+  assert.equal(truncated, `${served[1].detail.slice(0, 120)}…`);
+});

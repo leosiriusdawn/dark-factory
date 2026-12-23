@@ -104,7 +104,8 @@ class TestHygienePhases:
     @pytest.mark.asyncio
     async def test_phase_stale_sweep_runs_registry_gc(self, scheduler: Scheduler):
         scheduler._skip_count['A'] = 3
-        scheduler._streak_local_backfill.counts[('A', '9')] = 2
+        for _ in range(2):
+            scheduler._streak_local_backfill.bump(('A', '9'))
 
         ctx = TickContext(tasks=[], status_map={'A': 'cancelled'}, tasks_by_id={})
         result = await scheduler._phase_stale_sweep(ctx)
@@ -114,7 +115,7 @@ class TestHygienePhases:
         assert 'A' not in scheduler._skip_count
         # Proves _streak_registry.gc (StreakRegistry.gc, task 2124) was
         # actually consumed — not a re-collapsed hand loop.
-        assert ('A', '9') not in scheduler._streak_local_backfill.counts
+        assert scheduler._streak_local_backfill.value(('A', '9')) == 0
 
     @pytest.mark.asyncio
     async def test_phase_stale_sweep_protects_delivered_streaks_on_transient_absence(
@@ -127,10 +128,13 @@ class TestHygienePhases:
         still GCs on absence, and the bookkeeping cleanup is unchanged.
         """
         # Delivered-check streaks for dependent '10' (dep '20').
-        scheduler._streak_delivered_fail.counts[('10', '20')] = 2
-        scheduler._streak_delivered_hold.counts['10'] = 2
+        for _ in range(2):
+            scheduler._streak_delivered_fail.bump(('10', '20'))
+        for _ in range(2):
+            scheduler._streak_delivered_hold.bump('10')
         # A non-delivered streak for the same dependent — must STILL be GC'd.
-        scheduler._streak_local_backfill.counts[('10', '9')] = 2
+        for _ in range(2):
+            scheduler._streak_local_backfill.bump(('10', '9'))
         # '10' is tracked (pending-age anchor) but drops out of the fetch.
         scheduler.age_anchors.observe([{'id': '10', 'status': 'pending'}], max_id=10)
 
@@ -158,7 +162,8 @@ class TestHygienePhases:
         """A genuinely-terminal dependent's delivered-check streak IS still
         GC'd — the protection is narrowed to non-terminal transient absence,
         not a blanket exemption (task 2743)."""
-        scheduler._streak_delivered_fail.counts[('11', '21')] = 2
+        for _ in range(2):
+            scheduler._streak_delivered_fail.bump(('11', '21'))
         scheduler.age_anchors.observe([{'id': '11', 'status': 'pending'}], max_id=11)
 
         ctx = TickContext(
@@ -187,12 +192,16 @@ class TestHygienePhases:
         stale_ids sweep and still GC on absence (over-narrowing guard).
         """
         # The two escalating external-dep streaks for dependent '10'.
-        scheduler._streak_external_unresolved.counts[('10', 'dark_factory:5')] = 2
-        scheduler._streak_resolver_degraded.counts['10'] = 2
+        for _ in range(2):
+            scheduler._streak_external_unresolved.bump(('10', 'dark_factory:5'))
+        for _ in range(2):
+            scheduler._streak_resolver_degraded.bump('10')
         # Over-narrowing guards: the two non-escalating streaks for the same
         # dependent — these must STILL be swept on the base stale_ids path.
-        scheduler._streak_hold.counts['10'] = 2
-        scheduler._streak_local_backfill.counts[('10', '9')] = 2
+        for _ in range(2):
+            scheduler._streak_hold.bump('10')
+        for _ in range(2):
+            scheduler._streak_local_backfill.bump(('10', '9'))
         # '10' is tracked (pending-age anchor) but drops out of the fetch.
         scheduler.age_anchors.observe([{'id': '10', 'status': 'pending'}], max_id=10)
 
@@ -222,8 +231,10 @@ class TestHygienePhases:
         still GC'd — the protection is narrowed to non-terminal transient
         absence, not a blanket exemption, so there's no leak on real completion
         (task 2746)."""
-        scheduler._streak_external_unresolved.counts[('11', 'dark_factory:5')] = 2
-        scheduler._streak_resolver_degraded.counts['11'] = 2
+        for _ in range(2):
+            scheduler._streak_external_unresolved.bump(('11', 'dark_factory:5'))
+        for _ in range(2):
+            scheduler._streak_resolver_degraded.bump('11')
         scheduler.age_anchors.observe([{'id': '11', 'status': 'pending'}], max_id=11)
 
         ctx = TickContext(
@@ -273,7 +284,7 @@ class TestBackfillDepStatusPhase:
         # Only producible by iterating `_iter_pending_deps_in(ctx.tasks, missing_dep_ids)`
         # over the pending (task, dep) pairs — proves the shared helper is consumed,
         # not a re-collapsed hand loop.
-        assert scheduler._streak_local_backfill.counts[('T', '9')] == 1
+        assert scheduler._streak_local_backfill.value(('T', '9')) == 1
 
 
 class TestUnfinishedDepGraphPhase:

@@ -214,6 +214,7 @@ def wire_classes() -> tuple[type, ...]:
     from orchestrator.host_disk import HostDiskReading
     from orchestrator.leg_outcomes import LegOutcomes
     from orchestrator.leg_timings import LegCaseTimings
+    from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
     from orchestrator.task_verify_spec import TaskVerifySpec
     from orchestrator.verify import VerifyResult
     from orchestrator.verify_admission_record import AdmissionLeg
@@ -253,6 +254,8 @@ def wire_classes() -> tuple[type, ...]:
         LegOutcomes,
         NodeExecution,
         AttemptSummary,
+        WireSelection,
+        ScheduleReport,
         BuildCacheFacts,
         CommandResources,
         HostDiskReading,

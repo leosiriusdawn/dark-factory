@@ -1529,3 +1529,27 @@ class TestEnrichFromTaskDb:
         assert cand.title == 'pre-existing title'
         assert cand.description == 'pre-existing brief'
         assert cand.status == 'done'
+
+
+class TestFormatCensusDurations:
+    """The line ``--census`` prints for the census population's durations.
+
+    A pure renderer, because run_census walks the real SOURCE_CHECKOUTS. Its
+    percentiles are nearest rank (scripts/_report_stats.py::nearest_rank_percentile),
+    so every figure is an observed duration, and an empty series renders n/a.
+    """
+
+    def test_an_empty_series_renders_not_available_never_zero(self) -> None:
+        line = driver.format_census_durations([])
+        assert 'n=0' in line
+        assert 'max=n/a p95=n/a p50=n/a' in line
+        assert '0.0' not in line
+
+    def test_a_series_renders_its_nearest_rank_percentiles(self) -> None:
+        # Nearest rank over n=4: p95 is the ceil(3.8) = 4th smallest (4.0),
+        # p50 the ceil(2.0) = 2nd smallest (2.0).
+        line = driver.format_census_durations([1.0, 2.0, 3.0, 4.0])
+        assert 'n=4' in line
+        assert 'max=4.0m' in line
+        assert 'p95=4.0m' in line
+        assert 'p50=2.0m' in line

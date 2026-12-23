@@ -4,7 +4,7 @@ An eval-lane escalation is never a production signal: an adversarial fixture's
 refuse-and-escalate is the measured behaviour, and the measurement is scored
 from the eval cell's result artifacts, never from the escalation queue. This
 module is the single recognition site; its consumers are the escalation filing
-gate (``escalation/src/escalation/server.py::_chokepoint_or_submit``),
+gate (``escalation/src/escalation/filing.py::EscalationFiler``),
 ``escalation/src/escalation/server.py::promote_to_l2``, the orphan L0 reaper
 (``orchestrator/src/orchestrator/harness.py::Harness._reap_orphan_l0_escalations``),
 and the fixture loader that enforces the grammar at run time

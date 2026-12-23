@@ -38,6 +38,7 @@ from escalation.dedupe import (
     content_fingerprint_key,
     submit_or_dedupe,
 )
+from escalation.filing import FilingFailed
 from escalation.models import Escalation
 from escalation.pins import is_queue_handoff, needs_human
 from pydantic import ValidationError
@@ -75,6 +76,8 @@ from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.python_env import without_python_env_selection
 from shared.quality_series.rows import CharterClass
+from shared.route_rejection import RouteRejection
+from shared.session.records import build_session_slug
 from shared.task_claimant import compose_claimant_run_id
 from shared.task_fields import dependency_ids
 from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingState
@@ -100,7 +103,6 @@ from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKE
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import AgentResult, invoke_agent
-from orchestrator.agents.prompt_digest import digest_for_role_or_none
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing, ReviewSubject
 from orchestrator.agents.roles import (
@@ -444,7 +446,11 @@ from orchestrator.routing import (
     model_rejection_reason,
     resolve_route,
 )
-from orchestrator.routing_dispatch import ceiling_spend_by_model, plan_shape_fields
+from orchestrator.routing_dispatch import (
+    ceiling_spend_by_model,
+    plan_shape_fields,
+    routing_decision_event_data,
+)
 from orchestrator.scheduler import (
     BlastRadiusResult,
     SetTaskStatusRejected,
@@ -471,7 +477,6 @@ from orchestrator.session_mcp_registration import (
     required_session_servers,
     session_mcp_loss,
 )
-from orchestrator.session_records import build_session_slug
 from orchestrator.stale_pick_markers import clear_stale_pick_markers
 from orchestrator.stranded_verified_green import (
     DURABLE_MERGE_FAILURE_STATUSES,
@@ -8368,7 +8373,7 @@ class TaskWorkflow:
         promoted: list[Escalation] = []
         refused: list[Escalation] = []
         for l0 in filed:
-            l1 = self._promote_architect_l0(l0)
+            l1 = await self._promote_architect_l0(l0)
             if l1 is None:
                 refused.append(l0)
             else:
@@ -8411,7 +8416,7 @@ class TaskWorkflow:
             skip_escalation=True,
         )
 
-    def _promote_architect_l0(self, l0: Escalation) -> Escalation | None:
+    async def _promote_architect_l0(self, l0: Escalation) -> Escalation | None:
         """Promote one architect L0 to L1.
 
         Returns ``None`` when its L1 cannot be filed, leaving the L0 pending
@@ -8419,7 +8424,7 @@ class TaskWorkflow:
         """
         assert self.escalation_queue is not None
         try:
-            return promote_l0_to_l1(
+            return await promote_l0_to_l1(
                 self.escalation_queue, l0,
                 agent_role='orchestrator-workflow',
                 why='architect filed it in lieu of a plan',
@@ -8427,7 +8432,7 @@ class TaskWorkflow:
                 filing_claimant_run_id=self._filing_claimant_run_id,
                 resolved_by='orchestrator-workflow',
             )
-        except (OSError, ValueError):
+        except (FilingFailed, OSError, ValueError):
             logger.warning(
                 'Task %s: could not promote architect L0 %s (%s) to L1; '
                 'leaving it pending',
@@ -13279,9 +13284,19 @@ class TaskWorkflow:
         if n == 0:
             return []
         fail_safe = [NOT_SETTLED] * n
+        # Best-effort ([] on failure): the tool-less adjudicator reads the
+        # branch's own commits from its prompt instead of `git log` (task 14135).
+        # The harness's WIP safety commits are dropped: they say nothing about
+        # whether a prior suggestion was applied.
+        branch_commits = [
+            (c['sha'], c['subject']) for c in await self._detect_committed_branch_work()
+            if not is_wip_safety_commit(c['subject'])
+        ]
 
         async def build_prompt() -> str:
-            return build_resettled_adjudicator_prompt(current_list, prior_settled)
+            return build_resettled_adjudicator_prompt(
+                current_list, prior_settled, branch_commits=branch_commits,
+            )
 
         schema = {
             'type': 'object',
@@ -17589,7 +17604,7 @@ class TaskWorkflow:
             max_turns=max_turns_val,
             source_layer=source_layer,
             rule_id=rule_id,
-            rejected=list(decision.rejected),
+            rejections=decision.rejections,
             plan_shape=plan_shape,
             system_prompt=system_prompt,
         )
@@ -17634,7 +17649,7 @@ class TaskWorkflow:
         max_turns: int,
         source_layer: str,
         rule_id: str | None,
-        rejected: list[str] | None = None,
+        rejections: tuple[RouteRejection, ...] = (),
         plan_shape: PlanShape | None,
         system_prompt: str,
     ) -> None:
@@ -17678,10 +17693,17 @@ class TaskWorkflow:
                 max_turns=max_turns,
                 source_layer=source_layer,
                 rule_id=rule_id,
-                rejected=rejected or [],
+                rejected=[rejection.render() for rejection in rejections],
                 routing_tier=state.routing_tier,
                 decided_at=datetime.now(UTC).isoformat(),
                 **plan_shape_fields(plan_shape),
+            )
+            # Built from `decision` by routing_dispatch's one payload builder,
+            # so the event payload and the metadata.routing mirror below are
+            # two serializations of the one record, plus the event-only
+            # `rejections`, `inputs_digest` and `prompt_digest`.
+            event_data = routing_decision_event_data(
+                decision, rejections, inputs_digest=digest, system_prompt=system_prompt,
             )
         except Exception:
             logger.warning(
@@ -17691,21 +17713,12 @@ class TaskWorkflow:
             return
 
         if self.event_store:
-            # Derived from `decision` (rather than hand-duplicating each
-            # field) so the event payload and the metadata.routing mirror
-            # below can never drift as fields are added in task ε — both
-            # are two serializations of the one `decision` record, plus the
-            # event-only `inputs_digest` and `prompt_digest`.
             self.event_store.emit(
                 EventType.routing_decision,
                 task_id=self.task_id,
                 phase=self.state.value,
                 role=role.name,
-                data={
-                    **decision.model_dump(),
-                    'inputs_digest': digest,
-                    'prompt_digest': digest_for_role_or_none(role.name, system_prompt),
-                },
+                data=event_data,
             )
 
         # Per-invocation write cost (task 2533 review): this adds one
@@ -21640,7 +21653,7 @@ class TaskWorkflow:
         for esc in queue.get_by_task(self.task_id, status='pending', level=0):
             if router_owns(esc, enabled=True):
                 await sweep.route(esc, exit_kind=exit_kind)
-        sweep.close()
+        await sweep.close()
 
     def _router_ports(self, queue: EscalationQueue) -> RouterPorts:
         """The I/O the info-L0 router may touch from this workflow."""

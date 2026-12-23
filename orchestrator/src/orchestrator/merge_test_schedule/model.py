@@ -20,6 +20,11 @@ class Mode(StrEnum):
     LOG = 'log'
 
 
+def is_scheduling(configured: object) -> bool:
+    """Whether a configured mode asks for the schedule; anything that is no ``Mode`` (a config double) reads as off."""
+    return isinstance(configured, Mode) and configured is not Mode.OFF
+
+
 class FileClass(StrEnum):
     CHANGED = 'changed'
     GATE_ONLY = 'gate_only'
@@ -136,6 +141,33 @@ def require_aware(name: str, moment: datetime | None) -> None:
     """Refuse a naive time: the model subtracts times, and naive minus aware raises."""
     if moment is not None and moment.utcoffset() is None:
         raise ValueError(f'{name} must be timezone-aware, got naive {moment.isoformat()}')
+
+
+CATCH_JOIN_WINDOW = timedelta(days=7)
+
+
+@dataclass(frozen=True)
+class RedSighting:
+    """One red of one test file, with the requests and tasks of the tree it was red on."""
+
+    file: str
+    observed_at: datetime
+    request_ids: frozenset[str]
+    task_ids: frozenset[str]
+
+    def __post_init__(self) -> None:
+        require_aware('RedSighting.observed_at', self.observed_at)
+
+
+def joins(earlier: RedSighting, later: RedSighting) -> bool:
+    """§6.1's catch rule: two reds are one episode when they are of one file, *later* comes at most
+    ``CATCH_JOIN_WINDOW`` after *earlier*, and they share a request or a task."""
+    gap = later.observed_at - earlier.observed_at
+    return (
+        earlier.file == later.file
+        and timedelta(0) <= gap <= CATCH_JOIN_WINDOW
+        and bool(earlier.request_ids & later.request_ids or earlier.task_ids & later.task_ids)
+    )
 
 
 def file_class(

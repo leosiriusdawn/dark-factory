@@ -11,17 +11,21 @@ from __future__ import annotations
 import contextlib
 import json
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from shared.run_events import EventType
+from shared.runs_read.events import events_of_types
 from shared.runs_read.fixture import write_runs_db_fixture
 
 pytestmark = pytest.mark.medium
 
-_TABLES = {"events", "task_results", "runs", "invocations", "account_events", "scheduler_state"}
+_TABLES = {
+    "events", "task_results", "runs", "invocations", "account_events", "scheduler_state",
+    "flake_occurrence",
+}
 
 
 def _rows(path: Path, sql: str) -> list[sqlite3.Row]:
@@ -30,7 +34,7 @@ def _rows(path: Path, sql: str) -> list[sqlite3.Row]:
         return conn.execute(sql).fetchall()
 
 
-def test_an_empty_call_creates_the_six_tables_and_missing_parents(tmp_path):
+def test_an_empty_call_creates_every_table_and_missing_parents(tmp_path):
     db = tmp_path / "a" / "b" / "runs.db"
 
     write_runs_db_fixture(db)
@@ -40,6 +44,23 @@ def test_an_empty_call_creates_the_six_tables_and_missing_parents(tmp_path):
         for row in _rows(db, "SELECT name FROM sqlite_master WHERE type = 'table'")
     }
     assert names >= _TABLES
+
+
+def test_an_events_window_read_on_the_fixture_searches_an_index(tmp_path):
+    """The fixture carries the events indexes, so a test can check a query's plan."""
+    db = write_runs_db_fixture(
+        tmp_path / "runs.db",
+        events=[{"event_type": EventType.merge_attempt, "data": {"outcome": "done"}}],
+    )
+    query = events_of_types(
+        [EventType.merge_attempt], since=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        details = [row[-1] for row in conn.execute(f"EXPLAIN QUERY PLAN {query.sql}", query.params)]
+
+    assert any("USING INDEX" in detail for detail in details), details
+    assert "SCAN events" not in details, details
 
 
 def test_rows_round_trip(tmp_path):
@@ -148,6 +169,7 @@ def test_event_data_mapping_is_json_and_a_string_is_verbatim(tmp_path):
         ("runs", ("project_id", "started_at")),
         ("invocations", ("account_name", "model", "role", "started_at", "completed_at")),
         ("account_events", ("account_name", "event_type", "created_at")),
+        ("flake_occurrence", ("observed_at", "test_id", "project_id", "verdict", "call_site")),
     ],
 )
 def test_not_null_columns_are_defaulted(tmp_path, table, columns):
@@ -157,6 +179,37 @@ def test_not_null_columns_are_defaulted(tmp_path, table, columns):
 
     (row,) = _rows(db, f"SELECT {', '.join(columns)} FROM {table}")
     assert all(row[c] is not None for c in columns)
+
+
+def test_a_flake_occurrence_row_round_trips(tmp_path):
+    db = tmp_path / "runs.db"
+
+    write_runs_db_fixture(db, flake_occurrence=[{
+        "observed_at": "2026-01-02T00:00:00+00:00", "test_id": "tests/test_a.py::test_one",
+        "project_id": "p", "verdict": "passes_in_isolation", "call_site": "merge_gate",
+        "task_id": "7", "psi_cpu_some10": 1.5,
+    }])
+
+    (row,) = _rows(db, "SELECT * FROM flake_occurrence")
+    stored = dict(row)
+    assert stored["id"] == 1
+    assert (stored["test_id"], stored["verdict"], stored["call_site"], stored["task_id"]) == (
+        "tests/test_a.py::test_one", "passes_in_isolation", "merge_gate", "7",
+    )
+    assert stored["psi_cpu_some10"] == 1.5
+    assert stored["detail"] == "{}"
+    assert stored["merge_sha"] is None
+
+
+def test_a_flake_occurrence_row_naming_an_unknown_column_is_refused(tmp_path):
+    db = tmp_path / "runs.db"
+
+    with pytest.raises(ValueError) as excinfo:
+        write_runs_db_fixture(db, flake_occurrence=[{"test_id": "t", "no_such_column": 1}])
+
+    assert "flake_occurrence" in str(excinfo.value)
+    assert "no_such_column" in str(excinfo.value)
+    assert not db.exists()
 
 
 def test_a_row_naming_an_unknown_column_is_refused_before_writing(tmp_path):

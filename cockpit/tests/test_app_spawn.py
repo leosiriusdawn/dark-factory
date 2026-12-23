@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from _cockpit_session_records import make_record
-from orchestrator import session_records
+from shared.session import records as session_records
 
 from cockpit.app import CockpitApp
 

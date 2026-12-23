@@ -26,6 +26,7 @@ from shared.cancel_dispositions import (
     parse_superseded_by,
     rows_to_json,
 )
+from shared.task_metadata_wire import MetadataMode
 from shared.task_statuses import TaskStatus
 
 from fused_memory.middleware.cancel_children_gate import ExecutionOutcome
@@ -121,7 +122,7 @@ class BackstopTasks(Protocol):
         project_root: str,
         *,
         metadata: str,
-        append: bool,
+        metadata_mode: MetadataMode,
         agent_id: str | None = None,
     ) -> dict: ...
 
@@ -480,7 +481,7 @@ class CancelBackstop:
             target='taskmaster', operation='update_task', detail=detail,
             write=lambda: self._tasks.update_task(
                 row.key, project_root,
-                metadata=json.dumps(metadata), append=True, agent_id=BACKSTOP_AGENT_ID,
+                metadata=json.dumps(metadata), metadata_mode='additive', agent_id=BACKSTOP_AGENT_ID,
             ),
             describe=f'cancel_backstop: block stamp of {row.key} (parent {parent_id})',
         )

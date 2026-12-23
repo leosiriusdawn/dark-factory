@@ -37,15 +37,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-# Self-bootstrap for a bare `ExecStart=... check_trickle_health.py` run: a
-# direct script invocation puts only scripts/legibility/ on sys.path, not
-# scripts/, so `from legibility import ...` would not resolve. Skipped under
-# pytest/normal package import, where __name__ is
-# 'legibility.check_trickle_health'. Mirrors check_transcript_persistence.py's
-# identical guard (this module needs no orchestrator/src entry).
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
 from legibility import alarm, trickle_state
 
 logger = logging.getLogger('legibility.check_trickle_health')

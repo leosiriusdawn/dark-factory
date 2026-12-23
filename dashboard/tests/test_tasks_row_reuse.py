@@ -1,6 +1,6 @@
 """Reusing one unit's shaped rows across renders, at the collector's public seam.
 
-Two renders inside one ``SNAPSHOT_TTL_SECONDS`` are served the SAME cached
+Two renders inside one unit TTL (``ttl_cache.py::TASK_SNAPSHOT_POLICY``) are served the SAME cached
 unit. Whatever the collector reuses between them, each render's rows must
 still carry that render's own runtime probe, clock and external-dep read, and
 serialise exactly as a freshly shaped row would.

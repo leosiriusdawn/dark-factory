@@ -22,7 +22,7 @@ from _escalation_seed import seed_escalation
 from _resolve_issue_call import call_resolve_issue
 
 from escalation.abandon_children import AbandonDispositions, Clear
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolutionEvent
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 
@@ -51,8 +51,8 @@ def server(queue: EscalationQueue):
 
 
 @pytest.fixture
-def fired(queue: EscalationQueue) -> list[Escalation]:
-    calls: list[Escalation] = []
+def fired(queue: EscalationQueue) -> list[ResolutionEvent]:
+    calls: list[ResolutionEvent] = []
     queue.set_resolve_callback(calls.append)
     return calls
 
@@ -139,7 +139,7 @@ class TestATargetedStallRecord:
         assert 'code' not in result, result
         assert result['status'] == 'resolved'
         assert result['resolution_action'] == 'restart'
-        assert [esc.id for esc in fired] == [rec.id]
+        assert [e.record.id for e in fired] == [rec.id]
 
     async def test_an_abandon_probes_the_real_task(self, queue, fired):
         probed: list[tuple[str, ...]] = []
@@ -218,7 +218,7 @@ class TestAnL2OverStallRecords:
         result = await _rule(server, head, 'restart')
 
         assert 'code' not in result, result
-        assert {esc.id for esc in fired} == {head.id, m42.id, m43.id}
+        assert {e.record.id for e in fired} == {head.id, m42.id, m43.id}
 
     async def test_an_escalate_model_restart_bumps_each_member_task(self, queue, fired):
         bumped: list[str] = []
@@ -258,7 +258,7 @@ class TestAnL2OverStallRecords:
 
         assert 'code' not in result, result
         assert bumped == ['5787', '42']
-        assert {esc.id for esc in fired} == {head.id, m5787.id, m42.id}
+        assert {e.record.id for e in fired} == {head.id, m5787.id, m42.id}
 
     async def test_an_untargeted_member_refuses_the_restart_and_is_the_one_named(
         self, queue, server, fired,

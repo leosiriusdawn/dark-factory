@@ -70,6 +70,10 @@ class BaseStage:
     MCP tools.  Per-stage permissions are enforced via ``--disallowedTools``.
     """
 
+    # A stage that holds a sanctioned escalation action sets this; only such a
+    # stage is handed the reconciliation escalation server (task 14138).
+    CONNECTS_ESCALATION_SERVER: bool = False
+
     def __init__(
         self,
         stage_id: StageId,
@@ -531,7 +535,8 @@ class BaseStage:
         Always includes recon's core servers (:func:`recon_core_mcp_servers`)
         and the in-process recon-report HTTP server on
         ``self._recon_report_port``.  The escalation HTTP server is added
-        only if an escalation URL is configured; its entry carries the stage's
+        only if an escalation URL is configured and the stage's class sets
+        ``CONNECTS_ESCALATION_SERVER``; its entry carries the stage's
         project as the ``X-Escalation-Project`` header, which scopes the
         reconciliation escalation server's uuid-prefix guard.
         """
@@ -547,8 +552,7 @@ class BaseStage:
             },
         }
 
-        # Add escalation server if URL is available
-        if self._escalation_url:
+        if self._escalation_url and self.CONNECTS_ESCALATION_SERVER:
             servers['escalation'] = {
                 'type': 'http',
                 'url': self._escalation_url,
