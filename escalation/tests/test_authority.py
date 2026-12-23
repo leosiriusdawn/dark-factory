@@ -1487,11 +1487,16 @@ class TestHaltCloseBlockers:
 # ---------------------------------------------------------------------------
 
 
-def _caller(
+def _caller_defaulting_unidentified(
     identity: str | None = None,
     levels: frozenset[int] | None = None,
     channel: CallerChannel | None = None,
 ) -> CallerIdentity:
+    """A parsed caller; the channel defaults to IDENTIFIED with an identity, else UNIDENTIFIED.
+
+    test_ladder_gates.py::_caller_defaulting_in_process defaults to IN_PROCESS instead: name
+    the channel explicitly when a test's result depends on it.
+    """
     if channel is None:
         channel = CallerChannel.IDENTIFIED if identity is not None else CallerChannel.UNIDENTIFIED
     return CallerIdentity(identity=identity, levels=levels, channel=channel)
@@ -1502,10 +1507,11 @@ class TestEffectiveLevels:
 
     @pytest.mark.parametrize('channel', [CallerChannel.IN_PROCESS, CallerChannel.UNIDENTIFIED])
     def test_no_identity_and_no_levels_is_unrestricted(self, channel: CallerChannel) -> None:
-        assert effective_levels(_caller(channel=channel)) is None
+        assert effective_levels(_caller_defaulting_unidentified(channel=channel)) is None
 
     def test_levels_without_identity_are_the_header_levels(self) -> None:
-        assert effective_levels(_caller(levels=frozenset({0, 1}))) == frozenset({0, 1})
+        caller = _caller_defaulting_unidentified(levels=frozenset({0, 1}))
+        assert effective_levels(caller) == frozenset({0, 1})
 
     @pytest.mark.parametrize(('levels', 'expected'), [
         (None, frozenset({0, 1})),
@@ -1515,14 +1521,17 @@ class TestEffectiveLevels:
     def test_the_watcher_role_is_authoritative_and_a_header_only_narrows_it(
         self, levels: frozenset[int] | None, expected: frozenset[int],
     ) -> None:
-        assert effective_levels(_caller(WATCHER_AUTO_IDENTITY, levels)) == expected
+        caller = _caller_defaulting_unidentified(WATCHER_AUTO_IDENTITY, levels)
+        assert effective_levels(caller) == expected
 
     def test_the_executor_ceiling_is_every_level(self) -> None:
-        assert effective_levels(_caller(EXECUTOR_IDENTITY)) == frozenset({0, 1, 2})
+        caller = _caller_defaulting_unidentified(EXECUTOR_IDENTITY)
+        assert effective_levels(caller) == frozenset({0, 1, 2})
 
     def test_an_identity_outside_the_allowlist_gets_its_header_levels(self) -> None:
-        assert effective_levels(_caller('interactive', frozenset({1}))) == frozenset({1})
-        assert effective_levels(_caller('interactive')) is None
+        caller = _caller_defaulting_unidentified('interactive', frozenset({1}))
+        assert effective_levels(caller) == frozenset({1})
+        assert effective_levels(_caller_defaulting_unidentified('interactive')) is None
 
 
 class TestHumanIdentitiesAndPromoteAllowed:
@@ -1562,13 +1571,17 @@ class TestIdentityRequiredRefusal:
         self, tool: str, action: str | None,
     ) -> None:
         refusal = identity_required_refusal(
-            _caller(channel=CallerChannel.UNIDENTIFIED), tool=tool, action=action, level=1,
+            _caller_defaulting_unidentified(channel=CallerChannel.UNIDENTIFIED),
+            tool=tool, action=action, level=1,
         )
         assert isinstance(refusal, IdentityRequired)
         assert (refusal.tool, refusal.action, refusal.level) == (tool, action, 1)
         assert refusal.code == IDENTITY_REQUIRED_CODE == 'identity_required'
         message = refusal.message()
-        for part in (IDENTITY_HEADER, tool, repr(action), '1', '.mcp.json', '--mcp-config', '"headers"'):
+        for part in (
+            IDENTITY_HEADER, tool, f'action={action!r}', f'level={1!r}', '.mcp.json',
+            '--mcp-config', '"headers"',
+        ):
             assert part in message, (part, message)
 
     def test_the_resolve_message_is_pinned_word_for_word(self) -> None:
@@ -1588,24 +1601,27 @@ class TestIdentityRequiredRefusal:
     @pytest.mark.parametrize(('tool', 'action'), [('escalate_blocker', None), ('get_escalation', None)])
     def test_a_non_authority_bearing_tool_is_never_refused(self, tool: str, action: str | None) -> None:
         assert identity_required_refusal(
-            _caller(channel=CallerChannel.UNIDENTIFIED), tool=tool, action=action, level=1,
+            _caller_defaulting_unidentified(channel=CallerChannel.UNIDENTIFIED),
+            tool=tool, action=action, level=1,
         ) is None
 
     def test_an_unknown_resolve_action_is_not_a_row(self) -> None:
         assert identity_required_refusal(
-            _caller(channel=CallerChannel.UNIDENTIFIED), tool='resolve_issue', action='bogus', level=1,
+            _caller_defaulting_unidentified(channel=CallerChannel.UNIDENTIFIED),
+            tool='resolve_issue', action='bogus', level=1,
         ) is None
 
     @pytest.mark.parametrize(('tool', 'action'), sorted(AUTHORITY_BEARING, key=repr))
     def test_an_in_process_caller_is_never_refused(self, tool: str, action: str | None) -> None:
         assert identity_required_refusal(
-            _caller(channel=CallerChannel.IN_PROCESS), tool=tool, action=action, level=1,
+            _caller_defaulting_unidentified(channel=CallerChannel.IN_PROCESS),
+            tool=tool, action=action, level=1,
         ) is None
 
     @pytest.mark.parametrize(('tool', 'action'), sorted(AUTHORITY_BEARING, key=repr))
     def test_an_identified_caller_is_never_refused(self, tool: str, action: str | None) -> None:
         assert identity_required_refusal(
-            _caller('interactive'), tool=tool, action=action, level=1,
+            _caller_defaulting_unidentified('interactive'), tool=tool, action=action, level=1,
         ) is None
 
 
@@ -1613,18 +1629,23 @@ class TestResolveAttribution:
     """D11: an identity names the resolver; a human identity keeps its own argument as detail."""
 
     def test_no_identity_keeps_the_claimed_resolver(self) -> None:
-        assert resolve_attribution(_caller(), 'steward') == Attribution('steward', None)
+        assert resolve_attribution(_caller_defaulting_unidentified(), 'steward') == Attribution(
+            'steward', None,
+        )
 
     def test_a_human_identity_keeps_a_differing_claim_as_detail(self) -> None:
-        assert resolve_attribution(_caller('interactive'), 'claude-team-7174-carry') == Attribution(
+        caller = _caller_defaulting_unidentified('interactive')
+        assert resolve_attribution(caller, 'claude-team-7174-carry') == Attribution(
             'interactive', 'claude-team-7174-carry',
         )
 
     @pytest.mark.parametrize('claimed', [None, 'interactive'])
     def test_a_human_identity_with_no_differing_claim_has_no_detail(self, claimed: str | None) -> None:
-        assert resolve_attribution(_caller('interactive'), claimed) == Attribution('interactive', None)
+        caller = _caller_defaulting_unidentified('interactive')
+        assert resolve_attribution(caller, claimed) == Attribution('interactive', None)
 
     def test_a_non_human_identity_overrides_the_claim_without_detail(self) -> None:
-        assert resolve_attribution(_caller('claude-task-9-steward'), 'x') == Attribution(
+        caller = _caller_defaulting_unidentified('claude-task-9-steward')
+        assert resolve_attribution(caller, 'x') == Attribution(
             'claude-task-9-steward', None,
         )

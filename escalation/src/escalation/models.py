@@ -896,6 +896,12 @@ def max_severity(a: str, b: str) -> str:
 _AGENT_FILABLE: dict[int, Literal[0, 1]] = {0: 0, 1: 1}
 AGENT_FILABLE_LEVELS: frozenset[int] = frozenset(_AGENT_FILABLE)
 
+# The level a promotion mints: ``escalation/src/escalation/filing.py::FilingPolicy.promoted_l2``
+# files at it, ``escalation/src/escalation/ladder_gates.py::promote_identity`` asks a ceiling
+# for it, and ``escalation/src/escalation/server.py::promote_to_l2`` names it in its identity
+# warning, so all three state one level.
+PROMOTED_LEVEL: Literal[2] = 2
+
 
 def parse_filable_level(level: object) -> Literal[0, 1] | None:
     """*level* narrowed to an agent-filable entry level, else None.

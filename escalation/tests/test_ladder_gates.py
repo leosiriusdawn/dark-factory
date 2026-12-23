@@ -188,7 +188,7 @@ def _resolve_input(
         resolution=resolution,
         resolution_class=resolution_class,
         ruled_by_human=ruled_by_human,
-        caller=_caller(identity, levels, channel),
+        caller=_caller_defaulting_in_process(identity, levels, channel),
         rec=rec,
         members=members,
         candidates=tuple(cascade_candidates(rec, members)),
@@ -203,12 +203,16 @@ def _resolve_input(
     )
 
 
-def _caller(
+def _caller_defaulting_in_process(
     identity: str | None = None,
     levels: frozenset[int] | None = None,
     channel: CallerChannel | None = None,
 ) -> CallerIdentity:
-    """A parsed caller; the channel defaults to IDENTIFIED with an identity, else IN_PROCESS."""
+    """A parsed caller; the channel defaults to IDENTIFIED with an identity, else IN_PROCESS.
+
+    test_authority.py::_caller_defaulting_unidentified defaults to UNIDENTIFIED instead: name
+    the channel explicitly when a test's result depends on it.
+    """
     if channel is None:
         channel = CallerChannel.IDENTIFIED if identity is not None else CallerChannel.IN_PROCESS
     return CallerIdentity(identity=identity, levels=levels, channel=channel)
@@ -221,7 +225,9 @@ def _promote_caller(
     *,
     task_id: str = '500',
 ) -> PromoteCaller:
-    return PromoteCaller(caller=_caller(identity, levels, channel), task_id=task_id)
+    """A promote's caller, its channel defaulted as :func:`_caller_defaulting_in_process` does."""
+    caller = _caller_defaulting_in_process(identity, levels, channel)
+    return PromoteCaller(caller=caller, task_id=task_id)
 
 
 _T = TypeVar('_T')

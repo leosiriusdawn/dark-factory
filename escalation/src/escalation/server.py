@@ -130,6 +130,7 @@ from escalation.models import (
     ACTION_TERMINATE_CLEANLY,
     AGENT_FILABLE_LEVELS,
     KNOWN_SEVERITIES,
+    PROMOTED_LEVEL,
     RESOLUTION_CLASSES,
     BadCapabilityHeader,
     CallerChannel,
@@ -4097,7 +4098,7 @@ def create_server(
                 caller, framing, task_id=task_id, member_ids=member_ids, severity=severity,
                 subject=subject,
             ),
-            caller, tool='promote_to_l2', action=None, level=2,
+            caller, tool='promote_to_l2', action=None, level=PROMOTED_LEVEL,
         )
 
     # --- Merge queue tools ---

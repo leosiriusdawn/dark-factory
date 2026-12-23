@@ -37,6 +37,7 @@ from escalation.models import (
     NOTE_TO_FILE_CLASS,
     PRE_SUBMIT_CHECK_RESOLVER,
     PREFIX_SENTINELS,
+    PROMOTED_LEVEL,
     CallerChannel,
     DeliveredCheckOwner,
     Escalation,
@@ -840,7 +841,12 @@ class EscalationFiler:
         ):
             # The request is kept as a record fact; the summary stays as written (S2 PRD C4).
             original_severity, severity = severity, Severity.BLOCKING
-        level = 2 if policy.promotion or severity in BORN_AT_L2_SEVERITIES else policy.level
+        if policy.promotion:
+            level = PROMOTED_LEVEL
+        elif severity in BORN_AT_L2_SEVERITIES:
+            level = 2
+        else:
+            level = policy.level
         self._refuse_at_filing_time(draft, policy, level)
         contained = None
         if level >= 1 or policy.eval_lane is EvalLaneScope.ALL_LEVELS:

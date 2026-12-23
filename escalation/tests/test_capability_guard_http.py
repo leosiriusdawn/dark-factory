@@ -281,7 +281,8 @@ class TestLevelForbidden:
 
 # ---------------------------------------------------------------------------
 # TestIdentityOverride: X-Escalation-Identity overrides resolved_by on an
-# allowed resolve; promote_to_l2 stays ungated by X-Escalation-Levels.
+# allowed resolve; a levels-only '0,1' promote_to_l2 is level_forbidden
+# (S2 PRD row 18).
 # ---------------------------------------------------------------------------
 
 

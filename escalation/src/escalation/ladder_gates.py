@@ -27,6 +27,7 @@ from escalation.authority import (
 from escalation.declared_pins import blocking_pin_declarations, format_refusal
 from escalation.models import (
     INVALID_DUPLICATE_OF_CODE,
+    PROMOTED_LEVEL,
     CallerIdentity,
     Escalation,
     duplicate_of_conflict,
@@ -363,10 +364,6 @@ class PromoteCaller:
         return self.caller.identity
 
 
-# The level promote_to_l2 mints.
-_PROMOTED_LEVEL = 2
-
-
 @dataclass(frozen=True)
 class PromoteGateInput:
     """The promote's one off-loop read, over the JOINING members only.
@@ -413,7 +410,7 @@ def _eval_lane_contained(gate: str, subject: str) -> Refusal:
     )})
 
 
-def promote_identity(caller: PromoteCaller) -> Refusal | None:
+def promote_identity(promote: PromoteCaller) -> Refusal | None:
     """Authorise a promote by identity first, then by the levels ceiling of an unidentified caller.
 
     An asserted identity is admitted when it is in ``authority.PROMOTE_ALLOWED`` and refused
@@ -421,27 +418,27 @@ def promote_identity(caller: PromoteCaller) -> Refusal | None:
     identity, a levels header whose ceiling lacks level 2 is refused. A header-less caller is
     admitted, and warned and stamped unidentified by the server (S2 ε) until ο refuses it.
     """
-    if caller.identity is not None:
-        if caller.identity in PROMOTE_ALLOWED:
+    if promote.identity is not None:
+        if promote.identity in PROMOTE_ALLOWED:
             return None
         return Refusal(gate='promote_identity', code='level_forbidden', facts={
-            'error': f'identity {caller.identity!r} is not permitted to mint L2 escalations',
+            'error': f'identity {promote.identity!r} is not permitted to mint L2 escalations',
         })
-    ceiling = effective_levels(caller.caller)
-    if ceiling is not None and _PROMOTED_LEVEL not in ceiling:
+    ceiling = effective_levels(promote.caller)
+    if ceiling is not None and PROMOTED_LEVEL not in ceiling:
         return Refusal(gate='promote_identity', code='level_forbidden', facts={
-            'error': f'connection not permitted to mint level-{_PROMOTED_LEVEL} escalations',
+            'error': f'connection not permitted to mint level-{PROMOTED_LEVEL} escalations',
         })
     return None
 
 
-def eval_lane_task(caller: PromoteCaller) -> Refusal | None:
+def eval_lane_task(promote: PromoteCaller) -> Refusal | None:
     """Refuse a promote under an eval-lane task id."""
-    reason = eval_lane_provenance(caller.task_id)
+    reason = eval_lane_provenance(promote.task_id)
     if reason is None:
         return None
     return _eval_lane_contained(
-        'eval_lane_task', f'task_id {caller.task_id!r} is an eval-lane artifact ({reason})',
+        'eval_lane_task', f'task_id {promote.task_id!r} is an eval-lane artifact ({reason})',
     )
 
 
