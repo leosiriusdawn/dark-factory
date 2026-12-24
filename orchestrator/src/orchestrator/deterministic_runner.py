@@ -109,6 +109,7 @@ from orchestrator.systemd_inspect import (
     inspect_systemd_unit,
 )
 from orchestrator.task_status import TERMINAL_STATUSES
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 if TYPE_CHECKING:
@@ -1744,9 +1745,9 @@ class DeterministicRunner:
         Shared by ``_advance_deploy_phase`` (the single-write path) and
         ``_writeback_deploy_success`` (which folds the resulting
         ``to_metadata()`` into its own retry-loop write rather than issuing a
-        second ``update_task`` call — the retry loop needs the RAW boolean
-        ``update_task`` return to detect a transient failure, which
-        ``_advance_deploy_phase`` does not expose).
+        second ``update_task`` call — the retry loop catches the
+        ``MetadataWriteFailed`` of each attempt to detect a transient failure,
+        which ``_advance_deploy_phase`` lets propagate instead).
 
         ``verify_baseline``, when omitted, carries forward whatever baseline
         was already recorded — a phase advance must never drop previously
@@ -1884,7 +1885,7 @@ class DeterministicRunner:
         is sufficient: a successful write IS the reconnection proof.
 
         Retries the ``before_done_verified_at``/``before_done_verified_pid``
-        stamp (treating a ``False`` return from ``update_task`` as transient)
+        stamp (treating a ``MetadataWriteFailed`` from ``update_task`` as transient)
         until it lands, then retries the ``done`` write (catching a transient/
         ``RuntimeError`` from ``set_task_status``'s own exhausted retry) —
         both within the SAME bounded, paced ``_writeback_backoffs`` budget
@@ -1958,15 +1959,20 @@ class DeterministicRunner:
         stamped = False
         for attempt in range(attempts):
             if not stamped:
-                stamped = bool(await self.scheduler.update_task(
-                    task_id,
-                    {
-                        'before_done_verified_at': verified_iso,
-                        'before_done_verified_pid': pid,
-                        **deploy_state_payload,
-                    },
-                    metadata_mode='merge',
-                ))
+                try:
+                    await self.scheduler.update_task(
+                        task_id,
+                        {
+                            'before_done_verified_at': verified_iso,
+                            'before_done_verified_pid': pid,
+                            **deploy_state_payload,
+                        },
+                        metadata_mode='merge',
+                    )
+                except MetadataWriteFailed:
+                    stamped = False
+                else:
+                    stamped = True
                 if stamped and 'deploy_state' in deploy_state_payload:
                     metadata['deploy_state'] = deploy_state_payload['deploy_state']
                 if not stamped:
@@ -2623,14 +2629,17 @@ class DeterministicRunner:
         )
         # Written before done, so no metadata write lands on a terminal row.  An
         # observability record, never a gate: a refused write still drives to done.
-        if settled_stamps and not await self.scheduler.update_task(
-            task_id, settled_stamps, metadata_mode='merge',
-        ):
-            logger.warning(
-                'DeterministicRunner: task %s predicate verdict stamp write refused '
-                '(keys %s) — driving to done regardless',
-                task_id, sorted(settled_stamps),
-            )
+        if settled_stamps:
+            try:
+                await self.scheduler.update_task(
+                    task_id, settled_stamps, metadata_mode='merge',
+                )
+            except MetadataWriteFailed as exc:
+                logger.warning(
+                    'DeterministicRunner: task %s predicate verdict stamp write refused '
+                    '(keys %s): %s — driving to done regardless',
+                    task_id, sorted(settled_stamps), exc,
+                )
         return await self._set_done(
             task_id,
             _build_done_provenance(
@@ -2722,7 +2731,9 @@ class DeterministicRunner:
             'milestone': milestone,
             **verdict_stamps(metadata, verdict, record, always_stamp_verdict=True),
         }
-        if not await self.scheduler.update_task(task_id, stamps, metadata_mode='merge'):
+        try:
+            await self.scheduler.update_task(task_id, stamps, metadata_mode='merge')
+        except MetadataWriteFailed:
             return await self._file_infra_issue_and_block(
                 task_id,
                 summary='Predicate re-arm write failed (rc=75)',
