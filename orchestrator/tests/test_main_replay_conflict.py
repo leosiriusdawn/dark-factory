@@ -49,7 +49,7 @@ from orchestrator.main_replay_conflict import (
 )
 from orchestrator.ref_ledger import GitRunner
 
-pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
+pytestmark = pytest.mark.medium
 
 NOW = 1_766_570_000.5
 
@@ -122,6 +122,7 @@ def _runner_failing(*prefix: str) -> GitRunner:
     return run
 
 
+@pytest.mark.asyncio
 class TestProbeMainReplay:
     async def test_an_unrecorded_branch_that_conflicts_with_main_is_a_verdict(
         self, tmp_path: Path,
@@ -242,6 +243,7 @@ class TestProbeMainReplay:
         assert await _probe_observables(scene) == before
 
 
+@pytest.mark.asyncio
 class TestInputsMoved:
     async def _check(
         self, scene: ReplayScene, verdict: MainReplayConflict, run: GitRunner = _run,
@@ -308,6 +310,7 @@ async def _unparsable_record(scene: ReplayScene, branch: str, message: str) -> N
     await git(scene.root, 'update-ref', f'{MAIN_REPLAY_CONFLICT_REF_NAMESPACE}{branch}', commit)
 
 
+@pytest.mark.asyncio
 class TestMainReplayConflictLedger:
     async def test_a_record_reads_back_field_for_field(self, tmp_path: Path) -> None:
         scene = await _scene(tmp_path, build_conflicting_replay)
