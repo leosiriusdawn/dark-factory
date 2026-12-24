@@ -1470,6 +1470,130 @@ class TestDispatchTimeStacking:
         assert 'emit_stale_discard' not in scene.ports.names()
 
 
+async def _speculative_conflict(scene: _Scene) -> DecidedItem:
+    """A conflict the merger decided on a speculative base."""
+    return dataclasses.replace(scene.decided_item(await scene.merged_item()), speculative=True)
+
+
+_NOTHING_BUILT = {'record_item_commit_dead', 'reanchor_merger_on', 'notify_merger_of_dead'}
+"""The calls a re-merge makes only for a build it discards, which a decided item never made."""
+
+
+@pytest.mark.asyncio
+class TestADecidedConflictOnADeadBase:
+    """A conflict decided on a speculative base that died is re-merged at
+    dispatch, not delivered (task 7250; mr-3b29506c, 7217 merged onto 7180's
+    commit after 7180 failed; mr-3f2ae718, 7736 delivered 31 minutes after
+    its base was recorded dead).
+
+    INV-3 judges it by its base like a straggler, and its replacement is
+    dispatched in its place. It built no commit, so nothing is recorded dead
+    for it, no merger is re-pointed and the chain is not invalidated.
+    """
+
+    async def test_its_merged_replacement_is_rechecked_once_and_verifies_in_its_place(
+        self, scene: _Scene,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await _speculative_conflict(scene)
+        replacement = await scene.merged_item()
+        scene.ports.dead_link = _DEAD_LINK
+        scene.ports.remerged = replacement
+
+        entry = await _launched(await dispatcher.dispatch(item))
+
+        assert entry.item is replacement and entry.was_speculative
+        assert _in_order(scene.ports.calls, [
+            ('main_sha_or_empty', 'dispatch chain check'),
+            _INTO_REMERGE,
+            ('emit_dead_base_discard', _DEAD_LINK, VoidPoint.DISPATCH),
+            ('remerge', 'vd-1'),
+            ('dispatch_anchor', 'vd-1'),
+            _OUT_OF_REMERGE,
+        ]), scene.ports.calls
+        assert not _NOTHING_BUILT & set(scene.ports.names()), scene.ports.calls
+        assert not dispatcher.chain_invalidated()
+
+    async def test_a_decided_replacement_passes_through_with_its_own_outcome(
+        self, scene: _Scene,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await _speculative_conflict(scene)
+        replacement = dataclasses.replace(
+            scene.decided_item(await scene.merged_item()),
+            immediate_outcome=MergeOutcome(status='conflict', reason='decided on main'),
+        )
+        scene.ports.dead_link = _DEAD_LINK
+        scene.ports.remerged = replacement
+
+        entry = await dispatcher.dispatch(item)
+
+        assert isinstance(entry, InflightEntry) and entry.item is replacement
+        assert entry.passthrough_outcome is replacement.immediate_outcome
+        assert scene.hosts.acquired == []
+        assert not _NOTHING_BUILT & set(scene.ports.names()), scene.ports.calls
+
+    async def test_a_merged_replacement_with_no_free_host_parks_holding_the_replacement(
+        self, scene: _Scene,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await _speculative_conflict(scene)
+        replacement = await scene.merged_item()
+        scene.ports.dead_link = _DEAD_LINK
+        scene.ports.remerged = replacement
+        scene.hosts.free = 0
+
+        assert await dispatcher.dispatch(item) == NoHost(replacement)
+        assert scene.hosts.acquired == []
+
+    @pytest.mark.parametrize(
+        ('speculative', 'outcome'),
+        [
+            (False, MergeOutcome(status='conflict', reason='decided on main')),
+            (True, MergeOutcome(status='already_merged')),
+        ],
+        ids=['conflict-on-main', 'speculative-already-merged'],
+    )
+    async def test_an_item_that_does_not_rest_on_its_base_passes_through_unasked(
+        self, scene: _Scene, speculative: bool, outcome: MergeOutcome,
+    ) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = dataclasses.replace(
+            scene.decided_item(await scene.merged_item()),
+            speculative=speculative, immediate_outcome=outcome,
+        )
+        scene.ports.dead_link = _DEAD_LINK
+
+        entry = await dispatcher.dispatch(item)
+
+        assert isinstance(entry, InflightEntry) and entry.item is item
+        assert entry.passthrough_outcome is outcome
+        assert scene.ports.calls == []
+
+    async def test_an_empty_ledger_passes_it_through_reading_no_main(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await _speculative_conflict(scene)
+
+        entry = await dispatcher.dispatch(item)
+
+        assert isinstance(entry, InflightEntry) and entry.item is item
+        assert entry.passthrough_outcome is item.immediate_outcome
+        assert scene.ports.calls == []
+
+    async def test_a_remerge_that_raises_propagates(self, scene: _Scene) -> None:
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await _speculative_conflict(scene)
+        scene.ports.dead_link = _DEAD_LINK
+
+        async def remerge_fails(claim: RemergeClaim) -> SpeculativeItem:
+            raise RuntimeError('re-merge failed')
+
+        scene.ports.remerge_with = remerge_fails
+
+        with pytest.raises(RuntimeError, match='re-merge failed'):
+            await dispatcher.dispatch(item)
+
+
 @dataclasses.dataclass
 class _Building:
     """A head dispatched through the dispatcher, its planned chain's build held
