@@ -54,7 +54,7 @@ from typing import Any
 
 from fused_memory.maintenance.topic_slug_gates import GateGroup
 from fused_memory.maintenance.topic_slug_plan import Rename
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 
 logger = logging.getLogger(__name__)
 

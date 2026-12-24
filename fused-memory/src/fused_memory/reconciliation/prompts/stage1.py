@@ -9,6 +9,9 @@ from fused_memory.memory_metadata import (
     render_metadata_vocabulary_guidance,
 )
 from fused_memory.models.reconciliation import FindingSeverity
+from fused_memory.recon_state.consolidation_gate import (
+    render_consolidation_gate_section,
+)
 from fused_memory.recon_state.recon_pool_map import (
     CYCLE_SUMMARY_KIND,
     CYCLE_SUMMARY_RECORD_TYPE_LEDGER_STAMP,
@@ -22,9 +25,6 @@ from fused_memory.recon_state.recon_self_model import (
     render_suppression_schema_section,
 )
 from fused_memory.recon_state.task_filter import ACTIVE_TASK_TREE_HEADER
-from fused_memory.reconciliation.consolidation_gate import (
-    render_consolidation_gate_section,
-)
 from fused_memory.reconciliation.gate_owned_finding_phrasing import (
     render_gate_owned_action_norm,
 )

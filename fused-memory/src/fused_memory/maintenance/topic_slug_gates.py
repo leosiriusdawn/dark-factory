@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from fused_memory.maintenance.topic_slug_plan import Rename
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.topic_slug import is_valid_topic_slug
 
 

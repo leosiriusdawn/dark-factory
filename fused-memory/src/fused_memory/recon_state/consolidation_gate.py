@@ -1207,7 +1207,7 @@ def render_consolidation_gate_section(*, can_file_tasks: bool) -> str:
             'HOW: you hold `submit_task` in this stage, so file it yourself. '
             "Build the submission with `build_consolidation_gate_task("
             "topic='<slug>', rationale=...)` (module "
-            '`fused_memory.reconciliation.consolidation_gate`) and submit its '
+            '`fused_memory.recon_state.consolidation_gate`) and submit its '
             '`as_submit_task_kwargs()`. It emits an '
             "`execution_class='operational'` + `operational_mode='gate'` task "
             f'whose `metadata.{GATE_METADATA_KEY}.topic` carries the cluster '
@@ -1221,7 +1221,7 @@ def render_consolidation_gate_section(*, can_file_tasks: bool) -> str:
             '`flagged_items` channel, carrying the cluster\'s topic SLUG and '
             'the rationale, so Stage 2 can build it with '
             "`build_consolidation_gate_task(topic='<slug>', rationale=...)` "
-            '(module `fused_memory.reconciliation.consolidation_gate`) and '
+            '(module `fused_memory.recon_state.consolidation_gate`) and '
             "file it as an `execution_class='operational'` + "
             "`operational_mode='gate'` task whose "
             f'`metadata.{GATE_METADATA_KEY}.topic` carries that TOPIC. The '

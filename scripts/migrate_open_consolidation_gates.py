@@ -65,6 +65,13 @@ from escalation.categories import EscalationCategory
 from escalation.declared_pins import normalise_declarers
 from escalation.queue import EscalationQueue
 from fused_memory.canonical_marker import is_canonical
+from fused_memory.recon_state.consolidation_gate import (
+    GATE_METADATA_KEY,
+    ClosureVerdict,
+    declared_gate_topic,
+    evaluate_closure,
+    observed_members,
+)
 from fused_memory.reconciliation.consolidation_auto import (
     AutoOutcome,
     AutoProposal,
@@ -77,13 +84,6 @@ from fused_memory.reconciliation.consolidation_auto_executor import (
     apply_auto_verdict,
     read_canonical_slugs,
     read_cluster_facts,
-)
-from fused_memory.reconciliation.consolidation_gate import (
-    GATE_METADATA_KEY,
-    ClosureVerdict,
-    declared_gate_topic,
-    evaluate_closure,
-    observed_members,
 )
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,

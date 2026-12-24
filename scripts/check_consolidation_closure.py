@@ -96,7 +96,7 @@ import _checkout as _checkout
 from _task_db_scan import tasks_db_path
 from fused_memory.middleware.metadata_dict import extract_metadata_dict
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.reconciliation.consolidation_gate import (
+from fused_memory.recon_state.consolidation_gate import (
     EXIT_CLOSED,
     EXIT_NOT_CLOSED,
     GATE_METADATA_KEY,
