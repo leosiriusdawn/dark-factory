@@ -5078,18 +5078,26 @@ class TestBlastRadiusRequeueEmitsRelease:
         }]
 
     @pytest.mark.asyncio
-    async def test_a_coarse_key_conflict_names_each_requested_file_under_it(self):
+    async def test_a_coarse_key_conflict_names_each_requested_file_under_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """``contested`` is keyed by the persisted FILE paths, not by the lock key that refused them."""
-        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
-        scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        scheduler = Scheduler(
+            OrchestratorConfig(max_per_module=1, lock_depth=2),
+            event_store=_RecordingEventStore(),
+        )
         scheduler.finish_startup()
         assert scheduler.lock_table.try_acquire('936', ['pkg/a/y.py'])
         assert scheduler.lock_table.try_acquire('other', ['pkg/b/x.py'])
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
+        monkeypatch.setattr(
+            scheduler,
+            'get_task',
+            AsyncMock(return_value={'id': '936', 'metadata': {}}),
         )
-        scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
-        scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(return_value=True))
+        monkeypatch.setattr(
+            scheduler, 'set_task_status', AsyncMock(return_value=None)
+        )
         files = ['pkg/a/y.py', 'pkg/b/x.py', 'pkg/b/z.py']
 
         result = await scheduler.handle_blast_radius_expansion(
