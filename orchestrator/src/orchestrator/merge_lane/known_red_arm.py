@@ -1,7 +1,11 @@
-"""Whether the known-red arm would take a red verify, and the detached root control mode ``log`` runs for it.
+"""The known-red arm: what a red merge verify does with main's known reds, in each ``merge_known_red`` mode.
 
-Contract: plans/rotating-merge-test-schedule-prd.md §6.7 (the red path's arm) and §7 row 48. The
-eligibility is one pure function, :func:`arm_decision`, shared by ``log`` now and ``on`` later.
+Contract: plans/rotating-merge-test-schedule-prd.md §6.6, §6.7 (the red path's arm) and §7 row 48.
+The eligibility is one pure function, :func:`arm_decision`, shared by ``log`` and ``on``.
+:func:`take_red` is the arm itself: in ``log`` a detached control that steers nothing, in ``on`` a
+control awaited on the root whose answer releases the request (capped by ``release_cap``, past
+which one L1 is raised), narrows its blame, or leaves today's path, whose confirming main probe
+arms through :func:`arm_from_probe`.
 :class:`LogControls` starts a control as a background task of the merge worker, so the worker's
 stop() cancels it; it holds no verify host and no lease (K12), so at most
 :data:`MAX_RUNNING_CONTROLS` run at once. A start past that cap starts nothing and writes no ``control_run``
@@ -323,9 +327,14 @@ class Release:
 
 @dataclass(frozen=True)
 class BlameOnly:
-    """Some failing checks are main's (*armed*); the request is blamed for the rest, with no main probe."""
+    """Some failing checks are main's (*armed*); the request is blamed for the rest.
+
+    A main probe runs only for *probe_checks*: the non-collecting checks, when nothing else is left
+    to blame. A probe confirming them on main arms them; any other remainder gets no probe.
+    """
 
     armed: tuple[FileCheck, ...]
+    probe_checks: tuple[FileCheck, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -421,8 +430,18 @@ async def _on_arm(
     if not armed:
         return BlameOnly(armed=()) if own else TodaysPath(probe_checks)
     if blamed_without_control or len(armed) < len(checks):
-        return BlameOnly(armed=armed)
+        return BlameOnly(armed=armed, probe_checks=_left_to_probe(checks, own, candidates, armed))
     return await _release(handles, red, armed, root, settings=settings, ports=ports, probe_checks=probe_checks)
+
+
+def _left_to_probe(
+    checks: tuple[FileCheck, ...], own: frozenset[FileCheck], candidates: tuple[FileCheck, ...],
+    armed: tuple[FileCheck, ...],
+) -> tuple[FileCheck, ...]:
+    """The non-collecting checks of *checks*, when they are all the arm left blamed; else nothing."""
+    if own or len(armed) < len(candidates):
+        return ()
+    return tuple(check for check in checks if not _collects(check))
 
 
 async def _control_and_arm(

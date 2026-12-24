@@ -57,7 +57,7 @@ from orchestrator.merge_lane.main_health_probe import (
 )
 from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
 from orchestrator.merge_lane.ports import VerifyPort
-from orchestrator.merge_lane.root_control import red_test_modules
+from orchestrator.merge_lane.root_control import FileCheck, red_test_modules
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import (
@@ -97,6 +97,9 @@ def transient_infra_reason(cause: str, message: str) -> str:
     """The ``'<prefix> (<cause>): <message>'`` reason of a transient-infra hold."""
     return f'{TRANSIENT_INFRA_REASON_PREFIX} ({cause}): {message}'
 
+
+#: Opens the note naming the failing checks of a blamed red that are main's known reds (task 12439).
+KNOWN_RED_BLAME_NOTE_PREFIX = "main's known reds, not this task's:"
 
 MAIN_HEALTH_PROBE_PENDING_NOTE = (
     'provisional: an off-critical-path main-health probe is still checking '
@@ -606,7 +609,13 @@ class RedVerifyContext:
             on_confirmed=self.on_main_confirmed,
         )
 
-    def probe_arms(self, taken: TodaysPath) -> RedVerifyContext:
+    def after_blame(self, taken: BlameOnly) -> RedVerifyContext:
+        """This context for a red blamed past main's armed checks: a main probe only for *taken*'s probe checks."""
+        if not taken.probe_checks:
+            return dataclasses.replace(self, probe_main=False)
+        return self.probe_arms(taken)
+
+    def probe_arms(self, taken: TodaysPath | BlameOnly) -> RedVerifyContext:
         """This context with a deferred probe that arms *taken*'s checks once it confirms them on main."""
         if self.known_red is None or not taken.probe_checks:
             return self
@@ -678,7 +687,9 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
         return taken.release
     if isinstance(taken, BlameOnly):
         blamed = without_checks(verify, (check.covered for check in taken.armed))
-        return await _task_fault_outcome(blamed, dataclasses.replace(ctx, probe_main=False))
+        return await _task_fault_outcome(
+            blamed, ctx.after_blame(taken), known_red_note=known_red_blame_note(taken.armed),
+        )
     ctx = ctx.probe_arms(taken)
 
     # Main-health probe: classify whether this failure is pre-existing on bare
@@ -734,9 +745,22 @@ def _transient_infra_outcome(verify: VerifyResult, cause: str, message: str) -> 
     return MergeOutcome('blocked', reason=reason)
 
 
-async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome:
+def known_red_blame_note(armed: Sequence[FileCheck]) -> str:
+    """The note a red blamed past main's known reds carries: which failing checks are main's, not the task's."""
+    if not armed:
+        return ''
+    ids = ', '.join(check.test_id for check in armed)
+    return (
+        f'[{KNOWN_RED_BLAME_NOTE_PREFIX} {ids}. They fail on main too and the known-red book holds them open, '
+        'so this task need not fix them; the test output below still shows them.]'
+    )
+
+
+async def _task_fault_outcome(verify: VerifyResult, ctx: RedVerifyContext, *, known_red_note: str = '') -> MergeOutcome:
     detail = verify.failure_report()
     reason = await _task_fault_reason(verify, ctx.git_ops)
+    if known_red_note:
+        reason = f'{reason}\n\n{known_red_note}'
     if detail:
         reason = f'{reason}\n\n{detail}'
     # Merge-skew attribution (task 2383 β) runs BEFORE the dry-run spawn so the

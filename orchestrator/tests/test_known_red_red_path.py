@@ -31,8 +31,10 @@ from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.root_control import FileCheck
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.merge_lane.verify_failure_outcome import (
+    KNOWN_RED_BLAME_NOTE_PREFIX,
     DryRunInvestigationHandles,
     RedVerifyContext,
+    known_red_blame_note,
     red_verify_outcome,
 )
 from orchestrator.verify import VerifyResult, seed_main_baseline
@@ -55,11 +57,10 @@ RELEASE_KEYS = {
 
 
 def _red(*checks: FileCheck) -> VerifyResult:
-    """A complete test-failure red of module ``pkg`` on *checks*; its output names no test, so a reason's ids come
-    from the failing ids alone."""
+    """A complete test-failure red of module ``pkg`` on *checks*, with pytest's ``FAILED`` line for each."""
     ids = [check.test_id for check in checks]
     return VerifyResult(
-        passed=False, test_output='', lint_output='', type_output='', summary='pytest failed',
+        passed=False, test_output=''.join(f'FAILED {test_id} - AssertionError\n' for test_id in ids), lint_output='', type_output='', summary='pytest failed',
         category='test_failure', failing_test_ids=ids, failing_test_ids_by_module={MODULE: ids},
         failing_leg_categories=['test_failure'], incomplete_causes=[],
         units=(VerifyUnit(module_leg_name(MODULE, Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
@@ -227,8 +228,10 @@ class TestTheRelease:
 
         assert scene.open_checks() == {T}
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
-        assert 'test_u' in outcome.reason
-        assert 'test_t' not in outcome.reason
+        headline, note = outcome.reason.split('\n\n')[:2]
+        assert 'test_u' in headline and 'test_t' not in headline
+        assert note == known_red_blame_note((T,))
+        assert note.startswith(f'[{KNOWN_RED_BLAME_NOTE_PREFIX} {T.test_id}.')
         assert scene.probe_tasks == []
 
     async def test_scenario_21_without_handles_the_outcome_is_todays(self, scenes) -> None:
@@ -271,6 +274,7 @@ class TestWhatTheControlIsNotSent:
         assert scene.runner.calls == []
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert 'test_t' in outcome.reason
+        assert KNOWN_RED_BLAME_NOTE_PREFIX not in outcome.reason
         assert scene.probe_tasks == []
         assert scene.open_checks() == {T}
 

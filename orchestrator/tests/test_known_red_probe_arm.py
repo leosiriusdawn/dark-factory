@@ -51,20 +51,21 @@ T = file_check('t')
 NON_COLLECTING = FileCheck(Check(CheckKind.TEST, None, 'tests/test_f.py'), 'pkg/tests/test_f.py')
 
 
-def _red(check: FileCheck) -> VerifyResult:
+def _red(*checks: FileCheck) -> VerifyResult:
+    ids = [check.test_id for check in checks]
     return VerifyResult(
         passed=False, test_output='', lint_output='', type_output='', summary='pytest failed',
-        category='test_failure', failing_test_ids=[check.test_id],
-        failing_test_ids_by_module={MODULE: [check.test_id]},
+        category='test_failure', failing_test_ids=ids,
+        failing_test_ids_by_module={MODULE: ids},
         failing_leg_categories=['test_failure'], incomplete_causes=[],
         units=(VerifyUnit(module_leg_name(MODULE, Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
     )
 
 
-def _facts(check: FileCheck) -> VerdictFacts:
+def _facts(*checks: FileCheck) -> VerdictFacts:
     return VerdictFacts(
         evidence=Evidence.RED, no_evidence=None,
-        failing=FailingChecks(checks=(check.check,), complete=True, blocker=None),
+        failing=FailingChecks(checks=tuple(check.check for check in checks), complete=True, blocker=None),
         duration_secs=3.0, host='local',
     )
 
@@ -99,7 +100,7 @@ class _Scene:
         )
         return owner.task_id
 
-    def context(self, check: FileCheck, **overrides: Any) -> RedVerifyContext:
+    def context(self, *checks: FileCheck, **overrides: Any) -> RedVerifyContext:
         fields: dict[str, Any] = {
             'git_ops': self.git_ops, 'req': self.req, 'verifier': FakeVerifier(), 'timeouts': {},
             'max_timeouts': 3, 'event_store': self.book_scene.event_store,
@@ -107,20 +108,20 @@ class _Scene:
             'main_health_probe_handles': self.probes, 'merge_base_sha': None, 'main_sha': None,
             'origin_is_local': True, 'own_members': 1, 'root_commit': ROOT,
             'known_red': KnownRedHandles(self.book_scene.book, LogControls(self.controls, run=self.runner)),
-            'facts': _facts(check), 'member_task_ids': frozenset({self.req.task_id}),
+            'facts': _facts(*checks), 'member_task_ids': frozenset({self.req.task_id}),
         }
         fields.update(overrides)
         return RedVerifyContext(**fields)
 
     async def red(
-        self, check: FileCheck, *, answer: MainProbeAnswer = MainProbeAnswer.PREEXISTING, **overrides: Any,
+        self, *checks: FileCheck, answer: MainProbeAnswer = MainProbeAnswer.PREEXISTING, **overrides: Any,
     ) -> MergeOutcome | MainRedRelease:
         """One red, and every probe and control it spawned run to the end with main answering *answer*."""
         verdict = MainProbeVerdict(answer, MAIN if answer is MainProbeAnswer.PREEXISTING else '')
         with patch(
             'orchestrator.merge_lane.main_health_probe.main_probe_verdict', new=AsyncMock(return_value=verdict),
         ):
-            outcome = await red_verify_outcome(_red(check), self.context(check, **overrides))
+            outcome = await red_verify_outcome(_red(*checks), self.context(*checks, **overrides))
             await asyncio.gather(*self.probes.background_tasks, *self.controls)
         for dry_run in self.dry_runs.background_tasks:
             dry_run.cancel()
@@ -198,6 +199,17 @@ class TestAConfirmingProbeArms:
         assert isinstance(later, MergeOutcome) and later.status == 'blocked'
         assert scene.runner.calls == []
 
+    async def test_a_non_collecting_check_beside_armed_ones_is_probed_and_armed(self, scenes) -> None:
+        scene = await scenes()
+        scene.runner.failing = frozenset({T.test_id})
+
+        outcome = await scene.red(T, NON_COLLECTING)
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        entries = scene.entries()
+        assert entries[T].armed_by is ArmSource.ROOT_CONTROL
+        assert (entries[NON_COLLECTING].armed_by, entries[NON_COLLECTING].collects) == (ArmSource.PROBE, False)
+
 
 class TestNothingArmsWithoutAConfirmation:
     async def test_a_probe_answering_not_main_arms_nothing(self, scenes) -> None:
@@ -218,4 +230,3 @@ class TestNothingArmsWithoutAConfirmation:
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert scene.entries() == {}
         assert len(scene.book_scene.filer.breaks) == 1
-
