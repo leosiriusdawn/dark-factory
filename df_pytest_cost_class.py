@@ -69,20 +69,41 @@ COST_CLASS_MARKERS = MappingProxyType({c.marker: c for c in CostClass if c.marke
 
 
 @dataclass(frozen=True)
-class OffGateBucket:
+class OfflineLaneEntry:
+    """A ``git.offline_lane_commands`` entry, by its ``name`` and the ``cwd`` it runs in."""
+
+    name: str
+    cwd: str
+
+
+@dataclass(frozen=True)
+class _OffGateBucket:
     implies: CostClass
-    lane: str
+    run: str
+    lane_entry: OfflineLaneEntry | None = None
+
+    @property
+    def lane(self) -> str:
+        entry = self.lane_entry
+        return self.run if entry is None else f'{self.run} (for {entry.cwd}, the {entry.name} offline-lane entry)'
 
 
 _OFF_GATE_BUCKETS = MappingProxyType({
-    'integration': OffGateBucket(
-        CostClass.HOST, 'an `-m integration` run (for fused-memory, the qdrant-integration offline-lane entry)',
+    'integration': _OffGateBucket(
+        CostClass.HOST, 'an `-m integration` run', OfflineLaneEntry('qdrant-integration', 'fused-memory'),
     ),
-    'smoke': OffGateBucket(CostClass.HOST, 'a hand-run `-m smoke` on a live X11/tmux host'),
-    'warm_lane_bash': OffGateBucket(CostClass.LARGE, 'the warm-lane-bash offline-lane entry, `-m warm_lane_bash`'),
+    'smoke': _OffGateBucket(CostClass.HOST, 'a hand-run `-m smoke` on a live X11/tmux host'),
+    'warm_lane_bash': _OffGateBucket(
+        CostClass.LARGE, 'an `-m warm_lane_bash` run', OfflineLaneEntry('warm-lane-bash', 'orchestrator'),
+    ),
 })
 
 IMPLIED_COST_CLASSES = MappingProxyType({name: bucket.implies for name, bucket in _OFF_GATE_BUCKETS.items()})
+
+BUCKET_LANE_ENTRIES = MappingProxyType({
+    name: bucket.lane_entry for name, bucket in _OFF_GATE_BUCKETS.items() if bucket.lane_entry is not None
+})
+"""The offline-lane entry a gate refusal names for each off-gate bucket that has one."""
 
 
 _CLASS_BY_MARKER = MappingProxyType({**IMPLIED_COST_CLASSES, **COST_CLASS_MARKERS})
@@ -846,6 +867,8 @@ def _selecting_lanes(names: frozenset[str]) -> tuple[str, ...]:
 def gate_refusal_message(nodeid: str, marker_names: Iterable[str], role: str) -> str:
     names = frozenset(marker_names)
     lanes = ' and '.join(_selecting_lanes(names))
+    if not lanes:
+        raise ValueError(f'{nodeid} carries {sorted(names)!r}, which select no off-gate lane: nothing to refuse')
     return (
         f'{nodeid} is {declared_cost_class(names).label}: it belongs on {lanes}, and '
         f'{VERIFY_ROLE_ENV}={role} is a gate role. See docs/test-cost-classes.md'

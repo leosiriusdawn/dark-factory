@@ -118,6 +118,13 @@ class TestGateRefusalMessage:
         assert _OFF_GATE_ENTRY in message
         assert '-m integration' in message
 
+    @pytest.mark.parametrize('marks', [[], ['medium'], ['slow', 'timing']])
+    def test_marks_that_select_no_off_gate_lane_are_refused(self, marks: list[str]) -> None:
+        with pytest.raises(ValueError, match='no off-gate lane') as refused:
+            gate_refusal_message(_NODEID, marks, 'merge')
+        assert _NODEID in str(refused.value)
+        assert repr(sorted(marks)) in str(refused.value)
+
 
 @pytest.fixture
 def roots(tmp_path: Path) -> dict[str, Path]:

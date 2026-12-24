@@ -245,6 +245,24 @@ def test_every_cost_class_lane_entry_collects_something(monkeypatch: pytest.Monk
     assert failures == [], '\n\n'.join(failures)
 
 
+def test_every_offline_lane_entry_a_gate_refusal_names_runs_its_bucket(monkeypatch: pytest.MonkeyPatch) -> None:
+    cited = df_pytest_cost_class.BUCKET_LANE_ENTRIES
+    assert cited, 'no off-gate bucket names an offline-lane entry'
+    entries = {entry.name: entry for entry in _load_committed_config(monkeypatch).git.offline_lane_commands}
+    problems = []
+    for bucket, ref in sorted(cited.items()):
+        entry = entries.get(ref.name)
+        if entry is None or not entry.enabled:
+            problems.append(f'{bucket}: the gate refusal names {ref.name!r}, which is no enabled git.offline_lane_commands entry')
+            continue
+        directory = _Run.of(parse_config_command(entry.command), entry.cwd or '.').directory
+        if directory != ref.cwd:
+            problems.append(f'{bucket}: the gate refusal says {ref.name!r} runs in {ref.cwd}, but it runs in {directory}')
+        if not expression_definitely_selects(resolve_marker_expression(None, entry.command) or '', frozenset({bucket})):
+            problems.append(f'{bucket}: the gate refusal names {ref.name!r}, whose command {entry.command!r} does not select -m {bucket}')
+    assert problems == [], '\n'.join(problems)
+
+
 def test_the_plugin_mirrors_the_verify_role_vocabulary() -> None:
     assert df_pytest_cost_class.VERIFY_ROLE_ENV == LANE_ROLE_VARIABLE
     assert {'task', 'merge'} == df_pytest_cost_class.GATE_ROLES
