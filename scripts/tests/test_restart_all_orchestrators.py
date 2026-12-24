@@ -3706,6 +3706,109 @@ def _restart_calls(state_path):
     ]
 
 
+_DERIVED_CEILING_LINE = re.compile(
+    r"^sweep-wide drain verify-wait ceiling: (?P<ceiling>\d+)s, derived for "
+    r"(?P<units>\d+) unit\(s\) under the (?P<lease>\d+)s orchestrator-fleet lease$",
+    re.MULTILINE,
+)
+
+
+def _derived_ceilings(stdout):
+    return [m.groupdict() for m in _DERIVED_CEILING_LINE.finditer(stdout)]
+
+
+def _idle_fleet_sweep(tmp_path, units, env):
+    """Fake systemctl over *units*, each restarting fresh behind an idle
+    heartbeat whose freshness window outlasts any slow run. Returns
+    (bin_dir, state_path, fleet_dir, trace_path, env) with *env* on top of the
+    trace file and a short verify timeout."""
+    fleet_dir = tmp_path / "fleet"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=units, units={unit: {"scenario": "fresh"} for unit in units},
+    )
+    for unit in units:
+        _write_heartbeat(fleet_dir, unit, merge_idle=True)
+    full_env = {
+        "RESTART_VERIFY_TIMEOUT": "5",
+        "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_WALL_CLOCK_HORIZON_SECS),
+        "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+        **env,
+    }
+    return bin_dir, state_path, fleet_dir, trace_path, full_env
+
+
+@pytest.mark.parametrize(
+    ("running", "only", "lease_max_age", "ceiling", "units"),
+    [
+        pytest.param(8, False, 14400, 10380, 8, id="eight-units"),
+        pytest.param(9, False, 14400, 9960, 9, id="a-ninth-unit-lowers-it-by-one-later-unit-term"),
+        pytest.param(8, False, 7200, 3180, 8, id="the-lease-is-read-through-the-cli"),
+        pytest.param(3, True, 14400, 13320, 1, id="only-counts-the-units-it-restarts"),
+        pytest.param(1, False, 1000, 0, 1, id="clamped-never-negative"),
+    ],
+)
+def test_an_unset_sweep_ceiling_is_derived_from_the_unit_count_and_the_lease(
+    tmp_path, running, only, lease_max_age, ceiling, units,
+):
+    """With ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS unset, the ceiling is derived
+    at sweep start from the units this sweep restarts and the orchestrator-fleet
+    lease max-age, and printed once, so a fleet that grows a unit gets a lower
+    ceiling instead of a sweep that outlasts its lease."""
+    fleet = [synthetic_unit(f"fleet-{i}") for i in range(running)]
+    bin_dir, state_path, fleet_dir, trace_path, env = _idle_fleet_sweep(
+        tmp_path, fleet, {"ORCH_FLEET_LEASE_MAX_AGE_SECS": str(lease_max_age)},
+    )
+    extra_args = ["--drain", *(["--only", fleet[0]] if only else [])]
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, *extra_args, env=env,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _derived_ceilings(result.stdout) == [
+        {"ceiling": str(ceiling), "units": str(units), "lease": str(lease_max_age)},
+    ], f"expected one derived-ceiling line. {context}"
+
+
+def test_the_derived_ceiling_is_the_one_the_gate_enforces(tmp_path):
+    """The derived value is the ceiling the gate trips on, not only a printed
+    figure: a 1180 s lease leaves 100 s for one unit, so a unit verifying
+    forever is force-restarted at the third 50 s poll, long before its own
+    300 s cap. Runs on the virtual clock, so each poll is exactly 50 s."""
+    fleet_dir = tmp_path / "fleet"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    _write_heartbeat(
+        fleet_dir, UNIT_R, **_hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
+    )
+    env = {
+        "RESTART_VERIFY_TIMEOUT": "5",
+        "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+        "ORCH_FLEET_LEASE_MAX_AGE_SECS": "1180",
+        "ORCH_DRAIN_POLL_INTERVAL_SECS": "50",
+        "ORCH_DRAIN_VERIFY_MAX_WAIT_SECS": "300",
+    }
+    _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
+
+    polls = read_drain_poll_trace(trace_path)
+    context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    out = result.stdout
+    assert polls == [("verifying", UNIT_R)] * 3, context
+    assert _ceiling_trips(out) == [{"ceiling": "100", "elapsed": "100", "unit": UNIT_R}], context
+    assert f"force-restarting {UNIT_R}: sweep-wide drain verify-wait ceiling spent" in out, context
+    assert "drain verify-wait cap of" not in out, context
+
+
 def _assert_the_script_named_the_clock(stderr, clock_path, context):
     """A line of the script's own naming the clock, not bash's diagnostic for
     a redirection from a missing file, which names it too."""
