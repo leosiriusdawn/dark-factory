@@ -54,6 +54,8 @@ from _recording_event_store import EventBellStore
 from _resolution_merges import resolution_merge
 from _scene_git import gitops_task_branch, task_branch_worktree
 from _verify_result_doubles import fake_verify_result, real_verify_result
+from escalation.categories import EscalationCategory
+from escalation.queue import EscalationQueue
 from shared import project_layout
 from shared.project_layout import verify_logs_dir
 
@@ -124,6 +126,8 @@ from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.task_priority import TaskPriority
 from orchestrator.verify import VerifyResult, cached_main_baseline_failing_ids
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.warm_base_pin_alarm import WARM_BASE_PIN_FAILED_SENTINEL, WarmBasePinAlarm
+from orchestrator.warm_base_promote import PromoteDecision, PromoteReason
 
 pytestmark = pytest.mark.medium
 
@@ -23234,6 +23238,40 @@ class TestRefreshWarmBaseWiring:
         [(lane, _built)] = offers
         assert lane.name.startswith('_merge-')
         assert lane.name != '_merge-verify'
+
+    async def test_landings_whose_pin_keeps_failing_file_one_l1(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Each landing's promote decision reaches the worker's pin alarm: once
+        the pin has failed on enough consecutive landings, one L1 is pending.
+        """
+        esc_queue = EscalationQueue(tmp_path / 'esc')
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier(), escalation_queue=esc_queue)
+
+        async def _pin_fails(_lane: Path, _built_commit: str | None) -> PromoteDecision:
+            return PromoteDecision(PromoteReason.PIN_FAILED, None)
+
+        monkeypatch.setattr(git_ops, 'promote_warm_base_if_due', _pin_fails)
+
+        outcomes: list[MergeOutcome] = []
+        worker_task = asyncio.create_task(worker.run())
+        try:
+            for i in range(WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE):
+                branch = f'rwb-pin-{i}'
+                wt = await _make_branch_with_file(git_ops, branch, f'rwb_pin_{i}.py', f'p = {i}\n')
+                req = _make_request(branch, branch, wt, config)
+                await queue.put(req)
+                outcomes.append(await wait_responsive(req.result, label=f'{branch}: MergeOutcome'))
+        finally:
+            await worker.stop()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker_task
+
+        assert [o.status for o in outcomes] == ['done'] * len(outcomes), outcomes
+        [alarm] = esc_queue.get_by_task(WARM_BASE_PIN_FAILED_SENTINEL, status='pending', level=1)
+        assert alarm.category == EscalationCategory.WARM_BASE_PIN_FAILED
 
 
 # ---------------------------------------------------------------------------
