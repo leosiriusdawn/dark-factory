@@ -232,7 +232,7 @@ unlimited_holder_locks:
 # ``_build_fallback_config``, which ``run_scoped_verification``
 # (orchestrator/verify.py) reaches only past its ``if module_configs:``
 # check — i.e. only when NO module config is discovered at all.
-# ``_discover_module_configs`` DOES register a ``scripts`` module config,
+# ``discover_module_configs`` DOES register a ``scripts`` module config,
 # and ``derive_modules`` -> ``OrchestratorConfig.for_module``'s
 # longest-prefix walk resolves every scripts/** path
 # (scripts/legibility/digest.py, scripts/census_trigger.py,
@@ -327,7 +327,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # change meaning later.
 #
 # WHY THE ROOT COMMAND IS THE ONLY LEVER FOR THE TWO ROOT FILES.
-# _discover_module_configs SKIPS a root-level config (prefix == '.'), so
+# discover_module_configs SKIPS a root-level config (prefix == '.'), so
 # conftest.py and df_pytest_isolation.py can never belong to a module config,
 # no matter what orchestrator.yaml is added where. Widening this head is
 # therefore mandatory for them; once made, it covers `skills` through the same
@@ -382,7 +382,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # was load-bearing in the original rationale.
 #
 # RESIDUAL GAP, stated plainly rather than left invisible: because
-# _discover_module_configs skips prefix == '.', NO lever available today lints
+# discover_module_configs skips prefix == '.', NO lever available today lints
 # conftest.py / df_pytest_isolation.py on the diffs that change them. Filed as
 # follow-up ticket tkt_0RS0K2EAS12A8A3G0JXMAVYD0P (a curator ticket from task
 # 3485, not yet a task id). The widening is KEPT regardless: drift detection on
@@ -423,7 +423,7 @@ lint_command: "uv run ruff check shared escalation fused-memory orchestrator das
 # cannot tell the premise moved.
 #
 # STILL TRUE FROM 3485, restated because the decision depends on it.
-# _discover_module_configs registers a module iff the directory DIRECTLY
+# discover_module_configs registers a module iff the directory DIRECTLY
 # contains an `orchestrator.yaml` carrying at least one overridable field, and
 # it SKIPS prefix == '.'. A skills/orchestrator.yaml (prefix `skills`, depth 1)
 # is inside lock_depth at EVERY layer the config can resolve — the pydantic

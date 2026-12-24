@@ -21,7 +21,7 @@ from _orch_helpers import env_resolving_running_interpreter
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from shared.pytest_mark_grammar import marker_name
 
-from orchestrator.config import LaneCommand, OrchestratorConfig, _discover_module_configs
+from orchestrator.config import LaneCommand, OrchestratorConfig, discover_module_configs
 from orchestrator.pytest_markers import (
     OFF_GATE_COST_CLASS_MARKER_NAMES,
     applies_any_marker_anywhere,
@@ -74,7 +74,7 @@ class _Run:
 
 def _pytest_modules() -> dict[str, tuple[str, VerifyCmd]]:
     modules = {}
-    for prefix, module in _discover_module_configs(REPO_ROOT).items():
+    for prefix, module in discover_module_configs(REPO_ROOT).items():
         cmd = parse_config_command(module.test_command or '')
         if cmd.tool is ToolKind.PYTEST and cmd.raw is None:
             modules[prefix] = (module.test_command or '', cmd)

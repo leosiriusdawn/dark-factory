@@ -839,7 +839,7 @@ _MAIN_TIP_SWEEP_SELFHEAL_ROLE: str = 'harness-main-tip-sweep-selfheal'
 
 # Bound on the thread-off load_config() call inside reload_config() (PRD
 # plans/config-hot-reload-prd.md Open Q3). load_config() runs
-# _discover_module_configs, a filesystem walk that can wedge; this keeps a
+# discover_module_configs, a filesystem walk that can wedge; this keeps a
 # hot-reload request from hanging indefinitely. The abandoned worker thread
 # cannot be force-cancelled and is left to finish; its result is discarded.
 _RELOAD_LOAD_TIMEOUT_SECS: float = 30.0

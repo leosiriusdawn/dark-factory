@@ -6,7 +6,7 @@ shadowed, and both remote verify specs (task and merge). Tests that pin a
 top-level ``verify_env`` key call
 ``assert_top_level_verify_env_key_reaches_every_leg`` rather than restating
 those checks, and this is the one place they touch the private resolver and
-module discovery.
+the module discovery.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import Literal
 
 import pytest
 
-from orchestrator.config import OrchestratorConfig, _discover_module_configs
+from orchestrator.config import OrchestratorConfig, discover_module_configs
 from orchestrator.task_verify_spec import build_task_verify_spec
 from orchestrator.verify import _resolve_verify_env
 from orchestrator.verify_runner import build_merge_verify_spec
@@ -62,7 +62,7 @@ def assert_top_level_verify_env_key_reaches_every_leg(
         f'These verify roles resolve {var} away from {expected!r}: {wrong_roles}.'
     )
 
-    modules = _discover_module_configs(REPO_ROOT)
+    modules = discover_module_configs(REPO_ROOT)
     assert modules, f'No module configs discovered under {REPO_ROOT}.'
     shadowed = {
         prefix: got for prefix, mc in modules.items()

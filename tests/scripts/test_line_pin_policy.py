@@ -76,7 +76,7 @@ import re
 import pytest
 import verify_command_invariants as vci
 import yaml
-from orchestrator.config import _discover_module_configs
+from orchestrator.config import discover_module_configs
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -271,7 +271,7 @@ def test_no_gate_enforces_line_pin_citation_style() -> None:
     ``orchestrator.yaml`` the orchestrator registers, and all three gate hooks —
     the places an enforcement leg could actually be bolted on.
 
-    Module configs come from the PRODUCTION walk ``config._discover_module_configs``
+    Module configs come from the PRODUCTION walk ``config.discover_module_configs``
     rather than a glob, for the reason ``test_ruff_format_policy.py`` records: a
     one-level glob misses ``tests/scripts/``, and a recursive one run from the
     main checkout descends ``.worktrees/`` and ``.venv/``.
@@ -284,7 +284,7 @@ def test_no_gate_enforces_line_pin_citation_style() -> None:
         for key in _COMMAND_KEYS
         if root_config.get(key)
     }
-    for prefix, module_config in sorted(_discover_module_configs(REPO_ROOT).items()):
+    for prefix, module_config in sorted(discover_module_configs(REPO_ROOT).items()):
         for key in _COMMAND_KEYS:
             command = getattr(module_config, key)
             if command:
