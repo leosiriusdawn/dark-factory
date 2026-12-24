@@ -23,6 +23,7 @@ from orchestrator.build_canon import (
     agent_path,
     resolve_leg_launcher_reaping_stamped,
     session_bind_prefix,
+    with_canon_path,
 )
 from orchestrator.build_canon_config import BuildCanonConfig
 
@@ -367,3 +368,32 @@ class TestAgentPath:
 
     def test_empty_rest_is_omitted(self):
         assert agent_path('/s', Path('/h'), '') == '/s:/h/.cargo/bin'
+
+
+class TestWithCanonPath:
+    @pytest.fixture
+    def home(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+        home = tmp_path / 'home'
+        home.mkdir()
+        monkeypatch.setenv('HOME', str(home))
+        return home
+
+    def test_unset_shim_dir_returns_a_copy_of_the_env(self, home: Path):
+        env = {'A': '1', 'PATH': '/p'}
+        result = with_canon_path(BuildCanonConfig(), env)
+        assert result == {'A': '1', 'PATH': '/p'}
+        assert result is not env
+
+    def test_the_envs_own_path_is_the_remainder(self, home: Path):
+        env = {'X': 'y', 'PATH': '/role/bin'}
+        result = with_canon_path(BuildCanonConfig(shim_dir='/s'), env)
+        assert result == {'X': 'y', 'PATH': f'/s:{home}/.cargo/bin:/role/bin'}
+        assert env == {'X': 'y', 'PATH': '/role/bin'}
+
+    def test_without_a_path_the_scrubbed_process_path_is_the_remainder(
+        self, home: Path, monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setenv('VIRTUAL_ENV', '/venv')
+        monkeypatch.setenv('PATH', '/venv/bin:/usr/bin')
+        result = with_canon_path(BuildCanonConfig(shim_dir='/s'), {'K': 'v'})
+        assert result['PATH'] == f'/s:{home}/.cargo/bin:/usr/bin'
