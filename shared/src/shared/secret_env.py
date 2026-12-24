@@ -12,10 +12,10 @@ client key) and no Python-environment selection (``shared.python_env``); an
 endpoint reaches a child only through its caller's overrides. A target
 project's verify child inherits no secret-bearing variable
 (``without_secret_env``). An offline-lane child inherits every credential
-except the ``CLAUDE_OAUTH_TOKEN_*`` account pool (``without_account_pool``),
-because its live tests need ``OPENAI_API_KEY``. A report that echoes env maps
-masks every secret-named value, at any depth (``redact_secret_env_values``).
-Operator view: ``OPERATIONS.md``.
+except the ``CLAUDE_OAUTH_TOKEN_*`` account pool (``without_account_pool``).
+A report that echoes env maps masks every secret-named value, at any depth
+(``redact_secret_env_values``). Operator view, with each caller's reason:
+``OPERATIONS.md``.
 """
 
 from __future__ import annotations
