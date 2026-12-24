@@ -3350,6 +3350,7 @@
     "orchestrator/tests/test_workflow_merge_phase_liveness.py": {"patch_targets": [], "private_reads": 59},
     "orchestrator/tests/test_workflow_merge_provenance.py": {"patch_targets": [], "private_reads": 89},
     "orchestrator/tests/test_workflow_merge_retry_pending.py": {"patch_targets": [], "private_reads": 55},
+    "orchestrator/tests/test_workflow_merge_retry_resume_merge_entry.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_workflow_merge_submit_tip.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_workflow_merge_superseded.py": {"patch_targets": [], "private_reads": 2},
     "orchestrator/tests/test_workflow_merge_thrash.py": {"patch_targets": [], "private_reads": 65},
