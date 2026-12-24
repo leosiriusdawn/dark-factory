@@ -60,7 +60,12 @@ from fused_memory.reconciliation.prompts import (
     PROJECT_ID_GUIDELINE,
 )
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.run_context import PayloadResult, RunContext, Stage2Inputs
+from fused_memory.reconciliation.run_context import (
+    PayloadResult,
+    ReconReportSink,
+    RunContext,
+    Stage2Inputs,
+)
 from fused_memory.reconciliation.stage2_counter_grounding import (
     ground_stage2_counters,
 )
@@ -612,7 +617,7 @@ async def _query_stage2_flags(
 
 
 def _query_recon_report_findings(
-    recon_report_state: Any,
+    recon_report_state: ReconReportSink | None,
     run_id: str,
     *,
     categories: frozenset[str] = frozenset({'systemic_pattern'}),
@@ -641,9 +646,8 @@ def _query_recon_report_findings(
     the TAIL at a fixed char budget, so a retained-but-dead row can also push
     the live one off the end.
 
-    Reached via duck-typed method call (no import of ``ReconReportState`` —
-    mirrors ``base.py``'s ``_active_rrs.get_assembled_report`` usage, avoiding
-    a server←reconciliation import).
+    Typed by the ``ReconReportSink`` protocol, not ``ReconReportState``,
+    avoiding a server←reconciliation import.
 
     Best-effort, mirrors :func:`_query_stage2_flags`: returns ``[]`` when
     *recon_report_state* is ``None`` (recon_report channel not configured for

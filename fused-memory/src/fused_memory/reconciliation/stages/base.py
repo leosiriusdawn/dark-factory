@@ -39,6 +39,7 @@ from fused_memory.reconciliation.cli_stage_runner import (
 )
 from fused_memory.reconciliation.run_context import (
     PayloadResult,
+    ReconReportSink,
     RunContext,
     StageCollaborators,
     StageInputs,
@@ -249,7 +250,7 @@ class BaseStage(Generic[InputsT]):
         # _active_rrs is a run-local alias for the recon-report state so that a
         # start_report failure can degrade to None for this run only, without
         # mutating the shared state object (which must survive across runs).
-        _active_rrs: Any = self._collaborators.recon_report.state
+        _active_rrs: ReconReportSink | None = self._collaborators.recon_report.state
         start_report_failed = False
         if _active_rrs is not None:
             try:

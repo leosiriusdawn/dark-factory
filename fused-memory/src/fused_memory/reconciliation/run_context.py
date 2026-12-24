@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Generic, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 from uuid import uuid4
 
 from fused_memory.models.reconciliation import (
@@ -352,12 +352,24 @@ class PayloadResult(Generic[C]):
         object.__setattr__(self, 'stats', MappingProxyType(dict(self.stats)))
 
 
+class ReconReportSink(Protocol):
+    """What a stage calls on the recon-report state: ``server/recon_report.py::ReconReportState``'s stage-facing methods."""
+
+    def start_report(self, run_id: str, stage: str, project_id: str) -> dict[str, Any]: ...
+
+    def get_assembled_report(self, run_id: str, stage: str) -> dict[str, Any] | None: ...
+
+    def apply_citation_verification(self, run_id: str, results: list[dict[str, Any]]) -> dict[str, Any]: ...
+
+    def get_findings_for_run(self, run_id: str) -> list[dict[str, Any]]: ...
+
+
 @dataclass(frozen=True)
 class ReconReportEndpoint:
     """Where a stage's agent files its report: the recon-report server's port and its shared state."""
 
     port: int
-    state: object | None
+    state: ReconReportSink | None
 
 
 @dataclass(frozen=True)

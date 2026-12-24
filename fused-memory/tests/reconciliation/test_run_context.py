@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import inspect
 import pathlib
 from datetime import UTC, datetime
 
@@ -31,6 +32,7 @@ from fused_memory.reconciliation.run_context import (
     EventIntake,
     EventSource,
     PayloadResult,
+    ReconReportSink,
     RunContext,
     RunKind,
     RunPolicy,
@@ -41,6 +43,7 @@ from fused_memory.reconciliation.run_context import (
     TreeSnapshot,
 )
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.server.recon_report import ReconReportState
 
 PROJECT_ID = 'test_project'
 SCOPE = ProjectScope(ProjectId(PROJECT_ID), ProjectRoot('/tmp/test-project'))
@@ -413,6 +416,20 @@ def test_run_context_type_only_imports_never_name_a_stage_or_the_harness():
         or module.startswith('fused_memory.server')
     )
     assert not forbidden, f'run_context.py names {forbidden} even for type checking.'
+
+
+def _as_sink(state: ReconReportState) -> ReconReportSink:
+    """Type-checks only while ReconReportState structurally satisfies ReconReportSink."""
+    return state
+
+
+def test_the_recon_report_state_has_every_sink_method_with_its_signature():
+    members = [name for name in vars(ReconReportSink) if not name.startswith('_')]
+    assert members, 'ReconReportSink declares no method; this check has lost its subject.'
+    for name in members:
+        declared = inspect.signature(getattr(ReconReportSink, name), eval_str=True)
+        actual = inspect.signature(getattr(ReconReportState, name), eval_str=True)
+        assert actual == declared, f'ReconReportState.{name}{actual} drifted from ReconReportSink.{name}{declared}'
 
 
 # --- (h) PayloadResult ------------------------------------------------------
