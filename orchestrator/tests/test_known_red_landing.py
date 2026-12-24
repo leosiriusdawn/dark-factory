@@ -144,6 +144,28 @@ class TestScenario35:
         assert [call for call in scheduler.mock_calls if 'status' in call[0] or 'update' in call[0]] == []
 
 
+    async def test_a_pass_over_t_still_lands_when_another_covered_entry_clears_meanwhile(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _scene(tmp_path, chain_cap=1)
+        book_scene = await _armed(tmp_path, scene, T_CHECK, W_CHECK)
+        request = await task_request(scene, 'R6')
+        verifier = HoldingTreeVerifier(
+            first_verdict(_red_on(T), _always(passes().result)), hold=nth_call(1, holding('R6')),
+        )
+
+        async with running(scene, verifier, known_red_book=book_scene.book) as run:
+            run.put(request)
+            await run.run.reaches(verifier.entered, label="R6's verify over T", unresolved=(request,))
+            await book_scene.book.clear(W_CHECK, reason=ClearReason.OPERATOR, by='operator', note='W fixed')
+            verifier.release.set()
+            outcome = await run.run.outcome(request)
+
+        assert outcome.status == 'done'
+        assert [row['over_known_red']['checks'] for row in verifies(scene, 'R6')] == [[_listed(T_CHECK)]]
+        assert T_CHECK in _open_checks(book_scene)
+
+
 @pytest.mark.asyncio
 @pytest.mark.medium  # a real tmp repo: the scene runs git
 class TestClearingAtALanding:

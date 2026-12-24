@@ -2460,7 +2460,7 @@ class Harness:
         # The one known-red book (task 12435), built beside the merge worker and ticked by 'known-red-tick'.
         self._known_red_book: KnownRedBook | None = None
         # The book's ancestry, also the worker's prefetch of it (task 12439).
-        self._known_red_ancestry = GitAncestry(self.config.project_root)
+        self._known_red_ancestry = GitAncestry(lambda ancestor, descendant: self.git_ops.is_ancestor_checked(ancestor, descendant))
         # Built at startup step 1c0a; the rejoin-wait pass reads the holds, and
         # merge_request and the stranded reaper take merge holds through the intake.
         self._recovered_merge_holds: RecoveredMergeHolds | None = None

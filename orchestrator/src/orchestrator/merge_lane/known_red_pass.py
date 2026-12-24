@@ -13,6 +13,8 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
+from shared.git_async import run_git
+
 from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.merge_known_red_config import KnownRedMode
 from orchestrator.merge_lane.known_red import Cover
@@ -95,10 +97,14 @@ def verdict_of(result: VerifyResult, tested_commit: str) -> KnownRedVerdict | No
 
 
 def cover_holds(handles: KnownRedHandles | None, verdict: KnownRedVerdict | None) -> bool:
-    """K6: whether a pass may still land on its cover; True when it passed over nothing."""
+    """K6: whether every check a pass passed over is still open; True when it passed over nothing.
+
+    Only the passed-over checks are re-read: an entry of the cover the tree passed on its own may clear.
+    """
     if handles is None or verdict is None or not verdict.subtracted:
         return True
-    return handles.book.still_covers(verdict.cover)
+    passed_over = tuple(map(FileCheck.of_covered, verdict.subtracted))
+    return handles.book.still_covers(Cover(root_sha=verdict.cover.root_sha, checks=passed_over))
 
 
 def _still_failing(check: FileCheck, verdict: KnownRedVerdict) -> bool:
@@ -108,15 +114,11 @@ def _still_failing(check: FileCheck, verdict: KnownRedVerdict) -> bool:
 
 
 async def _present_files(repo: Path, sha: str, files: Collection[str]) -> frozenset[str]:
-    """Which of *files* are in *sha*'s tree: one ``git ls-tree``, off the loop thread."""
-    proc = await asyncio.create_subprocess_exec(
-        'git', 'ls-tree', '-r', '--name-only', sha, '--', *sorted(files), cwd=str(repo),
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError(f'git ls-tree {sha} failed (rc={proc.returncode}): {err.decode().strip()}')
-    return frozenset(out.decode().splitlines())
+    """Which of *files* are in *sha*'s tree: one ``git ls-tree``."""
+    result = await run_git(['git', 'ls-tree', '-r', '--name-only', sha, '--', *sorted(files)], cwd=repo)
+    if not result.ok:
+        raise RuntimeError(f'git ls-tree {sha} failed (rc={result.returncode}): {result.stderr.strip()}')
+    return frozenset(result.stdout.splitlines())
 
 
 async def clear_at_landing(

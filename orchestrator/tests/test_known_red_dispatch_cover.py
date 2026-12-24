@@ -10,8 +10,6 @@ baseline and is never withheld. Driven on a real git merge worktree through
 from __future__ import annotations
 
 import asyncio
-import subprocess
-import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -278,29 +276,31 @@ class TestTheCoverAtDispatch:
 
 
 class TestGitAncestry:
-    async def test_prefetch_answers_from_git_off_the_loop_thread(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
+    async def test_prefetch_answers_from_git(self, tmp_path: Path) -> None:
         repo = seed_repo(tmp_path / 'repo')
         a = git(repo, 'rev-parse', 'main')
         b = commit(repo, 'next', {'b.txt': 'b\n'})
-        threads: list[int] = []
-        real_run = subprocess.run
+        ancestry = GitAncestry(GitOps(_git_config(), repo).is_ancestor_checked)
 
-        def recording_run(*args: Any, **kwargs: Any) -> Any:
-            threads.append(threading.get_ident())
-            return real_run(*args, **kwargs)
-
-        monkeypatch.setattr(subprocess, 'run', recording_run)
-        ancestry = GitAncestry(repo)
-
-        await ancestry.prefetch([(a, b), (b, a)])
+        await ancestry.prefetch([(a, b), (b, a), (a, 'f' * 40)])
 
         assert ancestry(a, b) is True
         assert ancestry(b, a) is False
         assert ancestry(a, 'f' * 40) is None
         assert ancestry(a, a) is True
-        assert threads and threading.get_ident() not in threads
+
+    async def test_a_pair_is_asked_once(self) -> None:
+        asked: list[tuple[str, str]] = []
+
+        async def ask(ancestor: str, descendant: str) -> bool | None:
+            asked.append((ancestor, descendant))
+            return True
+
+        ancestry = GitAncestry(ask)
+        await ancestry.prefetch([('a', 'b'), ('a', 'b')])
+        await ancestry.prefetch([('a', 'b')])
+
+        assert asked == [('a', 'b')]
 
 
 class TestThePassTail:
