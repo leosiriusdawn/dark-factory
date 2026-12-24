@@ -45,9 +45,8 @@ pronoun ('merged into it', task 8600). See
 tests/test_completion_claim_mood.py and
 docs/completion-claim-mood-filter-2026-10/measurement.md.
 
-Verification is split from detection behind INJECTED probes (mirroring
-:func:`recon_state.recon_claim_verification_guard.verify_attributed_claims`),
-so the acceptance criterion is unit-testable with no ticket DB and no git.
+Verification is split from detection behind INJECTED probes, so the
+acceptance criterion is unit-testable with no ticket DB and no git.
 
 Since task 12460 a claim about a task is read but not judged: extraction still
 binds each marker to its nearest ref, and :func:`judged_claims` then keeps only
@@ -72,10 +71,6 @@ from typing import Any, Literal
 from shared.project_id import fold_project_token
 
 from fused_memory.escalators.folded_escalation import file_folded_escalation
-from fused_memory.recon_state.recon_claim_verification_guard import (
-    _GIT_PROBE_TIMEOUT_SECS,
-    _resolve_git_toplevel,
-)
 from fused_memory.reconciliation.recon_prose_grammar import (
     FUTURE_ASPIRATIONAL_RE,
     NEGATED_TERMINAL_RE,
@@ -936,18 +931,12 @@ def verify_claims(
       (the claimed project's included), ``None`` unresolvable. See
       :func:`make_registry_commit_probe`.
 
-    THE FAIL DIRECTION IS DELIBERATELY INVERTED relative to this module's
-    closest sibling, and copying its posture would silently reproduce the hole
-    this gate exists to close:
-
-    * ``recon_claim_verification_guard.make_source_and_history_probe`` DROPS a
-      candidate. It must fail OPEN, because an infra hiccup bouncing a
-      legitimate candidate is worse than the stale claim it would have caught.
-    * This gate only LABELS. Its worst case on a false positive is an extra
-      source_description prefix and one metadata key on a kept episode; its
-      worst case on a false NEGATIVE is another batch of false Graphiti edges
-      like the five in reify esc-5603-1. So an unresolvable authority lands on
-      ``'unverifiable'`` and gets TAGGED, never quietly passed.
+    THE GATE FAILS TOWARD A TAG, NEVER A PASS, because it only LABELS. Its
+    worst case on a false positive is an extra source_description prefix and
+    one metadata key on a kept episode; its worst case on a false NEGATIVE is
+    another batch of false Graphiti edges like the five in reify esc-5603-1.
+    So an unresolvable authority lands on ``'unverifiable'`` and gets TAGGED,
+    never quietly passed.
 
     Short-circuits on an empty claim list, so the common write path never
     touches an authority at all.
@@ -1064,6 +1053,32 @@ _NOT_A_VALID_OBJECT_RE: re.Pattern[str] = re.compile(
     r'not a valid object name', re.IGNORECASE,
 )
 
+# Wall-clock budget for each git subprocess this module runs. A timeout is
+# treated like any other git error.
+_GIT_PROBE_TIMEOUT_SECS = 10.0
+
+
+def _resolve_git_toplevel(repo_root: Path) -> Path:
+    """Resolve *repo_root* to its git working-tree top level, if possible.
+
+    A package subdirectory therefore probes the whole repository. Falls back
+    to *repo_root* unchanged on any resolution failure. Never raises.
+    """
+    try:
+        result = subprocess.run(
+            ['git', 'rev-parse', '--show-toplevel'],
+            cwd=repo_root,
+            timeout=_GIT_PROBE_TIMEOUT_SECS,
+            capture_output=True,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return repo_root
+    if result.returncode != 0:
+        return repo_root
+    toplevel = result.stdout.strip()
+    return Path(toplevel) if toplevel else repo_root
+
 
 def make_commit_probe(repo_root: Path | str) -> Callable[[str], bool | None]:
     """Build a ``probe(sha) -> bool | None`` backed by *repo_root*'s git objects.
@@ -1072,20 +1087,17 @@ def make_commit_probe(repo_root: Path | str) -> Callable[[str], bool | None]:
     ``None`` git could not answer (not a repository, binary missing, timeout,
     any other non-zero exit). NEVER raises.
 
-    Rooted at *repo_root*'s resolved git top level via the sibling guard's
-    :func:`~recon_state.recon_claim_verification_guard._resolve_git_toplevel`, so
-    a package subdirectory probes the whole repository rather than nothing.
+    Rooted at *repo_root*'s resolved git top level via
+    :func:`_resolve_git_toplevel`, so a package subdirectory probes the whole
+    repository rather than nothing.
 
     ``cat-file -e <sha>^{commit}`` (not ``rev-parse``) is the check: the
     ``^{commit}`` peel means a sha that names a blob or a tree — or an
     abbreviation that is ambiguous — is a miss rather than a spurious hit, and
     ``-e`` keeps the output empty on success.
 
-    NOTE the return type differs from
-    :func:`~recon_state.recon_claim_verification_guard.make_source_and_history_probe`,
-    which fails OPEN to ``True`` on a git error. That probe DROPS a candidate on
-    a False, so a hiccup must not manufacture a fabrication flag. This one only
-    labels, so its errors resolve to ``None`` -> ``'unverifiable'`` -> tagged.
+    Git errors resolve to ``None`` -> ``'unverifiable'`` -> tagged, never to
+    ``True``.
     """
     resolved_root = _resolve_git_toplevel(Path(repo_root))
 
