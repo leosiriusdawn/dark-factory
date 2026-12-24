@@ -197,3 +197,7 @@ class TestValues:
         assert unreadable.unreadable_reason == 'CalledProcessError: rc=128'
         assert read != unreadable
         assert BranchTouched.read(()) != BranchTouched.unreadable('')
+
+    def test_an_unreadable_set_carries_no_files(self):
+        with pytest.raises(ValueError, match='unreadable'):
+            BranchTouched(files=('pkg/a.py',), unreadable_reason='CalledProcessError: rc=128')
