@@ -1,6 +1,6 @@
 """Tests for shared.fleet_coordination: the one home of fleet state paths and lease ages.
 
-Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1.
+Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1 and C2.
 """
 
 from __future__ import annotations
@@ -27,13 +27,23 @@ from shared.fleet_coordination import (
     REDEPLOY_LEASE,
     SUPERVISION_STATE,
     FleetFile,
+    Lease,
+    LeaseReading,
+    LeaseState,
     Tier,
+    classify,
     deploy_clock,
+    describe,
     fleet_home,
     lease_max_age_secs,
+    read_leases,
+    report_line,
     resolve,
+    sweep_held,
+    sweep_lock,
 )
 from shared.project_layout import default_project_root
+from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 from shared.testing_git_checkout import add_linked_worktree, git_main_repo
 from shared.testing_own_time import run_on_own_time
 
@@ -189,10 +199,18 @@ class TestCliInProcess:
             (['path', 'nope'], 'nope'),
             (['path', 'deploy-clock', '--tier', 'bogus'], 'bogus'),
             (['path', 'deploy-clock'], '--tier'),
+            (['path', 'sweep-lock'], '--tier'),
             (['path', 'lease', '--tier', 'orchestrator-fleet'], '--tier'),
             (['path', 'heartbeat-dir', '--tier', 'fused-memory'], '--tier'),
         ],
     )
+    @pytest.mark.parametrize('tier', list(Tier))
+    def test_path_sweep_lock_prints_the_tiers_lock(
+        self, tier: Tier, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert fleet_coordination.main(['path', 'sweep-lock', '--tier', tier.value]) == 0
+        assert capsys.readouterr().out == f'{sweep_lock(tier)}\n'
+
     def test_a_usage_error_exits_2_naming_the_argument(
         self, argv: list[str], named: str, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -263,3 +281,247 @@ def test_imports_under_the_system_interpreter_loading_no_third_party_module() ->
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == []
+
+
+_NOW = 1_800_000_000.0
+
+
+def _lease_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    return {REDEPLOY_LEASE.env_var: str(tmp_path / 'lease.json'), **extra}
+
+
+def _entry(pid: int, started_ts: float | str, *units: str) -> dict[str, object]:
+    return {'pid': pid, 'started_ts': started_ts, 'current_units': list(units)}
+
+
+def _keyed(**entries: dict[str, object]) -> dict[str, object]:
+    return {'schema': 1, 'tiers': {tier.replace('_', '-'): e for tier, e in entries.items()}}
+
+
+def _legacy(pid: int, started_ts: float, unit: str = 'orchestrator-x.service') -> dict[str, object]:
+    return {'pid': pid, 'started_ts': started_ts, 'current_unit': unit}
+
+
+def _reliably_dead_pid() -> int:
+    """A pid that has exited AND been reaped, so it names no live process."""
+    proc = subprocess.Popen([sys.executable, '-c', ''])
+    proc.wait()
+    assert not Path(f'/proc/{proc.pid}').exists(), f'pid {proc.pid} still has a /proc entry'
+    return proc.pid
+
+
+class TestSweepLockPath:
+    @pytest.mark.parametrize('tier', list(Tier))
+    def test_is_the_lease_path_with_a_tier_suffix(self, tier: Tier, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        assert sweep_lock(tier, env) == Path(f'{resolve(REDEPLOY_LEASE, env)}.{tier.value}.sweep.lock')
+
+    def test_each_tier_has_its_own_lock(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        assert sweep_lock(Tier.ORCHESTRATOR_FLEET, env) != sweep_lock(Tier.FUSED_MEMORY, env)
+
+
+class TestSweepHeld:
+    def test_a_missing_lock_file_is_not_held_and_is_not_created(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        log: list[str] = []
+        assert sweep_held(Tier.ORCHESTRATOR_FLEET, env, log=log.append) is False
+        assert not sweep_lock(Tier.ORCHESTRATOR_FLEET, env).exists()
+        assert log == []
+
+    @pytest.mark.parametrize('tier', list(Tier))
+    def test_held_while_another_description_holds_it_and_free_after(
+        self, tier: Tier, tmp_path: Path
+    ) -> None:
+        env = _lease_env(tmp_path)
+        log: list[str] = []
+        with hold_sweep_lock(tier, env):
+            assert sweep_held(tier, env, log=log.append) is True
+        assert sweep_held(tier, env, log=log.append) is False
+        assert log == []
+
+    @pytest.mark.parametrize('tier', list(Tier))
+    def test_holding_one_tier_never_holds_the_other(self, tier: Tier, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        (other,) = (t for t in Tier if t is not tier)
+        log: list[str] = []
+        with hold_sweep_lock(tier, env):
+            assert sweep_held(other, env, log=log.append) is False
+
+    def test_an_unexpected_os_error_warns_once_and_reads_not_held(self, tmp_path: Path) -> None:
+        blocker = tmp_path / 'not-a-dir'
+        blocker.write_text('')
+        env = {REDEPLOY_LEASE.env_var: str(blocker / 'lease.json')}
+        log: list[str] = []
+        assert sweep_held(Tier.FUSED_MEMORY, env, log=log.append) is False
+        assert len(log) == 1
+        assert str(sweep_lock(Tier.FUSED_MEMORY, env)) in log[0]
+
+
+class TestReadLeases:
+    def test_a_keyed_body_gives_one_lease_per_tier(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _keyed(
+            orchestrator_fleet=_entry(11, 100.0, 'a.service', 'b.service'),
+            fused_memory=_entry(22, 200.0),
+        ))
+        log: list[str] = []
+        assert read_leases(env, log=log.append) == {
+            Tier.ORCHESTRATOR_FLEET: Lease(Tier.ORCHESTRATOR_FLEET, 11, 100.0, ('a.service', 'b.service')),
+            Tier.FUSED_MEMORY: Lease(Tier.FUSED_MEMORY, 22, 200.0, ()),
+        }
+        assert log == []
+
+    def test_a_legacy_body_reads_as_the_orchestrator_fleet_entry(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _legacy(33, 300.0, 'orchestrator-df.service'))
+        assert read_leases(env, log=[].append) == {
+            Tier.ORCHESTRATOR_FLEET: Lease(Tier.ORCHESTRATOR_FLEET, 33, 300.0, ('orchestrator-df.service',)),
+        }
+
+    def test_a_missing_file_is_empty_and_silent(self, tmp_path: Path) -> None:
+        log: list[str] = []
+        assert read_leases(_lease_env(tmp_path), log=log.append) == {}
+        assert log == []
+
+    @pytest.mark.parametrize(
+        'body',
+        [
+            '{not json',
+            '[1, 2]',
+            json.dumps(_keyed(orchestrator_fleet=_entry('11', 100.0))),  # type: ignore[arg-type]
+        ],
+        ids=['corrupt', 'non-object', 'non-int-pid'],
+    )
+    def test_a_bad_body_or_entry_warns_once_naming_the_path(self, body: str, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        path = write_lease_body(env, body)
+        log: list[str] = []
+        assert read_leases(env, log=log.append) == {}
+        assert len(log) == 1
+        assert str(path) in log[0]
+
+
+_MAX = LEASE_MAX_AGE_SECS[Tier.ORCHESTRATOR_FLEET]
+_OF = Tier.ORCHESTRATOR_FLEET
+
+
+class TestClassify:
+    def _classify(self, env: dict[str, str], log: list[str], tier: Tier = _OF) -> LeaseReading:
+        return classify(tier, now=_NOW, environ=env, log=log.append)
+
+    def test_lock_free_and_no_file_is_none(self, tmp_path: Path) -> None:
+        assert self._classify(_lease_env(tmp_path), []) == LeaseReading(LeaseState.NONE, None, False)
+
+    def test_lock_free_with_a_keyed_entry_is_holder_gone(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _keyed(orchestrator_fleet=_entry(11, _NOW - 10, 'a.service')))
+        reading = self._classify(env, [])
+        assert reading == LeaseReading(
+            LeaseState.HOLDER_GONE, Lease(_OF, 11, _NOW - 10, ('a.service',)), False
+        )
+
+    def test_held_with_no_entry_is_live_with_no_lease(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        with hold_sweep_lock(_OF, env):
+            reading = self._classify(env, [])
+        assert reading == LeaseReading(LeaseState.LIVE, None, True)
+        assert describe(None, now=_NOW) == 'holder entry not yet written'
+
+    @pytest.mark.parametrize(
+        ('age', 'state'),
+        [(10.0, LeaseState.LIVE), (float(_MAX), LeaseState.OVERRUN), (-5.0, LeaseState.FUTURE_DATED)],
+    )
+    def test_held_with_an_entry_is_judged_by_age(
+        self, age: float, state: LeaseState, tmp_path: Path
+    ) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _keyed(orchestrator_fleet=_entry(11, _NOW - age, 'a.service')))
+        with hold_sweep_lock(_OF, env):
+            reading = self._classify(env, [])
+        assert reading == LeaseReading(state, Lease(_OF, 11, _NOW - age, ('a.service',)), True)
+
+    @pytest.mark.parametrize(
+        'body',
+        ['{not json', '{"schema": 1, "tiers": {"orchestrator-fleet": '
+         '{"pid": 11, "started_ts": NaN, "current_units": []}}}'],
+        ids=['corrupt', 'nan-started-ts'],
+    )
+    def test_held_with_an_unusable_body_is_unreadable_and_warns_once(
+        self, body: str, tmp_path: Path
+    ) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, body)
+        log: list[str] = []
+        with hold_sweep_lock(_OF, env):
+            reading = self._classify(env, log)
+        assert reading == LeaseReading(LeaseState.UNREADABLE, None, True)
+        assert len(log) == 1
+
+    def test_lock_free_with_a_corrupt_body_is_unreadable_not_held(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, '{not json')
+        log: list[str] = []
+        assert self._classify(env, log) == LeaseReading(LeaseState.UNREADABLE, None, False)
+        assert len(log) == 1
+
+    def test_the_max_age_override_moves_the_overrun_boundary(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path, ORCH_FLEET_LEASE_MAX_AGE_SECS='100')
+        write_lease_body(env, _keyed(orchestrator_fleet=_entry(11, _NOW - 150)))
+        with hold_sweep_lock(_OF, env):
+            assert self._classify(env, []).state is LeaseState.OVERRUN
+            assert self._classify(_lease_env(tmp_path), []).state is LeaseState.LIVE
+
+    def test_a_legacy_entry_with_a_live_pid_is_live_and_held(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _legacy(os.getpid(), _NOW - 10, 'orchestrator-df.service'))
+        assert self._classify(env, []) == LeaseReading(
+            LeaseState.LIVE, Lease(_OF, os.getpid(), _NOW - 10, ('orchestrator-df.service',)), True
+        )
+
+    @pytest.mark.parametrize('pid_kind', ['reaped', 'too-large-for-pid_t'])
+    def test_a_legacy_entry_with_a_dead_pid_is_holder_gone(self, pid_kind: str, tmp_path: Path) -> None:
+        pid = _reliably_dead_pid() if pid_kind == 'reaped' else 2**70
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _legacy(pid, _NOW - 10))
+        reading = self._classify(env, [])
+        assert (reading.state, reading.held) == (LeaseState.HOLDER_GONE, False)
+        assert reading.lease is not None and reading.lease.pid == pid
+
+    @pytest.mark.parametrize(
+        ('age', 'state'), [(float(_MAX), LeaseState.EXPIRED), (-5.0, LeaseState.FUTURE_DATED)]
+    )
+    def test_a_legacy_entry_out_of_its_age_window_is_not_held(
+        self, age: float, state: LeaseState, tmp_path: Path
+    ) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _legacy(os.getpid(), _NOW - age))
+        reading = self._classify(env, [])
+        assert (reading.state, reading.held) == (state, False)
+
+    def test_a_legacy_body_is_no_fused_memory_entry(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _legacy(os.getpid(), _NOW - 10))
+        assert self._classify(env, [], Tier.FUSED_MEMORY) == LeaseReading(LeaseState.NONE, None, False)
+
+
+class TestDescribeAndReportLine:
+    def test_describe_names_tier_pid_units_and_age(self) -> None:
+        lease = Lease(_OF, 42, _NOW - 120, ('a.service', 'b.service'))
+        assert describe(lease, now=_NOW) == 'tier orchestrator-fleet, pid 42, units a.service b.service, age 120s'
+
+    def test_describe_renders_no_units_as_a_dash(self) -> None:
+        lease = Lease(Tier.FUSED_MEMORY, 7, _NOW - 3, ())
+        assert describe(lease, now=_NOW) == 'tier fused-memory, pid 7, units -, age 3s'
+
+    def test_report_line_for_no_lease(self, tmp_path: Path) -> None:
+        line = report_line(_OF, now=_NOW, environ=_lease_env(tmp_path), log=[].append)
+        assert line.startswith('FLEET-LEASE: orchestrator-fleet none')
+
+    def test_report_line_carries_the_entry_description(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _keyed(fused_memory=_entry(9, _NOW - 60, 'fused-memory.service')))
+        with hold_sweep_lock(Tier.FUSED_MEMORY, env):
+            line = report_line(Tier.FUSED_MEMORY, now=_NOW, environ=env, log=[].append)
+        assert line.startswith('FLEET-LEASE: fused-memory live')
+        assert describe(Lease(Tier.FUSED_MEMORY, 9, _NOW - 60, ('fused-memory.service',)), now=_NOW) in line
