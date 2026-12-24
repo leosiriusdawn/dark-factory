@@ -13,6 +13,7 @@ from orchestrator.host_disk import (
     floor_bytes_from_gib,
     parse_host_disk_reply,
     read_host_disk,
+    volume_free_bytes,
 )
 
 GIB = 2**30
@@ -106,3 +107,17 @@ class TestReadHostDisk:
 
     def test_a_real_reading_is_below_a_floor_no_volume_reaches(self, tmp_path):
         assert read_host_disk(tmp_path, floor_bytes=2**62).below_floor
+
+
+class TestVolumeFreeBytes:
+    def test_is_the_volume_free_figure(self, tmp_path):
+        assert volume_free_bytes(tmp_path) == shutil.disk_usage(tmp_path).free
+
+    def test_an_unreadable_volume_raises_to_the_caller(self, tmp_path, monkeypatch):
+        def _stat_failed(path):
+            raise OSError('stat failed')
+
+        monkeypatch.setattr(shutil, 'disk_usage', _stat_failed)
+
+        with pytest.raises(OSError, match='stat failed'):
+            volume_free_bytes(tmp_path)
