@@ -53,11 +53,10 @@ class _Scheduler:
         hist = self.statuses.get(tid, [])
         return hist[-1] if hist else None
 
-    async def update_task(self, task_id, metadata, *, metadata_mode):
+    async def update_task(self, task_id, metadata, *, metadata_mode) -> None:
         self.update_calls.append(
             {'task_id': task_id, 'metadata': metadata, 'metadata_mode': metadata_mode},
         )
-        return True
 
     async def amend_task_text(
         self, task_id, /, *, description, title, metadata, expected_text_fp,

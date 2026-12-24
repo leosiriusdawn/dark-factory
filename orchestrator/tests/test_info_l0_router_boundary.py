@@ -517,10 +517,10 @@ class _FilesAtMergeEntry(FakeScheduler):
 
     async def update_task(
         self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         if not self.filed and isinstance(metadata, dict) and 'merge_phase_liveness' in metadata:
             self.filed = self._file_records()
-        return await super().update_task(task_id, metadata, metadata_mode=metadata_mode)
+        await super().update_task(task_id, metadata, metadata_mode=metadata_mode)
 
 
 def _merge_entry_run(

@@ -3915,7 +3915,7 @@ class _ReaffirmRejectingScheduler(_RecordingScheduler):
         is_rewrite = metadata_mode == 'merge' and 'dry_run_proposals' in metadata
         if self.reject_reaffirm and is_rewrite:
             raise RuntimeError('scheduler rejected the re-stamp')
-        return await super().update_task(
+        await super().update_task(
             task_id, metadata, metadata_mode=metadata_mode,
         )
 
