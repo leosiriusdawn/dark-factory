@@ -147,6 +147,9 @@ def _observer_detail(status: ObserverStatus, journal_adds: int) -> dict[str, Any
         'drops_pending_record': status.drops_pending_record,
         'drops_unrecorded': status.drops_unrecorded,
         'undecodable_reads': status.undecodable_reads,
+        'live_recorded': status.live_recorded,
+        'live_unenrolled': status.live_unenrolled,
+        'live_dropped': status.live_dropped,
     }
 
 

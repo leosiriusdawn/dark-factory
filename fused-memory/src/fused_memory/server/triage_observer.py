@@ -10,7 +10,9 @@ records every write the observer still owns, so each is counted once and never
 also as a missing offer. Logs carry ids and enum values only, never note
 text. Starting, supervising and stopping the observer in the server's
 lifetime is leaf η's supervisor; this module only provides start, drained
-and aclose.
+and aclose. The live writer reports each treated write's candidate decision
+through :meth:`TriageObserver.record_live`, the same handoff, so the drainer
+records it as the trial's verdict before the trial can settle.
 """
 
 from __future__ import annotations
@@ -153,6 +155,12 @@ class ObserverStatus:
     #: reads, so a settle pass re-reading a poisoned trial counts it again; the distinct, durable
     #: count is the store's per-write UNDECODABLE_JOURNAL_ROW gap.
     undecodable_reads: int
+    #: Live decisions recorded on their trials (:meth:`TriageObserver.record_live`).
+    live_recorded: int = 0
+    #: Live reports for a write that holds no trial: its offer was dropped or found no live epoch.
+    live_unenrolled: int = 0
+    #: Live reports the handoff could not take, or that were still queued at close.
+    live_dropped: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +213,14 @@ class _Drop:
 class _Redirects:
     project_id: str
     ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _LiveReport:
+    """The live writer's decision for one treated write; ``None`` when the candidate did not run."""
+
+    write_op_id: str
+    decision: CandidateDecision | None
 
 
 def receipt_of(
@@ -315,7 +331,7 @@ class TriageObserver:
         self._clock = clock
         self._read_deadline_s = read_deadline_s
         self._settle_grace = settle_grace
-        self._queue: asyncio.Queue[_Offered | _Redirects] = asyncio.Queue(maxsize=handoff_capacity)
+        self._queue: asyncio.Queue[_Offered | _Redirects | _LiveReport] = asyncio.Queue(maxsize=handoff_capacity)
         self._drainer: asyncio.Task[None] | None = None
         self._closed = False
         self._attempts = 0
@@ -333,6 +349,11 @@ class TriageObserver:
         self._in_flight: _Offered | None = None
         #: write_op_ids queued in the handoff or in _process: the audit stops before their journal rows.
         self._handed_off: dict[str, None] = {}
+        #: write_op_ids with a live report queued or being recorded, each with its count; settle and audit skip them.
+        self._live_reports: collections.Counter[str] = collections.Counter()
+        self._live_recorded = 0
+        self._live_unenrolled = 0
+        self._live_dropped = 0
         self._undecodable_reads = 0
 
     # -- the write path's side ---------------------------------------------
@@ -376,6 +397,24 @@ class TriageObserver:
             self._errors += 1
             logger.warning('triage observer: redirect notice failed for project_id=%s', project_id)
 
+    def record_live(self, write_op_id: str, decision: CandidateDecision | None) -> None:
+        """Hand the live writer's *decision* for *write_op_id* to the drainer, FIFO behind the write's own offer.
+
+        Synchronous and never raising. Until the drainer has recorded it, the
+        write is the observer's: settle and audit skip it. A full handoff or a
+        closed observer counts the report as dropped.
+        """
+        try:
+            if self._closed:
+                raise asyncio.QueueFull
+            self._queue.put_nowait(_LiveReport(write_op_id, decision))
+            self._live_reports[write_op_id] += 1
+        except asyncio.QueueFull:
+            self._live_dropped += 1
+        except Exception:  # the write path must never see an observer fault
+            self._errors += 1
+            logger.warning('triage observer: live report failed for write_op_id=%s', write_op_id)
+
     # -- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
@@ -417,9 +456,12 @@ class TriageObserver:
             self._queue.task_done()
             if isinstance(notice, _Offered):
                 closing.append(_Drop(notice.write_op_id, GapReason.OBSERVER_CLOSED, notice.at))
+            elif isinstance(notice, _LiveReport):
+                self._live_dropped += 1
             else:
                 self._redirects_dropped += 1
         self._handed_off.clear()
+        self._live_reports.clear()
         self._buffer_drops(closing)
         await self._counted_flush('close')
 
@@ -449,6 +491,9 @@ class TriageObserver:
             drops_pending_record=len(self._drops),
             drops_unrecorded=self._drops_unrecorded,
             undecodable_reads=self._undecodable_reads,
+            live_recorded=self._live_recorded,
+            live_unenrolled=self._live_unenrolled,
+            live_dropped=self._live_dropped,
         )
 
     # -- dropped write_op_ids ------------------------------------------------
@@ -501,9 +546,10 @@ class TriageObserver:
                 self._drops_in_flush.pop(drop.write_op_id, None)
 
     def _observer_owns(self, write_op_id: str) -> bool:
-        """Whether the observer still owns *write_op_id*: handed off, buffered as a drop, or in a flush."""
+        """Whether the observer still owns *write_op_id*: handed off, a live report queued, buffered as a drop, or in a flush."""
         return (
             write_op_id in self._handed_off
+            or write_op_id in self._live_reports
             or write_op_id in self._drops_in_flush
             or any(drop.write_op_id == write_op_id for drop in self._drops)
         )
@@ -514,13 +560,15 @@ class TriageObserver:
         while True:
             notice = await self._queue.get()
             subject = (
-                f'write_op_id={notice.write_op_id}' if isinstance(notice, _Offered)
-                else f'redirects for project_id={notice.project_id}'
+                f'redirects for project_id={notice.project_id}' if isinstance(notice, _Redirects)
+                else f'write_op_id={notice.write_op_id}'
             )
             try:
                 if isinstance(notice, _Offered):
                     self._in_flight = notice
                     await self._process(notice)
+                elif isinstance(notice, _LiveReport):
+                    await self._record_live(notice)
                 else:
                     await self._count_redirects(notice)
             except TriageStoreUnavailable as exc:
@@ -535,7 +583,22 @@ class TriageObserver:
                 self._in_flight = None
                 if isinstance(notice, _Offered):
                     self._handed_off.pop(notice.write_op_id, None)
+                elif isinstance(notice, _LiveReport):
+                    self._live_reports[notice.write_op_id] -= 1
+                    if self._live_reports[notice.write_op_id] <= 0:
+                        del self._live_reports[notice.write_op_id]
                 self._queue.task_done()
+
+    async def _record_live(self, notice: _LiveReport) -> None:
+        """Finish the trial of *notice*'s write with the live verdict; a write with no trial is counted unenrolled."""
+        evidence = await self._store.trial_evidence(notice.write_op_id)
+        if evidence is None:
+            self._live_unenrolled += 1
+            logger.debug('triage observer: live report for write_op_id=%s holds no trial', notice.write_op_id)
+            return
+        decision = notice.decision
+        await self._store.finish_work(evidence.record.key, verdict=None if decision is None else _verdict(decision))
+        self._live_recorded += 1
 
     async def _count_redirects(self, notice: _Redirects) -> None:
         epoch = await self._store.current_epoch()
@@ -629,10 +692,14 @@ class TriageObserver:
         fault: each read of it is counted in ``status().undecodable_reads``
         (so every pass that re-reads it counts it again), the trial stays
         OFFERED, and the pass goes on to the next trial; the store's receipt
-        expiry ends it if the row never decodes.
+        expiry ends it if the row never decodes. A trial whose write the
+        observer still owns (a live report not yet recorded) is skipped, so it
+        settles only once its live verdict is on it.
         """
         counts: collections.Counter[SettleOutcome] = collections.Counter()
         for trial in await self._store.unsettled(limit):
+            if self._observer_owns(trial.write_op_id):
+                continue
             try:
                 receipt = await self._receipt(trial.write_op_id, trial.offered_at)
             except UndecodableJournalRow:
