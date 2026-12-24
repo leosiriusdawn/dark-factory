@@ -436,6 +436,10 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     is never delayed. The sweep makes five such starts before its first
     systemctl call, and none of them is progress the stall probe can see, so
     starving them would report a correct sweep as stalled before it began.
+
+    Each delayed start appends one line to `_delayed_starts_ledger(bin_dir)`:
+    concurrent gates overlap their starts, so wall time alone cannot show that
+    every start was delayed.
     """
     real = shutil.which("python3")
     if real is None:
@@ -443,7 +447,8 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     real_sleep = shutil.which("sleep")
     if real_sleep is None:
         pytest.fail("no sleep on PATH for the spawn-latency shim to delay with")
-    delay = f"{shlex.quote(real_sleep)} {secs}"
+    ledger = shlex.quote(str(_delayed_starts_ledger(bin_dir)))
+    delay = f"{shlex.quote(real_sleep)} {secs} && echo >> {ledger}"
     if until_first_poll_in is not None:
         delay = f"[ -s {shlex.quote(str(until_first_poll_in))} ] || {delay}"
     shim = bin_dir / "python3"
@@ -453,6 +458,15 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
         f'exec {shlex.quote(real)} "$@"\n'
     )
     shim.chmod(0o755)
+
+
+def _delayed_starts_ledger(bin_dir):
+    return bin_dir.parent / "spawn-latency-delayed-starts"
+
+
+def _delayed_starts(bin_dir) -> int:
+    ledger = _delayed_starts_ledger(bin_dir)
+    return len(ledger.read_text().splitlines()) if ledger.exists() else 0
 
 
 def _assert_genuinely_starved(*, sweep_secs, starts, latency_secs, latency_name, whole_run_bound_secs):
@@ -3478,11 +3492,14 @@ def test_a_cap_of_one_reproduces_the_serial_ledger_byte_for_byte(tmp_path, drain
 
 
 _STARVED_SPAWN_LATENCY_SECS = 0.75
+# The gates' starts overlap, so the sweep's wall time is well under its starts times the latency;
+# this must still carry it past _SWEEP_STALL_TIMEOUT_SECS.
+_STARVED_AWAITED_SPAWN_LATENCY_SECS = 1.5
 
 
 def test_the_awaited_verify_sweep_completes_when_every_interpreter_start_is_starved(tmp_path):
     run = _sweep_awaiting_one_unit_among_four(
-        tmp_path, spawn_latency_secs=_STARVED_SPAWN_LATENCY_SECS,
+        tmp_path, spawn_latency_secs=_STARVED_AWAITED_SPAWN_LATENCY_SECS,
     )
     _assert_later_units_restart_while_an_earlier_units_verify_is_awaited(run)
     sweep_secs = run.sweep_secs
@@ -3490,7 +3507,7 @@ def test_the_awaited_verify_sweep_completes_when_every_interpreter_start_is_star
         f"the starved sweep finished in {sweep_secs:.2f}s, inside the "
         f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
         "would not have killed it either and this guard proves nothing; raise "
-        "_STARVED_SPAWN_LATENCY_SECS"
+        "_STARVED_AWAITED_SPAWN_LATENCY_SECS"
     )
 
 
@@ -3548,10 +3565,10 @@ def test_a_repolling_sweep_is_reported_as_stalled_however_long_its_first_poll_ta
 
 def _assert_each_units_cap_counts_from_its_own_request(
     tmp_path, *, spawn_latency_secs=None,
-) -> tuple[float, int]:
+) -> tuple[float, int, int]:
     """Returns how long the sweep itself ran, in seconds, and how many PATH-resolved
     python3 starts it made (fake systemctl calls plus drain_check.py polls), the
-    starts _install_spawn_latency delays."""
+    starts _install_spawn_latency should delay, and how many it did delay."""
     cap_secs = 3
     polls_per_cap = math.ceil(cap_secs / _DRAIN_POLL_INTERVAL_SECS) + 1
     bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
@@ -3595,7 +3612,7 @@ def _assert_each_units_cap_counts_from_its_own_request(
     assert "sweep-wide drain verify-wait ceiling spent" not in result.stdout, (
         f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
     )
-    return sweep_secs, len(_load_state(state_path)["calls"]) + len(polls)
+    return sweep_secs, len(_load_state(state_path)["calls"]) + len(polls), _delayed_starts(bin_dir)
 
 
 def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
@@ -3622,17 +3639,16 @@ _STARVED_CAP_SPAWN_LATENCY_SECS = 2
 def test_the_per_unit_verify_wait_cap_holds_when_every_interpreter_start_is_starved(tmp_path):
     """The offline-lane red of task 12613 (pass 20261203T122250-d41eba) made
     deterministic: each unit's cap must not depend on how long interpreter starts take."""
-    sweep_secs, starts = _assert_each_units_cap_counts_from_its_own_request(
+    sweep_secs, starts, delayed = _assert_each_units_cap_counts_from_its_own_request(
         tmp_path, spawn_latency_secs=_STARVED_CAP_SPAWN_LATENCY_SECS,
     )
-    assert sweep_secs >= starts * _STARVED_CAP_SPAWN_LATENCY_SECS, (
+    assert delayed >= starts, (
         f"the sweep made {starts} interpreter starts (fake systemctl calls plus drain_check.py "
-        f"polls) in {sweep_secs:.2f}s, under {_STARVED_CAP_SPAWN_LATENCY_SECS}s each: the "
-        "latency shim did not delay them, so this test is not starved and proves nothing"
+        f"polls) but the latency shim delayed only {delayed}, so this test is not starved "
+        "and proves nothing"
     )
-    assert starts * _STARVED_CAP_SPAWN_LATENCY_SECS > _SWEEP_STALL_TIMEOUT_SECS, (
-        f"{starts} starved interpreter starts sleep only "
-        f"{starts * _STARVED_CAP_SPAWN_LATENCY_SECS}s in all, inside the "
+    assert sweep_secs > _SWEEP_STALL_TIMEOUT_SECS, (
+        f"the starved sweep finished in {sweep_secs:.2f}s, inside the "
         f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
         "would not have killed this sweep either and this guard proves nothing; raise "
         "_STARVED_CAP_SPAWN_LATENCY_SECS"
@@ -3950,10 +3966,10 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
 
 def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     tmp_path, *, spawn_latency_secs=None,
-) -> tuple[float, int]:
+) -> tuple[float, int, int]:
     """Returns how long the sweep itself ran, in seconds, and how many PATH-resolved
     python3 starts it made (fake systemctl calls plus drain_check.py polls), the
-    starts _install_spawn_latency delays."""
+    starts _install_spawn_latency should delay, and how many it did delay."""
     ceiling_secs = 2
     busy_grace_secs = ceiling_secs + 2
     bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
@@ -4003,7 +4019,7 @@ def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     assert f"awaiting in-flight merge verify on {UNIT_SELF}" not in out, context
     state = _load_state(state_path)
     assert _held_own_request_at_each_restart(state), context
-    return sweep_secs, len(state["calls"]) + len(polls)
+    return sweep_secs, len(state["calls"]) + len(polls), _delayed_starts(bin_dir)
 
 
 def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path):
@@ -4031,13 +4047,13 @@ def test_a_ceiling_spent_between_units_is_announced_when_every_interpreter_start
 ):
     """The offline-lane red of task 12611 (pass 20261203T122250-d41eba) made
     deterministic: the ledger must not depend on how long interpreter starts take."""
-    sweep_secs, starts = _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
+    _, starts, delayed = _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
         tmp_path, spawn_latency_secs=_STARVED_SPAWN_LATENCY_SECS,
     )
-    assert sweep_secs >= starts * _STARVED_SPAWN_LATENCY_SECS, (
+    assert delayed >= starts, (
         f"the sweep made {starts} interpreter starts (fake systemctl calls plus drain_check.py "
-        f"polls) in {sweep_secs:.2f}s, under {_STARVED_SPAWN_LATENCY_SECS}s each: the latency "
-        "shim did not delay them, so this test is not starved and proves nothing"
+        f"polls) but the latency shim delayed only {delayed}, so this test is not starved "
+        "and proves nothing"
     )
 
 
