@@ -44,6 +44,7 @@ from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.scan_known_red import (
     UNCHANGED,
     ScanBookOutcome,
+    ScanRelease,
     released_by_armed_only,
     scan_book_outcome,
 )
@@ -191,13 +192,10 @@ class TestScanBookOutcome:
         assert outcome.armed == {T}
         assert outcome.probes(verdict) is False
         assert outcome.uncounted == {'S', 'B1', 'B3'}
-        assert [row['request_id'] for row in outcome.release_rows] == ['S', 'B1', 'B3']
-        for row in outcome.release_rows:
-            assert row == {
-                'request_id': row['request_id'], 'task_id': None,
-                'checks': [{'file': T_FILE.file, 'test_id': T.test_id}], 'checks_overflow': 0,
-                'first_red_sha': ROOT, 'root_sha': ROOT, 'source': 'SCAN', 'release_count': 1,
-            }
+        assert outcome.releases == tuple(
+            ScanRelease(request_id=rid, release_count=1, checks=(T_FILE,), first_red_sha=ROOT, root_sha=ROOT)
+            for rid in ('S', 'B1', 'B3')
+        )
 
     async def test_a_check_the_root_failed_once_is_not_armed_and_the_probe_runs(self, tmp_path: Path) -> None:
         scene = await make_book(tmp_path, mode='on')
@@ -205,7 +203,7 @@ class TestScanBookOutcome:
         outcome, verdict = await scenario_23_outcome(scene, root_confirm=PASS)
 
         assert scene.book.open() == ()
-        assert outcome == ScanBookOutcome(frozenset(), frozenset(), ())
+        assert outcome == ScanBookOutcome(frozenset(), ())
         assert outcome.probes(verdict) is True
 
     async def test_an_unmappable_main_check_beside_t_keeps_the_probe_and_the_count(self, tmp_path: Path) -> None:
@@ -217,7 +215,7 @@ class TestScanBookOutcome:
         assert outcome.armed == {T}
         assert outcome.probes(verdict) is True
         assert outcome.uncounted == frozenset()
-        assert outcome.release_rows == ()
+        assert outcome.releases == ()
 
     async def test_a_main_file_that_does_not_collect_is_recorded_but_keeps_the_probe_and_the_count(
         self, tmp_path: Path,
@@ -244,7 +242,7 @@ class TestScanBookOutcome:
 
         assert outcome.armed == {T}
         assert outcome.uncounted == frozenset()
-        assert outcome.release_rows == ()
+        assert outcome.releases == ()
 
     @pytest.mark.parametrize('mode', ['off', 'log', None], ids=['off', 'log', 'no_book'])
     async def test_every_other_mode_leaves_the_scan_unchanged(self, tmp_path: Path, mode: str | None) -> None:
@@ -361,9 +359,13 @@ class TestTheQueueAppliesAScanThroughTheBook:
             assert queue_scene.state.alone_reason(rid) is None
             assert queue_scene.state.kind(rid, f't{rid}') is Kind.NEW
         assert [row['uncounted_releases'] for row in queue_scene.scan_applied_rows()] == [['B1', 'B3', 'S']]
-        releases = queue_scene.rows(EventType.merge_main_red_release)
-        assert [(row['request_id'], row['source']) for row in releases] == [
-            ('S', 'SCAN'), ('B1', 'SCAN'), ('B3', 'SCAN'),
+        assert queue_scene.rows(EventType.merge_main_red_release) == [
+            {
+                'request_id': rid, 'task_id': None,
+                'checks': [{'file': T_FILE.file, 'test_id': T.test_id}], 'checks_overflow': 0,
+                'first_red_sha': _LANE_ROOT, 'root_sha': _LANE_ROOT, 'source': 'SCAN', 'release_count': 1,
+            }
+            for rid in ('S', 'B1', 'B3')
         ]
 
     async def test_the_same_red_batch_scanned_again_still_sends_nobody_alone(self, queue_scene: QueueScene) -> None:

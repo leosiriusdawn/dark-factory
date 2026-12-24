@@ -107,12 +107,11 @@ class ReleaseRow:
 
 @dataclass(frozen=True)
 class LeakEventRow:
-    """A merge_schedule_leak row: its transition, class, the causing landing's task and the file."""
+    """A merge_schedule_leak row: its transition, class and the causing landing's task."""
 
     transition: LeakTransition
     leak_class: LeakClass
     cause_task_id: str | None
-    file: str
 
 
 def read_over_known_red(data: object) -> OverKnownRed:
@@ -142,7 +141,6 @@ def read_leak_event_row(data: object) -> LeakEventRow:
         transition=wire.member(LeakTransition, row, '', 'transition'),
         leak_class=wire.member(LeakClass, row, '', 'leak_class'),
         cause_task_id=wire.field(row, '', 'cause_task_id', str, optional=True),
-        file=wire.field(row, '', 'file', str),
     )
 
 

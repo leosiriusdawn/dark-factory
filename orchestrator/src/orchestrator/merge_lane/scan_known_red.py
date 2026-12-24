@@ -14,7 +14,6 @@ import dataclasses
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
 
 from shared.merge_evidence import Check
 
@@ -28,7 +27,7 @@ from orchestrator.merge_lane.culprit_scan import (
     attribute,
 )
 from orchestrator.merge_lane.known_red import ArmSource, KnownRedBook
-from orchestrator.merge_lane.known_red_arm import arm_confirmed, main_red_release_data
+from orchestrator.merge_lane.known_red_arm import arm_confirmed
 from orchestrator.merge_lane.root_control import ROOT_TREE, FileCheck, file_checks_of
 
 logger = logging.getLogger(__name__)
@@ -36,9 +35,21 @@ logger = logging.getLogger(__name__)
 __all__ = [
     'UNCHANGED',
     'ScanBookOutcome',
+    'ScanRelease',
     'released_by_armed_only',
     'scan_book_outcome',
 ]
+
+
+@dataclass(frozen=True)
+class ScanRelease:
+    """One release the book's armed checks alone explain, within the release cap (source SCAN)."""
+
+    request_id: str
+    release_count: int
+    checks: tuple[FileCheck, ...]
+    first_red_sha: str
+    root_sha: str
 
 
 @dataclass(frozen=True)
@@ -46,20 +57,24 @@ class ScanBookOutcome:
     """What the book made of one applied scan.
 
     *armed*: the scan's main_failed checks open in the book as collecting entries, the only kind a
-    dispatch may cover (a file that does not collect is owned, never covered); *uncounted*: the members whose release
-    those checks alone explain, within the release cap; *release_rows*: their ``merge_main_red_release`` rows.
+    dispatch may cover (a file that does not collect is owned, never covered); *releases*: the members
+    whose release those checks alone explain, within the release cap, in member order.
     """
 
     armed: frozenset[Check]
-    uncounted: frozenset[str]
-    release_rows: tuple[dict[str, Any], ...]
+    releases: tuple[ScanRelease, ...]
+
+    @property
+    def uncounted(self) -> frozenset[str]:
+        """The members whose release is not counted toward "released twice"."""
+        return frozenset(release.request_id for release in self.releases)
 
     def probes(self, verdict: ScanVerdict) -> bool:
         """The main-health probe runs when the root failed a check the book does not hold."""
         return any(check not in self.armed for check in verdict.main_failed)
 
 
-UNCHANGED = ScanBookOutcome(frozenset(), frozenset(), ())
+UNCHANGED = ScanBookOutcome(frozenset(), ())
 
 
 async def scan_book_outcome(
@@ -90,17 +105,15 @@ async def _outcome(
     if not armed:
         return UNCHANGED
     first_red = open_checks[next(iter(armed.values()))].first_red_sha
-    uncounted: list[str] = []
-    rows: list[dict[str, Any]] = []
+    releases: list[ScanRelease] = []
     for rid in _in_member_order(scan, released_by_armed_only(scan, runs, verdict, frozenset(armed))):
         count = await book.note_release(rid)
         if count <= book.settings.release_cap:
-            uncounted.append(rid)
-            rows.append(main_red_release_data(
-                request_id=rid, task_id=None, checks=tuple(armed.values()), first_red_sha=first_red,
-                root_sha=scan.root_commit, source=ArmSource.SCAN, release_count=count,
+            releases.append(ScanRelease(
+                request_id=rid, release_count=count, checks=tuple(armed.values()), first_red_sha=first_red,
+                root_sha=scan.root_commit,
             ))
-    return ScanBookOutcome(frozenset(armed), frozenset(uncounted), tuple(rows))
+    return ScanBookOutcome(frozenset(armed), tuple(releases))
 
 
 def _mapped_main_checks(scan: ScanInput, verdict: ScanVerdict) -> dict[Check, FileCheck]:

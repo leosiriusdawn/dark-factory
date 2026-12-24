@@ -59,7 +59,8 @@ from orchestrator.merge_lane.culprit_scan import (
     run_scan,
     scan_input,
 )
-from orchestrator.merge_lane.known_red import KnownRedBook
+from orchestrator.merge_lane.known_red import ArmSource, KnownRedBook
+from orchestrator.merge_lane.known_red_arm import main_red_release_data
 from orchestrator.merge_lane.ports import ClockPort, EscalationPort
 from orchestrator.merge_lane.root_control import result_red_test_modules
 from orchestrator.merge_lane.scan_known_red import scan_book_outcome
@@ -625,8 +626,12 @@ class ScanQueue:
             scan, outcome=ScanEnd.APPLIED, reason=None, runs=runs, verdict=verdict, waited_secs=waited,
             probe=probe is not None,
         ))
-        for row in outcome.release_rows:
-            self._emit(EventType.merge_main_red_release, row)
+        for release in outcome.releases:
+            self._emit(EventType.merge_main_red_release, main_red_release_data(
+                request_id=release.request_id, task_id=None, checks=release.checks,
+                first_red_sha=release.first_red_sha, root_sha=release.root_sha, source=ArmSource.SCAN,
+                release_count=release.release_count,
+            ))
         self._note_streak(settled=_settles(verdict))
         if probe is not None:
             self._spawn_probe(probe)
