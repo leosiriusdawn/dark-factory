@@ -82,7 +82,7 @@ class TestTable:
         ) == FM_ON_MERGE_CLOCK
 
     def test_fm_on_merge_min_interval_is_four_hours(self) -> None:
-        assert FM_ON_MERGE_MIN_INTERVAL_SECS == 14400
+        assert FM_ON_MERGE_MIN_INTERVAL_SECS == 3600
 
     def test_fm_drain_max_wait_is_two_hours(self) -> None:
         assert FM_DRAIN_MAX_WAIT_SECS == 7200

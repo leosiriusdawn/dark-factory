@@ -110,7 +110,7 @@ PROTECTED_FILES: Final[tuple[FleetFile, ...]] = (
 )
 HEARTBEAT_DIR: Final = FleetFile('data/fleet', 'ORCH_FLEET_DIR', True)
 
-FM_ON_MERGE_MIN_INTERVAL_SECS: Final[int] = 14400
+FM_ON_MERGE_MIN_INTERVAL_SECS: Final[int] = 3600
 FM_DRAIN_MAX_WAIT_SECS: Final[int] = 7200
 
 # Derived from the source and pinned by tests/scripts/test_watched_paths_import_closure.py.
