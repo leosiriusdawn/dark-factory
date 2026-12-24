@@ -8677,11 +8677,14 @@ or shadow codex child keeps none of the codex ones: `EVAL_PROFILE` sets
 `codex_auth` to the ChatGPT login only. A gemini (agy) child keeps none: it
 signs in from the copy of the Antigravity sign-in file in its run home
 (`orchestrator/src/orchestrator/agents/agy_backend.py::agy_spawn_env`). The
-`CLAUDE_OAUTH_TOKEN_*` pool never reaches any agent child. Verify and
-offline-lane children, a target project's build and test runs, inherit every
-credential except the `CLAUDE_OAUTH_TOKEN_*` account pool
-(`shared/src/shared/secret_env.py::without_account_pool`, task 6828); that
-governs what they inherit, not what a test later loads into its own process.
+`CLAUDE_OAUTH_TOKEN_*` pool never reaches any agent child. Verify children, a
+target project's build and test runs, inherit no secret-named variable
+(`shared/src/shared/secret_env.py::without_secret_env`, task 15250). A
+verify-time test that needs a live key therefore skips, as know-live's live
+director probe does. Offline-lane children inherit every credential except the
+`CLAUDE_OAUTH_TOKEN_*` account pool (`without_account_pool`, task 6828),
+because the lane's fused-memory live tests need `OPENAI_API_KEY`. Both rules
+govern what a child inherits, not what a test later loads into its own process.
 Transcripts are redacted as they are archived (task 6820). This sweep is the backstop for
 everything already on disk.
 
