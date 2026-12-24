@@ -28,6 +28,7 @@ from _verify_artifact_fixtures import registry_config
 from orchestrator import verify, verify_fallback_floor
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.known_red_wire import CoveredCheck, WireCover
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.main_probe_record import (
     BaselineShadow,
     MainProbeRecord,
@@ -106,6 +107,25 @@ def _guard(
             config.project_root, config, list(PROBE_MODULES.values()), TASK_FILES, failing,
             harness.git_ops, role=role, record_sink=sink,
         ))
+
+
+def _answered(
+    config: OrchestratorConfig,
+    harness: MainProbeHarness,
+    failing: VerifyResult,
+    *,
+    role: Literal['merge', 'task'] = 'task',
+) -> tuple[MainProbeVerdict, MainProbeRecord]:
+    """``verify.main_probe_verdict``'s answer and its one record, which agree on what main was seen failing."""
+    sink = _Sink()
+    with harness.patched():
+        verdict = asyncio.run(verify.main_probe_verdict(
+            config.project_root, config, list(PROBE_MODULES.values()), TASK_FILES, failing,
+            harness.git_ops, role=role, record_sink=sink,
+        ))
+    [record] = sink.records
+    assert verdict.failing_on_main == record.decision.failing_on_main
+    return verdict, record
 
 
 def _one(sink: _Sink, verdict: tuple[bool, str]) -> MainProbeRecord:
@@ -793,3 +813,57 @@ class TestARedThatPassedOverKnownReds:
         record = _probed(config, harness, _passed_over_t())
 
         assert record.ids_wholly_in_baseline == BaselineShadow(wholly=True, mapped_root_to_module=False)
+
+
+# --- what main was seen failing (task 15254) --------------------------------
+
+OTHER_NODE = 'A/tests/test_other.py::test_z'
+
+
+class TestWhatMainWasSeenFailing:
+    def test_a_signature_match_names_the_ids_main_printed_failing(self, config, harness):
+        harness.scoped_result = replace(
+            MAIN_ALIKE, test_output=f'FAILED {NODE} - AssertionError\nFAILED {OTHER_NODE} - boom\n2 failed\n',
+        )
+
+        verdict, record = _answered(config, harness, FAILING)
+
+        assert (record.decision.path, record.decision.reason) == (ProbePath.LEGACY_PROBE, ProbeReason.SIGNATURE_MATCH)
+        assert verdict == MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN_SHA, failing_on_main=frozenset({NODE, OTHER_NODE}),
+        )
+
+    def test_a_wholly_preexisting_id_diff_names_the_reds_printed_ids(self, config, harness):
+        harness.main_ids = {'A': [JUNIT_X, JUNIT_Y]}
+        verify.seed_main_baseline(MAIN_SHA, {JUNIT_X, JUNIT_Y})
+        failing = _merge_failing(
+            {'A': [JUNIT_X, JUNIT_Y]},
+            test_output=f'FAILED {NODE} - AssertionError\nFAILED A/tests/test_a.py::test_y - boom\n2 failed\n',
+        )
+
+        verdict, record = _answered(config, harness, failing, role='merge')
+
+        assert record.decision.reason is ProbeReason.ID_DIFF_PREEXISTING
+        assert verdict == MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN_SHA,
+            failing_on_main=frozenset(verify.failing_ids_not_passed_over(failing)),
+        )
+        assert verdict.failing_on_main == {NODE, 'A/tests/test_a.py::test_y'}
+
+    def test_a_signature_cache_hit_names_nothing(self, config, harness):
+        harness.scoped_result = replace(MAIN_ALIKE, test_output=f'FAILED {NODE} - AssertionError\n1 failed\n')
+        _answered(config, harness, FAILING)
+
+        verdict, record = _answered(config, harness, FAILING)
+
+        assert (record.decision.path, record.decision.verdict) == (ProbePath.PROBE_CACHE_HIT, ProbeVerdict.INHERITED)
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)
+
+    @pytest.mark.parametrize('main', [PASSED, MAIN_OTHER], ids=['main-passing', 'signature-mismatch'])
+    def test_a_task_own_answer_names_nothing(self, config, harness, main):
+        harness.scoped_result = main
+
+        verdict, record = _answered(config, harness, FAILING)
+
+        assert record.decision.verdict is ProbeVerdict.TASK_OWN
+        assert verdict == MainProbeVerdict(MainProbeAnswer.NOT_MAIN)
