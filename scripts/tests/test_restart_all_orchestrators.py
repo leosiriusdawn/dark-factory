@@ -3242,7 +3242,10 @@ def _assert_each_units_cap_counts_from_its_own_request(
         f"of its own {cap_secs}s cap and once more when that cap is spent: fewer polls for "
         f"{UNIT_S} mean its cap's clock was already running before its request. {context}"
     )
-    assert "sweep-wide drain verify-wait ceiling" not in result.stdout, (
+    assert _ceiling_trips(result.stdout) == [], (
+        f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
+    )
+    assert "sweep-wide drain verify-wait ceiling spent" not in result.stdout, (
         f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
     )
     return sweep_secs, len(_load_state(state_path)["calls"]) + len(polls)

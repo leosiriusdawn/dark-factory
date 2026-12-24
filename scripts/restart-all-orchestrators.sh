@@ -106,9 +106,10 @@ set -euo pipefail
 # spent, the unit being awaited is restarted at once, and every later unit
 # still gets its drain request but is restarted at its first acknowledged
 # poll: idle as usual, verifying at once instead of awaited (busy keeps its
-# own bound). At the defaults the ceiling binds before the per-unit cap, which
-# matters only when set lower. A killed verify is the accepted price; an
-# overrun lease only reads OVERRUN and never lets a second sweep start.
+# own bound). Unset, the ceiling is derived at sweep start from the number of
+# units the sweep restarts and the lease max-age, so a fleet that grows a unit
+# gets a lower ceiling. A killed verify is the accepted price; an overrun
+# lease only reads OVERRUN and never lets a second sweep start.
 # What the halt protects is per unit by construction: no new merge starts on a
 # unit between its request and its restart. drain_check.py classifies one
 # unit's OWN verifies, wherever they run, and a restart kills only that unit's
@@ -154,8 +155,9 @@ set -euo pipefail
 #                                         merge-verify command timeout, + 600)
 #   ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS sweep-wide ceiling on verify-awaiting,
 #                                         counted from sweep start (default:
-#                                         10300, derived at its assignment
-#                                         below)
+#                                         derived at sweep start from the unit
+#                                         count and the lease max-age, see its
+#                                         assignment below)
 #   ORCH_RESTART_MONOTONIC_CLOCK          file whose first field is seconds on a
 #                                         monotonic clock; every deadline in
 #                                         this script is measured on it
@@ -215,10 +217,10 @@ LEASE_WAIT_SECS=5
 # force-restarted at this grace. The collision that motivated shrinking it (a
 # permanently-busy unit stretching every sweep and letting a second redeploy
 # fire) is history: the backstop head start (task 4754) and the in-flight fleet
-# lease (task 4755) are live. The value is load-bearing for the
-# DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS derivation below, which counts this 600s:
-# raising it requires re-deriving that ceiling in the same commit, or a sweep
-# can outlast the 14400s fleet lease max-age.
+# lease (task 4755) are live. The value is load-bearing for the sweep-wide
+# ceiling's derivation below: DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS counts this
+# 600s, so raising it means raising that term with it, or a sweep can outlast
+# the fleet lease max-age.
 # TRADE-OFF: a genuinely mid-merge legacy-gate unit gets 10m before it is
 # force-restarted. I9 keeps that crash-safe (recover_pending_merges), but a
 # long verify can lose more work.
@@ -228,26 +230,32 @@ DRAIN_POLL_INTERVAL_SECS="${ORCH_DRAIN_POLL_INTERVAL_SECS:-30}"
 DRAIN_UNKNOWN_GRACE_SECS="${ORCH_DRAIN_UNKNOWN_GRACE_SECS:-120}"
 DRAIN_POLL_TRACE_FILE="${ORCH_DRAIN_POLL_TRACE_FILE:-}"
 DRAIN_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_VERIFY_MAX_WAIT_SECS:-11400}"
-# The fleet lease max-age
-# (shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS, 14400) is
-# FIXED, and this default is derived to fit under it -- the one home of that
-# arithmetic. A sweep that outlasts it only reads OVERRUN; the sweep lock, not
-# the age, keeps a second sweep out. Past the ceiling a sweep can still spend,
-# at worst:
-#   - on the unit in progress when it elapses, 1080s: one that never
-#     acknowledges spends a 120s opening stale grace, its 600s busy grace and a
-#     final 120s stale re-probe, then a restart of TimeoutStopSec 90 +
-#     VERIFY_TIMEOUT 30 + VERIFY_GRACE 120 = 240s. A verifying unit is caught
-#     sooner: within one poll + one stale re-probe, 150s, before the same
-#     restart.
-#   - on each of up to 7 later units (8 orchestrator units run, measured
-#     2026-10-21), 420s: two 30s polls to see its acknowledgement, one 120s
-#     stale re-probe and the 240s restart.
-# 14400 - 1080 - 7 x 420 = 10380, rounded down to 10300.
+# The sweep-wide ceiling is derived to fit under the fleet lease max-age,
+# LEASE_MAX_AGE, read from `shared.fleet_coordination lease max-age --tier
+# orchestrator-fleet` after argument parsing (its default lives in
+# shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS) -- this is the
+# one home of that arithmetic. A sweep that outlasts the lease only reads
+# OVERRUN; the sweep lock, not the age, keeps a second sweep out. Past the
+# ceiling a sweep can still spend, at worst:
+#   - on the unit in progress when it elapses, DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS
+#     = 1080s: one that never acknowledges spends a 120s opening stale grace,
+#     its 600s busy grace and a final 120s stale re-probe, then a restart of
+#     TimeoutStopSec 90 + VERIFY_TIMEOUT 30 + VERIFY_GRACE 120 = 240s. A
+#     verifying unit is caught sooner: within one poll + one stale re-probe,
+#     150s, before the same restart.
+#   - on each later unit, DRAIN_SWEEP_LATER_UNIT_SECS = 420s: two 30s polls to
+#     see its acknowledgement, one 120s stale re-probe and the 240s restart.
+# When the knob is unset, drain_sweep_safe_ceiling computes the ceiling at
+# sweep start for the n units this sweep restarts:
+#   LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS
+#     - (n - 1) x DRAIN_SWEEP_LATER_UNIT_SECS, clamped at 0;
+# 14400 - 1080 - 7 x 420 = 10380 at 8 units.
 # Residual: a later unit that never acknowledges while merge-busy (pre-5371
 # code, a refused request, or an unwritable request) waits out its busy grace
 # instead of two polls, up to ~660s more each.
-DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS:-10300}"
+DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS=1080
+DRAIN_SWEEP_LATER_UNIT_SECS=420
+DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS:-}"
 # Every knob above that a --drain sweep reads arithmetically or passes on as a
 # count of seconds; drain_knobs_valid refuses the sweep if any is malformed.
 readonly DRAIN_WHOLE_SECONDS_KNOBS=(
@@ -702,6 +710,14 @@ _drain_validate_verdict() {
     esac
 }
 
+drain_sweep_safe_ceiling() {
+    # $1 = the number of units this sweep restarts.  Prints the sweep-wide
+    # ceiling that keeps the sweep inside LEASE_MAX_AGE; derived at the
+    # assignment of DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS.
+    local ceiling=$(( LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS - ($1 - 1) * DRAIN_SWEEP_LATER_UNIT_SECS ))
+    printf '%s\n' "$(( ceiling > 0 ? ceiling : 0 ))"
+}
+
 drain_sweep_ceiling_spent() {
     # $1 = a monotonic_secs reading.
     [[ $(( $1 - DRAIN_SWEEP_STARTED_AT )) -ge $DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS ]]
@@ -930,6 +946,14 @@ else
 fi
 
 echo "Restarting ${#ordered_units[@]} orchestrator unit(s): ${ordered_units[*]}"
+
+if [[ $DRAIN_ENABLED -eq 1 ]]; then
+    drain_sweep_safe_ceiling_secs="$(drain_sweep_safe_ceiling "${#ordered_units[@]}")"
+    if [[ -z "$DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS" ]]; then
+        DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS="$drain_sweep_safe_ceiling_secs"
+        echo "sweep-wide drain verify-wait ceiling: ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s, derived for ${#ordered_units[@]} unit(s) under the ${LEASE_MAX_AGE}s orchestrator-fleet lease"
+    fi
+fi
 
 # The sweep's first clock read, so a clock monotonic_secs refuses ends the
 # sweep before any unit is gated or restarted.
