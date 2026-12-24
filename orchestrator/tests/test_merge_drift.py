@@ -36,6 +36,7 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
     VerifyScript,
+    branch_merge_request,
     delegates_to,
     hangs_until,
     lane_scene_config,
@@ -2294,6 +2295,22 @@ async def _running_drift_lane(
         await asyncio.gather(running, return_exceptions=True)
 
 
+async def _land_without_a_drift_sample(scene: _LaneScene, task_id: str) -> None:
+    """Land *task_id* through the running lane on a config whose zero cadence samples no drift check."""
+    config = scene.config.model_copy(update={'verify_drift_check_every_n_lands': 0})
+    request = await branch_merge_request(scene.git_ops, config, task_id, filename=f'{task_id}.txt')
+    await intake.enqueue_merge_request(scene.queue, request, scene.events)
+    outcome = await wait_responsive(request.result, label=f'{task_id}: MergeOutcome')
+    assert outcome.status == 'done', outcome
+
+
+def _pin_alarms(esc_queue: EscalationQueue) -> list:
+    return esc_queue.get_by_task(WARM_BASE_PIN_FAILED_SENTINEL, status='pending', level=1)
+
+
+_PIN_FAILED = PromoteDecision(PromoteReason.PIN_FAILED, None)
+
+
 def _hosts_busy_without_a_lease(snapshot: dict) -> list[str]:
     leased = {row['host'] for row in snapshot['occupancy']['leases']}
     return [
@@ -2456,15 +2473,49 @@ class TestTheLaneOwnsTheDriftCheck:
     ) -> None:
         esc_queue = EscalationQueue(tmp_path / 'data' / 'escalations')
         async with _running_drift_lane(tmp_path, FakeVerifier(), escalation_queue=esc_queue) as scene:
-            promote = AsyncMock(return_value=PromoteDecision(PromoteReason.PIN_FAILED, None))
+            promote = AsyncMock(return_value=_PIN_FAILED)
             monkeypatch.setattr(scene.git_ops, 'promote_warm_base_if_due', promote)
             for _ in range(WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE):
                 scene.store.save(scene.owed)
                 await _finished(scene.lane.resume_drift_check(scene.config))
 
         assert promote.await_count == WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE
-        [alarm] = esc_queue.get_by_task(WARM_BASE_PIN_FAILED_SENTINEL, status='pending', level=1)
+        [alarm] = _pin_alarms(esc_queue)
         assert alarm.category == EscalationCategory.WARM_BASE_PIN_FAILED
+
+    async def test_a_failing_landing_and_a_failing_leg_count_toward_one_l1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The landing and the drift leg feed one pin streak: neither reaches the threshold alone."""
+        assert WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE == 2
+        esc_queue = EscalationQueue(tmp_path / 'data' / 'escalations')
+        async with _running_drift_lane(tmp_path, FakeVerifier(), escalation_queue=esc_queue) as scene:
+            promote = AsyncMock(return_value=_PIN_FAILED)
+            monkeypatch.setattr(scene.git_ops, 'promote_warm_base_if_due', promote)
+            await _land_without_a_drift_sample(scene, 'task-landed')
+            assert _pin_alarms(esc_queue) == []
+            await _finished(scene.lane.resume_drift_check(scene.config))
+
+        assert promote.await_count == 2
+        [alarm] = _pin_alarms(esc_queue)
+        assert alarm.category == EscalationCategory.WARM_BASE_PIN_FAILED
+
+    async def test_a_leg_that_pins_resets_the_landings_pin_streak(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        assert WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE == 2
+        esc_queue = EscalationQueue(tmp_path / 'data' / 'escalations')
+        async with _running_drift_lane(tmp_path, FakeVerifier(), escalation_queue=esc_queue) as scene:
+            promote = AsyncMock(side_effect=[
+                _PIN_FAILED, PromoteDecision(PromoteReason.WITHIN_LAG, None), _PIN_FAILED,
+            ])
+            monkeypatch.setattr(scene.git_ops, 'promote_warm_base_if_due', promote)
+            await _land_without_a_drift_sample(scene, 'task-first')
+            await _finished(scene.lane.resume_drift_check(scene.config))
+            await _land_without_a_drift_sample(scene, 'task-second')
+
+        assert promote.await_count == 3
+        assert _pin_alarms(esc_queue) == []
 
 
 # ---------------------------------------------------------------------------
