@@ -106,6 +106,8 @@ from fused_memory.server.tools import (  # noqa: E402
 from fused_memory.server.topic_cluster_store import (  # noqa: E402  # debt: task 10130
     TopicClusterStore,
 )
+from fused_memory.server.triage_controller import open_or_baseline  # noqa: E402  # debt: task 10130
+from fused_memory.server.triage_writer import build_triage_writer  # noqa: E402  # debt: task 10130
 from fused_memory.server.unknown_argument_guard import (  # noqa: E402  # debt: task 10130
     install_unknown_argument_guard,
 )
@@ -1051,6 +1053,9 @@ async def run_server():
             config.write_journal, config.server, journal=write_journal,
         ),
         triage_observer=triage_controller.observer if triage_controller else None,
+        triage_writer=build_triage_writer(
+            triage_controller, memory_service, config.triage_rollout,
+        ) if triage_controller else None,
     )
 
     # The ToolManager.call_tool wrappers, in the ONE order that works. The
@@ -1418,8 +1423,6 @@ async def start_triage_controller(
     logged, escalated once to *operator_root*, and answered with None, so the
     server keeps serving.
     """
-    from fused_memory.server.triage_controller import open_or_baseline
-
     return await open_or_baseline(
         config, data_dir=resolve_data_dir(config), memory_service=memory_service, journal=journal,
         operator_root=operator_root,

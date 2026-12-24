@@ -313,6 +313,7 @@ from fused_memory.server.topic_ordinal import (
 )
 from fused_memory.server.triage_candidate import CallerControl
 from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
+from fused_memory.server.triage_writer import LiveRequest, TriageWriter
 from fused_memory.server.write_triage import (
     CANONICAL_ID_KEY,
     FAIL_OPEN_ESCALATION_ID_KEY,
@@ -1493,11 +1494,14 @@ def create_mcp_server(
     add_memory_replay: AddMemoryReplay | None = None,
     triage_observer: TriageObserver | None = None,
     related_notes: RelatedNotes | None = None,
+    triage_writer: TriageWriter | None = None,
 ) -> FastMCP:
     """Create and configure the FastMCP server with all tools.
 
     ``triage_observer`` (write-triage shadow, task 14596) is handed each fresh,
     triaged add_memory write; ``None`` leaves the write path exactly as it was.
+    ``triage_writer`` (``server/triage_writer.py``, task 14602) may file an
+    authorized live veto standalone; ``None`` leaves every filing as it was.
     ``related_notes`` (``server/related_notes.py``, task 14597) decorates the
     search, get_memory_by_id and get_memories_by_metadata replies; ``None``
     leaves every reply exactly as it was.
@@ -4367,6 +4371,12 @@ def create_mcp_server(
         # of what this fresh write was decided on; the observer's id becomes
         # the write's journal id, shared by an attach and its fallback, so the
         # trial settles from the journal. Changes no ack.
+        caller_controls = _caller_controls(
+            allow_near_duplicate=allow_near_duplicate,
+            owns_attach_keys=caller_owns_attach_keys,
+            declares_supersession=caller_declares_supersession,
+            completion_record=caller_is_completion_record,
+        )
         write_op_id = None
         if triage_observer is not None and triage_decision is not None and judge_meter is not None:
             write_op_id = _offer_to_shadow(
@@ -4378,14 +4388,24 @@ def create_mcp_server(
                 category=category or '',
                 content=content,
                 decision=triage_decision,
-                caller_controls=_caller_controls(
-                    allow_near_duplicate=allow_near_duplicate,
-                    owns_attach_keys=caller_owns_attach_keys,
-                    declares_supersession=caller_declares_supersession,
-                    completion_record=caller_is_completion_record,
-                ),
+                caller_controls=caller_controls,
                 judge_meter=judge_meter,
             )
+        # The live writer (task 14602): asked before the metadata is built, and
+        # only an authorized veto comes back; every other write files as before.
+        override = None
+        if triage_writer is not None and triage_decision is not None:
+            override = await triage_writer.propose(LiveRequest(
+                project_id=project_id,
+                write_key=write_key,
+                write_op_id=write_op_id,
+                category=category or '',
+                content=content,
+                decision=triage_decision,
+                caller_controls=caller_controls,
+                dual_write=dual_write,
+                previews_readable=related_notes is not None,
+            ))
         write_meta = cleaned_meta
         if attached_to is not None:
             # Every key written here is an ATTACH_OWNED_KEY (the triage-contest
@@ -4429,70 +4449,72 @@ def create_mcp_server(
                 write_meta[CONTESTED_METADATA_KEY] = True
                 # Read by link-heal's H1 row 2: a contest triage made is healable.
                 write_meta[TRIAGE_CONTESTED_METADATA_KEY] = True
-        try:
-            result = await memory_service.add_memory(
+        # Bound once: the override, the baseline and C1's fallback differ only
+        # in their metadata. A direct call, not a functools.partial, so the
+        # write-site census (tests/test_memory_write_census.py) still sees it.
+        async def write(*, metadata: dict[str, Any] | None, **override: Any) -> Any:
+            return await memory_service.add_memory(
+                metadata=metadata,
                 content=content,
                 category=category,
                 project_id=project_id,
                 agent_id=agent_id,
                 session_id=session_id,
-                metadata=write_meta,
                 dual_write=dual_write,
                 causation_id=causation_id,
                 _source=source,
-                # Forwarded VERBATIM, unparsed: `entities_gate` above has
-                # already proved this list parses (a malformed one cannot reach
-                # here), and `MemoryService` is the single site that resolves
-                # and encodes it. Parsing twice would fork what `declared` means
-                # between this boundary and the producer.
-                declared_referents=entities,
-                write_op_id=write_op_id,
-                **claim_kwargs,
-            )
-        except Exception:
-            if attached_to is None:
-                # Not an attach — this is the ordinary write failing, exactly
-                # as it would without triage. Surface it through
-                # @mcp_tool_errors() unchanged; swallowing it here would
-                # invent a success the caller never got.
-                raise
-            # C1's sharpest case: the REDIRECT failed, so the WRITE must not.
-            # Without this fallback triage would convert a write that
-            # succeeded before this leaf into a hard failure — content loss
-            # caused by the mechanism built to prevent it. Retried standalone
-            # with the SAME full content and the caller's own metadata, i.e.
-            # the exact pre-triage outcome. The failed parent link is dropped:
-            # re-sending it would just fail the same way.
-            logger.exception(
-                'write_triage: attaching to canonical=%r failed; falling back to '
-                'a standalone store of the same content (contract C1: never '
-                'lose content, never block a write)',
-                attached_to,
-            )
-            _triage_fail_open_counter.record(project=project_id)
-            fail_open_stage = FailOpenStage.ATTACH_WRITE
-            attached_to = None
-            result = await memory_service.add_memory(
-                content=content,
-                category=category,
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                metadata=cleaned_meta,
-                dual_write=dual_write,
-                causation_id=causation_id,
-                _source=source,
-                # KEPT, unlike the failed parent link this fallback deliberately
-                # drops — and for the same reason it keeps the full content: the
-                # retry is meant to reproduce the exact pre-triage outcome. A
-                # silently downgraded referent source is content loss in the
-                # telemetry dimension: the write would land stamped `derived`
+                # Forwarded VERBATIM, unparsed: `entities_gate` above has already
+                # proved this list parses (a malformed one cannot reach here), and
+                # `MemoryService` is the single site that resolves and encodes it.
+                # Parsing twice would fork what `declared` means between this
+                # boundary and the producer. C1's fallback KEEPS it, unlike the
+                # failed parent link it deliberately drops, for the same reason it
+                # keeps the full content: the retry reproduces the exact pre-triage
+                # outcome. A silently downgraded referent source is content loss in
+                # the telemetry dimension: the write would land stamped `derived`
                 # while the agent believes it declared, and nothing would say so.
                 declared_referents=entities,
                 write_op_id=write_op_id,
-                # Kept for the same reason: the pre-triage write carried the tag.
+                # Kept on every path for the same reason: the pre-triage write
+                # carried the tag.
                 **claim_kwargs,
+                # The override's related_note and intent gate, on its path only.
+                **override,
             )
+
+        result = None
+        if override is not None and triage_writer is not None:
+            result = await triage_writer.finalize_triage(override, functools.partial(write, metadata=cleaned_meta))
+        if result is not None:
+            # The authorized veto landed standalone: no attach to report.
+            attached_to = None
+        else:
+            try:
+                result = await write(metadata=write_meta)
+            except Exception:
+                if attached_to is None:
+                    # Not an attach — this is the ordinary write failing, exactly
+                    # as it would without triage. Surface it through
+                    # @mcp_tool_errors() unchanged; swallowing it here would
+                    # invent a success the caller never got.
+                    raise
+                # C1's sharpest case: the REDIRECT failed, so the WRITE must not.
+                # Without this fallback triage would convert a write that
+                # succeeded before this leaf into a hard failure — content loss
+                # caused by the mechanism built to prevent it. Retried standalone
+                # with the SAME full content and the caller's own metadata, i.e.
+                # the exact pre-triage outcome. The failed parent link is dropped:
+                # re-sending it would just fail the same way.
+                logger.exception(
+                    'write_triage: attaching to canonical=%r failed; falling back to '
+                    'a standalone store of the same content (contract C1: never '
+                    'lose content, never block a write)',
+                    attached_to,
+                )
+                _triage_fail_open_counter.record(project=project_id)
+                fail_open_stage = FailOpenStage.ATTACH_WRITE
+                attached_to = None
+                result = await write(metadata=cleaned_meta)
         if attached_to is not None and not attach_write_durable(result):
             # A RAISE IS ONLY HALF THE FAILURE SURFACE — and the smaller half,
             # the same asymmetry `triage_write` handles for retrieval.

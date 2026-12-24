@@ -41,7 +41,9 @@ the lifecycle and the authority:
   ``heartbeat_expiry_seconds`` and a project inside the epoch's frozen scope.
   The arm is ``server/triage_evaluation.py::arm_of``, the one arm rule.
   ``confirm`` re-reads the durable epoch row and the independent stop flag
-  just before the write commits its intent.
+  just before the write commits its intent, and ``report_overrun`` latches
+  INLINE_OVERRUN and stops the epoch when a live decision overran its
+  deadline (``server/triage_writer.py``).
 
 Status is ``maintenance/triage_rollout_status.py::read_status``, the reading
 the CLI and the watchdog share. Operations: ``OPERATIONS.md`` §"Write-triage
@@ -579,6 +581,23 @@ class TriageController:
         if (epoch.epoch_id, epoch.version) != (grant.epoch_id, grant.version):
             return OverrideRefusal.STALE_GRANT
         return grant
+
+    async def report_overrun(self, grant: OverrideGrant) -> None:
+        """Latch INLINE_OVERRUN for *grant*'s epoch and stop it: an inline overrun stops any live phase (PRD §6).
+
+        Never raises: a store that cannot answer is logged, and the latched
+        fault (or the next tick's) still disables overrides.
+        """
+        try:
+            epoch = await self.store.current_epoch()
+        except TriageStoreUnavailable:
+            epoch = self._known_epoch
+        if epoch is None or epoch.epoch_id != grant.epoch_id:
+            return
+        try:
+            await self._fault_stop(epoch, ControlFault.INLINE_OVERRUN, self._clock())
+        except Exception as exc:  # the write that overran must still finish on its baseline
+            logger.warning('triage controller: inline overrun not latched (%s)', self._count_error(exc))
 
     # -- reading ---------------------------------------------------------------
 
