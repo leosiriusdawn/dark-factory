@@ -253,9 +253,8 @@ def test_df_pytest_isolation_imports_only_stdlib_pytest_and_shared_leaves() -> N
     BEHAVIOURAL, not textual.  This deliberately imports the module in a clean
     interpreter and inspects ``sys.modules`` rather than scanning the source
     for forbidden substrings.  The substring form was tried and removed: it let
-    ``from orchestrator.fleet_heartbeat import write_heartbeat`` — the single
-    most likely real regression, and the exact line the comments here forbid —
-    through untouched, while false-positiving on PROSE (the comment at the
+    an import from ``orchestrator.fleet_heartbeat`` (the line the comments here
+    forbid) through untouched, while false-positiving on PROSE (the comment at the
     FLEET_DIR literal reads "not an import of drain_check…" and passed only by
     the accident of the word "of").  Asking sys.modules catches every spelling,
     cannot be broken by rewording a comment, and cannot confuse a docstring

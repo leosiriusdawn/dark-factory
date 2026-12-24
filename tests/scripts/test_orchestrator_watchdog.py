@@ -35,6 +35,7 @@ from shared.fleet_coordination import (
     Tier,
     resolve,
 )
+from shared.project_layout import CheckoutRootError
 from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 from shared.testing_script_virtual_clock import install_virtual_clock
 
@@ -4488,18 +4489,47 @@ def test_report_includes_merge_idle_and_would_defer_columns(
         )
 
 
-def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
+def _fleet_dir_unresolvable(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _no_checkout() -> pathlib.Path:
+        raise CheckoutRootError("simulated: no main checkout to resolve the fleet dir under")
+
+    monkeypatch.delenv(fleet_coordination.HEARTBEAT_DIR.env_var, raising=False)
+    monkeypatch.setattr(fleet_coordination, "fleet_home", _no_checkout)
+
+
+def _drain_check_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    import drain_check
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated: drain_check.heartbeat_path failed")
+
+    monkeypatch.setattr(drain_check, "heartbeat_path", _boom)
+
+
+@pytest.mark.parametrize(
+    "arm_failure",
+    [_fleet_dir_unresolvable, _drain_check_raises],
+    ids=["fleet-dir-unresolvable", "drain-check-raises"],
+)
+def test_report_merge_idle_degrades_to_unknown_when_the_heartbeat_lookup_raises(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
+    arm_failure: Callable[[pytest.MonkeyPatch], None],
 ) -> None:
     """_classify_unit_heartbeat's fail-soft branch (scripts/orchestrator-
-    watchdog.py): when the lazy drain_check reuse path raises for any reason
-    (here, drain_check.heartbeat_path() itself blowing up), report() must
-    still complete rather than crash, render MERGE-IDLE='unknown' with
-    WOULD-DEFER='no' for the affected row (never silently drop the row,
-    never guess a verdict), and log a WARNING naming the swallowed
-    exception -- honoring the loud-over-silent-degradation norm.
+    watchdog.py): when locating or reading the unit's heartbeat raises for any
+    reason, report() must still complete rather than crash, render
+    MERGE-IDLE='unknown' with WOULD-DEFER='no' for the affected row (never
+    silently drop the row, never guess a verdict), and log a WARNING naming
+    the swallowed exception -- honoring the loud-over-silent-degradation norm.
+
+    Two failure points, one per case. fleet-dir-unresolvable is the real way
+    resolving C1's HEARTBEAT_DIR fails: no ORCH_FLEET_DIR and no main checkout
+    for shared.fleet_coordination.fleet_home to find. It would go red if a
+    refactor moved that resolution out of the try, e.g. to resolve once per
+    report() run. drain-check-raises fails inside the lazily imported
+    drain_check instead.
 
     Regression lock for the except-block in _classify_unit_heartbeat, which
     the four real-heartbeat-file cases above (idle/busy/stale/absent) never
@@ -4507,7 +4537,6 @@ def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
     that dropped the WARNING, would otherwise pass CI.
     """
     wdog = _load_watchdog()
-    import drain_check
 
     commit_epoch = 1_800_000_000
     now = 2_000_000_000.0
@@ -4530,11 +4559,7 @@ def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
-
-    def _boom(*_args, **_kwargs):
-        raise OSError("simulated: fleet dir unreadable")
-
-    monkeypatch.setattr(drain_check, "heartbeat_path", _boom)
+    arm_failure(monkeypatch)
 
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", lambda msg: logged.append(msg))
@@ -4547,7 +4572,7 @@ def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
     tokens = line.split()
     _verdict_tok, _deploy_age_tok, merge_tok, defer_tok = tokens[-4:]
     assert merge_tok == "unknown", (
-        f"expected MERGE-IDLE='unknown' when drain_check raises, got {merge_tok!r} "
+        f"expected MERGE-IDLE='unknown' when the heartbeat lookup raises, got {merge_tok!r} "
         f"in line {line!r}"
     )
     assert defer_tok == "no", (

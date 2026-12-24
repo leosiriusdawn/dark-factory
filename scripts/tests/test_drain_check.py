@@ -330,6 +330,8 @@ def test_cli_with_an_explicit_fleet_dir_never_resolves_the_default(
 
     monkeypatch.delenv("ORCH_FLEET_DIR", raising=False)
     monkeypatch.setattr(fleet_coordination, "fleet_home", _refuse)
+    with pytest.raises(RuntimeError, match="the default fleet dir was resolved"):
+        fleet_coordination.resolve(fleet_coordination.HEARTBEAT_DIR)
     _write_raw_heartbeat(tmp_path, UNIT, merge_idle=False, ts_epoch=NOW)
 
     rc = drain_check.main([
