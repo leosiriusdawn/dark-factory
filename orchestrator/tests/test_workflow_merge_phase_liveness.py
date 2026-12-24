@@ -437,10 +437,10 @@ class TestClearHelper:
             metadata={'merge_phase_liveness': dict(_STAMP)},
             update_task_raises=True,
         )
-        # (c) must not propagate the update_task failure, and still clears
-        # in-memory.
+        # (c) must not propagate the update_task failure; memory follows only a
+        # landed clear, so the stamp stays in memory for a later clear to retry.
         await f.wf._clear_merge_phase_entered()
-        assert 'merge_phase_liveness' not in f.wf.task['metadata']
+        assert f.wf.task['metadata']['merge_phase_liveness'] == dict(_STAMP)
 
     @pytest.mark.asyncio
     async def test_clear_is_noop_when_no_stamp_present(self):

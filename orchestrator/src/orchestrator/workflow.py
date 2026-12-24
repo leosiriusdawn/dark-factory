@@ -9061,10 +9061,10 @@ class TaskWorkflow:
         Two failure-visibility rules make that "the stamp simply survives" claim
         true of EVERY arm, not just the refresh one (amendment):
 
-        * ``scheduler.update_task`` does not raise on an MCP-level failure — it
-          logs and returns ``False``.  So the boolean is checked: an unlanded
-          write logs the same warning as an exception instead of falling through
-          to a success log an operator would read as proof the stamp is gone.
+        * ``scheduler.update_task`` raises ``MetadataWriteFailed`` on a refused
+          or unlanded write, so it lands in the same warning as any other
+          persist failure instead of falling through to a success an operator
+          would read as proof the stamp is gone.
         * ``self.task['metadata']`` is only overwritten AFTER a confirmed
           persist.  Clearing it first would desynchronise memory from the backend
           on a failed write, and the merge-success clear in
@@ -9101,7 +9101,7 @@ class TaskWorkflow:
                 require_fresh=True,
             )
             fresh.pop(MERGE_RETRY_PENDING_KEY, None)
-            ok = await self.scheduler.update_task(
+            await self.scheduler.update_task(
                 self.task_id, metadata=fresh,
                 metadata_mode='replace',
             )
@@ -9112,18 +9112,6 @@ class TaskWorkflow:
                 'retries the clear, and the resume conflict probe and the harness '
                 'restart clear are independent remedies: %s',
                 self.task_id, exc,
-            )
-            return
-        if not ok:
-            # update_task swallows MCP-level failures and returns False, so
-            # without this branch a rejected write is indistinguishable from a
-            # landed one and the stamp's survival goes unlogged.
-            logger.warning(
-                'Task %s: could not clear merge_retry_pending (scheduler.update_task '
-                'reported failure) — leaving the stamp in place; a later dispatch '
-                'retries the clear, and the resume conflict probe and the harness '
-                'restart clear are independent remedies',
-                self.task_id,
             )
             return
         # Backend confirmed: mirror the delete in memory. Doing this only after a
@@ -9265,7 +9253,6 @@ class TaskWorkflow:
             return
         fresh = {**metadata, **backend}
         fresh.pop('merge_phase_liveness', None)
-        self.task['metadata'] = fresh
         try:
             await self.scheduler.update_task(
                 self.task_id,
@@ -9274,9 +9261,12 @@ class TaskWorkflow:
             )
         except Exception as exc:  # best-effort, never fatal
             logger.warning(
-                'Task %s: failed to persist merge_phase_liveness clear: %s',
+                'Task %s: failed to persist merge_phase_liveness clear, leaving the '
+                'stamp in memory: %s',
                 self.task_id, exc,
             )
+            return
+        self.task['metadata'] = fresh
 
     def _merge_outcome_signature(self) -> str:
         """Return a 16-hex-char signature for the current merge-block fingerprint.
