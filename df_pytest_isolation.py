@@ -60,8 +60,9 @@ generally, by registering its IN-FLIGHT LEASE
 (``data/orchestrator/fleet_redeploy_lease.json``, env ``ORCH_FLEET_LEASE``) in
 the same table.  It gets the REDIRECT half of this defence and deliberately not
 the change-detection half — ``REDIRECT_ONLY_RELPATHS`` implements that split and
-the comment at ``FLEET_LEASE_RELPATH`` states why, once.  Do not restate it
-here.
+the comment above it states why, once.  Do not restate it here.  The three
+watchdog supervision state files (``shared.fleet_coordination.SUPERVISION_STATE``)
+get the same redirect-only treatment.
 
 Task 5299 closed an asymmetry the guard's own message used to invite: the
 GUARD above is autoused into all nine conftests that import this module, but
@@ -78,8 +79,9 @@ first — the shape that produced the gap in the first place.
 Unlike the ceiling, this one guards TWO roots when it runs inside a task
 worktree: that worktree AND the main checkout enclosing it.  The bash script
 derives its clock path from its own location (so a worktree run hits the
-worktree), but ``scripts/orchestrator-watchdog.py`` HARDCODES ``REPO_DIR``, so
-its fused-memory clock and the fleet script it spawns land in the main checkout
+worktree), but ``scripts/orchestrator-watchdog.py`` resolves its clocks through
+``shared.fleet_coordination.fleet_home()``, the main checkout, so its
+fused-memory clock and the fleet script it spawns land in the main checkout
 whichever worktree invoked them.  One root would have left the second protected
 path watched-but-unwritable-to, i.e. green and useless.
 
@@ -151,7 +153,7 @@ FOURTH DEFENCE — a test run can never reach the LIVE fleet directory.
 
 Task 3799.  ``ORCH_FLEET_DIR`` was unset for the whole suite, so
 ``scripts/restart-all-orchestrators.sh``'s ``FLEET_DIR`` default and
-``drain_check.DEFAULT_FLEET_DIR``
+``drain_check.resolve_fleet_dir()``
 both fell through to their machine-global default,
 ``/home/leo/src/dark-factory/data/fleet``.  That is a CROSS-PROJECT rendezvous
 directory — measured 2026-08-07 and re-measured 2026-08-09 holding live
@@ -309,18 +311,20 @@ leaves a tree such as ``AsyncMock/`` or ``MagicMock/`` in the CWD, the shape
 enforces; tasks 3223 and 4592 committed such trees from the orchestrator and
 fused-memory suites.
 
-Import constraint: STDLIB + PYTEST ONLY.  Every subproject conftest imports this
-module, so it must import cleanly inside every member venv — escalation's lacks
-aiosqlite and stubs ``shared`` in ``sys.modules``, so nothing under ``shared/src``
-may be depended on here.  That is why the protected clock paths below are
-LITERALS rather than an import of
-``orchestrator.service_restart.FLEET_DEPLOY_CLOCK_RELPATH``, exactly as the
-stdlib watchdog and the bash script duplicate it; all four mirrors are pinned
-together by
-``tests/scripts/test_orchestrator_watchdog.py::test_fleet_deploy_clock_path_matches_across_tiers``.
+Import constraint: the stdlib, pytest and the stdlib shared leaves.  Every
+subproject conftest imports this module, so it must import cleanly inside every
+member venv.  Every member venv installs dark-factory-shared, whose
+``__init__`` is a lazy PEP 562 package, so a stdlib leaf such as
+``shared.fleet_coordination`` (the home of the fleet paths below) imports
+anywhere.  escalation/tests/conftest.py imports this module BEFORE it installs
+its ``shared`` stub, so the leaf loads through the real package there and the
+stub stands down.  Any third-party import a leaf grew would still break
+collection, which
+``tests/scripts/test_fleet_dir_isolation.py::test_df_pytest_isolation_stays_stdlib_and_pytest_only``
+catches.
 
-The one first-party import is ``df_test_environment``, a root sibling under the
-same constraint that every conftest already imports.
+The other first-party import is ``df_test_environment``, a root sibling under
+the same constraint that every conftest already imports.
 """
 
 from __future__ import annotations
@@ -344,6 +348,7 @@ from pathlib import Path
 from typing import Any, NamedTuple, assert_never
 
 import pytest
+from shared.fleet_coordination import FLEET_DEPLOY_CLOCK, HEARTBEAT_DIR, PROTECTED_FILES, resolve
 
 from df_test_environment import masked_git_config
 
@@ -538,58 +543,14 @@ def _df_git_ceiling_at_basetemp(tmp_path_factory: pytest.TempPathFactory):
 # spawned process resolving its target from the environment) that produced the
 # fleet-clock bug.
 #
-# LITERALS, not imports: see the module docstring's import constraint. All four
-# mirrors of these paths are pinned together by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_deploy_clock_path_matches_across_tiers.
+# The files, their relpaths and their env vars come from
+# shared/src/shared/fleet_coordination.py::PROTECTED_FILES, in the order
+# deploy_clock_violation_reason reports offenders in. Position carries no
+# identity: a reader — and the fleet-clock fixture at the bottom of this section
+# — identifies a clock by its FleetFile (FLEET_DEPLOY_CLOCK), so a future
+# reorder for message-reading reasons cannot silently repoint anything that
+# meant "the fleet clock, not the fused-memory one".
 #
-# Each clock is NAMED as well as tabulated, so a reader — and the fleet-clock
-# fixture at the bottom of this section — can identify one by MEANING rather
-# than by its position in the table. Position carries no identity here: the
-# ordering below is the order deploy_clock_violation_reason reports offenders
-# in, and a future reorder for message-reading reasons must not silently
-# repoint anything that meant "the fleet clock, not the fused-memory one".
-FLEET_DEPLOY_CLOCK_RELPATH = 'data/orchestrator/last_redeploy_orchestrator.json'
-FM_DEPLOY_CLOCK_RELPATH = 'data/fused-memory/last_redeploy_fused_memory.json'
-
-# NOT a clock — task 4755's IN-FLIGHT LEASE, written by
-# scripts/restart-all-orchestrators.sh while a fleet sweep is running and
-# removed on every catchable exit path. It gets the REDIRECT half of this
-# section's defence and deliberately NOT the change-detection half; the split
-# is stated here once, and REDIRECT_ONLY_RELPATHS below is what implements it.
-#
-# REDIRECT: yes, and it is what a lease actually needs. Its exposure is a TEST
-# spawning the producer without $ORCH_FLEET_LEASE set, and a lease is exposed
-# in BOTH directions where a clock is exposed in one — one left behind
-# SUPPRESSES real redeploys until the max-age bound expires, and a
-# lease_release run against the live path DELETES a genuine in-flight sweep's
-# lease. Pointing the var at a tmp file removes that at the source. Registered
-# in the table below rather than given a parallel fixture precisely because
-# that table exists to make two structures naming different files (or
-# different vars) for the same thing unrepresentable (heuristic 11, SPOT).
-#
-# CHANGE DETECTION: no, and it CANNOT work for a lease, for two independent
-# reasons. (i) deploy_clock_guard_roots deliberately watches the MAIN checkout
-# as well as this one, and a real sweep creates, per-unit rewrites and removes
-# the live lease there for its whole duration — so a real sweep IS a benign
-# external write, which is the only reason that root is watched at all, and a
-# verify run straddling either end of one would fail an innocent branch
-# (REWRITTEN / DELETED / CREATED). That is the false-positive class task 4823
-# closed, with a far wider window than a clock, which moves once and
-# instantaneously. (ii) Unlike a clock, no provenance in the body could rescue
-# it: the DELETED case has after=None and leaves nothing to attribute.
-#
-# ACCEPTED RESIDUAL, named rather than left to be discovered: a spawner that
-# HARDCODES the lease path instead of reading $ORCH_FLEET_LEASE is no longer
-# detected. Nothing in the repo does that, and what keeps it true is the
-# four-way drift pin plus the per-test monkeypatch.setenv('ORCH_FLEET_LEASE',
-# ...) discipline the existing lease tests follow.
-#
-# Its four mirrors are pinned by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_lease_path_matches_across_tiers,
-# and the behaviour above by
-# tests/scripts/test_deploy_clock_isolation.py::TestALeaseOnlyChangeIsNeverReported.
-FLEET_LEASE_RELPATH = 'data/orchestrator/fleet_redeploy_lease.json'
-
 # The env var a forgetful spawner needed to set to avoid stamping each protected
 # relpath — and, since task 5299, the SINGLE table everything else in this
 # section derives from: the watched-relpath tuple below, the failure message
@@ -597,18 +558,51 @@ FLEET_LEASE_RELPATH = 'data/orchestrator/fleet_redeploy_lease.json'
 # two of them can name a different var — or a different SET of files — for the
 # same clock. Task 5299 folded a second table doing this by hand with an
 # `if 'fused-memory' in relpath` check into this one.
-PROTECTED_DEPLOY_CLOCK_ENV_VARS: dict[str, str] = {
-    FLEET_DEPLOY_CLOCK_RELPATH: 'ORCH_FLEET_DEPLOY_CLOCK',
-    FM_DEPLOY_CLOCK_RELPATH: 'FM_DEPLOY_CLOCK',
-    FLEET_LEASE_RELPATH: 'ORCH_FLEET_LEASE',
-}
+PROTECTED_DEPLOY_CLOCK_ENV_VARS: dict[str, str] = {f.relpath: f.env_var for f in PROTECTED_FILES}
 
 # Which entries of the table above get the REDIRECT half of the defence only,
-# and not change detection. A NAMED, structured statement of that split rather
-# than an `if 'lease' in relpath` string test (heuristic 12) and rather than a
-# second literal list of files (which is exactly what task 5299 folded away).
-# The reasoning for the one member is at FLEET_LEASE_RELPATH above.
-REDIRECT_ONLY_RELPATHS: frozenset[str] = frozenset({FLEET_LEASE_RELPATH})
+# and not change detection: every FleetFile marked redirect_only. Today those
+# are NOT clocks — task 4755's IN-FLIGHT LEASE, written by
+# scripts/restart-all-orchestrators.sh while a fleet sweep is running and
+# removed on every catchable exit path, and the three watchdog supervision
+# state files (SUPERVISION_STATE), rewritten by their watchdogs' ticks. A NAMED,
+# structured statement of the split rather than an `if 'lease' in relpath`
+# string test (heuristic 12), and derived rather than a second literal list.
+#
+# REDIRECT: yes, and it is what such a file actually needs. Its exposure is a
+# TEST spawning the producer without the env var set. A lease is exposed in
+# BOTH directions where a clock is exposed in one — one left behind SUPPRESSES
+# real redeploys until the max-age bound expires, and a lease_release run
+# against the live path DELETES a genuine in-flight sweep's lease — and a state
+# file a test rewrote would mislead the live watchdog's next tick. Pointing the
+# var at a tmp file removes that at the source. Registered in the table above
+# rather than given a parallel fixture precisely because that table exists to
+# make two structures naming different files (or different vars) for the same
+# thing unrepresentable (heuristic 11, SPOT).
+#
+# CHANGE DETECTION: no, and it CANNOT work for these files, for two independent
+# reasons. (i) deploy_clock_guard_roots deliberately watches the MAIN checkout
+# as well as this one, and the live producers write these files there all the
+# time — a real sweep creates, per-unit rewrites and removes the live lease for
+# its whole duration, and a watchdog rewrites its state file every tick — so a
+# real write IS a benign external write, which is the only reason that root is
+# watched at all, and a verify run straddling one would fail an innocent branch
+# (REWRITTEN / DELETED / CREATED). That is the false-positive class task 4823
+# closed, with a far wider window than a clock, which moves once and
+# instantaneously. (ii) Unlike a clock, no provenance in the body could rescue
+# it: the DELETED case has after=None and leaves nothing to attribute.
+#
+# ACCEPTED RESIDUAL, named rather than left to be discovered: a spawner that
+# HARDCODES one of these paths instead of reading its env var is no longer
+# detected. Nothing in the repo does that; what keeps it true is that every
+# reader resolves them through shared.fleet_coordination.resolve(), plus the
+# per-test monkeypatch.setenv('ORCH_FLEET_LEASE', ...) discipline the existing
+# lease tests follow. The behaviour above is pinned by
+# tests/scripts/test_deploy_clock_isolation.py::TestALeaseOnlyChangeIsNeverReported
+# and ::TestTheProtectedTableIsFleetCoordinations.
+REDIRECT_ONLY_RELPATHS: frozenset[str] = frozenset(
+    f.relpath for f in PROTECTED_FILES if f.redirect_only
+)
 
 # DERIVED, not a second literal list (heuristic 11, SPOT): a protected clock the
 # guard watches but the table above omits would have made the message path raise
@@ -639,11 +633,11 @@ def deploy_clock_guard_roots(
 
     PLUS, when that checkout is a task worktree (``…/.worktrees/<id>``), the MAIN
     checkout enclosing it.  That second root is not belt-and-braces: the OTHER
-    protected clock is written against a HARDCODED path.
-    ``scripts/orchestrator-watchdog.py`` fixes ``REPO_DIR =
-    "/home/leo/src/dark-factory"``, so its ``FM_DEPLOY_CLOCK_PATH`` default — and
-    the fleet restart script it spawns — resolve into the main checkout no matter
-    which worktree the suite runs from.  A guard rooted only at the worktree would
+    protected clock is written against the MAIN checkout's path.
+    ``scripts/orchestrator-watchdog.py`` resolves its clocks through
+    ``shared.fleet_coordination.fleet_home()``, the main checkout, so its
+    ``FM_DEPLOY_CLOCK_PATH`` default — and the fleet restart script it spawns —
+    resolve into the main checkout no matter which worktree the suite runs from.  A guard rooted only at the worktree would
     watch a path nothing writes and report all-clear while the REAL production
     clock was being falsified, which is the same "green and useless" failure the
     relpath drift pin exists to prevent.
@@ -1236,7 +1230,8 @@ def _df_deploy_clocks_unwritten(
     precisely the ``REPO_DIR`` that ``scripts/restart-all-orchestrators.sh``
     computes for its ``CLOCK_FILE`` default.  Under a worktree the enclosing MAIN
     checkout is guarded too, because ``scripts/orchestrator-watchdog.py``
-    hardcodes its ``REPO_DIR`` and so writes there regardless of which worktree
+    resolves its clocks through ``shared.fleet_coordination.fleet_home()`` and so
+    writes there regardless of which worktree
     spawned it.  So the guard watches exactly the files a forgetful spawner would
     hit, in every checkout it could hit them in.
 
@@ -1376,12 +1371,12 @@ def _df_fleet_deploy_clock_redirect(_df_deploy_clocks_unwritten) -> Path:
     ``scripts/tests`` is no longer the only rootdir that mitigates what the
     guard above catches everywhere.
 
-    Identifies its clock by :data:`FLEET_DEPLOY_CLOCK_RELPATH`, never by
+    Identifies its clock by ``shared.fleet_coordination.FLEET_DEPLOY_CLOCK``, never by
     position in :data:`PROTECTED_DEPLOY_CLOCK_RELPATHS`: that tuple's order is
     the guard message's reporting order, so a reorder made for readability
     must not silently repoint this fixture at the fused-memory clock.
     """
-    return Path(os.environ[PROTECTED_DEPLOY_CLOCK_ENV_VARS[FLEET_DEPLOY_CLOCK_RELPATH]])
+    return Path(os.environ[FLEET_DEPLOY_CLOCK.env_var])
 
 
 # ---------------------------------------------------------------------------
@@ -2443,8 +2438,8 @@ def arm_private_tempdir(config: pytest.Config) -> None:
 # The one prefix that makes a unit name a FIXTURE name.
 #
 # WHY A POSITIVE ALLOWLIST-BY-SHAPE, and not a denylist of the real installed
-# unit names. A denylist needs its own drift pin against the installed fleet (or
-# against the watchdog's WATCHED table) and goes stale SILENTLY the day an
+# unit names. A denylist needs its own drift pin against the installed fleet
+# and goes stale SILENTLY the day an
 # eighth project's orchestrator is added — at which point the guard reports
 # all-clear on the newest and least-reviewed real unit. Nothing a future real
 # project can be named will start with `orchestrator-fake`, so the allowlist
@@ -2545,7 +2540,8 @@ def assert_synthetic_units(units: Iterable[str], *, where: str) -> None:
         "`orchestrator-*.service` glob the script enumerates with, and names no "
         'installed unit — so the worst case above becomes a no-op.\n'
         'If this name is a CONTRACT PIN rather than a fixture (asserting against '
-        'real production configuration, as the watchdog WATCHED-table tests do), '
+        'real production configuration, as the watchdog\'s contract pins against '
+        'the installed fleet do), '
         'it does not belong at a PATH-shimming seam: assert it in-process against '
         'a monkeypatched subprocess.run instead.',
         pytrace=False,
@@ -2563,19 +2559,13 @@ _FLEET_DIR_ENV = 'ORCH_FLEET_DIR'
 # A MACHINE-GLOBAL, CROSS-PROJECT RENDEZVOUS DIRECTORY, not a dark-factory
 # artifact. Measured 2026-08-07 and re-measured 2026-08-09: it holds live
 # heartbeats for SEVEN different projects' orchestrators. It lives under
-# dark-factory/data/ only because dark-factory is the fleet HOST. That is why
-# the bash script's default is absolute while the deploy clock six lines below
-# it is $REPO_DIR-relative — an asymmetry that looks like an oversight and is
-# not, so scripts/restart-all-orchestrators.sh carries the rationale inline and
-# tests/scripts/test_orchestrator_watchdog.py::
-# test_fleet_dir_default_matches_across_tiers pins all four mirrors together.
+# dark-factory/data/ only because dark-factory is the fleet HOST, which is why
+# C1 resolves it under the main checkout and never a worktree's own copy.
 #
-# A LITERAL, not an import of drain_check.DEFAULT_FLEET_DIR or
-# orchestrator.fleet_heartbeat.DEFAULT_FLEET_DIR: see the module docstring's
-# import constraint (STDLIB + PYTEST ONLY — escalation's venv stubs `shared`),
-# exactly as PROTECTED_DEPLOY_CLOCK_RELPATHS above is a literal for the same
-# reason. The cross-tier pin is what keeps the four copies honest.
-LIVE_FLEET_DIR = Path('/home/leo/src/dark-factory/data/fleet')
+# Resolved with an EMPTY environ, so it always names the live directory however
+# this session has redirected ORCH_FLEET_DIR. A module attribute because nested
+# sessions reassign it.
+LIVE_FLEET_DIR = resolve(HEARTBEAT_DIR, {})
 
 # What a heartbeat file is CALLED, both mid-write and after.
 # `orchestrator.fleet_heartbeat.write_heartbeat` writes `<unit>.json.tmp` and
@@ -2686,7 +2676,7 @@ def _df_fleet_dir_redirect(tmp_path_factory: pytest.TempPathFactory):
     """Point ``ORCH_FLEET_DIR`` at a tmp dir for this whole session (task 3799).
 
     ``scripts/restart-all-orchestrators.sh``'s ``FLEET_DIR`` default and
-    ``drain_check.DEFAULT_FLEET_DIR``
+    ``drain_check.resolve_fleet_dir()``
     both resolve their fleet dir from ``${ORCH_FLEET_DIR:-…}``, defaulting to
     :data:`LIVE_FLEET_DIR`.  With the var unset — its state in this environment
     before this fixture — a test-spawned drain gate READS five other projects'
@@ -2841,7 +2831,8 @@ def leaked_fleet_heartbeat_reason(names: list[str]) -> str | None:
         'test fixtures — no production orchestrator can produce one.\n'
         'Mechanism: a spawner let ORCH_FLEET_DIR fall through to the '
         "machine-global default in restart-all-orchestrators.sh's FLEET_DIR / "
-        'drain_check.DEFAULT_FLEET_DIR, so its heartbeat write (or the drain '
+        "drain_check.resolve_fleet_dir() (C1's HEARTBEAT_DIR), so its heartbeat "
+        'write (or the drain '
         'gate it drove) landed in the CROSS-PROJECT rendezvous directory that '
         'seven projects\' '
         'orchestrators use to decide the real fleet\'s drain state.\n'

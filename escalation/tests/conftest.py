@@ -39,9 +39,10 @@ if TYPE_CHECKING:
 # conftest wires the defence itself.  APPEND the repo root, never insert(0, ...):
 # at sys.path[0] it would make the subproject directories resolve as namespace
 # packages pointing at the project folder instead of src/<pkg>/, beating the
-# inserts below.  df_pytest_isolation is stdlib + pytest only, so it imports
-# cleanly ahead of the stubbing block in this venv, which deliberately excludes
-# aiosqlite.
+# inserts below.  df_pytest_isolation imports only the stdlib, pytest and the
+# stdlib shared leaves, so it imports cleanly ahead of the stubbing block in this
+# venv, which deliberately excludes aiosqlite.  Its shared leaf loads through the
+# real installed lazy `shared` package, so the `shared` stub below stands down.
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
