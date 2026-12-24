@@ -3036,10 +3036,11 @@ def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
 
 
 # ---------------------------------------------------------------------------
-# task 5371: the two-stage fleet drain, per unit since task 7297. When the sweep
-# reaches a unit it writes that unit's drain request (Stage A), then drain_gate
-# awaits its in-flight merge verifies (Stage B) rather than burning the busy
-# grace and killing them.
+# task 5371: the two-stage fleet drain, per unit since task 7297 and concurrent
+# since task 7314. Each unit's gate job writes that unit's drain request
+# (Stage A), then drain_gate awaits its in-flight merge verifies (Stage B)
+# rather than burning the busy grace and killing them; every non-SELF gate runs
+# from sweep start, and SELF's only after every other unit has completed.
 # ---------------------------------------------------------------------------
 
 # The spec's own example epoch; `_install_fixed_epoch` makes the sweep stamp it.

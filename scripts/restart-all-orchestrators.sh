@@ -22,9 +22,12 @@ set -euo pipefail
 # restart-orchestrator.sh, extended here to every unit in the list.
 #
 # Defensive ordering: the invoking orchestrator's own unit (default
-# orchestrator-dark-factory.service, override via SELF_UNIT) is restarted
-# LAST, so if this script is ever mistakenly run blocking from inside that
-# unit, every other orchestrator still gets restarted before the caller dies.
+# orchestrator-dark-factory.service, override via SELF_UNIT) is gated and
+# restarted LAST, in a batch of its own that starts only once every other
+# unit has completed, so if this script is ever mistakenly run blocking from
+# inside that unit, every other orchestrator still gets restarted before the
+# caller dies. Every other unit's restart runs as a background restart job, at
+# most ORCH_RESTART_CONCURRENCY at a time, on every sweep.
 #
 # Usage:
 #   restart-all-orchestrators.sh [--drain] [--only UNIT] [--lease-wait SECS]
@@ -79,17 +82,20 @@ set -euo pipefail
 # Without --drain, the script behaves exactly as before: an immediate,
 # uncapped restart-all with zero heartbeat reads.
 #
-# TWO-STAGE DRAIN (task 5371), PER UNIT (task 7297): "busy" above only says
-# the merge QUEUE is non-empty, which on a permanently-loaded unit is always, so
-# the gate used to wait out the whole busy grace and then kill whatever merge
-# verify was running. Under --drain the sweep therefore also asks each unit to
-# stop STARTING merge verifies, and waits for the ones already running to
-# finish. Both stages run for one unit at a time, when the restart loop reaches
-# it (drain_gate):
+# TWO-STAGE DRAIN (task 5371), PER UNIT (task 7297), CONCURRENT (task 7314):
+# "busy" above only says the merge QUEUE is non-empty, which on a
+# permanently-loaded unit is always, so the gate used to wait out the whole
+# busy grace and then kill whatever merge verify was running. Under --drain
+# the sweep therefore also asks each unit to stop STARTING merge verifies, and
+# waits for the ones already running to finish. Both stages (drain_gate) run
+# for every non-SELF unit concurrently from sweep start, each in a background
+# gate job of the main shell's job table (sweep_batch); a unit is restarted as
+# soon as its own gate clears and a restart slot is free. Its lane is halted
+# from its own request to its own restart, and SELF keeps admitting merges
+# until every other unit is done:
 #   - Stage A: write the unit's drain request <fleet_dir>/<unit>.drain.json.
 #     The orchestrator's 15 s merge-heartbeat service reads its own request,
-#     halts merge admission and acknowledges it in its heartbeat. Every later
-#     unit keeps admitting merges meanwhile.
+#     halts merge admission and acknowledges it in its heartbeat.
 #   - Stage B: poll the heartbeat with the unit's requested_ts. verifying (a
 #     merge verify is still inside its own deadline) is awaited WITHOUT the busy
 #     grace, up to ORCH_DRAIN_VERIFY_MAX_WAIT_SECS counted from this unit's own
@@ -103,23 +109,27 @@ set -euo pipefail
 #     request reads busy, so each unit's first poll usually defers once.
 # SWEEP-WIDE CEILING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS, counted from
 # sweep start, bounds verify-awaiting across the whole sweep so that it ends
-# inside the fleet lease max-age; its derivation is at its assignment below. Once it is
-# spent, the unit being awaited is restarted at once, and every later unit
+# inside the fleet lease max-age; its derivation is at its assignment below.
+# Each gate that finds it spent prints its own line naming its unit: a unit
+# being awaited is restarted at once, and a unit whose gate opens later (SELF)
 # still gets its drain request but is restarted at its first acknowledged
 # poll: idle as usual, verifying at once instead of awaited (busy keeps its
 # own bound). Unset, the ceiling is derived at sweep start from the number of
-# units the sweep restarts and the lease max-age, so a fleet that grows a unit
-# gets a lower ceiling. A killed verify is the accepted price; an overrun
-# lease only reads OVERRUN and never lets a second sweep start.
+# units the sweep restarts, ORCH_RESTART_CONCURRENCY and the lease max-age, so
+# a fleet that grows a unit gets a lower ceiling and a higher cap a higher
+# one. A killed verify is the accepted price; an overrun lease only reads
+# OVERRUN and never lets a second sweep start.
 # What the halt protects is per unit by construction: no new merge starts on a
 # unit between its request and its restart. drain_check.py classifies one
 # unit's OWN verifies, wherever they run, and a restart kills only that unit's
-# verifies; no unit's restart ever waited on another unit's verify, on a shared
-# host or otherwise, so halting every unit up front (5371's first shape) bought
-# a late unit nothing but a halted lane for the whole sweep -- 2 h 13 m for
-# dark-factory on 2026-10-20.
-# A unit's request is removed right after its restart, success or failure, and
-# the EXIT trap removes any still carrying this sweep's pid -- never another
+# verifies; no unit's restart ever waits on another unit's verify. Concurrent
+# gates therefore differ from 5371's first shape, which halted every unit up
+# front and restarted them in order: each unit is restarted when its own gate
+# clears, so its halt never spans another unit's wait (that first shape halted
+# dark-factory for 2 h 13 m on 2026-10-20).
+# A unit's request is removed right after its restart, success or failure.
+# The EXIT trap first ends every gate and restart job still running, then
+# removes any request still carrying this sweep's pid -- never another
 # sweep's. An orchestrator also drops a request whose sweep pid is dead, so a
 # SIGKILLed sweep cannot leave a merge lane halted. A SIGKILLed sweep's gate
 # jobs keep the sweep lock (an inherited fd 9) until they notice the sweep is
