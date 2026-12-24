@@ -3402,7 +3402,7 @@
     "orchestrator/tests/test_workflow_agent_session_preserve.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/test_workflow_branch_base_sha.py": {"patch_targets": [], "private_reads": 7},
     "orchestrator/tests/test_workflow_build_canon.py": {"patch_targets": [], "private_reads": 2},
-    "orchestrator/tests/test_workflow_cancellation.py": {"patch_targets": [], "private_reads": 43},
+    "orchestrator/tests/test_workflow_cancellation.py": {"patch_targets": [], "private_reads": 44},
     "orchestrator/tests/test_workflow_claimant.py": {"patch_targets": [], "private_reads": 9},
     "orchestrator/tests/test_workflow_completion_record_on_done.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_workflow_dispatch_base_settlement.py": {"patch_targets": [], "private_reads": 0},

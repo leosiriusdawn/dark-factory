@@ -1732,6 +1732,17 @@ def _charter_class_detail(detail: str, charter_class: CharterClass | None) -> st
     return f'charter_class: {charter_class.value}\n{detail}'
 
 
+def _usable_count(value: object) -> int | None:
+    """*value* when it is a usable counter, else ``None``.
+
+    ``bool`` is excluded explicitly: it is an ``int`` subclass, and a truthy
+    flag masquerading as a counter would read as a count of one.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
 @dataclass(frozen=True)
 class SessionResume:
     """The session ``TaskWorkflow._invoke_session`` resumes, with its continuation prompt."""
@@ -4134,26 +4145,23 @@ class TaskWorkflow:
             ('cleanup_config_dir', _cleanup_config),
         ]
 
-    async def _finalise_cancellation(
-        self, kind: Literal['hard', 'soft'], interrupted: WorkflowState,
-    ) -> WorkflowOutcome:
+    async def _finalise_cancellation(self, kind: Literal['hard', 'soft']) -> WorkflowOutcome:
         """Resolve a caught :class:`WorkflowCancelled` into a ``WorkflowOutcome``.
 
-        *interrupted* is the phase the cancel landed in, read by ``run()``
-        before this drives the machine to ``CANCELLED`` (guarded by
-        ``is_terminal()`` — a no-op if some other path already left it
-        terminal; mirrors the existing ``_handle_cancelled_terminal_exit``
-        CANCELLED transition).
+        Drives the machine to ``CANCELLED`` (guarded by ``is_terminal()`` —
+        a no-op if some other path already left it terminal; mirrors the
+        existing ``_handle_cancelled_terminal_exit`` CANCELLED transition).
         ``kind == 'hard'`` maps straight to ``WorkflowOutcome.CANCELLED``.
         ``kind == 'soft'`` delegates to the existing ``_handle_soft_cancel``
         status-derived decision (DONE for a terminal-done scheduler row,
         else SOFT_CANCELLED) — folded in here rather than duplicated.
         """
+        cancelled_during = self.machine.state.value
         if not self.machine.is_terminal():
             self._enter_phase(WorkflowState.CANCELLED)
         if kind == 'hard':
             return WorkflowOutcome.CANCELLED
-        return await self._handle_soft_cancel(interrupted.value)
+        return await self._handle_soft_cancel(cancelled_during)
 
     async def run(self) -> TerminalReport:
         """Execute the full state machine and return the terminal contract.
@@ -4199,8 +4207,11 @@ class TaskWorkflow:
             outcome = await scope.supervise(_drive_recorded())
         except WorkflowCancelled as wc:
             cancel_kind = wc.kind
-            interrupted = self.machine.state
-            outcome = await self._finalise_cancellation(wc.kind, interrupted)
+            # The working phase, not the raw state: a cancel can land after
+            # _mark_blocked entered BLOCKED (e.g. in its steward wait) or
+            # after DONE was entered.
+            interrupted = self.machine.working_phase
+            outcome = await self._finalise_cancellation(wc.kind)
         finally:
             self._record_abandoned_cleanup(scope.abandoned_entries)
         report = replace(
@@ -21698,29 +21709,37 @@ class TaskWorkflow:
         await a cancelled loop that can never publish.  Before it is cleared,
         the steward's invocations and cost are folded into ``self.metrics``,
         so the dispatch's report keeps every steward it ran, including one
-        retired mid-run.  A failing ``stop()`` is suppressed: it must not
-        turn a park, a cleared gate or an L1 block into a workflow crash.
+        retired mid-run.  A failing ``stop()`` is logged and does not
+        propagate: it must not turn a park, a cleared gate or an L1 block into
+        a workflow crash.
         """
         if self._steward is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await self._steward.stop()
+            except Exception:
+                logger.warning(
+                    'Task %s: stopping the steward failed; its agent may still '
+                    'be running in the worktree',
+                    self.task_id, exc_info=True,
+                )
             self._fold_steward_metrics(self._steward)
             self._steward = None
 
-    def _fold_steward_metrics(self, steward: Any) -> None:
+    def _fold_steward_metrics(self, steward: object) -> None:
         """Add *steward*'s invocation count and cost to ``self.metrics``.
 
         Read defensively, as :meth:`_steward_progress_counter` reads: a steward
-        double with no ``metrics``, or a counter that is not a number (``bool``
-        excluded), contributes 0 and never raises.
+        double with no ``metrics``, or a counter that is not a number,
+        contributes 0 and never raises.
         """
         metrics = getattr(steward, 'metrics', None)
-        invocations = getattr(metrics, 'invocations', None)
-        if isinstance(invocations, int) and not isinstance(invocations, bool):
+        invocations = _usable_count(getattr(metrics, 'invocations', None))
+        if invocations is not None:
             self.metrics.steward_invocations += invocations
         cost = getattr(metrics, 'total_cost_usd', None)
-        if isinstance(cost, (int, float)) and not isinstance(cost, bool):
-            self.metrics.steward_cost_usd += cost
+        amount = cost if isinstance(cost, float) else _usable_count(cost)
+        if amount is not None:
+            self.metrics.steward_cost_usd += amount
 
     async def _await_cancellable(self, awaitable, *, on_soft_cancel=None):
         """Race ``awaitable`` against ``self._cancel_event``.
@@ -22149,11 +22168,11 @@ class TaskWorkflow:
         or NEITHER counter present as an ``int`` all mean "no progress signal
         available" and return ``None``, which degrades the caller to a plain
         fixed deadline rather than breaking it.  A counter that is present but
-        not a usable ``int`` contributes 0 rather than poisoning the other
-        (older fakes and hand-rolled test doubles expose only ``invocations``,
-        and must keep working).  ``bool`` is excluded explicitly — it is an
-        ``int`` subclass, and a truthy flag masquerading as a counter would read
-        as progress exactly once and never again.
+        not a usable counter (:func:`_usable_count`) contributes 0 rather than
+        poisoning the other (older fakes and hand-rolled test doubles expose
+        only ``invocations``, and must keep working).  A ``bool`` flag
+        masquerading as a counter would read as progress exactly once and
+        never again, which is why :func:`_usable_count` refuses it.
         """
         steward = self._steward
         if steward is None:
@@ -22163,8 +22182,8 @@ class TaskWorkflow:
             return None
         total: int | None = None
         for name in ('invocations', 'subprocess_attempts'):
-            value = getattr(metrics, name, None)
-            if isinstance(value, bool) or not isinstance(value, int):
+            value = _usable_count(getattr(metrics, name, None))
+            if value is None:
                 continue
             total = value if total is None else total + value
         return total

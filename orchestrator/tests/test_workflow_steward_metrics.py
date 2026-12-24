@@ -11,6 +11,7 @@ dispatch whose steward ran and was retired before exit reports 0.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -49,6 +50,10 @@ def _counting_resolving_steward(queue: EscalationQueue, task_id: str) -> type:
 
 async def _no_op() -> None:
     return None
+
+
+async def _stop_that_fails() -> None:
+    raise RuntimeError('the agent process group would not die')
 
 
 def _stub_terminal_side_effects(workflow: TaskWorkflow, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -136,3 +141,28 @@ async def test_a_steward_without_counters_folds_nothing(
     assert wf.metrics.steward_invocations == 0
     assert wf.metrics.steward_cost_usd == 0.0
     assert wf._steward is None
+
+
+async def test_a_failing_steward_stop_is_logged_and_its_counters_still_fold(
+    config, git_ops, task_assignment, tmp_path, monkeypatch, caplog,
+):
+    wf = _workflow_at_exit(
+        config, git_ops, task_assignment, tmp_path, monkeypatch,
+        SimpleNamespace(
+            stop=_stop_that_fails, metrics=StewardMetrics(invocations=1, total_cost_usd=0.5),
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+        await _run_terminal_cleanups(wf)
+
+    assert wf.metrics.steward_invocations == 1
+    assert wf.metrics.steward_cost_usd == pytest.approx(0.5)
+    assert wf._steward is None
+    failures = [
+        record for record in caplog.records
+        if record.levelno == logging.WARNING and record.exc_info is not None
+        and 'stopping the steward failed' in record.getMessage()
+    ]
+    assert len(failures) == 1, 'a steward stop that raised must leave a warning with its traceback'
+    assert task_assignment.task_id in failures[0].getMessage()
