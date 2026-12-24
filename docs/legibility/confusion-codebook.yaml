@@ -1721,6 +1721,20 @@ entries:
     manifested_phase: implement
     note: The task's premise named a function that no longer exists in the tree. The agent caught it mid-implementation, but the stale premise was not verified when the task was filed or dispatched. The digest does not show where the premise was written, so origin_phase is unknown.
     evidence_quote: '**Premise correction:** `_clique_minimal_visible` no longer exists; task 9935 moved it. The filter to change is now `MergeIntake._pickable`, with `pool_order.py::pick_next` doing the ordering; this is recorded on the task.'
+  - date: '2026-12-23'
+    project: dark_factory
+    session: 71e014bc-16ad-4cd1-a238-a9434842970c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The escalation's premise that the eval cell's leak 'writes nothing anywhere' was unverified and wrong. The agent checked the tree, found a wider production write path, and recorded a premise correction on the task.
+    evidence_quote: 'The escalation claimed an eval cell''s leak "writes nothing anywhere". That''s wrong: the skip from task 6479 only covers escalations. The fact journal has no eval check and appends to production `data/orchestrator/markup-guard/<server>.jsonl`.'
+  - date: '2026-12-23'
+    project: dark_factory
+    session: ff44747a-0f69-4463-a54c-651581d29240
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: A plan step named a test path that does not exist, so the step's premise was never checked against the tree. The agent caught it on its own, and the digest shows no dispatch or filing consequence beyond that.
+    evidence_quote: step-7 names a test path that doesn't exist, and the real test skips `plans/` anyway.
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261210
@@ -4101,6 +4115,13 @@ entries:
     manifested_phase: recon
     note: A recon sub-agent's StructuredOutput call failed schema validation because the findings field was a string containing invoke markup instead of an array, which is a StructuredOutput shape trap of the kind this entry names. The digest does not show the module-tagger parameter-name double-wrap specifically.
     evidence_quote: 'Output does not match required schema: /findings: must be array'
+  - date: '2026-12-23'
+    project: dark_factory
+    session: 01c04cac-0006-47a9-ba0e-f32607929384
+    origin_phase: recon
+    manifested_phase: recon
+    note: 'StructuredOutput call shape defect: the findings value arrives as a string carrying leaked <parameter> markup instead of the array the schema requires, and the schema rejects it.'
+    evidence_quote: 'StructuredOutput({"findings": "\n<parameter name=\"findings\">[{\"issue\":\"The MCP log shows two delete_memory calls, but the stage stats report memories_deleted: 0 and memories_added: 0. This is probably because the...) -> Output does not match required schema: /findings: must be array'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -7476,6 +7497,13 @@ entries:
     origin_phase: unknown
     manifested_phase: unknown
     note: A Read of a large file on the brief's replay.md failed with the tool's undocumented 25000-token cap. The agent recovered by reading with offset and limit. This is the same whole-file read cap mechanism.
+  - date: '2026-12-23'
+    project: dark_factory
+    session: cd031e1e-c226-4816-a544-8c8f72ad9b9d
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The Read tool's 256KB cap blocked a whole-file read of a 1.5MB review file. The digest does not show the reader as an architect, so the phase is unknown.
+    evidence_quote: File content (1.5MB) exceeds maximum allowed size (256KB). Use offset and limit parameters to read specific portions of the file
 - id: entry-cand-20260722-12
   title: Reconciliation write_journal double-logs each mutation as an uninformative generic entry plus a specific one
   severity: medium
@@ -25967,6 +25995,13 @@ entries:
     manifested_phase: unknown
     note: Orchestrated-task session in a worktree cwd shows repeated 'no such file or directory' not_found signals, with all other signal counters at zero (tool_error 0, self_correct 0, df_guard 0). Phase cannot be determined from the digest.
     evidence_quote: '(record 285) [no such file or directory] grep: orchestrator/tests/test_shadow_open_policy*.py: No such file or directory'
+  - date: '2026-12-23'
+    project: dark_factory
+    session: 45fa488c-6e47-4eeb-8117-442031154e91
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Orchestrated worktree session (cwd .worktrees/5817) hit two 'no such file or directory' failures on test paths, and every other signal counter is zero, so the failures carry no other diagnostic signal.
+    evidence_quote: '(record 95) [no such file or directory] ...: cannot access ''orchestrator/tests/merge_lane_ratchet_authorized_raises.json'': No such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -32123,6 +32158,13 @@ entries:
     manifested_phase: recon
     note: Ruff isort classifies an import of a not-yet-existing module as third-party, so a TDD RED commit that imports it fails the lint gate.
     evidence_quote: The isort rule classifies an import of a module that does not exist yet as third-party, so a RED commit that imports it fails the lint gate.
+  - date: '2026-12-23'
+    project: dark_factory
+    session: 387619c8-cf01-4720-8d61-169214527184
+    origin_phase: implement
+    manifested_phase: verify
+    note: Ruff I001 fires on a TDD test file whose import of orchestrator.merge_lane.known_red is not yet resolvable (ModuleNotFoundError for that module appears in the same session). The digest does not show the hand-applied gate override that the entry title names, so this match rests on the I001-on-unwritten-module pattern alone.
+    evidence_quote: "I001 [*] Import block is un-sorted or un-formatted\n  --> orchestrator/tests/test_known_red_book.py:2:1 ... from orchestrator.merge_lane.known_red import ( ... ) ... - (record 532) [modulenotfounderror] E   ModuleNotFoundError: No module named 'orchestrator.merge_lane.known_red'"
   filed_tickets:
   - ticket: tkt_0RXZ3N01T6F1V0NE1WV3WAKQFM
     project_root: /home/leo/src/dark-factory
@@ -32745,6 +32787,20 @@ entries:
     manifested_phase: recon
     note: 'The not_found signal fired on a record whose text contains ''does not exist'' inside a quoted verification claim in a task description, not on a failed lookup. This is the same mechanism the entry names: the signal matches text quoted from prose rather than an actual failed command.'
     evidence_quote: (record 51) [does not exist] ...ng, deps=[], READY and unstarted) exists because the producer step 3 verifies "does not exist today"
+  - date: '2026-12-23'
+    project: dark_factory
+    session: d2fb3fb8-7f35-4250-9e7d-51033d0baadf
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found detector fired on 'does not exist' and 'not found in' text that appears in a design rationale and in a test assertion message, not on a failed shell or tool command.
+    evidence_quote: '`ReconTaskWritePort` does not exist yet, so a placeholder field could only be typed `None`'
+  - date: '2026-12-23'
+    project: dark_factory
+    session: 7756048c-2439-428b-8d7b-693294cf4bdb
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on 'does not exist' phrasing that appears in quoted source and docstring text, not on a failed command. The digest records no command-not-found failure, so the signal is driven by quoted text.
+    evidence_quote: (record 59) [does not exist] 180-    """A read-only connection in one read transaction; None when the store does not exist yet."""
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
@@ -52337,6 +52393,71 @@ candidates:
     origin_phase: unknown
     manifested_phase: unknown
     evidence_quote: 9156 has no `delivered_checks_stamp`, so the resync code (`_legacy_kind`) treats a changed check as "diverged" and doesn't write it. Only an explicit `update_task` call can fix the record. No role in this task's pipeline (architect, implementer, debugger, steward) is allowed to make that call.
+- id: cand-20261223-1
+  title: Write tool atomic temp-file write denied with EACCES in scripts/tests directory, forcing a placeholder write
+  cause: The Write tool's write-to-temp-then-rename path returns EACCES in a repository test directory, so the agent's write fails with no fallback and it resorts to writing placeholder content. The digest does not show whether the directory permissions or the tool's temp-file strategy caused the denial.
+  area: tooling
+  first_seen: '2026-12-23'
+  disposition: pending
+  sightings:
+  - date: '2026-12-23'
+    project: dark_factory
+    session: 387619c8-cf01-4720-8d61-169214527184
+    origin_phase: implement
+    manifested_phase: implement
+    evidence_quote: '- (record 2019) Write({"content": "placeholder\n", "file_path": "/home/leo/src/dark-factory/scripts/tests/test_known_red_end_to_end_check.py"}) -> EACCES: permission denied, open ''/home/leo/src/dark-factory/scripts/tests/test_known_red_end_to_end_check.py.tmp.4110105.8bfe0a0c78e6'''
+- id: cand-20261223-2
+  title: Landlock sandbox exec cannot resolve the codex binary in its inner command PATH
+  cause: The sandbox wrapper runs the agent's inner command without the agent runtime binary on its PATH, so the codex invocation fails as command-not-found inside the sandbox.
+  area: sandbox / agent runtime launch
+  first_seen: '2026-12-23'
+  disposition: pending
+  sightings:
+  - date: '2026-12-23'
+    project: dark_factory
+    session: b63bb3c5-a5c5-4549-b263-faa599b3951a
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'landlock_exec: inner command not found: codex'
+- id: cand-20261223-3
+  title: Chained sleep commands trip the Bash sleep guard and the agent retries near-identical variants instead of using a blocking wait primitive
+  cause: The harness Bash guard rejects sleep chains and directs the agent to Monitor or run_in_background. The agent kept issuing sleep-chain variants (sleep 20, sleep 45 with uptime, sleep 15) across many turns rather than switching to the directed primitive.
+  area: agent-harness/bash-tool
+  first_seen: '2026-12-23'
+  disposition: pending
+  sightings:
+  - date: '2026-12-23'
+    project: dark_factory
+    session: 4b23aaaa-9568-4ffd-89ff-9f4e404c0108
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: Do not chain shorter sleeps to work around this block.
+- id: cand-20261223-4
+  title: preview_evaluate probes script in-page waits of up to 60s, but the tool hard-times-out at 15s, so each wait-based probe fails
+  cause: The agent writes async in-page evaluate scripts that poll for up to 60 seconds (and 10 to 12 seconds in other variants), while the preview tool's undocumented evaluate limit is 15000ms. Each such probe fails with a timeout, and the agent retries the same pattern.
+  area: dashboard-ui-verification/t3-code-preview
+  first_seen: '2026-12-23'
+  disposition: pending
+  sightings:
+  - date: '2026-12-23'
+    project: dark_factory
+    session: 4b23aaaa-9568-4ffd-89ff-9f4e404c0108
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: Preview automation evaluate timed out after 15000ms.
+- id: cand-20261223-5
+  title: systemd-run --user launch environment omits user-local bin dirs, so the codex agent CLI is not found
+  cause: Eval and gate runs launched through systemd-run --user inherit a PATH that lacks ~/.local/npm-global/bin, so the codex CLI fails with 'inner command not found' while the caller sees only a generic error.
+  area: ops
+  first_seen: '2026-12-23'
+  disposition: pending
+  sightings:
+  - date: '2026-12-23'
+    project: dark_factory
+    session: bdd29770-0ee0-4537-95ef-6cf74b6fce05
+    origin_phase: ops
+    manifested_phase: ops
+    evidence_quote: systemd-run --user PATH lacks ~/.local/npm-global/bin → codex 'inner command not found'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
