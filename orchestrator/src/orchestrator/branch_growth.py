@@ -117,6 +117,13 @@ class BranchTouched:
     files: tuple[str, ...]
     unreadable_reason: str | None
 
+    def __post_init__(self) -> None:
+        if self.unreadable_reason is not None and self.files:
+            raise ValueError(
+                f'an unreadable BranchTouched carries no files, got files={self.files!r} '
+                f'with unreadable_reason={self.unreadable_reason!r}'
+            )
+
     @classmethod
     def read(cls, files: Iterable[str]) -> BranchTouched:
         return cls(files=tuple(files), unreadable_reason=None)
