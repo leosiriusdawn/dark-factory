@@ -23,7 +23,6 @@ from fused_memory.middleware import (
 )
 from fused_memory.middleware.cancelled_premise_blocklist import load_blocklist
 from fused_memory.middleware.recon_code_fix_premise_guard import load_premise_registry
-from fused_memory.recon_state import recon_claim_verification_guard
 from fused_memory.reconciliation import flag_dedup, internal_writers, mem0_tombstone
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -117,15 +116,6 @@ OPERATIONAL_SUGGESTION_WEAK_MARKERS = governed_exceptions(
     'names a code-level artifact.',
     sorted(operational_suggestion_guard._WEAK_MARKER_LABELS),
     default=Policy('inv12-operational-suggestion-weak-markers'),
-    default_covers=3,
-)
-
-CLAIM_VERIFICATION_EXCLUDED_PATHSPECS = governed_exceptions(
-    'fused_memory.recon_state.recon_claim_verification_guard._EXCLUDED_PATHSPECS',
-    'A pathspec excluded from the recon claim-verification presence probe, so an example '
-    'token there never verifies a fabricated claim.',
-    sorted(recon_claim_verification_guard._EXCLUDED_PATHSPECS),
-    default=Policy('inv12-claim-verification-excluded-pathspecs'),
     default_covers=3,
 )
 
