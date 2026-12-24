@@ -66,6 +66,7 @@ from orchestrator.merge_test_schedule.state import (
     record_move,
     record_verdict,
     record_would_leaks,
+    rekey_leak_episode,
     settle_would_leaks,
     write_model_fit,
 )
@@ -1358,6 +1359,20 @@ class TestLeakRows:
     async def test_move_seqs_of_a_store_that_does_not_exist_is_empty_and_never_created(self, store):
         assert await move_seqs(store, ['f' * 40]) == {}
         assert not store.path.exists()
+
+    async def test_rekey_moves_an_episode_s_open_rows_to_the_kept_episode(self, store):
+        await open_leak(store, _pending('e2', F))
+        await open_leak(store, _pending('e2', G))
+        await close_leak(store, 'e2', G, moved_sha=None, closed_at=NOW)
+        await open_leak(store, _pending('e1', G))
+
+        assert await rekey_leak_episode(store, 'e2', 'e1') == 1
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        assert sorted((leak.episode_id, leak.file, leak.is_open) for leak in leaks) == [
+            ('e1', F, True), ('e1', G, True), ('e2', G, False),
+        ]
 
     async def test_an_old_schema_store_keeps_its_row_and_takes_a_second_file_of_the_episode(self, store):
         with sqlite3.connect(store.path) as conn:

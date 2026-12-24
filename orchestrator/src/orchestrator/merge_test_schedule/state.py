@@ -1250,6 +1250,22 @@ async def close_leak(
     return await asyncio.to_thread(_close_leak_sync, store, episode_id, file, moved_sha, closed_at)
 
 
+def _rekey_leak_episode_sync(store: ScheduleStore, absorbed: str, kept: str) -> int:
+    with _writing(store) as conn:
+        cursor = conn.execute(
+            'UPDATE OR IGNORE leak SET episode_id = ? WHERE episode_id = ? AND closed_at IS NULL', (kept, absorbed),
+        )
+    return cursor.rowcount
+
+
+async def rekey_leak_episode(store: ScheduleStore, absorbed: str, kept: str) -> int:
+    """Move *absorbed*'s open rows into *kept*, as the book joined the episodes; returns how many moved.
+
+    A row whose file *kept* already holds stays where it is.
+    """
+    return await asyncio.to_thread(_rekey_leak_episode_sync, store, absorbed, kept)
+
+
 def _move_seqs_sync(store: ScheduleStore, commits: tuple[str, ...]) -> dict[str, int]:
     with _reading(store) as conn:
         if conn is None:

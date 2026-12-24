@@ -592,6 +592,13 @@ class EventType(StrEnum):
     # known_red_arm.py's control cap writes no row and is counted in the known_red block's
     # controls.skipped_at_cap.
     control_run = 'control_run'
+    # Task 12440 (plans/rotating-merge-test-schedule-prd.md §6.3, §6.11): one row per leak-row transition
+    # (opened, classified, closed) of one known-red episode's file, written by
+    # orchestrator/src/orchestrator/merge_lane/known_red_leaks.py; data built by
+    # orchestrator/src/orchestrator/merge_test_schedule/leaks.py::leak_event_data ({transition, episode_id,
+    # file, leak_class, cause_sha, cause_task_id, detected_by, members_exposed, last_green_sha,
+    # first_red_sha}); task_id is null.
+    merge_schedule_leak = 'merge_schedule_leak'
     # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
     # difference between today's base rules and the lineage judge, at a closed site (base_choice,
     # launch, detector, death, cascade), plus not_judged and failed findings. Produced by

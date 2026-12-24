@@ -351,7 +351,7 @@ async def test_a_row_is_opened_for_an_entry_armed_before_the_tracker_existed(tmp
 
 async def test_a_clear_lost_to_a_restart_still_closes_its_row(tmp_path):
     rig = await rig_of(tmp_path, search=False)
-    (t,) = await rig.arm(T, U)
+    (t, _) = await rig.arm(T, U)
     await rig.tracker.run_pass()
     await rig.scene.book.clear(T, reason=ClearReason.OPERATOR, by='leo', note='env')
     await rig.scene.book.clear(U, reason=ClearReason.OPERATOR, by='leo', note='env')
