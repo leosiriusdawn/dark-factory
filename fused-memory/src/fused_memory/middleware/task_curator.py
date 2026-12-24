@@ -155,7 +155,7 @@ from fused_memory.recon_state.recon_claim_verification_guard import (
     make_source_and_history_probe,
     verify_attributed_claims,
 )
-from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
+from fused_memory.recon_state.run_archive import recon_archive_root
 from fused_memory.reconciliation.context_assembler import estimate_tokens
 from fused_memory.services.provider_billing import billing_source_of
 from fused_memory.utils.candidate_key import compute_candidate_key
