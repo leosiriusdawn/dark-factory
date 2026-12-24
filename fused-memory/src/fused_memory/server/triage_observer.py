@@ -775,7 +775,7 @@ class TriageObserver:
         return AuditSummary(read, MappingProxyType(dict(settled)), result.recorded, applied=result.applied)
 
     async def score_pending(
-        self, lane: CandidateLane, *, limit: int, decided_live: Callable[[TrialRecord], Awaitable[bool]] | None = None,
+        self, lane: CandidateLane, *, limit: int, decided_live: Callable[[TrialRecord], Awaitable[bool]],
     ) -> ScoreSummary:
         """Run the candidate on up to *limit* settled, linked trials through *lane*'s background admission.
 
@@ -837,13 +837,13 @@ class TriageObserver:
         )
 
     async def _end_decided_live(
-        self, limit: int, decided_live: Callable[[TrialRecord], Awaitable[bool]] | None,
+        self, limit: int, decided_live: Callable[[TrialRecord], Awaitable[bool]],
     ) -> tuple[list[PendingTrial], int]:
         """The scorable trials among up to *limit* pending ones, and how many *decided_live* named; those end here unscored."""
         scorable: list[PendingTrial] = []
         ended = 0
         for pending in await self._store.pending_work(limit):
-            if decided_live is not None and await decided_live(pending.trial):
+            if await decided_live(pending.trial):
                 await self._store.finish_work(pending.trial.key)
                 ended += 1
             else:
