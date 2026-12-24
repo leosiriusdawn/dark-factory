@@ -36,7 +36,7 @@ class TestMixedTemporalFraming:
 
     def test_positive_incident_shape_previously_now(self):
         """The task-1950 incident shape (previously ... now ...) must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_mixed_temporal_framing
 
         text = (
             'BillingService.run_billing previously used BillingConfig with static '
@@ -50,7 +50,7 @@ class TestMixedTemporalFraming:
 
     def test_positive_was_now(self):
         """A 'was ... now ...' transition must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_mixed_temporal_framing
 
         text = 'The runner was using static defaults but now applies the governed overlay'
         assert is_mixed_temporal_framing(text) is True, (
@@ -60,7 +60,7 @@ class TestMixedTemporalFraming:
 
     def test_positive_no_longer_currently(self):
         """A 'no longer ... currently ...' transition must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_mixed_temporal_framing
 
         text = 'X no longer uses static defaults; it currently overlays the governed rate'
         assert is_mixed_temporal_framing(text) is True, (
@@ -74,7 +74,7 @@ class TestMixedTemporalFraming:
 
     def test_negative_resulting_state_only(self):
         """Resulting-state-only prose (no prior marker) must NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_mixed_temporal_framing
 
         text = (
             'BillingService.run_billing overlays governed own_use_rate_pence_per_kwh '
@@ -87,7 +87,7 @@ class TestMixedTemporalFraming:
 
     def test_negative_single_framed_problem_only(self):
         """Problem-only prose in the present tense (no prior marker, no 'now') must NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_mixed_temporal_framing
 
         text = 'BillingService.run_billing uses BillingConfig with static defaults'
         assert is_mixed_temporal_framing(text) is False, (
@@ -101,7 +101,7 @@ class TestMixedTemporalFraming:
         A snapshot line with no prior/resulting markers must not be
         misclassified as mixed framing.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_mixed_temporal_framing
 
         text = 'As of 2026-07-01: project dark_factory has 3 blocked, 18 done'
         assert is_mixed_temporal_framing(text) is False, (
@@ -113,7 +113,7 @@ class TestMixedTemporalFraming:
         """A lone resulting-state marker with no prior marker must NOT fire (fail-open
         under-firing by design — see design decision in plan.json).
         """
-        from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_mixed_temporal_framing
 
         text = 'The config is now validated at load'
         assert is_mixed_temporal_framing(text) is False, (
@@ -146,7 +146,7 @@ class TestIsBatchPlanFraming:
 
     def test_positive_incident_shape_batch_queued_range(self):
         """The task-2022 incident shape (batch ... queued ... range) must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_batch_plan_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_batch_plan_framing
 
         text = (
             'Merge-queue modularization and invariant-enforcement batch were '
@@ -159,7 +159,7 @@ class TestIsBatchPlanFraming:
 
     def test_positive_decompose_and_queue_with_range(self):
         """A 'decomposed into tasks <range> and queued' phrasing must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_batch_plan_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_batch_plan_framing
 
         text = 'PRD decomposed into tasks 1985-2002 and queued'
         assert is_batch_plan_framing(text) is True, (
@@ -169,7 +169,7 @@ class TestIsBatchPlanFraming:
 
     def test_positive_queued_batch_with_enumerated_ids(self):
         """A 'queued ... as a batch' phrasing with >=3 enumerated task ids must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_batch_plan_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_batch_plan_framing
 
         text = 'Queued tasks 1985, 1986, 1987 as a batch'
         assert is_batch_plan_framing(text) is True, (
@@ -183,7 +183,7 @@ class TestIsBatchPlanFraming:
 
     def test_negative_ordinary_single_task_fact(self):
         """An ordinary single-task fact (no range/enumeration) must NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_batch_plan_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_batch_plan_framing
 
         text = 'Task 1985 implemented merge_gates.py'
         assert is_batch_plan_framing(text) is False, (
@@ -193,7 +193,7 @@ class TestIsBatchPlanFraming:
 
     def test_negative_single_id_with_queue_word(self):
         """A single id with a queue word (no range, no >=3 enumeration) must NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_batch_plan_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_batch_plan_framing
 
         text = 'Queued task 1985'
         assert is_batch_plan_framing(text) is False, (
@@ -203,7 +203,7 @@ class TestIsBatchPlanFraming:
 
     def test_negative_count_snapshot_no_batch_marker(self):
         """A count-snapshot line with no batch/queue marker must NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_batch_plan_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_batch_plan_framing
 
         text = 'project has 3 blocked, 18 done'
         assert is_batch_plan_framing(text) is False, (
@@ -213,7 +213,7 @@ class TestIsBatchPlanFraming:
 
     def test_negative_bare_number_range_no_batch_marker(self):
         """A bare number range with no batch/queue marker must NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import is_batch_plan_framing
+        from fused_memory.recon_state.recon_prose_grammar import is_batch_plan_framing
 
         text = 'covers years 2020-2026'
         assert is_batch_plan_framing(text) is False, (
@@ -240,7 +240,7 @@ class TestExtractBatchPlanTaskIds:
 
     def test_range_expands_to_full_inclusive_set(self):
         """A 'lo-hi' range expands to the full inclusive set of ids."""
-        from fused_memory.reconciliation.recon_prose_grammar import extract_batch_plan_task_ids
+        from fused_memory.recon_state.recon_prose_grammar import extract_batch_plan_task_ids
 
         text = 'Merge-queue modularization batch queued as df 1985-2002'
         result = extract_batch_plan_task_ids(text)
@@ -253,7 +253,7 @@ class TestExtractBatchPlanTaskIds:
 
     def test_to_form_range_expands_identically(self):
         """A 'lo to hi' range expands identically to the '-' form."""
-        from fused_memory.reconciliation.recon_prose_grammar import extract_batch_plan_task_ids
+        from fused_memory.recon_state.recon_prose_grammar import extract_batch_plan_task_ids
 
         text = 'Queued tasks 1985 to 2002 as a batch'
         result = extract_batch_plan_task_ids(text)
@@ -265,7 +265,7 @@ class TestExtractBatchPlanTaskIds:
 
     def test_enumeration_of_ids_returns_exact_set(self):
         """An enumeration of >=3 individual task ids returns exactly those ids."""
-        from fused_memory.reconciliation.recon_prose_grammar import extract_batch_plan_task_ids
+        from fused_memory.recon_state.recon_prose_grammar import extract_batch_plan_task_ids
 
         text = 'Queued tasks 1985, 1986, 1987 as a batch'
         result = extract_batch_plan_task_ids(text)
@@ -276,7 +276,7 @@ class TestExtractBatchPlanTaskIds:
 
     def test_combined_range_and_standalone_token_returns_union(self):
         """A range plus an extra standalone token returns the union of both."""
-        from fused_memory.reconciliation.recon_prose_grammar import extract_batch_plan_task_ids
+        from fused_memory.recon_state.recon_prose_grammar import extract_batch_plan_task_ids
 
         text = 'Batch queued as df 1985-1990, plus follow-up 2050'
         result = extract_batch_plan_task_ids(text)
@@ -288,7 +288,7 @@ class TestExtractBatchPlanTaskIds:
 
     def test_pathological_wide_range_capped_to_endpoints(self):
         """A pathologically wide range returns only its two endpoints, not the full span."""
-        from fused_memory.reconciliation.recon_prose_grammar import extract_batch_plan_task_ids
+        from fused_memory.recon_state.recon_prose_grammar import extract_batch_plan_task_ids
 
         text = 'Batch queued as df 10000000-99999999'
         result = extract_batch_plan_task_ids(text)
@@ -343,7 +343,7 @@ class TestClauseSplitRe:
         single, unsplit clause. Under the pre-3403 ``[.;\\n!?]`` alphabet every
         one of them was broken into two or more pieces.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import WIDE_CLAUSE_BOUNDARY_RE
+        from fused_memory.recon_state.recon_prose_grammar import WIDE_CLAUSE_BOUNDARY_RE
 
         for text in (
             'dark-factory-orchestrator.yaml',
@@ -370,7 +370,7 @@ class TestClauseSplitRe:
         lookbehind-based narrowing would stop splitting it, which is what makes
         the two-different-ids precision tests pass.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import WIDE_CLAUSE_BOUNDARY_RE
+        from fused_memory.recon_state.recon_prose_grammar import WIDE_CLAUSE_BOUNDARY_RE
 
         for text, expected in (
             ('a. b', ['a', ' b']),
@@ -396,7 +396,7 @@ class TestClauseSplitRe:
         uses a non-capturing lookahead precisely for this reason; the arity is
         pinned so a later edit cannot reintroduce a group.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import WIDE_CLAUSE_BOUNDARY_RE
+        from fused_memory.recon_state.recon_prose_grammar import WIDE_CLAUSE_BOUNDARY_RE
 
         assert WIDE_CLAUSE_BOUNDARY_RE.groups == 0, (
             f'Expected WIDE_CLAUSE_BOUNDARY_RE to carry zero capture groups so '
@@ -469,7 +469,7 @@ class TestClauseSplitRe:
         # Every file allowed to reference the widened constant in CODE.
         name = 'WIDE_CLAUSE_BOUNDARY_RE'
         allowlist = {
-            'src/fused_memory/reconciliation/recon_prose_grammar.py',
+            'src/fused_memory/recon_state/recon_prose_grammar.py',
             'scripts/audit_duplicate_memories.py',
             'src/fused_memory/services/completion_claim_gate.py',
         }
@@ -548,7 +548,7 @@ class TestTaskRefRe:
         """The 'task/<id>' branch-name form, and its df/spaced variants, must
         each resolve to the bare id. All MEASURED [] before the widening.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+        from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
         for text in ('task/94', 'df/94', 'task / 94', 'Task/94'):
             assert TASK_REF_RE.findall(text) == ['94'], (
@@ -564,7 +564,7 @@ class TestTaskRefRe:
         widening unchanged — the '/' is added to the existing separator, it does
         not replace anything.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+        from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
         for text in ('task 94', 'df 94', '#94', 'task #94', 'task # 94'):
             assert TASK_REF_RE.findall(text) == ['94'], (
@@ -590,7 +590,7 @@ class TestTaskRefRe:
         test_untasked_snapshot_is_counted_not_silently_dropped depends on the
         first two in particular.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+        from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
         for text in (
             'get_task reports status="in-progress"',
@@ -628,7 +628,7 @@ class TestTaskRefRe:
         ],
     )
     def test_negative_foreign_number_cues_are_not_task_refs(self, text):
-        from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+        from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
         assert TASK_REF_RE.findall(text) == [], (
             f'Expected [] — a cue-preceded or word-attached #N names a PR, an '
@@ -643,7 +643,7 @@ class TestTaskRefRe:
         """Pinned so the residuals named at TASK_REF_RE stay visible: a gap
         wider than _FOREIGN_CUE_GAPS spells out, and every number after the
         first in a coordinated list, still read as task refs."""
-        from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+        from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
         assert TASK_REF_RE.findall(text) == refs
 
@@ -652,7 +652,7 @@ class TestTaskRefRe:
         ['#94', '(#94)', 'see #94 for details', 'task #94', 'df #94', 'blocked on #94'],
     )
     def test_positive_bare_hash_refs_still_match(self, text):
-        from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+        from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
         assert TASK_REF_RE.findall(text) == ['94'], (
             f"Expected ['94'] — a bare '#N' is still a task reference.\ntext={text!r}"
@@ -673,7 +673,7 @@ class TestTaskRefRe:
         class in the existing separator (``\\s*[#/]?\\s*``) rather than as a new
         alternation arm.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import TASK_REF_RE
+        from fused_memory.recon_state.recon_prose_grammar import TASK_REF_RE
 
         assert TASK_REF_RE.groups == 1, (
             f'Expected TASK_REF_RE to carry exactly one capture group (the id), '
@@ -705,7 +705,7 @@ class TestLiveTaskStatusFraming:
         """Bare live-field-token snapshot (status=/claimant_run_id=/heartbeat_at=)
         framed with no point-in-time-check anchor must fire.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -719,7 +719,7 @@ class TestLiveTaskStatusFraming:
 
     def test_positive_pid_only_snapshot(self):
         """A pid=-only snapshot (no other live-field token) must still fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -732,7 +732,7 @@ class TestLiveTaskStatusFraming:
         """The 'is actively driven by' paraphrase must fire without any bare
         field token present.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -743,7 +743,7 @@ class TestLiveTaskStatusFraming:
 
     def test_positive_confirmed_live_paraphrase(self):
         """The 'confirmed LIVE / in-progress' paraphrase must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -762,7 +762,7 @@ class TestLiveTaskStatusFraming:
         point-in-time check -> must NOT fire. Proves the guard rewards the
         correct form instead of blocking it.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -783,7 +783,7 @@ class TestLiveTaskStatusFraming:
         rather than passing merely because the outer live-status marker
         never matched in the first place.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -802,7 +802,7 @@ class TestLiveTaskStatusFraming:
         latest run"), which would let exactly the current-fact framing this
         detector targets slip through unblocked.
         """
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -817,7 +817,7 @@ class TestLiveTaskStatusFraming:
 
     def test_negative_no_live_status_marker(self):
         """Content with no live-status marker at all must NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -828,7 +828,7 @@ class TestLiveTaskStatusFraming:
 
     def test_negative_empty_string(self):
         """Empty string must NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             frames_live_task_status_as_current_fact,
         )
 
@@ -866,7 +866,7 @@ class TestIsProposedResolutionFraming:
 
     def test_positive_incident_resolution_options_architect_call(self):
         """The real incident text (task 2444's RESOLUTION OPTIONS section) must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -882,7 +882,7 @@ class TestIsProposedResolutionFraming:
 
     def test_positive_proposed_fix_phrase(self):
         """A 'Proposed fix: ...' phrasing must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -894,7 +894,7 @@ class TestIsProposedResolutionFraming:
 
     def test_positive_architects_call_candidate_fixes(self):
         """An \"architect's call\" + \"candidate fixes\" shape must fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -909,7 +909,7 @@ class TestIsProposedResolutionFraming:
         (U+2019) possessive form "architect’s call" must fire, not just the
         ASCII straight-apostrophe spelling — LLM-generated prose commonly emits
         the curly quote."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -926,7 +926,7 @@ class TestIsProposedResolutionFraming:
     def test_negative_bare_modal_should(self):
         """An ordinary current-state fact using a bare modal verb ('should') must
         NOT fire — proves bare 'should' alone does not trigger the detector."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -939,7 +939,7 @@ class TestIsProposedResolutionFraming:
     def test_negative_extracted_edge_wording(self):
         """The extracted-edge text itself, as a standalone assertion, must NOT fire —
         proves the guard keys off source (task-description) framing, not edge wording."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -954,7 +954,7 @@ class TestIsProposedResolutionFraming:
 
     def test_negative_batch_plan_independent(self):
         """A batch-plan line must NOT fire — proves independence from is_batch_plan_framing."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -967,7 +967,7 @@ class TestIsProposedResolutionFraming:
     def test_negative_resolved_and_option_apart(self):
         """'resolved' and 'option' appearing apart (not as the anchor phrase) must
         NOT fire."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -984,7 +984,7 @@ class TestIsProposedResolutionFraming:
         co-occurrence, not just the standalone substring, since add_episode
         applies this detector to all ingested content, not only task
         descriptions."""
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             is_proposed_resolution_framing,
         )
 
@@ -1003,7 +1003,7 @@ class TestIsProposedResolutionFraming:
 # Module boundary — the grammar and the task-tree renderer never import each other
 # ---------------------------------------------------------------------------
 
-_GRAMMAR_MODULE = 'fused_memory.reconciliation.recon_prose_grammar'
+_GRAMMAR_MODULE = 'fused_memory.recon_state.recon_prose_grammar'
 _TASK_TREE_MODULE = 'fused_memory.reconciliation.task_filter'
 
 _IMPORT_CLOSURE_PROBE = '''
@@ -1077,7 +1077,7 @@ class TestStatusWordAlternation:
 
     @pytest.mark.parametrize('status', list(TaskStatus), ids=lambda s: s.value)
     def test_every_task_status_spelling_fullmatches(self, status: TaskStatus):
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             COUNT_SNAPSHOT_WORD_ALTERNATION,
             STATUS_WORD_ALTERNATION,
         )
@@ -1087,14 +1087,14 @@ class TestStatusWordAlternation:
                 assert re.fullmatch(alternation, spelling, re.IGNORECASE), spelling
 
     def test_hyphenated_respellings_include_the_named_examples(self):
-        from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+        from fused_memory.recon_state.recon_prose_grammar import STATUS_WORD_ALTERNATION
 
         for spelling in ('in_progress', 'infra hold', 'MERGE_DEFERRED'):
             assert re.fullmatch(STATUS_WORD_ALTERNATION, spelling, re.IGNORECASE), spelling
 
     @pytest.mark.parametrize('word', ['total', 'canceled'])
     def test_count_words_match_only_the_count_snapshot_alternation(self, word: str):
-        from fused_memory.reconciliation.recon_prose_grammar import (
+        from fused_memory.recon_state.recon_prose_grammar import (
             COUNT_SNAPSHOT_WORD_ALTERNATION,
             STATUS_WORD_ALTERNATION,
         )
@@ -1104,12 +1104,12 @@ class TestStatusWordAlternation:
 
     @pytest.mark.parametrize('word', ['stalled', 'open', 'infrahold-x', 'pendings'])
     def test_non_status_words_do_not_fullmatch(self, word: str):
-        from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+        from fused_memory.recon_state.recon_prose_grammar import STATUS_WORD_ALTERNATION
 
         assert re.fullmatch(STATUS_WORD_ALTERNATION, word, re.IGNORECASE) is None
 
     def test_alternation_is_a_self_contained_group(self):
-        from fused_memory.reconciliation.recon_prose_grammar import STATUS_WORD_ALTERNATION
+        from fused_memory.recon_state.recon_prose_grammar import STATUS_WORD_ALTERNATION
 
         pattern = re.compile(rf'\d+\s+{STATUS_WORD_ALTERNATION}\b', re.IGNORECASE)
 

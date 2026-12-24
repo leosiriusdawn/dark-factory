@@ -18,8 +18,8 @@ import pytest
 
 from fused_memory.models.reconciliation import AssembledPayload, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.recon_prose_grammar import is_mixed_temporal_framing
 from fused_memory.reconciliation.prompts.stage2 import build_stage2_system_prompt
-from fused_memory.reconciliation.recon_prose_grammar import is_mixed_temporal_framing
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
