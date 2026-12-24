@@ -66,7 +66,7 @@ from shared.proc_group import terminate_process_group
 from shared.project_layout import verify_outcomes_db
 from shared.psi import cpu_some10_or_none, read_psi_sample
 from shared.python_env import without_python_env_selection
-from shared.secret_env import without_account_pool
+from shared.secret_env import without_secret_env
 from shared.task_metadata import RetryLedger
 from shared.verify_admission import acquire_task_slot, is_gated_role, nice_prefix
 from shared.verify_scope_tag import scope_tag_for, verify_scope_unit_name
@@ -6685,9 +6685,9 @@ def _target_subprocess_env(
     """Build the subprocess env for a TARGET project's verify/build/test spawn.
 
     Starts from ``os.environ`` minus the orchestrator's own venv/uv activation
-    vars (``shared.python_env.without_python_env_selection``), minus the Claude
-    OAuth account pool (``shared/src/shared/secret_env.py::without_account_pool``),
-    minus the orchestrator's ``ORCH_*``
+    vars (``shared.python_env.without_python_env_selection``), minus every
+    secret-named variable (``shared/src/shared/secret_env.py::without_secret_env``;
+    task 15250), minus the orchestrator's ``ORCH_*``
     control-plane namespace (``_ORCH_ENV_PREFIX`` — so an ambient, leaked
     ``ORCH_CONFIG_PATH`` can't make a snapshot-era test load the production
     config; task 2957), minus an enclosing verify's ``TEST_COUNTS_ENV`` (a
@@ -6724,7 +6724,7 @@ def _target_subprocess_env(
     """
     env = {
         k: v
-        for k, v in without_account_pool(without_python_env_selection(os.environ)).items()
+        for k, v in without_secret_env(without_python_env_selection(os.environ)).items()
         if not k.startswith(_ORCH_ENV_PREFIX) and k != TEST_COUNTS_ENV
     }
     env['PYTHONUNBUFFERED'] = '1'
