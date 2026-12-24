@@ -279,6 +279,10 @@ class FlakeSuppression:
     # The offline-lane command whose pass observed this, written into each row's
     # detail; None at every other call site.
     command: str | None = None
+    # fails_in_isolation only: the ids whose failure an isolated re-run reproduced,
+    # worktree-root-relative as the re-run named them. They are prefix-qualified, unlike
+    # test_ids, because they name the test the re-run ran (task 15275).
+    failed_again: tuple[str, ...] = ()
 
 
 def _coerce_test_ids(value: object, *, context: str, warn: bool = True) -> tuple[str, ...]:
@@ -381,8 +385,9 @@ def flake_suppression_from_wire(d: object) -> FlakeSuppression | None:
         # code: `_coerce_test_ids` states the wrap-not-drop rule once so the two paths
         # cannot drift.  A MISSING key is left missing so the `FlakeSuppression(**kwargs)`
         # below still raises for a truncated payload (caught, warned, dropped).
-        if kwargs.get('test_ids') is not None:
-            kwargs['test_ids'] = _coerce_test_ids(kwargs['test_ids'], context='the wire')
+        for ids_field in ('test_ids', 'failed_again'):
+            if kwargs.get(ids_field) is not None:
+                kwargs[ids_field] = _coerce_test_ids(kwargs[ids_field], context='the wire')
 
         if 'evidence' in kwargs:
             kwargs['evidence'] = _evidence_from_wire(kwargs['evidence'])

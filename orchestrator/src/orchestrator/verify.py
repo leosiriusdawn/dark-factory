@@ -13563,21 +13563,29 @@ class _RerunObservation:
 
     Richer than a bare :class:`_RerunOutcome` because the ledger row has to
     NAME why a re-run was uninformative (``non_verdict_cause``, present exactly
-    when the outcome is ``unconfirmable``), and because the merge gate's
+    when the outcome is ``unconfirmable``), because the merge gate's
     existing log line renders the observed ``category``/``passed`` pair
-    verbatim.
+    verbatim, and because a known-red PROBE arm needs the ids a ``failed``
+    re-run reproduced (``failed_again``, task 15275).
     """
 
     outcome: _RerunOutcome
     category: str  # VerifyResult.category of the attempt the outcome rests on ('' when none was observed)
     passed: bool  # VerifyResult.passed of that attempt (False when none was observed)
     non_verdict_cause: _NonVerdictCause | None = None
+    # The original failures' ids this attempt reproduced, as the re-run printed them; only a failed one has any.
+    failed_again: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if (self.outcome is _RerunOutcome.unconfirmable) != (self.non_verdict_cause is not None):
             raise ValueError(
                 f'a {self.outcome} re-run observation carries non_verdict_cause='
                 f'{self.non_verdict_cause!r}; it must be set exactly when unconfirmable'
+            )
+        if self.failed_again and self.outcome is not _RerunOutcome.failed:
+            raise ValueError(
+                f'a {self.outcome} re-run observation carries failed_again='
+                f'{sorted(self.failed_again)!r}; only a failed re-run reproduced a failure'
             )
 
 
@@ -13621,12 +13629,16 @@ def _classify_rerun_result(
         )
     if result.passed:
         return _RerunObservation(_RerunOutcome.passed, result.category, result.passed)
-    if _rerun_errors_reproduce_nothing(original, parse_pytest_failures(result.test_output)):
+    rerun_failures = parse_pytest_failures(result.test_output)
+    if _rerun_errors_reproduce_nothing(original, rerun_failures):
         return _RerunObservation(
             _RerunOutcome.unconfirmable, result.category, result.passed,
             _NonVerdictCause.SETUP_ERRORS_ONLY,
         )
-    return _RerunObservation(_RerunOutcome.failed, result.category, result.passed)
+    return _RerunObservation(
+        _RerunOutcome.failed, result.category, result.passed,
+        failed_again=frozenset(node_ids_of(reproduced_failures(original, rerun_failures))),
+    )
 
 
 def _rerun_errors_reproduce_nothing(
@@ -15307,6 +15319,7 @@ def _observe(
     failing: _FailingOutput,
     stamp: _ObservationStamp,
     reason: str | None = None,
+    failed_again: Iterable[str] = (),
 ) -> FlakeSuppression:
     """The ONLY construction site for a ``FlakeSuppression`` in this module.
 
@@ -15334,6 +15347,7 @@ def _observe(
         evidence=_failure_evidence(ids, failing),
         failing_host=stamp.failing_host,
         rerun_host=stamp.rerun_host,
+        failed_again=tuple(sorted(failed_again)),
     )
 
 
@@ -15671,7 +15685,7 @@ async def confirm_isolated_rerun_verdict(
                 # preserving today's early `return None`.
                 return _observe(
                     FlakeVerdict.fails_in_isolation, node_ids, failing=failing_output,
-                    stamp=stamp,
+                    stamp=stamp, failed_again=observation.failed_again,
                 )
             # We could not RE-RUN this group, which is not evidence the test is
             # red. Reporting it as `fails_in_isolation` would launder an
