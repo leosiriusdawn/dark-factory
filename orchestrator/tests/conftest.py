@@ -113,8 +113,8 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 )
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
-from orchestrator.build_canon_config import BuildCanonConfig  # noqa: E402
 from orchestrator.config import (  # noqa: E402
+    BuildCanonConfig,
     EscalationConfig,
     FusedMemoryConfig,
     GitConfig,
