@@ -72,6 +72,13 @@ class ScoreResult(StrEnum):
     IDLE = 'idle'
 
 
+class _ProbeHolder(StrEnum):
+    """Which kind of decision holds the lane's single probe."""
+
+    LIVE = 'live'
+    BACKGROUND = 'background'
+
+
 class Admission(StrEnum):
     """Why the lane ran no decision for a request."""
 
@@ -140,7 +147,7 @@ class CandidateLane:
         self._background: list[asyncio.Task[CandidateDecision]] = []
         self._preempted: set[asyncio.Task[CandidateDecision]] = set()
         self._freed = asyncio.Event()
-        self._probe_held = False
+        self._probe: _ProbeHolder | None = None
         self._auth_lost = False
 
     # -- state ---------------------------------------------------------------
@@ -213,14 +220,14 @@ class CandidateLane:
         if mode is not ScoreMode.PROBE:
             yield mode
             return
-        if self._probe_held:
+        if self._probe is not None:
             yield ScoreMode.SHED
             return
-        self._probe_held = True
+        self._probe = _ProbeHolder.BACKGROUND
         try:
             yield ScoreMode.PROBE
         finally:
-            self._probe_held = False
+            self._probe = None
 
     async def decide_live(
         self, request: CandidateRequest, *, budget_seconds: float,
@@ -229,13 +236,13 @@ class CandidateLane:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + budget_seconds
         mode = self._backoff.mode(self._clock())
-        if mode is ScoreMode.SHED or (mode is ScoreMode.PROBE and self._probe_held):
+        if mode is ScoreMode.SHED or (mode is ScoreMode.PROBE and self._probe is not None):
             return Admission.BACKING_OFF
         if self._in_flight() >= CANDIDATE_REQUESTS_IN_FLIGHT and not self._background:
             return Admission.AT_CAPACITY
         probe = mode is ScoreMode.PROBE
         if probe:
-            self._probe_held = True
+            self._probe = _ProbeHolder.LIVE
         try:
             victim = self._take_live_slot()
             try:
@@ -252,7 +259,7 @@ class CandidateLane:
             return decision
         finally:
             if probe:
-                self._probe_held = False
+                self._probe = None
 
     def _take_live_slot(self) -> asyncio.Task[CandidateDecision] | None:
         """Hold a slot for a live decision; returns the background decision cancelled to free one, if any."""
@@ -265,9 +272,15 @@ class CandidateLane:
         return victim
 
     async def decide_background(self, request: CandidateRequest) -> CandidateDecision | Admission:
-        """*request* decided once a slot is free; PREEMPTED when a live decision takes its slot first."""
+        """*request* decided once a slot is free; PREEMPTED when a live decision takes its slot first.
+
+        BACKING_OFF, with no call, when the lane is backed off by the time a
+        slot frees, unless a background probe pass holds the probe.
+        """
         while self._in_flight() >= CANDIDATE_REQUESTS_IN_FLIGHT:
             await self._freed.wait()
+        if self._background_backed_off():
+            return Admission.BACKING_OFF
         task = asyncio.create_task(decide_candidate(request, model_call=self._model_call))
         self._background.append(task)
         task.add_done_callback(self._release_background)
@@ -281,6 +294,10 @@ class CandidateLane:
             if task.cancelled():
                 return Admission.PREEMPTED
         return task.result()
+
+    def _background_backed_off(self) -> bool:
+        mode = self._backoff.mode(self._clock())
+        return mode is ScoreMode.SHED or (mode is ScoreMode.PROBE and self._probe is not _ProbeHolder.BACKGROUND)
 
     def _release_background(self, task: asyncio.Task[CandidateDecision]) -> None:
         if task in self._background:

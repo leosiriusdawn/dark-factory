@@ -783,7 +783,8 @@ class TriageObserver:
         trial's work. A throttle, an exhausted quota or a refused key starts
         no further work, nor does a lane that live work has backed off; the
         summary names a stopping fault with any Retry-After. A trial whose slot
-        a live decision took stays pending and is counted as preempted. A
+        a live decision took stays pending and is counted as preempted; one
+        the lane backed off before its call stays pending and ends the pass. A
         trial *decided_live* names is the live writer's to decide, never the
         candidate's here: still pending, it has no live verdict, so its work
         ends without one and is counted as live_unrecorded.
@@ -815,6 +816,8 @@ class TriageObserver:
                 turns.release()
             if decision is Admission.PREEMPTED:
                 preempted += 1
+            elif decision is Admission.BACKING_OFF:
+                halted = True
             elif decision is not None and not isinstance(decision, Admission):
                 counts[decision.action] += 1
                 if any(call.fault in STOPPING_FAULTS for call in decision.calls):
