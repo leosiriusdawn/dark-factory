@@ -465,10 +465,11 @@ def assert_escalated_naming_the_lost_counter(
     assert backend.update_task_calls, 'the counter write must have been attempted'
     assert backend.blob == {}
     mark_blocked.assert_awaited_once()
-    args, kwargs = mark_blocked.await_args
-    assert kwargs.get('escalate_to_human') is True
-    assert counter in args[0]
-    assert FakeMetadataBackend.REFUSAL_REASON in args[0]
+    awaited = mark_blocked.await_args
+    assert awaited is not None
+    assert awaited.kwargs.get('escalate_to_human') is True
+    assert counter in awaited.args[0]
+    assert FakeMetadataBackend.REFUSAL_REASON in awaited.args[0]
 
 
 def wire_metadata_backend(
