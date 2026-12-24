@@ -52,6 +52,7 @@ from orchestrator.stack_base_builder import (
     BuiltBase,
     build_base,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 logger = logging.getLogger(__name__)
 
@@ -433,6 +434,8 @@ class QueuedWorkLaunch:
                 {EARLY_START_METADATA_KEY: early_start_mark()},
                 metadata_mode='merge',
             )
+        except MetadataWriteFailed as exc:
+            logger.warning('Task %s: the early-start mark did not land: %s', self._task_id, exc)
         except Exception:
             logger.exception('Task %s: writing the early-start mark failed', self._task_id)
         self._scheduler.note_queued_work_launched()

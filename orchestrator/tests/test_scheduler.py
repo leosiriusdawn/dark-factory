@@ -1895,12 +1895,14 @@ class TestLandingScopedResetSurvivesARefusal:
         with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
             await scheduler.mark_done('42', kind='merged', sha='abc123')
 
-        assert any(
-            r.levelno == logging.WARNING
+        [warned] = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
             and '42' in r.getMessage()
             and MERGE_CARRIER_HOLD_KEY in r.getMessage()
-            for r in caplog.records
-        )
+        ]
+        assert 'X: no' in warned.getMessage()
+        assert warned.exc_info is None, 'a refusal is routine, not a crash: no traceback'
 
 
 class TestRequeueCooldown:

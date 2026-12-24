@@ -577,7 +577,8 @@ class TestRedriveStampsMergeRetryPending:
                 git_ops, 'get_main_sha', AsyncMock(side_effect=RuntimeError('git down')),
             )
         elif failure == 'update_raises':
-            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=RuntimeError('mcp down')))
+            outage = MetadataWriteFailed.unreachable('5001', ConnectionError('mcp down'))
+            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=outage))
         elif failure == 'update_refused':
             refusal = MetadataWriteFailed.refused('5001', {'error': 'refused', 'error_type': 'X'})
             monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=refusal))
@@ -592,6 +593,8 @@ class TestRedriveStampsMergeRetryPending:
         assert any(
             '5001' in r.getMessage() and 'train-xyz' in r.getMessage() for r in warned
         ), [r.getMessage() for r in warned]
+        if failure in ('update_raises', 'update_refused'):
+            assert all(r.exc_info is None for r in warned), 'a write that did not land is no crash'
         if failure == 'main_sha_raises':
             # base_sha is advisory: the stamp still lands, carrying ''.
             stamps = [

@@ -3016,6 +3016,11 @@ class Scheduler:
             if not reset:
                 return
             await self.update_task(task_id, reset, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s is done, but resetting its landing-scoped metadata %s did not '
+                'land: %s', task_id, sorted(reset), exc,
+            )
         except Exception:
             logger.warning(
                 'Task %s is done, but resetting its landing-scoped metadata %s did not '
