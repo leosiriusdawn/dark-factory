@@ -1,28 +1,26 @@
 #!/usr/bin/env bash
-# reclaim-orphaned-worktrees.sh -- the committed nightly reclaim action for
-# .worktrees-orphaned/ parkings (task 2980). Invoked by
-# scripts/reclaim-orphaned-worktrees.service's ExecStart (systemd .timer-driven,
-# nightly) and directly by scripts/install-reclaim-orphaned-worktrees-timer.sh
-# for the immediate one-time drain of the current backlog.
+# reclaim-orphaned-worktrees.sh -- run one reclaim sweep of the .worktrees-orphaned/
+# parkings of every known project root. ExecStart of
+# scripts/reclaim-orphaned-worktrees.service; the job is described in
+# OPERATIONS.md §"Orphaned-worktree reclaim (04:00)".
 #
-# Unlike scripts/fused-memory-flag-marker-sweep.sh, the reclaim script is
-# STDLIB-ONLY: it does NOT import fused_memory/OrchestratorConfig, so this
-# wrapper runs `python3 <script> --repo "$REPO"` DIRECTLY -- no `uv run --frozen
-# --project`, no `.env` sourcing, and no CONFIG_PATH/PROJECT_ROOT/FALKORDB_URI
-# service-env exports. That decoupling is the whole point of the standalone
-# design (a bug here can't wedge the orchestrator, and it runs in any env).
+# The roots are fused-memory.service's DASHBOARD_KNOWN_PROJECT_ROOTS, read from
+# the installed unit on every run by scripts/lib/known_project_roots.sh. The
+# reclaim script beside this wrapper is stdlib-only, so it runs under plain
+# python3 with no service env.
 #
-# RECLAIM_ORPHANED_WT_CMD overrides the default `python3` interpreter prefix
-# (tests inject a fake recorder here to assert the reclaim script is invoked
-# correctly, without touching real worktrees) -- mirrors the flag-marker
-# wrapper's FLAG_MARKER_SWEEP_CMD seam. REPO is similarly overridable so tests
-# can point it at a tmp dir; it is passed through as --repo so the reclaim runs
-# against that repo's <REPO>/.worktrees-orphaned quarantine base.
+# Seams: RECLAIM_ORPHANED_WT_CMD replaces the `python3` prefix. Arguments pass
+# through, so `--repo R` narrows a run to one root.
 set -euo pipefail
 
-REPO="${REPO:-/home/leo/src/dark-factory}"
+case "${BASH_SOURCE[0]}" in */*) _self_dir="${BASH_SOURCE[0]%/*}" ;; *) _self_dir=. ;; esac
+_roots_lib="$_self_dir/lib/known_project_roots.sh"
+# shellcheck source=lib/known_project_roots.sh
+source "$_roots_lib" || { echo "${0##*/}: ERROR: cannot load the shared project-roots reader $_roots_lib -- refusing to sweep without the fleet's roots." >&2; exit 127; }
+
+import_known_project_roots
 
 # shellcheck disable=SC2206
 CMD=(${RECLAIM_ORPHANED_WT_CMD:-python3})
 
-exec "${CMD[@]}" "$REPO/scripts/reclaim_orphaned_worktrees.py" --repo "$REPO"
+exec "${CMD[@]}" "$_self_dir/reclaim_orphaned_worktrees.py" "$@"
