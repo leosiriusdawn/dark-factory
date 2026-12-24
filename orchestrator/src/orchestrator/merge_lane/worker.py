@@ -16375,7 +16375,9 @@ class SpeculativeMergeWorker:
         behind it to re-anchor at its own dispatch (plans/merge-lane-policy-prd.md
         D3).  ``_inflight`` is empty on return, so no head-failure cascade runs.
         The head's task is marked un-chained, so its re-verify covers its own
-        rebased tree alone, a dispatch-time re-merge included (D3).
+        rebased tree alone, a dispatch-time re-merge included (D3).  A request
+        already alone keeps its alone entry, so a block of its rebased head
+        still releases the rest of its red set.
 
         False when the head did not dispatch: its request was cancelled while
         the gate ran (:meth:`_retire_if_cancelled_during_gate`), or
@@ -16396,9 +16398,10 @@ class SpeculativeMergeWorker:
             candidate, rebased_sha=gate.rebased_sha, rebased_onto=gate.rebased_onto,
             merge_wt=merge_wt, cap_permit=self._merge_ahead_ledger.try_acquire(),
         )
-        self._batch_state.verify_alone(
-            [req.request_id], red_set=None, reason=AloneReason.REBASED_HEAD, scanning=False,
-        )
+        if not self._batch_state.alone(req.request_id):
+            self._batch_state.verify_alone(
+                [req.request_id], red_set=None, reason=AloneReason.REBASED_HEAD, scanning=False,
+            )
         self._note_transition(
             req.request_id, ItemLifecycleState.GATE_REVERIFY,
             ItemLifecycleState.REDISPATCH_PARKED, live_obj=head,
