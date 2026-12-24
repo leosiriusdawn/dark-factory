@@ -1967,6 +1967,25 @@ def _extract_cause_hint(output: str) -> str:
     return meaningful[0].strip()[:200]
 
 
+def _failed_line_node_id(line: str) -> str | None:
+    match = _FAILED_LINE_NODEID_RE.match(line)
+    return None if match is None else strip_xdist_group_suffix(match.group(1))
+
+
+def cause_hint_without(test_output: str, passed_over: Collection[CoveredCheck]) -> str:
+    """The cause hint of *test_output* with the FAILED lines of the checks *passed_over* left out, every other line kept.
+
+    Lines split on '\\n' alone, the ladder's own line model. Which printed id names a passed-over check
+    is ``not_passed_over``'s answer, so a FAILED line in another module with the same relative id is
+    left out too: the joined output does not say which module printed it.
+    """
+    lines = test_output.split('\n')
+    node_ids = [_failed_line_node_id(line) for line in lines]
+    still_failing = set(not_passed_over((node_id for node_id in node_ids if node_id is not None), passed_over))
+    kept = [line for line, node_id in zip(lines, node_ids, strict=True) if node_id is None or node_id in still_failing]
+    return _extract_cause_hint('\n'.join(kept))
+
+
 # ---------------------------------------------------------------------------
 # Failure-anchored excerpting (PART 1, task 2549) — VerifyResult.failure_report
 # used to slice a fixed test_output[-3000:] tail for its "## Test Failures"
@@ -6281,6 +6300,11 @@ class VerifyResult:
                 note=_NO_FAILURE_MARKER_NOTE, logs_listed=logs_listed,
             ))
         return '\n\n'.join(sections) if sections else self.summary
+
+
+def failing_ids_not_passed_over(result: VerifyResult) -> list[str]:
+    """The failing ids *result*'s test output names, less the known-red checks it passed over."""
+    return not_passed_over(_extract_failing_test_ids(result.test_output), result.over_known_red)
 
 
 def _verify_scope_name(scope_tag: str) -> str:
@@ -12136,7 +12160,7 @@ async def _wholly_preexisting_after_flake_gate(
     baseline lookup. ``flake_gate_secs`` is set once the re-run worktree was asked for.
     """
     preexisting = ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING)
-    if not _extract_failing_test_ids(failing_result.test_output):
+    if not failing_ids_not_passed_over(failing_result):
         return preexisting
     cache_key = _mu_fork_confirmed_red_key(main_sha, branch_ids)
     cached = _PROBE_CACHE.get(cache_key)
@@ -12412,7 +12436,7 @@ def probed_failure(result: VerifyResult) -> ProbedFailure:
     """*result* as the contagion guard's record names the failure it was asked about (task 12045)."""
     units = None if result.units is None else verify_evidence.units_from_wire(result.units)
     return ProbedFailure.of(
-        result.category or '', result.cause_hint, units, _extract_failing_test_ids(result.test_output),
+        result.category or '', result.cause_hint, units, failing_ids_not_passed_over(result),
     )
 
 
@@ -12479,7 +12503,7 @@ def _entry_shadows(
             return tip_seeded, None
         prefixes = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
         return tip_seeded, _ids_wholly_in_baseline(
-            _extract_failing_test_ids(failing_result.test_output), known_failing_ids_on_main(main_sha), prefixes,
+            failing_ids_not_passed_over(failing_result), known_failing_ids_on_main(main_sha), prefixes,
         )
     except Exception:
         logger.debug('verify_failure_is_preexisting_on_main: entry shadow facts unreadable', exc_info=True)
@@ -15483,9 +15507,7 @@ async def confirm_isolated_rerun_verdict(
                 reason='other_leg_failed',
             )
 
-        node_ids = not_passed_over(
-            _extract_failing_test_ids(failing_result.test_output), failing_result.over_known_red,
-        )
+        node_ids = failing_ids_not_passed_over(failing_result)
         failing_output = _FailingOutput(failing_result.test_output)
         # PRECONDITION, merge_gate only: a leg that reached no test verdict, or
         # a worker death, means the named failures are not the only unmeasured

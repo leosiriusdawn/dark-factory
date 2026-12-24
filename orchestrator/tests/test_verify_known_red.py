@@ -99,6 +99,92 @@ def test_scenario_26_a_red_partly_covered_keeps_only_the_rest():
     assert result.over_known_red == (T,)
 
 
+def _hinted_red(*printed: str) -> VerifyResult:
+    """A red failing T then V, whose output prints T's FAILED line as *printed* and whose hint names it."""
+    output = ''.join(f'FAILED {node_id} - AssertionError\n' for node_id in (*printed, V_ID))
+    return _red(T_ID, V_ID, test_output=output, cause_hint=f'FAILED {printed[0]} - AssertionError')
+
+
+@pytest.mark.parametrize('printed_t', [
+    pytest.param(T_ID, id='module_relative'),
+    pytest.param(f'{MODULE}/{T_ID}', id='repo_relative'),
+    pytest.param(f'{T_ID}@serial', id='xdist_group'),
+])
+def test_a_partly_covered_red_hints_only_what_still_fails(printed_t: str):
+    red = _hinted_red(printed_t)
+
+    result = subtract_known_red(red, _cover(T))
+
+    assert result.failing_test_ids == [V_ID]
+    assert result.cause_hint == f'FAILED {V_ID} - AssertionError'
+    assert result.test_output == red.test_output
+
+
+def test_the_same_relative_id_failing_in_another_module_stays_counted_but_leaves_the_hint():
+    output = f'FAILED {T_ID} - AssertionError\nFAILED {T_ID} - AssertionError\nFAILED {V_ID} - AssertionError\n'
+    red = _red(
+        T_ID, V_ID, test_output=output,
+        failing_test_ids_by_module={MODULE: [T_ID, V_ID], 'shared': [T_ID]},
+        units=(_unit(MODULE, Leg.TEST), _unit('shared', Leg.TEST)),
+    )
+
+    result = subtract_known_red(red, _cover(T))
+
+    assert result.failing_test_ids == [T_ID, V_ID]
+    assert result.failing_test_ids_by_module == {MODULE: [V_ID], 'shared': [T_ID]}
+    assert result.cause_hint == f'FAILED {V_ID} - AssertionError'
+
+
+def test_a_rest_printing_no_failed_line_hints_the_tally_not_the_passed_over_check():
+    tally = '==================== 1 failed, 5 passed, 1 error in 1.00s ===================='
+    output = '\n'.join([
+        '==================== ERRORS ====================',
+        '__________ ERROR at setup of test_v __________',
+        'E   RuntimeError: fixture broke',
+        '==================== FAILURES ====================',
+        '__________ test_t __________',
+        'E   AssertionError: t broke',
+        '==================== short test summary info ====================',
+        f'FAILED {T_ID} - AssertionError: t broke',
+        f'ERROR {V_ID} - RuntimeError: fixture broke',
+        tally,
+    ])
+
+    result = subtract_known_red(_red(T_ID, V_ID, test_output=output), _cover(T))
+
+    assert result.failing_test_ids == [V_ID]
+    assert result.cause_hint == tally
+    assert 'test_t' not in result.cause_hint
+
+
+def test_a_lone_carriage_return_in_captured_output_is_not_a_line_break():
+    output = '\n'.join([
+        f'FAILED {T_ID} - AssertionError',
+        'progress 50%\rERROR: captured, not at column 0',
+        'E   RuntimeError: fixture broke',
+        f'ERROR {V_ID} - RuntimeError: fixture broke',
+    ])
+
+    result = subtract_known_red(_red(T_ID, V_ID, test_output=output), _cover(T))
+
+    assert result.cause_hint == 'E   RuntimeError: fixture broke'
+
+
+def test_a_wholly_covered_red_carries_no_hint():
+    result = subtract_known_red(_red(T_ID, cause_hint=f'FAILED {T_ID} - AssertionError'), _cover(T))
+
+    assert result.passed
+    assert result.cause_hint == ''
+
+
+def test_a_red_with_nothing_covered_keeps_its_hint():
+    red = _hinted_red(T_ID)
+
+    elsewhere = CoveredCheck(module=MODULE, test_id='tests/test_w.py::test_w', file='orchestrator/tests/test_w.py')
+
+    assert subtract_known_red(red, _cover(elsewhere)).cause_hint == f'FAILED {T_ID} - AssertionError'
+
+
 @pytest.mark.parametrize(
     ('printed', 'junit'),
     [

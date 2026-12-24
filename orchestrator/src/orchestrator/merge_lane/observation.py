@@ -31,7 +31,6 @@ from shared.merge_evidence import (
 )
 
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.known_red_wire import not_passed_over
 from orchestrator.merge_lane import wire
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.culprit_scan import LEG_OF_CHECK_KIND
@@ -44,7 +43,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
 )
 from orchestrator.merge_lane.verify_failure_outcome import infra_red
-from orchestrator.verify import VerifyResult, _extract_failing_test_ids
+from orchestrator.verify import VerifyResult, failing_ids_not_passed_over
 from orchestrator.verify_evidence import (
     GLOBAL_MODULE,
     RAN_OUTCOMES,
@@ -119,7 +118,7 @@ def _failing_checks(result: VerifyResult) -> FailingChecks:
 
 def _test_checks(result: VerifyResult) -> tuple[Check, ...]:
     observed = result.flake_suppression.test_ids if result.flake_suppression is not None else ()
-    ids = observed or not_passed_over(_extract_failing_test_ids(result.test_output), result.over_known_red)
+    ids = observed or failing_ids_not_passed_over(result)
     return tuple(Check(CheckKind.TEST, None, test_id) for test_id in ids)
 
 
