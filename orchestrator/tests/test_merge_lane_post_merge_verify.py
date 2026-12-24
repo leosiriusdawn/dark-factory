@@ -37,6 +37,7 @@ from shared.merge_evidence import Evidence, NoEvidence, ScanBlocker, VerdictFact
 from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.observation import VerdictCapture
 from orchestrator.merge_lane.post_merge_verify import (
     TRIVIAL_PASS_MAIN_RED_REASON_PREFIX,
@@ -90,10 +91,12 @@ class _Scene:
             'timeouts': {}, 'enospc_retries': {}, 'max_timeouts': 3, 'max_enospc': 1,
         }
         kwargs.update(options)
-        return await run_post_merge_verify(
+        out = await run_post_merge_verify(
             self.git_ops, self.req, self.merge_wt,
             merge_sha=self.merge_sha, verifier=verifier, **kwargs,
         )
+        assert not isinstance(out, MainRedRelease), out
+        return out
 
 
 async def _merged_scene(repo: Path, config: OrchestratorConfig, files: dict[str, str]) -> _Scene:

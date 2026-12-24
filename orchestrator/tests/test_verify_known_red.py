@@ -7,12 +7,12 @@ whose report a landing may clear entries from.
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 import textwrap
 from pathlib import Path
 
 import pytest
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.verify import VerifyResult
@@ -31,6 +31,7 @@ V_ID = 'tests/test_v.py::test_v'
 T = CoveredCheck(module=MODULE, test_id=T_ID, file='orchestrator/tests/test_t.py')
 V = CoveredCheck(module=MODULE, test_id=V_ID, file='orchestrator/tests/test_v.py')
 ROOT = 'a' * 40
+_XDIST_RUN_OWN_TIME_BUDGET_SECS = 120.0
 
 # The tail pytest-xdist prints when a worker dies under --max-worker-restart=0.
 WORKER_DEATH_OUTPUT = (
@@ -224,9 +225,9 @@ def test_q10_an_xdist_worker_death_exits_1_like_a_test_failure_and_only_its_outp
             assert True
     '''))
     env = {key: value for key, value in os.environ.items() if not key.startswith('PYTEST_')}
-    proc = subprocess.run(
+    proc = run_on_own_time(
         [sys.executable, '-m', 'pytest', '-n', '2', '--max-worker-restart=0', '-p', 'no:cacheprovider', str(package)],
-        cwd=tmp_path, capture_output=True, text=True, timeout=120, env=env,
+        budget=_XDIST_RUN_OWN_TIME_BUDGET_SECS, cwd=tmp_path, env=env,
     )
     output = proc.stdout + proc.stderr
 
