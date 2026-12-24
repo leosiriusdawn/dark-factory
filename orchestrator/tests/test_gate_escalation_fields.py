@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from escalation.filing import EscalationFiler, Filed, FilingPolicy, ReservedId, TaskSubject
 from escalation.queue import EscalationQueue
 from shared.task_metadata import TriggerChain
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
@@ -29,7 +30,7 @@ from orchestrator.deterministic_runner import (
     DeterministicRunner,
     GateEscalationFields,
     GatePin,
-    build_gate_escalation,
+    build_gate_escalation_draft,
     build_gate_escalation_fields,
     read_human_gate_facts,
 )
@@ -242,48 +243,93 @@ class TestCuratorGatePin:
         assert fields.pin.declared_by == ('task-42-human-curator-gate',)
 
 
-class TestBuildGateEscalation:
-    """Task 9458: the one born-at-L2 record both pure-gate producers file."""
+RESERVED = ReservedId(id=ESC_ID, key='42', queue_dir=Path('/unused-queue'))
 
-    def test_withheld_gate_record_carries_its_reason(self):
+
+class TestBuildGateEscalationDraft:
+    """Task 9458, S1 γ: the one born-at-L2 draft both pure-gate producers file."""
+
+    def test_withheld_gate_draft_carries_its_reason(self):
         task = _human_gate_task()
-        esc = build_gate_escalation(
+        draft = build_gate_escalation_draft(
             task, task['metadata'], ReviewDueWithheld('the config is unusable'),
-            task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+            task_id='42', reserved_id=RESERVED, fired_at=FIRED_AT,
         )
-        assert (esc.id, esc.task_id, esc.agent_role, esc.severity, esc.level) == (
-            ESC_ID, '42', 'orchestrator-deterministic', 'critical', 2,
+        assert (draft.subject, draft.agent_role, draft.severity, draft.reserved_id) == (
+            TaskSubject('42'), 'orchestrator-deterministic', 'critical', RESERVED,
         )
-        assert esc.category == 'milestone_gate'
-        assert esc.review_due is None
-        assert esc.review_due_withheld == 'the config is unusable'
+        assert draft.category == 'milestone_gate'
+        assert draft.review_due is None
+        assert draft.review_due_withheld == 'the config is unusable'
 
-    def test_filing_claimant_run_id_rides_the_record_and_defaults_to_none(self):
+    def test_the_draft_maps_every_task_dependent_field(self):
+        task = _human_gate_task()
+        task['metadata']['gate_options'] = ['approve', 'reject']
+        task['metadata']['human_curator_gate'] = True
+        facts = _facts(None)
+        fields = build_gate_escalation_fields(
+            task, task['metadata'], facts, task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+        )
+        draft = build_gate_escalation_draft(
+            task, task['metadata'], facts, task_id='42', reserved_id=RESERVED, fired_at=FIRED_AT,
+        )
+        assert (draft.category, draft.summary, draft.detail, draft.options) == (
+            fields.category, fields.summary, fields.detail, fields.options,
+        )
+        assert dict(draft.review_due or {}) == dict(fields.review_due or {})
+        assert (draft.pin_declared_by, draft.pin_declared_reason) == (
+            fields.pin.declared_by, fields.pin.reason,
+        )
+
+    def test_filing_claimant_run_id_rides_the_draft_and_defaults_to_none(self):
         task = _plain_gate()
-        stamped = build_gate_escalation(
+        stamped = build_gate_escalation_draft(
             task, task['metadata'], None,
-            task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+            task_id='42', reserved_id=RESERVED, fired_at=FIRED_AT,
             filing_claimant_run_id='run-x',
         )
-        unstamped = build_gate_escalation(
+        unstamped = build_gate_escalation_draft(
             task, task['metadata'], None,
-            task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+            task_id='42', reserved_id=RESERVED, fired_at=FIRED_AT,
         )
         assert stamped.filing_claimant_run_id == 'run-x'
         assert unstamped.filing_claimant_run_id is None
 
-    def test_the_record_task_id_names_the_pin_and_the_review_due(self):
+    def test_the_draft_task_id_names_the_pin_and_the_review_due(self):
         metadata = _human_gate_task()['metadata']
         metadata['human_curator_gate'] = True
-        esc = build_gate_escalation(
+        draft = build_gate_escalation_draft(
             None, metadata, _facts(None),
-            task_id='42', escalation_id=ESC_ID, fired_at=FIRED_AT,
+            task_id='42', reserved_id=RESERVED, fired_at=FIRED_AT,
         )
-        assert esc.task_id == '42'
-        assert esc.pin_declared_by == ['task-42-human-curator-gate']
-        assert esc.review_due is not None
-        assert esc.review_due['human_gate_task_id'] == '42'
+        assert draft.subject == TaskSubject('42')
+        assert draft.pin_declared_by == ('task-42-human-curator-gate',)
+        assert draft.review_due is not None
+        assert draft.review_due['human_gate_task_id'] == '42'
+        assert draft.review_due['launched_from'] == RESERVED.id
 
+    @pytest.mark.asyncio
+    async def test_filed_it_is_a_level_2_record_under_the_reserved_id(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        reserved = await filer.reserve_id(TaskSubject('42'))
+        task = _human_gate_task()
+
+        outcome = await filer.file(
+            build_gate_escalation_draft(
+                task, task['metadata'], _facts(None),
+                task_id='42', reserved_id=reserved, fired_at=FIRED_AT,
+            ),
+            FilingPolicy.none(),
+        )
+
+        assert isinstance(outcome, Filed)
+        assert outcome.id == reserved.id
+        record = queue.get(reserved.id)
+        assert record is not None
+        assert (record.level, record.severity, record.category) == (2, 'critical', 'review_due')
+        assert record.review_due is not None
+        assert record.review_due['launched_from'] == record.id
 
 
 FIXED_NOW = datetime(2026, 10, 5, 12, 30, tzinfo=UTC)

@@ -41,6 +41,7 @@ from escalation.filing import (
     OpenAtLevel,
     Refreshed,
     RefreshOpen,
+    ReservedId,
     RootCause,
     SentinelSubject,
     Subject,
@@ -512,6 +513,10 @@ def _draft_field_names() -> list[str]:
     return [f.name for f in dataclasses.fields(EscalationDraft)]
 
 
+#: Draft fields the filer reads to build the record, rather than record fields.
+_FILER_INPUTS = ('subject', 'id_namespace', 'reserved_id')
+
+
 class TestFilerWriteCore:
 
     def test_every_draft_field_reaches_the_record(self, tmp_path):
@@ -525,7 +530,7 @@ class TestFilerWriteCore:
         assert record.task_id == '4242'
         assert record.level == policy.level == outcome.level
         for name in _draft_field_names():
-            if name in ('subject', 'id_namespace'):
+            if name in _FILER_INPUTS:
                 continue
             assert getattr(record, name) == _as_record_value(_FULL_DRAFT[name]), name
 
@@ -550,7 +555,7 @@ class TestFilerWriteCore:
         )
         escalation_fields = {f.name for f in dataclasses.fields(Escalation)}
         for name in _draft_field_names():
-            if name in ('subject', 'id_namespace'):
+            if name in _FILER_INPUTS:
                 continue
             assert name in escalation_fields, name
             if name == 'filed_via':
@@ -1428,3 +1433,96 @@ class TestLoopContext:
         for esc_id in (parent.id, open_l1.id):
             record = queue.get(esc_id)
             assert record is not None and record.status == 'pending'
+
+
+# ---------------------------------------------------------------------------
+# Reserved ids: a record whose content names its own id
+# ---------------------------------------------------------------------------
+
+
+class TestReservedId:
+
+    @pytest.mark.asyncio
+    async def test_a_reserved_id_is_the_records_id_and_is_never_reused(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+
+        reserved = await filer.reserve_id(TaskSubject('4242'))
+        outcome = await filer.file(_draft(**_REQUIRED_ONLY, reserved_id=reserved), FilingPolicy.none(1))
+        later = await filer.file(_draft(**_REQUIRED_ONLY), FilingPolicy.none(1))
+
+        assert reserved == ReservedId(id='esc-4242-1', key='4242', queue_dir=tmp_path)
+        assert isinstance(outcome, Filed)
+        assert outcome.id == reserved.id
+        record = queue.get(reserved.id)
+        assert record is not None and record.task_id == '4242'
+        assert isinstance(later, Filed)
+        assert later.id == 'esc-4242-2'
+
+    @pytest.mark.asyncio
+    async def test_a_reservation_is_keyed_like_the_drafts_id_namespace(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+
+        namespaced = await filer.reserve_id(TaskSubject('4242'), id_namespace='ns-4242')
+        outcome = await filer.file(
+            _draft(**_REQUIRED_ONLY, id_namespace='ns-4242', reserved_id=namespaced), FilingPolicy.none(1),
+        )
+        assert isinstance(outcome, Filed)
+        assert outcome.id == namespaced.id
+        assert namespaced.id.startswith('esc-ns-4242-')
+
+        by_task = await filer.reserve_id(TaskSubject('4242'))
+        with pytest.raises(ValueError) as info:
+            await filer.file(
+                _draft(**_REQUIRED_ONLY, id_namespace='ns-4242', reserved_id=by_task), FilingPolicy.none(1),
+            )
+        assert "'4242'" in str(info.value) and "'ns-4242'" in str(info.value)
+        assert queue.get(by_task.id) is None
+
+    @pytest.mark.asyncio
+    async def test_a_reservation_from_another_queue_is_refused(self, tmp_path):
+        here, there = tmp_path / 'here', tmp_path / 'there'
+        foreign = await EscalationFiler(EscalationQueue(there)).reserve_id(TaskSubject('4242'))
+        queue = EscalationQueue(here)
+
+        with pytest.raises(ValueError) as info:
+            await EscalationFiler(queue).file(
+                _draft(**_REQUIRED_ONLY, reserved_id=foreign), FilingPolicy.none(1),
+            )
+
+        assert str(here) in str(info.value) and str(there) in str(info.value)
+        assert queue.get_by_task('4242') == []
+
+    @pytest.mark.asyncio
+    async def test_a_reserved_id_already_filed_is_not_overwritten(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        reserved = await filer.reserve_id(TaskSubject('4242'))
+        draft = _draft(**_REQUIRED_ONLY, reserved_id=reserved)
+        first = await filer.file(draft, FilingPolicy.none(1))
+        assert isinstance(first, Filed)
+        path = tmp_path / f'{reserved.id}.json'
+        before = path.read_bytes()
+
+        with pytest.raises(FilingFailed) as info:
+            await filer.file(draft, FilingPolicy.none(1))
+
+        assert reserved.id in str(info.value.__cause__)
+        assert path.read_bytes() == before
+
+    @pytest.mark.asyncio
+    async def test_a_suppressed_filing_leaves_the_reservation_unwritten(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        open_record = await filer.file(_draft(**_REQUIRED_ONLY), FilingPolicy.none(1))
+        assert isinstance(open_record, Filed)
+        reserved = await filer.reserve_id(TaskSubject('4242'))
+
+        outcome = await filer.file(
+            _draft(**_REQUIRED_ONLY, reserved_id=reserved),
+            FilingPolicy(dedup=OpenAtLevel(any_level=True)),
+        )
+
+        assert outcome == Suppressed(open_id=open_record.id, level=1)
+        assert queue.get(reserved.id) is None

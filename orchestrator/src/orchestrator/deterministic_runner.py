@@ -21,15 +21,31 @@ Full dispatch rationale: docs/deterministic-runner.md.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from escalation.models import Escalation, ReviewDueState
+from escalation.categories import EscalationCategory
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingFailed,
+    FilingOutcome,
+    FilingPolicy,
+    OpenAtLevel,
+    ReservedId,
+    Suppressed,
+    TaskSubject,
+    written_id,
+)
+from escalation.models import ReviewDueState
 from shared.before_done_paths import (
     BeforeDonePaths,
     BeforeDonePathsRefused,
@@ -49,6 +65,7 @@ from shared.task_metadata import (
     TriggerChain,
 )
 from shared.task_read import TaskRead, TaskReadFailed
+from shared.task_statuses import TaskStatus
 
 from orchestrator import systemd_inspect
 from orchestrator.before_done_script import (
@@ -63,6 +80,7 @@ from orchestrator.deploy_state import (
     DeployPhase,
     DeployState,
     IllegalDeployTransition,
+    TransitionEscalationSink,
     VerifyBaseline,
     enforce_transition,
 )
@@ -101,7 +119,7 @@ from orchestrator.review_due import (
     first_completion_gate,
     human_gate_chain,
 )
-from orchestrator.scheduler import SetTaskStatusRejected
+from orchestrator.status_write import Failed, Rejected, Written, file_and_block, write_status
 from orchestrator.stop_instruction import detect_stop_instruction
 from orchestrator.systemd_inspect import (
     _deterministic_deploy_health_verdict,
@@ -231,6 +249,10 @@ SELF_RESTART_FAILURE_CATEGORY: str = 'infra_issue'
 
 # The actor named in this runner's own filings and their log lines.
 _RUNNER_ACTOR = 'DeterministicRunner'
+
+# The sites write_status names in its log lines for the done and re-arm writes.
+_DONE_WRITE_SITE = 'DeterministicRunner done write'
+_REARM_SITE = 'DeterministicRunner._rearm_predicate'
 
 # Task 2803 (γ, PRD plans/operational-ask-routing-prd.md): stable, fixed
 # token emitted on a pure-gate born-at-L2 escalation's summary/detail when
@@ -601,49 +623,104 @@ def _is_scheduled_self_deploy_complete(task: dict | None) -> bool:
     return bool(metadata.get('before_done_scheduled_at'))
 
 
-def file_illegal_deploy_transition(
-    escalation_queue: EscalationQueue,
-    task_id: str,
-    old: DeployPhase,
-    new: DeployPhase,
-    *,
-    actor: str,
-) -> None:
-    """DS-2 sink: file a born-at-L2 escalation for an illegal deploy-phase edge *actor* attempted.
+#: The runner's dedup: skip a filing while one of its own records is pending, at any level.
+OWN_ROLE_OPEN = FilingPolicy(dedup=OpenAtLevel(any_level=True, agent_role=DETERMINISTIC_AGENT_ROLE))
+#: The stop-instruction halt's dedup: only an open stop_instruction of ours suppresses it.
+STOP_INSTRUCTION_OPEN = FilingPolicy(dedup=OpenAtLevel(
+    any_level=True, agent_role=DETERMINISTIC_AGENT_ROLE, category=EscalationCategory.STOP_INSTRUCTION,
+))
+#: The status a deterministic task holds while it runs: dispatch is pending-only and nothing
+#: claims it in-progress, so a tail blocks only a task still in this status.
+DISPATCHED_STATUS = TaskStatus.PENDING
 
-    Wired into ``enforce_transition``'s ``escalation_sink`` — files BEFORE
-    ``enforce_transition`` raises ``IllegalDeployTransition``, so an illegal
-    edge is never silently swallowed (D2).  Mirrors the other
-    escalation-filing helpers' construction (sentinel role keeps level=2 past
-    the server downgrade gate) but is unconditional — no dedup guard — since
-    an illegal transition is itself a bug signal that must never be
-    suppressed by an unrelated pending escalation.
-    """
-    esc = Escalation(
-        id=escalation_queue.make_id(task_id),
-        task_id=task_id,
+
+def deterministic_escalation_draft(
+    task_id: str, *, summary: str, detail: str, category: str,
+) -> EscalationDraft:
+    """A born-at-L2 record: the sentinel role keeps severity ``critical`` past the downgrade gate."""
+    return EscalationDraft(
+        subject=TaskSubject(task_id),
         agent_role=DETERMINISTIC_AGENT_ROLE,
         severity='critical',
-        category='illegal_deploy_transition',
-        summary=f'Illegal deploy-phase transition {old} -> {new}'[:200],
+        category=EscalationCategory(category),
+        summary=summary[:200],
+        detail=detail,
+    )
+
+
+def _illegal_deploy_transition_draft(
+    task_id: str, old: DeployPhase, new: DeployPhase, *, actor: str,
+) -> EscalationDraft:
+    """The born-at-L2 record for an illegal deploy-phase edge *actor* attempted."""
+    return deterministic_escalation_draft(
+        task_id,
+        summary=f'Illegal deploy-phase transition {old} -> {new}',
         detail=(
             f'{actor} attempted an illegal deploy-phase '
             f'transition {old!r} -> {new!r} for task {task_id}. This '
             f'indicates a bug in {actor} or corrupted deploy_state metadata — '
             'investigate before resuming.'
         ),
-        level=2,
+        category=EscalationCategory.ILLEGAL_DEPLOY_TRANSITION,
     )
-    escalation_queue.submit(esc)
+
+
+async def file_illegal_deploy_transition(
+    filer: EscalationFiler,
+    task_id: str,
+    old: DeployPhase,
+    new: DeployPhase,
+    *,
+    actor: str,
+) -> None:
+    """DS-2: file a born-at-L2 escalation for an illegal deploy-phase edge *actor* attempted.
+
+    Never deduplicated: an illegal transition is itself a bug signal that an
+    unrelated pending escalation must not suppress.  Reached through
+    :func:`deploy_transition_sink`.
+    """
+    outcome = await filer.file(
+        _illegal_deploy_transition_draft(task_id, old, new, actor=actor), FilingPolicy.none(),
+    )
     logger.error(
         '%s: filed L2 illegal_deploy_transition escalation '
         '%s for task %s (%s -> %s)',
-        actor, esc.id, task_id, old, new,
+        actor, written_id(outcome), task_id, old, new,
     )
 
 
-def file_deterministic_escalation(
-    escalation_queue: EscalationQueue,
+@asynccontextmanager
+async def deploy_transition_sink(
+    filer: EscalationFiler, *, actor: str,
+) -> AsyncIterator[TransitionEscalationSink]:
+    """A sync ``enforce_transition`` sink whose illegal edges are filed before the block is left.
+
+    ``enforce_transition`` raises ``IllegalDeployTransition`` right after the
+    sink returns, so the sink only records the edge; the filing is awaited on
+    the way out, so the record is on disk before the exception reaches any
+    caller.  A filing that fails is logged, never raised, so callers still
+    see ``IllegalDeployTransition``.
+    """
+    edges: list[tuple[str, DeployPhase, DeployPhase]] = []
+
+    def sink(task_id: str, old: DeployPhase, new: DeployPhase) -> None:
+        edges.append((task_id, old, new))
+
+    try:
+        yield sink
+    finally:
+        for task_id, old, new in edges:
+            try:
+                await file_illegal_deploy_transition(filer, task_id, old, new, actor=actor)
+            except FilingFailed as exc:
+                logger.error(
+                    '%s: could not file the illegal_deploy_transition escalation for task %s '
+                    '(%s -> %s): %s', actor, task_id, old, new, exc, exc_info=exc,
+                )
+
+
+async def file_deterministic_escalation(
+    filer: EscalationFiler,
     task_id: str,
     *,
     actor: str,
@@ -653,35 +730,30 @@ def file_deterministic_escalation(
 ) -> str | None:
     """File a born-at-L2 escalation unless one of ours is pending; its id, or None when skipped.
 
-    *actor* names the filer in the log lines.  Dedup rationale:
-    ``DeterministicRunner._file_infra_issue_and_block``.
+    *actor* names the filer in the log lines.  Dedup: :data:`OWN_ROLE_OPEN`.
     """
-    existing_pending = escalation_queue.get_by_task(
-        task_id, status='pending', agent_role=DETERMINISTIC_AGENT_ROLE,
+    outcome = await filer.file(
+        deterministic_escalation_draft(task_id, summary=summary, detail=detail, category=category),
+        OWN_ROLE_OPEN,
     )
-    if existing_pending:
+    return _log_deterministic_filing(actor, task_id, outcome, category)
+
+
+def _log_deterministic_filing(actor: str, task_id: str, outcome: FilingOutcome, category: str) -> str | None:
+    """Log a born-at-L2 filing under *actor*; the written id, or None when an open record suppressed it."""
+    if isinstance(outcome, Suppressed):
         logger.info(
-            '%s: task %s already has %d pending escalation(s) — '
+            '%s: task %s already has pending escalation %s — '
             'skipping re-file (%s dedup guard)',
-            actor, task_id, len(existing_pending), category,
+            actor, task_id, outcome.open_id, category,
         )
         return None
-    esc = Escalation(
-        id=escalation_queue.make_id(task_id),
-        task_id=task_id,
-        agent_role=DETERMINISTIC_AGENT_ROLE,
-        severity='critical',
-        category=category,
-        summary=summary[:200],
-        detail=detail,
-        level=2,
-    )
-    escalation_queue.submit(esc)
+    esc_id = written_id(outcome)
     logger.info(
         '%s: filed L2 %s escalation %s for task %s',
-        actor, category, esc.id, task_id,
+        actor, category, esc_id, task_id,
     )
-    return esc.id
+    return esc_id
 
 
 @dataclass(frozen=True)
@@ -746,7 +818,7 @@ def build_gate_escalation_fields(
 
     ``DeterministicRunner._file_milestone_gate_and_block`` and
     ``Harness._recover_stranded_deterministic_gate`` both reach it through
-    :func:`build_gate_escalation` with *human_gate* from
+    :func:`build_gate_escalation_draft` with *human_gate* from
     :func:`read_human_gate_facts`, so a recovered gate matches the runner's
     filing. ``HumanGateFacts`` files ``review_due``
     (plans/completion-driven-triggers-prd.md C4); anything else files
@@ -797,41 +869,41 @@ def build_gate_escalation_fields(
     )
 
 
-def build_gate_escalation(
+def build_gate_escalation_draft(
     task: dict | None,
     metadata: dict,
     human_gate: HumanGateFacts | ReviewDueWithheld | None,
     *,
     task_id: str,
-    escalation_id: str,
+    reserved_id: ReservedId,
     fired_at: str,
     filing_claimant_run_id: str | None = None,
-) -> Escalation:
-    """The born-at-L2 record both pure-gate producers file.
+) -> EscalationDraft:
+    """The born-at-L2 draft both pure-gate producers file, under *reserved_id*.
 
     Wraps :func:`build_gate_escalation_fields`, so the runner's filing and
     ``Harness._recover_stranded_deterministic_gate``'s re-file map the fields
-    onto the record in one place.
+    onto the draft in one place; ``review_due.launched_from`` names the
+    reserved id, which the filer writes the record under.
     """
     fields = build_gate_escalation_fields(
         task, metadata, human_gate,
-        task_id=task_id, escalation_id=escalation_id, fired_at=fired_at,
+        task_id=task_id, escalation_id=reserved_id.id, fired_at=fired_at,
     )
-    return Escalation(
-        id=escalation_id,
-        task_id=task_id,
+    return EscalationDraft(
+        subject=TaskSubject(task_id),
         agent_role=DETERMINISTIC_AGENT_ROLE,
         severity='critical',
-        category=fields.category,
-        summary=fields.summary,
+        category=EscalationCategory(fields.category),
+        summary=fields.summary or f'Deterministic gate for task {task_id}',
         detail=fields.detail,
-        options=list(fields.options),
-        level=2,
+        options=fields.options,
         filing_claimant_run_id=filing_claimant_run_id,
         review_due=fields.review_due,
         review_due_withheld=fields.review_due_withheld,
-        pin_declared_by=list(fields.pin.declared_by),
+        pin_declared_by=fields.pin.declared_by,
         pin_declared_reason=fields.pin.reason,
+        reserved_id=reserved_id,
     )
 
 
@@ -840,7 +912,7 @@ async def read_human_gate_facts(
 ) -> HumanGateFacts | ReviewDueWithheld | None:
     """A human gate's chain and facts, or why it withholds ``review_due``; ``None`` for any other gate.
 
-    Both producers call it before :func:`build_gate_escalation`, so
+    Both producers call it before :func:`build_gate_escalation_draft`, so
     they cannot read the chain, the project or the completion gate
     differently. Nothing is read for a gate that is not a human gate.
     """
@@ -974,6 +1046,7 @@ class DeterministicRunner:
     ):
         self.scheduler = scheduler
         self.escalation_queue = escalation_queue
+        self._filer = EscalationFiler(escalation_queue)
         self._unit_inspector = unit_inspector
         self._script_runner = script_runner
         self._own_unit_resolver = own_unit_resolver
@@ -1318,143 +1391,139 @@ class DeterministicRunner:
         metadata: dict | None = None,
         category: str = 'infra_issue',
     ) -> WorkflowOutcome:
-        """File a born-at-L2 infra_issue escalation and set the task to blocked.
+        """File a born-at-L2 ``infra_issue`` escalation and block the task; always BLOCKED.
 
-        Reuses β's escalation construction pattern (sentinel role keeps level=2
-        past the server downgrade gate).  Includes a dedup guard — if a pending
-        escalation already exists (e.g. prior crash-safe re-dispatch), filing is
-        skipped to avoid duplicate L2 escalations.
-
-        The trailing ``set_task_status(..., 'blocked')`` write is best-effort
-        (task 2066 amendment): callers — including
-        ``_writeback_deploy_success`` on writeback-budget exhaustion — may
-        reach this method with the scheduler's own connection persistently
-        severed, i.e. the same failure mode that triggered the escalation in
-        the first place.  The escalation itself is already durable at this
-        point (``EscalationQueue.submit`` writes to local disk, independent of
-        fused-memory), so a failure to *also* persist the 'blocked' status
-        must not propagate — doing so would defeat this method's "always
-        returns BLOCKED, never a raw exception" contract in exactly the
-        scenario it exists to cover.
+        Deduplicated by :data:`OWN_ROLE_OPEN` (e.g. a prior crash-safe
+        re-dispatch already filed one).  The block write follows
+        docs/deterministic-runner.md "The block write".
 
         ``category`` (task 4678 / r3, PRD ``docs/prds/
         recurring-deterministic-tasks.md`` decision R-D6) overrides the filed
         category.  The ONLY non-default callers are ``_run_predicate``'s three
         no-verdict arms and its refused rc==0 close (through ``_set_done``)
         when the task is a RECURRENCE CARRIER, which file
-        ``MILESTONE_CHECK_FAILED_CATEGORY`` instead so every failure leg of a
-        recurring chain sits in one deny-listed, discriminable category
-        (contract C-5).  Nothing else changes: the dedup guard, the deploy-only
-        phase advance, the best-effort blocked write and the "always returns
-        BLOCKED, never a raw exception" contract are all category-agnostic, and
-        the three log lines below interpolate the category so a carrier's logs
-        read ``milestone_check_failed`` rather than a lie.
-
-        THIS method — not ``_file_predicate_escalation_and_block`` — is the
-        right home for that override precisely BECAUSE it does not stamp
-        ``gate_escalated_at``.  The verdict helper does, and task 4065
-        established that a no-verdict leg must NOT (the check is re-attempted
-        on the next dispatch instead of being latched into section-1's
-        resolve-to-done path).  r3 is a CATEGORY change only, so routing the
-        carrier arms through the stamping helper would smuggle in a semantic
-        change nobody asked for.  Widened here rather than copied into a new
-        predicate-specific helper for the reason task 2632's amendment gave
-        when it extracted ``_deploy_outer_timeout``: a second copy of the dedup
-        guard and the best-effort blocked write could silently drift apart, on
-        a path whose whole contract is that it never raises.
+        ``MILESTONE_CHECK_FAILED_CATEGORY`` so every failure leg of a
+        recurring chain sits in one discriminable category (contract C-5).
+        This method, not ``_file_predicate_escalation_and_block``, carries that
+        override because it does not stamp ``gate_escalated_at``: task 4065
+        established that a no-verdict leg must be re-attempted on the next
+        dispatch rather than latched into section 1's resolve-to-done path.
 
         ``metadata``, when passed by a DEPLOY-path caller (``before_done``
-        set — every ``run()``-internal call site qualifies; ``_run_predicate``
-        never passes it), best-effort advances ``deploy_state.phase`` to
-        ``ESCALATED`` too (ζ DS-1) — same tolerate-a-severed-connection
-        posture as the trailing blocked-status write below, since the
-        escalation above is already durable regardless. Skipped entirely
-        (reviewer amendment, task 2240) when the CURRENT phase is already
-        ``ESCALATED`` or ``DONE``: on the rare crash-resume edge where the
-        deploy already reached one of those phases but resolution could not
-        be proven (e.g. the runner's own escalation record is missing or
-        expired), a bare re-advance would attempt a pinned-illegal
-        self-loop, filing a spurious ``illegal_deploy_transition`` L2 on top
-        of the ``infra_issue`` one filed above — the skip avoids that noise
-        without weakening DS-2 loudness, since the phase is already at (or
-        past) the target.
-
-        Consequence of that phase advance failing (reviewer amendment, task
-        2240): if it raises transiently — e.g. the SAME severed connection
-        that triggered this escalation in the first place — the disk-backed
-        escalation above is still filed, but ``deploy_state.phase`` stays at
-        its PRE-escalation value (typically ``RAN``) instead of advancing to
-        ``ESCALATED``. Once a human resolves that escalation, the runner's
-        resume path reads ``phase != ESCALATED`` and treats it as a
-        crash-window rather than a resolved gate — re-filing a fresh
-        ``infra_issue`` and blocking again instead of driving to done, i.e.
-        one spurious extra human round-trip. This self-heals: the re-filed
-        escalation's OWN best-effort advance retries the SAME
-        ``RAN -> ESCALATED`` edge, and once the connection recovers it lands,
-        after which the next resolution correctly proves ``phase ==
-        ESCALATED`` and resumes to done. No state is corrupted either way —
-        only convergence is delayed by one extra escalate/resolve cycle.
+        set; ``_run_predicate`` never passes it), also advances
+        ``deploy_state.phase`` to ``ESCALATED`` between the filing and the
+        block: :meth:`_escalate_deploy_phase`.
 
         Returns:
             WorkflowOutcome.BLOCKED
         """
-        file_deterministic_escalation(
-            self.escalation_queue, task_id,
-            actor=_RUNNER_ACTOR, summary=summary, detail=detail, category=category,
+        before_block = None
+        if metadata is not None and metadata.get('before_done') is not None:
+            before_block = partial(self._escalate_deploy_phase, task_id, metadata)
+        return await self._file_and_block(
+            task_id,
+            deterministic_escalation_draft(task_id, summary=summary, detail=detail, category=category),
+            OWN_ROLE_OPEN,
+            site='DeterministicRunner._file_infra_issue_and_block',
+            before_block=before_block,
         )
 
-        if metadata is not None and metadata.get('before_done') is not None:
-            _current_deploy_state = DeployState.from_metadata(metadata)
-            if _current_deploy_state is not None and _current_deploy_state.phase in (
-                DeployPhase.ESCALATED, DeployPhase.DONE,
-            ):
-                # Reviewer amendment (task 2240): already at (or past)
-                # ESCALATED — e.g. this is the rare crash-resume edge where
-                # phase==ESCALATED but resolution_proven is false (the
-                # runner's own escalation record is missing/expired), so
-                # execution reaches this unknown-crash infra_issue path
-                # again. A bare re-advance would attempt an illegal
-                # ESCALATED->ESCALATED (or DONE->ESCALATED) self-loop —
-                # neither edge is in _LEGAL — filing a SPURIOUS born-at-L2
-                # illegal_deploy_transition escalation on top of the
-                # infra_issue one just filed above. Skip the redundant
-                # advance; the infra_issue escalation is already the loud
-                # signal for this crash.
-                logger.debug(
-                    'DeterministicRunner: task %s deploy_state already at '
-                    'phase=%s — skipping redundant ESCALATED advance',
-                    task_id, _current_deploy_state.phase,
-                )
-            else:
-                try:
-                    await self._advance_deploy_phase(
-                        task_id, metadata, DeployPhase.ESCALATED,
-                        phase_timestamp=datetime.now(UTC).isoformat(),
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        'DeterministicRunner: task %s deploy_state phase-escalated '
-                        'advance failed (%s: %s) — the infra_issue escalation above '
-                        'is already durable regardless',
-                        task_id, type(exc).__name__, exc,
-                    )
+    async def _escalate_deploy_phase(self, task_id: str, metadata: dict) -> None:
+        """Best-effort ``deploy_state.phase -> ESCALATED`` after a deploy-path filing (ζ DS-1).
 
+        Skipped (reviewer amendment, task 2240) when the CURRENT phase is
+        already ``ESCALATED`` or ``DONE``: on the rare crash-resume edge where
+        the deploy reached one of those phases but resolution could not be
+        proven (the runner's own record missing or expired), a re-advance
+        would attempt a pinned-illegal self-loop and file a spurious
+        ``illegal_deploy_transition`` L2 on top of the escalation just filed.
+
+        A failed advance (e.g. the same severed connection that caused the
+        escalation) is logged, never raised: the escalation is already on
+        disk.  The phase then stays at its pre-escalation value, so a human
+        resolving the escalation sends the next dispatch down the
+        crash-window path, which re-files and retries this same edge; once the
+        connection recovers it lands.  Only convergence is delayed, by one
+        escalate/resolve cycle.
+        """
+        current = DeployState.from_metadata(metadata)
+        if current is not None and current.phase in (DeployPhase.ESCALATED, DeployPhase.DONE):
+            logger.debug(
+                'DeterministicRunner: task %s deploy_state already at '
+                'phase=%s — skipping redundant ESCALATED advance',
+                task_id, current.phase,
+            )
+            return
         try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
-            logger.info('DeterministicRunner: task %s blocked — %s', task_id, category)
+            await self._advance_deploy_phase(
+                task_id, metadata, DeployPhase.ESCALATED,
+                phase_timestamp=datetime.now(UTC).isoformat(),
+            )
         except Exception as exc:
-            # Do NOT let a still-severed connection turn this into a
-            # propagated exception — it would bubble past run() into the
-            # harness's generic handler and produce a SILENT blocked report,
-            # defeating the point of filing a durable escalation above.
             logger.warning(
-                'DeterministicRunner: task %s blocked-status writeback failed '
-                '(connection may still be severed): %s: %s — the infra_issue '
-                'escalation is already durable on local disk, so returning '
-                'BLOCKED regardless',
+                'DeterministicRunner: task %s deploy_state phase-escalated '
+                'advance failed (%s: %s) — the escalation filed before it '
+                'is already durable regardless',
                 task_id, type(exc).__name__, exc,
             )
+
+    async def _file_and_block(
+        self,
+        task_id: str,
+        draft: EscalationDraft,
+        policy: FilingPolicy,
+        *,
+        site: str,
+        before_block: Callable[[], Awaitable[None]] | None = None,
+    ) -> WorkflowOutcome:
+        """Every tail's file-then-block (:func:`orchestrator.status_write.file_and_block`), logged; BLOCKED."""
+        outcome = await file_and_block(
+            self._filer, self.scheduler, task_id, draft, policy,
+            expected_status=DISPATCHED_STATUS, site=site, before_block=before_block,
+        )
+        _log_deterministic_filing(_RUNNER_ACTOR, task_id, outcome.filing, draft.category)
+        if isinstance(outcome.block, Written):
+            logger.info('DeterministicRunner: task %s blocked — %s', task_id, draft.category)
         return WorkflowOutcome.BLOCKED
+
+    async def _write_done(
+        self,
+        task_id: str,
+        done_provenance: dict,
+        *,
+        description: str,
+        category: str = 'infra_issue',
+    ) -> WorkflowOutcome | Failed:
+        """Write done; a refused write blocks the task behind one *category* escalation naming the refusal.
+
+        A refusal reporting the row already terminal lost a race, so it is DONE
+        with nothing filed. ``metadata=None`` skips the deploy-phase advance:
+        the action ran and only the done write was refused. A write that
+        raised (``set_task_status``'s transient-exhaustion ``RuntimeError``
+        included) comes back as :class:`Failed` for the caller to route.
+        """
+        outcome = await write_status(
+            self.scheduler, task_id, TaskStatus.DONE,
+            done_provenance=done_provenance, site=_DONE_WRITE_SITE,
+        )
+        match outcome:
+            case Written():
+                return WorkflowOutcome.DONE
+            case Rejected(error=error) if error.row_already_terminal:
+                logger.info(
+                    'DeterministicRunner: task %s done write refused but the row is '
+                    'already %s — nothing to block',
+                    task_id, error.old_status,
+                )
+                return WorkflowOutcome.DONE
+            case Rejected(error=error):
+                refused = describe_refused_done(error, description=description)
+                return await self._file_infra_issue_and_block(
+                    task_id, summary=refused.summary, detail=refused.detail,
+                    metadata=None, category=category,
+                )
+            case Failed():
+                return outcome
 
     async def _set_done(
         self,
@@ -1464,35 +1533,13 @@ class DeterministicRunner:
         description: str,
         category: str = 'infra_issue',
     ) -> WorkflowOutcome:
-        """Write done; a refused write blocks the task behind one *category* escalation naming the refusal.
-
-        A refusal reporting the row already terminal lost a race, so it is DONE
-        with nothing filed. ``metadata=None`` skips the deploy-phase advance:
-        the action ran and only the done write was refused. Any other
-        exception, including ``set_task_status``'s transient-exhaustion
-        ``RuntimeError``, propagates.
-        """
-        try:
-            await self.scheduler.set_task_status(task_id, 'done', done_provenance=done_provenance)
-        except SetTaskStatusRejected as exc:
-            if exc.row_already_terminal:
-                logger.info(
-                    'DeterministicRunner: task %s done write refused but the row is '
-                    'already %s — nothing to block',
-                    task_id, exc.old_status,
-                )
-                return WorkflowOutcome.DONE
-            logger.warning(
-                'DeterministicRunner: task %s done write refused (%s) — blocking '
-                'behind an escalation instead of leaving the task pending: %s',
-                task_id, exc.error_code, exc,
-            )
-            refused = describe_refused_done(exc, description=description)
-            return await self._file_infra_issue_and_block(
-                task_id, summary=refused.summary, detail=refused.detail,
-                metadata=None, category=category,
-            )
-        return WorkflowOutcome.DONE
+        """:meth:`_write_done`, with a write that raised propagating its exception."""
+        outcome = await self._write_done(
+            task_id, done_provenance, description=description, category=category,
+        )
+        if isinstance(outcome, Failed):
+            raise outcome.exc
+        return outcome
 
     async def _file_stop_instruction_and_block(
         self,
@@ -1503,13 +1550,14 @@ class DeterministicRunner:
         """File a born-at-L2 stop_instruction escalation and set the task to blocked.
 
         Task 2509 (reconciliation finding 0aac21b4): mirrors
-        ``_file_infra_issue_and_block``'s dedup guard, escalation construction,
-        and best-effort blocked-status writeback, but uses ``category=
+        ``_file_infra_issue_and_block`` but uses ``category=
         'stop_instruction'`` so the halt is distinguishable from an infra
         fault — and, critically, does NOT stamp ``metadata.gate_escalated_at``.
+        The block write follows docs/deterministic-runner.md "The block write".
 
-        Unlike ``_file_infra_issue_and_block``'s dedup guard, this one is
-        scoped to ``category == 'stop_instruction'`` (review amendment): a
+        Unlike ``_file_infra_issue_and_block``'s dedup, this one
+        (:data:`STOP_INSTRUCTION_OPEN`) is scoped to ``category ==
+        'stop_instruction'`` (review amendment): a
         pre-existing, unrelated pending escalation on the same task (e.g. an
         ``infra_issue`` filed by a prior crash) must not silently suppress
         filing THIS one — the stop-instruction halt is a distinct, higher-
@@ -1539,56 +1587,14 @@ class DeterministicRunner:
         Returns:
             WorkflowOutcome.BLOCKED
         """
-        # category-scoped (review amendment): get_by_task has no server-side
-        # category filter, so filter client-side — an unrelated pending
-        # escalation (e.g. infra_issue) on the same task must not suppress
-        # filing this one. See the docstring note above.
-        existing_pending = [
-            e for e in self.escalation_queue.get_by_task(
-                task_id, status='pending', agent_role=DETERMINISTIC_AGENT_ROLE,
-            )
-            if e.category == 'stop_instruction'
-        ]
-        if existing_pending:
-            logger.info(
-                'DeterministicRunner: task %s already has %d pending '
-                'stop_instruction escalation(s) — skipping re-file '
-                '(stop_instruction dedup guard)',
-                task_id, len(existing_pending),
-            )
-        else:
-            esc = Escalation(
-                id=self.escalation_queue.make_id(task_id),
-                task_id=task_id,
-                agent_role=DETERMINISTIC_AGENT_ROLE,
-                severity='critical',
-                category='stop_instruction',
-                summary=summary[:200],
-                detail=detail,
-                level=2,
-            )
-            self.escalation_queue.submit(esc)
-            logger.info(
-                'DeterministicRunner: filed L2 stop_instruction escalation %s for task %s',
-                esc.id, task_id,
-            )
-
-        try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
-            logger.info('DeterministicRunner: task %s blocked — stop_instruction', task_id)
-        except Exception as exc:
-            # Same rationale as _file_infra_issue_and_block: a still-severed
-            # connection must not turn this into a propagated exception — the
-            # escalation is already durable on local disk, so return BLOCKED
-            # regardless.
-            logger.warning(
-                'DeterministicRunner: task %s blocked-status writeback failed '
-                '(connection may still be severed): %s: %s — the stop_instruction '
-                'escalation is already durable on local disk, so returning '
-                'BLOCKED regardless',
-                task_id, type(exc).__name__, exc,
-            )
-        return WorkflowOutcome.BLOCKED
+        return await self._file_and_block(
+            task_id,
+            deterministic_escalation_draft(
+                task_id, summary=summary, detail=detail, category=EscalationCategory.STOP_INSTRUCTION,
+            ),
+            STOP_INSTRUCTION_OPEN,
+            site='DeterministicRunner._file_stop_instruction_and_block',
+        )
 
     async def _file_curator_adjudication_missing_and_block(
         self, task_id: str, task: dict, metadata: dict,
@@ -1601,10 +1607,9 @@ class DeterministicRunner:
         "the human reviewed the content".
 
         Modelled on ``_file_stop_instruction_and_block``: a born-at-L2
-        ``Escalation`` that survives the server's downgrade gate, and a
-        best-effort blocked writeback wrapped so a severed fused-memory
-        connection cannot turn a durable on-disk escalation into a propagated
-        exception.
+        record that survives the server's downgrade gate, blocked as
+        docs/deterministic-runner.md "The block write" says.  Its id is
+        reserved first, because its remediation snippets name it.
 
         NO dedup guard (reviewer amendment).  ``_file_stop_instruction_and_block``
         carries one because its caller is not gated on the pending set; this
@@ -1640,7 +1645,8 @@ class DeterministicRunner:
         # its actual target project via --config, so a cwd-derived value would
         # silently aim most operators at the wrong project.
         project_root = _snippet_project_root(self.scheduler)
-        escalation_id = self.escalation_queue.make_id(task_id)
+        reserved = await self._filer.reserve_id(TaskSubject(task_id))
+        escalation_id = reserved.id
         detail = (
             f"Task {task_id} ({title!r}) is a deterministic pure gate marked "
             f"`metadata.{HUMAN_CURATOR_GATE_KEY}`, meaning it closes only when a "
@@ -1681,48 +1687,19 @@ class DeterministicRunner:
         # empty, so any filter written here would be unreachable by
         # construction.
         pin = curator_gate_pin(task_id, metadata)
-        esc = Escalation(
-            id=escalation_id,
-            task_id=task_id,
-            agent_role=DETERMINISTIC_AGENT_ROLE,
-            severity='critical',
-            category=CURATOR_ADJUDICATION_MISSING_CATEGORY,
-            summary=summary[:200],
-            detail=detail,
-            level=2,
-            pin_declared_by=list(pin.declared_by),
+        draft = dataclasses.replace(
+            deterministic_escalation_draft(
+                task_id, summary=summary, detail=detail,
+                category=CURATOR_ADJUDICATION_MISSING_CATEGORY,
+            ),
+            pin_declared_by=pin.declared_by,
             pin_declared_reason=pin.reason,
+            reserved_id=reserved,
         )
-        self.escalation_queue.submit(esc)
-        logger.info(
-            'DeterministicRunner: filed L2 curator_adjudication_missing '
-            'escalation %s for task %s',
-            esc.id, task_id,
+        return await self._file_and_block(
+            task_id, draft, FilingPolicy.none(),
+            site='DeterministicRunner._file_curator_adjudication_missing_and_block',
         )
-
-        try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
-            logger.info(
-                'DeterministicRunner: task %s blocked — curator adjudication missing',
-                task_id,
-            )
-        except Exception as exc:
-            # Same rationale as _file_stop_instruction_and_block: the escalation
-            # is already durable on local disk, so return BLOCKED regardless.
-            logger.warning(
-                'DeterministicRunner: task %s blocked-status writeback failed '
-                '(connection may still be severed): %s: %s — the '
-                'curator_adjudication_missing escalation is already durable on '
-                'local disk, so returning BLOCKED regardless',
-                task_id, type(exc).__name__, exc,
-            )
-        return WorkflowOutcome.BLOCKED
-
-    def _deploy_transition_escalation_sink(
-        self, task_id: str, old: DeployPhase, new: DeployPhase,
-    ) -> None:
-        """DS-2 sink for every ``_advance_deploy_phase``: see :func:`file_illegal_deploy_transition`."""
-        file_illegal_deploy_transition(self.escalation_queue, task_id, old, new, actor=_RUNNER_ACTOR)
 
     def _compute_deploy_phase_advance(
         self,
@@ -1730,6 +1707,7 @@ class DeterministicRunner:
         metadata: dict,
         new_phase: DeployPhase,
         *,
+        escalation_sink: TransitionEscalationSink,
         verify_baseline: VerifyBaseline | dict | None = None,
         phase_timestamp: str | None = None,
     ) -> DeployState:
@@ -1737,8 +1715,8 @@ class DeterministicRunner:
 
         Pure computation, no I/O — reads the CURRENT phase from *metadata*
         (the in-memory dict threaded through ``run()``), enforces the
-        transition (files a loud escalation then raises on an illegal edge
-        via ``_deploy_transition_escalation_sink``), and returns the new
+        transition (an illegal edge goes to *escalation_sink*, a
+        :func:`deploy_transition_sink`, then raises), and returns the new
         ``DeployState`` with the OLD ``ran_at``/``verified_at``/
         ``escalated_at``/``verify_baseline`` evidence carried forward.
 
@@ -1766,10 +1744,7 @@ class DeterministicRunner:
         """
         old_state = DeployState.from_metadata(metadata)
         old_phase = old_state.phase if old_state is not None else None
-        enforce_transition(
-            old_phase, new_phase, task_id=task_id,
-            escalation_sink=self._deploy_transition_escalation_sink,
-        )
+        enforce_transition(old_phase, new_phase, task_id=task_id, escalation_sink=escalation_sink)
 
         if verify_baseline is not None and not isinstance(verify_baseline, VerifyBaseline):
             verify_baseline = VerifyBaseline(**verify_baseline)
@@ -1815,10 +1790,11 @@ class DeterministicRunner:
         state-construction logic this wraps, including what
         ``phase_timestamp`` does.
         """
-        new_state = self._compute_deploy_phase_advance(
-            task_id, metadata, new_phase,
-            verify_baseline=verify_baseline, phase_timestamp=phase_timestamp,
-        )
+        async with deploy_transition_sink(self._filer, actor=_RUNNER_ACTOR) as sink:
+            new_state = self._compute_deploy_phase_advance(
+                task_id, metadata, new_phase, escalation_sink=sink,
+                verify_baseline=verify_baseline, phase_timestamp=phase_timestamp,
+            )
         payload = {**new_state.to_metadata(), **(evidence or {})}
         await self.scheduler.update_task(task_id, payload, metadata_mode='merge')
         metadata['deploy_state'] = new_state.to_metadata()['deploy_state']
@@ -1939,10 +1915,11 @@ class DeterministicRunner:
         # verified deploy still converges to done — the escalation sink
         # already made the anomaly loud (file-before-raise).
         try:
-            verified_deploy_state = self._compute_deploy_phase_advance(
-                task_id, metadata, DeployPhase.VERIFIED,
-                phase_timestamp=verified_iso,
-            )
+            async with deploy_transition_sink(self._filer, actor=_RUNNER_ACTOR) as sink:
+                verified_deploy_state = self._compute_deploy_phase_advance(
+                    task_id, metadata, DeployPhase.VERIFIED, escalation_sink=sink,
+                    phase_timestamp=verified_iso,
+                )
             deploy_state_payload = verified_deploy_state.to_metadata()
         except IllegalDeployTransition as exc:
             logger.warning(
@@ -2001,33 +1978,30 @@ class DeterministicRunner:
                 'pid=%s unit=%s — setting done',
                 task_id, pid, target_unit,
             )
-            try:
-                return await self._set_done(
-                    task_id,
-                    _build_done_provenance(
-                        _deploy_done_kind(target_unit),
-                        pid=pid,
-                        active_enter_timestamp=active_enter_timestamp,
-                        unit=target_unit,
-                    ),
-                    description=description,
-                )
-            except Exception as exc:
-                # set_task_status already exhausted its own transient retry
-                # budget (the shared orchestrator.fm_retry schedule, task
-                # 2706) before raising — the connection may still be
-                # severed.  Retry the done-write within the SAME writeback
-                # budget rather than letting this propagate out of run()
-                # (stamped stays True — no re-stamp).
-                logger.warning(
-                    'DeterministicRunner: task %s done-write failed (attempt %d/%d): '
-                    '%s: %s — connection may still be severed; retrying',
-                    task_id, attempt + 1, attempts,
-                    type(exc).__name__, exc,
-                )
-                if attempt < len(backoffs):
-                    await self._sleeper(backoffs[attempt])
-                continue
+            done = await self._write_done(
+                task_id,
+                _build_done_provenance(
+                    _deploy_done_kind(target_unit),
+                    pid=pid,
+                    active_enter_timestamp=active_enter_timestamp,
+                    unit=target_unit,
+                ),
+                description=description,
+            )
+            if not isinstance(done, Failed):
+                return done
+            # set_task_status already exhausted its own transient retry budget
+            # (the shared orchestrator.fm_retry schedule, task 2706) before
+            # raising — the connection may still be severed.  Retry the
+            # done-write within the SAME writeback budget (stamped stays True —
+            # no re-stamp).
+            logger.info(
+                'DeterministicRunner: task %s done-write attempt %d/%d failed — '
+                'connection may still be severed; retrying',
+                task_id, attempt + 1, attempts,
+            )
+            if attempt < len(backoffs):
+                await self._sleeper(backoffs[attempt])
 
         # Budget exhausted — fused-memory never recovered in-window.  File a
         # durable, connection-independent local escalation (EscalationQueue.submit
@@ -2068,9 +2042,9 @@ class DeterministicRunner:
     async def _file_milestone_gate_and_block(
         self, task_id: str, task: dict, metadata: dict
     ) -> WorkflowOutcome:
-        """File the gate's born-at-L2 escalation and block the task.
+        """File the gate's born-at-L2 escalation, stamp ``gate_escalated_at``, and block.
 
-        The record comes from :func:`build_gate_escalation`:
+        The record comes from :func:`build_gate_escalation_draft`:
         ``milestone_gate``, or ``review_due`` for a ``trigger_chain`` human gate.
 
         Encapsulates section 3's gate-filing logic for reuse by:
@@ -2078,49 +2052,11 @@ class DeterministicRunner:
         - The (b-self) crash-resume path when ``always_escalates=True``
           (crash between ``before_done_scheduled_at`` stamp and gate filing).
 
-        Includes a dedup guard — if a pending escalation already exists
-        (e.g. prior crash-safe re-dispatch), filing is skipped to avoid
-        duplicate L2 escalations.  Stamps ``gate_escalated_at`` so the
-        next resume routes through section-1 quiescence.
-
-        Task 4048 (recovered task-2240 review suggestion): on the DEPLOY
-        path (``before_done`` set), the ``gate_escalated_at`` stamp normally
-        rides along with a ``deploy_state.phase`` advance to ``ESCALATED``
-        (DS-1, ζ) — but that advance is SKIPPED when the CURRENT phase is
-        already ``ESCALATED`` or ``DONE``, e.g. the rare crash-resume edge
-        where a prior ``_file_infra_issue_and_block`` advanced phase to
-        ``ESCALATED`` without stamping ``gate_escalated_at`` and a later
-        ``always_escalates=True`` dispatch reaches this gate again. Both
-        ``ESCALATED->ESCALATED`` and ``DONE->ESCALATED`` are pinned-illegal
-        edges, so a bare re-advance would file a spurious born-at-L2
-        ``illegal_deploy_transition`` escalation on top of the
-        ``milestone_gate`` one just filed above. Unlike
-        ``_file_infra_issue_and_block``'s equivalent guard, the skip here
-        does NOT drop the write entirely — ``gate_escalated_at`` is still
-        stamped (stamp-only, no ``deploy_state`` payload), because that
-        stamp is what routes the next dispatch through section-1
-        quiescence/resolve-to-done; dropping it would permanently deny the
-        task that fork rather than merely delay it. This mirrors the
-        stamp-only fallback precedent in
-        ``deterministic_runner.py::DeterministicRunner._writeback_deploy_success``.
-
-        Consequence of that deploy-path write failing (task 4048, mirroring
-        ``_file_infra_issue_and_block``'s equivalent paragraph): both arms
-        above (the stamp-only skip and the legal-edge full advance) are
-        best-effort — a transient failure (e.g. the same severed connection
-        that might be the reason this gate is being filed at all) is caught
-        and logged rather than propagated. The ``milestone_gate`` escalation
-        filed above is already durable on local disk regardless, so a failed
-        write here simply means ``gate_escalated_at`` stays unset — which is
-        exactly the crash-safe file-before-stamp ordering already documented
-        above: the next dispatch finds no stamp, re-files the gate (the
-        dedup guard skips re-submitting since the escalation is still
-        pending) and retries the same write, rather than the exception
-        escaping ``run()`` and leaving the task neither done nor cleanly
-        blocked. Swallowing the exception here converts an escaped raise
-        into this already-designed recovery rather than adding a new one.
-        The pure-gate stamp (``before_done`` unset) is best-effort the same
-        way: a ``MetadataWriteFailed`` is logged and the task still blocks.
+        Deduplicated by :data:`OWN_ROLE_OPEN` (e.g. a prior crash-safe
+        re-dispatch already filed it).  The ``gate_escalated_at`` stamp
+        (:meth:`_stamp_gate_escalated`) runs between the filing and the block,
+        so the next resume routes through section-1 quiescence; the block write
+        follows docs/deterministic-runner.md "The block write".
 
         Returns:
             ``WorkflowOutcome.BLOCKED``
@@ -2128,39 +2064,41 @@ class DeterministicRunner:
         # One instant: the review_due payload's fired_at and the
         # gate_escalated_at stamp, which strand recovery re-files with.
         now_iso = self._clock().isoformat()
-
-        # File the born-at-L2 escalation FIRST (crash-safe ordering: a stamp
-        # failure on the following update_task re-files the gate on next dispatch
-        # rather than silently skipping it).
-        existing_pending = self.escalation_queue.get_by_task(
-            task_id, status='pending', agent_role=DETERMINISTIC_AGENT_ROLE,
+        # The shared builder, so strand recovery re-files the same gate.
+        human_gate = await read_human_gate_facts(self.scheduler, task, metadata)
+        draft = build_gate_escalation_draft(
+            task, metadata, human_gate,
+            task_id=task_id, reserved_id=await self._filer.reserve_id(TaskSubject(task_id)),
+            fired_at=now_iso,
         )
-        if existing_pending:
-            logger.info(
-                'DeterministicRunner: task %s already has %d pending escalation(s) — '
-                'skipping re-file (gate_escalated_at stamp must have failed on prior dispatch)',
-                task_id, len(existing_pending),
-            )
-        else:
-            # The shared builder, so strand recovery re-files the same gate.
-            human_gate = await read_human_gate_facts(self.scheduler, task, metadata)
-            esc_id = self.escalation_queue.make_id(task_id)
-            esc = build_gate_escalation(
-                task, metadata, human_gate,
-                task_id=task_id, escalation_id=esc_id, fired_at=now_iso,
-            )
-            self.escalation_queue.submit(esc)
-            logger.info(
-                'DeterministicRunner: filed L2 %s gate escalation %s for task %s',
-                esc.category, esc.id, task_id,
-            )
+        return await self._file_and_block(
+            task_id, draft, OWN_ROLE_OPEN,
+            site='DeterministicRunner._file_milestone_gate_and_block',
+            before_block=partial(self._stamp_gate_escalated, task_id, task, metadata, now_iso),
+        )
 
-        # Stamp gate_escalated_at AFTER successful escalation submit.  ζ: on the
-        # DEPLOY path (before_done set — this helper is also reached from the
-        # self-restart and cross-unit act-then-ask fallthroughs, and the
-        # self-restart crash-resume re-file), this atomically advances
-        # deploy_state.phase to ESCALATED too (DS-1). A pure gate
-        # (before_done=None) is not a deploy and gets no deploy_state.
+    async def _stamp_gate_escalated(
+        self, task_id: str, task: dict, metadata: dict, now_iso: str,
+    ) -> None:
+        """Stamp ``gate_escalated_at`` after the gate filing; best-effort: a failed stamp write is logged.
+
+        File-before-stamp ordering: a stamp that does not land leaves the
+        next dispatch to re-file behind the dedup (the record is still
+        pending) and retry the stamp.
+
+        On the DEPLOY path (``before_done`` set: this helper is also reached
+        from the self-restart and cross-unit act-then-ask fallthroughs, and
+        the self-restart crash-resume re-file), the stamp rides a
+        ``deploy_state.phase`` advance to ``ESCALATED`` (DS-1, ζ) — SKIPPED
+        (task 4048) when the CURRENT phase is already ``ESCALATED`` or
+        ``DONE``, where a re-advance would be a pinned-illegal edge filing a
+        spurious ``illegal_deploy_transition``.  The skip still stamps
+        ``gate_escalated_at`` alone, because that stamp is what routes the
+        next dispatch through section-1 quiescence/resolve-to-done (the
+        stamp-only fallback precedent in ``_writeback_deploy_success``).  A
+        pure gate (``before_done`` unset) is not a deploy and gets no
+        ``deploy_state``.
+        """
         if metadata.get('before_done') is not None:
             # Task 4048 amendment: pre-bind so both names are defined on every
             # path into `except` below, including one raised by the
@@ -2227,27 +2165,6 @@ class DeterministicRunner:
                     task_id, exc,
                 )
 
-        # Set status to blocked — gate awaits human decision.  Best-effort, same
-        # as _file_infra_issue_and_block (reviewer amendment): the escalation +
-        # gate_escalated_at stamp above are already durable, so a severed
-        # connection on this trailing write must not propagate and mask them
-        # behind a raw exception.
-        try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
-            logger.info(
-                'DeterministicRunner: task %s blocked at deterministic gate', task_id,
-            )
-        except Exception as exc:
-            logger.warning(
-                'DeterministicRunner: task %s blocked-status writeback failed '
-                '(connection may still be severed): %s: %s — the milestone_gate '
-                'escalation is already durable on local disk, so returning '
-                'BLOCKED regardless',
-                task_id, type(exc).__name__, exc,
-            )
-
-        return WorkflowOutcome.BLOCKED
-
     async def _file_predicate_escalation_and_block(
         self,
         task_id: str,
@@ -2277,23 +2194,31 @@ class DeterministicRunner:
         instant the check ran, so it agrees with the streak record's
         ``last_checked_at``.
 
-        Includes a dedup guard — if a pending escalation already exists (e.g.
-        prior crash-safe re-dispatch), filing is skipped to avoid duplicate L2
-        escalations.
+        Deduplicated by :data:`OWN_ROLE_OPEN`; the stamp runs between the
+        filing and the block, and the block write follows
+        docs/deterministic-runner.md "The block write".
 
         Returns:
             WorkflowOutcome.BLOCKED
         """
-        file_deterministic_escalation(
-            self.escalation_queue, task_id,
-            actor=_RUNNER_ACTOR, summary=summary, detail=detail, category=category,
+        return await self._file_and_block(
+            task_id,
+            deterministic_escalation_draft(task_id, summary=summary, detail=detail, category=category),
+            OWN_ROLE_OPEN,
+            site='DeterministicRunner._file_predicate_escalation_and_block',
+            before_block=partial(self._stamp_predicate_verdict, task_id, category, stamps, now),
         )
 
-        # Stamp gate_escalated_at AFTER successful escalation submit (file-before-stamp
-        # ordering, same as _file_milestone_gate_and_block) so a stamp failure re-files
-        # on the next dispatch rather than silently skipping it.  A predicate NEVER
-        # stamps before_done_ran_at — there is no I1 side effect to guard here, so a
-        # stamp that did not land is logged and the task still blocks.
+    async def _stamp_predicate_verdict(
+        self, task_id: str, category: str, stamps: dict, now: datetime,
+    ) -> None:
+        """Stamp ``gate_escalated_at`` and *stamps* after a verdict filing; a refused write is logged.
+
+        File-before-stamp ordering, as :meth:`_stamp_gate_escalated`.  A
+        predicate NEVER stamps ``before_done_ran_at``: there is no I1 side
+        effect to guard, so a stamp that did not land is logged and the task
+        still blocks.
+        """
         try:
             await self.scheduler.update_task(
                 task_id,
@@ -2303,27 +2228,10 @@ class DeterministicRunner:
         except MetadataWriteFailed as exc:
             logger.warning(
                 'DeterministicRunner: %s gate_escalated_at stamp did not land (%s) '
-                '— the %s escalation above is already durable, and the next '
+                '— the %s escalation filed before it is already durable, and the next '
                 'dispatch re-stamps behind the dedup guard',
                 task_id, exc, category,
             )
-
-        # Best-effort, same as _file_infra_issue_and_block (reviewer amendment):
-        # the escalation + gate_escalated_at stamp above are already durable, so
-        # a severed connection on this trailing write must not propagate and
-        # mask them behind a raw exception.
-        try:
-            await self.scheduler.set_task_status(task_id, 'blocked')
-            logger.info('DeterministicRunner: task %s blocked — %s', task_id, category)
-        except Exception as exc:
-            logger.warning(
-                'DeterministicRunner: task %s blocked-status writeback failed '
-                '(connection may still be severed): %s: %s — the %s escalation '
-                'is already durable on local disk, so returning BLOCKED regardless',
-                task_id, type(exc).__name__, exc, category,
-            )
-
-        return WorkflowOutcome.BLOCKED
 
     async def _run_predicate(
         self, task_id: str, before_done: dict, description: str, metadata: dict,
@@ -2774,15 +2682,19 @@ class DeterministicRunner:
             task_id, record.consecutive, self._predicate_recheck_stall_cap, next_check_at,
             render_verdict(verdict),
         )
-        try:
-            await self.scheduler.set_task_status(task_id, 'pending')
-        except Exception as exc:
-            logger.warning(
-                'DeterministicRunner: task %s pending-status writeback failed after the '
-                're-arm (%s: %s) — milestone.at is already advanced, so the gate stays '
-                'withheld until next_check_at regardless',
-                task_id, type(exc).__name__, exc,
-            )
+        status_write = await write_status(
+            self.scheduler, task_id, TaskStatus.PENDING, site=_REARM_SITE,
+        )
+        match status_write:
+            case Written():
+                pass
+            case Rejected() | Failed():
+                logger.info(
+                    'DeterministicRunner: task %s re-arm pending write lost — milestone.at '
+                    'is already advanced, so the gate stays withheld until next_check_at '
+                    'regardless',
+                    task_id,
+                )
         return WorkflowOutcome.REQUEUED
 
     async def _stall_predicate(
@@ -3822,8 +3734,8 @@ class DeterministicRunner:
 
                 async def _completion_failure(exc: Exception) -> WorkflowOutcome:
                     # Defense-in-depth (task 2004): ANY exception in the restart-fn ->
-                    # stamp -> scheduled-done-write window (including a terminal write
-                    # rejected by the provenance validator) must surface LOUDLY instead
+                    # stamp window, and a scheduled-done write that raised (a refused
+                    # one blocks through _write_done itself), must surface LOUDLY instead
                     # of bubbling past Harness._run_slot's generic `except Exception`
                     # handler, which returns a silent BLOCKED TaskReport with no
                     # escalation and no way to self-heal — the exact signature observed
@@ -3897,25 +3809,27 @@ class DeterministicRunner:
                             'fire_delay_secs': on_active_secs,
                         }},
                     )
-
-                    if not always_escalates:
-                        logger.info(
-                            'DeterministicRunner: task %s self-restart scheduled — '
-                            'transient_unit=%s on_active_secs=%d — setting done',
-                            task_id, transient_unit, on_active_secs,
-                        )
-                        return await self._set_done(
-                            task_id,
-                            _build_done_provenance(
-                                SCHEDULED_DEPLOY_PROVENANCE_KIND,
-                                unit=target_unit,
-                                transient_unit=transient_unit,
-                                fire_delay_secs=on_active_secs,
-                            ),
-                            description=description,
-                        )
+                    scheduled_provenance = None if always_escalates else _build_done_provenance(
+                        SCHEDULED_DEPLOY_PROVENANCE_KIND,
+                        unit=target_unit,
+                        transient_unit=transient_unit,
+                        fire_delay_secs=on_active_secs,
+                    )
                 except Exception as exc:
                     return await _completion_failure(exc)
+
+                if scheduled_provenance is not None:
+                    logger.info(
+                        'DeterministicRunner: task %s self-restart scheduled — '
+                        'transient_unit=%s on_active_secs=%d — setting done',
+                        task_id, transient_unit, on_active_secs,
+                    )
+                    done = await self._write_done(
+                        task_id, scheduled_provenance, description=description,
+                    )
+                    if isinstance(done, Failed):
+                        return await _completion_failure(done.exc)
+                    return done
                 # always_escalates=True (act-then-ask, non-exemplar): fall through
                 # to the gate (section 3) WITHOUT running the blocking cross-unit
                 # deploy.  The `if not self_target:` guard below ensures the

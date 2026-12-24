@@ -12073,11 +12073,337 @@ class TestCrossUnitDeployCarriesBeforeDoneEnv:
         assert 'environment variable name' in pending[0].detail
 
 
+class _RowStore:
+    """A store holding one row, as the server does: get_task answers it, update_task
+    merges into its metadata and runs *on_update*, and set_task_status refuses a
+    non-terminal write to a terminal row (the terminal-exit gate).
+
+    *cancel_at_status_write* cancels the row just before a status write lands,
+    as a recon cancel racing the block write would.
+    """
+
+    def __init__(self, task: dict, *, on_update=None, cancel_at_status_write: bool = False) -> None:
+        self.row = {**task, 'status': 'pending', 'metadata': dict(task['metadata'])}
+        self.on_update = on_update
+        self.cancel_at_status_write = cancel_at_status_write
+        self.status_calls: list[str] = []
+
+    async def get_task(self, task_id: str, /) -> dict:
+        return {**self.row, 'metadata': dict(self.row['metadata'])}
+
+    async def update_task(self, task_id: str, metadata: dict, *, metadata_mode: str) -> bool:
+        self.row['metadata'].update(metadata)
+        if self.on_update is not None:
+            self.on_update(metadata, self.row)
+        return True
+
+    async def set_task_status(self, task_id: str, status: str, /, **kwargs) -> None:
+        from orchestrator.scheduler import TerminalExitRejection
+
+        self.status_calls.append(str(status))
+        if self.cancel_at_status_write:
+            self.row['status'] = 'cancelled'
+        old = self.row['status']
+        if old in ('done', 'cancelled') and status not in ('done', 'cancelled'):
+            raise TerminalExitRejection(task_id, old_status=old, target_status=status, raw='{}')
+        self.row['status'] = status
+
+
+def _set_status_on_gate_stamp(status: str):
+    def on_update(metadata: dict, row: dict) -> None:
+        if 'gate_escalated_at' in metadata:
+            row['status'] = status
+    return on_update
+
+
+def _only_record(queue: EscalationQueue, task_id: str) -> Escalation:
+    (record,) = queue.get_by_task(task_id)
+    return record
+
+
+@pytest.mark.asyncio
+class TestBlockWriteRereadsStatus:
+    """S1 γ (task 3887's race): every tail files, runs its stamp, re-reads the row,
+    and blocks only a task still pending; a terminal task's filing is resolved benign."""
+
+    async def test_a_gate_cancelled_during_its_stamp_is_not_blocked_and_its_filing_is_moot(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _gate_task(task_id='3887')
+        store = _RowStore(task, on_update=_set_status_on_gate_stamp('cancelled'))
+        queue = EscalationQueue(tmp_path)
+        runner = DeterministicRunner(scheduler=store, escalation_queue=queue)
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert store.status_calls == []
+        assert store.row['status'] == 'cancelled'
+        gate = _only_record(queue, '3887')
+        assert gate.category == 'milestone_gate'
+        assert (gate.status, gate.resolution_class) == ('resolved', 'benign')
+
+    async def test_a_gate_deferred_during_its_stamp_is_not_blocked_and_its_filing_stays_open(
+        self, tmp_path: Path, caplog,
+    ):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _gate_task(task_id='3887')
+        store = _RowStore(task, on_update=_set_status_on_gate_stamp('deferred'))
+        queue = EscalationQueue(tmp_path)
+        runner = DeterministicRunner(scheduler=store, escalation_queue=queue)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.status_write'):
+            outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert store.status_calls == []
+        assert store.row['status'] == 'deferred'
+        assert _only_record(queue, '3887').status == 'pending'
+        assert any(
+            'deferred' in r.getMessage() for r in caplog.records if r.name == 'orchestrator.status_write'
+        )
+
+    async def test_a_cancel_landing_after_the_reread_resolves_the_gate_benign(self, tmp_path: Path):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _gate_task(task_id='3887')
+        store = _RowStore(task, cancel_at_status_write=True)
+        queue = EscalationQueue(tmp_path)
+        runner = DeterministicRunner(scheduler=store, escalation_queue=queue)
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert store.status_calls == ['blocked']
+        assert store.row['status'] == 'cancelled'
+        gate = _only_record(queue, '3887')
+        assert (gate.status, gate.resolution_class) == ('resolved', 'benign')
+
+    async def test_a_stop_instruction_task_deferred_as_it_files_is_not_blocked(self, tmp_path: Path):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(
+            task_id='400', description='Investigate the failure, but do not apply any fix yet.',
+        )
+        store = _RowStore(task)
+        queue = EscalationQueue(tmp_path)
+        queue.set_notify_callback(lambda esc: store.row.__setitem__('status', 'deferred'))
+        runner = DeterministicRunner(
+            scheduler=store, escalation_queue=queue,
+            unit_inspector=AsyncMock(), script_runner=AsyncMock(),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert store.status_calls == []
+        stop = _only_record(queue, '400')
+        assert (stop.category, stop.status) == ('stop_instruction', 'pending')
+
+    async def test_an_infra_issue_whose_task_is_cancelled_during_the_escalated_advance_is_moot(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        def cancel_on_escalated(metadata: dict, row: dict) -> None:
+            if (metadata.get('deploy_state') or {}).get('phase') == 'escalated':
+                row['status'] = 'cancelled'
+
+        task = _deploy_task(task_id='850', target_unit='orchestrator-reify.service')
+        store = _RowStore(task, on_update=cancel_on_escalated)
+        queue = EscalationQueue(tmp_path)
+        runner = DeterministicRunner(
+            scheduler=store,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(return_value=_BASELINE_UNIT_STATE),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            own_unit_resolver=lambda: 'orchestrator-reify.service',
+            restart_scheduler=AsyncMock(return_value=(1, 'systemd-run failed')),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert store.row['status'] == 'cancelled'
+        assert store.row['metadata']['deploy_state']['phase'] == 'escalated'
+        assert store.status_calls == []
+        infra = _only_record(queue, '850')
+        assert infra.category == 'infra_issue'
+        assert (infra.status, infra.resolution_class) == ('resolved', 'benign')
+
+
+def _status_side_effect(**by_status):
+    """A set_task_status side effect raising the exception given for a status (``done=...``)."""
+    def side_effect(_task_id, status, **_kwargs):
+        error = by_status.get(str(status))
+        if error is not None:
+            raise error
+    return side_effect
+
+
+def _statuses(scheduler) -> list[str]:
+    return [str(c.args[1]) for c in scheduler.set_task_status.await_args_list]
+
+
+@pytest.mark.asyncio
+class TestDoneWriteOutcomes:
+    """S1 γ: the done write's outcomes, as the writeback retry, the self-restart
+    branch and the plain closes each handle them."""
+
+    async def test_a_failed_done_write_is_retried_within_the_writeback_budget(self, tmp_path: Path):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(task_id='2066', target_unit='orchestrator-reify.service')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        scheduler.set_task_status = AsyncMock(side_effect=[RuntimeError('transient'), None])
+        runner = DeterministicRunner(
+            scheduler=scheduler,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(side_effect=[_BASELINE_UNIT_STATE, _FRESH_UNIT_STATE]),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            writeback_backoffs=[0.01] * 2,
+            sleeper=AsyncMock(),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.DONE
+        assert _statuses(scheduler) == ['done', 'done']
+        stamps = [
+            c for c in scheduler.update_task.await_args_list
+            if 'before_done_verified_at' in c.args[1]
+        ]
+        assert len(stamps) == 1
+        assert queue.get_by_task('2066') == []
+
+    async def test_a_refused_done_write_blocks_behind_one_infra_issue_without_retrying(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.scheduler import SetTaskStatusRejected
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(task_id='2066', target_unit='orchestrator-reify.service')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        refusal = SetTaskStatusRejected(
+            '2066', 'done_provenance_invalid', raw='{}', old_status='pending', target_status='done',
+        )
+        scheduler.set_task_status = AsyncMock(side_effect=_status_side_effect(done=refusal))
+        runner = DeterministicRunner(
+            scheduler=scheduler,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(side_effect=[_BASELINE_UNIT_STATE, _FRESH_UNIT_STATE]),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            writeback_backoffs=[0.01] * 2,
+            sleeper=AsyncMock(),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert _statuses(scheduler) == ['done', 'blocked']
+        [infra] = queue.get_by_task('2066', status='pending')
+        assert infra.category == 'infra_issue'
+
+    async def test_a_failed_self_restart_done_write_routes_to_the_completion_failure(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(task_id='850', target_unit='orchestrator-reify.service')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        scheduler.set_task_status = AsyncMock(
+            side_effect=_status_side_effect(done=RuntimeError('transient')),
+        )
+        runner = DeterministicRunner(
+            scheduler=scheduler,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(return_value=_BASELINE_UNIT_STATE),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            own_unit_resolver=lambda: 'orchestrator-reify.service',
+            restart_scheduler=AsyncMock(return_value=(0, 'scheduled')),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert _statuses(scheduler) == ['done', 'blocked']
+        [infra] = queue.get_by_task('850', status='pending')
+        assert infra.summary.startswith('Self-restart completion failed')
+
+    async def test_a_self_restart_done_refused_for_a_terminal_row_is_done(self, tmp_path: Path):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.scheduler import SetTaskStatusRejected
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(task_id='850', target_unit='orchestrator-reify.service')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        refusal = SetTaskStatusRejected(
+            '850', 'done_provenance_invalid', raw='{}', old_status='cancelled', target_status='done',
+        )
+        scheduler.set_task_status = AsyncMock(side_effect=_status_side_effect(done=refusal))
+        runner = DeterministicRunner(
+            scheduler=scheduler,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(return_value=_BASELINE_UNIT_STATE),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            own_unit_resolver=lambda: 'orchestrator-reify.service',
+            restart_scheduler=AsyncMock(return_value=(0, 'scheduled')),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.DONE
+        assert _statuses(scheduler) == ['done']
+        assert queue.get_by_task('850') == []
+
+    async def test_a_failed_done_write_on_a_plain_close_propagates(self, tmp_path: Path):
+        from orchestrator.deterministic_runner import DeterministicRunner
+
+        task = _gate_task(task_id='99', gate_escalated_at='2026-07-01T00:05:00+00:00')
+        queue = EscalationQueue(tmp_path)
+        _seed_resolved_gate(queue, '99')
+        scheduler = _mock_scheduler(task)
+        scheduler.set_task_status = AsyncMock(
+            side_effect=_status_side_effect(done=RuntimeError('transient exhausted')),
+        )
+        runner = DeterministicRunner(scheduler=scheduler, escalation_queue=queue)
+
+        with pytest.raises(RuntimeError, match='transient exhausted'):
+            await runner.run(_make_assignment(task))
+
+        assert _statuses(scheduler) == ['done']
+
+
+class _RaisingSubmitQueue(EscalationQueue):
+    """A real queue whose every submit raises, as a full disk would."""
+
+    def submit(self, escalation: Escalation) -> str:
+        raise OSError(f'no space left writing {escalation.id}')
+
+
 class TestFileIllegalDeployTransition:
-    """The DS-2 sink is a module-level function, so the scheduled-deploy settler
+    """The DS-2 filing is a module-level function, so the scheduled-deploy settler
     files the same born-at-L2 record as the runner does."""
 
-    def test_files_one_born_at_l2_record_naming_both_phases(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_files_one_born_at_l2_record_naming_both_phases(self, tmp_path):
+        from escalation.filing import EscalationFiler
+
         from orchestrator.deploy_state import DeployPhase
         from orchestrator.deterministic_runner import (
             DETERMINISTIC_AGENT_ROLE,
@@ -12085,8 +12411,9 @@ class TestFileIllegalDeployTransition:
         )
 
         queue = EscalationQueue(tmp_path)
-        file_illegal_deploy_transition(
-            queue, '7238', DeployPhase.SCHEDULED, DeployPhase.DONE, actor='ScheduledDeploySettler',
+        await file_illegal_deploy_transition(
+            EscalationFiler(queue), '7238', DeployPhase.SCHEDULED, DeployPhase.DONE,
+            actor='ScheduledDeploySettler',
         )
 
         [record] = queue.get_by_task('7238')
@@ -12099,42 +12426,124 @@ class TestFileIllegalDeployTransition:
         assert record.detail.startswith('ScheduledDeploySettler attempted')
         assert 'DeterministicRunner' not in record.detail
 
+    @pytest.mark.asyncio
+    async def test_a_second_illegal_edge_is_never_suppressed(self, tmp_path):
+        from escalation.filing import EscalationFiler
+
+        from orchestrator.deploy_state import DeployPhase
+        from orchestrator.deterministic_runner import file_illegal_deploy_transition
+
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        for _ in range(2):
+            await file_illegal_deploy_transition(
+                filer, '7238', DeployPhase.SCHEDULED, DeployPhase.DONE, actor='ScheduledDeploySettler',
+            )
+
+        assert len(queue.get_by_task('7238', status='pending')) == 2
+
+
+class TestDeployTransitionSink:
+    """enforce_transition's sync sink collects; the context manager files before the raise leaves it."""
+
+    @pytest.mark.asyncio
+    async def test_the_illegal_edge_is_on_disk_when_the_caller_sees_the_raise(self, tmp_path):
+        from escalation.filing import EscalationFiler
+
+        from orchestrator.deploy_state import (
+            DeployPhase,
+            IllegalDeployTransition,
+            enforce_transition,
+        )
+        from orchestrator.deterministic_runner import deploy_transition_sink
+
+        queue = EscalationQueue(tmp_path)
+        with pytest.raises(IllegalDeployTransition):
+            async with deploy_transition_sink(EscalationFiler(queue), actor='ScheduledDeploySettler') as sink:
+                enforce_transition(
+                    DeployPhase.SCHEDULED, DeployPhase.DONE, task_id='7238', escalation_sink=sink,
+                )
+
+        [record] = queue.get_by_task('7238')
+        assert record.category == 'illegal_deploy_transition'
+        assert record.detail.startswith('ScheduledDeploySettler attempted')
+
+    @pytest.mark.asyncio
+    async def test_a_legal_edge_files_nothing(self, tmp_path):
+        from escalation.filing import EscalationFiler
+
+        from orchestrator.deploy_state import DeployPhase, enforce_transition
+        from orchestrator.deterministic_runner import deploy_transition_sink
+
+        queue = EscalationQueue(tmp_path)
+        async with deploy_transition_sink(EscalationFiler(queue), actor='ScheduledDeploySettler') as sink:
+            enforce_transition(None, DeployPhase.SCHEDULED, task_id='7238', escalation_sink=sink)
+
+        assert queue.get_by_task('7238') == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_filing_still_surfaces_the_illegal_transition(self, tmp_path, caplog):
+        from escalation.filing import EscalationFiler
+
+        from orchestrator.deploy_state import (
+            DeployPhase,
+            IllegalDeployTransition,
+            enforce_transition,
+        )
+        from orchestrator.deterministic_runner import deploy_transition_sink
+
+        filer = EscalationFiler(_RaisingSubmitQueue(tmp_path))
+        with (
+            caplog.at_level(logging.ERROR, logger='orchestrator.deterministic_runner'),
+            pytest.raises(IllegalDeployTransition),
+        ):
+            async with deploy_transition_sink(filer, actor='ScheduledDeploySettler') as sink:
+                enforce_transition(
+                    DeployPhase.SCHEDULED, DeployPhase.DONE, task_id='7238', escalation_sink=sink,
+                )
+
+        errors =[r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert any('7238' in m and 'illegal_deploy_transition' in m for m in errors), errors
+
 
 class TestFileDeterministicEscalation:
     """The runner's born-at-L2 filing is a module-level function, so the
     scheduled-deploy settler files the same record the runner does."""
 
     @staticmethod
-    def _file(queue, **kwargs):
+    async def _file(queue, **kwargs):
+        from escalation.filing import EscalationFiler
+
         from orchestrator.deterministic_runner import file_deterministic_escalation
 
-        return file_deterministic_escalation(
-            queue, '7238', actor='ScheduledDeploySettler',
+        return await file_deterministic_escalation(
+            EscalationFiler(queue), '7238', actor='ScheduledDeploySettler',
             summary=kwargs.pop('summary', 'restart failed'),
             detail=kwargs.pop('detail', 'the transient read failed'), **kwargs,
         )
 
     @staticmethod
-    def _own_role_record(queue) -> str:
+    def _seed_record(queue, *, agent_role: str | None = None, level: int = 2) -> str:
         from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE
 
         esc = Escalation(
             id=queue.make_id('7238'),
             task_id='7238',
-            agent_role=DETERMINISTIC_AGENT_ROLE,
-            severity='critical',
+            agent_role=agent_role or DETERMINISTIC_AGENT_ROLE,
+            severity='critical' if level == 2 else 'blocking',
             category='infra_issue',
             summary='an earlier filing',
-            level=2,
+            level=level,
         )
         queue.submit(esc)
         return esc.id
 
-    def test_files_one_born_at_l2_record_and_returns_its_id(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_files_one_born_at_l2_record_and_returns_its_id(self, tmp_path):
         from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE
 
         queue = EscalationQueue(tmp_path)
-        esc_id = self._file(queue, summary='x' * 300, detail='the transient read failed')
+        esc_id = await self._file(queue, summary='x' * 300, detail='the transient read failed')
 
         [record] = queue.get_by_task('7238')
         assert esc_id == record.id
@@ -12145,33 +12554,48 @@ class TestFileDeterministicEscalation:
         assert record.summary == 'x' * 200
         assert record.detail == 'the transient read failed'
 
-    def test_a_pending_own_role_escalation_skips_the_filing(self, tmp_path):
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('level', [0, 1, 2])
+    async def test_a_pending_own_role_escalation_at_any_level_skips_the_filing(self, tmp_path, level):
         queue = EscalationQueue(tmp_path)
-        self._own_role_record(queue)
+        self._seed_record(queue, level=level)
 
-        assert self._file(queue) is None
+        assert await self._file(queue) is None
         assert len(queue.get_by_task('7238')) == 1
 
-    def test_a_resolved_own_role_escalation_does_not_skip_the_filing(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_another_roles_pending_escalation_does_not_skip_the_filing(self, tmp_path):
         queue = EscalationQueue(tmp_path)
-        queue.resolve(self._own_role_record(queue), 'fixed', resolution_class='actionable')
+        self._seed_record(queue, agent_role='implementer', level=1)
 
-        esc_id = self._file(queue)
+        esc_id = await self._file(queue)
+
+        assert esc_id is not None
+        assert len(queue.get_by_task('7238', status='pending')) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_resolved_own_role_escalation_does_not_skip_the_filing(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        queue.resolve(self._seed_record(queue), 'fixed', resolution_class='actionable')
+
+        esc_id = await self._file(queue)
 
         assert esc_id is not None
         assert len(queue.get_by_task('7238')) == 2
 
-    def test_the_category_is_honoured(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_the_category_is_honoured(self, tmp_path):
         queue = EscalationQueue(tmp_path)
-        self._file(queue, category='milestone_check_failed')
+        await self._file(queue, category='milestone_check_failed')
 
         [record] = queue.get_by_task('7238')
         assert record.category == 'milestone_check_failed'
 
-    def test_the_filing_is_logged_under_its_actor(self, tmp_path, caplog):
+    @pytest.mark.asyncio
+    async def test_the_filing_is_logged_under_its_actor(self, tmp_path, caplog):
         queue = EscalationQueue(tmp_path)
         with caplog.at_level(logging.INFO, logger='orchestrator.deterministic_runner'):
-            self._file(queue)
+            await self._file(queue)
 
         messages = [r.getMessage() for r in caplog.records]
         assert any(m.startswith('ScheduledDeploySettler: filed L2 infra_issue') for m in messages), messages
