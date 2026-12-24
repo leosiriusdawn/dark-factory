@@ -693,6 +693,10 @@ class TestSweepStalePidDirsOnce:
             ) == 0
         assert seen == []
         assert ghost.exists()
+        assert any(
+            r.levelno == logging.WARNING and str(ghost) in r.getMessage()
+            for r in caplog.records if r.name == 'shared.config_dir'
+        ), 'the sweep itself logs the reclaim it skipped'
 
     def test_on_reclaimed_fires_only_when_the_count_is_non_zero(self, root):
         """The silent-on-zero rule every call site shares.
@@ -743,9 +747,11 @@ class TestSweepStalePidDirsOnce:
         elsewhere = tmp_path / 'x'
         elsewhere.mkdir()
         survivor = self.ghost(default_scratch_root(), self.A)
+        swept = self.ghost(elsewhere, self.A)
 
-        sweep_stale_pid_dirs_once(self.A, base_dir=elsewhere)
+        assert sweep_stale_pid_dirs_once(self.A, base_dir=elsewhere) == 1
 
+        assert not swept.exists()
         assert survivor.exists()
 
     def test_reset_clears_every_prefix(self, root):
