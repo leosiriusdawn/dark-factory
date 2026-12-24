@@ -4755,13 +4755,21 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @staticmethod
-    def _lock_released_events(scheduler: Scheduler) -> list[tuple[str, dict]]:
+    def _events(
+        scheduler: Scheduler, event_type: EventType
+    ) -> list[tuple[str, dict]]:
         event_store = scheduler.event_store
         assert event_store is not None
         return [
             e for e in event_store.events  # type: ignore[attr-defined]
-            if e[0] == str(EventType.lock_released)
+            if e[0] == str(event_type)
         ]
+
+    @staticmethod
+    def _lock_released_events(scheduler: Scheduler) -> list[tuple[str, dict]]:
+        return TestBlastRadiusRequeueEmitsRelease._events(
+            scheduler, EventType.lock_released
+        )
 
     @pytest.mark.asyncio
     async def test_lock_released_payload_carries_held_modules(
@@ -4801,7 +4809,10 @@ class TestBlastRadiusRequeueEmitsRelease:
         ids=['healthy', 'dead_write'],
     )
     async def test_teardown_release_after_requeue_still_emits_exactly_once(
-        self, scheduler: Scheduler, status_write_error: RuntimeError | None
+        self,
+        scheduler: Scheduler,
+        status_write_error: RuntimeError | None,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         """Exactly one lock_released per acquire across requeue AND teardown, on both arms.
 
@@ -4815,8 +4826,10 @@ class TestBlastRadiusRequeueEmitsRelease:
         """
         self._arrange_contention(scheduler)
         if status_write_error is not None:
-            scheduler.set_task_status = AsyncMock(  # type: ignore[method-assign]
-                side_effect=status_write_error
+            monkeypatch.setattr(
+                scheduler,
+                'set_task_status',
+                AsyncMock(side_effect=status_write_error),
             )
         depth = scheduler.config.lock_depth
         expected = [normalize_lock(self.HELD, depth)]
@@ -4850,7 +4863,7 @@ class TestBlastRadiusRequeueEmitsRelease:
 
     @pytest.mark.asyncio
     async def test_status_write_failure_still_releases_through_the_single_writer(
-        self, scheduler: Scheduler
+        self, scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch
     ):
         """A dead pending write still releases, through ``Scheduler.release``, after the write was attempted.
 
@@ -4879,7 +4892,7 @@ class TestBlastRadiusRequeueEmitsRelease:
                 order.append('release')
             return real_emit(event_type, **kwargs)
 
-        event_store.emit = _spy_emit  # type: ignore[method-assign]
+        monkeypatch.setattr(event_store, 'emit', _spy_emit)
         scheduler._dispatched.add('936')
         scheduler._dispatched_priority['936'] = 'medium'
 
@@ -4943,23 +4956,23 @@ class TestBlastRadiusRequeueEmitsRelease:
         status_write_error: RuntimeError | None,
         repended: bool,
         rendered_error: str | None,
+        monkeypatch: pytest.MonkeyPatch,
     ):
         """Every acquire-failure requeue leaves one blast_radius_requeue row, whose ``repended`` names the arm."""
         self._arrange_contention(scheduler)
         if status_write_error is not None:
-            scheduler.set_task_status = AsyncMock(  # type: ignore[method-assign]
-                side_effect=status_write_error
+            monkeypatch.setattr(
+                scheduler,
+                'set_task_status',
+                AsyncMock(side_effect=status_write_error),
             )
         needed = [normalize_lock(self.NEEDED, scheduler.config.lock_depth)]
 
         await self._requeue(scheduler)
 
-        event_store = scheduler.event_store
-        assert event_store is not None
         rows = [
-            e for e in event_store.events  # type: ignore[attr-defined]
-            if e[0] == str(EventType.blast_radius_requeue)
-            and e[1]['task_id'] == '936'
+            e for e in self._events(scheduler, EventType.blast_radius_requeue)
+            if e[1]['task_id'] == '936'
         ]
         assert len(rows) == 1, (
             f'one blast_radius_requeue row per conflict requeue; got {rows}'
