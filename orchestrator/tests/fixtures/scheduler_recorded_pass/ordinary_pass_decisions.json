@@ -29,6 +29,66 @@
    "events": [
     {
      "data": {
+      "members": [
+       {
+        "pin_order": 1,
+        "source": "operator",
+        "task_id": "9013"
+       },
+       {
+        "pin_order": 2,
+        "source": "starvation_watchdog",
+        "task_id": "9016"
+       }
+      ],
+      "mutation_id": "<project_root>#checkpoint:2@2026-10-12T23:03:21.364841+00:00",
+      "project_root": "<project_root>",
+      "schema_version": 2,
+      "synced_seq": 2
+     },
+     "task_id": null,
+     "type": "pin_journal_checkpoint"
+    },
+    {
+     "data": {
+      "actor": "unattributed",
+      "after_order": 1,
+      "after_source": "operator",
+      "before_order": null,
+      "before_source": null,
+      "command_id": null,
+      "kind": "pinned",
+      "mutation_id": "<project_root>#1@2026-10-12T23:03:21.364841+00:00",
+      "project_root": "<project_root>",
+      "reason": "operator_set",
+      "schema_version": 2,
+      "seq": 1,
+      "terminal_status": null
+     },
+     "task_id": "9013",
+     "type": "task_pinned"
+    },
+    {
+     "data": {
+      "actor": "orchestrator",
+      "after_order": 2,
+      "after_source": "starvation_watchdog",
+      "before_order": null,
+      "before_source": null,
+      "command_id": null,
+      "kind": "pinned",
+      "mutation_id": "<project_root>#2@2026-10-12T23:03:21.364841+00:00",
+      "project_root": "<project_root>",
+      "reason": "watchdog_pin",
+      "schema_version": 2,
+      "seq": 2,
+      "terminal_status": null
+     },
+     "task_id": "9016",
+     "type": "task_pinned"
+    },
+    {
+     "data": {
       "ages_secs": {},
       "escalation_ids": {
        "dead_l0": [],
@@ -104,6 +164,36 @@
     }
    ],
    "events": [
+    {
+     "data": {
+      "actor": "orchestrator",
+      "after_order": null,
+      "after_source": null,
+      "before_order": 2,
+      "before_source": "starvation_watchdog",
+      "command_id": null,
+      "kind": "unpinned",
+      "mutation_id": "<project_root>#3@2026-10-12T23:03:21.364841+00:00",
+      "project_root": "<project_root>",
+      "reason": "watchdog_release",
+      "schema_version": 2,
+      "seq": 3,
+      "terminal_status": null
+     },
+     "task_id": "9016",
+     "type": "task_unpinned"
+    },
+    {
+     "data": {
+      "mutation_id": "<project_root>#cohort:9013@2026-10-12T23:03:21.364841+00:00",
+      "pin_order": 1,
+      "project_root": "<project_root>",
+      "schema_version": 2,
+      "source": "operator"
+     },
+     "task_id": "9013",
+     "type": "pin_dispatch_cohort"
+    },
     {
      "data": {
       "modules": [
