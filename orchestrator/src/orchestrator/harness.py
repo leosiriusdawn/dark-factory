@@ -57,6 +57,7 @@ from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
 from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
+from shared.fleet_coordination import FLEET_DEPLOY_CLOCK, Tier, lease_max_age_secs, resolve
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
@@ -370,8 +371,6 @@ from orchestrator.scheduler import (
 )
 from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
 from orchestrator.service_restart import (
-    FLEET_DEPLOY_CLOCK_RELPATH,
-    FLEET_LEASE_RELPATH,
     StaleServiceRestartCoordinator,
     schedule_detached_systemd_restart,
 )
@@ -2509,7 +2508,7 @@ class Harness:
             fleet_dir=resolve_fleet_dir,
             identity=lambda: DrainIdentity.from_environ(
                 os.environ,
-                max_age_secs=self.config.orchestrator_restart_lease_max_age_secs,
+                max_age_secs=lease_max_age_secs(Tier.ORCHESTRATOR_FLEET),
             ),
             emit=self._emit_fleet_drain,
         )
@@ -13848,7 +13847,9 @@ class Harness:
         anti-starvation backstop (task 2817): under chronic fleet saturation
         there may be no such window, so once owed past the bound the restart
         fires anyway (bypassing agents_idle + the debounce).  No min_interval
-        cap (state_path=None) throttles it.  See
+        cap (state_path=None) throttles it.  ``lease_tier`` defers it while a
+        fused-memory restart holds that tier's sweep lock (the staleness
+        redeploy or a hand-run restart-fused-memory.sh).  See
         ``StaleServiceRestartCoordinator.maybe_restart``.
         """
         return StaleServiceRestartCoordinator(
@@ -13860,6 +13861,7 @@ class Harness:
             script_path=self.config.fused_memory_restart_script,
             project_root=self.config.project_root,
             force_fire_after_secs=self.config.fused_memory_restart_force_fire_after_secs,
+            lease_tier=Tier.FUSED_MEMORY,
         )
 
     def _build_dashboard_restart_coordinator(self) -> StaleServiceRestartCoordinator:
@@ -13940,21 +13942,13 @@ class Harness:
           bounds rather than indefinitely vetoes. The check fails toward
           proceeding (no grace) on any internal error, so it can never itself
           introduce a new indefinite veto.
-        - ``lease_path`` / ``lease_max_age_secs`` (task 4755): the in-flight
-          fleet-redeploy lease, and THE ONLY gate on this coordinator that
-          reads disk at gate time. That is not an optimisation choice — it is
-          forced. ``_load_last_fire_wall`` runs once, inside
-          ``StaleServiceRestartCoordinator.__init__``, and is never re-read,
-          so nothing ``restart-all-orchestrators.sh`` writes during this
-          process's lifetime is otherwise observable here. The clock records
-          when a sweep FINISHED; only the lease says one is running NOW, which
-          is why a long sweep previously let this coordinator force-fire on
-          top of it (measured 2026-08-24/25: "pending restart owed 17300s").
-          Gates the polite and force-fire paths alike, defers without clearing
-          pending, and is fail-OPEN — a missing, corrupt or over-age lease
-          redeploys anyway, so a stranded file can never wedge the fleet.
-          The fused-memory and dashboard builders pass neither, leaving their
-          gate disabled and their behaviour byte-identical.
+        - ``lease_tier=Tier.ORCHESTRATOR_FLEET`` (task 4755, S24 C2): while
+          a restart sweep holds the orchestrator-fleet sweep lock, maybe_restart
+          stands down on the polite and force-fire paths alike, without
+          clearing pending. It is read at gate time because
+          ``_load_last_fire_wall`` runs only once, and the clock records only
+          when a sweep FINISHED (measured 2026-08-24/25: "pending restart owed
+          17300s" force-fired on top of a running sweep).
 
         ``require_idle=True`` mirrors the fused-memory coordinator (idle-only).
         ``script_args`` is the one local ``['--drain']`` both the coordinator
@@ -14000,18 +13994,11 @@ class Harness:
                 on_failure_escalation=on_failure_escalation,
             )
 
-        # Restart-safe rate cap on the self-redeploy (task 2371). The last-fire
-        # timestamp is persisted next to the merge-queue journal
-        # (data/orchestrator/*.json); its parent dir is created lazily by the
-        # coordinator's atomic writer (mirroring MergeQueueStore._save_raw), so
-        # no eager mkdir is needed here. Only the orchestrator's OWN coordinator
-        # gets a non-zero cap — the fused-memory/dashboard builders keep the
-        # 0.0 default (no gating), so their behaviour is unchanged.
-        redeploy_state_path = Path(self.config.project_root) / FLEET_DEPLOY_CLOCK_RELPATH
-        # In-flight fleet-redeploy lease (task 4755). The clock above says when
-        # a sweep last FINISHED; this says one is running RIGHT NOW, which the
-        # clock structurally cannot -- see the builder docstring's lease bullet.
-        redeploy_lease_path = Path(self.config.project_root) / FLEET_LEASE_RELPATH
+        # Restart-safe rate cap on the self-redeploy (task 2371), read from the
+        # machine-global fleet-deploy clock (S24 decision 5); the coordinator's
+        # atomic writer creates its parent lazily. Only the orchestrator's OWN
+        # coordinator gets a non-zero cap.
+        redeploy_state_path = resolve(FLEET_DEPLOY_CLOCK)
 
         return StaleServiceRestartCoordinator(
             git_ops=self.git_ops,
@@ -14038,14 +14025,7 @@ class Harness:
             # hold, byte-identical).
             merge_phase_hold=self._merge_phase_grace_active,
             merge_phase_grace_secs=self.config.orchestrator_restart_merge_phase_grace_secs,
-            # In-flight fleet-redeploy lease (task 4755). While
-            # restart-all-orchestrators.sh holds it, maybe_restart stands down
-            # on BOTH the polite and the force-fire path, so this coordinator
-            # cannot redeploy the fleet on top of a sweep still restarting it.
-            # The fused-memory/dashboard builders omit both (defaults None /
-            # the class max-age -> no gate, byte-identical).
-            lease_path=redeploy_lease_path,
-            lease_max_age_secs=self.config.orchestrator_restart_lease_max_age_secs,
+            lease_tier=Tier.ORCHESTRATOR_FLEET,
             state_path=redeploy_state_path,
             # restart-all-orchestrators.sh is the SOLE on-disk clock writer,
             # stamping only on its verified-fresh exit-0 path — the watchdog
