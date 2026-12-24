@@ -496,14 +496,16 @@ def _distinct_sites(tokens: tuple[PrefixToken, ...]) -> dict[str, PrefixToken]:
     return sites
 
 
-def _nameable(tokens: tuple[PrefixToken, ...]) -> tuple[PrefixToken, ...]:
+def _canonically_prefixable(tokens: tuple[PrefixToken, ...]) -> tuple[PrefixToken, ...]:
     """*tokens* minus those no canonical uuid can start with.
 
     Such a token is a provable `none`, so it needs no lookup: it is forwarded
     as written, emits no fact and does not count toward
-    :data:`MAX_DISTINCT_PREFIXES_PER_CALL`.
+    :data:`MAX_DISTINCT_PREFIXES_PER_CALL`. The token string alone decides,
+    so each distinct string is classified once, however often it is cited.
     """
-    return tuple(token for token in tokens if could_prefix_canonical_uuid(token.token))
+    kept = {text for text in {token.token for token in tokens} if could_prefix_canonical_uuid(text)}
+    return tuple(token for token in tokens if token.token in kept)
 
 
 def _applicable(prefix: str, resolution: Resolution) -> Resolution:
@@ -765,7 +767,7 @@ class UuidPrefixGuardMiddleware(Middleware):
             await self._apply_override(context, name, arguments)
             return await call_next(context)
 
-        tokens = _nameable(self._repairable(name, find_prefix_tokens(walk.view)))
+        tokens = _canonically_prefixable(self._repairable(name, find_prefix_tokens(walk.view)))
         if not tokens:
             return await call_next(context)
 

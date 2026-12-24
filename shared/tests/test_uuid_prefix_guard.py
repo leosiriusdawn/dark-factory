@@ -2214,7 +2214,7 @@ class TestATokenNoCanonicalUuidCanStartWithIsNeverLookedUp:
         assert h.recorder.args['content'] == call['content']
 
     async def test_shas_whose_lookups_would_time_out_fire_no_storm(self) -> None:
-        """The esc-uuid-prefix-storm-10 shape: three records, each quoting its own SHA."""
+        """The esc-uuid-prefix-storm-8 and -10 shape: three records, each quoting its own SHA."""
         h = build_harness(raises={sha: timed_out() for sha in STORM_SHAS}, time_provider=_Clock())
         results = [
             await h.call('add_memory', {'content': f'merged as {sha}', 'project_id': PROJECT, 'agent_id': AGENT})
@@ -2237,8 +2237,13 @@ class TestATokenNoCanonicalUuidCanStartWithIsNeverLookedUp:
         shas = [f'{0xAAAA000000 + index:010x}' for index in range(guard.MAX_DISTINCT_PREFIXES_PER_CALL)]
         h = build_harness(answers={BFF: unique(BFF_FULL)})
         result = await h.call('add_memory', prose([*shas, BFF]))
+        assert h.resolver.prefixes == [BFF]
         assert BFF_FULL in h.recorder.args['content']
-        assert (repair_of(result) or {}).get('resolver') != 'too_many_prefixes'
+        assert repair_of(result) == {
+            'substitutions': [
+                {'field': 'content', 'path': ['content'], 'from': BFF, 'to': BFF_FULL, 'namespace': 'mem0'}
+            ]
+        }
 
     async def test_an_unscoped_call_citing_only_shas_carries_no_repair_block(self) -> None:
         h = build_harness(project_for=lambda arguments: None)
