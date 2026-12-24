@@ -12293,6 +12293,9 @@ async def main_probe_verdict(
         ``PREEXISTING`` with *main_sha* iff the same (category, normalised cause_hint) signature
         reproduces on main — the break is preexisting.  The caller can reuse
         *main_sha* for fingerprint composition without a second ``get_main_sha`` call.
+        Its ``failing_on_main`` (task 15254) is the ids main's own signature probe printed
+        failing, the red's printed ids when the id diff found every one in main's baseline,
+        and empty on a signature cache hit or a lint/type unit probe.
 
         ``DROPPED`` when the probe cannot answer, for any of:
           - ``git_ops.get_main_sha()`` fails or returns empty.
@@ -12402,7 +12405,9 @@ def _verdict_of(outcome: '_GuardOutcome') -> MainProbeVerdict:
     decision = outcome.decision
     if decision.inherited:
         if outcome.main_sha:
-            return MainProbeVerdict(MainProbeAnswer.PREEXISTING, outcome.main_sha)
+            return MainProbeVerdict(
+                MainProbeAnswer.PREEXISTING, outcome.main_sha, failing_on_main=decision.failing_on_main,
+            )
         return MainProbeVerdict(MainProbeAnswer.DROPPED)
     if decision.verdict is ProbeVerdict.FAILSAFE and not decision.path.is_skip:
         return MainProbeVerdict(MainProbeAnswer.DROPPED)
@@ -12711,7 +12716,11 @@ async def _id_diff_decision(
             failing_result, branch_ids, config, module_configs,
             git_ops, main_sha, flake_sink, role=role,
         )
-        return replace(gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs)
+        seen_failing = frozenset(failing_ids_not_passed_over(failing_result)) if gated.inherited else frozenset()
+        return replace(
+            gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs,
+            failing_on_main=seen_failing,
+        )
     # Task 3226: a SKIP is not a PASS.  An attributable id (main
     # ran it green) blames the branch; a diff made up entirely of
     # ids main skipped proves nothing and defers to the signature
@@ -12839,6 +12848,10 @@ async def _signature_probe_verdict(
             )
         body_end = time.monotonic()
     times = StageTimes(ready - started, probed - ready, time.monotonic() - body_end)
+    seen_failing = (
+        frozenset(failing_ids_not_passed_over(main_result))
+        if verdict is ProbeVerdict.INHERITED and main_result is not None else frozenset()
+    )
     return ProbeDecision(
         ProbePath.LEGACY_PROBE, verdict, reason,
         probe=_probe_run(
@@ -12846,6 +12859,7 @@ async def _signature_probe_verdict(
             _signature_probe_modules(config, module_configs, only_modules, role=role),
         ),
         flake_gate_secs=flake_gate_secs,
+        failing_on_main=seen_failing,
     )
 
 
