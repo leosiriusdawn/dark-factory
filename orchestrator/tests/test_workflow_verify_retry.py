@@ -260,7 +260,7 @@ class TestVerifyAttemptsCountsEveryFailedAttempt:
     ) -> TaskWorkflow:
         wt_info = await git_ops.create_worktree(task_assignment.task_id)
         workflow, _artifacts = _make_workflow(config, git_ops, task_assignment, wt_info.path)
-        workflow._inter_iteration_rebase = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        monkeypatch.setattr(workflow, '_inter_iteration_rebase', AsyncMock(return_value=None))
         monkeypatch.setattr(
             'orchestrator.workflow.run_scoped_verification', AsyncMock(side_effect=results),
         )

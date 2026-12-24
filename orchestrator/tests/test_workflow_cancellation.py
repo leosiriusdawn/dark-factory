@@ -46,6 +46,7 @@ from _orch_helpers import (
     CANCEL_SCOPE_PURE_UNIT_TIMEOUT,
     VERIFY_CLI_PER_TEST_TIMEOUT,
     _init_harness_state_for_test,
+    wait_responsive,
     wire_scheduler_liveness_mock,
 )
 from _workflow_helpers import (
@@ -696,10 +697,12 @@ class TestRunSingleCatchHardCancel:
         workflow, _scheduler = _build_workflow(config, git_ops, task_assignment, stub)
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
         wedged = asyncio.Event()
-        workflow._verify_debugfix_loop = _make_wedge(wedged)  # type: ignore[method-assign]
+        monkeypatch.setattr(workflow, '_verify_debugfix_loop', _make_wedge(wedged))
 
         run_task = asyncio.create_task(workflow.run())
-        await asyncio.wait_for(wedged.wait(), timeout=CANCEL_SCOPE_BARRIER_TIMEOUT)
+        await wait_responsive(
+            wedged.wait(), timeout=CANCEL_SCOPE_BARRIER_TIMEOUT, label='run() wedged in VERIFY',
+        )
         assert workflow.machine.state == WorkflowState.VERIFY
         if hard:
             run_task.cancel()
