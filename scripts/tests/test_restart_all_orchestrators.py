@@ -2182,8 +2182,7 @@ def _sweep_in_background(
     if env:
         full_env.update(env)
     if ready is None:
-        def ready(_proc):
-            return lease_path.exists()
+        ready = lambda _proc: lease_path.exists()  # noqa: E731
     proc = subprocess.Popen(
         ["bash", str(SCRIPT), *extra_args],
         env=full_env,

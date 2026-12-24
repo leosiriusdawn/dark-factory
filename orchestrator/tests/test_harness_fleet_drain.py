@@ -61,13 +61,26 @@ def harness(mock_orch_config) -> Harness:
     return h
 
 
-def _request_drain(fleet_dir: Path, *, invocation_id: str = INVOCATION) -> int:
-    requested_ts = int(time.time())
+def _request_drain(fleet_dir: Path, *, age_secs: int = 0) -> int:
+    requested_ts = int(time.time()) - age_secs
     (fleet_dir / f'{UNIT}.drain.json').write_text(json.dumps({
-        'unit': UNIT, 'invocation_id': invocation_id,
+        'unit': UNIT, 'invocation_id': INVOCATION,
         'sweep_pid': os.getpid(), 'requested_ts': requested_ts,
     }))
     return requested_ts
+
+
+def _start_merge_worker(harness: Harness, lane: Any) -> None:
+    harness._merge_worker = lane
+    harness._merge_worker_task = asyncio.create_task(lane.run())
+
+
+async def _merge_heartbeat(harness: Harness) -> None:
+    await harness._write_merge_heartbeat()
+
+
+async def _stop_merge_worker(harness: Harness) -> None:
+    await harness._stop_merge_worker()
 
 
 def _heartbeat(fleet_dir: Path) -> dict[str, Any]:
@@ -97,13 +110,12 @@ async def test_the_heartbeat_halts_the_lane_and_the_stop_reports_what_it_kills(
     verifier = FakeVerifier(scripts={'held': hangs_until(release)})
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(git_ops, queue, verifier=verifier)
-    harness._merge_worker = lane
-    harness._merge_worker_task = asyncio.create_task(lane.run())
+    _start_merge_worker(harness, lane)
     try:
         await queue.put(request)
         await wait_responsive(verifier.await_entry(1), label='held verify under way')
         requested_ts = _request_drain(fleet_dir)
-        await harness._write_merge_heartbeat()
+        await _merge_heartbeat(harness)
         heartbeat = _heartbeat(fleet_dir)
         assert lane.is_admission_halted is True
         assert heartbeat['drain'] == {
@@ -112,7 +124,7 @@ async def test_the_heartbeat_halts_the_lane_and_the_stop_reports_what_it_kills(
         assert [v['task_id'] for v in heartbeat['verifies_in_flight']] == ['held']
         assert _drain_events(harness) == []
 
-        await harness._stop_merge_worker()
+        await _stop_merge_worker(harness)
     finally:
         release.set()
 
@@ -135,14 +147,10 @@ async def test_the_drain_request_age_bound_is_the_orchestrator_fleet_lease_max_a
     repo = seed_repo(tmp_path / 'repo', RepoSeed(files=(('README.md', '# Test\n'),), message='init'))
     queue: asyncio.Queue[Any] = asyncio.Queue()
     lane = make_lane(GitOps(_GIT, repo), queue, verifier=FakeVerifier(scripts={}))
-    harness._merge_worker = lane
-    harness._merge_worker_task = asyncio.create_task(lane.run())
+    _start_merge_worker(harness, lane)
     try:
-        (fleet_dir / f'{UNIT}.drain.json').write_text(json.dumps({
-            'unit': UNIT, 'invocation_id': INVOCATION,
-            'sweep_pid': os.getpid(), 'requested_ts': int(time.time()) - 120,
-        }))
-        await harness._write_merge_heartbeat()
+        _request_drain(fleet_dir, age_secs=120)
+        await _merge_heartbeat(harness)
         assert lane.is_admission_halted is honoured
     finally:
-        await harness._stop_merge_worker()
+        await _stop_merge_worker(harness)
