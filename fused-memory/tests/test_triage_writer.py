@@ -10,6 +10,7 @@ amendment and names its reason.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import sqlite3
@@ -33,9 +34,11 @@ from _triage_writer_fixtures import (
 )
 
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.server.triage_candidate import Check, KeepReason
-from fused_memory.server.triage_writer import LiveKeep
+from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check, KeepReason
+from fused_memory.server.triage_writer import LiveKeep, build_triage_writer
+from fused_memory.services.triage_controls import ControlFault, Pulse
 from fused_memory.services.triage_evidence import Phase, TrialEvidence, TrialState, WorkState
+from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.write_journal import Mem0IntentStatus
 
 pytestmark = pytest.mark.medium
@@ -423,3 +426,147 @@ class TestTreatedTrialsAreNeverRescored:
             else:
                 assert rig.transport.calls
                 assert evidence.verdict is not None
+
+
+#: Check A says the note restates its parent: the candidate keeps the link.
+_KEEPS = {Check.SHARED_CLAIM: {'shared': 'the signing key', 'relation': 'same', 'separation': 100}}
+
+
+async def _evaluated(rig, op: str):
+    rows = await rig.controller.store.evaluated_trials(rig.epoch.epoch_id, limit=100)
+    (row,) = [row for row in rows if row.evidence.record.write_op_id == op]
+    return row
+
+
+class TestTheLiveDecisionIsTheVerdict:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('bodies', 'action'), [
+        (None, ObservedAction.STANDALONE),
+        (EXTENSION, ObservedAction.STANDALONE_WITH_PREVIEW),
+    ])
+    async def test_an_applied_veto_is_the_trials_verdict_and_is_never_rescored(
+        self, tmp_path, mock_config, build_memory_service, bodies, action,
+    ):
+        transport = CheckTransport() if bodies is None else CheckTransport(bodies=dict(bodies))
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            await rig.add()
+            op = await _last_op(rig)
+            live_calls = list(rig.transport.calls)
+
+            evidence = await _ticked_evidence(rig, op)
+
+            assert rig.writer.status().applied == 1
+            assert evidence.verdict is not None
+            assert evidence.verdict.action is action
+            assert evidence.verdict.policy_digest == CANDIDATE_POLICY_DIGEST
+            assert [call.check.value for call in evidence.verdict.calls] == [c.value for c in live_calls]
+            assert rig.transport.calls == live_calls
+            row = await _evaluated(rig, op)
+            assert row.pair is not None
+            assert row.evidence.record.linked_parent_id is None
+            expected_reference = PARENT_ID if action is ObservedAction.STANDALONE_WITH_PREVIEW else None
+            assert row.evidence.record.related_earlier_id == expected_reference
+
+    @pytest.mark.asyncio
+    async def test_a_kept_link_records_keep_and_keeps_its_pair(self, tmp_path, mock_config, build_memory_service):
+        transport = CheckTransport(bodies={**EXTENSION, **_KEEPS})
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            ack = await rig.add()
+            op = await _last_op(rig)
+            live_calls = list(rig.transport.calls)
+
+            evidence = await _ticked_evidence(rig, op)
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert evidence.verdict is not None and evidence.verdict.action is ObservedAction.KEEP
+            assert rig.transport.calls == live_calls
+            assert (await _evaluated(rig, op)).pair is not None
+
+
+class TestOneSharedLane:
+    @pytest.mark.asyncio
+    async def test_a_live_throttle_backs_off_the_next_write_and_sheds_the_worker(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        transport = CheckTransport(bodies={**EXTENSION, Check.SHARED_CLAIM: throttled(5)})
+        async with writer_rig(
+            tmp_path, mock_config, build_memory_service, transport=transport, phase=Phase.CANARY,
+        ) as rig:
+            await rig.add(content_in_arm(rig.epoch, treated=True))
+            await rig.add(content_in_arm(rig.epoch, treated=True, base=f'{CHILD_TEXT} Later.'))
+            backed_off = await _last_op(rig)
+            await rig.add(content_in_arm(rig.epoch, treated=False, base=f'{CHILD_TEXT} Control.'))
+            control = await _last_op(rig)
+
+            await rig.controller.run_tick()
+
+            assert rig.transport.calls == [Check.SHARED_CLAIM]
+            assert _kept(rig, LiveKeep.BACKING_OFF) == 1
+            ended = await rig.controller.store.trial_evidence(backed_off)
+            assert ended is not None and ended.verdict is None and ended.record.work is WorkState.DONE
+            pending = await rig.controller.store.trial_evidence(control)
+            assert pending is not None and pending.record.state is TrialState.SETTLED
+            assert pending.record.work is WorkState.PENDING
+            beat = (await rig.controller.control.beats()).get(Pulse.PRODUCER)
+            assert beat is not None and beat.detail['shed'] is True
+
+    @pytest.mark.asyncio
+    async def test_five_failed_live_probes_latch_probe_failures(self, tmp_path, mock_config, build_memory_service):
+        transport = CheckTransport(bodies={**EXTENSION, Check.SHARED_CLAIM: throttled(5)})
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            floor = timedelta(seconds=rig.config.triage_rollout.throttle_floor_seconds)
+            for attempt in range(5):
+                await rig.add(f'{CHILD_TEXT} Probe {attempt}.')
+                rig.controller_clock.advance(floor)
+
+            await rig.controller.run_tick()
+
+            assert rig.transport.calls == [Check.SHARED_CLAIM] * 5
+            faults = {record.fault for record in await rig.controller.control.faults(rig.epoch.epoch_id)}
+            assert ControlFault.PROBE_FAILURES in faults
+            epoch = await rig.controller.store.current_epoch()
+            assert epoch is not None and epoch.phase is Phase.STOPPED
+
+    @pytest.mark.asyncio
+    async def test_a_write_finding_both_slots_held_by_live_work_keeps_baseline(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        gate, entered = asyncio.Event(), asyncio.Event()
+        held: list[None] = []
+
+        async def hold() -> None:
+            held.append(None)
+            if len(held) == 2:
+                entered.set()
+            await gate.wait()
+
+        transport = CheckTransport(on_call=hold)
+        async with writer_rig(tmp_path, mock_config, build_memory_service, transport=transport) as rig:
+            first = asyncio.create_task(rig.add(f'{CHILD_TEXT} First.'))
+            second = asyncio.create_task(rig.add(f'{CHILD_TEXT} Second.'))
+            await entered.wait()
+
+            third = await rig.add(f'{CHILD_TEXT} Third.')
+
+            assert third.get('canonical_id') == PARENT_ID, third
+            assert _kept(rig, LiveKeep.AT_CAPACITY) == 1
+            gate.set()
+            await asyncio.gather(first, second)
+
+    @pytest.mark.asyncio
+    async def test_the_production_writer_shares_the_controllers_lane_and_observer(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        transport = CheckTransport(bodies={**EXTENSION, Check.SHARED_CLAIM: throttled(5)})
+        async with writer_rig(
+            tmp_path, mock_config, build_memory_service, transport=transport, wire_writer=False,
+        ) as rig:
+            writer = build_triage_writer(rig.controller, rig.service)
+
+            assert await writer.propose(live_request(str(uuid.uuid4()))) is None
+            await rig.controller.observer.drained()
+            await rig.controller.run_tick()
+
+            assert rig.controller.observer.status().live_unenrolled == 1
+            beat = (await rig.controller.control.beats()).get(Pulse.PRODUCER)
+            assert beat is not None and beat.detail['shed'] is True
