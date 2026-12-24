@@ -6,11 +6,32 @@ import asyncio
 import dataclasses
 import logging
 
+from pathlib import Path
+
 import pytest
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    Filed,
+    FilingFailed,
+    FilingPolicy,
+    OpenAtLevel,
+    Suppressed,
+    TaskSubject,
+)
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
 
 from orchestrator.scheduler import TerminalExitRejection
-from orchestrator.status_write import Failed, Rejected, Written, write_status
+from orchestrator.status_write import (
+    Failed,
+    FileAndBlockOutcome,
+    Rejected,
+    Written,
+    file_and_block,
+    write_status,
+)
 
 _SITE = 'TestSite.write'
 
@@ -115,3 +136,187 @@ class TestWriteStatus:
         fields = dataclasses.fields(outcome)
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(outcome, fields[0].name if fields else 'anything', None)
+
+
+_ROLE = 'orchestrator-deterministic'
+_OWN_ROLE_OPEN = FilingPolicy(dedup=OpenAtLevel(any_level=True, agent_role=_ROLE))
+
+
+def _draft(summary: str = 'deploy script failed') -> EscalationDraft:
+    return EscalationDraft(
+        subject=TaskSubject('42'), agent_role=_ROLE, severity='critical',
+        category='infra_issue', summary=summary, detail='rc=1',
+    )
+
+
+class _RaisingQueue(EscalationQueue):
+    """A queue whose every submit raises, as a full disk would."""
+
+    def submit(self, escalation: Escalation) -> str:
+        raise OSError(f'no space left writing {escalation.id}')
+
+
+@pytest.fixture
+def queue(tmp_path: Path) -> EscalationQueue:
+    return EscalationQueue(tmp_path / 'esc')
+
+
+def _filed_id(outcome: FileAndBlockOutcome) -> str:
+    assert isinstance(outcome.filing, Filed)
+    return outcome.filing.id
+
+
+def _read(queue: EscalationQueue, esc_id: str) -> Escalation:
+    record = queue.get(esc_id)
+    assert record is not None
+    return record
+
+
+async def _file_and_block(
+    queue: EscalationQueue, store: _FakeStore, *, policy: FilingPolicy | None = None, before_block=None,
+) -> FileAndBlockOutcome:
+    return await file_and_block(
+        EscalationFiler(queue), store, '42', _draft(), policy or FilingPolicy.none(),
+        expected_status=TaskStatus.PENDING, site=_SITE, before_block=before_block,
+    )
+
+
+class TestFileAndBlock:
+    @pytest.mark.asyncio
+    async def test_a_pending_row_is_filed_then_blocked(self, queue: EscalationQueue) -> None:
+        store = _FakeStore({'id': '42', 'status': 'pending'})
+
+        outcome = await _file_and_block(queue, store)
+
+        assert outcome.block == Written()
+        assert _read(queue, _filed_id(outcome)).status == 'pending'
+        assert store.status_calls == [(('42', 'blocked'), {})]
+
+    @pytest.mark.asyncio
+    async def test_a_row_moved_to_deferred_is_not_blocked_and_the_filing_stays_open(
+        self, queue: EscalationQueue, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = _FakeStore({'id': '42', 'status': 'deferred'})
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.status_write'):
+            outcome = await _file_and_block(queue, store)
+
+        assert outcome.block is None
+        assert store.status_calls == []
+        esc_id = _filed_id(outcome)
+        assert _read(queue, esc_id).status == 'pending'
+        infos = [
+            r.getMessage() for r in caplog.records
+            if r.levelno == logging.INFO and r.name == 'orchestrator.status_write'
+        ]
+        assert len(infos) == 1
+        for fragment in ('42', 'deferred', 'pending', esc_id):
+            assert fragment in infos[0]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_row_is_not_blocked_and_the_filing_is_resolved_benign(
+        self, queue: EscalationQueue,
+    ) -> None:
+        store = _FakeStore({'id': '42', 'status': 'cancelled'})
+
+        outcome = await _file_and_block(queue, store)
+
+        assert outcome.block is None
+        assert store.status_calls == []
+        record = _read(queue, _filed_id(outcome))
+        assert record.status == 'resolved'
+        assert record.resolution_class == 'benign'
+        assert record.resolved_by == _SITE
+
+    @pytest.mark.asyncio
+    async def test_a_block_refused_for_a_terminal_row_resolves_the_filing_benign(
+        self, queue: EscalationQueue, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        refusal = TerminalExitRejection('42', old_status='cancelled', target_status='blocked', raw='{}')
+        store = _FakeStore({'id': '42', 'status': 'pending'}, raises=refusal)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.status_write'):
+            outcome = await _file_and_block(queue, store)
+
+        assert isinstance(outcome.block, Rejected)
+        assert outcome.block.error is refusal
+        record = _read(queue, _filed_id(outcome))
+        assert record.status == 'resolved'
+        assert record.resolution_class == 'benign'
+        assert any('terminal_exit_rejected' in m for m in _warnings(caplog))
+
+    @pytest.mark.asyncio
+    async def test_before_block_runs_after_the_filing_and_before_the_reread(
+        self, queue: EscalationQueue,
+    ) -> None:
+        store = _FakeStore({'id': '42', 'status': 'pending'})
+        seen: list[str] = []
+
+        async def before_block() -> None:
+            open_records = queue.find_open('42')
+            assert [r.category for r in open_records] == ['infra_issue']
+            assert store.get_calls == []
+            assert store.status_calls == []
+            seen.append(open_records[0].id)
+            assert store.row is not None
+            store.row['status'] = 'cancelled'
+
+        outcome = await _file_and_block(queue, store, before_block=before_block)
+
+        assert seen == [_filed_id(outcome)]
+        assert outcome.block is None
+        assert store.status_calls == []
+        assert _read(queue, seen[0]).resolution_class == 'benign'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('row', [None, {'id': '42'}])
+    async def test_an_unreadable_status_proceeds_to_the_block(
+        self, queue: EscalationQueue, row: dict | None,
+    ) -> None:
+        store = _FakeStore(row)
+
+        outcome = await _file_and_block(queue, store)
+
+        assert outcome.block == Written()
+        assert store.status_calls == [(('42', 'blocked'), {})]
+
+    @pytest.mark.asyncio
+    async def test_a_suppressed_filing_still_blocks(self, queue: EscalationQueue) -> None:
+        existing = await EscalationFiler(queue).file(_draft('earlier'), FilingPolicy.none())
+        store = _FakeStore({'id': '42', 'status': 'pending'})
+
+        outcome = await _file_and_block(queue, store, policy=_OWN_ROLE_OPEN)
+
+        assert isinstance(outcome.filing, Suppressed)
+        assert isinstance(existing, Filed)
+        assert outcome.filing.open_id == existing.id
+        assert outcome.block == Written()
+
+    @pytest.mark.asyncio
+    async def test_a_suppressed_filing_on_a_terminal_row_leaves_the_open_record_alone(
+        self, queue: EscalationQueue,
+    ) -> None:
+        existing = await EscalationFiler(queue).file(_draft('earlier'), FilingPolicy.none())
+        assert isinstance(existing, Filed)
+        store = _FakeStore({'id': '42', 'status': 'cancelled'})
+
+        outcome = await _file_and_block(queue, store, policy=_OWN_ROLE_OPEN)
+
+        assert isinstance(outcome.filing, Suppressed)
+        assert outcome.block is None
+        assert _read(queue, existing.id).status == 'pending'
+
+    @pytest.mark.asyncio
+    async def test_a_failed_filing_propagates_before_any_store_call(self, tmp_path: Path) -> None:
+        store = _FakeStore({'id': '42', 'status': 'pending'})
+        hook_calls: list[str] = []
+
+        async def before_block() -> None:
+            hook_calls.append('ran')
+
+        with pytest.raises(FilingFailed):
+            await _file_and_block(_RaisingQueue(tmp_path / 'esc'), store, before_block=before_block)
+
+        assert store.get_calls == []
+        assert store.status_calls == []
+        assert hook_calls == []
