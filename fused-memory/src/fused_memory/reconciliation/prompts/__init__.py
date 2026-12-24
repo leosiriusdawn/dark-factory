@@ -11,11 +11,11 @@ from fused_memory.recon_state.recon_self_model import (
     ENTITY_STANDING_DECISIONS_HEADING,
     INVESTIGATION_OUTCOME_RECORDS_HEADING,
 )
+from fused_memory.recon_state.standing_decision_writer import ARM2_MIN_DISTINCT_RUNS
 from fused_memory.reconciliation.dangling_citation import (
     DANGLING_CITATION_LINE_LABEL,
     DANGLING_CROSS_RUN_CITATION_FLAG_TYPE,
 )
-from fused_memory.reconciliation.standing_decision_writer import ARM2_MIN_DISTINCT_RUNS
 from fused_memory.utils.referent_resolution import render_referent_declaration_guidance
 
 logger = logging.getLogger(__name__)

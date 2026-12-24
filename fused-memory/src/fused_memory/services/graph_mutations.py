@@ -35,7 +35,7 @@ from fused_memory.recon_state.standing_decision_constants import (
     EXPIRY_REASON_MERGE,
     STATE_ACTIVE,
 )
-from fused_memory.reconciliation.standing_decision_writer import (
+from fused_memory.recon_state.standing_decision_writer import (
     expire_entity_standing_decision,
 )
 from fused_memory.services.agent_project_storm_counters import AgentProjectStormCounters

@@ -25,6 +25,7 @@ from fused_memory.models.reconciliation import (
     Watermark,
 )
 from fused_memory.models.scope import ProjectRoot, ProjectScope
+from fused_memory.recon_state.flag_record_contract import STAGE1_FLAG_MARKER_KIND
 from fused_memory.recon_state.recon_pool_map import (
     STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
 )
@@ -54,7 +55,6 @@ from fused_memory.reconciliation.flag_identity import (
     content_fingerprint,
     normalize_description,
 )
-from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_MARKER_KIND
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.live_workflow_section import (
     render_live_workflow_section,

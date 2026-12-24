@@ -186,6 +186,9 @@ from fused_memory.models.enums import (
 )
 from fused_memory.models.scope import resolve_main_checkout, resolve_project_id
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.flag_record_contract import (
+    recon_stage_flag_kind_refusal,
+)
 from fused_memory.recon_state.recon_prose_grammar import (
     is_batch_plan_framing,
     is_mixed_temporal_framing,
@@ -205,9 +208,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
 from fused_memory.reconciliation.enumeration_guard import (
     enumeration_gate_for_filing,
     enumeration_gate_for_update,
-)
-from fused_memory.reconciliation.flag_record_contract import (
-    recon_stage_flag_kind_refusal,
 )
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,

@@ -59,7 +59,7 @@ from fused_memory.models.scope import (
     Scope,
     configured_primary_root,
 )
-from fused_memory.reconciliation.flag_record_contract import (
+from fused_memory.recon_state.flag_record_contract import (
     enforce_flag_record_write_contract,
 )
 from fused_memory.routing.classifier import WriteClassifier

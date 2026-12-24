@@ -361,6 +361,12 @@ from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 from shared.task_statuses import TaskStatus
 
 from fused_memory.models.memory import AddMemoryResponse
+from fused_memory.recon_state.flag_record_contract import (
+    STAGE1_FLAG_MARKER_KIND,
+    STAGE1_FLAG_SUPPRESSION_KIND,
+    canonical_flag_types,
+    normalize_flag_record_metadata,
+)
 from fused_memory.recon_state.recon_ledger import (
     SUPPRESSION_STATE_ACTIVE,
     ReconLedgerRecord,
@@ -380,12 +386,6 @@ from fused_memory.reconciliation.flag_identity import (
     is_content_fingerprint_task_id,
     is_valid_marker_task_id,
     parse_flag_subject,
-)
-from fused_memory.reconciliation.flag_record_contract import (
-    STAGE1_FLAG_MARKER_KIND,
-    STAGE1_FLAG_SUPPRESSION_KIND,
-    canonical_flag_types,
-    normalize_flag_record_metadata,
 )
 from fused_memory.reconciliation.task_corroboration import (
     MAX_CITED_TASK_STR_CHARS,
