@@ -112,6 +112,7 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
     scrub_secret_env as scrub_secret_env,
 )
 
+from orchestrator.agent_cgroups_config import AgentCgroupsConfig  # noqa: E402
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
     BuildCanonConfig,
@@ -1422,6 +1423,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # Always-on services (task 5344): no enable gate, so the interval must be real.
     config.merge_heartbeat_interval_secs = 15.0
     config.stale_service_restart_interval_secs = 15.0
+    # The agent-cgroup sweep is always registered, so its interval must be real.
+    config.agent_cgroups = AgentCgroupsConfig()
     give_lane_timing_inputs(config)
     point_harness_stores_at(config, tmp_path)
     # Production default (task 4757). Unassigned, TaskWorkflow._invoke would

@@ -51,6 +51,7 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('1c1h-t3-sweep', '_sweep_t3_sessions'),
     ('1c1h-archive-root', '_ensure_transcript_archive_root'),
     ('1c1i', '_ensure_project_slice_weight'),
+    ('1c1j-agent-cgroups', '_prepare_agent_cgroups'),
     ('2c', '_recover_crashed_tasks'),
     ('2c2', '_reconcile_lane_checkouts'),
     ('2c3-streak-alarms', '_inherit_pending_streak_alarms'),
