@@ -58,6 +58,11 @@ starts from main M0 plus f.py, and main last rewrites f.py:
   merge only:       task/E: merges main (which added m1.txt), rewriting f.py
                     in the merge commit itself
   clean:            task/K: ``own_commits`` commits, each adding its own file
+  built base:       task/P: p1 adds p.txt; base: build_base(main, [P's tip]),
+                    its edge recorded; task/D created on the base: d1 writes
+                    ``own`` (by default it edits p.txt); main last writes
+                    ``main_writes`` (by default f.py); the upstream is the base
+                    (task 15310)
 The merged-main scene is one too (:func:`build_merged_main_replay`).
 """
 
@@ -570,3 +575,20 @@ async def build_merged_main_replay(git_ops: GitOps) -> ReplayScene:
         git_ops, 'N', main=await rev_parse(scene.root, 'main'), upstream=scene.base,
         tip=scene.n_tip, own_commits=own,
     )
+
+
+async def build_built_base_replay(
+    git_ops: GitOps, *, kind: EdgeKind = EdgeKind.DEPENDENCY,
+    own: dict[str, str] | None = None, main_writes: dict[str, str] | None = None,
+) -> ReplayScene:
+    """The built-base scene (module docstring): D's own work sits on a base
+    whose one edge, of *kind*, is P's tip."""
+    root = git_ops.project_root
+    await commit_files(root, {F_FILE: 'a\n'}, 'main writes f.py')
+    p_wt = await add_worktree(git_ops, 'P', 'main')
+    p_tip = await commit_files(p_wt, {P_FILE: 'p\n'}, 'p1: write p.txt')
+    base = await build_base_on_main(git_ops, BaseEdge('P', p_tip, kind))
+    d_wt = await create_stacked_worktree(git_ops, 'D', base)
+    tip = await commit_files(d_wt, own or {P_FILE: 'd\n'}, 'd1: own work')
+    main = await commit_files(root, main_writes or {F_FILE: 'main\n'}, 'main writes last')
+    return ReplayScene(git_ops, 'D', main=main, upstream=base, tip=tip, own_commits=(tip,))
