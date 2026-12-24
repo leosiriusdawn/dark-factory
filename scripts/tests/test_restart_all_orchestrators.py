@@ -2790,6 +2790,69 @@ def test_a_malformed_drain_knob_refuses_the_sweep_before_anything_is_written(
     )
 
 
+def test_every_malformed_drain_knob_is_reported_before_the_refusal(tmp_path):
+    """All malformed knobs are named before the sweep exits 2, so one run tells
+    the operator everything to fix rather than one knob per attempt."""
+    fleet_dir = tmp_path / "fleet"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True)
+    bad = {"ORCH_DRAIN_POLL_INTERVAL_SECS": "3h", "ORCH_DRAIN_FRESH_WINDOW_SECS": "2m"}
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir, "--drain",
+        env={"RESTART_VERIFY_TIMEOUT": "5", "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0", **bad},
+        timeout=60,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    for knob, value in bad.items():
+        assert [
+            line for line in result.stderr.splitlines()
+            if "ERROR" in line and knob in line and value in line
+        ], f"expected an ERROR line naming {knob}={value!r}. {context}"
+    assert _load_state(state_path)["calls"] == [], context
+
+
+def test_a_plain_sweep_ignores_a_malformed_drain_knob(tmp_path):
+    """Knob validation runs only under --drain: a plain sweep reads none of the
+    drain knobs, so a stray malformed one in its environment changes nothing."""
+    fleet_dir = tmp_path / "fleet"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir,
+        env={"RESTART_VERIFY_TIMEOUT": "5", "ORCH_DRAIN_POLL_INTERVAL_SECS": "3h"},
+        timeout=60,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _restart_calls(state_path) == [["--user", "restart", UNIT_R]], context
+
+
+def test_every_numeric_drain_knob_is_validated():
+    """Referential integrity, not wording: every ORCH_DRAIN_*_SECS knob and
+    ORCH_RESTART_FORCE_FIRE_AFTER_SECS the script assigns from the environment
+    is listed in DRAIN_WHOLE_SECONDS_KNOBS, so a new numeric drain knob cannot
+    skip validation by a missed second edit."""
+    text = SCRIPT.read_text()
+    assigned = set(re.findall(
+        r"\$\{(ORCH_DRAIN_[A-Z_]+_SECS|ORCH_RESTART_FORCE_FIRE_AFTER_SECS):-", text,
+    ))
+    array = re.search(r"^readonly DRAIN_WHOLE_SECONDS_KNOBS=\((.*?)^\)$", text, re.M | re.S)
+    assert array, "DRAIN_WHOLE_SECONDS_KNOBS array not found"
+    listed = set(array.group(1).split())
+    assert assigned, "no numeric drain knob assignment found: the pattern is stale"
+    assert assigned <= listed, (
+        f"knobs assigned but not validated: {sorted(assigned - listed)!r}"
+    )
+
+
 def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
     """(f)+(j) Trap COVERAGE, asserted structurally -- the only way it can be.
 
@@ -3746,7 +3809,7 @@ def _idle_fleet_sweep(tmp_path, units, env):
     [
         pytest.param(8, False, 14400, 10380, 8, id="eight-units"),
         pytest.param(9, False, 14400, 9960, 9, id="a-ninth-unit-lowers-it-by-one-later-unit-term"),
-        pytest.param(8, False, 7200, 3180, 8, id="the-lease-is-read-through-the-cli"),
+        pytest.param(1, False, 7200, 6120, 1, id="the-lease-is-read-through-the-cli"),
         pytest.param(3, True, 14400, 13320, 1, id="only-counts-the-units-it-restarts"),
         pytest.param(1, False, 1000, 0, 1, id="clamped-never-negative"),
     ],
