@@ -8,13 +8,15 @@ absent. The same handshake: shared/tests/test_proc_group.py::test_snapshot_inclu
 
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 _READY_THEN_SLEEP = 'import sys, time; sys.stdout.write("ready\\n"); sys.stdout.flush(); time.sleep(60)'
 
 
 def sleeper(*argv: str) -> subprocess.Popen:
     child = subprocess.Popen(
-        [sys.executable, '-c', _READY_THEN_SLEEP, *argv], stdout=subprocess.PIPE,
+        [sys.executable, '-S', '-c', _READY_THEN_SLEEP, *argv], stdout=subprocess.PIPE,
     )
     assert child.stdout is not None
     line = child.stdout.readline()
@@ -41,3 +43,18 @@ def stop(*children: subprocess.Popen) -> None:
         child.wait()
         if child.stdout is not None:
             child.stdout.close()
+
+
+@contextmanager
+def stopped_on_exit() -> Iterator[Callable[[subprocess.Popen], subprocess.Popen]]:
+    """Yield ``adopt``, which returns its child unchanged; on exit stop every adopted child."""
+    children: list[subprocess.Popen] = []
+
+    def adopt(child: subprocess.Popen) -> subprocess.Popen:
+        children.append(child)
+        return child
+
+    try:
+        yield adopt
+    finally:
+        stop(*children)
