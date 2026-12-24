@@ -42,7 +42,7 @@ from reconciliation.harness_fixtures import (
 pytestmark = pytest.mark.medium
 
 PROJECT = 'proj'
-PROJECT_ROOT = '/tmp/test-project'
+PROJECT_PATH = '/tmp/test-project'
 RECON_REPORT_PORT = 9123
 TIER = TierConfig(model='sonnet', episode_limit=7, memory_limit=11)
 ACTIONABLE = {
@@ -136,7 +136,7 @@ def _harness_kwargs(factory, **overrides) -> dict[str, Any]:
     return {
         'taskmaster': _taskmaster(),
         'config': _config(),
-        'known_projects': {PROJECT: PROJECT_ROOT},
+        'known_projects': {PROJECT: PROJECT_PATH},
         'stage_factory': factory,
         **overrides,
     }
@@ -154,7 +154,7 @@ async def test_a_full_run_builds_its_stages_once_with_the_runs_scope(tmp_path, m
     assert run.status == RunStatus.completed
     assert len(factory.builds) == 1
     assert factory.builds[0].scope.project_id == PROJECT
-    assert str(factory.builds[0].scope.project_root) == PROJECT_ROOT
+    assert str(factory.builds[0].scope.project_root) == PROJECT_PATH
 
 
 @pytest.mark.asyncio
@@ -190,7 +190,7 @@ async def test_the_collaborators_are_the_harnesss_own(tmp_path, monkeypatch):
         assert collaborators.config is harness.config
         assert collaborators.usage_gate is harness.usage_gate
     assert collaborators.cost_store is cost_store
-    assert collaborators.known_projects == {PROJECT: PROJECT_ROOT}
+    assert collaborators.known_projects == {PROJECT: PROJECT_PATH}
     assert isinstance(collaborators.known_projects, MappingProxyType)
     projects: Any = collaborators.known_projects
     with pytest.raises(TypeError):
