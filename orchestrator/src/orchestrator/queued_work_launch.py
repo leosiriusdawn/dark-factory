@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import Any, NoReturn, Protocol, TypeVar
 
 from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark
-from shared.git_async import run_git
 from shared.git_worktree_list import parse_worktree_list
 from shared.task_metadata_wire import MetadataMode
 
@@ -45,6 +44,7 @@ from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import StackRecordUnconfirmed
+from orchestrator.git_runner import spawn_git
 from orchestrator.lock_table import Edge
 from orchestrator.ref_ledger import GitRunner
 from orchestrator.stack_base_builder import (
@@ -219,11 +219,6 @@ class QueuedWorkStart:
             'A failure in code you did not change may belong to that work: report it with '
             'escalate_blocker, and do not repair it.'
         )
-
-
-async def _run_git(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-    result = await run_git(cmd, cwd=cwd)
-    return result.returncode, result.stdout, result.stderr
 
 
 def _base_edge(edge: Edge, tip: str) -> BaseEdge:
@@ -479,7 +474,7 @@ def launch_for(
     git_ops: LaunchGit,
     event_store: LaunchEvents | None,
     config: OrchestratorConfig,
-    run: GitRunner = _run_git,
+    run: GitRunner = spawn_git,
     wall_clock: Callable[[], float] = time.time,
 ) -> QueuedWorkLaunch | None:
     """The launch of *assignment*'s start on queued work; None for an ordinary start.

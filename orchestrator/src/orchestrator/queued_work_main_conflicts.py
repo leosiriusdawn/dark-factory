@@ -40,7 +40,7 @@ task 14698.
 
 The scheduler owns the only instance.  This module never imports the
 scheduler, the harness or git_ops: the event sink and the lift callback are
-injected, and so is the git runner, by default ``shared.git_async.run_git``.
+injected, and so is the git runner, by default ``git_runner.py::spawn_git``.
 """
 
 from __future__ import annotations
@@ -51,10 +51,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 
-from shared.git_async import run_git
-
 from orchestrator.branch_stack import StackBaseLedger
 from orchestrator.event_store import EventType
+from orchestrator.git_runner import spawn_git
 from orchestrator.main_replay_conflict import (
     MAX_PROBED_COMMITS,
     InputsCheck,
@@ -72,11 +71,6 @@ logger = logging.getLogger(__name__)
 
 #: Writes one run event: ``(event_type, task_id, data)``.
 EmitEvent = Callable[[EventType, str, dict[str, object]], object]
-
-
-async def _run_git(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-    result = await run_git(cmd, cwd=cwd)
-    return result.returncode, result.stdout, result.stderr
 
 
 class LiftReason(StrEnum):
@@ -115,7 +109,7 @@ class MainConflicts:
 
     def __init__(
         self, *, repo_root: Path, branch_prefix: str, main_ref: str,
-        emit: EmitEvent, on_lift: Callable[[str], object], run: GitRunner = _run_git,
+        emit: EmitEvent, on_lift: Callable[[str], object], run: GitRunner = spawn_git,
     ) -> None:
         self._repo_root = repo_root
         self._branch_prefix = branch_prefix
