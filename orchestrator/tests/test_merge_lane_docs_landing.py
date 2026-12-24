@@ -762,6 +762,9 @@ class TestADocsLaneRequestRidesBehindAVerifyingCodeRequest:
             assert not req_d.result.done()
             assert git(run.repo, 'rev-parse', 'main') == seed
 
+            await poll_responsive(
+                lambda: req_a.result.done(), timeout=_SETTLE_SECS, label='D settles while A is held on the remote',
+            )
             remote_release.set()
             outcome_a = await run.outcome(req_a)
             outcome_d = await run.outcome(req_d)
