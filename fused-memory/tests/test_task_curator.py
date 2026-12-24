@@ -5320,7 +5320,7 @@ class TestPrepareCandidate:
     @pytest.mark.asyncio
     async def test_returns_prepared_candidate_with_token_estimate(self):
         from fused_memory.middleware.curator_types import PreparedCandidate
-        from fused_memory.middleware.task_curator import estimate_tokens
+        from fused_memory.utils.token_estimate import estimate_tokens
         config = _make_config()
         curator = TaskCurator(config=config, taskmaster=None)
         candidate = CandidateTask(
@@ -5522,7 +5522,7 @@ class TestWithheldReachesTheLlmPrompt:
     async def test_prepare_candidate_token_estimate_includes_the_fact(self):
         """The estimate must match the section actually emitted, or the
         batch-sizing accumulator under-counts every truncated candidate."""
-        from fused_memory.middleware.task_curator import estimate_tokens
+        from fused_memory.utils.token_estimate import estimate_tokens
         curator = TaskCurator(config=_make_config(), taskmaster=None)
         census = self._census()
         candidate = CandidateTask(title='T', description='body')

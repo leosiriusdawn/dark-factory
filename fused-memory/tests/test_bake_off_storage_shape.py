@@ -2565,12 +2565,10 @@ class TestTheCharProxyNameIsTrueOfItsArithmetic:
 
     def test_it_delegates_to_the_repos_one_chars_per_token_helper(self):
         """INV-5: a second literal `// 4` here could drift from
-        `context_assembler.estimate_tokens` with no test noticing.  Asserted
+        `token_estimate.estimate_tokens` with no test noticing.  Asserted
         by VALUE — introspecting the function object would only restate the
         import."""
-        from fused_memory.reconciliation.context_assembler import (
-            estimate_tokens,
-        )
+        from fused_memory.utils.token_estimate import estimate_tokens
 
         mod = _mod()
         for text in ('', 'x', 'x' * 40, 'mixed English/JSON {"a": 1}' * 7):

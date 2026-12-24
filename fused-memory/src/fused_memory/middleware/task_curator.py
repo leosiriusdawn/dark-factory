@@ -156,9 +156,9 @@ from fused_memory.recon_state.recon_claim_verification_guard import (
     verify_attributed_claims,
 )
 from fused_memory.recon_state.run_archive import recon_archive_root
-from fused_memory.reconciliation.context_assembler import estimate_tokens
 from fused_memory.services.provider_billing import billing_source_of
 from fused_memory.utils.candidate_key import compute_candidate_key
+from fused_memory.utils.token_estimate import estimate_tokens
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
