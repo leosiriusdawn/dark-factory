@@ -446,6 +446,7 @@ from orchestrator.task_status import (
 )
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher, policy_from_config
 from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.trip_escalation import (
     TripEscalationGate,
@@ -1476,21 +1477,19 @@ def build_train_callback_factory(
                 branch_head=branch_head.strip(), base_sha=base_sha,
                 recorded_at=datetime.now(UTC),
             )
-            landed = await scheduler.update_task(
+            await scheduler.update_task(
                 mid, metadata={MERGE_RETRY_PENDING_KEY: stamp}, metadata_mode='merge',
+            )
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp did not land (%s); '
+                'the re-dispatch runs the full pipeline', train_id, mid, exc,
             )
         except Exception:
             logger.warning(
                 'train %s: member %s — merge_retry_pending stamp failed; the '
                 're-dispatch runs the full pipeline', train_id, mid,
                 exc_info=True,
-            )
-            return
-        if landed is False:
-            logger.warning(
-                'train %s: member %s — merge_retry_pending stamp not persisted '
-                '(update_task returned False); the re-dispatch runs the full '
-                'pipeline', train_id, mid,
             )
 
     def factory(train_id: str) -> TrainCallbacks:
@@ -4029,7 +4028,11 @@ class Harness:
                 continue  # already tagged
             if new_ids and tid not in new_ids:
                 continue  # existed before parse_prd
-            await self.scheduler.update_task(tid, {'prd': resolved_prd}, metadata_mode='merge')
+            try:
+                await self.scheduler.update_task(tid, {'prd': resolved_prd}, metadata_mode='merge')
+            except MetadataWriteFailed as exc:
+                logger.warning('Task %s not tagged with PRD %s: %s', tid, resolved_prd, exc)
+                continue
             tagged += 1
 
         if tagged:
@@ -19032,16 +19035,25 @@ class Harness:
             if restarting:
                 task = await self.scheduler.get_task(task_id)
                 if task is not None and Scheduler.is_deterministic(task):
-                    await self.scheduler.update_task(
-                        task_id,
-                        {'gate_escalated_at': None, 'before_done_ran_at': None},
-                        metadata_mode='merge',
-                    )
-                    logger.info(
-                        'action-teardown restart: cleared deterministic gate stamps '
-                        'for task %s so re-dispatch re-fires the gate',
-                        task_id,
-                    )
+                    try:
+                        await self.scheduler.update_task(
+                            task_id,
+                            {'gate_escalated_at': None, 'before_done_ran_at': None},
+                            metadata_mode='merge',
+                        )
+                    except MetadataWriteFailed as exc:
+                        logger.warning(
+                            'action-teardown restart: deterministic gate stamps for '
+                            'task %s survive (clearing write refused) — the '
+                            're-dispatched runner may not re-fire the gate: %s',
+                            task_id, exc,
+                        )
+                    else:
+                        logger.info(
+                            'action-teardown restart: cleared deterministic gate stamps '
+                            'for task %s so re-dispatch re-fires the gate',
+                            task_id,
+                        )
 
             # Kill sequence for a live workflow (C3.1, D9).
             # Status write is already done above — kill strictly follows.
@@ -19162,7 +19174,7 @@ class Harness:
             if not isinstance(metadata, dict) or MERGE_RETRY_PENDING_KEY not in metadata:
                 return
             cleaned = {k: v for k, v in metadata.items() if k != MERGE_RETRY_PENDING_KEY}
-            ok = await self.scheduler.update_task(
+            await self.scheduler.update_task(
                 task_id, metadata=cleaned, metadata_mode='replace',
             )
         except Exception as exc:  # best-effort: never block the restart
@@ -19171,19 +19183,6 @@ class Harness:
                 'task %s (%s) — proceeding with the restart; the re-dispatch may '
                 'still fast-path to merge',
                 task_id, exc,
-            )
-            return
-        if not ok:
-            # update_task reports MCP-level failures by returning False, not by
-            # raising.  Emitting the success line below regardless would actively
-            # mislead an operator debugging a restart that failed to break the
-            # fast-path: they would read 'cleared' and rule out the real cause.
-            logger.warning(
-                'action-teardown restart: the merge_retry_pending clearing write for '
-                'task %s was rejected (update_task returned False) — proceeding with '
-                'the restart; the stamp survives, so the re-dispatch may still '
-                'fast-path to merge',
-                task_id,
             )
             return
         logger.info(
@@ -19335,7 +19334,7 @@ class Harness:
             4th is withheld; this matches the "4th flip withheld" contract).
           - Otherwise: increment/reset, persist via update_task(metadata_mode='merge')
             BEFORE the flip (crash-safe: over-count never under-count — C5),
-            then return True.
+            then return True. A refused persist withholds the flip (False).
         """
         new_sig = self._reblock_signature(escalation)
 
@@ -19387,13 +19386,50 @@ class Harness:
         # metadata keys (files, memory_hints, …) are preserved.  'additive' would
         # use scalar OLD-wins under #1827's _merge_values, freezing the counter
         # across incarnations when the guard key already exists.
-        await self.scheduler.update_task(
-            task_id,
-            {'reblock_guard': {'count': new_count, 'signature': new_sig}},
-            metadata_mode='merge',
-        )
+        try:
+            await self.scheduler.update_task(
+                task_id,
+                {'reblock_guard': {'count': new_count, 'signature': new_sig}},
+                metadata_mode='merge',
+            )
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s: reblock guard count %d not persisted — withholding the '
+                'flip: %s', task_id, new_count, exc,
+            )
+            self._file_reblock_guard_unpersisted_l2(task_id, new_count, exc)
+            return False
 
         return True
+
+    def _file_reblock_guard_unpersisted_l2(
+        self, task_id: str, new_count: int, failure: MetadataWriteFailed,
+    ) -> None:
+        """File a born-at-L2 escalation when a withheld flip's counter did not land.
+
+        The escalation that triggered the cascade unblock is already resolved,
+        so without this record the task would stay blocked with nothing in its
+        escalation history saying why.  One pending L2 per task; the no-op,
+        dedup and fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
+        """
+        self._file_deduped_born_at_l2(
+            BornAtL2Alarm(
+                root_cause=f'reblock-guard-unpersisted:{task_id}',
+                task_id=task_id,
+                role='harness-reblock-guard',
+                category=EscalationCategory.INFRA_ISSUE,
+                suggested_action='repend_after_reblock_guard_write',
+                created_reason='reblock-guard-persist-not-landed',
+            ),
+            summary=f'blocked→pending flip withheld: reblock guard count {new_count} did not land',
+            detail=(
+                f'Task {task_id} was due to flip blocked→pending after its escalation '
+                f'resolved, but the reblock_guard counter write (count {new_count}) '
+                f'did not land: {failure}\n\n'
+                f'The flip is withheld because the guard persists before it proceeds. '
+                f'Once the task store accepts writes, re-pend the task by hand.'
+            ),
+        )
 
     def _file_reblock_guard_l2(self, task_id: str, prev_count: int, sig: str) -> None:
         """File a born-at-L2 human escalation when the re-block guard threshold is hit.

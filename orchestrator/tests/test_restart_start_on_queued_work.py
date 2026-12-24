@@ -34,6 +34,7 @@ from orchestrator.queued_work_launch import first_enqueued_at
 from orchestrator.recut_ruling import RECUT_EXECUTED_KEY, RECUT_RULING_KEY
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import RequeueLane
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
@@ -395,13 +396,15 @@ class TestUnknownsInARow:
 
 
 def _the_store_refuses_rulings(rig: LaunchRig) -> None:
-    """The task store reports failure for a metadata patch that issues a re-cut ruling, and stores every other."""
+    """The task store refuses a metadata patch that issues a re-cut ruling, and stores every other."""
     update_task = rig.scheduler.update_task
 
-    async def refusing(task_id: str, metadata: str | dict, **kwargs: Any) -> bool:
+    async def refusing(task_id: str, metadata: str | dict, **kwargs: Any) -> None:
         if isinstance(metadata, dict) and RECUT_RULING_KEY in metadata:
-            return False
-        return await update_task(task_id, metadata, **kwargs)
+            raise MetadataWriteFailed.refused(
+                task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+            )
+        await update_task(task_id, metadata, **kwargs)
 
     rig.monkeypatch.setattr(rig.scheduler, 'update_task', refusing)
 

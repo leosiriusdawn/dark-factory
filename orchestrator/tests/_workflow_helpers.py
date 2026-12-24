@@ -64,6 +64,7 @@ from orchestrator.scheduler import (
     TaskAssignment,
 )
 from orchestrator.superseded_plan import SupersededPlan
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
@@ -120,8 +121,10 @@ class FakeScheduler:
         # every update_task(task_id, metadata) call is recorded here so the
         # same-module scope-grant persist path (which writes metadata.files
         # directly, bypassing handle_blast_radius_expansion) can be asserted.
-        # Purely additive — the existing no-op `return True` is preserved.
+        # A set update_task_refusal is raised after the call is recorded,
+        # modelling Scheduler.update_task's MetadataWriteFailed.
         self.update_task_calls: list[tuple[str, str | dict]] = []
+        self.update_task_refusal: MetadataWriteFailed | None = None
         # Tasks a Table-B action teardown owns, modelling
         # scheduler.py::Scheduler.blocked_writes_suppressed: their 'blocked'
         # writes are absorbed, every other write lands.
@@ -237,9 +240,10 @@ class FakeScheduler:
 
     async def update_task(
         self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         self.update_task_calls.append((task_id, metadata))
-        return True
+        if self.update_task_refusal is not None:
+            raise self.update_task_refusal
 
     async def amend_task_text(
         self,
@@ -360,6 +364,10 @@ class FakeMetadataBackend:
     ``metadata.files`` is invisible to a call-argument assertion but obvious in
     ``self.blob``.
 
+    A set ``refusal`` models a write the store refused: the call is recorded,
+    the blob is left untouched, and the ``MetadataWriteFailed`` is raised, as
+    ``Scheduler.update_task`` raises it.
+
     ``update_task`` accepts *metadata* both positionally and as the ``metadata=``
     keyword on purpose: workflow stamps call it either way, and a signature
     mismatch would raise ``TypeError`` inside a caller's blanket
@@ -377,6 +385,18 @@ class FakeMetadataBackend:
         # Matches the fixtures' config.lock_depth; only used to model
         # handle_blast_radius_expansion's no-op early return.
         self.lock_depth = lock_depth
+        self.refusal: MetadataWriteFailed | None = None
+
+    REFUSAL_REASON = 'store refused the write'
+
+    @classmethod
+    def refusing(cls, task_id: str) -> FakeMetadataBackend:
+        """A backend whose every write the store refuses with ``REFUSAL_REASON``."""
+        backend = cls()
+        backend.refusal = MetadataWriteFailed.refused(
+            task_id, {'error': cls.REFUSAL_REASON, 'error_type': 'LockCharterViolation'},
+        )
+        return backend
 
     async def update_task(
         self,
@@ -384,7 +404,7 @@ class FakeMetadataBackend:
         metadata: str | dict,
         *,
         metadata_mode: str,
-    ) -> bool:
+    ) -> None:
         mode, _ = write_modes(
             metadata_present=True, metadata_mode=metadata_mode, text_present=False,
         )
@@ -394,6 +414,8 @@ class FakeMetadataBackend:
             'metadata': metadata,
             'metadata_mode': metadata_mode,
         })
+        if self.refusal is not None:
+            raise self.refusal
         payload = json.loads(metadata) if isinstance(metadata, str) else metadata
         match mode:
             case 'merge':
@@ -404,7 +426,6 @@ class FakeMetadataBackend:
                 merged = _merge_values_additive(self.blob, payload)
                 assert isinstance(merged, dict)
                 self.blob = merged
-        return True
 
     async def handle_blast_radius_expansion(
         self,
@@ -435,6 +456,20 @@ class FakeMetadataBackend:
 
     async def get_task(self, task_id: str) -> dict:
         return {'id': task_id, 'metadata': dict(self.blob)}
+
+
+def assert_escalated_naming_the_lost_counter(
+    mark_blocked: AsyncMock, backend: FakeMetadataBackend, counter: str,
+) -> None:
+    """A refused counter write blocked the task to a human, naming *counter* and the refusal."""
+    assert backend.update_task_calls, 'the counter write must have been attempted'
+    assert backend.blob == {}
+    mark_blocked.assert_awaited_once()
+    awaited = mark_blocked.await_args
+    assert awaited is not None
+    assert awaited.kwargs.get('escalate_to_human') is True
+    assert counter in awaited.args[0]
+    assert FakeMetadataBackend.REFUSAL_REASON in awaited.args[0]
 
 
 def wire_metadata_backend(

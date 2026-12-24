@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _iteration_log_fixtures import work_entries
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _workflow_helpers import FakeMetadataBackend, assert_escalated_naming_the_lost_counter
 from escalation.models import Escalation
 
 from orchestrator.artifacts import (
@@ -590,3 +591,26 @@ class TestInfraThrashCountsWorkEntries:
         ledger = _persisted_metadata(f.update_task)['retry_ledger']
         assert ledger['consecutive_infra_resume_failures'] == 1
         assert ledger['last_infra_resume_iteration_count'] == self._LAST_COUNT + 1
+
+
+
+@pytest.mark.asyncio
+async def test_a_refused_counter_write_escalates_to_human():
+    """Boundary row 7: a store that refuses the infra-resume counter write is a lost increment."""
+    f = _make(
+        metadata={
+            'retry_ledger': {
+                'consecutive_infra_resume_failures': 0,
+                'last_infra_resume_iteration_count': 0,
+            },
+        },
+        iteration_log=work_entries(1),
+        resolved_l0s=[_esc(category='infra_issue')],
+    )
+    backend = FakeMetadataBackend.refusing(f.wf.task_id)
+    f.update_task.side_effect = backend.update_task
+
+    outcome = await f.wf._check_infra_resume_thrash()
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'infra-resume thrash counter')

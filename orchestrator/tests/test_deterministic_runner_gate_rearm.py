@@ -45,10 +45,9 @@ class _SchedulerDouble:
 
     async def update_task(
         self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         self.writes.append(('update_task', {'metadata': dict(metadata), 'mode': metadata_mode}))
         self.task['metadata'].update(metadata)
-        return True
 
     async def set_task_status(self, task_id: str, status: str, **kwargs: Any) -> None:
         self.writes.append(('set_task_status', {'status': status, **kwargs}))

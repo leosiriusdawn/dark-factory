@@ -58,6 +58,7 @@ from orchestrator.stranded_verified_green import (
     submit_verified_green_merge_request,
 )
 from orchestrator.task_ground_truth import EscalationRef
+from orchestrator.task_write import MetadataWriteFailed
 
 pytestmark = pytest.mark.medium
 
@@ -484,7 +485,7 @@ def harness(tmp_path: Path, mock_orch_config):
     h.scheduler = MagicMock()
     h.scheduler.get_statuses = AsyncMock(return_value=({}, None))
     h.scheduler.set_task_status = AsyncMock()
-    h.scheduler.update_task = AsyncMock(return_value=True)
+    h.scheduler.update_task = AsyncMock(return_value=None)
     h.scheduler.get_status = AsyncMock(return_value='blocked')
 
     # Derive get_task's row from get_statuses() so TaskGroundTruth.derive_truth's
@@ -1673,7 +1674,7 @@ class TestSubmitVerifiedGreenMergeRequest:
     async def test_stamps_marker_under_the_given_key(
         self, tmp_path: Path,
     ) -> None:
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
         req, _queue = await self._submit(
             tmp_path, marker_key='architect_merge_request', update_task=update_task,
         )
@@ -1696,7 +1697,7 @@ class TestSubmitVerifiedGreenMergeRequest:
     ) -> None:
         """The stamp and the freshness predicate agree — a just-stamped marker
         suppresses an immediate re-submit by the same caller."""
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
         await self._submit(tmp_path, update_task=update_task)
         call = update_task.await_args
         assert call is not None
@@ -1710,7 +1711,9 @@ class TestSubmitVerifiedGreenMergeRequest:
         """Best-effort marker stamp: a lost marker only risks a benign
         re-submit, so a write failure must never abort the remediation (the
         request is already enqueued)."""
-        update_task = AsyncMock(side_effect=RuntimeError('scheduler down'))
+        update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.unreachable('42', ConnectionError('scheduler down')),
+        )
         req, queue = await self._submit(tmp_path, update_task=update_task)
 
         assert queue.qsize() == 1

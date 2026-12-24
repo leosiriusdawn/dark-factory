@@ -50,7 +50,6 @@ from shared.locking import (
 from shared.mcp_envelope import (
     EnvelopeParseError,
     parse_tool_result,
-    tool_error_text,
 )
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY, carrier_held
@@ -249,6 +248,7 @@ from orchestrator.streaks import StreakCounter, StreakRegistry
 from orchestrator.strict_event_reads import task_ids_with_event
 from orchestrator.task_priority import TaskPriority
 from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
+from orchestrator.task_write import MetadataWriteFailed, metadata_write_failure
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
 from orchestrator.tip_checks import TipChecks
@@ -1156,7 +1156,7 @@ class SchedulerFacade(Protocol):
     async def get_task(self, task_id: str, /) -> dict | None: ...
     async def update_task(
         self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> bool: ...
+    ) -> None: ...
     async def amend_task_text(
         self,
         task_id: str,
@@ -2964,13 +2964,11 @@ class Scheduler:
         if record is None:
             return RejoinWrite.BOUND_REACHED
         try:
-            written = await self.update_task(
+            await self.update_task(
                 task_id, {MERGE_REJOIN_METADATA_KEY: record.to_metadata()}, metadata_mode='merge',
             )
         except Exception as exc:
             raise RejoinStampUnwritten(task_id, f'update_task raised {exc!r:.300}') from exc
-        if not written:
-            raise RejoinStampUnwritten(task_id, 'update_task failed or was refused')
         await self.clear_claim_then_set_status(task_id, TaskStatus.PENDING)
         return RejoinWrite.PENDED
 
@@ -3017,17 +3015,16 @@ class Scheduler:
             reset = _landing_scoped_reset((task or {}).get('metadata') or {})
             if not reset:
                 return
-            written = await self.update_task(task_id, reset, metadata_mode='merge')
-        except Exception:
-            logger.warning(
-                'Task %s is done, but resetting its landing-scoped metadata %s raised',
-                task_id, sorted(reset) or '(row unread)', exc_info=True,
-            )
-            return
-        if not written:
+            await self.update_task(task_id, reset, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
             logger.warning(
                 'Task %s is done, but resetting its landing-scoped metadata %s did not '
-                'reach the store', task_id, sorted(reset),
+                'land: %s', task_id, sorted(reset), exc,
+            )
+        except Exception:
+            logger.warning(
+                'Task %s is done, but resetting its landing-scoped metadata %s did not '
+                'reach the store', task_id, sorted(reset) or '(row unread)', exc_info=True,
             )
 
     async def get_status(self, task_id: str) -> str | None:
@@ -4764,8 +4761,12 @@ class Scheduler:
         metadata: str | dict,
         *,
         metadata_mode: MetadataMode,
-    ) -> bool:
-        """Update task metadata via fused-memory. Returns True on success.
+    ) -> None:
+        """Write task metadata via fused-memory; returning None means the backend acknowledged it.
+
+        Raises ``MetadataWriteFailed`` on every tool error, structured
+        rejection, ``isError`` reply and transport exception, so the caller's
+        handler owns the policy for a write that did not land.
 
         *metadata* is a dict or a pre-serialised JSON string. *metadata_mode*
         is forwarded verbatim; its semantics are defined at
@@ -4782,7 +4783,12 @@ class Scheduler:
             'project_root': self._project_root,
             'metadata_mode': metadata_mode,
         }
-        return await self._dispatch_update_task(task_id, arguments)
+        try:
+            result = await self.dispatch_tool('update_task', arguments, timeout=15)
+        except Exception as exc:
+            raise MetadataWriteFailed.unreachable(task_id, exc) from exc
+        if (failure := metadata_write_failure(task_id, result)) is not None:
+            raise failure
 
     async def amend_task_text(
         self,
@@ -4799,7 +4805,7 @@ class Scheduler:
         A compare-and-swap: fused-memory's ``update_task`` refuses the write
         when the stored description and details no longer fingerprint to
         *expected_text_fp* (task 4650). Returns False on that refusal, any
-        other rejection, or a transport failure.
+        other rejection, or a transport failure, logging one WARNING.
         """
         arguments: dict = {
             'id': task_id,
@@ -4811,38 +4817,16 @@ class Scheduler:
         }
         if title is not None:
             arguments['title'] = title
-        return await self._dispatch_update_task(task_id, arguments)
-
-    async def _dispatch_update_task(self, task_id: str, arguments: dict) -> bool:
-        """Send fused-memory ``update_task``; True only when it neither errored nor rejected."""
         try:
-            result = await self.dispatch_tool(
-                'update_task',
-                arguments,
-                timeout=15,
-            )
-            # MCP tool errors return in the response body, not as exceptions
-            content = result.get('result', result) if isinstance(result, dict) else result
-            if isinstance(content, dict) and (text := tool_error_text(content)) is not None:
-                logger.error(f'Failed to update task {task_id}: {text}')
-                return False
-            # Structured rejections (e.g. LockCharterViolation, ValidationError)
-            # come back with rejection fields nested under result['structuredContent']
-            # (or, as a fallback, in a JSON text content block).  On the production
-            # HTTP/mcp_call wire path, content = result['result'] is the CallToolResult
-            # dict, so content.get('error_type') is always None — the fields are one
-            # level deeper.  Delegate to parse_rejection(result) which
-            # correctly unwraps both shapes (mirrors set_task_status).
-            if (rej := parse_rejection(result)) is not None:
-                logger.error('Failed to update task %s: rejected %r', task_id, dict(rej.payload))
-                return False
-            return True
-        except Exception as e:
-            logger.exception(
-                'Failed to update task %s: %s: %s',
-                task_id, type(e).__name__, e,
-            )
+            result = await self.dispatch_tool('update_task', arguments, timeout=15)
+        except Exception as exc:
+            failure: MetadataWriteFailed | None = MetadataWriteFailed.unreachable(task_id, exc)
+        else:
+            failure = metadata_write_failure(task_id, result)
+        if failure is not None:
+            logger.warning('Task text amendment not written: %s', failure)
             return False
+        return True
 
     def _deps_satisfied(
         self,
@@ -9460,8 +9444,8 @@ class Scheduler:
         yield no derived modules, and fall back to ``task-<id>`` (under-locking).
 
         Returns the file set now on record (``_declared_file_set`` of the
-        written list) when ``update_task`` reports success, ``None``
-        otherwise.  Logs a warning on failure but never raises — callers that
+        written list) when the write lands, ``None`` when ``update_task``
+        raises ``MetadataWriteFailed``.  Logs a warning on failure but never raises — callers that
         have already applied the in-memory narrowing should continue even when
         the durable write fails (reconcile/next-plan will retry).
         """
@@ -9481,14 +9465,16 @@ class Scheduler:
                 dropped,
             )
         merged = {**fresh_md, 'files': honest}
-        if await self.update_task(task_id, merged, metadata_mode='merge'):
-            return _declared_file_set(honest)
-        logger.warning(
-            'Task %s: metadata.files persist failed (non-critical — '
-            'in-memory state already applied; reconcile/next-plan will retry).',
-            task_id,
-        )
-        return None
+        try:
+            await self.update_task(task_id, merged, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s: metadata.files persist failed (non-critical — '
+                'in-memory state already applied; reconcile/next-plan will retry): %s',
+                task_id, exc,
+            )
+            return None
+        return _declared_file_set(honest)
 
     async def acquire_uncontested(
         self, task_id: str, modules: list[str], *, reason: str,

@@ -26,6 +26,7 @@ from orchestrator.scheduled_deploy_settle import (
     restart_landed,
     settled_phase,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 T0 = datetime(2026, 11, 9, 10, 0, tzinfo=UTC)
 FIRE_DELAY = 60
@@ -203,11 +204,13 @@ class _Store:
 
     async def update_task(
         self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         self.updates.append((task_id, metadata, metadata_mode))
-        if self.update_ok:
-            self.tasks[task_id]['metadata'].update(metadata)
-        return self.update_ok
+        if not self.update_ok:
+            raise MetadataWriteFailed.refused(
+                task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+            )
+        self.tasks[task_id]['metadata'].update(metadata)
 
 
 def _row(task: dict) -> dict:
@@ -438,11 +441,17 @@ class TestSettlePass:
     @pytest.mark.asyncio
     async def test_a_refused_write_is_logged_and_the_pass_completes(self, tmp_path, caplog) -> None:
         task = _deploy_task()
+        phase_before = task['metadata'].get('deploy_state')
         store = _Store({'7238': task}, update_ok=False)
         with caplog.at_level(logging.WARNING, logger='orchestrator.scheduled_deploy_settle'):
             await _settler(store, _Lookup([_row(task)]), EscalationQueue(tmp_path)).settle_pass()
         assert len(store.updates) == 1
-        assert any(r.levelno == logging.WARNING and '7238' in r.getMessage() for r in caplog.records)
+        assert any(
+            r.levelno == logging.WARNING and '7238' in r.getMessage()
+            and 'retried next pass' in r.getMessage()
+            for r in caplog.records
+        )
+        assert store.tasks['7238']['metadata'].get('deploy_state') == phase_before
 
     @pytest.mark.asyncio
     async def test_a_malformed_schedule_stamp_writes_nothing(self, tmp_path, caplog) -> None:

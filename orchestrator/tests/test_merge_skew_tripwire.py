@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
+from orchestrator.task_write import MetadataWriteFailed
+
 pytestmark = pytest.mark.medium
 
 
@@ -549,7 +551,7 @@ class TestEmitTripwire:
         script = _write_oracle_script(tmp_path, exit_code=1)  # not load-bearing
         fake_eq = _FakeEscalationQueue()
         get_branch_diff = AsyncMock(return_value=['src/a.py'])
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         await emit_pipeline_landing_tripwire(
             project_root=tmp_path,
@@ -580,7 +582,7 @@ class TestEmitTripwire:
 
         script = _write_oracle_script(tmp_path, exit_code=0)  # load-bearing
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         branch_diffs = {
             'task/101': ['src/a.py', 'unrelated_101.py'],  # overlaps landing's src/a.py
@@ -676,7 +678,7 @@ class TestEmitTripwire:
         landing_sha = 'b' * 40
         sentinel = f'pipeline-landing-tripwire-{landing_sha[:12]}'
         fake_eq = _FakeEscalationQueue(by_task={sentinel: [object()]})
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']
@@ -708,7 +710,7 @@ class TestEmitTripwire:
 
         script = _write_oracle_script(tmp_path, exit_code=0)
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             if branch == 'task/101':
@@ -748,7 +750,9 @@ class TestEmitTripwire:
 
         script = _write_oracle_script(tmp_path, exit_code=0)
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(side_effect=RuntimeError('update boom'))
+        update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.unreachable('202', ConnectionError('update boom')),
+        )
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']
@@ -781,7 +785,7 @@ class TestEmitTripwire:
                 raise RuntimeError('submit boom')
 
         fake_eq = _RaisingSubmitQueue()
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']
@@ -817,7 +821,7 @@ exit 0
 """)
         script.chmod(0o755)
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(return_value=True)
+        update_task = AsyncMock(return_value=None)
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']

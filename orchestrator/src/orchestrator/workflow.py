@@ -505,6 +505,7 @@ from orchestrator.task_status import (
 )
 from orchestrator.task_verify_dispatch import LOCAL_RUNNER, TaskVerifyPort, verdict_runner
 from orchestrator.task_verify_reds import record_green_after_red, record_task_verify_red
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.triage_text import clip_cause, clip_document, clip_passage, clip_summary
 from orchestrator.unblock_types import BlockClass, classify_block_reason
 from orchestrator.verify import (
@@ -2700,11 +2701,14 @@ class TaskWorkflow:
         # --- Metadata assignment (survivors only) ---
         # NOTE: partial-metadata / half-formed-train hazard.
         # stack_train_branches has already physically rebased the survivor
-        # branches before we reach this point.  If a scheduler.update_task
-        # call below raises (or the process dies mid-loop), some survivors will
-        # have train metadata and others will not — their branches are already
+        # branches before we reach this point.  If the store refuses a member's
+        # train write (or the process dies mid-loop), some survivors will have
+        # train metadata and others will not — their branches are already
         # stacked but there is no metadata recording the relationship.
-        # This is a tolerated TOCTOU window: the former is off-by-default
+        # The anchor is written first, and if its own write does not land the
+        # train is abandoned before any member is written.  A member refusal is
+        # logged naming the members written and refused, with reasons; this is
+        # a tolerated window: the former is off-by-default
         # (merge_train_former_enabled=False), and the solo-merge fallback
         # recovers the survivors gracefully — a member without train metadata
         # falls through to the normal solo-merge path unchanged.  A future
@@ -2713,14 +2717,34 @@ class TaskWorkflow:
         train_id = f'train-{self.task_id}-{uuid.uuid4().hex[:8]}'
         all_members = survivors  # anchor first (order-0), then surviving members
 
+        written: list[str] = []
+        not_landed: dict[str, str] = {}
         for order, member_id in enumerate(all_members):
             train_meta: dict = {
                 'id': train_id,
                 'order': order,
                 'members': list(all_members),
             }
-            await self.scheduler.update_task(
-                member_id, {'train': train_meta}, metadata_mode='additive',
+            try:
+                await self.scheduler.update_task(
+                    member_id, {'train': train_meta}, metadata_mode='additive',
+                )
+            except MetadataWriteFailed as exc:
+                if member_id == self.task_id:
+                    logger.warning(
+                        'Task %s: train %s abandoned — the anchor\'s own train write '
+                        'did not land (%s); no member was written, anchor merges solo.',
+                        self.task_id, train_id, exc,
+                    )
+                    return False
+                not_landed[member_id] = exc.reason
+            else:
+                written.append(member_id)
+        if not_landed:
+            logger.warning(
+                'Task %s: train %s is half-formed — train metadata written for %s, '
+                'did not land for %s; members without it merge solo',
+                self.task_id, train_id, written, not_landed,
             )
 
         # Set self's metadata in-memory so self._train flips truthy immediately
@@ -2742,6 +2766,7 @@ class TaskWorkflow:
                     'size': len(all_members),
                     # Include ejected for δ failure-attribution telemetry.
                     'ejected': list(ejected),
+                    'train_write_not_landed': sorted(not_landed),
                 },
             )
 
@@ -3030,14 +3055,21 @@ class TaskWorkflow:
         *merged* is a fresh :meth:`_merge_fresh_metadata` read.  ``files=None``
         means "uncomputable here; keep what the backend has".  The chosen list
         is sanitized to file-level paths (``sanitize_files_for_persist``).
-        ``self.task['metadata']`` mirrors the payload only once ``update_task``
-        reports it landed, so in-session reads never see a record the backend
-        refused.  Exceptions propagate: each caller owns its failure policy.
-        Returns the persisted list, or None when the backend refused the write.
+        ``self.task['metadata']`` mirrors the payload only once the write lands,
+        so in-session reads never see a record the backend refused.  Any other
+        exception propagates: each caller owns its failure policy.
+        Returns the persisted list, or None (logged at WARNING with the
+        failure's reason) when the write did not land.
         """
         chosen = (merged.get('files') or []) if files is None else files
         merged['files'] = sanitize_files_for_persist(chosen)
-        if not await self.scheduler.update_task(self.task_id, merged, metadata_mode='merge'):
+        try:
+            await self.scheduler.update_task(self.task_id, merged, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s: metadata.files=%s write did not land: %s',
+                self.task_id, merged['files'], exc,
+            )
             return None
         self.task['metadata'] = merged
         return merged['files']
@@ -3353,11 +3385,18 @@ class TaskWorkflow:
         citation guard alone.
         """
         try:
-            written = await self.scheduler.update_task(
+            await self.scheduler.update_task(
                 self.task_id,
                 {'branch_base_sha': sha},
                 metadata_mode='merge' if overwrite else 'additive',
             )
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s: branch_base_sha=%s write was refused; '
+                'reconciler will fall back to citation-grep guard: %s',
+                self.task_id, sha, exc,
+            )
+            return
         except Exception:
             logger.warning(
                 'Task %s: failed to record branch_base_sha=%s; '
@@ -3365,13 +3404,7 @@ class TaskWorkflow:
                 self.task_id, sha, exc_info=True,
             )
             return
-        if not written:
-            logger.warning(
-                'Task %s: branch_base_sha=%s write was refused; '
-                'reconciler will fall back to citation-grep guard',
-                self.task_id, sha,
-            )
-        elif overwrite:
+        if overwrite:
             self._recorded_branch_base = sha
 
     async def _setup_worktree_and_artifacts(self, branch_name: str) -> None:
@@ -4830,16 +4863,13 @@ class TaskWorkflow:
         """Clear the stamp and keep the count; True only when the write landed, which memory follows."""
         consumed = record.consumed().to_metadata()
         try:
-            written = await self.scheduler.update_task(
+            await self.scheduler.update_task(
                 self.task_id, {MERGE_REJOIN_METADATA_KEY: consumed}, metadata_mode='merge',
             )
         except Exception:
             logger.warning(
                 'Task %s: could not consume the merge_rejoin stamp', self.task_id, exc_info=True,
             )
-            return False
-        if not written:
-            logger.warning('Task %s: the merge_rejoin stamp consume was not written', self.task_id)
             return False
         self._mutable_task_metadata()[MERGE_REJOIN_METADATA_KEY] = consumed
         return True
@@ -7412,8 +7442,7 @@ class TaskWorkflow:
         # Best-effort: plan.json is authoritative. This is a 'merge' write, so
         # this two-key payload clobbers no sibling key.
         try:
-            if not await self.scheduler.update_task(self.task_id, mirror, metadata_mode='merge'):
-                logger.warning('Task %s: plan_text_fp mirror write refused', self.task_id)
+            await self.scheduler.update_task(self.task_id, mirror, metadata_mode='merge')
         except Exception as exc:
             logger.warning('Task %s: plan_text_fp mirror write failed: %s', self.task_id, exc)
         self._mutable_task_metadata().update(mirror)
@@ -9061,10 +9090,10 @@ class TaskWorkflow:
         Two failure-visibility rules make that "the stamp simply survives" claim
         true of EVERY arm, not just the refresh one (amendment):
 
-        * ``scheduler.update_task`` does not raise on an MCP-level failure — it
-          logs and returns ``False``.  So the boolean is checked: an unlanded
-          write logs the same warning as an exception instead of falling through
-          to a success log an operator would read as proof the stamp is gone.
+        * ``scheduler.update_task`` raises ``MetadataWriteFailed`` on a refused
+          or unlanded write, so it lands in the same warning as any other
+          persist failure instead of falling through to a success an operator
+          would read as proof the stamp is gone.
         * ``self.task['metadata']`` is only overwritten AFTER a confirmed
           persist.  Clearing it first would desynchronise memory from the backend
           on a failed write, and the merge-success clear in
@@ -9101,7 +9130,7 @@ class TaskWorkflow:
                 require_fresh=True,
             )
             fresh.pop(MERGE_RETRY_PENDING_KEY, None)
-            ok = await self.scheduler.update_task(
+            await self.scheduler.update_task(
                 self.task_id, metadata=fresh,
                 metadata_mode='replace',
             )
@@ -9112,18 +9141,6 @@ class TaskWorkflow:
                 'retries the clear, and the resume conflict probe and the harness '
                 'restart clear are independent remedies: %s',
                 self.task_id, exc,
-            )
-            return
-        if not ok:
-            # update_task swallows MCP-level failures and returns False, so
-            # without this branch a rejected write is indistinguishable from a
-            # landed one and the stamp's survival goes unlogged.
-            logger.warning(
-                'Task %s: could not clear merge_retry_pending (scheduler.update_task '
-                'reported failure) — leaving the stamp in place; a later dispatch '
-                'retries the clear, and the resume conflict probe and the harness '
-                'restart clear are independent remedies',
-                self.task_id,
             )
             return
         # Backend confirmed: mirror the delete in memory. Doing this only after a
@@ -9265,7 +9282,6 @@ class TaskWorkflow:
             return
         fresh = {**metadata, **backend}
         fresh.pop('merge_phase_liveness', None)
-        self.task['metadata'] = fresh
         try:
             await self.scheduler.update_task(
                 self.task_id,
@@ -9274,9 +9290,12 @@ class TaskWorkflow:
             )
         except Exception as exc:  # best-effort, never fatal
             logger.warning(
-                'Task %s: failed to persist merge_phase_liveness clear: %s',
+                'Task %s: failed to persist merge_phase_liveness clear, leaving the '
+                'stamp in memory: %s',
                 self.task_id, exc,
             )
+            return
+        self.task['metadata'] = fresh
 
     def _merge_outcome_signature(self) -> str:
         """Return a 16-hex-char signature for the current merge-block fingerprint.

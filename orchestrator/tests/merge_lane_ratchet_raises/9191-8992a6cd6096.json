@@ -1,0 +1,36 @@
+{
+  "task_id": "9191",
+  "reason": "Net-additive defect coverage for task 9191 (Scheduler.update_task raises MetadataWriteFailed): new tests drive the refusal arms of TaskWorkflow._write_branch_base_sha, _clear_merge_phase_entered, _check_merge_outcome_thrash and _maybe_form_train through the same private seams their sibling tests in each file already use; no production code gained private reads.",
+  "measures": [
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_branch_base_sha.py",
+      "baseline": 5,
+      "current": 7
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_merge_phase_liveness.py",
+      "baseline": 59,
+      "current": 60
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_merge_thrash.py",
+      "baseline": 65,
+      "current": 66
+    },
+    {
+      "measure": "private_reads",
+      "key": "orchestrator/tests/test_workflow_train_former.py",
+      "baseline": 25,
+      "current": 26
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6239,
+      "current": 6244
+    }
+  ]
+}

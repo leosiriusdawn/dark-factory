@@ -16,9 +16,11 @@ from _paging_statuses_session import PagingStatusesSession, numbered_statuses
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from _tool_reply_fixtures import json_text_result, structured_result
 from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
-from shared.mcp_envelope import resolver_failed
+from shared.mcp_envelope import EnvelopeShape, resolver_failed
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import HoldRecord
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
@@ -53,6 +55,7 @@ from orchestrator.scheduler import (
 )
 from orchestrator.streaks import StreakCounter
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
+from orchestrator.task_write import MetadataWriteFailed
 
 
 @pytest.fixture
@@ -1603,7 +1606,9 @@ class TestLockKeysFollowDeclaredFiles:
         clock = [1000.0]
         scheduler = self._scheduler_on_clock(schedulers, clock)
         row = self._row('936', ['crates/a/src/lib.rs'])
-        scheduler.update_task = AsyncMock(return_value=False)
+        scheduler.update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
+        )
         await self._requeue_onto_a_held_file(scheduler, row, clock)
         assert row['metadata'] == {'files': ['crates/a/src/lib.rs']}
 
@@ -1636,7 +1641,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1660,7 +1665,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1683,7 +1688,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1707,7 +1712,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1729,7 +1734,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1751,7 +1756,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1765,157 +1770,138 @@ class TestUpdateTaskMetadataSerialization:
         assert 'append' not in arguments
 
 
-class TestUpdateTaskStructuredRejection:
-    """update_task must return False when the wire response carries a structured rejection.
+class _UpdateTaskSession:
+    """An MCP session whose ``call_tool`` answers *reply*, or raises *error*."""
 
-    The production HTTP/mcp_call path returns
-      ``{'result': {'structuredContent': {'error_type': ..., 'error': ...}, 'content': [...]}}``.
-    The old hand-rolled check read ``error_type`` off ``content`` (= ``result['result']``),
-    but the field lives one level deeper under ``structuredContent``, so it was always
-    ``None`` and a LockCharterViolation rejection was silently reported as success.
-    The fix delegates to ``parse_rejection(result)`` which correctly
-    unwraps both the ``structuredContent`` and the text-block fallback.
+    def __init__(self, reply: dict | None = None, error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self._reply = reply
+        self._error = error
+
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float = 15.0) -> dict:
+        self.calls.append((name, arguments))
+        if self._error is not None:
+            raise self._error
+        assert self._reply is not None
+        return self._reply
+
+
+def _wire(payload: dict, *, structured: bool = True) -> dict:
+    result = structured_result(payload) if structured else json_text_result(payload)
+    return {'jsonrpc': '2.0', 'id': 1, 'result': result}
+
+
+class TestUpdateTaskRaisesOnAFailedWrite:
+    """Scheduler.update_task returns None when the write landed and raises MetadataWriteFailed otherwise.
+
+    A refusal arrives as a structured reply (in ``structuredContent`` or only in
+    a text block), an ``isError`` envelope, or a transport raise; each one is a
+    raise carrying its cause, so no caller can read a refused write as landed.
     """
 
-    @pytest.fixture
-    def scheduler(self) -> Scheduler:
-        config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config)
+    @staticmethod
+    def _scheduler(session: _UpdateTaskSession) -> Scheduler:
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1), mcp_session=session)
         scheduler.finish_startup()
         return scheduler
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_false_on_structured_rejection_wire_envelope(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """LockCharterViolation in structuredContent must cause update_task to return False.
-
-        Exercises the exact wire shape returned by the production HTTP path:
-        ``dispatch_tool`` returns ``{'result': {'structuredContent': {...}, 'content': [...]}}``.
-        The old ``content.get('error_type')`` was always ``None`` here (nesting bug);
-        the fix passes the full ``result`` envelope to ``parse_rejection``.
-        """
-        import json
-
-        rejection_payload = {
+    @pytest.mark.parametrize(('payload', 'structured'), [
+        ({
             'error': "metadata.files contains directory-shaped entries: ['orchestrator/']",
             'error_type': 'LockCharterViolation',
             'directory_paths': ['orchestrator/'],
-        }
-        wire_envelope = {
-            'result': {
-                'structuredContent': rejection_payload,
-                'content': [{'type': 'text', 'text': json.dumps(rejection_payload)}],
-            }
-        }
+        }, True),
+        ({'error': 'invalid metadata', 'error_type': 'ValidationError'}, False),
+        ({
+            'error': 'done_provenance_via_update_task',
+            'error_type': 'DoneProvenanceWriteAuthorityError',
+        }, True),
+    ], ids=['lock-charter-structured', 'text-block-only', 'done-provenance'])
+    async def test_a_structured_rejection_raises_carrying_the_reply(self, payload, structured):
+        scheduler = self._scheduler(_UpdateTaskSession(_wire(payload, structured=structured)))
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['orchestrator/']}, metadata_mode='merge')
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        ok = await scheduler.update_task('1', {'files': ['orchestrator/']}, metadata_mode='merge')
-        assert ok is False, (
-            'update_task must return False on a LockCharterViolation structured rejection'
-        )
-
-    @pytest.mark.asyncio
-    async def test_update_task_returns_false_on_text_block_only_rejection(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """Rejection in a text content block (no structuredContent) must return False.
-
-        Exercises the ``parse_rejection`` text-block fallback — the helper
-        parses the JSON text block when ``structuredContent`` is absent.
-        """
-        import json
-
-        rejection_payload = {'error': 'invalid metadata', 'error_type': 'ValidationError'}
-        wire_envelope = {
-            'result': {
-                'content': [{'type': 'text', 'text': json.dumps(rejection_payload)}],
-            }
-        }
-
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
-
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        ok = await scheduler.update_task('1', {'files': ['backend/']}, metadata_mode='merge')
-        assert ok is False, (
-            'update_task must return False on a text-block-only rejection envelope'
-        )
+        assert raised.value.task_id == '1'
+        assert raised.value.error_type == payload['error_type']
+        assert raised.value.rejection == payload
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_true_on_success_wire_envelope(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """Success envelope must not be mis-classified as a rejection (regression guard).
+    async def test_an_is_error_envelope_raises_as_unreadable(self):
+        body = {
+            'jsonrpc': '2.0', 'id': 1,
+            'result': {'isError': True, 'content': [{'type': 'text', 'text': 'Error: backend refused'}]},
+        }
+        scheduler = self._scheduler(_UpdateTaskSession(body))
 
-        Uses the *actual* ``update_task`` success structuredContent shape produced by
-        ``sqlite_task_backend.update_task`` — ``{'id', 'message', 'updated', 'updated_task'}``.
-        This is more than a proxy: it pins that no field in the real production envelope
-        (``updated``, ``updated_task``, etc.) is accidentally treated as a rejection signal
-        by ``parse_rejection``.
-        """
-        import json
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['x.py']}, metadata_mode='merge')
 
-        # Real structuredContent shape from sqlite_task_backend.update_task (line ~928):
-        # {'id': task_id, 'message': 'Task <id> updated', 'updated': True, 'updated_task': ...}
-        # No 'error' / 'error_type' keys — parse_rejection must return None.
-        success_payload = {
+        assert raised.value.envelope is not None
+        assert raised.value.envelope.shape is EnvelopeShape.IS_ERROR
+        assert 'backend refused' in raised.value.reason
+
+    @pytest.mark.asyncio
+    async def test_a_transport_raise_is_a_transport_failure(self):
+        down = ConnectionError('fused-memory is down')
+        scheduler = self._scheduler(_UpdateTaskSession(error=down))
+
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['x.py']}, metadata_mode='merge')
+
+        assert raised.value.transport is down
+
+    @pytest.mark.asyncio
+    async def test_a_landed_write_returns_none(self):
+        success = {
             'id': '1',
             'message': 'Task 1 updated',
             'updated': True,
             'updated_task': {
-                'id': '1',
-                'title': 'test task',
-                'status': 'in-progress',
-                'dependencies': [],
-                'metadata': {'files': ['backend/src/main.py']},
+                'id': '1', 'title': 'test task', 'status': 'in-progress',
+                'dependencies': [], 'metadata': {'files': ['backend/src/main.py']},
             },
         }
-        wire_envelope = {
-            'result': {
-                'structuredContent': success_payload,
-                'content': [{'type': 'text', 'text': json.dumps(success_payload)}],
-            }
-        }
+        session = _UpdateTaskSession(_wire(success))
+        scheduler = self._scheduler(session)
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        result = await scheduler.update_task(
+            '1', {'files': ['backend/src/main.py']}, metadata_mode='merge',
+        )
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
+        assert result is None
+        [(name, _arguments)] = session.calls
+        assert name == 'update_task'
 
-        ok = await scheduler.update_task('1', {'files': ['backend/src/main.py']}, metadata_mode='merge')
-        assert ok is True, 'update_task must return True on a success envelope'
+
+class TestLandingScopedResetSurvivesARefusal:
+    """mark_done's landing-scoped metadata reset is best-effort: a refusal is logged, never raised."""
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_false_and_logs_on_is_error_envelope(
-        self, scheduler: Scheduler, monkeypatch, caplog
-    ):
-        """A tool that reports its own failure through isError must not read as success."""
-        wire_envelope = {
-            'result': {
-                'isError': True,
-                'content': [{'type': 'text', 'text': 'Error: backend refused'}],
-            }
-        }
+    async def test_a_refused_reset_warns_naming_the_task_and_keys(self, caplog, monkeypatch):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler.finish_startup()
+        monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock())
+        monkeypatch.setattr(scheduler, 'get_task', AsyncMock(
+            return_value={'id': '42', 'metadata': {MERGE_CARRIER_HOLD_KEY: True}},
+        ))
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
+            side_effect=MetadataWriteFailed.refused('42', {'error': 'no', 'error_type': 'X'}),
+        ))
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            await scheduler.mark_done('42', kind='merged', sha='abc123')
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        with caplog.at_level(logging.ERROR, logger='orchestrator.scheduler'):
-            ok = await scheduler.update_task('1', {'files': ['x.py']}, metadata_mode='merge')
-
-        assert ok is False
-        assert any(
-            r.levelno == logging.ERROR and 'backend refused' in r.getMessage()
-            for r in caplog.records
-        )
+        [warned] = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
+            and '42' in r.getMessage()
+            and MERGE_CARRIER_HOLD_KEY in r.getMessage()
+        ]
+        assert 'X: no' in warned.getMessage()
+        assert warned.exc_info is None, 'a refusal is routine, not a crash: no traceback'
 
 
 class TestRequeueCooldown:
@@ -4547,8 +4533,8 @@ class TestBlastRadiusRefinement:
         }, f'set_to_plan event payload mismatch; got {ev[1]["data"]}'
 
     @pytest.mark.asyncio
-    async def test_persist_failure_marks_event_not_persisted(self, scheduler: Scheduler):
-        """When update_task returns False, handle_blast_radius_expansion must still
+    async def test_persist_failure_marks_event_not_persisted(self, scheduler: Scheduler, monkeypatch):
+        """When update_task refuses the write, handle_blast_radius_expansion must still
         return True (in-memory narrowing applied) and emit set_to_plan with persisted=False.
         """
         lt = scheduler.lock_table
@@ -4556,7 +4542,9 @@ class TestBlastRadiusRefinement:
         scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
             return_value={'id': '936', 'metadata': {}}
         )
-        scheduler.update_task = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
+            side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
+        ))
 
         ok = await scheduler.handle_blast_radius_expansion(
             '936',
@@ -4577,7 +4565,7 @@ class TestBlastRadiusRefinement:
         ]
         assert len(set_to_plan_events) == 1
         assert set_to_plan_events[0][1]['data']['persisted'] is False, (
-            'persisted must be False when update_task returns False'
+            'persisted must be False when update_task refuses the write'
         )
 
     @pytest.mark.asyncio
@@ -5211,7 +5199,7 @@ class TestSchedulerMcpSessionDI:
 
     @pytest.mark.asyncio
     async def test_update_task_routes_through_stub(self):
-        """update_task returns True (non-error envelope) via the stub without calling mcp_call."""
+        """update_task returns None (a landed write) via the stub without calling mcp_call."""
         stub = _StubMcpSession()
         cfg = OrchestratorConfig()
         sched = Scheduler(cfg, mcp_session=stub)
@@ -5219,9 +5207,9 @@ class TestSchedulerMcpSessionDI:
         no_http = AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected'))
 
         with patch('orchestrator.scheduler.mcp_call', new=no_http):
-            ok = await sched.update_task('77', {'modules': ['foo']}, metadata_mode='merge')
+            result = await sched.update_task('77', {'modules': ['foo']}, metadata_mode='merge')
 
-        assert ok is True
+        assert result is None
         no_http.assert_not_called()
 
     @pytest.mark.asyncio

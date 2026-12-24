@@ -74,7 +74,7 @@ class MarkerWriter(Protocol):
 
     async def __call__(
         self, task_id: str, metadata: dict[str, Any], /, *, metadata_mode: MetadataMode,
-    ) -> bool: ...
+    ) -> None: ...
 
 
 DURABLE_MERGE_FAILURE_STATUSES: frozenset[str] = frozenset({
