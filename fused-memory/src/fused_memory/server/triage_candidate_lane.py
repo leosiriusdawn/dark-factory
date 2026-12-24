@@ -102,11 +102,15 @@ class CandidateBackoff:
         return ScoreMode.SHED if now < self.reopen_at else ScoreMode.PROBE
 
     def record(self, result: ScoreResult, now: datetime, *, retry_after_seconds: float | None = None) -> None:
-        """Fold one pass's *result* in: a failure backs off, a success reopens, idle changes nothing."""
+        """Fold one pass's *result* in: a success reopens, idle changes nothing.
+
+        A failure extends the back-off to the later of its current end and
+        *now* plus the wait, so it never shortens one already in force.
+        """
         if result is ScoreResult.FAILURE:
             self.failures += 1
-            wait = max(self.floor_seconds, retry_after_seconds or 0.0)
-            self.reopen_at = now + timedelta(seconds=wait)
+            candidate = now + timedelta(seconds=max(self.floor_seconds, retry_after_seconds or 0.0))
+            self.reopen_at = candidate if self.reopen_at is None else max(self.reopen_at, candidate)
         elif result is ScoreResult.SUCCESS:
             self.failures = 0
             self.reopen_at = None
