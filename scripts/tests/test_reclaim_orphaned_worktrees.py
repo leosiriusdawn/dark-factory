@@ -17,6 +17,7 @@ step-1: the pure ``parse_parking_dir_name(name)`` parser — trailing
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -27,7 +28,8 @@ from pathlib import Path
 
 import pytest
 import reclaim_orphaned_worktrees as row
-from reclaim_orphaned_worktrees import parse_parking_dir_name
+from reclaim_orphaned_worktrees import PARKING_ROOT_NAME, parse_parking_dir_name
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, default_project_root
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -1295,3 +1297,70 @@ def test_cli_skips_the_prune_when_a_prunable_registration_lies_outside_the_parki
     assert report["pruned"] is False
     assert LOG_PREFIX in result.stderr
     assert str(foreign.resolve()) in result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Root resolution: sweep_targets(repo, parking_root, environ)
+# ---------------------------------------------------------------------------
+
+def _warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_sweep_targets_repo_narrows_to_one_root_and_ignores_the_env(caplog):
+    caplog.set_level(logging.WARNING, logger="reclaim_orphaned_worktrees")
+    environ = {KNOWN_PROJECT_ROOTS_ENV: "/a,/b"}
+
+    assert row.sweep_targets(Path("/r"), None, environ) == (
+        row.SweepTarget(Path("/r"), Path("/r") / PARKING_ROOT_NAME),
+    )
+    assert row.sweep_targets(Path("/r"), Path("/p"), environ) == (
+        row.SweepTarget(Path("/r"), Path("/p")),
+    )
+    assert _warnings(caplog) == []
+
+
+def test_sweep_targets_env_roots_apply_in_order_de_duplicated(caplog):
+    caplog.set_level(logging.WARNING, logger="reclaim_orphaned_worktrees")
+
+    targets = row.sweep_targets(None, None, {KNOWN_PROJECT_ROOTS_ENV: " /a, /b,,/a"})
+
+    assert targets == (
+        row.SweepTarget(Path("/a"), Path("/a") / PARKING_ROOT_NAME),
+        row.SweepTarget(Path("/b"), Path("/b") / PARKING_ROOT_NAME),
+    )
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [{}, {KNOWN_PROJECT_ROOTS_ENV: ""}, {KNOWN_PROJECT_ROOTS_ENV: "  "}, {KNOWN_PROJECT_ROOTS_ENV: ",,"}],
+    ids=["unset", "empty", "blank", "commas-only"],
+)
+def test_sweep_targets_without_env_roots_sweeps_only_the_main_checkout(caplog, environ):
+    caplog.set_level(logging.WARNING, logger="reclaim_orphaned_worktrees")
+    main = default_project_root()
+
+    assert row.sweep_targets(None, None, environ) == (
+        row.SweepTarget(main, main / PARKING_ROOT_NAME),
+    )
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert KNOWN_PROJECT_ROOTS_ENV in warnings[0]
+    assert LOG_PREFIX in warnings[0]
+
+
+def test_sweep_targets_parking_root_without_repo_is_refused():
+    with pytest.raises(ValueError) as excinfo:
+        row.sweep_targets(None, Path("/p"), {})
+
+    assert "--parking-root" in str(excinfo.value)
+    assert "--repo" in str(excinfo.value)
+
+
+def test_sweep_target_is_frozen():
+    target = row.SweepTarget(Path("/r"), Path("/r") / PARKING_ROOT_NAME)
+
+    for field in dataclasses.fields(target):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(target, field.name, Path("/elsewhere"))
