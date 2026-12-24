@@ -14,6 +14,7 @@ from typing import TypedDict
 
 import pytest
 from _train_landing_events import emit_attributed_train_landing, emit_coalesced_train_landing
+from shared.run_events import IdempotentEvent
 
 from orchestrator.event_store import EventStore, EventType, MergeFinalizedKey, TrainLanding
 
@@ -1957,3 +1958,73 @@ class TestFetchEventsSince:
 
         with pytest.raises(sqlite3.OperationalError):
             store.fetch_events_since(EventType.main_probe, datetime.now(UTC), fire_safe=False)
+
+
+def _pin_event(mutation_id: str, at: datetime, task_id: str = 'T') -> IdempotentEvent:
+    return IdempotentEvent(
+        EventType.task_pinned, at, task_id,
+        {'mutation_id': mutation_id, 'schema_version': 2},
+    )
+
+
+class TestEmitIdempotent:
+    _T1 = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    _T2 = datetime(2026, 1, 2, 3, 4, 6, tzinfo=UTC)
+
+    def test_writes_each_event_at_its_own_timestamp(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        written = store.emit_idempotent([_pin_event('m1', self._T1), _pin_event('m2', self._T2, 'U')])
+        assert written == 2
+        rows = store.fetch_events_by_type(EventType.task_pinned)
+        assert [(r['timestamp'], r['task_id'], r['data']['mutation_id']) for r in rows] == [
+            (self._T1.isoformat(), 'T', 'm1'),
+            (self._T2.isoformat(), 'U', 'm2'),
+        ]
+
+    def test_replaying_a_batch_writes_nothing(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        batch = [_pin_event('m1', self._T1), _pin_event('m2', self._T2)]
+        store.emit_idempotent(batch)
+        assert store.emit_idempotent(batch) == 0
+        assert len(_query_all(store.db_path)) == 2
+
+    def test_replay_is_deduplicated_across_runs(self, tmp_path: Path) -> None:
+        EventStore(tmp_path / 'runs.db', 'run-1').emit_idempotent([_pin_event('m1', self._T1)])
+        later = EventStore(tmp_path / 'runs.db', 'run-2')
+        assert later.emit_idempotent([_pin_event('m1', self._T1)]) == 0
+
+    def test_a_mixed_batch_writes_only_the_new_event(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        store.emit_idempotent([_pin_event('m1', self._T1)])
+        assert store.emit_idempotent([_pin_event('m1', self._T1), _pin_event('m2', self._T2)]) == 1
+        assert [r['data']['mutation_id'] for r in _query_all_data(store.db_path)] == ['m1', 'm2']
+
+    def test_a_non_idempotent_type_cannot_be_constructed(self) -> None:
+        with pytest.raises(ValueError, match='invocation_end'):
+            IdempotentEvent(EventType.invocation_end, self._T1, None, {'mutation_id': 'm'})
+
+    def test_a_failed_write_raises_unlike_emit(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            conn.execute(
+                'CREATE TRIGGER events_down BEFORE INSERT ON events '
+                "BEGIN SELECT RAISE(ABORT, 'events down'); END"
+            )
+            conn.commit()
+        assert store.emit(EventType.task_pinned, task_id='T') is None
+        with pytest.raises(sqlite3.IntegrityError, match='events down'):
+            store.emit_idempotent([_pin_event('m1', self._T1)])
+
+    def test_the_mutation_id_index_exists(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        assert 'idx_events_pin_mutation_id' in _index_names(store.db_path)
+
+    def test_legacy_rows_without_a_mutation_id_all_persist(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        assert store.emit(EventType.task_pinned, task_id='A', data={'pin_order': 1}) is not None
+        assert store.emit(EventType.task_pinned, task_id='B', data={'pin_order': 2}) is not None
+        assert len(store.fetch_events_by_type(EventType.task_pinned)) == 2
+
+
+def _query_all_data(db_path: Path) -> list[dict]:
+    return [{**row, 'data': json.loads(row['data'])} for row in _query_all(db_path)]
