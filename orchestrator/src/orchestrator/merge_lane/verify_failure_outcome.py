@@ -616,7 +616,7 @@ class RedVerifyContext:
         return self.probe_arms(taken)
 
     def probe_arms(self, taken: TodaysPath | BlameOnly) -> RedVerifyContext:
-        """This context with a deferred probe that arms *taken*'s checks once it confirms them on main."""
+        """This context with a deferred probe that arms those of *taken*'s checks the confirming probe saw failing on main."""
         if self.known_red is None or not taken.probe_checks:
             return self
         return dataclasses.replace(

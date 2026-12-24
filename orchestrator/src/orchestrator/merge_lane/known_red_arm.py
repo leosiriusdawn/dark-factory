@@ -30,6 +30,7 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.known_red_wire import covered_checks_field
+from orchestrator.main_probe_answer import MainProbeVerdict
 from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
 from orchestrator.merge_lane.culprit_scan import TreeRun
 from orchestrator.merge_lane.known_red import (
@@ -556,10 +557,12 @@ async def arm_confirmed(
 
 
 async def arm_from_probe(
-    book: KnownRedBook, checks: Iterable[FileCheck], main_sha: str, fix_task_id: str | None,
+    book: KnownRedBook, checks: Iterable[FileCheck], verdict: MainProbeVerdict, fix_task_id: str | None,
 ) -> None:
-    """Arm *checks* from a confirmed main probe on *main_sha*, owned by *fix_task_id* (PRD §6.6).
+    """Arm those of *checks* the confirming *verdict* saw failing on main, owned by *fix_task_id* (PRD §6.6).
 
-    The signature probe and its isolated confirm re-run on *main_sha* are K1's two failures.
+    Main's probe run and its isolated confirm re-run on ``verdict.main_sha`` are K1's two failures, so only a
+    check one of whose printed spellings is in ``verdict.failing_on_main`` is armed; none is when none matches.
     """
-    await arm_confirmed(book, checks, main_sha, source=ArmSource.PROBE, fix_task_id=fix_task_id)
+    seen = [check for check in checks if check.covered.node_ids & verdict.failing_on_main]
+    await arm_confirmed(book, seen, verdict.main_sha, source=ArmSource.PROBE, fix_task_id=fix_task_id)

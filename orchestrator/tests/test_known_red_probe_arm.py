@@ -125,8 +125,15 @@ class _Scene:
     async def red(
         self, *checks: FileCheck, answer: MainProbeAnswer = MainProbeAnswer.PREEXISTING, **overrides: Any,
     ) -> MergeOutcome | MainRedRelease:
-        """One red, and every probe and control it spawned run to the end with main answering *answer*."""
-        verdict = MainProbeVerdict(answer, MAIN if answer is MainProbeAnswer.PREEXISTING else '')
+        """One red, and every probe and control it spawned run to the end with main answering *answer*.
+
+        A PREEXISTING answer says main was seen failing every one of *checks*.
+        """
+        preexisting = answer is MainProbeAnswer.PREEXISTING
+        verdict = MainProbeVerdict(
+            answer, MAIN if preexisting else '',
+            failing_on_main=frozenset().union(*(c.covered.node_ids for c in checks)) if preexisting else frozenset(),
+        )
         with patch(
             'orchestrator.merge_lane.main_health_probe.main_probe_verdict', new=AsyncMock(return_value=verdict),
         ):
@@ -336,9 +343,21 @@ class TestArmConfirmed:
     async def test_arm_from_probe_still_arms_with_probe_and_its_fix_task(self, tmp_path) -> None:
         scene = await make_book(tmp_path)
 
-        await arm_from_probe(scene.book, (T,), MAIN, FIX_TASK)
+        verdict = MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN, failing_on_main=T.covered.node_ids)
+
+        await arm_from_probe(scene.book, (T,), verdict, FIX_TASK)
 
         (entry,) = scene.book.open()
         assert (entry.check, entry.armed_by, entry.fix_task_id, entry.first_red_sha, entry.last_green_sha) == (
             T, ArmSource.PROBE, FIX_TASK, MAIN, None,
         )
+
+    async def test_arm_from_probe_arms_nothing_main_was_not_seen_failing(self, tmp_path) -> None:
+        scene = await make_book(tmp_path)
+        verdict = MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN, failing_on_main=frozenset({'pkg/tests/test_other.py::test_x'}),
+        )
+
+        await arm_from_probe(scene.book, (T, NON_COLLECTING), verdict, FIX_TASK)
+
+        assert scene.book.open() == ()
