@@ -39,6 +39,7 @@ from _merge_lane_fakes import (
 )
 from _scan_scene import (
     T,
+    event_rows,
     observations,
     recorded_rates,
     red_leg_on,
@@ -51,6 +52,7 @@ from _scan_scene import (
 )
 from shared.merge_evidence import Check, CheckKind
 
+from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeRequest
@@ -212,6 +214,32 @@ class TestMembersWaitInScan:
         assert not trees_while_held[1] & {f'{name}.txt' for name in _BATCH}
         assert resolved_while_held == []
         assert statuses == {'S': 'done', 'B1': 'done', 'B2': 'blocked', 'B3': 'done'}
+
+    async def test_a_pick_while_members_wait_records_them_in_scan_not_reserved(self, tmp_path: Path) -> None:
+        scene = deep_scene(tmp_path)
+        reqs = await _requests(scene, *_BATCH)
+        runner = _held(scene, 'B2')
+        assert runner.hold is not None
+        async with scanning(scene, TreeKeyedVerifier(red_on(T, 'B2')), runner) as run:
+            run.put(*reqs.values())
+            await run.run.reaches(runner.entered, label='the scan under way', unresolved=reqs.values())
+            await run.run.until(
+                lambda: all(_in_scan(run.lane).get(name) for name in _BATCH),
+                label='every member shown in scan', unresolved=reqs.values(),
+            )
+            later = await task_request(scene, 'X')
+            run.put(later)
+            await run.run.outcome(later)
+            runner.hold.set()
+            await _statuses(run, reqs)
+
+        (row,) = event_rows(scene, EventType.merge_dequeued, 'X')
+        names = {reqs[name].request_id: name for name in _BATCH}
+        members = {
+            names[entry['request_id']]: (entry['reserved'], entry['in_scan'])
+            for entry in row['waiting'] if entry['request_id'] in names
+        }
+        assert members == dict.fromkeys(_BATCH, (False, True))
 
 
 class TestTheOwnerIsTheCulprit:
