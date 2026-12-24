@@ -40,7 +40,7 @@ from orchestrator.merge_lane.types import (
 )
 
 if TYPE_CHECKING:
-    from orchestrator.merge_lane.scan_lane import EntryVerdict
+    from orchestrator.merge_lane.batch_state import EntryVerdict
 
 logger = logging.getLogger(__name__)
 

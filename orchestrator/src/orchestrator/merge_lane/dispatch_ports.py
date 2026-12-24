@@ -20,11 +20,11 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from orchestrator.event_store import EventStore
+from orchestrator.merge_lane.batch_state import EntryVerdict
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseSite, VoidPoint
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
-from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import (
     CapPermit,

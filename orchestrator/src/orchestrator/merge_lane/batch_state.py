@@ -37,7 +37,9 @@ from orchestrator.merge_lane.culprit_scan import (
     ScanVerdict,
 )
 from orchestrator.merge_lane.ports import EscalationPort
-from orchestrator.merge_lane.types import EscalationRecord
+from orchestrator.merge_lane.tested_tree import TestedTree
+from orchestrator.merge_lane.types import EscalationRecord, MergeRequest
+from orchestrator.verify import VerifyResult
 
 __all__ = [
     'Alone',
@@ -48,6 +50,7 @@ __all__ = [
     'ChangeRow',
     'Conviction',
     'ESCALATION_TASK_ID',
+    'EntryVerdict',
     'MAX_SKIPPED_ROWS',
     'RebuildFailure',
     'RebuildReport',
@@ -139,6 +142,23 @@ class MemberTip:
 
     request_id: str
     tip: str | None
+
+
+@dataclass(frozen=True)
+class EntryVerdict:
+    """A dispatched entry's verdict over its own members, as ``_take_verdict`` hands it to the lane.
+
+    *origin_is_local* records (never steers by) whether the verify ran on this host.
+    """
+
+    members: tuple[MemberTip, ...]
+    passed: bool
+    facts: VerdictFacts | None
+    observation_id: str | None
+    tree: TestedTree | None
+    result: VerifyResult | None
+    owner: MergeRequest
+    origin_is_local: bool
 
 
 @dataclass(frozen=True)

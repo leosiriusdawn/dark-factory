@@ -77,7 +77,7 @@ from orchestrator.main_health_fix_owner import (
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
-from orchestrator.merge_lane.batch_state import AloneReason, BatchState
+from orchestrator.merge_lane.batch_state import AloneReason, BatchState, EntryVerdict
 from orchestrator.merge_lane.cas_cursor import (
     CasCursor,
     CasExhausted,
@@ -267,7 +267,7 @@ from orchestrator.merge_lane.reverify_gate_decision import (
 )
 from orchestrator.merge_lane.root_control import run_control
 from orchestrator.merge_lane.rule_rates import RateWindow
-from orchestrator.merge_lane.scan_lane import EntryVerdict, ScanProbe, ScanQueue, ScanRunner
+from orchestrator.merge_lane.scan_lane import ScanProbe, ScanQueue, ScanRunner
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
