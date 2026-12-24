@@ -22,16 +22,25 @@ class MainProbeAnswer(StrEnum):
 
 @dataclass(frozen=True)
 class MainProbeVerdict:
-    """The probe's answer; *main_sha* is the sha main was probed at, carried exactly when PREEXISTING."""
+    """The probe's answer; *main_sha* is the sha main was probed at, carried exactly when PREEXISTING.
+
+    *failing_on_main* is the test ids, as pytest prints them, bare main was seen failing; only PREEXISTING carries any.
+    """
 
     answer: MainProbeAnswer
     main_sha: str = ''
+    failing_on_main: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         if bool(self.main_sha) != (self.answer is MainProbeAnswer.PREEXISTING):
             raise ValueError(
                 'a main probe verdict carries a main sha exactly when it is preexisting: '
                 f'answer={self.answer!r}, main_sha={self.main_sha!r}',
+            )
+        if self.failing_on_main and self.answer is not MainProbeAnswer.PREEXISTING:
+            raise ValueError(
+                'a main probe verdict carries ids main was seen failing only when it is preexisting: '
+                f'answer={self.answer!r}, failing_on_main={sorted(self.failing_on_main)!r}',
             )
 
     @property

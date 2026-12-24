@@ -214,6 +214,16 @@ class ProbeDecision:
     cold_fill: ColdFill | None = None
     flake_gate_secs: float | None = None
     cache_entry_age_secs: float | None = None
+    #: The probed failure's test ids bare main was seen failing, as pytest prints them; only an inherited
+    #: decision carries any. Not part of the event row.
+    failing_on_main: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.failing_on_main and not self.inherited:
+            raise ValueError(
+                'a probe decision carries ids main was seen failing only when inherited: '
+                f'verdict={self.verdict.value}, failing_on_main={sorted(self.failing_on_main)!r}',
+            )
 
     @property
     def inherited(self) -> bool:
