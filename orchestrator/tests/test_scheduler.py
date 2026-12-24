@@ -5010,6 +5010,7 @@ class TestBlastRadiusRequeueEmitsRelease:
             'persisted': True,
             'repended': repended,
             'repend_error': rendered_error,
+            'contested': {self.NEEDED: 'other'},
         }
 
     @pytest.mark.asyncio
@@ -5039,6 +5040,7 @@ class TestBlastRadiusRequeueEmitsRelease:
             'persisted': False,
             'repended': True,
             'repend_error': None,
+            'contested': {self.NEEDED: 'other'},
         }]
 
     @pytest.mark.asyncio
@@ -5072,7 +5074,36 @@ class TestBlastRadiusRequeueEmitsRelease:
             'persisted': True,
             'repended': True,
             'repend_error': None,
+            'contested': {'g.py': 'S'},
         }]
+
+    @pytest.mark.asyncio
+    async def test_a_coarse_key_conflict_names_each_requested_file_under_it(self):
+        """``contested`` is keyed by the persisted FILE paths, not by the lock key that refused them."""
+        config = OrchestratorConfig(max_per_module=1, lock_depth=2)
+        scheduler = Scheduler(config, event_store=_RecordingEventStore())  # type: ignore[arg-type]
+        scheduler.finish_startup()
+        assert scheduler.lock_table.try_acquire('936', ['pkg/a/y.py'])
+        assert scheduler.lock_table.try_acquire('other', ['pkg/b/x.py'])
+        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
+            return_value={'id': '936', 'metadata': {}}
+        )
+        scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
+        scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        files = ['pkg/a/y.py', 'pkg/b/x.py', 'pkg/b/z.py']
+
+        result = await scheduler.handle_blast_radius_expansion(
+            '936', current=['pkg/a/y.py'], needed=files, persist_files=list(files),
+        )
+
+        assert result == BlastRadiusResult(applied=False), result
+        rows = self._events(scheduler, EventType.blast_radius_requeue, task_id='936')
+        assert len(rows) == 1, rows
+        assert rows[0][1]['data']['requested'] == ['pkg/b']
+        assert rows[0][1]['data']['contested'] == {
+            'pkg/b/x.py': 'other',
+            'pkg/b/z.py': 'other',
+        }
 
     @pytest.mark.asyncio
     async def test_status_write_precedes_lock_release(
