@@ -27,7 +27,7 @@ from fused_memory.recon_state.standing_decision_constants import (
     STATE_ACTIVE,
     STATE_EXPIRED,
 )
-from fused_memory.reconciliation.standing_decision_writer import (
+from fused_memory.recon_state.standing_decision_writer import (
     HUMAN_AUTHORED_KINDS,
     EvidenceGateRejected,
     LedgerUnavailable,

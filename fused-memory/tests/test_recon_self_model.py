@@ -24,11 +24,11 @@ from fused_memory.recon_state.consolidation_gate import (
     render_consolidation_gate_section,
     render_end_state_brief,
 )
+from fused_memory.recon_state.flag_record_contract import STAGE1_FLAG_SUPPRESSION_KIND
 from fused_memory.recon_state.graphiti_degradation_probe import (
     NEGATIVE_SET_VERDICT_TEMPLATE,
     PROBE_LIMIT_LADDER,
 )
-from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_SUPPRESSION_KIND
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
 

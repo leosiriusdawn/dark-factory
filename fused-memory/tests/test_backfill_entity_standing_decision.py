@@ -54,7 +54,7 @@ from fused_memory.recon_state.standing_decision_constants import (
     STATE_EXPIRED,
     STATE_REVOKED,
 )
-from fused_memory.reconciliation.standing_decision_writer import (
+from fused_memory.recon_state.standing_decision_writer import (
     EVIDENCE_TYPE_OPERATOR_AUTHORIZATION,
     LedgerUnavailable,
 )
