@@ -853,6 +853,16 @@ class TestARedStackedTreeWhoseMembersLandThroughNewMerges:
 
         assert last_green_main_commit(store, git, F, config=CONFIG) == scene.root
 
+    async def test_an_ancestry_git_cannot_answer_is_no_coverage(self, repo, git, store):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+        blind = _SeamGit(git, failing=frozenset({'is_ancestor'}))
+
+        check = await _record_the_landing(store, blind, scene)
+        states = await _states(store, blind, tree_for(_tip_above(repo), scene.tip), config=BOUND8)
+
+        assert check.breaches == (BoundBreach(F, None, 8),)
+        assert states[F].uncovered_moves is None
+
 
 @pytest.mark.asyncio
 class TestLastGreenMainCommit:
@@ -876,6 +886,17 @@ class TestLastGreenMainCommit:
         await _credit(store, git, older, F, run_key='r1')
 
         assert last_green_main_commit(store, git, F, config=CONFIG) == newer
+
+    @pytest.mark.parametrize('failing', ['main_head', 'first_parent', 'is_ancestor'])
+    async def test_a_verdict_git_cannot_place_replaces_the_held_coverage(self, repo, git, store, failing):
+        older = repo.head()
+        newer = repo.commit({'README.md': '1\n'})
+        side = repo.branch_commit({'README.md': 'side\n'}, parent=older)
+        await _credit(store, git, newer, F)
+
+        await _credit(store, _SeamGit(git, failing=frozenset({failing})), side, F, run_key='r1')
+
+        assert last_green_main_commit(store, git, F, config=CONFIG) == older
 
     async def test_a_verdict_placed_newer_replaces_the_held_coverage(self, repo, git, store):
         older = repo.head()
