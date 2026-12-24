@@ -29,6 +29,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_moot import MootClass, moot_class
 from orchestrator.module_charter import derive_modules
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow
 
 _LOCK_DEPTH = 2
@@ -43,17 +44,19 @@ _PLAN_FILES = [
 class _RaisingScheduler(FakeScheduler):
     async def update_task(
         self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         raise RuntimeError('fused-memory down')
 
 
 class _RefusingScheduler(FakeScheduler):
-    """The production failure shape: ``update_task`` answers False, never raises."""
+    """The production refusal shape: ``update_task`` raises ``MetadataWriteFailed``."""
 
     async def update_task(
         self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> bool:
-        return False
+    ) -> None:
+        raise MetadataWriteFailed.refused(
+            task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+        )
 
 
 def _modules(files: list[str]) -> list[str]:

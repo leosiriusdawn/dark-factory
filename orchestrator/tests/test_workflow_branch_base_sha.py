@@ -27,6 +27,7 @@ from shared.git_async import run_git
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, WorktreeInfo
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow
 
 pytestmark = pytest.mark.medium
@@ -359,7 +360,10 @@ class TestRestampAfterRebase:
 
     @pytest.mark.parametrize(
         'reply',
-        [{'side_effect': RuntimeError('mcp down')}, {'return_value': False}],
+        [
+            {'side_effect': RuntimeError('mcp down')},
+            {'side_effect': MetadataWriteFailed.refused('101', {'error': 'no', 'error_type': 'X'})},
+        ],
         ids=['raises', 'refused'],
     )
     async def test_a_failed_restamp_write_is_logged_and_never_raised(
@@ -375,6 +379,25 @@ class TestRestampAfterRebase:
 
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1 and 'branch_base_sha' in warnings[0], warnings
+
+    @pytest.mark.parametrize('overwrite', [True, False], ids=['overwrite', 'seed'])
+    async def test_a_refused_base_write_warns_and_records_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, overwrite: bool,
+    ):
+        wf = _make_workflow(project_root=tmp_path, recorded_base='old-base')
+        wf.scheduler.update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.refused('101', {'error': 'no', 'error_type': 'X'}),
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            await wf._write_branch_base_sha('new-base', overwrite=overwrite)
+
+        assert wf._recorded_branch_base == 'old-base'
+        assert any(
+            r.levelno == logging.WARNING
+            and '101' in r.getMessage() and 'new-base' in r.getMessage()
+            for r in caplog.records
+        ), caplog.records
 
     async def test_an_unreadable_branch_is_logged_and_never_restamped(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,

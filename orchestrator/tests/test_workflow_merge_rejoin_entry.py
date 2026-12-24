@@ -27,6 +27,7 @@ from shared.merge_rejoin_record import (
 from orchestrator import rejoin_wait
 from orchestrator.merge_rejoin import FallThroughCause, RejoinStep
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -74,13 +75,14 @@ class _Scene(RejoinWorkflowRig):
         )
 
     def refuse_the_stamp_consume(self, refusal: str) -> None:
-        """The store does not land a ``merge_rejoin`` write: it answers False, or raises."""
-        async def _update_task(task_id: str, metadata: dict | None = None, **kwargs: Any):
+        """The store does not land a ``merge_rejoin`` write: it refuses it, or the call raises."""
+        async def _update_task(task_id: str, metadata: dict | None = None, **kwargs: Any) -> None:
             if isinstance(metadata, dict) and set(metadata) == {MERGE_REJOIN_METADATA_KEY}:
                 if refusal == 'raises':
                     raise RuntimeError('task store unreachable')
-                return False
-            return True
+                raise MetadataWriteFailed.refused(
+                    task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+                )
         self.f.update_task.side_effect = _update_task
 
     def stamped(self, *, tip: object = None, plan_files: list[str] | None = PLAN_FILES,
@@ -253,7 +255,7 @@ class TestNoStampLeavesTheMergeRetryFastPathAlone:
 
 
 STAMP_UNCONSUMED = 'review:10216:dd839bcef94d'
-REFUSALS = [pytest.param('returns_false', id='write_false'),
+REFUSALS = [pytest.param('refused', id='write_refused'),
             pytest.param('raises', id='write_raises')]
 
 
@@ -298,7 +300,7 @@ class TestAStampWhoseConsumeDoesNotLandRequeuesTheTask:
 
     async def test_a_stamp_that_outlived_its_rejoin_does_not_skip_review(self, scene: _Scene):
         scene.stamped(plan_files=None)
-        scene.refuse_the_stamp_consume('returns_false')
+        scene.refuse_the_stamp_consume('refused')
 
         first = await scene.run()
 

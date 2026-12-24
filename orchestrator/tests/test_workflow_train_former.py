@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -24,6 +25,7 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import TrainStackResult
 from orchestrator.narrow_gate_config import NarrowMergeGateConfig
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -550,6 +552,35 @@ class TestMaybeFormTrainFormation:
         data = emit_call.kwargs.get('data', {})
         assert 'train_id' in data
         assert sorted(data['members']) == ['200', '201']
+
+    @pytest.mark.asyncio
+    async def test_a_refused_member_write_leaves_a_half_formed_train_logged(self, caplog):
+        """One member's train write refused: the others are still written, and one warning names all."""
+        fix = _make(
+            task_id='200',
+            former_enabled=True,
+            max_members=3,
+            get_tasks_return=[_ip_task('201'), _ip_task('202')],
+        )
+
+        async def _update_task(task_id, metadata, *, metadata_mode):
+            if task_id == '201':
+                raise MetadataWriteFailed.refused(
+                    task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+                )
+
+        fix.scheduler.update_task = AsyncMock(side_effect=_update_task)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            await fix.wf._maybe_form_train()
+
+        written = [c.args[0] for c in fix.scheduler.update_task.call_args_list]
+        assert written == ['200', '201', '202']
+        train_id = fix.scheduler.update_task.call_args_list[0].args[1]['train']['id']
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        [half_formed] = [w for w in warnings if train_id in w]
+        assert "['200', '202']" in half_formed
+        assert "['201']" in half_formed
 
     @pytest.mark.asyncio
     async def test_no_train_when_candidate_overlaps_self(self):
