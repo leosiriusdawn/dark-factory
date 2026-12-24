@@ -4804,8 +4804,9 @@ _VERIFY_PHASES = frozenset({
     ItemLifecycleState.GATE_REVERIFY.value,
     ItemLifecycleState.FINALIZING.value,
 })
-# Statuses with which an entry's own verify settled its request: put back on
-# the queue, released to the main-red parking, or dropped (tasks 4582, 4151).
+# Statuses with which an entry's own verify settled its request: re-queued
+# (operator halt, or released unblamed past a known-red check) or dropped
+# (tasks 4582, 4151).
 _VERIFY_SETTLED_STATUSES = frozenset({
     InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE, InflightStatus.DROPPED,
 })
@@ -15521,9 +15522,7 @@ class SpeculativeMergeWorker:
             # REQUEUED -> idempotent bounce to QUEUED, guarded on a non-vacated
             # entry and on VERIFYING so a merger-loop-raced requeue already past
             # QUEUED, or a re-dispatched incarnation, is left alone.
-            if vr is not None and vr.status in (
-                InflightStatus.DROPPED, InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE,
-            ):
+            if vr is not None and vr.status in _VERIFY_SETTLED_STATUSES:
                 _cancel_release = True
                 # abandon / operator-halt / deep-tip non-adoption → chain stale.
                 #
