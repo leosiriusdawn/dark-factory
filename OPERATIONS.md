@@ -6403,11 +6403,13 @@ cutting a reconciliation run short, unless one outlasts the bound.
   so no manual cleanup is needed. A run that keeps outlasting the bound is a
   reconciliation defect to file, not a reason to raise the bound.
 - **A drain is never abandoned.** Once SIGUSR1 is sent, any exit before the
-  restart step (TERM, INT or a script error) logs `drain abandoned: exiting
-  <rc> ...` and issues `systemctl --user restart --no-block fused-memory`,
-  with the script's exit status unchanged. Only SIGKILL skips it. A run
-  refused with 75 or failing with 70 exits before the signal and restarts
-  nothing.
+  restart step (TERM, INT, HUP, a broken pipe or a script error) first issues
+  `systemctl --user restart --no-block fused-memory`, then logs `drain
+  abandoned: exiting <rc> ...`, with the script's exit status unchanged
+  (`scripts/restart-fused-memory.sh::on_exit`). A stderr that cannot be
+  written (a dropped SSH session, a dead `| tee`) therefore does not skip the
+  restart. Only SIGKILL skips it. A run refused with 75 or failing with 70
+  exits before the signal and restarts nothing.
 - **Unchanged.** The default path's recon gate (`RECON_GATE_TIMEOUT`, 2,100 s)
   and `--now` do not read the drain bound.
 
