@@ -3299,7 +3299,7 @@
     "orchestrator/tests/test_offline_lane_policy_reload.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_offline_lane_records.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_one_step_variant_boundary.py": {"patch_targets": [], "private_reads": 0},
-    "orchestrator/tests/test_ops_tools.py": {"patch_targets": [], "private_reads": 27},
+    "orchestrator/tests/test_ops_tools.py": {"patch_targets": [], "private_reads": 26},
     "orchestrator/tests/test_orphan_reaper.py": {"patch_targets": [], "private_reads": 23},
     "orchestrator/tests/test_outcome_kind.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_own_work_replay.py": {"patch_targets": [], "private_reads": 0},

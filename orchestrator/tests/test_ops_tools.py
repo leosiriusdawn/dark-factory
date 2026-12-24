@@ -27,7 +27,7 @@ import pytest
 import yaml
 from _escalation_server_factory import StubHarnessOps, call_tool, dark_factory_server
 from _git_fixtures import seed_repo
-from _orch_helpers import wait_responsive
+from _orch_helpers import _init_harness_state_for_test, wait_responsive
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
 from fastmcp import FastMCP
@@ -756,7 +756,7 @@ async def test_release_workflow_real_slot_exit_parks_blocked(
 
     # ── Build bypass-__init__ Harness (mirrors harness_for_run_slot fixture) ──
     h: Harness = Harness.__new__(Harness)
-    h._init_digest_state()
+    _init_harness_state_for_test(h)
 
     # Scheduler: get_status='in-progress' → release_workflow parks as 'blocked'.
     # Must be assigned before ``_workflow_cancel_at`` below — that attribute is
