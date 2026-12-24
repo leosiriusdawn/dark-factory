@@ -1491,9 +1491,6 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.middleware.curator_escalator import (
         _ANCHOR_TASK_ID as CURATOR_ANCHOR,
     )
-    from fused_memory.middleware.dead_letter_escalator import (
-        _ANCHOR_TASK_ID as DEAD_LETTER_ANCHOR,
-    )
     from fused_memory.middleware.followup_promotion_escalation import (
         ANCHOR_TASK_ID as FOLLOWUP_PROMOTION_ANCHOR,
     )
@@ -1539,6 +1536,9 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     )
     from fused_memory.services.completion_claim_gate import (
         _ANCHOR_PREFIX as UNVERIFIED_CLAIM_PREFIX,
+    )
+    from fused_memory.services.dead_letter_escalator import (
+        _ANCHOR_TASK_ID as DEAD_LETTER_ANCHOR,
     )
     from fused_memory.services.falkor_server_alarm import (
         ANCHOR_TASK_IDS as FALKOR_ANCHORS,
