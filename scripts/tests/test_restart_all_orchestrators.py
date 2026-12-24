@@ -2902,6 +2902,45 @@ def test_a_plain_sweep_ignores_a_malformed_drain_knob(tmp_path):
     assert _restart_calls(state_path) == [["--user", "restart", UNIT_R]], context
 
 
+@pytest.mark.parametrize("drain", [False, True], ids=["plain", "drain"])
+# A leading zero would be read as octal, and " 2" is not a count either.
+@pytest.mark.parametrize("value", ["two", "0", "-1", "1.5", "02", " 2"])
+def test_a_malformed_restart_concurrency_refuses_the_sweep_before_anything_is_written(
+    tmp_path, value, drain,
+):
+    """ORCH_RESTART_CONCURRENCY caps how many restarts are in flight on EVERY
+    sweep, so a value that is not a positive whole number is refused by name
+    with exit 2, before the sweep locks, leases, enumerates or writes a drain
+    request: a cap of 0 would restart nothing, and a non-count would break the
+    dispatcher's arithmetic silently."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True)
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir, *(["--drain"] if drain else []),
+        env={
+            "RESTART_VERIFY_TIMEOUT": "5",
+            "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0",
+            "ORCH_RESTART_CONCURRENCY": value,
+        },
+        timeout=60,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    assert [
+        line for line in result.stderr.splitlines()
+        if "ERROR" in line and "ORCH_RESTART_CONCURRENCY" in line and f"'{value}'" in line
+    ], f"expected an ERROR line naming ORCH_RESTART_CONCURRENCY and {value!r}. {context}"
+    assert _restart_calls(state_path) == [], context
+    assert not lease_path.exists(), f"the lease was written. {context}"
+    assert _drain_requests(fleet_dir) == {}, context
+
+
 def test_every_numeric_drain_knob_is_validated():
     """Referential integrity, not wording: every ORCH_DRAIN_*_SECS knob and
     ORCH_RESTART_FORCE_FIRE_AFTER_SECS the script assigns from the environment
