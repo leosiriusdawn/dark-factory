@@ -15,11 +15,10 @@ import pytest
 import pytest_asyncio
 from _known_red_fakes import BookScene, GatedLoadTables, make_book
 from _merge_lane_fakes import FakeClock, RecordingEscalations, TreeAnswer, TreeScanRunner
-from _orch_helpers import make_placeholder_future, wait_responsive
-from _scan_scene import red_result
+from _orch_helpers import wait_responsive
+from _scan_scene import batch_verdict, red_result
 from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 
-from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Kind
@@ -28,7 +27,6 @@ from orchestrator.merge_lane.batch_state import (
     AloneReason,
     BatchState,
     EntryVerdict,
-    MemberTip,
 )
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
@@ -50,8 +48,6 @@ from orchestrator.merge_lane.scan_known_red import (
     scan_book_outcome,
 )
 from orchestrator.merge_lane.scan_lane import ScanProbe, ScanQueue
-from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 
 T = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_t.py::test_t')
 U = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_u.py::test_u')
@@ -284,34 +280,16 @@ _SCENARIO_23_TREES = {
 _PASSING = TreeAnswer(statuses={})
 
 
-def _owner() -> MergeRequest:
-    config = OrchestratorConfig(
-        project_root=Path('/nonexistent'), max_concurrent_tasks=1,
-        git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
-    )
-    return MergeRequest(
-        task_id='S', branch=QueuedBranch.parse('task/S', 'task/'), worktree=Path('/nonexistent/wt'), pre_rebased=False,
-        task_files=None, module_configs=[], config=config, result=make_placeholder_future(), lane='normal',
-    )
-
-
 def _red_batch(observation_id: str) -> EntryVerdict:
     """The four own members S, B1, B2, B3 verified red on T and U, the module's test leg red."""
-    return EntryVerdict(
-        members=tuple(MemberTip(rid, f't{rid}') for rid in MEMBERS),
-        passed=False,
+    return batch_verdict(
+        MEMBERS,
         facts=VerdictFacts(
             evidence=Evidence.RED, no_evidence=None, failing=FailingChecks(checks=(T, U), complete=True, blocker=None),
             duration_secs=60.0, host='local',
         ),
-        observation_id=observation_id,
-        tree=TestedTree(
-            base_commit=_LANE_ROOT, root_commit=_LANE_ROOT,
-            members=tuple(TreeMember(rid, rid, f'm{rid}', f't{rid}', True) for rid in MEMBERS),
-        ),
         result=red_result(str(T.test_id), str(U.test_id)),
-        owner=_owner(),
-        origin_is_local=False,
+        observation_id=observation_id,
     )
 
 
