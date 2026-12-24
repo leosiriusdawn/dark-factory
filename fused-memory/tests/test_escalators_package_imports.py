@@ -16,7 +16,7 @@ _FUSED_MEMORY_DIR = SRC / 'fused_memory'
 _PACKAGE_DIR = _FUSED_MEMORY_DIR / 'escalators'
 _PACKAGE = 'fused_memory.escalators'
 
-_WRITE_PATH_FILERS = frozenset({
+_C10_WRITE_PATH_FILERS = frozenset({
     'folded_escalation',
     'entity_mint_storm_escalator',
     'mem0_update_storm_escalator',
@@ -26,11 +26,29 @@ _WRITE_PATH_FILERS = frozenset({
 
 _LAYER_MATES = ('fused_memory.models', 'fused_memory.config')
 
+#: The units the S19 PRD's C3 LAYERS places above escalators' layer
+#: (plans/review-all-s19-package-layering-and-private-seams-prd.md, C3).
+_UNITS_ABOVE_C3_LAYER = frozenset({
+    'fused_memory.backends',
+    'fused_memory.memory_metadata',
+    'fused_memory.routing',
+    'fused_memory.mcp_tools',
+    'fused_memory.recon_state',
+    'fused_memory.services',
+    'fused_memory.middleware',
+    'fused_memory.reconciliation',
+    'fused_memory.maintenance',
+    'fused_memory.server',
+    'fused_memory.eval',
+    'fused_memory.arm_harness',
+})
+
 _ESCALATORS_MODULES = [
     pytest.param(_PACKAGE, _PACKAGE_DIR / '__init__.py', id='escalators-package'),
     *(
-        pytest.param(f'{_PACKAGE}.{stem}', _PACKAGE_DIR / f'{stem}.py', id=stem)
-        for stem in sorted(_WRITE_PATH_FILERS)
+        pytest.param(f'{_PACKAGE}.{source.stem}', source, id=source.stem)
+        for source in sorted(_PACKAGE_DIR.glob('*.py'))
+        if source.name != '__init__.py'
     ),
 ]
 
@@ -61,13 +79,18 @@ def layer_closure(top_level_units) -> frozenset[str]:
         *(modules_loaded_by_importing(mate, top_level_units).loaded for mate in _LAYER_MATES)
     )
     assert 'fused_memory.models' in closure, f'the layer closure {sorted(closure)} lost models'
+    above_the_layer = closure & _UNITS_ABOVE_C3_LAYER
+    assert above_the_layer == set(), (
+        f'importing {list(_LAYER_MATES)} loaded {sorted(above_the_layer)}, '
+        'units above their C3 layer, so the derived allowance would admit them'
+    )
     return closure
 
 
-def test_the_package_holds_the_five_write_path_filers():
+def test_the_package_holds_every_c10_write_path_filer():
     stems = {source.stem for source in _PACKAGE_DIR.glob('*.py') if source.name != '__init__.py'}
 
-    assert stems == _WRITE_PATH_FILERS
+    assert _C10_WRITE_PATH_FILERS - stems == set()
 
 
 @pytest.mark.parametrize(('module', 'source_file'), _ESCALATORS_MODULES)
