@@ -23,6 +23,7 @@ from _delivered_check_fixtures import (
     install_delivered_check_script,
     script_check,
 )
+from _park_test_helpers import make_task
 from _queued_work_rig import (
     Rig,
     acquired_rows,
@@ -35,6 +36,7 @@ from _queued_work_rig import (
 )
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from _stacked_repo import F_FILE, ReplayScene, build_conflicting_replay, commit_files, make_repo
 from escalation.queue import EscalationQueue
 from shared.task_read import TaskAbsent, TaskFound
 
@@ -1167,3 +1169,145 @@ class TestRememberedStartRefusals:
         await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
 
         assert _built_on(rig, 'N') == [('S', LOCK)]
+
+
+# ---------------------------------------------------------------------------
+# A task whose own commits conflict with main alone (task 14698, PRD 5.4):
+# task/N's own commit rewrites f.py, which main also rewrote.
+# ---------------------------------------------------------------------------
+
+
+async def _conflicting_rig(
+    schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, **rig_fields,
+) -> tuple[ReplayScene, Rig]:
+    scene = await build_conflicting_replay(await make_repo(tmp_path / 'repo'), name='N')
+    rig = build_rig(schedulers, tmp_path, monkeypatch, project_root=scene.root, **rig_fields)
+    return scene, rig
+
+
+def _lifted_rows(rig: Rig) -> list[dict]:
+    return [
+        event['data']
+        for event in rig.store.fetch_events_by_type(EventType.early_start_main_conflict_lifted)
+        if event['task_id'] == 'N'
+    ]
+
+
+class TestAConflictWithMainAlone:
+    async def test_holder_churn_never_re_offers_the_speculative_start(
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
+    ):
+        _, rig = await _conflicting_rig(schedulers, tmp_path, monkeypatch)
+        rig.sealed('S', 'f.py')
+        await rig.scheduler.note_replay_conflict('N')
+        offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
+
+        rig.scheduler.release('S')
+        rig.sealed('S2', 'f.py')
+        offer(rig.scheduler, running('S2', 'f.py'), pending('N', 'f.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+        assert rig.scheduler.attempts.current('N') is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
+
+    async def test_the_verdict_is_readable(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        scene, rig = await _conflicting_rig(schedulers, tmp_path, monkeypatch)
+
+        await rig.scheduler.note_replay_conflict('N')
+
+        verdict = rig.scheduler.queued_work_main_conflict('N')
+        assert verdict is not None
+        assert (verdict.branch, verdict.commit, verdict.paths) == ('task/N', scene.tip, (F_FILE,))
+        assert rig.scheduler.queued_work_main_conflict('M') is None
+
+    async def test_an_ordinary_start_is_still_given(self, schedulers: Schedulers, tmp_path, monkeypatch):
+        _, rig = await _conflicting_rig(schedulers, tmp_path, monkeypatch)
+        await rig.scheduler.note_replay_conflict('N')
+        offer(rig.scheduler, pending('N', 'f.py'))
+
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == 'N'
+        assert assignment.built_on == ()
+
+    async def test_another_task_still_starts_built_on_the_sealed_holder(
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
+    ):
+        _, rig = await _conflicting_rig(schedulers, tmp_path, monkeypatch)
+        rig.sealed('S', 'f.py')
+        await rig.scheduler.note_replay_conflict('N')
+
+        await dispatch(
+            rig, pending('M', 'f.py', priority='low'), pending('N', 'f.py'), running('S', 'f.py'),
+        )
+
+        assert _built_on(rig, 'M') == [('S', LOCK)]
+        assert rig.scheduler.attempts.current('N') is None
+
+    async def test_a_sealed_dependency_is_not_built_on_and_a_done_one_starts_it_ordinarily(
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
+    ):
+        _, rig = await _conflicting_rig(schedulers, tmp_path, monkeypatch)
+        rig.sealed('P', 'p.py')
+        await rig.scheduler.note_replay_conflict('N')
+        offer(rig.scheduler, _dependent('N', 'n.py', on=('P',)), _sealed_dependency('P', 'p.py'))
+
+        assert await rig.scheduler.acquire_next() is None
+        assert rig.scheduler.attempts.current('N') is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
+
+        rig.scheduler.release('P')
+        offer(
+            rig.scheduler, _dependent('N', 'n.py', on=('P',)),
+            make_task('P', 'medium', ['p.py'], status='done'),
+        )
+        assignment = await rig.scheduler.acquire_next()
+
+        assert assignment is not None and assignment.task_id == 'N'
+        assert assignment.built_on == ()
+
+    async def test_main_reverting_the_conflict_lifts_it_after_the_poll_and_forgets_refusals(
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
+    ):
+        clock = _Clock()
+        scene, rig = await _conflicting_rig(schedulers, tmp_path, monkeypatch, time_source=clock)
+        rig.sealed('S', 'f.py')
+        await rig.scheduler.note_replay_conflict('N')
+        s_attempt = rig.scheduler.attempts.current('S')
+        assert s_attempt is not None
+        rig.scheduler.remember_start_refusal(
+            'N', frozenset({s_attempt}), _BaseRefusal.BASE_CONFLICT, retry_after_secs=None,
+        )
+        offer(rig.scheduler, running('S', 'f.py'), pending('N', 'f.py'))
+        assert await rig.scheduler.acquire_next() is None
+
+        await commit_files(scene.root, {F_FILE: 'a\n'}, 'main reverts f.py')
+        assert await rig.scheduler.acquire_next() is None
+        assert _lifted_rows(rig) == []
+
+        clock.now += rig.scheduler.config.early_start.settle_poll_secs
+        await dispatch(rig, pending('N', 'f.py'), running('S', 'f.py'))
+
+        assert [row['reason'] for row in _lifted_rows(rig)] == ['resolved']
+        assert _built_on(rig, 'N') == [('S', LOCK)]
+        assert rig.scheduler.queued_work_main_conflict('N') is None
+
+    async def test_with_the_switch_off_no_refresh_runs_and_the_ordinary_start_is_given(
+        self, schedulers: Schedulers, tmp_path, monkeypatch,
+    ):
+        clock = _Clock()
+        scene, rig = await _conflicting_rig(
+            schedulers, tmp_path, monkeypatch, switch=False, time_source=clock,
+        )
+        await rig.scheduler.note_replay_conflict('N')
+        await commit_files(scene.root, {F_FILE: 'a\n'}, 'main reverts f.py')
+        clock.now += rig.scheduler.config.early_start.settle_poll_secs
+
+        await dispatch(rig, pending('N', 'f.py'))
+
+        assert _lifted_rows(rig) == []
+        assert rig.scheduler.queued_work_main_conflict('N') is not None
+        assert rig.scheduler.attempts.current('N') is not None

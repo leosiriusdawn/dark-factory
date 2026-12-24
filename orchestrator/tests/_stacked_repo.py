@@ -473,13 +473,13 @@ async def _main_rewrites(root: Path, content: str) -> str:
     return await commit_files(root, {F_FILE: content}, 'main rewrites f.py')
 
 
-async def build_conflicting_replay(git_ops: GitOps) -> ReplayScene:
+async def build_conflicting_replay(git_ops: GitOps, *, name: str = 'A') -> ReplayScene:
     root = git_ops.project_root
     await commit_files(root, {F_FILE: 'a\n'}, 'main writes f.py')
-    wt = await add_worktree(git_ops, 'A', 'main')
-    own = await commit_files(wt, {F_FILE: 'own\n'}, 'a1: rewrite f.py')
+    wt = await add_worktree(git_ops, name, 'main')
+    own = await commit_files(wt, {F_FILE: 'own\n'}, f'{name.lower()}1: rewrite f.py')
     main = await _main_rewrites(root, 'main\n')
-    return ReplayScene(git_ops, 'A', main=main, upstream=main, tip=own, own_commits=(own,))
+    return ReplayScene(git_ops, name, main=main, upstream=main, tip=own, own_commits=(own,))
 
 
 async def build_reverted_line_replay(git_ops: GitOps) -> ReplayScene:
