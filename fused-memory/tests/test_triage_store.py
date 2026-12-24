@@ -1753,7 +1753,7 @@ class TestObservationEvidence:
             assert await second.trial_evidence('op-wk-s') == before
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize('older', [1, 2])
+    @pytest.mark.parametrize('older', [1, 2, 3])
     async def test_an_older_version_file_is_refused(self, tmp_path: Path, older: int):
         first = _store(tmp_path)
         await first.open()
@@ -1764,7 +1764,7 @@ class TestObservationEvidence:
 
         refusal = await _refused(_store(tmp_path))
 
-        assert SCHEMA_VERSION == 3
+        assert SCHEMA_VERSION == 4
         assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
 
     @pytest.mark.asyncio
@@ -2060,3 +2060,59 @@ class TestEvaluatedTrials:
             await store.evaluated_trials(epoch.epoch_id, limit=MAX_PAGE + 1)
         with pytest.raises(ValueError):
             await store.evaluated_trials(epoch.epoch_id, limit=0)
+
+
+class TestRelatedNoteReference:
+    """A settled trial stores the earlier record its stored note's related-note reference names."""
+
+    @pytest.mark.asyncio
+    async def test_a_settled_receipt_stores_its_earlier_id(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        pair = _pair(tag=' [wk-r]')
+        await _enrolled(roomy_store, _measured_offer(epoch, 'wk-r', _minutes(0), pair=pair))
+        receipt = dataclasses.replace(
+            _linked('op-wk-r', _minutes(1), None, ids=('m-wk-r',)), related_earlier_id=pair.parent_id,
+        )
+
+        settled = await roomy_store.settle(receipt)
+
+        assert settled.trial is not None
+        assert settled.trial.related_earlier_id == pair.parent_id
+        evidence = await roomy_store.trial_evidence('op-wk-r')
+        assert evidence is not None
+        assert evidence.record.related_earlier_id == pair.parent_id
+        (row,) = await roomy_store.evaluated_trials(epoch.epoch_id, limit=10)
+        assert row.evidence.record.related_earlier_id == pair.parent_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('state', [ReceiptState.FAILED, ReceiptState.DURABLE])
+    async def test_a_failed_or_ambiguous_ending_stores_none(
+        self, roomy_store: TriageStore, state: ReceiptState,
+    ):
+        epoch = await _shadow(roomy_store)
+        await _enrolled(roomy_store, _measured_offer(epoch, 'wk-f', _minutes(0), pair=_pair()))
+        receipt = Receipt(
+            write_op_id='op-wk-f', state=state, stored_ids=(), at=_minutes(1),
+            related_earlier_id=PAIR_PARENT,
+        )
+
+        settled = await roomy_store.settle(receipt)
+
+        assert settled.outcome is not SettleOutcome.SETTLED
+        evidence = await roomy_store.trial_evidence('op-wk-f')
+        assert evidence is not None
+        assert evidence.record.related_earlier_id is None
+
+    @pytest.mark.asyncio
+    async def test_a_v3_file_is_refused(self, tmp_path: Path):
+        first = _store(tmp_path)
+        await first.open()
+        await first.close()
+        with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
+            raw.execute('ALTER TABLE trials DROP COLUMN related_earlier_id')
+            raw.execute('PRAGMA user_version = 3')
+            raw.commit()
+
+        refusal = await _refused(_store(tmp_path))
+
+        assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH

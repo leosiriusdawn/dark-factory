@@ -48,7 +48,12 @@ from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server import triage_candidate, write_triage
 from fused_memory.server.triage_candidate import CallerControl, CallFault, CandidateAction
 from fused_memory.server.triage_observer import ParentReader as ParentReaderFn
-from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
+from fused_memory.server.triage_observer import (
+    TriageCapture,
+    TriageObserver,
+    receipt_of,
+    settings_digest,
+)
 from fused_memory.services.triage_evidence import (
     EpochState,
     GapReason,
@@ -82,7 +87,12 @@ from fused_memory.services.triage_store import (
     TriageStoreUnavailable,
     UnavailableReason,
 )
-from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
+from fused_memory.services.write_journal import (
+    JournaledIntent,
+    Mem0IntentStatus,
+    Mem0WriteReceipt,
+    WriteJournal,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -568,6 +578,31 @@ class TestSettleOffered:
         assert fresh.key.write_key == 'wk-same'
         assert fresh.key.lifetime == 2
         assert fresh.state is TrialState.OFFERED
+
+
+class TestReceiptOf:
+    """The one journal-to-store mapping carries the stored note's related-note reference."""
+
+    _AT = datetime(2026, 12, 24, tzinfo=UTC)
+
+    def _receipt(self, *intents: JournaledIntent) -> Receipt:
+        return receipt_of(
+            Mem0WriteReceipt('op', intents, write_op_logged=True, write_op_success=True),
+            offered_at=self._AT, now=self._AT, grace=GRACE,
+        )
+
+    def test_a_single_completed_intent_carries_its_earlier_id(self):
+        receipt = self._receipt(
+            JournaledIntent(Mem0IntentStatus.COMPLETED, ('m-1',), None, related_earlier_id='e-1'),
+        )
+        assert receipt.related_earlier_id == 'e-1'
+
+    def test_two_completed_intents_carry_none_as_the_link_does(self):
+        receipt = self._receipt(
+            JournaledIntent(Mem0IntentStatus.COMPLETED, ('m-1',), 'p-1', related_earlier_id='e-1'),
+            JournaledIntent(Mem0IntentStatus.COMPLETED, ('m-2',), 'p-1', related_earlier_id='e-1'),
+        )
+        assert (receipt.linked_parent_id, receipt.related_earlier_id) == (None, None)
 
 
 class TestAuditJournal:
