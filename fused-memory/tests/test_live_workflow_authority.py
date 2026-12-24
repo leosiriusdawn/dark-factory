@@ -13,6 +13,12 @@ from __future__ import annotations
 import pytest
 from _live_workflow_region import live_workflow_region
 
+from fused_memory.recon_state.task_filter import (
+    ACTIVE_TASK_TREE_HEADER,
+    ACTIVE_TASK_TREE_TITLE,
+    FilteredTaskTree,
+    format_filtered_task_tree,
+)
 from fused_memory.reconciliation.live_workflow_section import (
     CLAIMANT_FIELD,
     LIVE_WORKFLOW_SECTION_HEADER,
@@ -27,12 +33,6 @@ from fused_memory.reconciliation.live_workflow_section import (
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage2 import STAGE2_SYSTEM_PROMPT
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_TREE_HEADER,
-    ACTIVE_TASK_TREE_TITLE,
-    FilteredTaskTree,
-    format_filtered_task_tree,
-)
 from fused_memory.services.landed_on_main import LandingVerdict
 from fused_memory.services.live_workflow_detector import ClaimantLabel
 

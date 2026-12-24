@@ -27,6 +27,7 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.models.reconciliation import EventSource as EventOrigin
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation import run_context
 from fused_memory.reconciliation.run_context import (
     EventIntake,
@@ -42,7 +43,6 @@ from fused_memory.reconciliation.run_context import (
     TierConfig,
     TreeSnapshot,
 )
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.server.recon_report import ReconReportState
 
 PROJECT_ID = 'test_project'
@@ -51,7 +51,7 @@ RUN_CONTEXT = pathlib.Path(run_context.__file__)
 ALLOWED_FIRST_PARTY = frozenset({
     'fused_memory.models.reconciliation',
     'fused_memory.models.scope',
-    'fused_memory.reconciliation.task_filter',
+    'fused_memory.recon_state.task_filter',
     'fused_memory.utils.validation',
 })
 

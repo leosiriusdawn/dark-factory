@@ -70,6 +70,10 @@ from fused_memory.models.scope import (
 )
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.run_archive import recon_archive_root
+from fused_memory.recon_state.task_filter import (
+    ACTIVE_TASK_TREE_HEADER,
+    TaskTreeUnavailableReason,
+)
 from fused_memory.reconciliation.cli_stage_runner import recon_config_base_dir
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
@@ -78,10 +82,6 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from fused_memory.reconciliation.task_filter import (
-    ACTIVE_TASK_TREE_HEADER,
-    TaskTreeUnavailableReason,
-)
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -7003,7 +7003,7 @@ class TestHarnessFetchFilteredTaskTree:
     @pytest.mark.asyncio
     async def test_fetches_and_filters_task_tree(self, journal, event_buffer, mock_memory_service):
         """_fetch_filtered_task_tree fetches tasks and returns a FilteredTaskTree."""
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -7041,7 +7041,7 @@ class TestHarnessFetchFilteredTaskTree:
         """_fetch_filtered_task_tree returns empty FilteredTaskTree and logs warning on error."""
         import logging
 
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         harness.taskmaster.get_tasks.side_effect = RuntimeError('connection refused')  # type: ignore[union-attr,attr-defined]
@@ -7070,7 +7070,7 @@ class TestHarnessFetchFilteredTaskTree:
         mock_memory_service,
     ):
         """_fetch_filtered_task_tree returns empty tree when taskmaster is None."""
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = make_harness(
             journal=journal,
@@ -7093,7 +7093,7 @@ class TestHarnessFetchFilteredTaskTree:
         mock_memory_service,
     ):
         """_fetch_filtered_task_tree returns empty tree when project_root is empty."""
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -7124,7 +7124,7 @@ class TestHarnessFetchFilteredTaskTree:
         """
         import logging
 
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -7172,7 +7172,7 @@ class TestHarnessFetchFilteredTaskTree:
         """
         import logging
 
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -7232,7 +7232,7 @@ class TestHarnessFetchFilteredTaskTree:
         """
         import logging
 
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         harness.taskmaster = None
@@ -7293,7 +7293,7 @@ class TestHarnessFetchFilteredTaskTree:
         """
         import logging
 
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -7357,7 +7357,7 @@ class TestHarnessFetchFilteredTaskTree:
         """
         import logging
 
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -7429,7 +7429,7 @@ class TestHarnessFetchFilteredTaskTree:
         """
         import logging
 
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
 
@@ -7753,7 +7753,7 @@ class TestHarnessFilteredTaskTreeWiring:
 
     def _make_tree(self):
         """Return a small FilteredTaskTree for wiring assertions."""
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         return FilteredTaskTree(
             active_tasks=[
@@ -7780,7 +7780,7 @@ class TestHarnessFilteredTaskTreeWiring:
         """
         from unittest.mock import AsyncMock
 
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         harness = _make_test_harness(journal, event_buffer, mock_memory_service)
         harness._fetch_filtered_task_tree = AsyncMock(return_value=FilteredTaskTree())
@@ -11021,7 +11021,7 @@ async def test_fetch_filtered_task_tree_short_circuits_on_empty_project_root(
     test_harness.py:1827 (test_returns_empty_when_empty_project_root) covers the
     same in isolation; keeping both guards different entry paths.
     """
-    from fused_memory.reconciliation.task_filter import FilteredTaskTree
+    from fused_memory.recon_state.task_filter import FilteredTaskTree
 
     harness = _make_harness_927(journal, event_buffer, mock_memory_service, project_root=None)
 
@@ -11055,7 +11055,7 @@ async def test_run_full_cycle_with_relative_config_and_memory_only_events_still_
     """
     from pathlib import Path
 
-    from fused_memory.reconciliation.task_filter import FilteredTaskTree
+    from fused_memory.recon_state.task_filter import FilteredTaskTree
 
     # Build harness with RELATIVE project_root='.' — init must resolve to absolute
     harness = _make_harness_927(journal, event_buffer, mock_memory_service, project_root='.')
@@ -16358,7 +16358,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         first test anywhere that fails if task 2964's `now=_tasks_snapshot_at`
         at harness.py:4864 is reverted to a fresh `now()`.
         """
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         now = datetime.now(UTC)
         fetched_at = now - timedelta(minutes=21)
@@ -16402,7 +16402,7 @@ class TestRemediationSnapshotClockPinnedToTreeRead:
         old at the read, clear past the 10-minute TTL) => uncorroborated =>
         still escalates.
         """
-        from fused_memory.reconciliation.task_filter import FilteredTaskTree
+        from fused_memory.recon_state.task_filter import FilteredTaskTree
 
         now = datetime.now(UTC)
         fetched_at = now - timedelta(minutes=21)
@@ -16623,7 +16623,7 @@ async def test_run_full_cycle_injects_filtered_task_tree_into_integrity_check(
     tree that Stage 1/2 receive.
     """
     from fused_memory.models.reconciliation import StageReport
-    from fused_memory.reconciliation.task_filter import FilteredTaskTree
+    from fused_memory.recon_state.task_filter import FilteredTaskTree
 
     await event_buffer.push(_make_event_with_root())
 
@@ -20872,7 +20872,7 @@ def _wire_remediation_tree(harness, task_ids):
     exercise. Wiring a real tree here is what lets a test distinguish "the tree
     says no such task" from "there is no tree".
     """
-    from fused_memory.reconciliation.task_filter import FilteredTaskTree
+    from fused_memory.recon_state.task_filter import FilteredTaskTree
 
     tree = FilteredTaskTree(
         active_tasks=[

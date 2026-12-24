@@ -16,6 +16,7 @@ import pytest
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.reconciliation import AssembledPayload, StageId, StageReport, Watermark
+from fused_memory.recon_state.task_filter import FilteredTaskTree, filter_task_tree
 from fused_memory.reconciliation.cli_stage_runner import StageResult
 from fused_memory.reconciliation.run_context import (
     EscalationEndpoint,
@@ -33,7 +34,6 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from fused_memory.reconciliation.task_filter import FilteredTaskTree, filter_task_tree
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.stage_builders import (
     assemble,

@@ -59,13 +59,13 @@ from fused_memory.models.reconciliation import (
     StageId,
     StageReport,
 )
+from fused_memory.recon_state.task_filter import (
+    filter_task_tree,
+    select_done_since_boundary,
+)
 from fused_memory.reconciliation.episode_window import (
     UNFINISHED_WRITE_START_STAT,
     unfinished_write_start_stat,
-)
-from fused_memory.reconciliation.task_filter import (
-    filter_task_tree,
-    select_done_since_boundary,
 )
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
 

@@ -36,6 +36,7 @@ from fused_memory.models.reconciliation import (
     StageReport,
 )
 from fused_memory.models.reconciliation import EventSource as EventOrigin
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry
 from fused_memory.reconciliation.harness import ReconciliationHarness
 from fused_memory.reconciliation.run_context import (
@@ -51,7 +52,6 @@ from fused_memory.reconciliation.scope_freshness import (
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.overreach_shadow import OverreachFlagPage
 from reconciliation._cycle_progress_fixtures import FakeClock

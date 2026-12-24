@@ -19,9 +19,9 @@ from typing import Any
 
 import pytest
 
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.curator_gate_resolution_sweep import extract_open_gate_task_ids
 from fused_memory.reconciliation.gate_owned_finding_phrasing import extract_human_gated_task_ids
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.task_metadata_selection import select_task_ids_by_metadata
 
 #: Skipped before the predicate is consulted: the task or its metadata is not a dict.

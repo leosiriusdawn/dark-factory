@@ -96,6 +96,7 @@ from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
+from fused_memory.recon_state.task_filter import filter_task_tree
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
 from fused_memory.reconciliation.consolidation_adjudicator_calibration import (
     EVAL_SET_PATH,
@@ -132,7 +133,6 @@ from fused_memory.reconciliation.stages import memory_consolidator as memory_con
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from fused_memory.reconciliation.task_filter import filter_task_tree
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.write_journal import WriteJournal
 

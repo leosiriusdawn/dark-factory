@@ -208,7 +208,7 @@ class TestCrossPackageDriftGuardPlaceholder:
         assert TaskInterceptor.STATUS_TRIGGERS == STATUS_TRIGGERS
 
     def test_fused_memory_task_filter_matches_shared(self):
-        from fused_memory.reconciliation.task_filter import (  # pyright: ignore[reportMissingImports]
+        from fused_memory.recon_state.task_filter import (  # pyright: ignore[reportMissingImports]
             ACTIVE_TASK_STATUSES,
         )
 

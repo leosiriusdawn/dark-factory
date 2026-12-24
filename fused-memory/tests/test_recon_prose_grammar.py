@@ -1004,7 +1004,7 @@ class TestIsProposedResolutionFraming:
 # ---------------------------------------------------------------------------
 
 _GRAMMAR_MODULE = 'fused_memory.recon_state.recon_prose_grammar'
-_TASK_TREE_MODULE = 'fused_memory.reconciliation.task_filter'
+_TASK_TREE_MODULE = 'fused_memory.recon_state.task_filter'
 
 _IMPORT_CLOSURE_PROBE = '''
 import importlib, json, sys

@@ -9,6 +9,7 @@ import pytest
 
 from fused_memory.models.reconciliation import StageId, StageReport, Watermark
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 from fused_memory.reconciliation.run_context import (
     STAGE_INPUTS_TYPES,
     EscalationEndpoint,
@@ -22,7 +23,6 @@ from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from reconciliation.stage_builders import (
     PIPELINE_STAGES,
     assemble,
