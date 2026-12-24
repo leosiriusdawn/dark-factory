@@ -119,6 +119,12 @@ description 737, title 208) — **100% `source='mcp_tool'`**. And the largest wr
 **invisible to that journal**: the TaskCurator's `combine` calls `tm.update_task`
 directly, bypassing `TaskInterceptor`.
 
+*Post-soak measurement (task 7118, 2026-12-24).* Machine-written `details` notes
+caused none (0 of 57) of the `amended` `plan_text_drift` events from 2026-10-23 to
+2026-12-22. Every one was text an author meant to write. So no machine-note channel
+or fingerprint exclusion was built. Figures, method and the re-open trigger are in
+`plans/machine-note-drift-measurement-2026-12-24/REPORT.md`.
+
 ### 2.5 The curator combine race (measured; this PRD's cheapest win)
 
 The pending-only combine constraint **is implemented at selection and not re-checked
