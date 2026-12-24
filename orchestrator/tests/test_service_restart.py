@@ -11,9 +11,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from shared.fleet_coordination import FM_ON_MERGE_CLOCK, Tier
-from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
-
 from df_pytest_isolation import (
     CLOCK_PROVENANCE_SESSION_KEY,
     CLOCK_PROVENANCE_SOURCE_KEY,
@@ -23,6 +20,9 @@ from df_pytest_isolation import (
     deploy_clock_change_report,
     deploy_clock_snapshot,
 )
+from shared.fleet_coordination import FM_ON_MERGE_CLOCK, Tier
+from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
+
 from orchestrator.service_restart import (
     StaleServiceRestartCoordinator,
     diff_touches_watched_paths,
