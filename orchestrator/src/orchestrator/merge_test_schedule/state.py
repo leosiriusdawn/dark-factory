@@ -682,22 +682,45 @@ async def read_snapshot(
     )
 
 
+def _held_newer(git: ScheduleGit, held: Mapping[str, str], tip_commit: str, history_cap: int) -> frozenset[str]:
+    """The paths whose held covered commit is placed strictly newer on main than *tip_commit*; none if unplaced."""
+    if not held:
+        return frozenset()
+    head = git.main_head()
+    listing = None if head is None else git.first_parent(head, history_cap)
+    if listing is None:
+        return frozenset()
+    line = _main_line((), listing)
+    tip = line.position(git, tip_commit)
+    if tip is None:
+        return frozenset()
+    placed = {commit: line.position(git, commit) for commit in set(held.values())}
+    return frozenset(path for path, commit in held.items() if _placed_above(placed[commit], tip))
+
+
+def _placed_above(position: int | None, other: int) -> bool:
+    return position is not None and position < other
+
+
 def _record_verdict_sync(
     store: ScheduleStore,
+    git: ScheduleGit,
     selection: MergeTestSelection | None,
     credited: Mapping[str, frozenset[str]],
     tip_commit: str,
     run_key: str,
     now: datetime,
+    params: _StateParams,
 ) -> None:
     excluded = frozenset() if selection is None else selection.excluded
     paths = sorted(frozenset().union(*credited.values()) - excluded)
     with _writing(store) as conn:
+        kept = _held_newer(git, _coverage(conn, paths), tip_commit, params.history_cap_commits)
         conn.executemany(
             'INSERT INTO file_coverage (path, covered_commit, covered_at, run_key) VALUES (?, ?, ?, ?) '
             'ON CONFLICT (path) DO UPDATE SET covered_commit = excluded.covered_commit, '
             'covered_at = excluded.covered_at, run_key = excluded.run_key',
-            [(path, tip_commit, now.isoformat(), run_key) for path in paths],
+            [(path, tip_commit, now.isoformat(), run_key) for path in paths if path not in kept],
         )
 
 
@@ -713,11 +736,14 @@ async def record_verdict(
     now: datetime,
     config: MergeTestScheduleConfig,
 ) -> None:
-    """Cover the credited files (module to the files that ran) at *tip_commit*; last writer wins.
+    """Cover the credited files (module to the files that ran) at *tip_commit*.
 
-    A file the selection left out is never credited. Coverage means the same under every *mode*.
+    A verdict placed older on main than a file's held coverage leaves it; otherwise the last writer wins. A file
+    the selection left out is never credited. Coverage means the same under every *mode*.
     """
-    await asyncio.to_thread(_record_verdict_sync, store, selection, credited, tip_commit, run_key, now)
+    await asyncio.to_thread(
+        _record_verdict_sync, store, git, selection, credited, tip_commit, run_key, now, _state_params(config),
+    )
 
 
 @dataclass(frozen=True)
