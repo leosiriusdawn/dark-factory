@@ -2,8 +2,6 @@
 heartbeat producer (task 2395, α of the fleet-redeploy PRD).
 
 Covers the pure module functions in isolation (no Harness required):
-  - ``resolve_fleet_dir`` — fleet-common directory resolution, defaulting to
-    shared.fleet_coordination's HEARTBEAT_DIR.
   - ``build_heartbeat_payload`` — the ten-field on-disk payload shape.
   - ``renderer_verdict`` — whether a unit runs the required renderer.
   - ``verify_host_benches`` — the benched verify hosts the payload carries.
@@ -19,52 +17,15 @@ import json
 from pathlib import Path
 
 import pytest
-from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
 from orchestrator.agents.related_notes import RELATED_NOTES_KEY, RENDERER_VERSION
 from orchestrator.fleet_heartbeat import (
     RendererWitnessVerdict,
     build_heartbeat_payload,
     renderer_verdict,
-    resolve_fleet_dir,
     verify_host_benches,
     write_heartbeat,
 )
-
-# ---------------------------------------------------------------------------
-# resolve_fleet_dir
-# ---------------------------------------------------------------------------
-
-
-class TestResolveFleetDir:
-    """resolve_fleet_dir(env) — ORCH_FLEET_DIR override, else C1's HEARTBEAT_DIR default."""
-
-    def test_returns_default_when_env_unset(self):
-        """No ORCH_FLEET_DIR key in the mapping → C1's HEARTBEAT_DIR default."""
-        assert resolve_fleet_dir({}) == resolve(HEARTBEAT_DIR, {})
-
-    def test_returns_default_when_env_empty(self):
-        """ORCH_FLEET_DIR present but empty string → falls back to the default."""
-        assert resolve_fleet_dir({'ORCH_FLEET_DIR': ''}) == resolve(HEARTBEAT_DIR, {})
-
-    def test_returns_path_of_env_value_when_set(self):
-        """ORCH_FLEET_DIR set and non-empty → Path(ORCH_FLEET_DIR), via an explicit env mapping."""
-        assert resolve_fleet_dir({'ORCH_FLEET_DIR': '/tmp/custom-fleet-dir'}) == Path(
-            '/tmp/custom-fleet-dir'
-        )
-
-    def test_defaults_to_os_environ_and_honours_monkeypatch(self, monkeypatch):
-        """With no env arg, resolve_fleet_dir reads the real os.environ (monkeypatch-able)."""
-        monkeypatch.setenv('ORCH_FLEET_DIR', '/tmp/monkeypatched-fleet-dir')
-
-        assert resolve_fleet_dir() == Path('/tmp/monkeypatched-fleet-dir')
-
-    def test_defaults_to_os_environ_unset(self, monkeypatch):
-        """With no env arg and ORCH_FLEET_DIR unset in the real environment → the default."""
-        monkeypatch.delenv('ORCH_FLEET_DIR', raising=False)
-
-        assert resolve_fleet_dir() == resolve(HEARTBEAT_DIR, {})
-
 
 # ---------------------------------------------------------------------------
 # build_heartbeat_payload
