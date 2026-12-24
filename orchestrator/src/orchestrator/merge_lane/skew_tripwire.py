@@ -27,6 +27,8 @@ from typing import Any
 from escalation.models import Escalation
 from shared.asyncio_tasks import abandon_task
 
+from orchestrator.task_write import TaskMetadataWriter
+
 logger = logging.getLogger('orchestrator.merge_lane')
 
 # Mirrors GitConfig.load_bearing_oracle_timeout_secs' default (config.py) —
@@ -250,7 +252,7 @@ async def emit_pipeline_landing_tripwire(
     landing_changed_files: list[str],
     inflight: list[tuple[str, str]],
     get_branch_diff: Callable[[str], Awaitable[list[str] | None]],
-    update_task: Callable[..., Awaitable[None]],
+    update_task: TaskMetadataWriter,
     oracle_timeout_secs: float = DEFAULT_ORACLE_TIMEOUT_SECS,
 ) -> None:
     """Advisory pipeline-landing tripwire (PRD task δ, boundary rows 5-6).

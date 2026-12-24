@@ -1612,7 +1612,7 @@ class TestSubmitVerifiedGreenMergeRequest:
             route=route,
             marker_key=marker_key,
             done_callback=done_callback or (lambda fut: None),
-            update_task=update_task or AsyncMock(return_value=True),
+            update_task=update_task or AsyncMock(return_value=None),
             pipeline_depth=pipeline_depth,
         )
         return req, queue

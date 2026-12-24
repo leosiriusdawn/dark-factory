@@ -9,9 +9,8 @@ allowed shape is ``await <...>.update_task(...)`` as a statement of its own.
 AST, not text grep: the allowed shape is a property of the call's parent nodes.
 
 What it cannot see: a read through a callable alias of ``update_task``, such as
-``recut_ruling``'s ``persist`` ``functools.partial`` and the injected
-``TaskMetadataWriter``, ``MarkerWriter`` and ``skew_tripwire`` ``update_task``
-callables. A green run is no proof that those have no reader; what closes them
+``recut_ruling``'s ``persist`` ``functools.partial`` and every injected
+``orchestrator/src/orchestrator/task_write.py::TaskMetadataWriter``. A green run is no proof that those have no reader; what closes them
 is their ``-> None`` / ``Awaitable[None]`` typing.
 """
 

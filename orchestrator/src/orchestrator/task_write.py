@@ -1,19 +1,29 @@
-"""A metadata write that did not land: the one home of the client's write failure.
+"""The update_task write contract: the writer port, its failure, and the landed rule.
 
-``Scheduler.update_task`` raises ``MetadataWriteFailed`` when the task store
-refused the write, answered with no readable tool result, or could not be
-reached. ``metadata_write_failure`` is the single rule that reads an
-``update_task`` reply as landed or not (PRD review-all-s10, contract C2).
+``TaskMetadataWriter`` is the ``update_task`` a module is handed to write task
+metadata through. ``Scheduler.update_task`` raises ``MetadataWriteFailed`` when
+the task store refused the write, answered with no readable tool result, or
+could not be reached. ``metadata_write_failure`` is the single rule that reads
+an ``update_task`` reply as landed or not (PRD review-all-s10, contract C2).
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol
 
 from shared.mcp_envelope import EnvelopeParseError, parse_tool_result, write_failure_reason
+from shared.task_metadata_wire import MetadataMode
 
-__all__ = ['MetadataWriteFailed', 'metadata_write_failure']
+__all__ = ['MetadataWriteFailed', 'TaskMetadataWriter', 'metadata_write_failure']
+
+
+class TaskMetadataWriter(Protocol):
+    """The injected ``update_task``: explicit merge mode; returns None iff the write landed, else raises ``MetadataWriteFailed``."""
+
+    async def __call__(
+        self, task_id: str, metadata: dict[str, Any], /, *, metadata_mode: MetadataMode,
+    ) -> None: ...
 
 
 class MetadataWriteFailed(Exception):
