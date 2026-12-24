@@ -10,8 +10,10 @@ set -euo pipefail
 #                      #   flight, restart between cycles (or after the
 #                      #   ~35-min cap)
 #   --now              # bypass the gate, restart immediately
-#   --drain            # signal SIGUSR1 to drain recon first, wait for the
-#                      #   drained marker, restart
+#   --drain            # signal SIGUSR1 to drain recon first, wait up to the
+#                      #   shared drain bound (`fleet_coordination drain
+#                      #   max-wait`, or DRAIN_TIMEOUT) for the drained
+#                      #   marker, restart
 # HOW to restart:
 #   (no flag)          # `systemctl --user restart fused-memory`
 #   --rebind-socket    # adopt the committed fused-memory.socket template,
@@ -54,10 +56,6 @@ RECON_GATE_TIMEOUT="${RECON_GATE_TIMEOUT:-2100}"          # 35 min cap
 RECON_GATE_POLL_INTERVAL="${RECON_GATE_POLL_INTERVAL:-15}"
 CURL_MAX_TIME="${CURL_MAX_TIME:-5}"
 
-# --drain: cycle-scale wait for the drained marker (replaces the old 120s,
-# which was sized for the idle fast path; a genuine in-flight cycle runs
-# 9-30+ min — task 2702's drain now converges).
-DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-2100}"
 DRAIN_POLL_INTERVAL="${DRAIN_POLL_INTERVAL:-5}"
 
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-30}"
@@ -207,7 +205,12 @@ fi
 # 2. --drain: signal the harness to stop new cycles and finish current ones,
 #    then wait for the drained marker before restarting.
 if [[ "$gate" == "drain" ]]; then
-    echo "Draining fused-memory recon (SIGUSR1 via systemctl kill)..."
+    # Every measured reconciliation run finishes inside shared/src/shared/fleet_coordination.py::FM_DRAIN_MAX_WAIT_SECS; DRAIN_TIMEOUT overrides it.
+    if [[ -z "${DRAIN_TIMEOUT:-}" ]]; then
+        fleet_cli 0 drain max-wait
+        DRAIN_TIMEOUT="$_FLEET_CLI_OUT"
+    fi
+    echo "Draining fused-memory recon (SIGUSR1 via systemctl kill); waiting up to ${DRAIN_TIMEOUT}s for the drained marker..."
     systemctl --user kill --kill-who=main --signal=SIGUSR1 "$SERVICE" \
         || echo "WARNING: failed to signal ${SERVICE}; proceeding to drain wait anyway." >&2
 
