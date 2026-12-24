@@ -33,13 +33,17 @@ import time
 from pathlib import Path
 
 import pytest
+from escalation.queue import EscalationQueue
+from escalation.submit import main as escalation_submit
 from shared.fleet_coordination import FM_DRAIN_MAX_WAIT_SECS, Tier, sweep_held, sweep_lock
+from shared.project_layout import escalation_queue_dir
 from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 SCRIPT = Path(__file__).parent.parent / "restart-fused-memory.sh"
 SOCKET_TEMPLATE = SCRIPT.parent / "fused-memory.socket.template"
+REPO_ROOT = SCRIPT.parent.parent
 UNIT = "fused-memory"
 STALENESS_REDEPLOY_UNIT = "fm-staleness-redeploy.service"
 STALENESS_PROBE = ["is-active", STALENESS_REDEPLOY_UNIT]
@@ -311,6 +315,35 @@ sys.exit(state["check_rc"])
 '''
 
 
+_FAKE_UV_SRC = '''#!/usr/bin/env python3
+"""Fake uv for the drain-timeout escalation filing: record the argv and the
+systemctl call count at the submit, then act on `uv_mode`: 'ok' prints one
+line and exits 0, 'fail' refuses with 1, 'hang' sleeps past any test's
+submit bound."""
+import json
+import os
+import sys
+import time
+
+STATE_PATH = os.environ["FAKE_STATE_PATH"]
+
+with open(STATE_PATH) as f:
+    state = json.load(f)
+state.setdefault("uv_calls", []).append(sys.argv[1:])
+state["systemctl_calls_at_submit"] = len(state.get("systemctl_calls", []))
+with open(STATE_PATH, "w") as f:
+    json.dump(state, f)
+mode = state.get("uv_mode", "ok")
+if mode == "fail":
+    sys.stderr.write("fake submit refused\\n")
+    sys.exit(1)
+if mode == "hang":
+    time.sleep(30)
+print("INFO: Submitted born-at-L2 escalation: esc-fake [urgent]")
+sys.exit(0)
+'''
+
+
 def _state_path(tmp_path):
     return tmp_path / "fake_state.json"
 
@@ -327,6 +360,7 @@ def _write_fakes(
     journalctl_marker_padding_bytes=0,
     unit_states=None,
     check_rc=0,
+    uv_mode="ok",
 ):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -335,6 +369,7 @@ def _write_fakes(
         ("curl", _FAKE_CURL_SRC),
         ("journalctl", _FAKE_JOURNALCTL_SRC),
         (_FAKE_CHECK_NAME, _FAKE_CHECK_NETWORK_EXPOSURE_SRC),
+        ("uv", _FAKE_UV_SRC),
     ):
         fake = bin_dir / name
         fake.write_text(src)
@@ -355,6 +390,8 @@ def _write_fakes(
         "unit_states": unit_states or {},
         "check_rc": check_rc,
         "check_calls": [],
+        "uv_mode": uv_mode,
+        "uv_calls": [],
     }))
     return bin_dir, state_path
 
@@ -388,6 +425,7 @@ def _script_env(
     journalctl_marker_padding_bytes=0,
     unit_states=None,
     check_rc=0,
+    uv_mode="ok",
 ):
     """Write the fakes and return the environment a script run gets."""
     bin_dir, state_path = _write_fakes(
@@ -401,6 +439,7 @@ def _script_env(
         journalctl_marker_padding_bytes=journalctl_marker_padding_bytes,
         unit_states=unit_states,
         check_rc=check_rc,
+        uv_mode=uv_mode,
     )
     _socket_unit_path(tmp_path).parent.mkdir(parents=True, exist_ok=True)
     (tmp_path / "home").mkdir(exist_ok=True)
@@ -415,6 +454,9 @@ def _script_env(
     full_env.setdefault("HEALTH_TIMEOUT", "3")
     full_env.setdefault("CURL_MAX_TIME", "2")
     full_env["NETWORK_EXPOSURE_CHECK"] = str(bin_dir / _FAKE_CHECK_NAME)
+    # Before `env`, so a test can pin a non-executable UV_BIN: that stops
+    # resolve_uv.sh's ladder, so no run can reach a real uv and a live queue.
+    full_env["UV_BIN"] = str(bin_dir / "uv")
     if env:
         full_env.update(env)
     # Unconditional, after `env`: no run may install into the live
@@ -578,6 +620,8 @@ def test_drain_signals_sigusr1_and_waits_for_marker(tmp_path):
     )
     assert DRAIN_MARKER.lower() in result.stdout.lower(), f"stdout={result.stdout!r}"
     assert ["restart", UNIT] in state["systemctl_calls"], f"state={state!r}"
+    assert state["uv_calls"] == [], f"state={state!r}"
+    assert "Drain timed out" not in result.stderr, f"stderr={result.stderr!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -1145,3 +1189,86 @@ def test_a_broken_drain_max_wait_exits_70_before_the_signal(tmp_path):
     assert _state(tmp_path)["systemctl_calls"] == [], context
     assert not _lease_path(tmp_path).exists(), context
     assert not _fm_held(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# (l) a drain that times out (row 26): one /health read, one
+# fused-memory-drain-timeout escalation, then the restart; the filing never
+# blocks it.
+# ---------------------------------------------------------------------------
+
+DRAIN_TIMEOUT_TASK = "fused-memory-drain-timeout"
+_DRAIN_TIMES_OUT = {"DRAIN_TIMEOUT": "2", "DRAIN_POLL_INTERVAL": "0.2"}
+
+
+def _flag(argv, name):
+    return argv[argv.index(name) + 1]
+
+
+def _timed_out_drain(tmp_path, *, env=None, **fakes):
+    result = _run_script(
+        tmp_path, "--drain", recon_busy_remaining=1, env={**_DRAIN_TIMES_OUT, **(env or {})}, **fakes,
+    )
+    return result, _state(tmp_path)
+
+
+def test_drain_timeout_files_one_escalation_then_restarts(tmp_path):
+    result, state = _timed_out_drain(tmp_path)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r} state={state!r}"
+    assert result.returncode == 0, context
+    (argv,) = state["uv_calls"]
+    assert argv[:6] == ["run", "--no-sync", "--project", str(REPO_ROOT / "escalation"), "escalation", "submit"]
+    assert _flag(argv, "--queue-dir") == str(escalation_queue_dir(REPO_ROOT))
+    assert _flag(argv, "--task") == DRAIN_TIMEOUT_TASK
+    assert _flag(argv, "--severity") == "urgent"
+    assert _flag(argv, "--category") == "infra_issue"
+    assert _flag(argv, "--agent-role") == "harness-fused-memory-restart"
+    detail = _flag(argv, "--detail")
+    assert re.search(r"\b2s\b", detail), detail
+    assert re.search(r"after \d+s", detail), detail
+    assert "run_id=run-xyz" in detail, detail
+    assert state["systemctl_calls_at_submit"] == 1, context
+    assert ["restart", UNIT] in state["systemctl_calls"], context
+    assert state["curl_calls_at_restart"] == 1, context
+    assert "Drain timed out" in result.stderr, context
+
+
+def test_the_drain_timeout_argv_files_through_escalation_submit(tmp_path):
+    _, state = _timed_out_drain(tmp_path)
+    (argv,) = state["uv_calls"]
+    replay = argv[argv.index("submit"):]
+    queue_dir = tmp_path / "queue"
+    replay[replay.index("--queue-dir") + 1] = str(queue_dir)
+    assert escalation_submit(replay) == 0
+    (record,) = EscalationQueue(queue_dir).get_by_task(DRAIN_TIMEOUT_TASK)
+    assert (record.severity, record.category, record.agent_role) == (
+        "urgent", "infra_issue", "harness-fused-memory-restart",
+    )
+
+
+@pytest.mark.parametrize(
+    ("uv_mode", "env", "status"),
+    [
+        ("fail", {}, 1),
+        ("hang", {"DRAIN_ESCALATION_SUBMIT_TIMEOUT": "1"}, 124),
+        ("ok", {"UV_BIN": None}, 127),
+    ],
+    ids=["refused", "hung", "no-uv"],
+)
+def test_a_failed_drain_timeout_filing_still_restarts(tmp_path, uv_mode, env, status):
+    if "UV_BIN" in env:
+        not_executable = tmp_path / "uv-without-exec-bit"
+        not_executable.write_text("")
+        env = {**env, "UV_BIN": str(not_executable)}
+    started = time.monotonic()
+    result, state = _timed_out_drain(tmp_path, env=env, uv_mode=uv_mode)
+    elapsed = time.monotonic() - started
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r} state={state!r}"
+    assert result.returncode == 0, context
+    assert ["restart", UNIT] in state["systemctl_calls"], context
+    (not_filed,) = [
+        line for line in result.stderr.splitlines() if DRAIN_TIMEOUT_TASK in line and "not filed" in line
+    ]
+    assert re.search(rf"\b{status}\b", not_filed), context
+    if uv_mode == "hang":
+        assert elapsed < 20, context
