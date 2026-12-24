@@ -3,6 +3,8 @@
 plans/merge-pool-batches-prd.md 6.4 (the state and what a red batch does to it)
 and 6.6 (every change is a ``merge_batch_state`` row, replayed at start).
 ``red_batch_route`` is 6.4's table for a red batch: a scan, or the fallback's reason.
+A scan's released member is new again; its release counts toward "released twice" unless
+the scan names it uncounted (known-red armed checks only, rotating-schedule PRD 6.12 row 2).
 ``EntryVerdict`` is the verdict a dispatched entry hands the lane over its own
 ``MemberTip``s, which ``BatchState.note_verdict`` settles; it lives beside them.
 """
@@ -256,11 +258,13 @@ def _take_fallback(tables: _Tables, members: Iterable[MemberTip], red_set: str, 
     _unclear(tables, cleared)
 
 
-def _release(tables: _Tables, request_id: str) -> None:
-    """D11: a released request is new again, and alone on its second release."""
+def _release(tables: _Tables, request_id: str, *, counted: bool) -> None:
+    """D11: a released request is new again, and alone on its second counted release."""
+    tables.cleared.pop(request_id, None)
+    if not counted:
+        return
     count = tables.releases.get(request_id, 0) + 1
     tables.releases[request_id] = count
-    tables.cleared.pop(request_id, None)
     if count >= 2:
         tables.alone[request_id] = Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
 
@@ -693,12 +697,14 @@ class _ScanAppliedChange:
     observation_id: str
     verdict: ScanVerdict
     evidence: Mapping[str, FailureEvidence]
+    uncounted: frozenset[str] = frozenset()
 
     def to_row(self) -> dict[str, Any]:
         return {
             'change': self.CHANGE.value, 'observation_id': self.observation_id,
             'verdict': scan_verdict_to_wire(self.verdict),
             'evidence': {rid: _evidence_to_wire(e) for rid, e in self.evidence.items()},
+            'uncounted_releases': sorted(self.uncounted),
         }
 
     @classmethod
@@ -712,6 +718,7 @@ class _ScanAppliedChange:
             observation_id=wire.field(row, '', 'observation_id', str),
             verdict=verdict,
             evidence={rid: _evidence_from_wire(raw, f'evidence.{rid}') for rid, raw in raw_evidence.items()},
+            uncounted=_uncounted_from_row(row),
         )
 
     def read(self) -> ChangeRow:
@@ -738,7 +745,14 @@ class _ScanAppliedChange:
         elif verdict is MemberVerdict.CLEARED and member.tip is not None:
             tables.cleared[rid] = member.tip
         elif verdict is MemberVerdict.RELEASED:
-            _release(tables, rid)
+            _release(tables, rid, counted=rid not in self.uncounted)
+
+
+def _uncounted_from_row(row: Mapping[str, Any]) -> frozenset[str]:
+    """A scan_applied row's uncounted releases; a row written before task 12442 has none."""
+    if 'uncounted_releases' not in row:
+        return frozenset()
+    return frozenset(wire.strings(row, '', 'uncounted_releases'))
 
 
 @dataclass(frozen=True)
@@ -987,6 +1001,7 @@ class BatchState:
 
     def apply_scan(
         self, observation_id: str, verdict: ScanVerdict, evidence: Mapping[str, FailureEvidence],
+        uncounted: Collection[str] = (),
     ) -> None:
         scan = self._open_scan(observation_id)
         listed = {m.request_id for m in scan.members}
@@ -994,7 +1009,14 @@ class BatchState:
         _require(not strays, 'scan_applied', 'the verdict names requests the scan does not hold', f'{strays=}')
         missing = _culprits_without_evidence(verdict, evidence)
         _require(not missing, 'scan_applied', 'a culprit has no failure evidence', f'{missing=}')
-        self._commit(_ScanAppliedChange(observation_id, verdict, MappingProxyType(dict(evidence))))
+        strays = sorted(rid for rid in uncounted if verdict.members.get(rid) is not MemberVerdict.RELEASED)
+        _require(
+            not strays, 'scan_applied', 'an uncounted release names a member the scan did not release',
+            f'{strays=}',
+        )
+        self._commit(_ScanAppliedChange(
+            observation_id, verdict, MappingProxyType(dict(evidence)), frozenset(uncounted),
+        ))
 
     def abandon_scan(self, observation_id: str) -> None:
         self._open_scan(observation_id)
