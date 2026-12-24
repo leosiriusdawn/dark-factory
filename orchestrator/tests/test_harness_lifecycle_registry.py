@@ -48,7 +48,7 @@ from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator import flake_debt_drain
 from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
-from orchestrator.background_service import BackgroundService, ManagedService
+from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
 from orchestrator.config import OrchestratorConfig
 from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS
 from orchestrator.event_store import EventStore, EventType
@@ -69,7 +69,7 @@ from orchestrator.flake_ledger import (
 )
 from orchestrator.harness import Harness
 from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
-from orchestrator.merge_lane.known_red import ArmSource, ClearReason
+from orchestrator.merge_lane.known_red import ArmSource, ClearReason, KnownRedBook
 from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook
 from orchestrator.merge_test_schedule.model import Mode, ModelFit
 from orchestrator.merge_test_schedule.state import (
@@ -1122,16 +1122,32 @@ class TestMergeWorkerLaunchedAfterStartup:
 # ---------------------------------------------------------------------------
 
 
+def _registered(harness: Harness, name: str) -> LifecycleService:
+    """The service *name* in the harness's freshly built lifecycle registry."""
+    harness._build_lifecycle_registry()
+    assert harness._lifecycle is not None
+    [service] = [s for s in harness._lifecycle.services if s.name == name]
+    return service
+
+
+def _sweep(harness: Harness, name: str) -> BackgroundService:
+    service = _registered(harness, name)
+    assert isinstance(service, BackgroundService)
+    return service
+
+
+async def _built_book(harness: Harness) -> KnownRedBook:
+    """The book the harness builds beside its merge worker, set where its services read it."""
+    harness._known_red_book = book = await harness._build_known_red_book()
+    return book
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('code_default_config')
 class TestKnownRedTick:
     @staticmethod
     def _tick(harness: Harness) -> BackgroundService:
-        harness._build_lifecycle_registry()
-        assert harness._lifecycle is not None
-        [service] = [s for s in harness._lifecycle.services if s.name == 'known-red-tick']
-        assert isinstance(service, BackgroundService)
-        return service
+        return _sweep(harness, 'known-red-tick')
 
     async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
         harness = Harness(OrchestratorConfig(project_root=tmp_path))
@@ -1189,28 +1205,20 @@ def _filing_harness(tmp_path: Path) -> tuple[Harness, AsyncMock]:
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('code_default_config')
 class TestKnownRedSearch:
-    @staticmethod
-    def _service(harness: Harness, name: str) -> BackgroundService:
-        harness._build_lifecycle_registry()
-        assert harness._lifecycle is not None
-        [service] = [s for s in harness._lifecycle.services if s.name == name]
-        assert isinstance(service, BackgroundService)
-        return service
-
     async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
         harness = Harness(OrchestratorConfig(project_root=tmp_path))
 
-        await self._service(harness, 'known-red-search').pass_fn()
+        await _sweep(harness, 'known-red-search').pass_fn()
 
         assert not schedule_db_path(tmp_path).exists()
 
     async def test_the_built_book_files_its_fix_task_with_the_composed_brief(self, tmp_path: Path) -> None:
         harness, submit_task = _filing_harness(tmp_path)
-        harness._known_red_book = book = await harness._build_known_red_book()
+        book = await _built_book(harness)
         check = file_check('t')
 
         await book.arm([check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]))
-        await self._service(harness, 'known-red-tick').pass_fn()
+        await _sweep(harness, 'known-red-tick').pass_fn()
 
         submit_task.assert_awaited_once()
         assert submit_task.await_args is not None
@@ -1218,10 +1226,10 @@ class TestKnownRedSearch:
 
     async def test_the_built_book_tells_its_clears_to_the_search_pass(self, tmp_path: Path) -> None:
         harness, _ = _filing_harness(tmp_path)
-        harness._known_red_book = book = await harness._build_known_red_book()
+        book = await _built_book(harness)
         check = file_check('t')
         await book.arm([check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]))
-        search = self._service(harness, 'known-red-search')
+        search = _sweep(harness, 'known-red-search')
         await search.pass_fn()
 
         await book.note_moved('m' * 40, reported_files={check.file}, still_failing=())
@@ -1238,14 +1246,16 @@ class TestKnownRedSearch:
         config.git.persistent_offline_deep_worktree = True
         harness = Harness(config)
         if built:
-            harness._known_red_book = await harness._build_known_red_book()
+            await _built_book(harness)
+        lane = _registered(harness, 'offline-lane')
+        assert isinstance(lane, ManagedService)
 
-        await harness._start_offline_lane()
+        await lane.start()
         try:
             worker = harness._offline_lane_worker
             assert isinstance(worker, OfflineLaneWorker)
             hooks = [type(hook) for hook in worker.pass_outcome_hooks]
         finally:
-            await harness._stop_offline_lane()
+            await lane.stop()
 
         assert hooks == ([VerifyCacheAuditHook, KnownRedAuditHook] if built else [VerifyCacheAuditHook])
