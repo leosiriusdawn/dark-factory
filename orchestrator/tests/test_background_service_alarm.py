@@ -87,6 +87,35 @@ def test_a_fresh_alarm_resolves_the_l1_a_predecessor_left_open(tmp_path: Path) -
     assert resolved.status == 'resolved'
 
 
+class _ScanFailsOnceQueue(EscalationQueue):
+    """A queue whose first pending scan raises, as a transient OSError on its directory would."""
+
+    def __init__(self, queue_dir: Path) -> None:
+        super().__init__(queue_dir)
+        self.scan_failures_left = 1
+
+    def get_pending(self) -> list[Escalation]:
+        if self.scan_failures_left:
+            self.scan_failures_left -= 1
+            raise OSError('queue directory unreadable')
+        return super().get_pending()
+
+
+def test_a_failed_first_scan_still_resolves_and_is_retried_at_the_next_recovery(tmp_path: Path) -> None:
+    predecessor = _alarm(EscalationQueue(tmp_path / 'esc'))
+    predecessor.on_streak(REAPER, 5, RuntimeError('poison record 77'))
+    predecessor.on_streak('known-red-tick', 5, OSError('disk'))
+    restarted = _ScanFailsOnceQueue(tmp_path / 'esc')
+    alarm = _alarm(restarted)
+
+    alarm.on_recovered(REAPER)
+    alarm.on_recovered('known-red-tick')
+
+    assert restarted.scan_failures_left == 0
+    assert _filed(restarted, REAPER) == []
+    assert _filed(restarted, 'known-red-tick') == []
+
+
 def test_recovery_with_nothing_open_files_nothing(queue: EscalationQueue) -> None:
     _alarm(queue).on_recovered(REAPER)
 

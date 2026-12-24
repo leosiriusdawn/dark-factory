@@ -16,12 +16,7 @@ from escalation.filing import SentinelSubject
 from escalation.models import Sentinel
 
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
-from orchestrator.sentinel_l1 import (
-    SentinelL1,
-    file_sentinel_l1,
-    open_sentinel_l1s,
-    resolve_sentinel_l1,
-)
+from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1, resolve_sentinel_l1
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -81,7 +76,7 @@ class BackgroundServiceAlarm:
             return
         sentinel = failing_sentinel(name)
         open_sentinels = self._open_sentinels(queue)
-        if sentinel not in open_sentinels:
+        if open_sentinels is not None and sentinel not in open_sentinels:
             return
         resolution = f'Background service {name!r} passed again; its failure streak is over.'
         resolve_sentinel_l1(queue, sentinel, resolution, agent_role=BACKGROUND_SERVICE_ROLE)
@@ -92,10 +87,20 @@ class BackgroundServiceAlarm:
             )
         except Exception as exc:
             logger.warning('%s: watcher wrappers not discharged: %s: %s', sentinel, type(exc).__name__, exc)
-        open_sentinels.discard(sentinel)
+        if open_sentinels is not None:
+            open_sentinels.discard(sentinel)
 
-    def _open_sentinels(self, queue: EscalationQueue) -> set[str]:
-        """The sentinels with an open L1, learned from *queue* once per process, then kept current."""
+    def _open_sentinels(self, queue: EscalationQueue) -> set[str] | None:
+        """The sentinels this role has a pending record under, or None while no scan has succeeded.
+
+        The first successful scan of *queue* is kept for the process and then
+        kept current. A failed scan is not kept, so the next recovery scans again.
+        """
         if self._open is None:
-            self._open = set(open_sentinel_l1s(queue, agent_role=BACKGROUND_SERVICE_ROLE))
+            try:
+                pending = queue.get_pending()
+            except Exception as exc:
+                logger.warning('open background-service alarms not listed: %s: %s', type(exc).__name__, exc)
+                return None
+            self._open = {esc.task_id for esc in pending if esc.agent_role == BACKGROUND_SERVICE_ROLE}
         return self._open
