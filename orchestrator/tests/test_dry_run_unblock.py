@@ -204,7 +204,7 @@ def _assert_one_proposal_persist(scheduler) -> None:
     """
     persist_calls = [
         c for c in scheduler.update_task.call_args_list
-        if c.kwargs.get('append') is True
+        if c.kwargs.get('metadata_mode') == 'additive'
     ]
     assert len(persist_calls) == 1, (
         f'expected exactly one dry_run_proposals persist (append=True) '
@@ -251,7 +251,7 @@ class TestHappyPath:
         call_args = scheduler.update_task.call_args
         assert call_args.args[0] == '42'
         metadata_arg = call_args.args[1]
-        assert call_args.kwargs.get('append') is True
+        assert call_args.kwargs.get('metadata_mode') == 'additive'
 
         # entry shape
         proposals = metadata_arg['dry_run_proposals']
@@ -702,7 +702,7 @@ class TestShaStamping:
         # Find the append=True call (forward-compatible: step-6 adds append=False trim call)
         append_call = next(
             c for c in scheduler.update_task.call_args_list
-            if c.kwargs.get('append') is True
+            if c.kwargs.get('metadata_mode') == 'additive'
         )
         entry = append_call.args[1]['dry_run_proposals'][0]
 
@@ -743,7 +743,7 @@ class TestShaStamping:
 
         append_call = next(
             c for c in scheduler.update_task.call_args_list
-            if c.kwargs.get('append') is True
+            if c.kwargs.get('metadata_mode') == 'additive'
         )
         entry = append_call.args[1]['dry_run_proposals'][0]
 
@@ -920,11 +920,9 @@ class _RecordingScheduler:
     Mirrors the #1827 metadata_mode contract:
     - metadata_mode='additive': recursive list-union, dict-recursive, scalar OLD-wins.
       Extends dry_run_proposals list and updates other keys.
-    - metadata_mode='merge' (default/no-append): shallow last-write-wins.
+    - metadata_mode='merge': shallow last-write-wins.
       Supplied keys overwrite wholesale; omitted keys are preserved.
     - metadata_mode='replace': whole-blob overwrite.
-
-    Legacy append kwarg accepted for back-compat: append=True → additive behaviour.
 
     get_task: returns {'metadata': <current blob>}.
     Tracks all update_task calls for assertion.
@@ -934,20 +932,13 @@ class _RecordingScheduler:
         self._meta: dict = dict(initial_metadata)
         self.update_task_calls: list[dict] = []
 
-    async def update_task(self, task_id, metadata, *, append=False, metadata_mode=None):
+    async def update_task(self, task_id, metadata, *, metadata_mode):
         self.update_task_calls.append({
             'task_id': task_id,
             'metadata': metadata,
-            'append': append,
             'metadata_mode': metadata_mode,
         })
-        # Resolve effective mode: metadata_mode > append True→additive > default merge
-        if metadata_mode is not None:
-            effective = metadata_mode
-        elif append:
-            effective = 'additive'
-        else:
-            effective = 'merge'
+        effective = metadata_mode
 
         if effective == 'additive':
             # List-union, scalar overwrite (simplified — fake only needs list-union)
@@ -1033,7 +1024,7 @@ class TestKeepLastNTrim:
         )
 
         # At least one update_task call was made with append=False (the RMW trim write)
-        rmw_calls = [c for c in scheduler.update_task_calls if not c['append']]
+        rmw_calls = [c for c in scheduler.update_task_calls if c['metadata_mode'] == 'merge']
         assert len(rmw_calls) >= 1, (
             'Expected at least one update_task(append=False) trim write, got none'
         )
@@ -3108,7 +3099,7 @@ def _persisted_entry(scheduler):
     """
     persists = [
         c for c in scheduler.update_task.call_args_list
-        if c.kwargs.get('append') is True
+        if c.kwargs.get('metadata_mode') == 'additive'
     ]
     assert len(persists) == 1, (
         f'expected exactly one persist call; got {scheduler.update_task.call_args_list}'
@@ -3926,12 +3917,12 @@ class _ReaffirmRejectingScheduler(_RecordingScheduler):
 
     reject_reaffirm = False
 
-    async def update_task(self, task_id, metadata, *, append=False, metadata_mode=None):
-        is_rewrite = metadata_mode is None and not append and 'dry_run_proposals' in metadata
+    async def update_task(self, task_id, metadata, *, metadata_mode):
+        is_rewrite = metadata_mode == 'merge' and 'dry_run_proposals' in metadata
         if self.reject_reaffirm and is_rewrite:
             raise RuntimeError('scheduler rejected the re-stamp')
         return await super().update_task(
-            task_id, metadata, append=append, metadata_mode=metadata_mode,
+            task_id, metadata, metadata_mode=metadata_mode,
         )
 
 

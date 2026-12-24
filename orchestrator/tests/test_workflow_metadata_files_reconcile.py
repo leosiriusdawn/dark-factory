@@ -194,7 +194,7 @@ async def test_reconcile_ignores_stale_base_commit_uses_merge_first_parent(
         assert stale_base not in call.args, (
             f'stale _base_commit must never be passed to a diff call; got {call}'
         )
-    update_task.assert_awaited_once_with('101', {'files': ['src/only_mine.py']})
+    update_task.assert_awaited_once_with('101', {'files': ['src/only_mine.py']}, metadata_mode='merge')
 
 
 @pytest.mark.asyncio
@@ -219,7 +219,7 @@ async def test_writes_empty_when_merge_sha_missing_and_nothing_to_preserve(
 
     get_merge_commit_diff_files.assert_not_awaited()
     get_merge_diff_files.assert_not_awaited()
-    update_task.assert_awaited_once_with('101', {'files': []})
+    update_task.assert_awaited_once_with('101', {'files': []}, metadata_mode='merge')
 
 
 _PRIOR_SCOPE = ['src/prior_a.py', 'src/prior_b.py', 'pkg/mod/prior_c.py']
@@ -299,7 +299,7 @@ async def test_computes_diff_when_base_commit_missing_but_merge_sha_set(
 
     get_merge_commit_diff_files.assert_awaited_once_with('b' * 40)
     get_merge_diff_files.assert_not_awaited()
-    update_task.assert_awaited_once_with('101', {'files': ['src/landed.py']})
+    update_task.assert_awaited_once_with('101', {'files': ['src/landed.py']}, metadata_mode='merge')
 
 
 @pytest.mark.asyncio
@@ -314,7 +314,7 @@ async def test_writes_empty_list_when_diff_returns_empty(tmp_path: Path):
 
     await wf._reconcile_metadata_files_for_done()
 
-    update_task.assert_awaited_once_with('101', {'files': []})
+    update_task.assert_awaited_once_with('101', {'files': []}, metadata_mode='merge')
 
 
 @pytest.mark.asyncio

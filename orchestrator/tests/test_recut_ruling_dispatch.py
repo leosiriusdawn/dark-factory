@@ -218,6 +218,7 @@ class TestRunSlotRecutGate:
         update_call = slot.update_task.await_args
         assert update_call is not None
         assert update_call.args[0] == TID
+        assert update_call.kwargs == {'metadata_mode': 'merge'}
         assert update_call.args[1][RECUT_EXECUTED_KEY]['ruling_id'] == RULING_ID
         kwargs = build.call_args.kwargs
         assert kwargs['initial_plan'] is None

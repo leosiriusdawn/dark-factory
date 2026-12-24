@@ -489,7 +489,7 @@ class TestMaybeFormTrainFormation:
         Asserts:
         - returns True
         - scheduler.update_task called once per member with metadata={'train': {...}}
-          carrying a shared id, ascending order, members list, and append=True
+          carrying a shared id, ascending order, members list, and metadata_mode='additive'
         - self.task['metadata']['train'] set in-memory (self._train is truthy)
         - event_store.emit called with EventType.train_formed containing train_id + members
         """
@@ -517,11 +517,13 @@ class TestMaybeFormTrainFormation:
         # update_task called once per member (anchor + candidate = 2 calls).
         assert fix.scheduler.update_task.call_count == 2
 
-        # Inspect calls — each must carry append=True and a valid train shape.
+        # Inspect calls — each must carry metadata_mode='additive' and a valid train shape.
         calls = fix.scheduler.update_task.call_args_list
         by_id = {}
         for c in calls:
-            assert c.kwargs.get('append') is True, 'update_task must use append=True'
+            assert c.kwargs.get('metadata_mode') == 'additive', (
+                "update_task must use metadata_mode='additive'"
+            )
             m_id = c.args[0]
             payload = c.args[1]
             assert isinstance(payload, dict), 'metadata payload must be a dict'

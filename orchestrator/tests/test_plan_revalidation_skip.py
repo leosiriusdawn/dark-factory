@@ -827,7 +827,7 @@ async def test_details_corrected_after_finalize_replans_and_restamps_4822(
         'plan_text_fp': plan['_task_text_fp'],
         'plan_authored_at': plan['_created_at'],
     }
-    assert mirror.kwargs == {}  # update_task's default: a shallow merge
+    assert mirror.kwargs == {'metadata_mode': 'merge'}
     assert f.wf.task['metadata']['plan_text_fp'] == current_fp
 
 
