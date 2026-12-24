@@ -5,12 +5,14 @@ every case here is a hand-built body.
 """
 from __future__ import annotations
 
+import copy
 import json
+import pickle
 from collections.abc import MutableMapping
 from typing import Any
 
 import pytest
-from shared.mcp_envelope import EnvelopeShape
+from shared.mcp_envelope import EnvelopeParseError, EnvelopeShape
 
 from orchestrator.task_write import MetadataWriteFailed, metadata_write_failure
 
@@ -155,3 +157,31 @@ def test_a_failure_with_two_causes_is_refused_naming_them():
 def test_refused_will_not_wrap_a_reply_that_reads_as_a_landed_write():
     with pytest.raises(ValueError):
         MetadataWriteFailed.refused('7', {'id': '7', 'title': 'T'})
+
+
+def test_the_constructor_itself_will_not_hold_a_reply_that_reads_as_a_landed_write():
+    with pytest.raises(ValueError, match='reads as a landed write'):
+        MetadataWriteFailed('7', rejection={'id': '7'})
+
+
+@pytest.mark.parametrize('failure', [
+    MetadataWriteFailed.refused('7', {'error': 'no', 'error_type': 'LockCharterViolation'}),
+    MetadataWriteFailed.unreachable('7', ConnectionError('down')),
+], ids=['refused', 'unreachable'])
+def test_a_failure_survives_a_pickle_round_trip(failure):
+    restored = pickle.loads(pickle.dumps(failure))
+
+    assert (restored.task_id, restored.reason, restored.error_type) == (
+        failure.task_id, failure.reason, failure.error_type,
+    )
+    assert restored.rejection == failure.rejection
+
+
+def test_a_copied_failure_keeps_its_one_cause():
+    envelope = EnvelopeParseError(EnvelopeShape.IS_ERROR, key=None, payload_prefix='boom')
+    failure = MetadataWriteFailed.unreadable('7', envelope)
+
+    copied = copy.copy(failure)
+
+    assert copied.envelope is envelope
+    assert copied.reason == failure.reason

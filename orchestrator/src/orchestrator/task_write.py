@@ -40,6 +40,11 @@ class MetadataWriteFailed(Exception):
                 f'MetadataWriteFailed needs exactly one cause of rejection, transport '
                 f'or envelope; task {task_id!r} got {present!r}',
             )
+        if rejection is not None and write_failure_reason(dict(rejection)) is None:
+            raise ValueError(
+                f'MetadataWriteFailed: task {task_id!r} rejection {dict(rejection)!r} '
+                f'reads as a landed write',
+            )
         self._task_id = task_id
         self._rejection = None if rejection is None else MappingProxyType(dict(rejection))
         self._transport = transport
@@ -50,7 +55,9 @@ class MetadataWriteFailed(Exception):
 
     def _derive_reason(self) -> str:
         if self._rejection is not None:
-            return write_failure_reason(dict(self._rejection)) or repr(dict(self._rejection))
+            reason = write_failure_reason(dict(self._rejection))
+            assert reason is not None, '__init__ admits only a rejection that reads as refused'
+            return reason
         if self._transport is not None:
             return f'{type(self._transport).__name__}: {self._transport}'
         assert self._envelope is not None
@@ -64,11 +71,6 @@ class MetadataWriteFailed(Exception):
 
     @classmethod
     def refused(cls, task_id: str, reply: Mapping[str, Any]) -> MetadataWriteFailed:
-        if write_failure_reason(dict(reply)) is None:
-            raise ValueError(
-                f'MetadataWriteFailed.refused: task {task_id!r} reply {dict(reply)!r} '
-                f'reads as a landed write',
-            )
         return cls(task_id, rejection=reply)
 
     @classmethod
@@ -106,11 +108,29 @@ class MetadataWriteFailed(Exception):
     def __str__(self) -> str:
         return f'update_task {self._task_id} failed: {self._reason}'
 
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]:
+        rejection = None if self._rejection is None else dict(self._rejection)
+        return (_rebuild, (self._task_id, rejection, self._transport, self._envelope))
+
+
+def _rebuild(
+    task_id: str,
+    rejection: dict[str, Any] | None,
+    transport: BaseException | None,
+    envelope: EnvelopeParseError | None,
+) -> MetadataWriteFailed:
+    return MetadataWriteFailed(
+        task_id, rejection=rejection, transport=transport, envelope=envelope,
+    )
+
 
 def metadata_write_failure(task_id: str, body: Any) -> MetadataWriteFailed | None:
     """The failure *body* reports for *task_id*'s write, or ``None`` iff the write landed.
 
-    *body* is the JSON-RPC body ``Scheduler.dispatch_tool`` returns.
+    *body* is the JSON-RPC body ``Scheduler.dispatch_tool`` returns. It applies
+    the same rule as ``shared/src/shared/mcp_envelope.py::tool_write_failure``,
+    which answers with prose only; this one keeps the reply and the envelope
+    error as structured causes, so a change to either rule belongs in both.
     """
     reply, envelope_error = parse_tool_result(body, None, dict)
     if envelope_error is not None:
