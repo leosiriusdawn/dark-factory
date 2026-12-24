@@ -85,6 +85,7 @@ from _watched_module_removals import removals_since
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
+    HEARTBEAT_DIR,
     LeaseReading,
     Tier,
     classify,
@@ -2668,7 +2669,7 @@ def _classify_unit_heartbeat(unit: str, now: float) -> str:
     """Classify *unit*'s merge-idle heartbeat for report()'s MERGE-IDLE column.
 
     Reuses scripts/drain_check.py's classify()/_read_heartbeat()/
-    heartbeat_path()/resolve_fleet_dir() (task 2397, γ) via a lazy import, so
+    heartbeat_path() (task 2397, γ) on C1's HEARTBEAT_DIR via a lazy import, so
     this column predicts restart-all-orchestrators.sh's drain gate exactly
     rather than risking a reimplementation drifting from it. report() (doctor
     mode) is the ONLY caller — the liveness/staleness timer path (main() /
@@ -2686,7 +2687,7 @@ def _classify_unit_heartbeat(unit: str, now: float) -> str:
     try:
         drain_check = _import_drain_check()
         heartbeat = drain_check._read_heartbeat(
-            drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
+            drain_check.heartbeat_path(resolve(HEARTBEAT_DIR), unit)
         )
         return drain_check.classify(heartbeat, now, DRAIN_FRESH_WINDOW_SECS)
     except Exception as exc:
@@ -2736,7 +2737,7 @@ def _unit_heartbeat(unit: str) -> dict | None:
     """
     drain_check = _import_drain_check()
     return drain_check._read_heartbeat(
-        drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
+        drain_check.heartbeat_path(resolve(HEARTBEAT_DIR), unit)
     )
 
 
