@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _orch_helpers import assert_update_wire_mode
+from _tool_reply_fixtures import json_text_result
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
@@ -27,10 +28,7 @@ def harness(config: OrchestratorConfig) -> Harness:
     return Harness(config)
 
 
-_LANDED = {
-    'jsonrpc': '2.0', 'id': 1,
-    'result': {'content': [{'type': 'text', 'text': json.dumps({'id': '7', 'updated': True})}]},
-}
+_LANDED = {'jsonrpc': '2.0', 'id': 1, 'result': json_text_result({'id': '7', 'updated': True})}
 
 
 def _task(tid: str, *, prd: str | None = None) -> dict:
@@ -86,7 +84,7 @@ async def test_a_refused_tag_never_aborts_the_others(harness, tmp_path, caplog):
 
     assert [c.args[0] for c in harness.scheduler.update_task.call_args_list] == ['2', '3', '4']
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert any('3' in w and 'PRD' in w for w in warnings), warnings
+    assert any(w.startswith('Task 3 not tagged with PRD') for w in warnings), warnings
     assert any('Tagged 2 tasks' in r.getMessage() for r in caplog.records)
 
 

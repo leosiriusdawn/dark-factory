@@ -6,34 +6,32 @@ every case here is a hand-built body.
 from __future__ import annotations
 
 import copy
-import json
 import pickle
 from collections.abc import MutableMapping
 from typing import Any
 
 import pytest
+from _tool_reply_fixtures import (
+    JSONRPC_ERROR_BODY,
+    is_error_text_result,
+    json_text_result,
+    structured_result,
+)
 from shared.mcp_envelope import EnvelopeParseError, EnvelopeShape
 
 from orchestrator.task_write import MetadataWriteFailed, metadata_write_failure
 
 
+def _body(result: dict[str, Any]) -> dict[str, Any]:
+    return {'jsonrpc': '2.0', 'id': 1, 'result': result}
+
+
 def _structured(payload: dict[str, Any]) -> dict[str, Any]:
-    return {
-        'jsonrpc': '2.0',
-        'id': 1,
-        'result': {
-            'structuredContent': payload,
-            'content': [{'type': 'text', 'text': json.dumps(payload)}],
-        },
-    }
+    return _body(structured_result(payload))
 
 
 def _text_only(payload: dict[str, Any]) -> dict[str, Any]:
-    return {
-        'jsonrpc': '2.0',
-        'id': 1,
-        'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]},
-    }
+    return _body(json_text_result(payload))
 
 
 _DONE_PROVENANCE_REFUSAL = {
@@ -82,16 +80,7 @@ def test_a_reply_without_a_positive_write_signal_is_a_refusal(payload):
 
 
 def test_an_is_error_envelope_is_an_unreadable_failure():
-    body = {
-        'jsonrpc': '2.0',
-        'id': 1,
-        'result': {
-            'isError': True,
-            'content': [{'type': 'text', 'text': 'Error: backend refused'}],
-        },
-    }
-
-    failure = metadata_write_failure('7', body)
+    failure = metadata_write_failure('7', _body(is_error_text_result('Error: backend refused')))
 
     assert failure is not None
     assert failure.envelope is not None
@@ -104,9 +93,7 @@ def test_an_is_error_envelope_is_an_unreadable_failure():
 
 
 def test_a_json_rpc_error_body_is_an_unreadable_failure():
-    body = {'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32603, 'message': 'internal'}}
-
-    failure = metadata_write_failure('7', body)
+    failure = metadata_write_failure('7', JSONRPC_ERROR_BODY)
 
     assert failure is not None
     assert failure.envelope is not None

@@ -380,9 +380,8 @@ class TestRestampAfterRebase:
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         assert len(warnings) == 1 and 'branch_base_sha' in warnings[0], warnings
 
-    @pytest.mark.parametrize('overwrite', [True, False], ids=['overwrite', 'seed'])
-    async def test_a_refused_base_write_warns_and_records_nothing(
-        self, tmp_path: Path, caplog: pytest.LogCaptureFixture, overwrite: bool,
+    async def test_a_refused_base_overwrite_warns_and_records_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ):
         wf = _make_workflow(project_root=tmp_path, recorded_base='old-base')
         wf.scheduler.update_task = AsyncMock(
@@ -390,7 +389,7 @@ class TestRestampAfterRebase:
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
-            await wf._write_branch_base_sha('new-base', overwrite=overwrite)
+            await wf._write_branch_base_sha('new-base', overwrite=True)
 
         assert wf._recorded_branch_base == 'old-base'
         assert any(

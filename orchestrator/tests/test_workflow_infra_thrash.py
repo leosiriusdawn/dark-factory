@@ -20,7 +20,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _iteration_log_fixtures import work_entries
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
-from _workflow_helpers import FakeMetadataBackend
+from _workflow_helpers import FakeMetadataBackend, assert_escalated_naming_the_lost_counter
 from escalation.models import Escalation
 
 from orchestrator.artifacts import (
@@ -31,7 +31,6 @@ from orchestrator.artifacts import (
     TaskArtifacts,
 )
 from orchestrator.config import OrchestratorConfig
-from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 
@@ -594,23 +593,6 @@ class TestInfraThrashCountsWorkEntries:
         assert ledger['last_infra_resume_iteration_count'] == self._LAST_COUNT + 1
 
 
-def _refusing_backend(task_id: str) -> FakeMetadataBackend:
-    backend = FakeMetadataBackend()
-    backend.refusal = MetadataWriteFailed.refused(
-        task_id, {'error': 'store refused the write', 'error_type': 'LockCharterViolation'},
-    )
-    return backend
-
-
-def _assert_escalated_naming_the_lost_counter(f, backend: FakeMetadataBackend, counter: str) -> None:
-    assert backend.update_task_calls, 'the counter write must have been attempted'
-    assert backend.blob == {}
-    f.mark_blocked.assert_awaited_once()
-    args, kwargs = f.mark_blocked.await_args
-    assert kwargs.get('escalate_to_human') is True
-    assert counter in args[0]
-    assert 'store refused the write' in args[0]
-
 
 @pytest.mark.asyncio
 async def test_a_refused_counter_write_escalates_to_human():
@@ -625,10 +607,10 @@ async def test_a_refused_counter_write_escalates_to_human():
         iteration_log=work_entries(1),
         resolved_l0s=[_esc(category='infra_issue')],
     )
-    backend = _refusing_backend(f.wf.task_id)
+    backend = FakeMetadataBackend.refusing(f.wf.task_id)
     f.update_task.side_effect = backend.update_task
 
     outcome = await f.wf._check_infra_resume_thrash()
 
     assert outcome == WorkflowOutcome.BLOCKED
-    _assert_escalated_naming_the_lost_counter(f, backend, 'infra-resume thrash counter')
+    assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'infra-resume thrash counter')

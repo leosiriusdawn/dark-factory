@@ -387,6 +387,17 @@ class FakeMetadataBackend:
         self.lock_depth = lock_depth
         self.refusal: MetadataWriteFailed | None = None
 
+    REFUSAL_REASON = 'store refused the write'
+
+    @classmethod
+    def refusing(cls, task_id: str) -> FakeMetadataBackend:
+        """A backend whose every write the store refuses with ``REFUSAL_REASON``."""
+        backend = cls()
+        backend.refusal = MetadataWriteFailed.refused(
+            task_id, {'error': cls.REFUSAL_REASON, 'error_type': 'LockCharterViolation'},
+        )
+        return backend
+
     async def update_task(
         self,
         task_id: str,
@@ -445,6 +456,19 @@ class FakeMetadataBackend:
 
     async def get_task(self, task_id: str) -> dict:
         return {'id': task_id, 'metadata': dict(self.blob)}
+
+
+def assert_escalated_naming_the_lost_counter(
+    mark_blocked: AsyncMock, backend: FakeMetadataBackend, counter: str,
+) -> None:
+    """A refused counter write blocked the task to a human, naming *counter* and the refusal."""
+    assert backend.update_task_calls, 'the counter write must have been attempted'
+    assert backend.blob == {}
+    mark_blocked.assert_awaited_once()
+    args, kwargs = mark_blocked.await_args
+    assert kwargs.get('escalate_to_human') is True
+    assert counter in args[0]
+    assert FakeMetadataBackend.REFUSAL_REASON in args[0]
 
 
 def wire_metadata_backend(

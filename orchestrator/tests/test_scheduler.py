@@ -16,6 +16,7 @@ from _paging_statuses_session import PagingStatusesSession, numbered_statuses
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from _tool_reply_fixtures import json_text_result, structured_result
 from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
 from shared.mcp_envelope import EnvelopeShape, resolver_failed
@@ -1786,9 +1787,7 @@ class _UpdateTaskSession:
 
 
 def _wire(payload: dict, *, structured: bool = True) -> dict:
-    result: dict = {'content': [{'type': 'text', 'text': json.dumps(payload)}]}
-    if structured:
-        result['structuredContent'] = payload
+    result = structured_result(payload) if structured else json_text_result(payload)
     return {'jsonrpc': '2.0', 'id': 1, 'result': result}
 
 
