@@ -14,7 +14,6 @@ import json
 import uuid
 from collections import Counter
 
-from fused_memory.middleware.recall_annotation import Reading
 from fused_memory.models.memory import MemoryCategory, MemoryResult, SourceStore
 from fused_memory.services.read_telemetry import (
     SEARCH_TELEMETRY_MAX_QUERY_CHARS,
@@ -28,6 +27,7 @@ from fused_memory.services.read_telemetry import (
     summarize_task_search,
     task_search_params,
 )
+from fused_memory.utils.relation_reading import Reading
 
 
 def _make_result(
