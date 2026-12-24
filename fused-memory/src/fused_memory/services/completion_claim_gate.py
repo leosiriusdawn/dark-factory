@@ -71,7 +71,7 @@ from typing import Any, Literal
 from shared.project_id import fold_project_token
 
 from fused_memory.escalators.folded_escalation import file_folded_escalation
-from fused_memory.reconciliation.recon_prose_grammar import (
+from fused_memory.recon_state.recon_prose_grammar import (
     FUTURE_ASPIRATIONAL_RE,
     NEGATED_TERMINAL_RE,
     TASK_REF_RE,

@@ -38,12 +38,12 @@ from fused_memory.models.reconciliation import (
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.journal import ReconciliationJournal
-from fused_memory.reconciliation.cancel_backstop import CancelBackstop
-from fused_memory.reconciliation.recon_prose_grammar import (
+from fused_memory.recon_state.recon_prose_grammar import (
     extract_batch_plan_task_ids,
     is_batch_plan_framing,
     is_proposed_resolution_framing,
 )
+from fused_memory.reconciliation.cancel_backstop import CancelBackstop
 from fused_memory.reconciliation.reconciler_escalation import (
     INSTALLED_ESCALATION_QUEUE_FACTORY,
     EscalationQueueFactory,

@@ -186,6 +186,11 @@ from fused_memory.models.enums import (
 )
 from fused_memory.models.scope import resolve_main_checkout, resolve_project_id
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.recon_prose_grammar import (
+    is_batch_plan_framing,
+    is_mixed_temporal_framing,
+    is_proposed_resolution_framing,
+)
 from fused_memory.reconciliation.citation_verifier import (
     find_live_citation_occurrences,
     is_concrete_memory_id,
@@ -206,11 +211,6 @@ from fused_memory.reconciliation.flag_record_contract import (
 from fused_memory.reconciliation.mem0_tombstone import (
     record_mem0_deletion_tombstones,
     victim_from_record,
-)
-from fused_memory.reconciliation.recon_prose_grammar import (
-    is_batch_plan_framing,
-    is_mixed_temporal_framing,
-    is_proposed_resolution_framing,
 )
 from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.server.add_memory_replay import AddMemoryReplay, WriteAttempt, write_key

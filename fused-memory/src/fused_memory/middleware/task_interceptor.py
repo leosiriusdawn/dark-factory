@@ -301,15 +301,15 @@ from fused_memory.recon_state.audit_trail_rotation import (
     task_fingerprint,
 )
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.recon_state.stale_gate_citation_guard import (
+    stale_gate_citation_error,
+)
 from fused_memory.reconciliation.consolidation_gate import (
     GATE_METADATA_KEY,
     declared_gate_topic,
     evaluate_closure,
     handrolled_member_enumeration,
     resolve_unstamped_live_ids,
-)
-from fused_memory.reconciliation.stale_gate_citation_guard import (
-    stale_gate_citation_error,
 )
 from fused_memory.utils.candidate_key import normalize_title
 from fused_memory.utils.data_dir import dark_factory_data_dir

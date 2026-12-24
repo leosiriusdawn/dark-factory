@@ -6,7 +6,7 @@ import logging
 import re
 from typing import Any
 
-from fused_memory.reconciliation.recon_prose_grammar import COUNT_SNAPSHOT_WORD_ALTERNATION
+from fused_memory.recon_state.recon_prose_grammar import COUNT_SNAPSHOT_WORD_ALTERNATION
 
 logger = logging.getLogger(__name__)
 

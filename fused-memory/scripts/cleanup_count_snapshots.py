@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from fused_memory.reconciliation.recon_prose_grammar import COUNT_SNAPSHOT_WORD_ALTERNATION
+from fused_memory.recon_state.recon_prose_grammar import COUNT_SNAPSHOT_WORD_ALTERNATION
 from fused_memory.utils.store_mutation_preflight import assert_store_mutation_allowed
 
 if TYPE_CHECKING:
