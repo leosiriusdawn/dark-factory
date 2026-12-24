@@ -8,6 +8,7 @@ only the per-pass deadline test waits on a real (short) deadline.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import sqlite3
 from datetime import timedelta
@@ -28,6 +29,7 @@ from _triage_observer_fixtures import (
     PARENT_TEXT,
     POLICY,
     CandidateTransport,
+    GatedTransport,
     journal_write_op,
     live_request,
     throttled,
@@ -275,6 +277,39 @@ class TestSharedLane:
             report = await passes.run_tick(rig.clock())
 
             assert ControlFault.AUTH_LOST not in report.faults
+
+    @pytest.mark.asyncio
+    async def test_a_pass_whose_trials_are_all_preempted_keeps_them_pending_and_folds_no_failure(
+        self, tmp_path: Path,
+    ):
+        async with worker_rig(tmp_path) as rig:
+            ops = await rig.linked('lane-p1', 'lane-p2')
+            transport = GatedTransport()
+            lane = _lane(rig, transport)
+            passes = _passes(rig, transport, lane=lane)
+            tick = asyncio.create_task(passes.run_tick(rig.clock()))
+            await transport.entered('lane-p1')
+            await transport.entered('lane-p2')
+
+            live = [
+                asyncio.create_task(lane.decide_live(live_request(f'lane-l{n}'), budget_seconds=15.0))
+                for n in (1, 2)
+            ]
+            transport.release('lane-l1', 'lane-l2')
+            for decision in live:
+                assert isinstance(await decision, CandidateDecision)
+            report = await tick
+
+            assert report.beat_detail['preempted'] == 2
+            assert report.beat_detail['scored'] == {}
+            assert transport.cancelled == {'lane-p1', 'lane-p2'}
+            for name, op in ops.items():
+                assert await _pending(rig.store, op), name
+                assert await _verdict(rig.store, op) is None, name
+            assert report.faults == frozenset()
+            assert report.beat_detail['candidate'] == {'mode': 'score', 'failures': 0, 'reopen_at': None}
+            transport.release('lane-p1', 'lane-p2')
+            assert (await passes.run_tick(rig.clock())).shed is False
 
 
 #: A pending queue of two, handed to the store and the worker alike.
