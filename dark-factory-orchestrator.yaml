@@ -2017,6 +2017,7 @@ git:
       cwd: "."
       fix_task_priority: "high"
       confirm_appends_ids: true
+    # names_tests: false keeps a command naming no failing test out of the flake ledger (config.py::LaneCommand.names_tests; task 14537, Leo's ruling of 2026-12-18, option A).
     # Stage 1's observed pass (plans/verify-result-cache-prd-a7-per-test.md A7.2, A7.21,
     # task 13326): every module's test suite run with the observer on. The command itself
     # starts a pass at most once every 24 hours and otherwise exits at once. It reports to
@@ -2026,6 +2027,7 @@ git:
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "high"
+      names_tests: false
     # Stage 1's report (plans/verify-result-cache-prd-a7-per-test.md A7.4, A7.21, task 13335):
     # the defect tables, key figures and observing cost read from the observation store,
     # run after the observed pass so a lane pass that observed also reports on it. It runs
@@ -2036,6 +2038,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache report --config dark-factory-orchestrator.yaml --file-every-hours 24'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
     # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
     # command, writing each green module's recordings to the main checkout's registry.
     # SWITCHED OFF 2026-12-07 by Leo's ruling (task 13119): the recorder records one
@@ -2047,6 +2050,7 @@ git:
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache record-run --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
       enabled: false
     # The test-environment census (plans/verify-result-cache-prd-a7-per-test.md A7.7):
     # which tests fail only with both test-environment switches on. It exits 0 unless it
@@ -2058,6 +2062,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
     # The weekly cost-class cadence (task 13851; Leo's ruling of 2026-12-13 on gate 8399:
     # report only, no landing refused). It measures at most once a week (--every-days 7)
     # and otherwise exits at once, unless growth from an earlier run is not yet settled,
@@ -2071,6 +2076,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/cost_class_cadence.py --every-days 7 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "low"
+      names_tests: false
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot

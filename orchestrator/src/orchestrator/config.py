@@ -2547,6 +2547,39 @@ class LaneCommand(BaseModel):
             '``reload_config``.'
         ),
     )
+    names_tests: bool = Field(
+        default=True,
+        description=(
+            'False declares that a red run of this command never names a '
+            'failing test to the lane: its exit status reports the command\'s '
+            'own health, whether or not it runs tests inside (a report, a '
+            'census, an observer pass). Such a red is still held and filed as '
+            "a lane fix task under the command's pseudo-test "
+            '(``offline_lane_episode_state.py::unconfirmable_node``), but its '
+            'passes write no flake-ledger row and offer no flake debt, so they '
+            'never count toward the gate-blind rate '
+            '(``flake_report.py::compute_gate_blind``). A detection that names '
+            'failing tests anyway is confirmed and tracked per test as usual, '
+            'still writes no row, and is logged as a contradiction '
+            '(``offline_lane_episodes.py::_warn_of_named_tests``). Declared, never '
+            'inferred from ``command``; it contradicts '
+            '``confirm_appends_ids: true``, checked at load. Read through '
+            '``offline_lane_episode_state.py::PassObservation.names_tests``. '
+            'Green tier: part of the ``git.offline_lane_commands`` leaf, '
+            'hot-reloaded by ``reload_config``.'
+        ),
+    )
+
+    @model_validator(mode='after')
+    def _naming_no_test_appends_no_ids(self) -> 'LaneCommand':
+        if not self.names_tests and self.confirm_appends_ids:
+            raise ValueError(
+                f'LaneCommand {self.name!r} sets names_tests={self.names_tests} '
+                f'and confirm_appends_ids={self.confirm_appends_ids}: a command '
+                'that names no test has no failing test ids for its confirm to '
+                'append'
+            )
+        return self
 
     @field_validator('name', mode='after')
     @classmethod
@@ -2874,7 +2907,10 @@ class GitConfig(BaseModel):
             '``DF_VERIFY_ROLE=offline``, off the merge hot path, always from '
             'head — that reuses the existing red path (confirm → per-test '
             'episodes → fix task filed on persistence); a declared '
-            '``outage_probe`` can turn a red into an escalated outage. Generic commands run IN ADDITION to whichever '
+            '``outage_probe`` can turn a red into an escalated outage, and an '
+            "entry's ``names_tests: false`` keeps a command that names no test "
+            '(a report or census) out of the flake ledger (see '
+            '``LaneCommand.names_tests``). Generic commands run IN ADDITION to whichever '
             'legacy seams (numeric / infra) are enabled. Entry names must be '
             'unique, disabled entries included: each keys its own episodes, '
             'run records and escalations; checked at load. Defaults to [] '

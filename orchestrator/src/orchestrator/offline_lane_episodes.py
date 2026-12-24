@@ -519,6 +519,22 @@ def _release_reason(answer: ProbeResult | None) -> str:
     return _NO_PROBE_DECLARED if answer is None else _RELEASED_BECAUSE[ProbeKind(answer.result)]
 
 
+def _warn_of_named_tests(observation: PassObservation) -> None:
+    """Warn when a command declaring ``names_tests: false`` had its detection name failing tests anyway.
+
+    The lane then confirms and tracks those tests as it would any command's, while the ledger
+    gate keeps every row and debt for them: the declaration no longer matches the command.
+    """
+    named = () if observation.detect is None else tuple(failure.node for failure in observation.detect.failures)
+    if named:
+        logger.warning(
+            'offline-lane: %s declares names_tests: false, yet its detection at %s named %d failing test(s): %s; '
+            'the lane tracks them as tests while the flake ledger records none of them '
+            '(config.py::LaneCommand.names_tests)',
+            observation.command, observation.head[:12], len(named), ', '.join(named),
+        )
+
+
 def _no_effect(escalations_raised: tuple[str, ...]) -> PassEffect:
     return PassEffect(
         tests_counted=(), episodes_started=(), episodes_extended=(), episodes_ended=(),
@@ -597,10 +613,15 @@ class LaneEngine:
     ) -> tuple[tuple[OfferedDebt, ...], tuple[str, ...], tuple[str, ...]]:
         """D6: what this pass tells the flake ledger, written before the episodes' new state and any filing.
 
-        A red pass's call comes first, so its rows land before any recovery's item.  Returns
-        the debts offered, the tests left undecided by an unreadable covering status, and
-        the tests whose failures starvation of the lane explains.
+        A red pass's call comes first, so its rows land before any recovery's item.  A pass
+        of a command that names no tests tells the ledger nothing, neither rows nor debts,
+        and warns when its detection named failing tests regardless.
+        Returns the debts offered, the tests left undecided by an unreadable covering
+        status, and the tests whose failures starvation of the lane explains.
         """
+        if not observation.names_tests:
+            _warn_of_named_tests(observation)
+            return (), (), ()
         offered: tuple[OfferedDebt, ...] = ()
         undecided: tuple[str, ...] = ()
         starved: tuple[str, ...] = ()

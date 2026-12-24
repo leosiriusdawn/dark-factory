@@ -3724,6 +3724,37 @@ class TestLaneCommandConfirmAppendsIds:
         assert command.confirm_appends_ids is True
 
 
+class TestLaneCommandNamesTests:
+    """``LaneCommand.names_tests`` declares whether a red run names its failing tests (task 14537)."""
+
+    def test_a_command_names_its_tests_by_default(self):
+        assert LaneCommand(name='x', command='true').names_tests is True
+
+    def test_the_declaration_survives_a_yaml_shaped_load(self):
+        config = OrchestratorConfig.model_validate({
+            'git': {'offline_lane_commands': [{
+                'name': 'verify-cache-report',
+                'command': 'report --config c.yaml',
+                'names_tests': False,
+            }]},
+        })
+
+        (command,) = config.git.offline_lane_commands
+        assert command.names_tests is False
+
+    def test_naming_no_test_contradicts_a_confirm_that_appends_ids(self):
+        with pytest.raises(ValidationError) as excinfo:
+            LaneCommand(
+                name='verify-cache-audit', command='audit-run', names_tests=False, confirm_appends_ids=True,
+            )
+
+        (error,) = excinfo.value.errors()
+        message = error['msg']
+        assert "'verify-cache-audit'" in message
+        assert 'names_tests=False' in message
+        assert 'confirm_appends_ids=True' in message
+
+
 class TestLaneCommandValidation:
     """``LaneCommand`` names key run records and escalations; its cwd stays in the worktree."""
 

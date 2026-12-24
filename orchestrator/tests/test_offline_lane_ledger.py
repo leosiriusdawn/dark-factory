@@ -269,6 +269,29 @@ class TestNothingToRecord:
         assert _suppressions(observation) == ()
 
 
+@pytest.mark.parametrize(
+    ('observation', 'command'),
+    [
+        (_red(reproduced=(A,), cleared=(B,), inconclusive=(C,)), COMMAND),
+        (
+            _observation(
+                outcome=Unconfirmable(UnconfirmableReason.CONFIRM_EXITED_NONZERO_NAMING_NO_TEST, '2'),
+                detect=_run('detect', HEAD1, _observation().started_at, failing=(A,)),
+            ),
+            COMMAND,
+        ),
+        (_numeric(Confirmed(ConfirmMode.LEG_NATIVE, (), (), ())), LEGACY_NUMERIC_COMMAND),
+        (_numeric(Unconfirmable(UnconfirmableReason.NUMERIC_EXIT, '64')), LEGACY_NUMERIC_COMMAND),
+    ],
+    ids=['confirmed-red', 'unconfirmable', 'numeric-unnamed-clear', 'numeric-exit'],
+)
+def test_every_suppression_names_its_command(observation: PassObservation, command: str) -> None:
+    suppressions = _suppressions(observation)
+
+    assert suppressions
+    assert [s.command for s in suppressions] == [command] * len(suppressions)
+
+
 def _green(head: str = HEAD1, *, at=T0 + SPACED, pass_id: str = 'p1') -> PassObservation:
     return _observation(outcome=None, head=head, at=at, pass_id=pass_id, detect=_run('detect', head, at))
 
