@@ -103,6 +103,62 @@ class ByCheckRunner:
         return failed_run(failing, passing)
 
 
+class ByShaRunner:
+    """A ControlRunner whose answer depends on the commit it runs.
+
+    Each mapping is keyed by sha and holds module-relative test ids: *red_at* fail twice, *flaky_at* fail then
+    pass, *absent_at* are not in the tree; every other check passes. A sha in *problem_at* has that problem and
+    one in *raise_at* raises it. :attr:`calls` records ``(sha, checks, budget_secs)``.
+    """
+
+    def __init__(
+        self,
+        red_at: Mapping[str, Collection[str]] | None = None,
+        *,
+        problem_at: Mapping[str, TreeProblem] | None = None,
+        flaky_at: Mapping[str, Collection[str]] | None = None,
+        absent_at: Mapping[str, Collection[str]] | None = None,
+        raise_at: Mapping[str, BaseException] | None = None,
+    ) -> None:
+        self.red_at = dict(red_at or {})
+        self.problem_at = dict(problem_at or {})
+        self.flaky_at = dict(flaky_at or {})
+        self.absent_at = dict(absent_at or {})
+        self.raise_at = dict(raise_at or {})
+        self.calls: list[tuple[str, tuple[FileCheck, ...], float]] = []
+
+    @property
+    def shas(self) -> list[str]:
+        return [sha for sha, _, _ in self.calls]
+
+    def _statuses(self, sha: str, check: FileCheck) -> tuple[CheckStatus, CheckStatus | None]:
+        if check.test_id in self.red_at.get(sha, ()):
+            return CheckStatus.FAIL, CheckStatus.FAIL
+        if check.test_id in self.flaky_at.get(sha, ()):
+            return CheckStatus.FAIL, CheckStatus.PASS
+        if check.test_id in self.absent_at.get(sha, ()):
+            return CheckStatus.ABSENT, None
+        return CheckStatus.PASS, None
+
+    async def __call__(
+        self, git_ops: Any, config: Any, module_configs: Any, sha: str, checks: Any, *, budget_secs: float,
+    ) -> TreeRun:
+        listed = tuple(checks)
+        self.calls.append((sha, listed, budget_secs))
+        if sha in self.raise_at:
+            raise self.raise_at[sha]
+        if sha in self.problem_at:
+            return TreeRun(tree='root', statuses={}, confirm={}, failure=None, secs=9.0, problem=self.problem_at[sha])
+        statuses: dict[Check, CheckStatus] = {}
+        confirm: dict[Check, CheckStatus] = {}
+        for check in listed:
+            first, second = self._statuses(sha, check)
+            statuses[check.run_check] = first
+            if second is not None:
+                confirm[check.run_check] = second
+        return TreeRun(tree='root', statuses=statuses, confirm=confirm, failure=None, secs=1.0, problem=None)
+
+
 class FakeFiler:
     """Records each MainBreak; files task ``'1001'``, ``'1002'``, … in order."""
 
