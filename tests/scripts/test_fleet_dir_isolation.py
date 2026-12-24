@@ -17,7 +17,7 @@ that worst case a no-op against a unit that does not exist.
 
 DEFECT B — ``ORCH_FLEET_DIR`` was unset for the whole suite, so
 ``scripts/restart-all-orchestrators.sh``'s ``FLEET_DIR`` default and
-``drain_check.resolve_fleet_dir()``
+``drain_check``'s ``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``
 both fell through to their machine-global default,
 ``/home/leo/src/dark-factory/data/fleet``.  That directory is a CROSS-PROJECT
 rendezvous dir — measured 2026-08-07 and re-measured 2026-08-09 holding live
@@ -253,7 +253,7 @@ def test_df_pytest_isolation_imports_only_stdlib_pytest_and_shared_leaves() -> N
     BEHAVIOURAL, not textual.  This deliberately imports the module in a clean
     interpreter and inspects ``sys.modules`` rather than scanning the source
     for forbidden substrings.  The substring form was tried and removed: it let
-    ``from orchestrator.fleet_heartbeat import resolve_fleet_dir`` — the single
+    ``from orchestrator.fleet_heartbeat import write_heartbeat`` — the single
     most likely real regression, and the exact line the comments here forbid —
     through untouched, while false-positiving on PROSE (the comment at the
     FLEET_DIR literal reads "not an import of drain_check…" and passed only by
@@ -330,7 +330,8 @@ def test_fleet_dir_is_redirected_away_from_the_live_checkout(
 
     THE CONSEQUENCE of it being unset, which is what this pins and why the
     assertion messages say it out loud: ``restart-all-orchestrators.sh``'s
-    ``FLEET_DIR`` default and ``drain_check.resolve_fleet_dir()``
+    ``FLEET_DIR`` default and ``drain_check``'s
+    ``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``
     both resolve their fleet dir from ``${ORCH_FLEET_DIR:-…}``,
     so an unset (or EMPTY — ``${VAR:-…}`` treats those identically) value falls
     through to the machine-global ``/home/leo/src/dark-factory/data/fleet``.  A
