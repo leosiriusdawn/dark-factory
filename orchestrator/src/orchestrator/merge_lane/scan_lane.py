@@ -55,10 +55,10 @@ from orchestrator.merge_lane.culprit_scan import (
     scan_input,
 )
 from orchestrator.merge_lane.ports import ClockPort, EscalationPort
+from orchestrator.merge_lane.root_control import result_red_test_modules
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import EscalationRecord, MergeRequest
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_evidence import Leg, module_leg_of, red_module_legs
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -182,13 +182,6 @@ class CulpritScanRunner:
         await self.git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN)
 
 
-def _red_test_modules(result: VerifyResult | None) -> frozenset[str]:
-    """The modules whose test unit ran red in *result*."""
-    units = () if result is None or result.units is None else result.units
-    legs = filter(None, map(module_leg_of, red_module_legs(units)))
-    return frozenset(module for module, leg in legs if leg is Leg.TEST)
-
-
 def scan_candidate(verdict: EntryVerdict, observation_id: str) -> ScanInput | None:
     """The scan of *verdict*'s red under *observation_id*, or None when it cannot be scanned."""
     facts = verdict.facts
@@ -198,7 +191,7 @@ def scan_candidate(verdict: EntryVerdict, observation_id: str) -> ScanInput | No
         return None
     try:
         return scan_input(
-            observation_id, verdict.tree, facts.failing, red_test_modules=_red_test_modules(verdict.result),
+            observation_id, verdict.tree, facts.failing, red_test_modules=result_red_test_modules(verdict.result),
         )
     except ScanInputViolation:
         return None

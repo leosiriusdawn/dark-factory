@@ -937,7 +937,57 @@ def test_memory_returns_memory_status(client):
     stats = ms['queue']['stats']
     assert stats['state'] == 'fresh'
     assert stats['value']['pending'] == 2
+    # The route builds both store totals from get_status: offline, so holes
+    # carrying its error, never the zeros the old offline branch fabricated.
+    for total in (ms['graphiti']['node_count'], ms['mem0']['memory_count']):
+        assert total['state'] == 'unknown'
+        assert total['reason'] == 'no fused-memory'
     assert 'served_at' in body
+
+
+def test_memory_serves_each_store_total_from_its_own_count(client):
+    """The route totals graphiti_nodes under graphiti and mem0_memories under mem0.
+
+    The two per-store sums differ, so a route that swapped the two counts
+    serves the wrong number under each key.
+    """
+    with patch(
+        'dashboard.data.memory.get_memory_status',
+        new=AsyncMock(return_value={
+            'graphiti': {'connected': True},
+            'mem0': {'connected': True},
+            'projects': {'a': {'graphiti_nodes': 11, 'mem0_memories': 5}},
+        }),
+    ), patch(
+        'dashboard.data.memory.get_queue_stats',
+        new=AsyncMock(return_value={'offline': True, 'error': 'no queue'}),
+    ):
+        resp = client.get('/api/v2/dashboard/memory')
+    assert resp.status_code == 200
+    ms = resp.json()['MEMORY_STATUS']
+    graphiti, mem0 = ms['graphiti']['node_count'], ms['mem0']['memory_count']
+    assert (graphiti['state'], graphiti['value']) == ('fresh', 11)
+    assert (mem0['state'], mem0['value']) == ('fresh', 5)
+
+
+def test_memory_serves_a_store_block_it_cannot_read_as_one_hole(client):
+    """get_status serving a non-object store block costs that store's total, not the route."""
+    with patch(
+        'dashboard.data.memory.get_memory_status',
+        new=AsyncMock(return_value={
+            'graphiti': 'falkordb down',
+            'mem0': {'connected': True},
+            'projects': {'a': {'graphiti_nodes': 0, 'mem0_memories': 5}},
+        }),
+    ), patch(
+        'dashboard.data.memory.get_queue_stats',
+        new=AsyncMock(return_value={'offline': True, 'error': 'no queue'}),
+    ):
+        resp = client.get('/api/v2/dashboard/memory')
+    assert resp.status_code == 200
+    ms = resp.json()['MEMORY_STATUS']
+    assert ms['graphiti']['node_count']['state'] == 'unknown'
+    assert (ms['mem0']['memory_count']['state'], ms['mem0']['memory_count']['value']) == ('fresh', 5)
 
 
 def test_recon_returns_recon_state_and_agents(client):
@@ -1805,6 +1855,7 @@ def _proj_raw(*roots: str) -> dict:
     from datetime import UTC
 
     from shared.chain_telemetry import ChainTelemetry
+    from shared.runs_read.merge_lane import MergeVerifyActivity
 
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.merge_queue import MergeAttempts
@@ -1825,6 +1876,7 @@ def _proj_raw(*roots: str) -> dict:
             'recent': [],
             'recent_total': Datum(0, read_at, DatumState.FRESH, None, 30),
             'chains': Datum(ChainTelemetry(), read_at, DatumState.FRESH, None, 30),
+            'verifies': Datum(MergeVerifyActivity(), read_at, DatumState.FRESH, None, 30),
             'train_events': [],
             'runs_db_present': True,
         }

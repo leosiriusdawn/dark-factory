@@ -241,10 +241,11 @@ class TestGrantedToolActuallyExists:
         an allowlist entry for a non-existent tool is a silent dead grant.
         """
         from orchestrator.mcp import plan_tools
+        from orchestrator.mcp.markup_sink import MarkupChannels
 
         artifacts = TaskArtifacts(tmp_path)
         artifacts.init('42', 'X', 'desc', base_commit='base')
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
 
         tool = await server.get_tool('mark_step_committed')
 

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 from _defect_ruling_fixtures import contract_ruling, parse_ref_message
+from _markup_sink_rig import channels_rooted_at
 from _review_issue_fixtures import contract_issue, contract_issue_without
 from fastmcp import Client, FastMCP
 from shared.defects import IssueKind, RulingSubject
@@ -17,6 +18,7 @@ from shared.mcp_markup_middleware import OUTCOMES as MARKUP_OUTCOMES
 from orchestrator.agents.roles import ALL_REVIEWERS
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import markup_journal, verdict_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.verdict_tools import (
     _SINGLETON_ROLE_TOOLS,
     IssueIntakeOutcome,
@@ -334,12 +336,12 @@ class TestCreateServer:
     async def test_registers_exactly_one_tool_for_role(
         self, artifacts, role, expected_tool
     ):
-        server = create_server(artifacts, role)
+        server = create_server(artifacts, role, channels=MarkupChannels.production())
         tools = await server.list_tools()
         assert sorted(tool.name for tool in tools) == [expected_tool]
 
     async def test_merger_tool_run_writes_envelope_via_wrapper(self, artifacts):
-        server = create_server(artifacts, 'merger')
+        server = create_server(artifacts, 'merger', channels=MarkupChannels.production())
         tool = await server.get_tool('submit_merge_disposition')
         assert tool is not None
 
@@ -351,7 +353,7 @@ class TestCreateServer:
         assert envelope['verdict'] == {'blocked': True, 'reason': 'x'}
 
     async def test_reviewer_tool_run_writes_note_dispositions(self, artifacts):
-        server = create_server(artifacts, 'test_analyst')
+        server = create_server(artifacts, 'test_analyst', channels=MarkupChannels.production())
         tool = await server.get_tool('submit_review_verdict')
         assert tool is not None
 
@@ -368,7 +370,7 @@ class TestCreateServer:
         assert envelope['verdict']['note_dispositions'] == [_NO_ACTION_NOTE]
 
     async def test_reviewer_tool_note_dispositions_is_optional(self, artifacts):
-        server = create_server(artifacts, 'test_analyst')
+        server = create_server(artifacts, 'test_analyst', channels=MarkupChannels.production())
         tool = await server.get_tool('submit_review_verdict')
         assert tool is not None
 
@@ -377,7 +379,7 @@ class TestCreateServer:
 
 
     async def test_reviewer_tool_run_writes_defect_rulings(self, artifacts):
-        server = create_server(artifacts, 'test_analyst')
+        server = create_server(artifacts, 'test_analyst', channels=MarkupChannels.production())
         tool = await server.get_tool('submit_review_verdict')
         assert tool is not None
 
@@ -394,7 +396,7 @@ class TestCreateServer:
         assert envelope['verdict']['defect_rulings'] == [contract_ruling()]
 
     async def test_reviewer_tool_defect_rulings_is_optional(self, artifacts):
-        server = create_server(artifacts, 'test_analyst')
+        server = create_server(artifacts, 'test_analyst', channels=MarkupChannels.production())
         tool = await server.get_tool('submit_review_verdict')
         assert tool is not None
 
@@ -415,9 +417,7 @@ def _review_server(artifacts: TaskArtifacts, journal_root: Path | None = None) -
         'task_id': 'test-1', 'title': 'T', 'analysis': 'A',
         'prerequisites': [], 'steps': [],
     })
-    return create_server(
-        artifacts, 'test_analyst', resolve_project_root=lambda _wt: journal_root,
-    )
+    return create_server(artifacts, 'test_analyst', channels=channels_rooted_at(journal_root))
 
 
 def _review_arguments(issues: list[Any], **overrides: Any) -> dict[str, Any]:
@@ -785,7 +785,8 @@ class TestArtifactsFromArgsTaskRoot:
         arts, role, _ = _artifacts_from_args(_dual_root_argv(tmp_path, task, 'merger'))
         assert arts.task_root == task.resolve()
 
-        tool = await create_server(arts, role).get_tool('submit_merge_disposition')
+        server = create_server(arts, role, channels=MarkupChannels.production())
+        tool = await server.get_tool('submit_merge_disposition')
         assert tool is not None
         await tool.run({'blocked': False, 'reason': ''})
 

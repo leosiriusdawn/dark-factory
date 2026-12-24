@@ -9,10 +9,10 @@ holding it used to cascade-close the record with its children undecided.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Unpack
 
 import pytest
+from _close_refusal_http import served_queue
 from _escalation_http import WATCHER_CAPABILITY, CapabilityKwargs, escalation_http_call
 from _escalation_seed import seed_cancel_children_residue, seed_escalation
 
@@ -29,10 +29,7 @@ _PARENT = '91001'
 _CANCELLED = f'get_task {_PARENT}: status=cancelled'
 
 
-@pytest.fixture
-def served(tmp_path: Path, serve_escalation_mcp) -> tuple[str, EscalationQueue]:
-    base_url, _port, queue = serve_escalation_mcp(tmp_path / 'escalations')
-    return base_url, queue
+served = pytest.fixture(served_queue)
 
 
 async def _promote_alone(base_url: str, member: Escalation) -> str:

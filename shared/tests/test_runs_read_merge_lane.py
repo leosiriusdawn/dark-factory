@@ -21,9 +21,14 @@ from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.merge_lane import (
     TRAIN_LIFECYCLE,
     MergeAttemptRow,
+    MergeVerifyActivity,
+    MergeVerifyRow,
     TrainThroughputCounts,
+    VerdictVoidRow,
+    VerifyCancelRow,
     chain_telemetry_in_window,
     merge_attempts_in_window,
+    merge_verify_activity_in_window,
     train_lifecycle_events,
     train_throughput_counts,
 )
@@ -347,7 +352,187 @@ def test_chain_telemetry_names_a_row_whose_data_is_not_a_json_object(tmp_path, p
     lambda since: train_lifecycle_events(since=since),
     lambda since: train_throughput_counts(since=since),
     lambda since: chain_telemetry_in_window(since=since),
+    lambda since: merge_verify_activity_in_window(since=since, per_type=5),
 ])
 def test_every_constructor_refuses_a_naive_bound(build):
     with pytest.raises(ValueError):
         build(datetime(2026, 3, 1))
+
+
+# --- merge_verify_activity_in_window ------------------------------------------
+
+_CANCELLED = EventType.merge_verify_cancelled
+_VOIDED = EventType.verdict_voided
+_ALPHA_VERIFY = {
+    "runner": "verify-a", "passed": False, "duration_ms": 600000,
+    "runner_reason": "prefer_remote_free", "base_relation": "stacked",
+    "chain_items": 3, "chain_task_ids": ["30", "10", "20"],
+}
+_PRE_ALPHA_VERIFY = {"runner": "local", "passed": True, "duration_ms": 900000}
+_WELL_FORMED = {_VERIFY: _ALPHA_VERIFY, _CANCELLED: {"cause": "cascade"}, _VOIDED: {}}
+
+
+def _activity(tmp_path: Path, events, *, per_type: int = 5) -> MergeVerifyActivity:
+    return _read(_db(tmp_path, events), merge_verify_activity_in_window(
+        since=_SINCE, per_type=per_type,
+    ))
+
+
+def _one_verify(tmp_path: Path, data) -> MergeVerifyRow:
+    activity = _activity(tmp_path, [
+        {"event_type": _VERIFY, "timestamp": _at(0), "task_id": "7", "data": data},
+    ])
+    (row,) = activity.verifies
+    return row
+
+
+def test_an_alpha_merge_verify_row_is_typed(tmp_path):
+    row = _one_verify(tmp_path, _ALPHA_VERIFY)
+
+    assert isinstance(row, MergeVerifyRow)
+    assert (row.task_id, row.runner, row.passed, row.duration_ms) == ("7", "verify-a", False, 600000)
+    assert (row.runner_reason, row.base_relation) == ("prefer_remote_free", "stacked")
+    assert row.chain_items == 3
+    assert row.chain_task_ids == ("30", "10", "20")
+    assert row.deep is True
+    assert row.timestamp == _SINCE and row.timestamp.tzinfo is not None
+
+
+def test_a_pre_alpha_merge_verify_row_reads_its_absent_keys_as_none(tmp_path):
+    row = _one_verify(tmp_path, _PRE_ALPHA_VERIFY)
+
+    assert (row.runner, row.passed, row.duration_ms) == ("local", True, 900000)
+    assert (row.runner_reason, row.base_relation, row.chain_items) == (None, None, None)
+    assert (row.chain_task_ids, row.chain_id) == (None, None)
+    assert row.deep is False
+
+
+@pytest.mark.parametrize("chain_items", ["3", True, 0], ids=["str", "bool", "zero"])
+def test_chain_items_follows_the_chain_telemetry_trust_guard(tmp_path, chain_items):
+    row = _one_verify(tmp_path, {**_PRE_ALPHA_VERIFY, "chain_items": chain_items})
+
+    assert row.chain_items is None
+    assert row.deep is False
+
+
+def test_chain_id_is_read_when_present(tmp_path):
+    assert _one_verify(tmp_path, {**_ALPHA_VERIFY, "chain_id": "chain-9"}).chain_id == "chain-9"
+    assert _one_verify(tmp_path / "absent", _ALPHA_VERIFY).chain_id is None
+
+
+def test_a_merge_verify_cancelled_row_is_typed(tmp_path):
+    activity = _activity(tmp_path, [
+        {"event_type": _CANCELLED, "timestamp": _at(0), "task_id": "8", "data": {
+            "cause": "cascade", "elapsed_ms": 120000, "fraction": 0.2,
+            "host": "verify-a", "batch_size": 2,
+        }},
+        {"event_type": _CANCELLED, "timestamp": _at(1), "task_id": "9", "data": {
+            "cause": "shutdown", "elapsed_ms": None, "fraction": None,
+            "host": None, "batch_size": None,
+        }},
+        {"event_type": _CANCELLED, "timestamp": _at(2), "task_id": "9", "data": {
+            "cause": "abandoned", "elapsed_ms": 5, "fraction": 1, "host": "h",
+        }},
+    ])
+
+    integral, empty, full = activity.cancels
+    assert isinstance(full, VerifyCancelRow)
+    assert (full.task_id, full.cause, full.elapsed_ms, full.fraction, full.host) == (
+        "8", "cascade", 120000, 0.2, "verify-a",
+    )
+    assert (empty.cause, empty.elapsed_ms, empty.fraction, empty.host) == ("shutdown", None, None, None)
+    assert integral.fraction == 1.0 and type(integral.fraction) is float
+
+
+def test_a_verdict_voided_row_is_typed(tmp_path):
+    activity = _activity(tmp_path, [
+        {"event_type": _VOIDED, "timestamp": _at(0), "task_id": "5", "data": {
+            "dead_link": "a" * 40, "reason": "chain_dead", "point": "dispatch",
+            "item_commit": "b" * 40, "killer": {"site": "head_failed", "task_id": "4"},
+            "verify_elapsed_ms": 4000, "chain_id": "chain-1",
+        }},
+        {"event_type": _VOIDED, "timestamp": _at(1), "task_id": "6", "data": {
+            "dead_link": "a" * 40, "reason": "chain_dead", "point": "adoption",
+            "item_commit": "c" * 40, "killer": None,
+        }},
+        {"event_type": _VOIDED, "timestamp": _at(2), "task_id": "6", "data": {
+            "dead_link": "a" * 40,
+        }},
+    ])
+
+    pre_alpha, no_killer, full = activity.voids
+    assert isinstance(full, VerdictVoidRow)
+    assert (full.task_id, full.item_commit, full.killer_site) == ("5", "b" * 40, "head_failed")
+    assert (full.verify_elapsed_ms, full.chain_id) == (4000, "chain-1")
+    assert (no_killer.item_commit, no_killer.killer_site) == ("c" * 40, None)
+    assert (no_killer.verify_elapsed_ms, no_killer.chain_id) == (None, None)
+    assert (pre_alpha.item_commit, pre_alpha.killer_site) == (None, None)
+
+
+def test_per_type_caps_each_tuple_newest_first_and_totals_count_the_window(tmp_path):
+    events = [
+        {"event_type": _VERIFY, "timestamp": _at(i), "task_id": str(i), "data": _PRE_ALPHA_VERIFY}
+        for i in range(4)
+    ] + [
+        {"event_type": _CANCELLED, "timestamp": _at(10 + i), "task_id": str(i),
+         "data": {"cause": "cascade"}}
+        for i in range(3)
+    ] + [
+        {"event_type": _VOIDED, "timestamp": _at(20), "task_id": "1", "data": {}},
+        {"event_type": _VERIFY, "timestamp": _at(-1), "task_id": "old", "data": _PRE_ALPHA_VERIFY},
+    ]
+
+    activity = _activity(tmp_path, events, per_type=2)
+
+    assert [r.task_id for r in activity.verifies] == ["3", "2"]
+    assert [r.task_id for r in activity.cancels] == ["2", "1"]
+    assert [r.task_id for r in activity.voids] == ["1"]
+    assert (activity.verify_total, activity.cancel_total, activity.void_total) == (4, 3, 1)
+
+
+def test_an_empty_activity_is_the_no_data_value(tmp_path):
+    empty = MergeVerifyActivity()
+
+    assert (empty.verifies, empty.cancels, empty.voids) == ((), (), ())
+    assert (empty.verify_total, empty.cancel_total, empty.void_total) == (0, 0, 0)
+    assert _activity(tmp_path, []) == empty
+
+
+@pytest.mark.parametrize(("event_type", "data", "key"), [
+    (_VERIFY, {**_ALPHA_VERIFY, "runner_reason": 7}, "runner_reason"),
+    (_VERIFY, {**_ALPHA_VERIFY, "passed": "yes"}, "passed"),
+    (_VERIFY, {**_ALPHA_VERIFY, "duration_ms": True}, "duration_ms"),
+    (_VERIFY, {**_ALPHA_VERIFY, "chain_task_ids": "30,10"}, "chain_task_ids"),
+    (_VERIFY, {**_ALPHA_VERIFY, "chain_task_ids": ["30", 10]}, "chain_task_ids"),
+    (_VOIDED, {"item_commit": "b" * 40, "killer": "head_failed"}, "killer"),
+    (_CANCELLED, {"elapsed_ms": 5}, "cause"),
+], ids=[
+    "runner_reason-int", "passed-str", "duration-bool", "members-str", "members-int",
+    "killer-str", "cancel-without-cause",
+])
+def test_a_row_the_producer_could_not_have_written_names_the_row_and_key(
+    tmp_path, event_type, data, key,
+):
+    db = _db(tmp_path, [
+        {"event_type": event_type, "timestamp": _at(0), "data": _WELL_FORMED[event_type]},
+        {"event_type": event_type, "timestamp": _at(1), "data": data},
+    ])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, merge_verify_activity_in_window(since=_SINCE, per_type=5))
+
+    assert "events row 2:" in str(excinfo.value)
+    assert key in str(excinfo.value)
+
+
+def test_a_merge_verify_whose_timestamp_carries_no_offset_names_the_row(tmp_path):
+    db = _db(tmp_path, [
+        {"event_type": _VERIFY, "timestamp": _at(0), "data": _ALPHA_VERIFY},
+        {"event_type": _VERIFY, "timestamp": "2026-03-02T12:00:00", "data": _ALPHA_VERIFY},
+    ])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, merge_verify_activity_in_window(since=_SINCE, per_type=5))
+
+    assert "events row 2:" in str(excinfo.value)
+    assert "'2026-03-02T12:00:00'" in str(excinfo.value)

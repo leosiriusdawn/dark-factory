@@ -40,23 +40,33 @@ from _gate_fixtures import (
     is_tag_push,
     tag_refspec,
 )
+from _narrow_remote_host import evidenced_verdict
 from _xdist_crash_fixtures import XDIST_IN_FLIGHT_NODEID, XDIST_SESSION_ABORTED_OUTPUT
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_own_time import run_on_own_time
 
 from orchestrator import verify
 from orchestrator.attempt_summary import AttemptSummary
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import ModuleConfig, OrchestratorConfig, VerifyCacheConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
 from orchestrator.leg_timings import LegCaseTimings
+from orchestrator.narrow_gate_class import GateClassification, MergeGateResolution
+from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.task_verify_spec import TaskVerifySpec, task_spec_from_json, task_spec_to_json
 from orchestrator.verify import (
     SIGNAL_KILL_SUMMARY_MARKER,
     WORKER_DEATH_SUMMARY_MARKER,
     VerifyResult,
 )
+from orchestrator.verify_cache.modes import CacheMode
+from orchestrator.verify_cache.registry import Registry
+from orchestrator.verify_cache.remote_view import RemoteCache, RemoteSettlement
+from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_command_resources import Capture, CommandResources
+from orchestrator.verify_evidence import Leg, module_leg_name
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     REMOTE_VERIFY_PROCESS_PATTERN,
     ConcurrentDispatchError,
@@ -1890,3 +1900,103 @@ class TestTagMirror:
         assert tag_scene.tag_pushes() == [_PLAIN, _PLAIN]
         assert _tag_mirror_events(store) == []
         assert tag_scene.seen == [(0, _git(tag_scene.dispatcher, 'rev-parse', f'{_TAG}^{{commit}}'))]
+
+
+# ---------------------------------------------------------------------------
+# Task 14033: a remote narrow verdict counts only with its per-command evidence
+# ---------------------------------------------------------------------------
+
+
+def _narrow_wire() -> NarrowGateWire:
+    plan = VerifyPlan(runs=(
+        PlannedRun(
+            'm', parse_config_command('pytest m/tests/test_guard.py'), ScopeKind.FILE_SCOPED,
+            'pytest: docs_gate: the 1-module whole-tree guard family', scoped_targets=('m/tests/test_guard.py',),
+        ),
+    ))
+    decision = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), plan, ('docs/x.md',))
+    return NarrowGateWire.of(decision, [ModuleConfig(prefix='m', test_command='pytest')])
+
+
+def _narrow_spec(wire: NarrowGateWire) -> MergeVerifySpec:
+    return dataclasses.replace(_merge_spec(), verify_commands=(), task_files=('docs/x.md',), narrow_gate=wire)
+
+
+@dataclasses.dataclass(frozen=True)
+class _SettleRecordingCache(RemoteCache):
+    """A real RemoteCache that records each settlement it is asked for."""
+
+    settled: list[str | None] = dataclasses.field(default_factory=list)
+    shipped: list[tuple[str, ...]] = dataclasses.field(default_factory=list)
+    never_cache: list[frozenset[str]] = dataclasses.field(default_factory=list)
+
+    async def ship(self, role, unit_ids, *, fits):
+        self.shipped.append(tuple(unit_ids))
+        return await super().ship(role, unit_ids, fits=fits)
+
+    async def settle(self, *args, landing_sha: str | None, never_cache: frozenset[str], **kwargs) -> RemoteSettlement:
+        self.settled.append(landing_sha)
+        self.never_cache.append(never_cache)
+        return await super().settle(*args, landing_sha=landing_sha, never_cache=never_cache, **kwargs)
+
+
+def _settle_recording_cache(tmp_path: Path) -> _SettleRecordingCache:
+    on = VerifyCacheConfig(task_mode=CacheMode.ON, merge_mode=CacheMode.ON)
+    return _SettleRecordingCache(Registry(tmp_path / 'registry.db'), on)
+
+
+class TestANarrowVerdictNeedsItsEvidence:
+    @pytest.mark.asyncio
+    async def test_an_unevidenced_pass_is_no_verdict_naming_the_miss(self):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        with pytest.raises(RunnerUnavailable) as refused:
+            await _remote_runner(transport).run_merge_verify('abc123', _narrow_spec(_narrow_wire()))
+
+        assert refused.value.kind == 'no_verdict'
+        assert 'docs_gate' in str(refused.value) and 'full_gate' in str(refused.value)
+
+    @pytest.mark.asyncio
+    async def test_an_unevidenced_pass_reaches_no_settlement(self, tmp_path: Path):
+        cache = _settle_recording_cache(tmp_path)
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        with pytest.raises(RunnerUnavailable):
+            await _remote_runner(transport).run_merge_verify(
+                'abc123', _narrow_spec(_narrow_wire()), verify_cache=cache,
+            )
+
+        assert cache.settled == []
+
+    @pytest.mark.asyncio
+    async def test_an_evidenced_pass_is_returned_and_settled(self, tmp_path: Path):
+        wire = _narrow_wire()
+        cache = _settle_recording_cache(tmp_path)
+        transport = _FakeTransport(ssh_stdout=result_to_json(evidenced_verdict(wire)))
+
+        result = await _remote_runner(transport).run_merge_verify('abc123', _narrow_spec(wire), verify_cache=cache)
+
+        assert result.passed and result.narrow_gate is MergeGateResolution.DOCS
+        assert cache.settled == ['abc123']
+
+    @pytest.mark.asyncio
+    async def test_a_spec_without_a_narrow_gate_is_unaffected(self):
+        transport = _FakeTransport(ssh_stdout=result_to_json(_green()))
+
+        assert await _remote_runner(transport).run_merge_verify('abc123', _merge_spec()) == _green()
+
+    @pytest.mark.asyncio
+    async def test_the_view_and_the_never_cache_refusal_cover_the_wire_modules(self, tmp_path: Path):
+        # A docs-only spec has no verify_commands of its own: the remote runs the wire's modules.
+        plan = _narrow_wire().plan
+        decision = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), plan, ('docs/x.md',))
+        wire = NarrowGateWire.of(decision, [ModuleConfig(prefix='m', test_command='pytest', verify_cache='never')])
+        cache = _settle_recording_cache(tmp_path)
+        transport = _FakeTransport(ssh_stdout=result_to_json(evidenced_verdict(wire)))
+
+        await _remote_runner(transport).run_merge_verify('abc123', _narrow_spec(wire), verify_cache=cache)
+
+        [shipped] = cache.shipped
+        assert module_leg_name('m', Leg.TEST) in shipped
+        [never] = cache.never_cache
+        assert module_leg_name('m', Leg.TEST) in never

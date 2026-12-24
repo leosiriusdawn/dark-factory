@@ -83,7 +83,7 @@ from shared.status_paging import (
 from shared.task_claimant import has_live_claimant, is_stranded_blocked
 from shared.task_fields import train_id as train_id_of
 from shared.task_metadata import Milestone
-from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_metadata_wire import MetadataMode, coerce_task_metadata
 from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, PRIORITY_TIERS
 from shared.task_read import (
     TaskAbsent,
@@ -1074,6 +1074,15 @@ def _terminal_record_is_immutable(record: dict) -> bool:
     return declared_checks(metadata).is_empty and not awaits_scheduled_restart(metadata)
 
 
+def _revalidation_due(fetched_at: float | None, *, now: float, interval_secs: float) -> bool:
+    """Whether a cached checks-carrying terminal dep record must be re-fetched.
+
+    A record with no fetch stamp is due; one fetched *interval_secs* or more
+    ago is due (``delivered_checks.record_revalidate_interval_secs``, task 6656).
+    """
+    return fetched_at is None or now - fetched_at >= interval_secs
+
+
 class McpSessionLike(Protocol):
     """Structural interface for MCP session objects.
 
@@ -1146,7 +1155,7 @@ class SchedulerFacade(Protocol):
     async def get_status(self, task_id: str, /) -> str | None: ...
     async def get_task(self, task_id: str, /) -> dict | None: ...
     async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = ...,
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
     ) -> bool: ...
     async def amend_task_text(
         self,
@@ -1532,68 +1541,6 @@ def train_order_key(task: Mapping[str, Any]) -> tuple[int, int]:
         return (0, int(order))
     except (TypeError, ValueError):
         return (1, 0)
-
-
-def _reject_contradictory_metadata_mode(
-    metadata_mode: str | None, append: bool
-) -> None:
-    """Raise if a metadata write asks for both 'merge' and additive semantics.
-
-    THE single definition of the contradictory-pair rejection (task 3890),
-    shared by ``Scheduler.update_task`` and by the ``FakeMetadataBackend`` test
-    double in ``orchestrator/tests/_workflow_helpers.py``.  It lives at module
-    scope, and the fake calls THIS function rather than restating the
-    condition, so the double cannot drift back into being more permissive than
-    production: a later narrowing or widening of the rule lands in both callers
-    at once, by construction.  (Test-infrastructure-lies-about-production drift
-    is the exact failure class this guard was added to close, so re-opening it
-    by hand-copying the condition would be self-defeating.)
-
-    The check has to live client-side, not be delegated downwards: because
-    ``append`` is deliberately never forwarded on the wire by
-    ``Scheduler.update_task`` (``append=False`` would resolve to a destructive
-    REPLACE on the backend), the pair can never reach the backend's
-    ``sqlite_task_backend.py::_resolve_metadata_mode``, so without this every
-    orchestrator caller would be permanently exempt from any backend-side
-    rejection of it.  Task 3581 is the sibling backend fix for the same
-    contradiction one layer down, and it HAS landed — but that does not make
-    this one redundant belt-and-braces: because ``append`` never reaches the
-    wire, 3581's guard is structurally unreachable from any orchestrator
-    caller.  Exactly one guard fires per path — this one for orchestrator
-    callers, 3581's for direct-MCP callers (interactive / curator / recon) —
-    so removing either would leave its path unguarded.
-
-    Deliberately exactly one cell wide: ``('replace', True)`` (the sanctioned
-    destructive co-signal) and ``('additive', True)`` (both signals agree) stay
-    honored, and ``('merge', append=False/omitted)`` — the default-safe #4271
-    path — is untouched.  The *append* test is truthiness, NOT ``is True``,
-    deliberately: the mode resolver it guards reads ``'additive' if append``,
-    so an identity check would let a truthy non-bool (``append=1`` from a
-    dict-splat or a JSON-derived flag) slip past the guard while still reading
-    as additive intent to the resolver — resolving to 'merge' and forwarding
-    the very clobber this rejects.  Truthiness preserves the same one-cell
-    narrowness, since ``append=False``/omitted is falsy either way.
-
-    Raises
-    ------
-    ValueError
-        If ``metadata_mode='merge'`` is passed alongside a truthy ``append``.
-    """
-    if metadata_mode == 'merge' and append:
-        raise ValueError(
-            "Refusing a contradictory metadata_mode='merge' + append=True "
-            'update_task call: append=True asks for the ADDITIVE recursive '
-            "union merge while metadata_mode='merge' asks for a SHALLOW "
-            'last-write-wins overwrite, and there is no coherent way to do '
-            "both.  Resolving it silently to 'merge' overwrote nested keys "
-            "wholesale — a task's whole memory_hints blob (authored "
-            'entities/queries and all) replaced by the incoming stub '
-            'instead of unioned with it.  State intent explicitly: pass '
-            "metadata_mode='additive' (or append=True alone) to UNION "
-            'nested list/dict fields into the existing blob, or drop '
-            "append=True and keep metadata_mode='merge' to CONFIRM a "
-            'shallow top-level last-write-wins overwrite.'
-        )
 
 
 def _park_records(parks_by_owner: Mapping[str, Mapping[str, Any]]) -> dict[str, ParkRecord]:
@@ -2223,15 +2170,21 @@ class Scheduler:
         # acceptable implicit reset, matching every other process-local
         # cache above). A cached record that DOES carry
         # metadata.delivered_checks is re-validated (re-fetched and the
-        # cache entry refreshed) on every sweep instead of served stale
-        # (task 2977) — otherwise an operator correcting a DONE dep's
-        # check descriptor in place, at a fixed main SHA, would be served
-        # the stale descriptor forever, freezing task 2975's descriptor-
-        # digest self-heal. The remaining accepted, rare staleness
-        # trade-off is narrower: adding delivered_checks to a previously-
-        # checkless, already-warmed record is not observed until an
-        # orchestrator restart resets the cache.
+        # cache entry refreshed) once its last fetch is
+        # delivered_checks.record_revalidate_interval_secs old (tasks 2977,
+        # 6656) instead of served stale forever — otherwise an operator
+        # correcting a DONE dep's check descriptor in place, at a fixed main
+        # SHA, would never be observed, freezing task 2975's
+        # descriptor-digest self-heal.
+        # The remaining accepted, rare staleness trade-off is narrower:
+        # adding delivered_checks to a previously-checkless, already-warmed
+        # record is not observed until an orchestrator restart resets the
+        # cache.
         self._terminal_dep_record_cache: dict[str, dict] = {}
+        # Monotonic time (self._time_source()) of each cached record's last
+        # successful fetch; written only beside the cache write in
+        # _apply_terminal_dep_records.
+        self._terminal_dep_record_fetched_at: dict[str, float] = {}
         self._streak_registry = StreakRegistry()
         self._streak_registry.register('external_unresolved', self._streak_external_unresolved)
         self._streak_registry.register('local_backfill', self._streak_local_backfill)
@@ -4810,70 +4763,16 @@ class Scheduler:
         task_id: str,
         metadata: str | dict,
         *,
-        append: bool = False,
-        metadata_mode: str | None = None,
+        metadata_mode: MetadataMode,
     ) -> bool:
         """Update task metadata via fused-memory. Returns True on success.
 
-        Parameters
-        ----------
-        task_id:
-            The task whose metadata should be updated.
-        metadata:
-            New metadata as a dict or pre-serialised JSON string.
-        metadata_mode:
-            Explicit merge mode forwarded to fused-memory (#1827 contract).
-            ``'merge'`` (default): shallow last-write-wins — omitted keys are
-            preserved, supplied keys overwrite wholesale.  This is the #4271
-            fix: no-append callers (prd-tagger, auto-eval back-link) now
-            preserve sibling keys like _causation_id and
-            memory_hints instead of silently clobbering them.  Passing
-            ``'merge'`` together with ``append=True`` is a contradiction and
-            raises :class:`ValueError` — see the ``append`` parameter below.
-            ``'additive'``: recursive list-union, dict-recursive, scalar
-            OLD-wins.  Use for list-growth writes (e.g. dry_run_proposals).
-            ``'replace'``: whole-blob overwrite, delete-by-omission.  Also
-            the sanctioned repair path if a task's persisted metadata is
-            corrupt (non-dict): under ``'merge'`` or ``'additive'``, the
-            backend will raise the corrupt-blob guard rather than silently
-            overwriting, so a corrupted blob requires an explicit
-            ``metadata_mode='replace'`` call to repair.
-        append:
-            Legacy shorthand kept for back-compat.  Resolved to
-            ``'additive'`` when ``True``.  Precedence: ``metadata_mode`` >
-            ``append`` > merge, with ONE carve-out: ``metadata_mode='merge'``
-            alongside ``append=True`` is **rejected** as a contradiction
-            rather than silently letting 'merge' win (see Raises).  The other
-            explicit/append combinations are honored unchanged —
-            ``('replace', True)`` stays 'replace' (the sanctioned destructive
-            co-signal) and ``('additive', True)`` stays 'additive' (both
-            signals agree).
-
-        Raises
-        ------
-        ValueError
-            If ``metadata_mode='merge'`` is passed alongside a truthy
-            ``append`` — see ``_reject_contradictory_metadata_mode``.
+        *metadata* is a dict or a pre-serialised JSON string. *metadata_mode*
+        is forwarded verbatim; its semantics are defined at
+        ``shared/src/shared/task_metadata_wire.py::MetadataMode``. ``'replace'``
+        is the only repair path for a corrupt (non-dict) persisted blob, which
+        the backend refuses to overwrite under the other two modes.
         """
-        # The contradictory-pair guard has to live HERE, client-side, and not be
-        # delegated downwards: because 'append' is deliberately never forwarded
-        # on the wire (see below), the pair can never reach the backend's
-        # _resolve_metadata_mode, so without this check every orchestrator
-        # caller would be permanently exempt from any backend-side rejection of
-        # it.  The condition and its message live in the module-level
-        # ``_reject_contradictory_metadata_mode`` (which carries the full
-        # rationale, the one-cell-narrowness carve-outs, and why the *append*
-        # test is truthiness rather than ``is True``) so the FakeMetadataBackend
-        # test double can call the SAME function instead of restating it and
-        # drifting.
-        _reject_contradictory_metadata_mode(metadata_mode, append)
-        # Resolve mode: explicit metadata_mode wins; append=True → additive;
-        # default → merge (the #4271 fix — NOT replace).
-        # NEVER forward 'append' on the wire: append=False resolves to REPLACE
-        # on the backend, which would re-introduce the sibling-clobber bug.
-        mode = metadata_mode if metadata_mode is not None else (
-            'additive' if append else 'merge'
-        )
         # fused-memory update_task expects metadata as a JSON string
         if isinstance(metadata, dict):
             metadata = json.dumps(metadata)
@@ -4881,7 +4780,7 @@ class Scheduler:
             'id': task_id,
             'metadata': metadata,
             'project_root': self._project_root,
-            'metadata_mode': mode,
+            'metadata_mode': metadata_mode,
         }
         return await self._dispatch_update_task(task_id, arguments)
 
@@ -6388,9 +6287,11 @@ class Scheduler:
         """Backfill fetched TERMINAL dep records missing from tasks_by_id.
 
         Reads: ``ctx.tasks``, ``ctx.status_map``, ``ctx.tasks_by_id``,
-        ``self._terminal_dep_record_cache``.
+        ``self._terminal_dep_record_cache``,
+        ``self._terminal_dep_record_fetched_at``.
         Writes: ``ctx.terminal_dep_records`` (task 2692, δ/ε follow-up),
-        ``self._terminal_dep_record_cache``.
+        ``self._terminal_dep_record_cache``,
+        ``self._terminal_dep_record_fetched_at``.
         Runs immediately after ``backfill_dep_status`` (so ``status_map`` is
         already populated) and before ``delivered_check_gate`` and the
         dispatch loops — all of which consult
@@ -6424,18 +6325,20 @@ class Scheduler:
         still awaiting its restart (whose ``deploy_state.phase`` the
         settler advances later). Without this, every pending task's
         completed local deps would be re-fetched on EVERY tick forever. A
-        mutable cached record is instead treated as a cache MISS and
-        re-fetched every sweep (task 2977, closing the loop with task
-        2975's descriptor-digest
+        cached checks-carrying record is served while its last fetch is
+        younger than ``config.delivered_checks.record_revalidate_interval_secs``
+        and re-fetched once due (:func:`_revalidation_due`; tasks 2977 and
+        6656, closing the loop with task 2975's descriptor-digest
         self-heal): otherwise an operator's in-place correction of a DONE
-        dep's check descriptor, at a fixed main SHA, would be served
-        stale forever, since this phase is the sole source
-        ``ctx.terminal_dep_records`` is populated from. Only dep_ids that
-        miss this cache (absent, or present-but-checks-carrying) are
-        actually fetched below (and then (re)stashed into it for next
-        time). Boundary: adding delivered_checks to a previously-checkless,
-        already-warmed record is not observed until an orchestrator
-        restart resets the cache.
+        dep's check descriptor, at a fixed main SHA, would be served stale
+        forever, since this phase is the sole source
+        ``ctx.terminal_dep_records`` is populated from. Records fetched at
+        most budget-per-tick also come due at most budget-per-tick. Only
+        dep_ids that miss this cache (absent, held, or checks-carrying and
+        due) are actually fetched below (and then (re)stashed into it for
+        next time). Boundary: adding delivered_checks to a
+        previously-checkless, already-warmed record is not observed until
+        an orchestrator restart resets the cache.
 
         Those still-uncached fetches are further bounded by
         ``config.delivered_checks.max_record_fetches_per_tick``. A tick with
@@ -6446,7 +6349,7 @@ class Scheduler:
         dep is fail-safe: the held record is still served, and the
         never-cached dep is named in ``ctx.deferred_terminal_deps`` so its
         dependents wait (UNKNOWN on the scheduled-deploy arm). A deferred
-        checks-carrying re-validation is not served and fails open that
+        due checks-carrying re-validation is not served and fails open that
         tick, like a failed fetch. Bound:
         never-cached ids get max(1, budget - H) slots per tick, H being
         that tick's held re-validations, so after a restart N of them are
@@ -6462,7 +6365,7 @@ class Scheduler:
         releases them, so without that cap they would starve never-cached
         ids forever once H >= budget. At budget 1 held re-validations wait
         while any never-cached id waits, even one that never fetches (their
-        holds stay). Then never-cached ids, then checks-carrying
+        holds stay). Then never-cached ids, then due checks-carrying
         re-validations (task 2977), so re-validation churn never starves a
         brand-new dep; each group is sorted independently. Re-validation is
         self-limiting: only deps of still-PENDING dependents are ``needed``.
@@ -6503,8 +6406,9 @@ class Scheduler:
     ) -> TerminalRecordRead:
         """The read part of the terminal-record backfill: serve from the cache, fetch the rest.
 
-        Reads ``self._terminal_dep_record_cache`` by key only and never adds
-        to it.  It never raises: this is the backfill's one fail-safe.  An
+        Reads ``self._terminal_dep_record_cache`` and
+        ``self._terminal_dep_record_fetched_at`` by key only and never adds to
+        either.  It never raises: this is the backfill's one fail-safe.  An
         unexpected failure logs a WARNING and answers with what was planned
         before it, so a failed fetch still serves the cached records (a held
         record stays held) and still names the deferred deps, while each of
@@ -6547,11 +6451,14 @@ class Scheduler:
         held: set[str] = set()
         new: list[str] = []
         revalidate: list[str] = []
+        now = self._time_source()
+        interval_secs = self.config.delivered_checks.record_revalidate_interval_secs
         for dep_id in needed:
             cached = self._terminal_dep_record_cache.get(dep_id)
-            # A warmed record skips the re-fetch ONLY while immutable; a held
-            # record is served AND re-fetched, since only an affirmative
-            # fresh read releases its hold (see the phase docstring).
+            # A warmed record skips the re-fetch while immutable or, if it
+            # carries checks, until its re-validation is due; a held record
+            # is served AND re-fetched, since only an affirmative fresh read
+            # releases its hold (see the phase docstring).
             if cached is None:
                 new.append(dep_id)
             elif _terminal_record_is_immutable(cached):
@@ -6559,6 +6466,12 @@ class Scheduler:
             elif awaits_scheduled_restart(cached.get('metadata')):
                 served[dep_id] = cached
                 held.add(dep_id)
+            elif not _revalidation_due(
+                self._terminal_dep_record_fetched_at.get(dep_id),
+                now=now,
+                interval_secs=interval_secs,
+            ):
+                served[dep_id] = cached
             else:
                 revalidate.append(dep_id)
         if not (held or new or revalidate):
@@ -6602,6 +6515,7 @@ class Scheduler:
             record = read.fetched.get(dep_id)
             if record is not None:
                 self._terminal_dep_record_cache[dep_id] = record
+                self._terminal_dep_record_fetched_at[dep_id] = self._time_source()
             elif dep_id in read.held:
                 logger.warning(
                     'acquire_next: terminal dep %s record fetch '
@@ -9567,7 +9481,7 @@ class Scheduler:
                 dropped,
             )
         merged = {**fresh_md, 'files': honest}
-        if await self.update_task(task_id, merged):
+        if await self.update_task(task_id, merged, metadata_mode='merge'):
             return _declared_file_set(honest)
         logger.warning(
             'Task %s: metadata.files persist failed (non-critical — '

@@ -301,7 +301,7 @@ async def test_metrics_loop_still_rereads_config_from_app_state_each_cycle(
 
     The handles bind to arguments (see the tests above), but ``config`` must NOT:
     ~25 dashboard tests swap ``client.app.state.config`` mid-test
-    (test_tab_escalation_analytics.py, test_escalation_lifecycle_gate.py,
+    (test_api_escalation_analytics.py, test_escalation_lifecycle_gate.py,
     test_memory_evals_data.py, ...) and depend on the swap being picked up.
     This guard is what makes an over-eager "make it consistent" refactor break
     ONE test here instead of ~25 elsewhere.

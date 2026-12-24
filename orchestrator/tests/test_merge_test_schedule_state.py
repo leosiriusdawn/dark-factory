@@ -14,13 +14,19 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from _merge_test_schedule_fit import model_fit
-from _merge_test_schedule_fixtures import SchedRepo, module_configs, tree_for
+from _merge_test_schedule_fixtures import SchedRepo, module_configs, stacked_tree, tree_for
 from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict, ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
+from orchestrator.merge_test_schedule.model import (
+    PRICED_CLASSES,
+    FileClass,
+    Mode,
+    ModelFit,
+    RunReason,
+)
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
     FileState,
@@ -35,6 +41,7 @@ from orchestrator.merge_test_schedule.plan import (
 )
 from orchestrator.merge_test_schedule.state import (
     BoundBreach,
+    LeakRow,
     MainMove,
     ModeState,
     ScheduleStore,
@@ -44,8 +51,10 @@ from orchestrator.merge_test_schedule.state import (
     effective_mode,
     last_green_main_commit,
     left_out_at,
+    read_leaks,
     read_mode_state,
     read_model_fit,
+    read_model_fits,
     read_newest_moves,
     read_snapshot,
     read_would_leaks,
@@ -664,6 +673,126 @@ class TestBoundCheck:
             assert check.breaches == ()
 
 
+BOUND8 = MergeTestScheduleConfig(bound_main_moves=8)
+
+
+@dataclass(frozen=True)
+class _Stack:
+    """A tree stacked on entries of which the lower three have landed since its root was fixed."""
+
+    root: str
+    landed: tuple[str, ...]
+    batch: tuple[str, ...]
+    tip: str
+
+    @property
+    def tree(self):
+        """Root R kept from the bottom of the stack, as a stacked tree keeps it; 3 + 4 built-on members, 1 own."""
+        return stacked_tree(self.root, [
+            *((f'req-landed-{n}', commit, False) for n, commit in enumerate(self.landed)),
+            *((f'req-batch-{n}', commit, False) for n, commit in enumerate(self.batch)),
+            ('req-own', self.tip, True),
+        ])
+
+
+async def _stacked_on_landed_entries(repo: SchedRepo, git, store) -> _Stack:
+    """F covered three recorded moves below the root R and G covered at R; three built-on entries landed above R,
+    each a recorded move; a live batch entry of four built-on members, then the own tip, unlanded above them."""
+    await _credit(store, repo.head(), F)
+    for n in range(1, 4):
+        await _move(store, git, repo.commit({'README.md': f'{n}\n'}), f'k{n}', config=BOUND8)
+    root = repo.head()
+    await _credit(store, root, G, run_key='rg')
+    landed: list[str] = []
+    for n in range(4, 7):
+        landed.append(repo.commit({'README.md': f'{n}\n'}))
+        await _move(store, git, landed[-1], f'k{n}', config=BOUND8)
+    batch: list[str] = []
+    for n in range(1, 5):
+        batch.append(repo.branch_commit({'README.md': f'b{n}\n'}, parent=batch[-1] if batch else 'HEAD'))
+    tip = repo.branch_commit({'README.md': 'own\n'}, parent=batch[-1])
+    return _Stack(root=root, landed=tuple(landed), batch=tuple(batch), tip=tip)
+
+
+def _tiny_hazard_fit() -> ModelFit:
+    """A fit under which every covered, unchanged file is worth less than its own seconds."""
+    return model_fit(seconds={F: 2.0, G: 3.0}, hazard={cls: 1e-12 for cls in PRICED_CLASSES})
+
+
+# The first live S2 breach (run key 9bdfe7c7, tip 864eb7af, task 15124): a stacked tree's root predated three
+# built-on entries that had landed, so the plan counted their moves nowhere and left bound-due files out.
+@pytest.mark.asyncio
+class TestStackedOnLandedEntries:
+    async def test_built_on_entries_that_landed_after_the_root_count_as_moves(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        states = {state.path: state for state in snapshot.files}
+        decisions = {
+            decision.path: decision
+            for decision in plan_selection(snapshot, _tiny_hazard_fit(), BOUND8.schedule_params()).decisions
+        }
+
+        assert states[F].uncovered_moves == 3 + 3 + 1
+        assert decisions[F].value < 0
+        assert decisions[F].run is RunReason.BOUND
+
+    async def test_a_batch_landing_member_by_member_then_the_stacked_tree_is_no_breach(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        selection = plan_selection(snapshot, _tiny_hazard_fit(), BOUND8.schedule_params())
+
+        for member in stack.batch:
+            repo.fast_forward(member)
+        await record_move(
+            store, git, stack.batch[-1], members=4, run_key='kb', mode=Mode.LOG, selection=None,
+            now=NOW, config=BOUND8, moved_from=stack.landed[-1],
+        )
+        repo.fast_forward(stack.tip)
+        check = await record_move(
+            store, git, stack.tip, members=1, run_key='kt', mode=Mode.LOG, selection=selection,
+            now=NOW, config=BOUND8, moved_from=stack.batch[-1],
+        )
+
+        assert check.breaches == ()
+        assert selection.excluded == frozenset({G})
+
+    async def test_members_already_on_main_are_not_new_members(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        states = {state.path: state for state in snapshot.files}
+
+        assert snapshot.new_members == 4 + 1
+        assert states[F].uncovered_members == 5 + 6
+
+    async def test_a_plan_taken_mid_walk_counts_the_walk_unrecorded_and_in_flight(self, repo, git, store):
+        """Two batch members on main before the walk's one row is written: main_base is the second of them.
+
+        The walk counts twice, once as the unrecorded advance and once as the live entry below; the bound
+        stays conservative only while both terms are added. Its two landed members leave new_members, and
+        the unrecorded advance adds back only one, as one more advance of one request.
+        """
+        stack = await _stacked_on_landed_entries(repo, git, store)
+        repo.fast_forward(stack.batch[1])
+
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        states = {state.path: state for state in snapshot.files}
+
+        assert snapshot.new_members == 2 + 1
+        assert states[F].uncovered_moves == 3 + 3 + 1 + 1
+        assert states[F].uncovered_members == 3 + 6 + 1
+
+    async def test_a_stacked_tree_whose_main_cannot_be_read_is_tip_unresolved(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+        blind = _SeamGit(git, failing=frozenset({'main_head'}))
+
+        result = await _snapshot(store, blind, stack.tree, in_flight_below=1, config=BOUND8)
+
+        assert isinstance(result, ScheduleUnavailable), result
+        assert result.reason is ScheduleUnavailableReason.TIP_UNRESOLVED
+
+
 @pytest.mark.asyncio
 class TestLastGreenMainCommit:
     async def test_no_store_and_no_row_are_none(self, repo, git, store):
@@ -1038,3 +1167,101 @@ class TestReadNewestMoves:
                 seq=1, tip_commit='c' * 40, moved_at=NOW.replace(tzinfo=None), members=1, run_key=None,
                 mode=Mode.LOG, enumeration_digest=None, excluded_bits=None,
             )
+
+
+@pytest.mark.asyncio
+class TestReadModelFits:
+    """The fits named by id (task 12430), seeded only through write_model_fit."""
+
+    async def test_the_asked_ids_come_back_decoded_as_read_model_fit_decodes(self, store):
+        first = await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        second = await write_model_fit(
+            store, _fit(fit_id=0, fitted_at=NOW + timedelta(days=1), flake_rate={F: 0.5}), source_counts={},
+        )
+        third = await write_model_fit(store, _fit(fit_id=0, fitted_at=NOW + timedelta(days=2)), source_counts={})
+
+        fits = await read_model_fits(store, {first.fit_id, second.fit_id})
+
+        assert fits == {first.fit_id: first, second.fit_id: second}
+        assert await read_model_fit(store) == third
+
+    async def test_an_id_not_stored_is_absent(self, store):
+        stored = await write_model_fit(store, _fit(fit_id=0), source_counts={})
+
+        fits = await read_model_fits(store, {stored.fit_id, stored.fit_id + 100})
+
+        assert fits == {stored.fit_id: stored}
+
+    async def test_no_ids_is_an_empty_mapping(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        assert await read_model_fits(store, set()) == {}
+
+    async def test_a_store_that_does_not_exist_is_empty_and_never_created(self, store):
+        assert await read_model_fits(store, {1, 2}) == {}
+        assert await read_model_fits(store, set()) == {}
+        assert not store.path.exists()
+
+    async def test_a_payload_that_does_not_decode_is_state_unreadable_naming_the_fit(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        with sqlite3.connect(store.path) as conn:
+            bad = conn.execute(
+                "INSERT INTO model_fit (fitted_at, payload, source_counts) VALUES (?, 'not json', '{}')",
+                (NOW.isoformat(),),
+            ).lastrowid
+        assert bad is not None
+
+        result = await read_model_fits(store, {bad})
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+        assert f'model fit {bad}' in result.detail
+
+
+def _insert_leak(store: ScheduleStore, *row) -> None:
+    """Leaf B4 writes the leak table; until then a test inserts its rows by hand."""
+    with sqlite3.connect(store.path) as conn:
+        conn.execute(
+            'INSERT INTO leak (episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
+            'members_exposed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+            row,
+        )
+
+
+@pytest.mark.asyncio
+class TestReadLeaks:
+    """The leak table's rows (task 12430); no producer writes them before leaf B4."""
+
+    async def test_rows_come_back_in_write_order_with_every_column(self, store):
+        await write_model_fit(store, _fit(fit_id=0), source_counts={})
+        _insert_leak(store, 'ep-z', F, 'SCHEDULE', 'c' * 40, '777', 'probe', 4, 2)
+        _insert_leak(store, 'ep-a', G, 'MAIN', None, None, 'lane', None, None)
+
+        leaks = await read_leaks(store)
+
+        assert leaks == (
+            LeakRow(
+                episode_id='ep-z', file=F, leak_class='SCHEDULE', cause_sha='c' * 40, cause_task_id='777',
+                detected_by='probe', move_seq=4, members_exposed=2,
+            ),
+            LeakRow(
+                episode_id='ep-a', file=G, leak_class='MAIN', cause_sha=None, cause_task_id=None,
+                detected_by='lane', move_seq=None, members_exposed=None,
+            ),
+        )
+
+    async def test_a_leak_row_is_frozen(self):
+        row = LeakRow(
+            episode_id='e', file=F, leak_class='SCHEDULE', cause_sha=None, cause_task_id=None, detected_by=None,
+            move_seq=None, members_exposed=None,
+        )
+        field = 'file'
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(row, field, G)
+
+    async def test_an_empty_table_is_no_rows(self, repo, git, store):
+        await _move(store, git, repo.head(), 'k1')
+        assert await read_leaks(store) == ()
+
+    async def test_a_store_that_does_not_exist_is_no_rows_and_never_created(self, store):
+        assert await read_leaks(store) == ()
+        assert not store.path.exists()

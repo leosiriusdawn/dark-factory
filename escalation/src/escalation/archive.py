@@ -1,10 +1,12 @@
 """Escalation queue archive utilities.
 
 Provides:
-  - archive_dir_for_date: compute the archive subdirectory path for a resolved_at timestamp
   - prune_archive: delete dated archive subdirs older than a retention threshold,
     first appending a landing-index tombstone for every record each one holds
   - main: CLI entry point (`python -m escalation.archive`)
+
+The archive layout itself (``archive/<YYYY-MM-DD>/``) has one home,
+``shared/src/shared/escalation_layout.py``; this module reads it from there.
 
 Pruning never deletes a record silently: each id it removes gets a durable
 tombstone in its task's landing index (``queue.py::landing_index_for``), so
@@ -22,37 +24,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from shared import escalation_layout
+
 from escalation.landing_index import IndexTombstone, LandingIndex
 from escalation.queue import landing_index_for
 from escalation.scan import TOLERANT_PARSE_ERRORS, read_escalation_for_scan
 
 logger = logging.getLogger(__name__)
 
-ARCHIVE_SUBDIR = 'archive'
-DATE_FORMAT = '%Y-%m-%d'
 DEFAULT_RETENTION_DAYS = 30
-
-
-def archive_dir_for_date(queue_dir: Path, resolved_at_iso: str) -> Path:
-    """Return the archive subdirectory path for the given resolved_at ISO timestamp.
-
-    Does NOT create the directory — pure path computation.
-
-    Args:
-        queue_dir: Root queue directory (parent of ``archive/``).
-        resolved_at_iso: ISO 8601 timestamp string (timezone-aware or naive).
-
-    Returns:
-        ``queue_dir / 'archive' / 'YYYY-MM-DD'`` derived from the **UTC** date.
-        Timezone-aware timestamps are converted to UTC before extracting the date
-        so that a +05:00 timestamp near midnight is bucketed by UTC day, not local day.
-        Naive timestamps are treated as-is (assumed UTC at call site).
-    """
-    dt = datetime.fromisoformat(resolved_at_iso)
-    if dt.tzinfo is not None:
-        dt = dt.astimezone(UTC)
-    date_str = dt.strftime(DATE_FORMAT)
-    return Path(queue_dir) / ARCHIVE_SUBDIR / date_str
 
 
 @dataclass(frozen=True)
@@ -152,7 +132,7 @@ def prune_archive(
     if now is None:
         now = datetime.now(UTC)
 
-    archive_dir = Path(queue_dir) / ARCHIVE_SUBDIR
+    archive_dir = Path(queue_dir) / escalation_layout.ARCHIVE_SUBDIR
     if not archive_dir.exists():
         return PruneReport()
 
@@ -164,11 +144,8 @@ def prune_archive(
     for child in archive_dir.iterdir():
         if not child.is_dir():
             continue
-        try:
-            parsed = datetime.strptime(child.name, DATE_FORMAT).replace(tzinfo=UTC)
-        except ValueError:
-            continue
-        if parsed >= cutoff:
+        parsed = escalation_layout.parse_archive_day(child.name)
+        if parsed is None or parsed >= cutoff:
             continue
         try:
             dir_tombstoned, dir_unparseable = _tombstone_records(child, index, pruned_at)
@@ -211,7 +188,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     report = prune_archive(args.queue_dir, args.retention_days)
-    archive_path = args.queue_dir / ARCHIVE_SUBDIR
+    archive_path = args.queue_dir / escalation_layout.ARCHIVE_SUBDIR
     logger.info(
         'Pruned %d archive dir(s) older than %d days in %s (tombstoned=%d unparseable=%d)',
         report.dirs_removed,

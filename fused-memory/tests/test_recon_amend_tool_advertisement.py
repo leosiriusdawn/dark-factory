@@ -201,7 +201,7 @@ class TestDisallowListForAmendAndEpisodeTools:
         no '*', so STAGE3_DISALLOWED renders as a
         straight passthrough here — confirmed against today's code.
         """
-        from shared.cli_invoke import build_claude_argv
+        from shared.claude_argv import build_claude_argv
         from test_stages import _mock_stage_deps
 
         from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck

@@ -53,8 +53,10 @@ class _Scheduler:
         hist = self.statuses.get(tid, [])
         return hist[-1] if hist else None
 
-    async def update_task(self, task_id, metadata, *, append=False):
-        self.update_calls.append({'task_id': task_id, 'metadata': metadata, 'append': append})
+    async def update_task(self, task_id, metadata, *, metadata_mode):
+        self.update_calls.append(
+            {'task_id': task_id, 'metadata': metadata, 'metadata_mode': metadata_mode},
+        )
         return True
 
     async def amend_task_text(
@@ -557,16 +559,12 @@ class TestMarkBlockedStampsLastBlockedAt:
         # Confirmed block transition: the status write succeeded first.
         assert 'blocked' in scheduler.statuses.get('46', [])
 
-        # last_blocked_at was stamped via scheduler.update_task, called with
-        # only (task_id, metadata) — the fake scheduler's update_task has no
-        # metadata_mode kwarg at all, so passing one explicitly would raise
-        # TypeError here, pinning that the stamp relies on the real
-        # scheduler's default ('merge') rather than overriding it.
         stamp_calls = [
             c for c in scheduler.update_calls
             if isinstance(c['metadata'], dict) and 'last_blocked_at' in c['metadata']
         ]
         assert len(stamp_calls) == 1, f'Expected exactly 1 last_blocked_at stamp, got {stamp_calls}'
+        assert stamp_calls[0]['metadata_mode'] == 'merge'
         stamped_value = stamp_calls[0]['metadata']['last_blocked_at']
         assert isinstance(stamped_value, str)
         datetime.fromisoformat(stamped_value)  # must be ISO-8601 parseable
@@ -603,10 +601,10 @@ class TestMarkBlockedStampPrecedesDryRunSpawn:
 
         real_update_task = scheduler.update_task
 
-        async def _tracking_update_task(task_id, metadata, *, append=False):
+        async def _tracking_update_task(task_id, metadata, *, metadata_mode):
             if isinstance(metadata, dict) and 'last_blocked_at' in metadata:
                 call_order.append('stamp')
-            return await real_update_task(task_id, metadata, append=append)
+            return await real_update_task(task_id, metadata, metadata_mode=metadata_mode)
 
         scheduler.update_task = _tracking_update_task  # type: ignore[method-assign]
 

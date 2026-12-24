@@ -81,6 +81,7 @@ from orchestrator.mcp_connect_limit import (
     require_mcp_connect_limits_below_startup_grace,
 )
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_phase_strand_config import MergePhaseStrandConfig
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
@@ -1211,6 +1212,19 @@ class DeliveredChecksConfig(BaseModel):
             'tick, so after a restart it sets how fast the cold record cache '
             'warms; one slot per tick is kept for never-cached deps while any '
             'wait.'
+        ),
+    )
+    record_revalidate_interval_secs: float = Field(
+        default=900.0,
+        ge=0,
+        description=(
+            'Age in seconds at which the scheduler re-fetches a cached '
+            'terminal dep record that carries metadata.delivered_checks; '
+            'until its last fetch is this old the cached record is served. '
+            "An operator's in-place correction of a DONE dep's check "
+            'descriptor is therefore observed within this interval. 0 '
+            're-fetches on every tick. Held scheduled-deploy records are '
+            're-fetched every tick regardless (task 6656).'
         ),
     )
     grace_cycles: int = Field(
@@ -2442,7 +2456,9 @@ class LaneCommand(BaseModel):
             'exits non-zero while naming no test is held and filed under the '
             "lane's unconfirmable pseudo-test "
             '(``offline_lane_episode_state.py::UNCONFIRMABLE_SUFFIX``) rather '
-            'than being swallowed as a flake.'
+            'than being swallowed as a flake, except that a detect exiting '
+            '``shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS`` that '
+            'way gives no verdict instead.'
         ),
     )
     cwd: str = Field(
@@ -5572,6 +5588,16 @@ class OrchestratorConfig(BaseSettings):
             'a full architect revalidation regardless of overlap.'
         ),
     )
+    max_revalidation_skip_commits: int = Field(
+        default=300,
+        ge=1,
+        description=(
+            "The most commits main may have gained since the plan's "
+            'revalidation base for the overlap=0 short-circuit to apply; '
+            'beyond it, or when the distance is unmeasurable, the architect '
+            'revalidates (task 7708).'
+        ),
+    )
 
     # Lever C — replace architect+implementer with a single SIMPLE_TASK
     # (sonnet) agent when the classifier matches a trivial doc/comment/
@@ -5979,8 +6005,10 @@ class OrchestratorConfig(BaseSettings):
     # Catches tasks stranded by transient backend failures (taskmaster
     # restart, fused-memory crash) that the workflow's own retry layer
     # exhausted; they sit in-progress with no live claimant otherwise.
-    # Also fires opportunistically when the main loop is stuck-blocked
-    # (no acquirable assignment, no active workflows) — see Fix 4.
+    # The main loop also sweeps once per work cycle, on the first drained
+    # poll (no acquirable assignment, no active workflows) after a dispatch
+    # — see Fix 4; dead-idle polls leave the periodic pass to this service
+    # (task 6656).
     stranded_reconcile_enabled: bool = Field(default=True)
     stranded_reconcile_interval_secs: float = Field(default=900.0)
 
@@ -6838,6 +6866,9 @@ class OrchestratorConfig(BaseSettings):
 
     # The rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md). Off by default.
     merge_test_schedule: MergeTestScheduleConfig = Field(default_factory=MergeTestScheduleConfig)
+
+    # The known-red book (plans/rotating-merge-test-schedule-prd.md §6.11). Off by default.
+    merge_known_red: MergeKnownRedConfig = Field(default_factory=MergeKnownRedConfig)
 
     # Agent-transcript archival (task 2742, plans/agent-transcript-archival-prd.md
     # alpha). An absent stanza yields the enabled-by-default instance; the
@@ -8393,6 +8424,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('verify_cache', VerifyCacheConfig),
     # Read per merge-verify dispatch, so green tier (PRD section 13 item 1).
     _submodel_leaf_paths('merge_test_schedule', MergeTestScheduleConfig),
+    # The known-red book (task 12435): read when the book acts, so green tier (PRD section 13 item 1).
+    _submodel_leaf_paths('merge_known_red', MergeKnownRedConfig),
     # Agent-transcript archival (task 2742, PRD alpha) — a new dedicated
     # submodel, same whole-submodel-group idiom: enabled/root and the atomic
     # .retention leaf are all green-tier hot-reloadable with no separate
@@ -8712,9 +8745,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Delivered-check dep-gate sweep budget (task 2580, capability-
         # delivered-checks PRD delta) and the terminal-dep record-fetch budget
         # (task 9029, S16 D13) — scheduler tuning, same tier as
-        # starvation_watchdog.*.
+        # starvation_watchdog.*. The checks-carrying record re-validation
+        # interval (task 6656) is the same family: the scheduler reads it at
+        # each tick's fetch plan, so a reload applies from the next tick.
         'delivered_checks.max_checks_per_tick',
         'delivered_checks.max_record_fetches_per_tick',
+        'delivered_checks.record_revalidate_interval_secs',
         # Delivered-check grace-streak escalation knobs (task 2583, epsilon
         # of the same PRD) — same green tier: an operator may flip the kill
         # switch, retune the grace window, or adjust the per-check timeout

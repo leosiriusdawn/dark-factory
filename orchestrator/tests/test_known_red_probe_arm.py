@@ -1,0 +1,232 @@
+"""The PROBE arm: a confirming deferred main probe arms the red's checks in the book (task 12439).
+
+Contract: plans/rotating-merge-test-schedule-prd.md §6.6 and §6.13 (K1: the signature probe and its
+isolated confirm re-run are the two failures on the probed main sha); §7 rows 25 and 33. Driven through
+``verify_failure_outcome.py::red_verify_outcome`` in deferred-probe mode over a real book and EventStore.
+The probe's answer comes through ``main_health_probe.main_probe_verdict``, the seam every deferred
+main-health test stubs; the auto-heal ensures the fix task through the book's own FakeFiler, so one
+filer counts every fix task filed.
+"""
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import pytest_asyncio
+from _known_red_fakes import BookScene, ByCheckRunner, file_check, make_book
+from _merge_lane_fakes import FakeVerifier
+from _orch_helpers import make_placeholder_future
+from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
+
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.git_ops import GitOps
+from orchestrator.main_health_fix_owner import MainBreak
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
+from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
+from orchestrator.merge_lane.culprit_scan import TreeProblem
+from orchestrator.merge_lane.known_red import ArmSource, MainRedRelease
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles, LogControls
+from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
+from orchestrator.merge_lane.root_control import FileCheck
+from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.verify_failure_outcome import (
+    DryRunInvestigationHandles,
+    RedVerifyContext,
+    red_verify_outcome,
+)
+from orchestrator.verify import VerifyResult, seed_main_baseline
+from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+
+pytestmark = pytest.mark.asyncio
+
+MODULE = 'pkg'
+ROOT = 'c' * 40
+MAIN = 'm' * 40
+FIX_TASK = '1001'
+T = file_check('t')
+NON_COLLECTING = FileCheck(Check(CheckKind.TEST, None, 'tests/test_f.py'), 'pkg/tests/test_f.py')
+
+
+def _red(*checks: FileCheck) -> VerifyResult:
+    ids = [check.test_id for check in checks]
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='', summary='pytest failed',
+        category='test_failure', failing_test_ids=ids,
+        failing_test_ids_by_module={MODULE: ids},
+        failing_leg_categories=['test_failure'], incomplete_causes=[],
+        units=(VerifyUnit(module_leg_name(MODULE, Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+    )
+
+
+def _facts(*checks: FileCheck) -> VerdictFacts:
+    return VerdictFacts(
+        evidence=Evidence.RED, no_evidence=None,
+        failing=FailingChecks(checks=tuple(check.check for check in checks), complete=True, blocker=None),
+        duration_secs=3.0, host='local',
+    )
+
+
+class _Scene:
+    """A request whose reds take the deferred probe, a book in *mode*, and an auto-heal over the book's filer."""
+
+    def __init__(self, tmp_path: Path, book: BookScene, mode: KnownRedMode) -> None:
+        config = OrchestratorConfig(
+            project_root=tmp_path, max_concurrent_tasks=1, escalate_preexisting_main_break=True,
+            git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
+            merge_known_red=MergeKnownRedConfig(mode=mode),
+        )
+        worktree = tmp_path / 'task-wt'
+        worktree.mkdir(exist_ok=True)
+        self.req = MergeRequest(
+            task_id='77', branch=QueuedBranch.parse('task/77', 'task/'), worktree=worktree, pre_rebased=False,
+            task_files=None, module_configs=[], config=config, result=make_placeholder_future(), lane='normal',
+        )
+        self.git_ops = MagicMock(spec=GitOps)
+        self.git_ops.get_main_sha = AsyncMock(return_value=MAIN)
+        self.book_scene = book
+        self.runner = ByCheckRunner()
+        self.controls: set[asyncio.Task[Any]] = set()
+        self.dry_runs = DryRunInvestigationHandles(scheduler=object())
+        self.probes = MainHealthProbeHandles(auto_heal=self._heal)
+
+    async def _heal(self, outcome: MergeOutcome, req: MergeRequest) -> str | None:
+        """The worker's auto-heal as far as the arm sees it: ensure the break's fix task, return its id."""
+        owner = await self.book_scene.filer.ensure(
+            MainBreak('test_failure', 'pkg', outcome.reason), project_root=str(req.config.project_root),
+        )
+        return owner.task_id
+
+    def context(self, *checks: FileCheck, **overrides: Any) -> RedVerifyContext:
+        fields: dict[str, Any] = {
+            'git_ops': self.git_ops, 'req': self.req, 'verifier': FakeVerifier(), 'timeouts': {},
+            'max_timeouts': 3, 'event_store': self.book_scene.event_store,
+            'escalation_queue': self.book_scene.escalations, 'dry_run_handles': self.dry_runs,
+            'main_health_probe_handles': self.probes, 'merge_base_sha': None, 'main_sha': None, 'merge_sha': None,
+            'origin_is_local': True, 'own_members': 1, 'root_commit': ROOT,
+            'known_red': KnownRedHandles(self.book_scene.book, LogControls(self.controls, run=self.runner)),
+            'facts': _facts(*checks), 'member_task_ids': frozenset({self.req.task_id}),
+        }
+        fields.update(overrides)
+        return RedVerifyContext(**fields)
+
+    async def red(
+        self, *checks: FileCheck, answer: MainProbeAnswer = MainProbeAnswer.PREEXISTING, **overrides: Any,
+    ) -> MergeOutcome | MainRedRelease:
+        """One red, and every probe and control it spawned run to the end with main answering *answer*."""
+        verdict = MainProbeVerdict(answer, MAIN if answer is MainProbeAnswer.PREEXISTING else '')
+        with patch(
+            'orchestrator.merge_lane.main_health_probe.main_probe_verdict', new=AsyncMock(return_value=verdict),
+        ):
+            outcome = await red_verify_outcome(_red(*checks), self.context(*checks, **overrides))
+            await asyncio.gather(*self.probes.background_tasks, *self.controls)
+        for dry_run in self.dry_runs.background_tasks:
+            dry_run.cancel()
+        return outcome
+
+    def entries(self) -> dict[FileCheck, Any]:
+        return {entry.check: entry for entry in self.book_scene.book.open()}
+
+
+@pytest_asyncio.fixture
+async def scenes(tmp_path: Path) -> AsyncIterator[Any]:
+    built: list[_Scene] = []
+
+    async def build(mode: KnownRedMode = KnownRedMode.ON) -> _Scene:
+        root = tmp_path / f'scene-{len(built)}'
+        root.mkdir()
+        scene = _Scene(root, await make_book(root / 'book', mode=mode.value), mode)
+        built.append(scene)
+        return scene
+
+    seed_main_baseline(MAIN, frozenset())
+    yield build
+    leftover = [
+        task for scene in built
+        for task in (*scene.probes.background_tasks, *scene.dry_runs.background_tasks, *scene.controls)
+    ]
+    for task in leftover:
+        task.cancel()
+    await asyncio.gather(*leftover, return_exceptions=True)
+
+
+class TestAConfirmingProbeArms:
+    @pytest.mark.parametrize('case', ['over_budget', 'no_root'])
+    async def test_scenario_33_a_confirmed_probe_arms_the_check_with_its_fix_task(self, scenes, case) -> None:
+        scene = await scenes()
+        scene.runner.failing = frozenset({T.test_id})
+        if case == 'over_budget':
+            scene.runner.problem = TreeProblem.OVER_BUDGET
+        overrides = {'root_commit': None} if case == 'no_root' else {}
+
+        outcome = await scene.red(T, **overrides)
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        entry = scene.entries()[T]
+        assert (entry.armed_by, entry.first_red_sha, entry.fix_task_id, entry.collects) == (
+            ArmSource.PROBE, MAIN, FIX_TASK, True,
+        )
+
+    async def test_scenario_33_exactly_one_fix_task_is_filed(self, scenes) -> None:
+        scene = await scenes()
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+
+        await scene.red(T)
+        wait = MergeKnownRedConfig().fix_filing_wait_secs
+        await scene.book_scene.book.tick(scene.book_scene.clock.advance(seconds=wait + 1))
+
+        assert len(scene.book_scene.filer.breaks) == 1
+        assert scene.entries()[T].fix_task_id == FIX_TASK
+
+    async def test_scenario_25_a_non_collecting_file_is_recorded_owned_and_never_covered(self, scenes) -> None:
+        scene = await scenes()
+
+        first = await scene.red(NON_COLLECTING)
+
+        assert isinstance(first, MergeOutcome) and first.status == 'blocked'
+        assert scene.runner.calls == []
+        entry = scene.entries()[NON_COLLECTING]
+        assert (entry.armed_by, entry.collects, entry.fix_task_id, entry.first_red_sha) == (
+            ArmSource.PROBE, False, FIX_TASK, MAIN,
+        )
+        assert NON_COLLECTING not in scene.book_scene.book.cover_for(MAIN, member_task_ids=()).checks
+
+        later = await scene.red(NON_COLLECTING, answer=MainProbeAnswer.NOT_MAIN)
+
+        assert isinstance(later, MergeOutcome) and later.status == 'blocked'
+        assert scene.runner.calls == []
+
+    async def test_a_non_collecting_check_beside_armed_ones_is_probed_and_armed(self, scenes) -> None:
+        scene = await scenes()
+        scene.runner.failing = frozenset({T.test_id})
+
+        outcome = await scene.red(T, NON_COLLECTING)
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        entries = scene.entries()
+        assert entries[T].armed_by is ArmSource.ROOT_CONTROL
+        assert (entries[NON_COLLECTING].armed_by, entries[NON_COLLECTING].collects) == (ArmSource.PROBE, False)
+
+
+class TestNothingArmsWithoutAConfirmation:
+    async def test_a_probe_answering_not_main_arms_nothing(self, scenes) -> None:
+        scene = await scenes()
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+
+        await scene.red(T, answer=MainProbeAnswer.NOT_MAIN)
+
+        assert scene.entries() == {}
+        assert scene.book_scene.filer.breaks == []
+
+    async def test_a_log_mode_red_arms_nothing_even_when_the_probe_confirms(self, scenes) -> None:
+        scene = await scenes(KnownRedMode.LOG)
+        scene.runner.failing = frozenset({T.test_id})
+
+        outcome = await scene.red(T)
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert scene.entries() == {}
+        assert len(scene.book_scene.filer.breaks) == 1

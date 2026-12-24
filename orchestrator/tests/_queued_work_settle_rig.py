@@ -427,6 +427,8 @@ class Settling:
     verify: ScriptedVerify = field(default_factory=ScriptedVerify)
     merger: ScriptedMerger = field(default_factory=ScriptedMerger)
     windows_left: list[float] = field(default_factory=list)
+    #: ``len(windows_left)`` at each verify call: how many window leaves preceded it.
+    windows_left_at_verify: list[int] = field(default_factory=list)
     run: Callable[..., Awaitable[tuple[int, str, str]]] = _run
     #: The entry the settle starts on; today's merge-entry read of the scene when None.
     entry: SettleEntry | None = None
@@ -440,6 +442,10 @@ class Settling:
 
     async def _leave_window(self) -> None:
         self.windows_left.append(self.scene.clock.now)
+
+    async def _verify(self) -> bool:
+        self.windows_left_at_verify.append(len(self.windows_left))
+        return await self.verify()
 
     async def start(self) -> None:
         """Run the settle as a task; a later call runs the SAME settle again.
@@ -471,7 +477,7 @@ class Settling:
             events=self.scene.store,
             escalations=self.scene.escalations,
             config=self.scene.config,
-            verify=self.verify,
+            verify=self._verify,
             merger=self.merger,
             wait=self.wait,
             leave_pre_enqueue_window=self._leave_window,
@@ -625,6 +631,8 @@ class ScriptedTaskVerify:
 
     script: dict[str, list[bool]] = field(default_factory=dict)
     calls: list[tuple[str, str]] = field(default_factory=list)
+    #: Called with the task id at each call, before it answers (as :attr:`ScriptedAgents.on_call`).
+    on_call: Callable[[str], None] | None = None
 
     def count(self, task_id: str) -> int:
         return sum(1 for called, _ in self.calls if called == task_id)
@@ -632,6 +640,8 @@ class ScriptedTaskVerify:
     async def __call__(self, worktree: Path, *args: Any, task_id: str = '', **kwargs: Any) -> VerifyResult:
         task_id = task_id or worktree.name
         self.calls.append((task_id, await rev_parse(worktree, 'HEAD')))
+        if self.on_call is not None:
+            self.on_call(task_id)
         queued = self.script.get(task_id)
         passed = queued.pop(0) if queued else True
         return VerifyResult(

@@ -13,7 +13,6 @@ import dataclasses
 import json
 import logging
 import sqlite3
-from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -31,6 +30,7 @@ from orchestrator.flake_ledger import (
     read_occurrences,
 )
 from orchestrator.merge_test_schedule.git_reads import ScheduleGit
+from orchestrator.merge_test_schedule.ledger_ids import LedgerIdIndex
 from orchestrator.merge_test_schedule.model import (
     FileClass,
     Mode,
@@ -279,13 +279,49 @@ def _read_row(store: ScheduleStore, sql: str, args: tuple[str, ...] = ()) -> tup
 
 @dataclass(frozen=True)
 class _History:
-    """The tree's tip, its root's first-parent listing (index 0 is the root) and what the tree changes."""
+    """The tree's tip, the first-parent listing moves are placed on (index 0 is main_base) and what the tree changes.
+
+    ``tree_diff`` runs from the root, a superset of what the tree changes above main_base.
+    """
 
     tip: str
-    root: str
+    main_base: str
+    """The tree's newest commit main already holds: its last landed built-on member, else its root (PRD §6.3)."""
+    landed_members: int
+    """How many of the tree's members main already holds: those up to and including main_base's."""
     listing: tuple[str, ...]
     entries: Mapping[str, str]
     tree_diff: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _MainBase:
+    commit: str
+    landed_members: int
+
+
+def _main_base(git: ScheduleGit, tree: TestedTree, root: str, history_cap: int) -> _MainBase | ScheduleUnavailable:
+    """The tree's newest built-on member whose merge commit is on main's first-parent line, else *root*.
+
+    A stacked tree keeps the root of the bottom of its stack, so the entries it was built on that have landed
+    since sit above that root. A tree with no built-on member reads no git; one whose main git cannot list is
+    unavailable rather than counted on the root, which would leave those landed entries' moves out.
+    """
+    if all(member.own for member in tree.members):
+        return _MainBase(commit=root, landed_members=0)
+    head = git.main_head()
+    main_line = None if head is None else git.first_parent(head, history_cap)
+    if main_line is None:
+        return _unavailable(
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not list main to find which built-on members of {tree.verified_commit} have landed',
+        )
+    on_main = frozenset(main_line)
+    landed = max(
+        (position + 1 for position, member in enumerate(tree.members) if not member.own and member.merge_commit in on_main),
+        default=0,
+    )
+    return _MainBase(commit=tree.members[landed - 1].merge_commit if landed else root, landed_members=landed)
 
 
 def _read_history(git: ScheduleGit, tree: TestedTree, history_cap: int) -> _History | ScheduleUnavailable:
@@ -298,14 +334,21 @@ def _read_history(git: ScheduleGit, tree: TestedTree, history_cap: int) -> _Hist
             ScheduleUnavailableReason.TIP_UNRESOLVED,
             f'verified commit {tree.verified_commit} or root {tree.root_commit} does not resolve',
         )
-    listing = git.first_parent(root, history_cap)
+    base = _main_base(git, tree, root, history_cap)
+    if isinstance(base, ScheduleUnavailable):
+        return base
+    listing = git.first_parent(base.commit, history_cap)
     entries = git.tree_entries(tip)
     tree_diff = git.changed_paths(root, tip)
     if listing is None or entries is None or tree_diff is None:
         return _unavailable(
-            ScheduleUnavailableReason.TIP_UNRESOLVED, f'git could not list the history of {root} or the tree of {tip}',
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not list the history of {base.commit} or the tree of {tip}',
         )
-    return _History(tip=tip, root=root, listing=listing, entries=entries, tree_diff=tree_diff)
+    return _History(
+        tip=tip, main_base=base.commit, landed_members=base.landed_members, listing=listing, entries=entries,
+        tree_diff=tree_diff,
+    )
 
 
 def _read_store(
@@ -373,11 +416,11 @@ class _MainLine:
     placed: tuple[tuple[int, _MoveRow], ...]
     newest_recorded: int
 
-    def position(self, git: ScheduleGit, root: str, commit: str) -> int | None:
-        """Where a commit's coverage sits: its merge-base with the root, on the listing."""
+    def position(self, git: ScheduleGit, newest: str, commit: str) -> int | None:
+        """Where a commit's coverage sits: its merge-base with *newest*, the listing's index 0, on the listing."""
         if commit in self.index_of:
             return self.index_of[commit]
-        base = git.merge_base(commit, root)
+        base = git.merge_base(commit, newest)
         return None if base is None else self.index_of.get(base)
 
     def rows_above(self, position: int) -> tuple[_MoveRow, ...]:
@@ -399,7 +442,7 @@ def _top_segment_diff(git: ScheduleGit, line: _MainLine, history: _History) -> f
     """What the advances above the newest recorded move changed; empty when no recorded move is listed."""
     if line.newest_recorded in (0, len(history.listing)):
         return frozenset()
-    return git.changed_paths(history.listing[line.newest_recorded], history.root)
+    return git.changed_paths(history.listing[line.newest_recorded], history.main_base)
 
 
 @dataclass(frozen=True)
@@ -420,7 +463,7 @@ def _covered_at(
     changed_since = git.changed_paths(commit, history.tip)
     if changed_since is None:
         logger.warning('merge test schedule: files covered at %s count as changed; git could not diff it', commit)
-    position = line.position(git, history.root, commit)
+    position = line.position(git, history.main_base, commit)
     if position is None:
         return _CoveredAt(uncovered_members=None, uncovered_moves=None, changed_since=changed_since)
     rows = line.rows_above(position)
@@ -438,26 +481,8 @@ def _helper_changed_modules(changed: frozenset[str], module_configs: Sequence[Mo
     return frozenset(module for module in (owning_module(path, prefixes) for path in helpers) if module is not None)
 
 
-def _red_candidates(test_id: str, enumerated: frozenset[str], by_suffix: Mapping[str, frozenset[str]]) -> frozenset[str]:
-    """Every enumerated file a flake-ledger test id can name; an ambiguous id names them all."""
-    parts = test_id.split('::')
-    if len(parts) >= 2 and not parts[0].endswith('.py') and parts[1].endswith('.py'):
-        module = parts[0].strip('/')
-        qualified = parts[1] if module in ('', '.') else f'{module}/{parts[1]}'
-        return frozenset({qualified}) & enumerated
-    return by_suffix.get(parts[0], frozenset())
-
-
-def _suffix_index(enumeration: Sequence[str]) -> dict[str, frozenset[str]]:
-    index: defaultdict[str, set[str]] = defaultdict(set)
-    for path in enumeration:
-        segments = path.split('/')
-        for start in range(len(segments)):
-            index['/'.join(segments[start:])].add(path)
-    return {suffix: frozenset(paths) for suffix, paths in index.items()}
-
-
-def _observed_at(row: FlakeOccurrenceRow) -> datetime | None:
+def flake_observed_at(row: FlakeOccurrenceRow) -> datetime | None:
+    """When a flake-ledger row was observed, aware; a naive stamp reads as UTC, and an unreadable one is logged."""
     try:
         observed = datetime.fromisoformat(row.observed_at)
     except ValueError:
@@ -472,14 +497,13 @@ def _last_red_at(
     unheated_since: Mapping[str, datetime],
 ) -> dict[str, datetime]:
     """The newest isolation red of each file; a file's reds at or after its unheated would-leak do not count."""
-    enumerated = frozenset(enumeration)
-    by_suffix = _suffix_index(enumeration)
+    index = LedgerIdIndex(enumeration)
     newest: dict[str, datetime] = {}
     for row in flake_rows:
-        observed = _observed_at(row) if row.verdict == FlakeVerdict.fails_in_isolation else None
+        observed = flake_observed_at(row) if row.verdict == FlakeVerdict.fails_in_isolation else None
         if observed is None:
             continue
-        for path in _red_candidates(row.test_id, enumerated, by_suffix):
+        for path in index.files_of(row.test_id):
             if path in unheated_since and observed >= unheated_since[path]:
                 continue
             if path not in newest or observed > newest[path]:
@@ -536,9 +560,10 @@ def _read_snapshot_sync(
     top_diff = _top_segment_diff(git, line, history)
     if top_diff is None:
         return _unavailable(
-            ScheduleUnavailableReason.TIP_UNRESOLVED, f'git could not diff the advances above the newest move to {history.root}',
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not diff the advances above the newest move to {history.main_base}',
         )
-    new_members = len(tree.members)
+    new_members = len(tree.members) - history.landed_members
     covered = {
         commit: _covered_at(git, commit, history, line, new_members, in_flight_below)
         for commit in sorted({view.coverage[path] for path in enumeration if path in view.coverage})
@@ -1019,6 +1044,62 @@ def _read_model_fit_sync(store: ScheduleStore) -> ModelFit | ScheduleUnavailable
 async def read_model_fit(store: ScheduleStore) -> ModelFit | ScheduleUnavailable:
     """The newest stored fit."""
     return await asyncio.to_thread(_read_model_fit_sync, store)
+
+
+def _read_model_fits_sync(store: ScheduleStore, fit_ids: frozenset[int]) -> Mapping[int, ModelFit] | ScheduleUnavailable:
+    try:
+        with _reading(store) as conn:
+            rows = [] if conn is None or not fit_ids else conn.execute(
+                f'SELECT fit_id, fitted_at, payload FROM model_fit WHERE fit_id {_AMONG} ORDER BY fit_id',
+                (json.dumps(sorted(fit_ids)),),
+            ).fetchall()
+    except sqlite3.Error as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: model_fit: {exc}')
+    fits: dict[int, ModelFit] = {}
+    for row in rows:
+        try:
+            fits[row[0]] = _fit_from_row(*row)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            return _unavailable(
+                ScheduleUnavailableReason.STATE_UNREADABLE, f'model fit {row[0]} in {store.path} does not decode: {exc!r}',
+            )
+    return fits
+
+
+async def read_model_fits(store: ScheduleStore, fit_ids: Iterable[int]) -> Mapping[int, ModelFit] | ScheduleUnavailable:
+    """The stored fits among *fit_ids*, by id; an id not stored is absent, and a missing store reads as none."""
+    return await asyncio.to_thread(_read_model_fits_sync, store, frozenset(fit_ids))
+
+
+@dataclass(frozen=True)
+class LeakRow:
+    """One row of the leak table (§6.3); leaf B4 is its producer."""
+
+    episode_id: str
+    file: str | None
+    leak_class: str | None
+    cause_sha: str | None
+    cause_task_id: str | None
+    detected_by: str | None
+    move_seq: int | None
+    members_exposed: int | None
+
+
+def _read_leaks_sync(store: ScheduleStore) -> tuple[LeakRow, ...] | ScheduleUnavailable:
+    try:
+        with _reading(store) as conn:
+            rows = [] if conn is None else conn.execute(
+                'SELECT episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
+                'members_exposed FROM leak ORDER BY rowid'
+            ).fetchall()
+    except sqlite3.Error as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: leak: {exc}')
+    return tuple(LeakRow(*row) for row in rows)
+
+
+async def read_leaks(store: ScheduleStore) -> tuple[LeakRow, ...] | ScheduleUnavailable:
+    """Every leak row in write order; none when the store does not exist, which is never created."""
+    return await asyncio.to_thread(_read_leaks_sync, store)
 
 
 @dataclass(frozen=True)

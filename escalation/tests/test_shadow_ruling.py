@@ -41,7 +41,6 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from escalation.scan import iter_all_escalation_paths
 from escalation.shadow_ruling import (
-    COMPARABLE_ACTIONS,
     DETECTABLE_GATES,
     FIRST_TRANCHE_CLASSES,
     GATED_CATEGORIES,
@@ -884,7 +883,7 @@ class TestComparabilityIsDecidedFromBothSides:
 class TestSelfResolvedBucket:
     """The bucket task 5361 made necessary.
 
-    `escalation/src/escalation/classify.py::_HUMAN_RESOLVERS` contains
+    `escalation/src/escalation/authority.py::HUMAN_IDENTITIES` contains
     `escalation-watcher`, so a watcher that stamps a proposal and then closes
     the record itself is read back in the SAME tier as a Leo ruling. Without
     this bucket the session inflates its own class toward its own adoption
@@ -1438,21 +1437,6 @@ class TestSweepRobustness:
             report.gated_stamps = 5  # type: ignore[misc]
         with pytest.raises(dataclasses.FrozenInstanceError):
             klass.agreed = 5  # type: ignore[misc]
-
-
-def test_comparable_actions_stay_in_lockstep_with_the_c1_vocabulary():
-    """COMPARABLE_ACTIONS is a local copy, so it needs a pin.
-
-    `escalation.server` is not importable from `escalation.shadow_ruling`
-    without inverting the layer direction (a pure archive reader would drag in
-    fastmcp), so the identity is held here by a cross-module TEST import — the
-    convention `escalation/src/escalation/authority.py` already uses for the
-    watcher identity string. Add a C1 action to the reversible list and this
-    fails rather than silently reporting the new action as `not_comparable`.
-    """
-    from escalation.server import RESOLVE_ACTIONS
-
-    assert REVERSIBLE_ACTIONS & frozenset(RESOLVE_ACTIONS) == COMPARABLE_ACTIONS
 
 
 _LANDING_PROVENANCE = 'landing_provenance'

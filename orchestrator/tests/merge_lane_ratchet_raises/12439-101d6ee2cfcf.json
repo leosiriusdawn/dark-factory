@@ -1,0 +1,18 @@
+{
+  "task_id": "12439",
+  "reason": "known-red: a book entry exempts a partial pass from the red-main withholding only in mode on (review amendment)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_pass.py",
+      "baseline": 24,
+      "current": 25
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/known_red_pass.py::unowned_ids",
+      "baseline": 3,
+      "current": 4
+    }
+  ]
+}

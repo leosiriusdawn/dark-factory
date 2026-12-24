@@ -323,7 +323,7 @@ class TestTaskCuratorGates:
         curator = TaskCurator(
             config, embedder=_embedder(NARROW), qdrant_client=qdrant, width_guard=_guard(config, registry),
         )
-        candidate = CandidateTask(title='t', description='d', files_to_modify=[], priority='low')
+        candidate = CandidateTask(title='t', description='d', files=[], priority='low')
 
         with caplog.at_level(logging.WARNING, logger='fused_memory.middleware.task_curator'):
             await curator.record_task('1', candidate, project_id)

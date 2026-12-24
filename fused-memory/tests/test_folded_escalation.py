@@ -1014,6 +1014,18 @@ async def _no_parked_or_in_flight_writes() -> int:
     return 0
 
 
+def _triage_rollout_alert(module: Any, project_root: str) -> object:
+    from fused_memory.services.triage_controls import AlertKind, AlertRecord
+
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    alert = AlertRecord(
+        dedup_key='stop:e1:r1', kind=AlertKind.STOP, epoch_id='e1', report_id='r1',
+        enqueued_at=at, next_attempt_at=at,
+    )
+    facts = module.AlertFacts(reason='gates', observed={}, required={}, affected_ops=0)
+    return module.emit_triage_rollout_escalation(project_root, alert, facts)
+
+
 def _plan_cap(module: Any, project_root: str) -> object:
     since = datetime(2026, 11, 24, 12, tzinfo=UTC)
     snapshot = PlanRouteSnapshot(
@@ -1194,6 +1206,12 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         lambda m, root: m.file_host_half_successor_failure(
             root, parent_id='42', tag=None, host_paths=('scripts/x@.timer',), reason='RuntimeError: x',
         ),
+        1,
+    ),
+    _Filer(
+        'triage_alerts',
+        'fused_memory.server.triage_alerts',
+        _triage_rollout_alert,
         1,
     ),
 )
@@ -1509,6 +1527,7 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.server.markup_tripwire import (
         _RESIDUE_ANCHOR_TASK_ID as TRIPWIRE_RESIDUE_ANCHOR,
     )
+    from fused_memory.server.triage_alerts import ANCHOR_PREFIX as TRIAGE_ROLLOUT_ANCHOR_PREFIX
     from fused_memory.server.write_triage import (
         _ANCHOR_TASK_ID as WRITE_TRIAGE_ANCHOR,
     )
@@ -1567,6 +1586,7 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'falkor_server_alarm unreadable': FALKOR_ANCHORS[FalkorAlarmKind.UNREADABLE],
         'billing_exhaustion_alarm': BILLING_EXHAUSTION_ANCHOR,
         'plan_cap_alarm': PLAN_CAP_ANCHOR,
+        'triage_alerts prefix': TRIAGE_ROLLOUT_ANCHOR_PREFIX,
         'followup_promotion_escalation': FOLLOWUP_PROMOTION_ANCHOR,
         'host_half_successor_escalation': HOST_HALF_SUCCESSOR_ANCHOR,
         # -- markup_guard, which CALLS the tripwire's filers with anchors of

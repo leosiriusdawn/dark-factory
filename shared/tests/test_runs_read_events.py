@@ -17,12 +17,15 @@ import pytest
 
 from shared.run_events import EventType
 from shared.runs_read.events import (
+    EventRow,
     MalformedEventRow,
+    NewestEvents,
     decode_event_row,
     events_of_any_type,
     events_of_types,
     first_event_at,
     latest_event_per_task,
+    newest_events_per_type,
     tasks_with_event,
 )
 from shared.runs_read.fixture import write_runs_db_fixture
@@ -555,3 +558,97 @@ def test_first_event_at_is_the_aware_earliest_timestamp_of_any_type(tmp_path):
 
     assert first == datetime(2026, 2, 1, 8, 30, tzinfo=UTC)
     assert first is not None and first.tzinfo is not None
+
+
+# -- newest_events_per_type -------------------------------------------------
+
+
+def test_newest_events_per_type_lists_the_newest_rows_of_each_type_in_id_order(tmp_path):
+    types = [_STARTED, _END, _PHASE, _STARTED, _END, _PHASE, _STARTED, _END, _PHASE]
+    db = _db(tmp_path, [{"event_type": t} for t in types])
+
+    newest = _read(db, newest_events_per_type([_STARTED, _END, _PHASE], per_type=2))
+
+    assert isinstance(newest, NewestEvents)
+    assert [r.id for r in newest.rows] == [4, 5, 6, 7, 8, 9]
+    assert all(isinstance(r, EventRow) for r in newest.rows)
+    assert [r.event_type for r in newest.rows] == types[3:]
+
+
+def test_newest_events_per_type_totals_every_requested_type_over_the_window(tmp_path):
+    db = _db(tmp_path, [{"event_type": t} for t in (_STARTED, _STARTED, _STARTED, _END)])
+
+    newest = _read(db, newest_events_per_type([_STARTED, _END, _PHASE], per_type=2))
+
+    assert dict(newest.totals) == {_STARTED: 3, _END: 1, _PHASE: 0}
+    assert [r.id for r in newest.rows] == [2, 3, 4]
+
+
+def test_newest_events_per_type_window_is_half_open_and_bounds_rows_and_totals(tmp_path):
+    stamps = [
+        "2026-03-01T11:59:59+00:00",
+        "2026-03-01T12:00:00+00:00",
+        "2026-03-01T12:30:00+00:00",
+        "2026-03-01T13:00:00+00:00",
+    ]
+    db = _db(tmp_path, [{"event_type": _STARTED, "timestamp": s} for s in stamps])
+    since = datetime(2026, 3, 1, 12, tzinfo=UTC)
+
+    newest = _read(db, newest_events_per_type(
+        [_STARTED], per_type=5, since=since, until=since + timedelta(hours=1),
+    ))
+
+    assert [r.id for r in newest.rows] == [2, 3]
+    assert dict(newest.totals) == {_STARTED: 2}
+
+
+def test_newest_events_per_type_ignores_other_types(tmp_path):
+    db = _db(tmp_path, [{"event_type": t} for t in (_PHASE, _STARTED, _PHASE)])
+
+    newest = _read(db, newest_events_per_type([_STARTED], per_type=5))
+
+    assert [r.id for r in newest.rows] == [2]
+    assert dict(newest.totals) == {_STARTED: 1}
+
+
+@pytest.mark.parametrize("per_type", [0, -3])
+def test_newest_events_per_type_refuses_a_per_type_below_one_naming_it(per_type):
+    with pytest.raises(ValueError) as excinfo:
+        newest_events_per_type([_STARTED], per_type=per_type)
+
+    assert str(per_type) in str(excinfo.value)
+
+
+def test_newest_events_per_type_refuses_empty_types():
+    with pytest.raises(ValueError):
+        newest_events_per_type([], per_type=1)
+
+
+def _untyped_newest(types):
+    return newest_events_per_type(types, per_type=1)
+
+
+def test_newest_events_per_type_refuses_a_plain_string_type_naming_it():
+    with pytest.raises(TypeError) as excinfo:
+        _untyped_newest([_STARTED, "task_started"])
+
+    assert "'task_started'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("bound", ["since", "until"])
+def test_newest_events_per_type_refuses_a_naive_bound_naming_it(bound):
+    naive = datetime(2026, 3, 1, 12, 0)
+
+    with pytest.raises(ValueError) as excinfo:
+        newest_events_per_type([_STARTED], per_type=1, **{bound: naive})
+
+    assert repr(naive) in str(excinfo.value)
+
+
+def test_newest_events_per_type_names_a_listed_row_whose_data_is_not_an_object(tmp_path):
+    db = _db(tmp_path, [{"event_type": _STARTED}, {"event_type": _STARTED, "data": "[1]"}])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, newest_events_per_type([_STARTED], per_type=1))
+
+    assert "events row 2:" in str(excinfo.value)

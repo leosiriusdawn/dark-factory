@@ -26,10 +26,10 @@ from typing import Any
 import pytest
 from _escalation_seed import seed_escalation
 from _raw_records import raw_record_text
+from shared import escalation_layout
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
 import escalation.queue as queue_module
-from escalation import archive
 from escalation.amendments import MAX_AMENDMENTS
 from escalation.models import Escalation
 from escalation.queue import ClaimResult, EscalationQueue
@@ -69,6 +69,10 @@ _PENDING_TIER_CALLS: dict[str, tuple[Callable[[EscalationQueue, str], Any], Any]
         lambda q, i: q.claim_policy_class(
             i, policy_class='p', claimed_by='c', refuse=lambda _esc: None,
         ),
+        ClaimResult(record=None, refusal=None),
+    ),
+    'release_policy_class': (
+        lambda q, i: q.release_policy_class(i, refuse=lambda _esc: None),
         ClaimResult(record=None, refusal=None),
     ),
     'release_merge_halt': (lambda q, i: q.release_merge_halt(i, note='n'), None),
@@ -137,7 +141,7 @@ class TestArchivedRecordIsNeverTouched:
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _seed(queue)
         assert queue.resolve(esc.id, 'done') is not None
-        [archived_path] = (queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob(f'{esc.id}.json')
+        [archived_path] = (queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob(f'{esc.id}.json')
         assert not _root_file(queue, esc.id).exists()
         return queue, esc.id, archived_path, archived_path.read_bytes()
 

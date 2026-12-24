@@ -123,6 +123,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/fused-memory-link-heal.sh",
         "scripts/fused-memory-memory-eval.sh",
         "scripts/fused-memory-overtaken-claims.sh",
+        "scripts/fused-memory-triage.sh",
         "scripts/install-declared-files-remap-timer.sh",
         "scripts/install-exception-owner-sweep-timer.sh",
         "scripts/install-lock-charter-drift-check-timer.sh",

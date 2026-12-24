@@ -22,11 +22,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from _dashboard_helpers import dump_artifact
-from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cost_store import CostStore
+from shared.escalation_layout import archive_dir_for_date
 from shared.runs_read.fixture import write_runs_db_fixture
+
+from dashboard.data.merge_queue import RECENT_VERIFY_ROWS_CAP
 
 FLEET_RUN_ID = 'run-payload-fleet'
 """The one orchestrator run every ledger row belongs to, so invocations join their task results."""
@@ -156,10 +158,13 @@ _MERGE_OUTCOMES = ('done', 'done', 'done', 'conflict', 'blocked', 'cas_retry')
 def seed_merge_events(
     runs_db: Path, task_ids: Sequence[str], merges: int, trains: int, *, history_days: int, now: datetime,
 ) -> None:
-    """*merges* merge attempts spread evenly over *history_days*, and the *trains* newest train merges.
+    """*merges* merge attempts spread evenly over *history_days*, the *trains* newest train merges,
+    and the merge verifies, cancelled verifies and voided verdicts beside them.
 
     Each attempt names a task of *task_ids* in turn, so the recent table's
-    title lookups resolve against the fleet.
+    title lookups resolve against the fleet. The verify-side rows
+    (:func:`_verify_activity`) overfill every Recent verifies cap, as df's
+    all-time store does.
     """
     _ensure_runs_db(runs_db)
     span = timedelta(days=history_days)
@@ -187,8 +192,52 @@ def seed_merge_events(
         conn.executemany(
             'INSERT INTO events (timestamp, run_id, task_id, event_type, phase, data, duration_ms) '
             'VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [*attempts, *train_merges],
+            [*attempts, *train_merges, *_verify_activity(task_ids, span, now)],
         )
+
+
+_VERIFY_ROWS_SEEDED = RECENT_VERIFY_ROWS_CAP + 5
+"""Rows of each verify-side type: past the per-type cap, so the served lists are full and the totals exceed them."""
+
+
+def _verify_activity(task_ids: Sequence[str], span: timedelta, now: datetime) -> list[tuple]:
+    """merge_verify, merge_verify_cancelled and verdict_voided rows spread evenly over *span*.
+
+    One verify in four is deep, naming a three-task chain; the rest are single
+    verifies naming one task. Each merge_verify carries only the keys the
+    Recent verifies list serves, never the producer's units or schedule.
+    """
+    def at(n: int) -> str:
+        return (now - span * (n + 1) / (_VERIFY_ROWS_SEEDED + 1)).isoformat()
+
+    def task(n: int) -> str:
+        return task_ids[n % len(task_ids)]
+
+    def verify(n: int) -> dict:
+        deep = n % 4 == 0
+        chain = [task(n + k) for k in range(3 if deep else 1)]
+        return {
+            'runner': f'verify-host-{n % 3}', 'passed': n % 5 != 0, 'duration_ms': 600_000 + 7_919 * n,
+            'runner_reason': 'prefer_remote_free', 'base_relation': 'stacked' if deep else 'main',
+            'chain_items': len(chain), 'chain_task_ids': chain,
+        }
+
+    def cancel(n: int) -> dict:
+        return {'elapsed_ms': 120_000 + 1_009 * n, 'fraction': 0.25, 'cause': 'cascade', 'host': f'verify-host-{n % 3}'}
+
+    def void(n: int) -> dict:
+        return {
+            'reason': 'dead_base', 'item_commit': hashlib.sha1(f'fleet-void-commit-{n}'.encode()).hexdigest(),
+            'killer': {'site': 'head_failed', 'task_id': task(n + 1)},
+        }
+
+    return [
+        (at(n), FLEET_RUN_ID, task(n), event_type, 'merge', json.dumps(build(n)), None)
+        for event_type, build in (
+            ('merge_verify', verify), ('merge_verify_cancelled', cancel), ('verdict_voided', void),
+        )
+        for n in range(_VERIFY_ROWS_SEEDED)
+    ]
 
 
 @dataclass(frozen=True)

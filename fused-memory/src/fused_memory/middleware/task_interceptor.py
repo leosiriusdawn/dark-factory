@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import json
 import logging
@@ -22,6 +23,7 @@ from shared.cancel_dispositions import (
     DispositionSource,
     sibling_lookup_values,
 )
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 from shared.declared_files import (
     DECLARED_FILES_KEY,
     FilesToModifyRetiredError,
@@ -155,8 +157,7 @@ from fused_memory.middleware.deferral_gate import StatusWriteScope
 from fused_memory.middleware.deterministic_task_guard import (
     GUARDED_METADATA_KEYS,
     SCRIPT_STAT_KEYS,
-    deterministic_task_error,
-    deterministic_task_violations,
+    judge_update_write,
 )
 from fused_memory.middleware.done_provenance import (
     GitProbeRunner,
@@ -3351,7 +3352,7 @@ class TaskInterceptor:
             title=title,
             description=str(kwargs.get('description') or ''),
             details=str(kwargs.get('details') or ''),
-            files_to_modify=files,
+            files=files,
             priority=str(kwargs.get('priority') or 'medium'),
             spawned_from=spawned_from_of(meta),
             spawn_context=str(meta.get('spawn_context') or 'manual'),
@@ -3388,7 +3389,7 @@ class TaskInterceptor:
         if registry is None:
             return PathGuardVerdict(outcome='ok', project_id=project_id)
         files = (
-            candidate.files_to_modify if candidate is not None
+            candidate.files if candidate is not None
             else self._extract_meta_files(kwargs)
         )
         return check_files_for_scope(files, project_id, registry)
@@ -3421,7 +3422,7 @@ class TaskInterceptor:
         if registry is None:
             return None
         files = (
-            candidate.files_to_modify if candidate is not None
+            candidate.files if candidate is not None
             else self._extract_meta_files(kwargs)
         )
         return all_files_foreign_owner(files, project_id, registry)
@@ -3594,6 +3595,8 @@ class TaskInterceptor:
         kwargs: dict[str, Any],
         project_root: str,
         project_id: str,
+        *,
+        cap_wait_sanity_secs: float | None = None,
     ) -> None:
         """Soft-signal branch: adjudicate a fileless misfile candidate.
 
@@ -3628,6 +3631,15 @@ class TaskInterceptor:
           is solely about producing a signal where none exists at all.
         * PROSE-ADVISORY fired — already stamped and escalated; running here
           would double-stamp.
+
+        A CAPPED inline adjudication (task 14768) is deferred, never censused
+        as a failure: :meth:`_defer_soft_scope_branch` re-runs this branch in a
+        tracked background task with *cap_wait_sanity_secs* set to the shared
+        default patience, on a deep copy of *kwargs* because the submission
+        has moved on by then.  That run's census line (``deferred=True``) and
+        enforce-mode advisory are its product; its metadata stamp lands only
+        on the copy.  ``None`` (the inline call) means the adjudicator's own
+        inline bound.
         """
         finding = self._soft_scope_check(candidate, kwargs, project_id)
         adjudicator = self._path_scope_adjudicator
@@ -3642,6 +3654,10 @@ class TaskInterceptor:
         # matched on, via the same extraction helper.
         title, description, details = self._soft_scope_texts(candidate, kwargs)
         prompt_description = '\n'.join(p for p in (description, details) if p)
+        patience = (
+            {} if cap_wait_sanity_secs is None
+            else {'cap_wait_sanity_secs': cap_wait_sanity_secs}
+        )
         try:
             adjudication = await adjudicator.adjudicate(
                 title=title,
@@ -3650,6 +3666,7 @@ class TaskInterceptor:
                 project_id=project_id,
                 suggested_project=finding.suggested_project,
                 project_root=project_root,
+                **patience,
             )
         except Exception:
             # adjudicate() is documented never to raise, but this branch is a
@@ -3662,6 +3679,15 @@ class TaskInterceptor:
                 'treating as no-signal',
                 project_id,
                 exc_info=True,
+            )
+            return None
+
+        kinds = ','.join(sig.kind for sig in finding.signals)
+        deferred_run = cap_wait_sanity_secs is not None
+        if getattr(adjudication, 'capped', False) and not deferred_run:
+            self._defer_soft_scope_branch(
+                candidate, kwargs, project_root, project_id,
+                kinds=kinds, suggested_project=finding.suggested_project,
             )
             return None
 
@@ -3679,12 +3705,13 @@ class TaskInterceptor:
         enforced = soft_scope_enforced()
         logger.warning(
             'soft_scope_lint.flagged kinds=%s suggested_project=%s '
-            'verdict=%s failed=%s enforced=%s',
-            ','.join(sig.kind for sig in finding.signals),
+            'verdict=%s failed=%s enforced=%s deferred=%s',
+            kinds,
             finding.suggested_project,
             getattr(adjudication, 'verdict', None),
             getattr(adjudication, 'failed', None),
             enforced,
+            deferred_run,
         )
 
         # ENFORCE — advisory only, and ONLY on an affirmatively CONFIRMED
@@ -3718,6 +3745,56 @@ class TaskInterceptor:
             kwargs, transport, source='soft-signal',
         )
         return None
+
+    def _defer_soft_scope_branch(
+        self,
+        candidate: CandidateTask | None,
+        kwargs: dict[str, Any],
+        project_root: str,
+        project_id: str,
+        *,
+        kinds: str,
+        suggested_project: str | None,
+    ) -> None:
+        """Re-run a capped soft-scope adjudication in a tracked background task.
+
+        The ``soft_scope_lint.deferred`` line is written before the wait, so a
+        firing whose deferred run a restart loses is still counted: it is a
+        deferral with no ``deferred=True`` census line after it.  The deferred
+        run has no caller left to see it raise, so its own done-callback logs
+        the failure when it happens rather than at :meth:`drain`.
+        """
+        logger.warning(
+            'soft_scope_lint.deferred kinds=%s suggested_project=%s enforced=%s',
+            kinds, suggested_project, soft_scope_enforced(),
+        )
+        deferred = asyncio.create_task(
+            self._soft_scope_branch(
+                candidate, copy.deepcopy(kwargs), project_root, project_id,
+                cap_wait_sanity_secs=DEFAULT_CAP_WAIT_SANITY_SECS,
+            ),
+            name=f'soft-scope-deferred-{project_id}',
+        )
+        self._background_tasks.add(deferred)
+        deferred.add_done_callback(self._background_tasks.discard)
+        deferred.add_done_callback(
+            lambda t: self._log_soft_scope_deferral_failure(
+                t, project_id=project_id, suggested_project=suggested_project,
+            ),
+        )
+
+    @staticmethod
+    def _log_soft_scope_deferral_failure(
+        task: asyncio.Task, *, project_id: str, suggested_project: str | None,
+    ) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                'soft_scope_lint.deferred_run_failed project_id=%s suggested_project=%s',
+                project_id, suggested_project, exc_info=exc,
+            )
 
     def _escalation_suggested_root(self, suggested_project: str | None) -> str | None:
         """Resolve the filesystem root of *suggested_project*, or ``None``.
@@ -4433,17 +4510,17 @@ class TaskInterceptor:
         # The curator already produced the coherent rewrite — push it to the
         # backend as structured fields. No prompt, no LLM rewrite at the
         # write boundary; sqlite writes the columns directly. The
-        # files_to_modify list is encoded into details (no dedicated
+        # rewrite's files list is encoded into details (no dedicated
         # column; readers parse it back from the FILES_TO_MODIFY marker —
         # kept for compatibility with existing parsers).
-        files_block = '\n'.join(f'  - {f}' for f in rt.files_to_modify)
+        files_block = '\n'.join(f'  - {f}' for f in rt.files)
         details_with_files = f'FILES_TO_MODIFY:\n{files_block}\n\nDETAILS:\n{rt.details}'
         combine_keys: dict[str, Any] = {
             'curator_action': 'combine',
             'curator_justification': decision.justification[:500],
             'combined_at': datetime.now(UTC).isoformat(),
             DECLARED_SCOPE_METADATA_KEY: derive_declared_scope(
-                rt.files_to_modify, rt.description, rt.details, basis='combine',
+                rt.files, rt.description, rt.details, basis='combine',
             ).model_dump(),
         }
         if items_after:
@@ -5849,7 +5926,7 @@ class TaskInterceptor:
                 task_id=task_id,
                 title=candidate.title,
                 description=candidate.description,
-                files_to_modify=candidate.files_to_modify,
+                files=candidate.files,
                 read_statuses=lambda ids: tm.get_statuses(project_root, ids=ids),
                 threshold=curator_cfg.zot_duplicate_score_threshold,
                 limit=curator_cfg.zot_duplicate_search_limit,
@@ -7736,13 +7813,15 @@ async def _deterministic_update_refusal(
     kwargs: Mapping[str, Any],
     known_row: Mapping[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """``deterministic_task_error``'s refusal of the metadata this update leaves behind, or None.
+    """``judge_update_write``'s refusal of the metadata this update leaves behind, or None.
 
     Runs only when the delta touches a key the guard reads, on the stored row merged with the
     delta under the call's mode (*known_row* reused when the call already read it), through
     ``merged_metadata``, so a stored blob that is not an object keeps nothing there, as in the
     backend. The script is stat'ed only for a ``task_kind`` or ``before_done`` delta. Only a
-    violation reading a key the delta touches stops it: see :func:`_introduced_refusal`.
+    violation reading a key the delta touches stops it: see
+    ``fused_memory/middleware/deterministic_task_guard.py::judge_update_write``. A violation
+    reading none of them is legacy state and is let through, logged.
     """
     delta = kwargs.get('metadata')
     mode = kwargs.get('metadata_mode')
@@ -7753,49 +7832,17 @@ async def _deterministic_update_refusal(
         row = known_row if known_row is not None else await tm.get_task(task_id, project_root, kwargs.get('tag'))
         stored = coerce_task_metadata(row.get('metadata'))
     merged = merged_metadata(stored, delta, mode=mode, task_id=task_id)
-    return await asyncio.to_thread(
-        _introduced_refusal, task_id, merged, stored, frozenset(delta), project_root,
+    verdict = await asyncio.to_thread(
+        judge_update_write, merged, None if stored is None else frozenset(delta), project_root,
         stat_script=not SCRIPT_STAT_KEYS.isdisjoint(delta),
     )
-
-
-def _introduced_refusal(
-    task_id: str,
-    merged: dict[str, Any],
-    stored: dict[str, Any] | None,
-    touched: frozenset[str],
-    project_root: str,
-    *,
-    stat_script: bool,
-) -> dict[str, Any] | None:
-    """The deterministic guard's refusal of *merged* that this write is answerable for, or None.
-
-    When *stored* is None (a ``replace`` write, or a stored blob that is not an object, which
-    keeps nothing) the write states the whole result, so the guard's first refusal is its own.
-    Otherwise every violation of *merged* is judged on its own: one reading a key in *touched*
-    (the delta's keys) is this write's, and the first such is returned. One reading none of
-    them has the inputs the stored row has, so it is legacy state from before a rule (such as
-    an unknown ``before_done`` key) and must not lock every later write; it is let through,
-    logged. This is the backend floor's ``incoming_keys`` scoping (tasks 2401/5281), per
-    clause. May stat the script.
-    """
-    if stored is None:
-        return deterministic_task_error(
-            merged.get('task_kind', 'normal'), merged, project_root, stat_script=stat_script,
-        )
-    violations = deterministic_task_violations(
-        merged.get('task_kind', 'normal'), merged, project_root, stat_script=stat_script,
-    )
-    for violation in violations:
-        if not violation.reads.isdisjoint(touched):
-            return violation.error
-    if violations:
+    if verdict.refusal is None and verdict.legacy:
         logger.info(
             'update_task %s: the stored metadata already breaks deterministic guard clause(s) %s '
             'on keys this write leaves alone, so it goes through',
-            task_id, [violation.clause for violation in violations],
+            task_id, [violation.clause for violation in verdict.legacy],
         )
-    return None
+    return verdict.refusal
 
 
 @dataclasses.dataclass(frozen=True)
@@ -8054,7 +8101,7 @@ def _combine_fold(
     try:
         items_before = _stored_items(target_title, target_meta)
         extra = task_items(
-            title=candidate.title, files=candidate.files_to_modify, metadata=candidate_meta,
+            title=candidate.title, files=candidate.files, metadata=candidate_meta,
         )
         items_after = merge_items(items_before, extra)
     except FollowupBundleInvalid as exc:

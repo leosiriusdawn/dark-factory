@@ -481,6 +481,39 @@ class TestRouteHealth:
         health = ledger.route_health(ReaderId.ASTRA, at=T0)
         assert (health.state, health.consecutive_failures) == (RouteState.OPEN, 0)
 
+    def test_a_plan_cap_backs_off_and_never_counts_toward_the_latch(self, ledger: AuditLedger):
+        # Leo's rule (shared/src/shared/cli_invoke.py): a plan's cap is waited out, never a failure.
+        ledger.record_fault(ReaderId.OPUS, ReaderFault.LATE, retry_after=None, at=T0)
+        for _ in range(CONFIG.latch_after_failures + 2):
+            ledger.record_plan_cap(ReaderId.OPUS, retry_after=90.0, at=T0)
+
+        health = ledger.route_health(ReaderId.OPUS, at=T0 + timedelta(seconds=30))
+        assert health.state is RouteState.BACKING_OFF
+        assert health.backing_off_until == T0 + timedelta(seconds=90)
+        assert health.consecutive_failures == 1, 'only the earlier LATE fault counts'
+        assert health.last_fault is ReaderFault.PLAN_CAPPED
+        assert ledger.route_health(ReaderId.OPUS, at=T0 + timedelta(seconds=91)).state is RouteState.OPEN
+        assert ledger.route_health(ReaderId.ASTRA, at=T0).state is RouteState.OPEN
+
+    def test_a_success_clears_a_plan_caps_back_off(self, ledger: AuditLedger):
+        ledger.record_plan_cap(ReaderId.ASTRA, retry_after=90.0, at=T0)
+        ledger.record_success(ReaderId.ASTRA, at=T0 + timedelta(seconds=1))
+
+        health = ledger.route_health(ReaderId.ASTRA, at=T0 + timedelta(seconds=2))
+        assert health.state is RouteState.OPEN
+        assert health.backing_off_until is None
+        assert health.consecutive_failures == 0
+
+    def test_a_plan_cap_leaves_a_latch_in_place(self, ledger: AuditLedger):
+        for _ in range(CONFIG.latch_after_failures):
+            ledger.record_fault(ReaderId.ASTRA, ReaderFault.AUTHENTICATION, retry_after=None, at=T0)
+
+        ledger.record_plan_cap(ReaderId.ASTRA, retry_after=90.0, at=T0)
+
+        health = ledger.route_health(ReaderId.ASTRA, at=T0 + timedelta(days=1))
+        assert health.state is RouteState.LATCHED
+        assert health.consecutive_failures == CONFIG.latch_after_failures
+
 
 class TestRunHeartbeats:
     def test_runs_are_readable_newest_first(self, ledger: AuditLedger):

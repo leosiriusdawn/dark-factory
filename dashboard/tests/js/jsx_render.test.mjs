@@ -22,29 +22,30 @@ import {
   assertSiblingRenders,
   click,
   failureNotices,
+  fillStorageToQuota,
   graphNode,
   listFlat,
+  moduleLocksSection,
   mountInsideBoundary,
   noticeLines,
-  oneByTestId,
   openContainingWindow,
   openTab,
   openWindow,
   orchTaskRow,
   panelTitled,
+  spansDescribedBy,
   statTile,
+  storedKeys,
+  styledColor,
   taskDetailOf,
+  view,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
   burndownBlock,
   burndownProjectBlock,
   escalationAnalytics,
-  memoryEvalCard,
-  memoryEvalEscalation,
-  memoryEvalMetric,
-  memoryEvalVerdict,
-  memoryEvalsPayload,
+  memoryStatus,
   openEscalationItem,
   orchestratorRow,
   performanceEntry,
@@ -61,15 +62,6 @@ import {
 
 const PROJECT = 'p';
 const TAB_PROPS = { projectFilter: [], search: '' };
-
-function spansDescribedBy(root, descriptor) {
-  return [...root.querySelectorAll('span')].filter(
-    span =>
-      span.title === descriptor.title &&
-      span.textContent === descriptor.label &&
-      descriptor.cls.split(' ').every(cls => span.classList.contains(cls)),
-  );
-}
 
 // ── Decision 1: the stranded badge (task_row_cells.js::strandBadgeState) ──
 
@@ -203,14 +195,6 @@ function mountBurnView(harness, show) {
   const { container } = harness.mount(harness.window.DF_TABS.BurnTab, BURN_PROPS);
   show(harness.window, container);
   return statusMixPanel(container);
-}
-
-// A colour as the window's CSSOM serialises a style value: oklch(0.80 ...)
-// reads back as oklch(0.8 ...).
-function styledColor(window, color) {
-  const probe = window.document.createElement('span');
-  probe.style.background = color;
-  return probe.style.background;
 }
 
 function filledPathColors(panel) {
@@ -802,11 +786,6 @@ test("app.jsx leaves a full-page notice naming the error when App's own body thr
 
 const TASKS_PREFERENCE_KEYS = ['df.tasksOpen', 'df.tasksGroupByPrd', 'df.tasks.views'];
 
-function storedKeys(window) {
-  const { localStorage } = window;
-  return Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i));
-}
-
 function viewButton(window, container, key) {
   const { label } = window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.find(view => view.key === key);
   const buttons = [...container.querySelectorAll('.seg button')].filter(button => button.textContent === label);
@@ -821,26 +800,6 @@ function mountTasks(harness) {
   const handle = harness.mount(harness.window.DF_TASKS.TasksTab, TAB_PROPS);
   assert.ok(graphNode(handle.container, task), 'the seeded task never reached the graph');
   return handle;
-}
-
-// Fills storage until jsdom's own quota refuses a single character more, and
-// returns the error that refusal threw.
-function fillStorageToQuota(storage) {
-  let refusal = null;
-  let written = 0;
-  for (let size = 1 << 20; size >= 1; size >>= 1) {
-    const chunk = 'x'.repeat(size);
-    for (;;) {
-      try {
-        storage.setItem(`fill.${written}`, chunk);
-        written += 1;
-      } catch (error) {
-        refusal = error;
-        break;
-      }
-    }
-  }
-  return refusal;
 }
 
 test('tab_tasks.jsx::TasksTab stores none of its preferences while each is at its default', t => {
@@ -1050,13 +1009,6 @@ function seedTaskWithScheduler(window, task, scheduler) {
   seedDashboardData(window, { SCHEDULER: scheduler, __receipt: receiptsFor(window.DF_DATA_LOADER, ['SCHEDULER']) });
 }
 
-// The "Module locks" label and the element it heads, or null when the pane
-// draws no such section.
-function moduleLocksSection(detail) {
-  const label = [...detail.querySelectorAll('.section-lbl')].find(lbl => lbl.textContent.startsWith('Module locks'));
-  return label ? { label, body: label.nextElementSibling } : null;
-}
-
 // What the section is asked to draw, as the helpers it calls answer it.
 function expectedLocksCell(window, task) {
   const D = window.DF_DATA;
@@ -1133,6 +1085,11 @@ test('tab_tasks.jsx::TaskDetail draws each lock chip in the class lockChipStateF
 
 // An inline classifier answers as lockChipStateFor does until the two drift, so
 // the public seam is swapped for a sentinel: a chip it did not classify shows.
+// The swap happens after the build, so it reaches ModuleLocksSection only
+// because the section reads window.DF_SCHED_UTILS at render time. If
+// tab_tasks.jsx bound lockChipStateFor when it loads, that hoist would defeat
+// the swap, not the classifier, and this case would fail without any
+// classifier having been bypassed.
 test('tab_tasks.jsx::TaskDetail classifies every lock chip through window.DF_SCHED_UTILS.lockChipStateFor, with no classifier of its own', t => {
   const harness = openWindow(t);
   const { window } = harness;
@@ -1149,7 +1106,8 @@ test('tab_tasks.jsx::TaskDetail classifies every lock chip through window.DF_SCH
   assert.equal(chips.length, lockSet.length, 'the section must draw one chip per locked path');
   for (const chip of chips) {
     assert.deepEqual([...chip.classList].filter(cls => cls.startsWith('lock-')), ['lock-probe'],
-      `the ${chip.title} chip was not classified by window.DF_SCHED_UTILS.lockChipStateFor`);
+      `the ${chip.title} chip was not classified by window.DF_SCHED_UTILS.lockChipStateFor, or the section ` +
+      'binds lockChipStateFor at load, so the post-build swap could not reach it');
   }
 });
 
@@ -1266,244 +1224,6 @@ test('tabs.jsx::LocksCell draws a key held against the task before a key shared 
   assert.deepEqual(chipPaths, [full.path, shared.path], 'the key held against the task must draw first');
 });
 
-// ── The memory-eval section (tab_memory_evals.jsx::MemoryEvalsSection) ──
-
-const MEMORY_EVAL_ID = 'e1-retrieval-health';
-const TRIPWIRE = 'topic-canonical-present';
-
-// The section mounted over `payload`, with every onNavigate call recorded.
-function mountMemoryEvals(t, payload) {
-  const harness = openWindow(t);
-  const { window } = harness;
-  seedDashboardData(window, {
-    MEMORY_EVALS: payload,
-    __receipt: receiptsFor(window.DF_DATA_LOADER, ['MEMORY_EVALS']),
-  });
-  const navigations = [];
-  const { container } = harness.mount(window.DF_MEMORY_EVALS.MemoryEvalsSection, {
-    onNavigate: (...args) => navigations.push(args),
-  });
-  return { window, container, navigations };
-}
-
-const STORM_NOTE = 'link suppressed — storm aggregate';
-
-const ownVerdicts = metric => metric.verdicts.filter(verdict => verdict.item == null);
-const itemVerdicts = metric => metric.verdicts.filter(verdict => verdict.item != null);
-
-// The rendered table rows in payload order: per metric, one row holding the
-// verdicts that judge the metric as a whole, then one row per item verdict.
-function metricRowElements(container, metrics) {
-  const trs = [...container.querySelectorAll('tbody tr')];
-  const expected = metrics.flatMap(metric => [
-    { metric, item: null, verdicts: ownVerdicts(metric) },
-    ...itemVerdicts(metric).map(verdict => ({ metric, item: verdict.item, verdicts: [verdict] })),
-  ]);
-  assert.equal(trs.length, expected.length, 'each metric must render one row plus one row per item verdict');
-  return expected.map((row, i) => ({ ...row, tr: trs[i] }));
-}
-
-function escalationLinks(root) {
-  return [...root.querySelectorAll('[data-testid="memory-eval-escalation-link"]')];
-}
-
-function occurrences(text, needle) {
-  return text.split(needle).length - 1;
-}
-
-// The one span in `tr` that renders verdictBadge(verdict): its words, its
-// classes, and the evaluator's verdict_detail as its title.
-function renderedBadge(window, tr, verdict) {
-  const badge = window.DF_MEMORY_EVALS_FMT.verdictBadge(verdict);
-  const spans = spansDescribedBy(tr, { ...badge, title: verdict.verdict_detail || '' });
-  assert.equal(spans.length, 1, `${verdict.item ?? 'item-less'}: expected one span reading "${badge.label}"`);
-  return spans[0];
-}
-
-// What every rendered row must show of its own verdicts, and nothing more: each
-// verdict's badge, a link only for a linked verdict, the storm note only on a
-// storm_collapsed one, the fingerprint only where the entry carries one, and a
-// trend chart in the metric's own row alone.
-function assertRendersItsVerdicts(window, row) {
-  const { metric, item, verdicts, tr } = row;
-  const where = `${metric.metric_id} ${item ?? '(metric row)'}`;
-  for (const verdict of verdicts) renderedBadge(window, tr, verdict);
-
-  const linked = verdicts.filter(verdict => verdict.escalation);
-  const links = escalationLinks(tr);
-  assert.equal(links.length, linked.length, `${where} renders ${links.length} escalation links`);
-  linked.forEach((verdict, i) => assert.ok(links[i].textContent.includes(verdict.escalation.id), links[i].textContent));
-
-  assert.equal(
-    occurrences(tr.textContent, STORM_NOTE),
-    verdicts.filter(verdict => verdict.parity === 'storm_collapsed').length,
-    `${where}: the storm-suppression note and the storm_collapsed verdicts disagree`,
-  );
-
-  for (const verdict of verdicts) {
-    if (verdict.fingerprint) assert.ok(tr.textContent.includes(`fp ${verdict.fingerprint}`), `${where}: no fp line`);
-  }
-  if (verdicts.every(verdict => !verdict.fingerprint)) {
-    assert.ok(!tr.textContent.includes('fp '), `${where} renders an fp line for no fingerprint: ${tr.textContent}`);
-  }
-
-  const charts = tr.querySelectorAll('[data-testid="memory-eval-trend-chart"]').length;
-  assert.equal(charts, item === null ? 1 : 0, `${where} renders ${charts} trend charts`);
-}
-
-// Each item row names its own item and no other; the metric's own row names none.
-function assertItemsNamed(rows) {
-  const items = rows.map(row => row.item).filter(item => item !== null);
-  for (const row of rows) {
-    const firstCell = row.tr.querySelector('td').textContent;
-    if (row.item === null) assert.ok(firstCell.includes(row.metric.metric_id), firstCell);
-    else assert.ok(firstCell.includes(`item ${row.item}`), `the item is not named in its row: ${firstCell}`);
-    for (const other of items) {
-      assert.equal(row.tr.textContent.includes(other), other === row.item, `the ${row.item ?? 'metric'} row and ${other} disagree`);
-    }
-  }
-}
-
-test("tab_memory_evals.jsx::MemoryEvalsSection renders each parity state in verdictBadge's words and links only open escalations", t => {
-  const alarmed = memoryEvalEscalation('esc-alarmed');
-  const recovered = memoryEvalEscalation('esc-recovered');
-  const metrics = [
-    memoryEvalMetric({
-      limit_ref: 'alpha=0.002777777777777778',
-      verdicts: [memoryEvalVerdict({
-        verdict: 'alarm', verdict_detail: '12/30 against a pooled baseline of 72/90 over 3 run(s).',
-        fingerprint: alarmed.dedupe_fingerprint, escalation: alarmed, parity: 'alarmed_open',
-      })],
-    }),
-    memoryEvalMetric({
-      metric_id: 'dangling-pointers', kind: 'count', rule_kind: 'count',
-      verdicts: [memoryEvalVerdict({
-        verdict: 'no_alarm', fingerprint: recovered.dedupe_fingerprint, escalation: recovered, parity: 'recovered_open',
-      })],
-    }),
-    memoryEvalMetric({
-      metric_id: 'superseded-above-successor', kind: 'count', rule_kind: 'count',
-      verdicts: [memoryEvalVerdict({ verdict: 'insufficient_data', fingerprint: 'fp-insufficient', parity: 'insufficient_data' })],
-    }),
-    memoryEvalMetric({
-      metric_id: TRIPWIRE, kind: 'tripwire', rule_kind: 'tripwire',
-      verdicts: [{ item: 't-recon-watcher-triage', verdict: 'grandfathered', parity: 'grandfathered', escalation: null }],
-    }),
-  ];
-  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)] });
-  const { window, container, navigations } = mountMemoryEvals(t, payload);
-
-  const rows = metricRowElements(container, metrics);
-  for (const row of rows) {
-    assertRendersItsVerdicts(window, row);
-    for (const verdict of row.verdicts) {
-      const badge = renderedBadge(window, row.tr, verdict);
-      if (!verdict.escalation) assert.ok(!badge.classList.contains('bad'), `${verdict.parity} renders alarm-shaped: ${badge.className}`);
-    }
-  }
-  assert.equal(occurrences(container.textContent, metrics[0].limit_ref), 1, 'limit_ref renders once, on its metric row');
-  assert.ok(rows[0].tr.textContent.includes(metrics[0].limit_ref));
-
-  click(window, escalationLinks(rows[0].tr)[0]);
-  assert.equal(navigations.length, 1);
-  const [view, target] = navigations[0];
-  assert.equal(view, 'esc');
-  assert.deepEqual({ ...target }, { queue: payload.escalation_queue, id: alarmed.id });
-});
-
-test('tab_memory_evals.jsx::MemoryEvalsSection under a storm renders one aggregate banner and no per-metric links', t => {
-  const aggregate = memoryEvalEscalation('esc-storm-aggregate');
-  const storm = {
-    triggered: true, alarm_count: 3, aggregate_fingerprint: aggregate.dedupe_fingerprint, escalation: aggregate,
-  };
-  const collapsed = ['canonical-in-top-5', 'dangling-pointers'].map(metricId =>
-    memoryEvalMetric({
-      metric_id: metricId,
-      verdicts: [memoryEvalVerdict({ verdict: 'alarm', fingerprint: `fp-${metricId}`, parity: 'storm_collapsed' })],
-    }),
-  );
-  const tripwire = memoryEvalMetric({
-    metric_id: TRIPWIRE, kind: 'tripwire', rule_kind: 'tripwire',
-    verdicts: [
-      memoryEvalVerdict({ item: 't-alpha', verdict: 'alarm', fingerprint: 'fp-t-alpha', parity: 'storm_collapsed' }),
-      { item: 't-recon-watcher-triage', verdict: 'grandfathered', parity: 'grandfathered', escalation: null },
-    ],
-  });
-  const metrics = [...collapsed, tripwire];
-  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)], storm_escape: storm });
-  const { window, container } = mountMemoryEvals(t, payload);
-
-  const banner = oneByTestId(container, 'memory-eval-storm-banner');
-  assert.ok(banner.textContent.includes(`${storm.alarm_count} alarms`), banner.textContent);
-  const bannerLinks = escalationLinks(banner);
-  assert.equal(bannerLinks.length, 1, 'the banner must link the aggregate escalation');
-  assert.ok(bannerLinks[0].textContent.includes(aggregate.id), bannerLinks[0].textContent);
-
-  for (const row of metricRowElements(container, metrics)) assertRendersItsVerdicts(window, row);
-  assert.equal(occurrences(container.textContent, STORM_NOTE), 3, 'one storm note per storm_collapsed verdict');
-  assert.equal(escalationLinks(container).length, 1, 'only the banner may link an escalation under a storm');
-});
-
-test("tab_memory_evals.jsx::MemoryEvalsSection renders a tripwire's item verdicts as one row per item under its metric", t => {
-  const alarmed = memoryEvalEscalation('esc-item-1');
-  const limitRef = `grandfather_set_hash=${'f8c4'.repeat(16)}`;
-  const metrics = [
-    memoryEvalMetric({
-      limit_ref: 'alpha=0.002777777777777778',
-      verdicts: [memoryEvalVerdict({
-        verdict: 'no_alarm', verdict_detail: '12/30 against a pooled baseline.', fingerprint: 'fp-window', parity: 'clear',
-      })],
-    }),
-    memoryEvalMetric({
-      metric_id: TRIPWIRE, kind: 'tripwire', rule_kind: 'tripwire', value: 1, limit_ref: limitRef,
-      trend: { values: [1, 1] },
-      verdicts: [
-        memoryEvalVerdict({
-          item: 't-alpha', verdict: 'alarm', verdict_detail: "Item 't-alpha' newly fails and is not grandfathered.",
-          fingerprint: alarmed.dedupe_fingerprint, escalation: alarmed, parity: 'alarmed_open',
-        }),
-        { item: 't-beta', verdict: 'grandfathered', parity: 'grandfathered', escalation: null },
-      ],
-    }),
-  ];
-  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics)] });
-  const { window, container } = mountMemoryEvals(t, payload);
-
-  const rows = metricRowElements(container, metrics);
-  assert.deepEqual(rows.map(row => [row.metric.metric_id, row.item]), [
-    ['canonical-in-top-5', null], [TRIPWIRE, null], [TRIPWIRE, 't-alpha'], [TRIPWIRE, 't-beta'],
-  ]);
-  for (const row of rows) assertRendersItsVerdicts(window, row);
-  assertItemsNamed(rows.filter(row => row.metric.metric_id === TRIPWIRE));
-  assert.equal(occurrences(container.textContent, limitRef), 1, "the tripwire's limit_ref renders once");
-  assert.ok(rows[1].tr.textContent.includes(limitRef), 'limit_ref renders on the metric row, not an item row');
-});
-
-const THREE_RUN_STAMPS = ['20260701T031500Z', '20260702T031500Z', '20260703T031500Z'];
-
-// The one metric row of a card over THREE_RUN_STAMPS whose metric carries `values`.
-function mountMetricOverThreeRuns(t, values) {
-  const metrics = [memoryEvalMetric({ trend: { values } })];
-  const payload = memoryEvalsPayload({ evals: [memoryEvalCard(MEMORY_EVAL_ID, metrics, THREE_RUN_STAMPS)] });
-  const { container } = mountMemoryEvals(t, payload);
-  return metricRowElements(container, metrics)[0].tr;
-}
-
-test("tab_memory_evals.jsx::MemoryEvalMetricRow draws a metric's trend over its eval card's run_stamps", t => {
-  const tr = mountMetricOverThreeRuns(t, [0.9, 0.8, 0.9]);
-  const chart = oneByTestId(tr, 'memory-eval-trend-chart');
-  assert.equal(chart.title, `${THREE_RUN_STAMPS[0]} → ${THREE_RUN_STAMPS[2]}`);
-});
-
-test("tab_memory_evals.jsx::MemoryEvalMetricRow names a metric whose values disagree with its card's run_stamps", t => {
-  const tr = mountMetricOverThreeRuns(t, [0.9, 0.8]);
-  assert.equal(tr.querySelectorAll('[data-testid="memory-eval-trend-chart"]').length, 0, 'a misaligned trend was drawn');
-  const mismatch = oneByTestId(tr, 'memory-eval-trend-mismatch').textContent;
-  assert.match(mismatch, /\b3\b\D+\b2\b/, `the mismatch must name both counts, runs first: ${mismatch}`);
-  const footers = [...tr.querySelectorAll('div')].map(div => div.textContent).filter(text => /\bpts\b/.test(text));
-  assert.deepEqual(footers, ['2 pts'], 'the footer must count the values the trend states read, not the run_stamps');
-});
-
 // ── Decision 12: the filed cell (task_row_cells.js::filedCellState) ──
 
 // TaskDetail's 'filed' kv row: its key span and the value span beside it.
@@ -1546,8 +1266,77 @@ for (const { name, task: buildTask, recorded } of FILED_CASES) {
       assert.notEqual(expected.text, harness.window.DF_DATUM.EM_DASH, 'fixture: the filing time is recorded');
       assert.ok(
         !detail.querySelector('.sub').textContent.includes(expected.text),
-        "the filing time is rendered on the .sub line beside fmtAge's unlabelled reading",
+        "the filing time is rendered on the .sub line beside taskAgeText's unlabelled reading",
       );
     }
   });
 }
+
+// ── Decision 13: the store totals (memory_readings.js::graphitiNodes / mem0Memories) ──
+// MemoryTab's Graphiti and Mem0 tiles each render their served total through
+// its reader: a hole reads as a dash titled with the server's reason, a lower
+// bound as a floor, and neither tile carries a hint nothing measures.
+
+// MEMORY_STATUS with an unmeasured Graphiti total and a partial Mem0 total.
+function storeTotalsStatus() {
+  return memoryStatus({
+    graphiti: {
+      connected: false,
+      error: 'falkordb down',
+      node_count: wireDatum(null, { as_of: null, state: 'unknown', reason: 'graphiti not connected: falkordb down' }),
+    },
+    mem0: {
+      connected: true,
+      memory_count: wireDatum(7, {
+        state: 'lower_bound',
+        reason: 'the total excludes the projects whose mem0_memories failed: reify',
+      }),
+    },
+  });
+}
+
+function mountStoreTotals(t) {
+  const harness = openWindow(t);
+  seedDashboardData(harness.window, {
+    MEMORY_STATUS: storeTotalsStatus(),
+    __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MEMORY_STATUS']),
+  });
+  const { container } = harness.mount(harness.window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} });
+  return { window: harness.window, container };
+}
+
+// What the tab's count formatter makes of `reader`'s Datum over the seeded data.
+function storeTotalReading(window, reader) {
+  return view(window, window.DF_MEMORY_READINGS[reader](window.DF_DATA), n => n.toLocaleString());
+}
+
+// The `label` tile reads exactly `reading`, titled with its reason, with no
+// hint beside its label.
+function assertStoreTotalTile(container, label, reading) {
+  const tile = statTile(container, label);
+  const value = tile.querySelector('.val');
+  assert.equal(value.textContent, reading.text, `the ${label} tile reads ${value.textContent}, not ${reading.text}`);
+  assert.equal(value.title, reading.title || '', `the ${label} tile is not titled with the served reason`);
+  assert.equal(tile.querySelector('.lbl').textContent, label, `the ${label} tile carries a hint nothing measures`);
+}
+
+test("tabs.jsx::MemoryTab's 'Graphiti nodes' tile renders graphitiNodes: an unmeasured total is a titled dash", t => {
+  const { window, container } = mountStoreTotals(t);
+  const reading = storeTotalReading(window, 'graphitiNodes');
+  assert.equal(reading.text, window.DF_DATUM.EM_DASH, 'precondition: the fixture makes the Graphiti total a hole');
+  assert.ok(reading.title, 'precondition: the hole carries the served reason');
+
+  assertStoreTotalTile(container, 'Graphiti nodes', reading);
+});
+
+test("tabs.jsx::MemoryTab's 'Mem0 memories' tile renders mem0Memories: a partial total is a floor", t => {
+  const { window, container } = mountStoreTotals(t);
+  const reading = storeTotalReading(window, 'mem0Memories');
+  assert.ok(
+    reading.text.startsWith(window.DF_DATUM.LOWER_BOUND_PREFIX),
+    'precondition: the fixture makes the Mem0 total a floor',
+  );
+  assert.ok(reading.title, 'precondition: the floor carries the served reason');
+
+  assertStoreTotalTile(container, 'Mem0 memories', reading);
+});

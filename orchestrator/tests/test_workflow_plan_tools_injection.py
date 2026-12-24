@@ -144,7 +144,8 @@ class TestASandboxedInvocationSpoolsItsMarkupRecords:
 
     def plan_tools_args(self, *, sandboxed: bool) -> list[str]:
         config = compose_invocation_mcp_config(
-            IMPLEMENTER, mcp=None, escalation_url=None, cwd=Path('/base/wt'),
+            IMPLEMENTER, mcp=None, escalation_url=None, escalation_identity=None,
+            cwd=Path('/base/wt'),
             task_root=_TASK_ROOT, strict_mcp_config=False, sandboxed=sandboxed,
         )
         assert config is not None

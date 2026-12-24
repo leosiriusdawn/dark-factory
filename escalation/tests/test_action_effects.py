@@ -22,11 +22,17 @@ from shared.task_statuses import TaskStatus
 from escalation.action_effects import (
     ACTION_EFFECTS,
     ANY,
+    CLOSING_ACTIONS,
+    DISMISSING_ACTIONS,
     RESOLVE_ACTIONS,
     WORKFLOW_DISPOSITIONS,
+    WORKFLOW_NONE,
+    WORKFLOW_PARK,
+    WORKFLOW_RESUME,
     ActionPrecondition,
     RecordDisposition,
     TaskEffect,
+    actions_whose_rows_all,
     default_action,
     effect_for,
 )
@@ -170,6 +176,108 @@ class TestTypedActionVocabulary:
             assert effect.preconditions == frozenset({ActionPrecondition.NOT_INFO_SEVERITY})
         else:
             assert effect.preconditions == frozenset()
+
+
+# Which record dispositions archive the record, written out independently of
+# RecordDisposition.archives so that an edit to the predicate must edit this pin.
+_EXPECTED_ARCHIVES: dict[RecordDisposition, bool] = {
+    RecordDisposition.KEEP_OPEN_AT_L2: False,
+    RecordDisposition.ARCHIVE_RESOLVED: True,
+    RecordDisposition.ARCHIVE_DISMISSED: True,
+}
+
+# Which record dispositions dismiss the record, written out independently of
+# RecordDisposition.dismisses so that an edit to the predicate must edit this pin.
+_EXPECTED_DISMISSES: dict[RecordDisposition, bool] = {
+    RecordDisposition.KEEP_OPEN_AT_L2: False,
+    RecordDisposition.ARCHIVE_RESOLVED: False,
+    RecordDisposition.ARCHIVE_DISMISSED: True,
+}
+
+
+class TestClosingActions:
+    """The table's archiving actions are derived from its record column (PRD C2)."""
+
+    def test_the_pin_covers_every_disposition(self) -> None:
+        assert set(_EXPECTED_ARCHIVES) == set(RecordDisposition)
+
+    @pytest.mark.parametrize('disposition', list(RecordDisposition))
+    def test_archives_per_disposition(self, disposition: RecordDisposition) -> None:
+        assert disposition.archives is _EXPECTED_ARCHIVES[disposition]
+
+    def test_closing_actions_are_the_archiving_rows_in_declaration_order(self) -> None:
+        assert CLOSING_ACTIONS == (
+            ResolveAction.RESUME,
+            ResolveAction.RESTART,
+            ResolveAction.ABANDON,
+            ResolveAction.CLOSE_ONLY,
+        )
+
+    def test_closing_actions_are_resolve_action_members(self) -> None:
+        for action in CLOSING_ACTIONS:
+            assert type(action) is ResolveAction, f'{action!r} is not a ResolveAction member'
+
+    def test_park_is_not_a_closing_action(self) -> None:
+        assert ResolveAction.PARK not in CLOSING_ACTIONS
+
+
+class TestDismissingActions:
+    """The actions that dismiss the record, the only ones that may name a duplicate_of survivor (S2 C5)."""
+
+    def test_the_pin_covers_every_disposition(self) -> None:
+        assert set(_EXPECTED_DISMISSES) == set(RecordDisposition)
+
+    @pytest.mark.parametrize('disposition', list(RecordDisposition))
+    def test_dismisses_per_disposition(self, disposition: RecordDisposition) -> None:
+        assert disposition.dismisses is _EXPECTED_DISMISSES[disposition]
+
+    def test_dismissing_actions_are_the_dismissing_rows_in_declaration_order(self) -> None:
+        assert DISMISSING_ACTIONS == (ResolveAction.ABANDON, ResolveAction.CLOSE_ONLY)
+
+
+_ARCHIVES_RESOLVED = TaskEffect('pending', WORKFLOW_RESUME, RecordDisposition.ARCHIVE_RESOLVED)
+_DISMISSES = TaskEffect(None, WORKFLOW_NONE, RecordDisposition.ARCHIVE_DISMISSED)
+_KEEPS_OPEN = TaskEffect('blocked', WORKFLOW_PARK, RecordDisposition.KEEP_OPEN_AT_L2)
+
+
+# The key type ACTION_EFFECTS declares; a literal table states it, or its slots infer narrower.
+_Effects = dict[tuple[ResolveAction, object, object], TaskEffect]
+
+
+def _archives(disposition: RecordDisposition) -> bool:
+    return disposition.archives
+
+
+class TestActionsWhoseRowsAll:
+    """An action is classified by every row it has, not by its wildcard row alone."""
+
+    def test_an_action_with_only_a_specific_row_is_classified_by_it(self) -> None:
+        effects: _Effects = {(ResolveAction.CLOSE_ONLY, 2, 'design_concern'): _DISMISSES}
+        assert actions_whose_rows_all(_archives, effects) == (ResolveAction.CLOSE_ONLY,)
+
+    def test_a_specific_row_that_keeps_the_record_open_excludes_the_action(self) -> None:
+        effects: _Effects = {
+            (ResolveAction.CLOSE_ONLY, ANY, ANY): _DISMISSES,
+            (ResolveAction.CLOSE_ONLY, 2, 'design_concern'): _KEEPS_OPEN,
+            (ResolveAction.RESUME, ANY, ANY): _ARCHIVES_RESOLVED,
+        }
+        assert actions_whose_rows_all(_archives, effects) == (ResolveAction.RESUME,)
+
+    def test_an_action_with_no_row_is_excluded(self) -> None:
+        effects: _Effects = {(ResolveAction.RESUME, ANY, ANY): _ARCHIVES_RESOLVED}
+        assert actions_whose_rows_all(_archives, effects) == (ResolveAction.RESUME,)
+
+    def test_the_answer_follows_declaration_order_not_table_order(self) -> None:
+        effects: _Effects = {
+            (ResolveAction.CLOSE_ONLY, ANY, ANY): _DISMISSES,
+            (ResolveAction.RESUME, ANY, ANY): _ARCHIVES_RESOLVED,
+        }
+        assert actions_whose_rows_all(_archives, effects) == (
+            ResolveAction.RESUME, ResolveAction.CLOSE_ONLY,
+        )
+
+    def test_the_default_table_is_action_effects(self) -> None:
+        assert actions_whose_rows_all(_archives) == CLOSING_ACTIONS
 
 
 class TestDefaultAction:

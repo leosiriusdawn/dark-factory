@@ -5,7 +5,8 @@ project-token normalisation, reap and migrate. The decision verbs that serve
 it from a shell live behind ``session_registry.py <verb>``.
 
 It imports only the stdlib, the stdlib-only ``shared`` leaves
-(``shared.project_id``) and its package sibling ``fleet_files``. It imports
+(``shared.project_id``, ``shared.escalation_layout``) and its package sibling
+``fleet_files``. It imports
 nothing from ``orchestrator``: decision_cli and session_registry reach it from a
 bare shell through their shared/src bootstrap. The bare-shell contract is
 pinned by ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
@@ -26,6 +27,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from shared import escalation_layout
 from shared.project_id import fold_project_token
 from shared.session.fleet_files import atomic_write_text, exclusive_sidecar_lock, fleet_root
 
@@ -1093,21 +1095,6 @@ def decision_id_lock(decision_id: str, root: Path | str | None = None) -> Iterat
         yield
 
 
-ESCALATION_ARCHIVE_SUBDIR = 'archive'
-"""Mirrors escalation.archive.ARCHIVE_SUBDIR BY CONVENTION, not by import:
-this module is deliberately stdlib-only, importing no orchestrator module
-but fleet_files (see module docstring), so it cannot import escalation.archive directly.
-Kept in sync by hand with that constant.
-
-PUBLIC (task 3640 amendment) because it defines half of what "this queue
-holds that escalation id" MEANS: read_escalation_status looks at the queue
-root and then under this subdir, and scripts/backfill_decision_queue_stamp.py
-must search exactly the same two tiers or it can stamp a record with a queue
-the reaper would never match against -- pinning that record OPEN forever.
-Out-of-module searchers reference this name rather than re-spelling 'archive',
-so the two notions cannot drift."""
-
-
 UNKNOWN_QUEUE = '<unknown>'
 """The THIRD queue state for DecisionRecord.escalations_dir (task 3640).
 
@@ -1139,8 +1126,7 @@ _DECISION_SEVERITY_RANK: dict[str, int] = {'': 0, 'info': 1, 'blocking': 2, 'cri
 Mirrors escalation.models.KNOWN_SEVERITIES (``frozenset({'info','blocking'})
 | BORN_AT_L2_SEVERITIES``) and the cockpit's ordering comment in
 cockpit/src/cockpit/priorities.default.yaml ("ordered
-urgent>=critical>blocking>info") BY CONVENTION, not by import -- the same
-hand-sync idiom ESCALATION_ARCHIVE_SUBDIR documents above. This module is
+urgent>=critical>blocking>info") by convention, not by import. This module is
 deliberately stdlib-only, importing no orchestrator module but fleet_files (see the module
 docstring) so spawn-claude.sh can invoke it by absolute path with no
 venv/PYTHONPATH. ``''`` (severity unset) is the floor.
@@ -1419,41 +1405,30 @@ def unmatched_project_token_hint(value: object, census: Mapping[str, int]) -> st
 def read_escalation_status(escalations_dir: Path | str, escalation_id: str) -> str | None:
     """Best-effort read of *escalation_id*'s ``status`` field (Fleet Cockpit C8 reaper).
 
-    Tries the queue-root file ``<escalations_dir>/<escalation_id>.json`` first
-    (a still-pending escalation lives there); if absent, falls back to a
-    recursive search under ``<escalations_dir>/archive/`` (a resolved/
-    dismissed escalation is moved into a dated ``archive/YYYY-MM-DD/`` subdir
-    by ``escalation.queue.EscalationQueue._archive_resolved``) and takes the
-    newest match (sorted, last).
+    The record is found by ``shared/src/shared/escalation_layout.py::locate_record``:
+    the queue-root file ``<escalations_dir>/<escalation_id>.json`` (a
+    still-pending escalation), else the newest dated ``archive/YYYY-MM-DD/``
+    copy (where ``escalation.queue.EscalationQueue._archive_resolved`` moves a
+    resolved or dismissed one).
 
-    Returns the raw ``status`` string, or None when: the id is unknown (no
-    root file, no archive match); the body is missing/unreadable or fails to
-    parse as JSON; or its ``status`` field is absent/not a string. Reads the
-    on-disk contract directly via stdlib ``json`` rather than importing
+    Returns the raw ``status`` string, or None when: the id is unknown; the
+    queue cannot be listed; the body is missing/unreadable or fails to parse
+    as JSON; or its ``status`` field is absent/not a string. Reads the on-disk
+    contract directly via stdlib ``json`` rather than importing
     ``escalation.queue``/``escalation.models`` -- this module stays
-    stdlib-only, importing nothing from escalation and nothing from the
-    orchestrator but fleet_files (see module docstring). Fail-soft: never raises.
+    stdlib-only (see module docstring). Fail-soft: never raises.
 
-    COST NOTE: the archive fallback is a recursive rglob over the *entire*
-    ``archive/`` tree, with no memoization across calls. When *escalation_id*
-    never resolves there -- purged by archive retention pruning, or never
-    existed -- every call still walks the full tree and returns None. A
-    caller that re-invokes this once per Main Loop cycle (the
-    ``reap-decisions`` CLI verb, see ``reap_answered_decisions``) therefore
-    repeats that full scan indefinitely for a decision pinned to such an id.
-    This is a known, currently-unbounded cost rather than something this
-    function bounds itself (e.g. via a persistent negative-lookup cache) --
-    doing so would need to answer staleness/TTL questions (a
-    once-dangling id could later appear) that are out of scope for this
-    read helper. The affected decision is simply left OPEN forever in that
-    case and needs explicit human closure, same as the no-``escalation_id``
-    case documented on ``reap_answered_decisions``.
+    COST NOTE: the archive tier costs one listing of ``archive/`` plus at most
+    one stat per dated dir, bounded by archive retention, with no memoization
+    across calls. An id that never resolves there -- purged by retention
+    pruning, or never existed -- returns None every call, and the decision is
+    left OPEN and needs explicit human closure, same as the
+    no-``escalation_id`` case documented on ``reap_answered_decisions``.
     """
-    base = Path(escalations_dir)
-    candidate = base / f'{escalation_id}.json'
-    if not candidate.is_file():
-        matches = sorted((base / ESCALATION_ARCHIVE_SUBDIR).rglob(f'{escalation_id}.json'))
-        candidate = matches[-1] if matches else None
+    try:
+        candidate = escalation_layout.locate_record(Path(escalations_dir), escalation_id)
+    except OSError:
+        return None
     if candidate is None:
         return None
     try:
@@ -1465,8 +1440,8 @@ def read_escalation_status(escalations_dir: Path | str, escalation_id: str) -> s
 
 
 DECISION_CLOSE_MAP: dict[str, DecisionState] = {
-    'resolved': DecisionState.ANSWERED,
-    'dismissed': DecisionState.DROPPED,
+    escalation_layout.RESOLVED: DecisionState.ANSWERED,
+    escalation_layout.DISMISSED: DecisionState.DROPPED,
 }
 """Maps a terminal escalation status to the DecisionState an OPEN decision
 resolving it should close to (Fleet Cockpit C8 reaper). Any other status
@@ -1520,9 +1495,7 @@ def reap_answered_decisions(
     resolves to a close-worthy status via *escalation_status* (unknown id,
     or one purged by archive retention pruning) is left OPEN indefinitely --
     the same fail-open-on-absent-evidence outcome as the no-``escalation_id``
-    case above -- and needs explicit human closure. With the production
-    closure (``read_escalation_status``), this also means a full archive
-    scan repeats every call for that decision; see its COST NOTE.
+    case above -- and needs explicit human closure.
     """
     reaped: list[ReapedDecision] = []
     for decision in list_decisions(root):

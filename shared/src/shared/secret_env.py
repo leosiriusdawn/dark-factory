@@ -10,10 +10,12 @@ pool name is refused as a credential. An agent child also inherits no
 endpoint-selection variable (``AGENT_ENDPOINT_VARS``: the endpoint and its
 client key) and no Python-environment selection (``shared.python_env``); an
 endpoint reaches a child only through its caller's overrides. A target
-project's verify or offline-lane child inherits every credential except the
-``CLAUDE_OAUTH_TOKEN_*`` account pool (``without_account_pool``). A report
-that echoes env maps masks every secret-named value, at any depth
-(``redact_secret_env_values``). Operator view: ``OPERATIONS.md``.
+project's verify child inherits no secret-bearing variable
+(``without_secret_env``). An offline-lane child inherits every credential
+except the ``CLAUDE_OAUTH_TOKEN_*`` account pool (``without_account_pool``).
+A report that echoes env maps masks every secret-named value, at any depth
+(``redact_secret_env_values``). Operator view, with each caller's reason:
+``OPERATIONS.md``.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ __all__ = [
     'redact_secret_env_values',
     'secret_env_values',
     'without_account_pool',
+    'without_secret_env',
 ]
 
 POOL_TOKEN_PREFIX = 'CLAUDE_OAUTH_TOKEN_'
@@ -57,6 +60,10 @@ def is_secret_env_name(name: str) -> bool:
 
 def without_account_pool(environ: Mapping[str, str]) -> dict[str, str]:
     return {name: value for name, value in environ.items() if not _is_pool_token_name(name)}
+
+
+def without_secret_env(environ: Mapping[str, str]) -> dict[str, str]:
+    return {name: value for name, value in environ.items() if not is_secret_env_name(name)}
 
 
 def _without_agent_endpoint_vars(environ: Mapping[str, str]) -> dict[str, str]:

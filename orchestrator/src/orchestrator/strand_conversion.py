@@ -17,6 +17,7 @@ from typing import Protocol
 
 from pydantic import ValidationError
 from shared.strand_conversion import StrandConverted
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.recovery_emission import emit_recovery_event, escalation_ages_secs, pin_buckets
@@ -31,7 +32,7 @@ class TaskMetadataWriter(Protocol):
     """The ``update_task`` this module writes the stamp through; the merge mode is always explicit."""
 
     async def __call__(
-        self, task_id: str, metadata: dict[str, dict], /, *, metadata_mode: str,
+        self, task_id: str, metadata: dict[str, dict], /, *, metadata_mode: MetadataMode,
     ) -> bool: ...
 
 

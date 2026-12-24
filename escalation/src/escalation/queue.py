@@ -62,6 +62,8 @@ from escalation.models import (
     PERSIST_CHECK_UNREADABLE,
     RESOLUTION_CLASSES,
     STATUS_ACCEPTED_UNPERSISTED,
+    CallerChannel,
+    DuplicateOfRefused,
     Escalation,
     EscalationStatus,
     FilingSite,
@@ -69,9 +71,12 @@ from escalation.models import (
     ResolutionEvent,
     ResolveAction,
     UnknownEscalationValue,
+    duplicate_of_conflict,
+    duplicate_of_survivor_conflict,
     max_severity,
     parse_action,
     recut_action_conflict,
+    replan_action_conflict,
 )
 from escalation.resolution_events import resolution_event
 from escalation.scan import read_escalation_for_scan
@@ -170,6 +175,23 @@ def escalation_id_lock(queue_dir: Path, escalation_id: str) -> Iterator[None]:
 #: not ``SEQ_COUNTER_SUFFIX`` and no ``esc-*.json`` record shares the stem, so
 #: ``escalation/sweep.py::reap_orphan_locks`` reaps a released sidecar at startup.
 _FILING_LOCK_SUFFIX = '.subject'
+#: The longest task_id (in UTF-8 bytes) a subject sidecar spells out: with the
+#: ``esc-`` prefix and the ``.subject.json.lock`` tail it stays under NAME_MAX (255).
+_READABLE_SUBJECT_MAX_BYTES = 200
+
+
+def _subject_lock_stem(task_id: str) -> str:
+    """The subject sidecar's stem: the task_id itself when it is a safe filename, else its hash.
+
+    A task_id may hold ``/`` (a pytest node id) or outgrow a filename; those
+    hash, as :func:`root_cause_lock` does, so every subject gets a lock.
+    """
+    if '/' not in task_id and '\0' not in task_id and (
+        len(task_id.encode()) <= _READABLE_SUBJECT_MAX_BYTES
+    ):
+        return f'esc-{task_id}{_FILING_LOCK_SUFFIX}'
+    digest = hashlib.sha256(task_id.encode()).hexdigest()[:16]
+    return f'esc-subject-sha256-{digest}{_FILING_LOCK_SUFFIX}'
 
 
 @contextlib.contextmanager
@@ -177,11 +199,12 @@ def subject_lock(queue_dir: Path, task_id: str) -> Iterator[None]:
     """Exclusive lock over filings about *task_id*: the filer's dedup check through its write.
 
     Built on :func:`escalation_id_lock`, so it inherits its cross-process,
-    stable-inode, deletion-safe sidecar.  Lock order: this (or
-    :func:`root_cause_lock`) -> ``make_id``'s counter lock -> the per-record
-    lock; only ``escalation/filing.py::EscalationFiler`` takes it.
+    stable-inode, deletion-safe sidecar (named by :func:`_subject_lock_stem`).
+    Lock order: this (or :func:`root_cause_lock`) -> ``make_id``'s counter
+    lock -> the per-record lock; only ``escalation/filing.py::EscalationFiler``
+    takes it.
     """
-    with escalation_id_lock(queue_dir, f'esc-{task_id}{_FILING_LOCK_SUFFIX}'):
+    with escalation_id_lock(queue_dir, _subject_lock_stem(task_id)):
         yield
 
 
@@ -418,11 +441,11 @@ _Payload = TypeVar('_Payload')
 
 @dataclass(frozen=True)
 class ClaimResult(Generic[R]):
-    """What ONE :meth:`EscalationQueue.claim_policy_class` call did.
+    """What ONE :meth:`EscalationQueue.claim_policy_class` or :meth:`EscalationQueue.release_policy_class` call did.
 
-    ``record`` is the claimed record, or ``refusal`` is what the caller's
-    refuse callback returned; never both. Both ``None`` means the id was not
-    found in the queue root, failed to parse, or is not pending.
+    ``record`` is the claimed (or released) record, or ``refusal`` is what the
+    caller's refuse callback returned; never both. Both ``None`` means the id
+    was not found in the queue root, failed to parse, or is not pending.
     """
 
     record: Escalation | None
@@ -1200,11 +1223,16 @@ class EscalationQueue:
         granted_files: list[str] | None = None,
         resolution_action: str | None = None,
         recut: bool = False,
+        replan: bool = False,
         outcome: ResolveOutcome | None = None,
         ruled_by_human: bool | None = None,
         children: dict[str, dict] | None = None,
         superseded_by: list[int] | None = None,
         cascade_parent: Escalation | None = None,
+        duplicate_of: str | None = None,
+        resolved_via: CallerChannel | None = None,
+        resolver_detail: str | None = None,
+        guard: Callable[[Escalation], None] | None = None,
     ) -> Escalation | None:
         """Update an escalation's status to resolved or dismissed.
 
@@ -1243,6 +1271,36 @@ class EscalationQueue:
         already-terminal path and not propagated through the member cascade —
         a cascade member's event carries its parent's, as it does the action.
 
+        ``replan`` (task 7708): qualifies a ``'restart'`` resolution — the next
+        dispatch archives a plan confirmed before the ruling and plans fresh,
+        keeping the branch.  Any other pairing
+        (``models.replan_action_conflict``) raises ``ValueError`` BEFORE the
+        lock, so nothing is persisted (INV-1).  Stamped beside ``recut`` on
+        the applied path only; never on the already-terminal path and not
+        propagated through the member cascade.
+
+        ``duplicate_of`` (S2 PRD C5): the id of the survivor this record
+        duplicates. A non-dismissing close or the record's own id
+        (``models.duplicate_of_conflict``), or a value that reads no record or
+        reads one under another id, an alias of this record included
+        (``models.duplicate_of_survivor_conflict``), raises
+        ``models.DuplicateOfRefused``, a ``ValueError``, BEFORE the lock, so
+        nothing is persisted (INV-1).
+        Stamped on the applied path only; never on the already-terminal path
+        and not propagated through the member cascade: a member is no
+        duplicate of the survivor.
+
+        ``resolved_via`` / ``resolver_detail`` (S2 PRD ε, C6, D11): the
+        escalation server passes its caller's channel and, for a human
+        identity, the caller's own ``resolved_by`` argument. On the applied
+        path both are written unconditionally, as ``cascade_parent_id`` is,
+        because they describe this close's call: a close that names no
+        channel (every in-process resolver) therefore clears a park's or a
+        promote's earlier stamp. The already-terminal path writes neither.
+        The member cascade passes this call's own ``resolved_via``, never the
+        head's stored one, so members inherit exactly what the call claimed
+        (OQ-8); ``resolver_detail`` stays on the head.
+
         ``resolution_class`` (plans/escalation-lifecycle-dashboard-prd.md Seam 1):
         an optional explicit ``'benign' | 'actionable'`` classification stamp,
         validated against ``RESOLUTION_CLASSES`` BEFORE the lock is taken —
@@ -1264,6 +1322,15 @@ class EscalationQueue:
         flag: a captured late resolution records the assertion on its
         ``late_resolutions`` entry, and an uncaptured call discards it with
         its text.
+
+        ``guard`` (task 8477): called on the pending record as read under
+        ``escalation_id_lock``, before anything is written; any exception it
+        raises propagates, as ``ResolutionClassRequired`` does, leaving the
+        record and *outcome* untouched. It is never called on the
+        already-terminal path and not propagated through the member cascade.
+        It is opt-in, and its one caller is ``escalation/server.py::resolve_issue``,
+        which re-judges its identity gate there. The "Declared pins" argument
+        against raising below is about callers that never pass a guard.
 
         ``outcome`` (task 4495): an optional :class:`ResolveOutcome` dict filled
         in place with what this call DID — whether the resolution was actually
@@ -1355,6 +1422,14 @@ class EscalationQueue:
             )
         if (conflict := recut_action_conflict(parsed_action, recut)) is not None:
             raise ValueError(conflict)
+        if (conflict := replan_action_conflict(parsed_action, replan)) is not None:
+            raise ValueError(conflict)
+        if (conflict := duplicate_of_conflict(escalation_id, duplicate_of, dismiss=dismiss)) is not None:
+            raise DuplicateOfRefused(conflict)
+        if duplicate_of is not None and (conflict := duplicate_of_survivor_conflict(
+            escalation_id, duplicate_of, self.get(duplicate_of),
+        )) is not None:
+            raise DuplicateOfRefused(f'{conflict} (store {self.queue_dir})')
 
         # Seed BEFORE the lock so the early returns below leave a complete dict
         # rather than a stale caller-supplied one (the add_members_to_l2
@@ -1365,6 +1440,8 @@ class EscalationQueue:
             outcome.update(blank_resolve_outcome())
 
         def apply(esc: Escalation) -> bool:
+            if guard is not None:
+                guard(esc)
             esc.cascade_parent_id = cascade_parent.id if cascade_parent is not None else None
             stamped_class = stamped_resolution_class(esc, resolution_class, resolved_by)
             if outcome is not None:
@@ -1375,6 +1452,8 @@ class EscalationQueue:
             esc.resolved_at = datetime.now(UTC).isoformat()
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
+            esc.resolved_via = resolved_via
+            esc.resolver_detail = resolver_detail
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             esc.resolution_class = stamped_class
@@ -1388,7 +1467,10 @@ class EscalationQueue:
                 esc.superseded_by = superseded_by
             if parsed_action is not None:
                 esc.resolution_action = parsed_action
+            if duplicate_of is not None:
+                esc.duplicate_of = duplicate_of
             esc.recut = recut
+            esc.replan = replan
             return True
 
         result = self._mutate_pending(escalation_id, apply, archive_after=True)
@@ -1437,6 +1519,7 @@ class EscalationQueue:
                         resolution,
                         dismiss=dismiss,
                         resolved_by=esc.resolved_by,
+                        resolved_via=resolved_via,
                         resolution_class=esc.resolution_class,
                         ruled_by_human=esc.ruled_by_human,
                         cascade_parent=esc,
@@ -1633,6 +1716,8 @@ class EscalationQueue:
         *,
         resolved_by: str | None = None,
         resolution_turns: int | None = None,
+        resolved_via: CallerChannel | None = None,
+        resolver_detail: str | None = None,
     ) -> Escalation | None:
         """Park an escalation: promote to level=2, stamp resolution_action='park',
         persist resolution text, keep status='pending' (NOT archived).
@@ -1660,6 +1745,9 @@ class EscalationQueue:
         without falsely short-circuiting a first-time park() on an L2 whose
         resolution_action was pre-set to 'park' but resolution is still None.
         The first guard matches the contract of resolve().
+
+        ``resolved_via`` / ``resolver_detail`` (S2 PRD ε, C6, D11) are stamped
+        beside ``resolved_by`` when not ``None``, as :meth:`resolve` stamps them.
         """
         def stamp_park(esc: Escalation) -> bool:
             if esc.resolution_action == 'park' and esc.resolution is not None:
@@ -1670,6 +1758,10 @@ class EscalationQueue:
             esc.resolution = resolution
             if resolved_by is not None:
                 esc.resolved_by = resolved_by
+            if resolved_via is not None:
+                esc.resolved_via = resolved_via
+            if resolver_detail is not None:
+                esc.resolver_detail = resolver_detail
             if resolution_turns is not None:
                 esc.resolution_turns = resolution_turns
             # resolved_at stays None — parked escalation is still open/pending.
@@ -1920,6 +2012,7 @@ class EscalationQueue:
         root_cause: str = '', evidence: str = '', options: list[str] | None = None,
         summary: str = '', agent_role: str = '',
         outcome: AmendmentOutcome | None = None,
+        resolved_via: CallerChannel | None = None,
     ) -> Escalation | None:
         """Fold *new_member_ids* and any incoming framing into a pending L2 record.
 
@@ -1949,6 +2042,9 @@ class EscalationQueue:
         - ``updated_at`` is bumped when a member, a severity rise, an amendment
           or a variant is recorded, and only then: the watcher re-assesses on
           ``updated_at > triaged_at``.
+        - ``resolved_via`` (S2 PRD ε, C6): the promoting caller's channel,
+          stamped beside ``updated_at`` when not ``None``, on the write path
+          only, so a fold that records nothing writes nothing.
 
         *outcome*, when given, is filled on every return path with what this
         call did to ``amendments`` and ``root_cause_variants``
@@ -2078,6 +2174,8 @@ class EscalationQueue:
             # re-assess trigger the watcher's stamp-then-skip protocol keys
             # off (updated_at > triaged_at).
             esc.updated_at = now
+            if resolved_via is not None:
+                esc.resolved_via = resolved_via
             folded = _MemberFold(appended=len(appended), promoted=severity_changed)
             return True
 
@@ -2201,8 +2299,9 @@ class EscalationQueue:
     ) -> ClaimResult[R]:
         """Stamp a policy-class claim on a pending escalation (task 8422).
 
-        The sole writer of ``policy_class`` / ``claimed_at`` / ``claimed_by``.
-        A pending-tier mutation (:meth:`_mutate_pending`), like
+        One of the two writers of ``policy_class`` / ``claimed_at`` /
+        ``claimed_by``: this method sets them, and :meth:`release_policy_class`
+        clears them. A pending-tier mutation (:meth:`_mutate_pending`), like
         :meth:`stamp_triage`, and it leaves ``updated_at`` alone because a
         claim is not a content change.
 
@@ -2232,6 +2331,38 @@ class EscalationQueue:
         logger.info(
             'claim_policy_class: %s claimed %s as %s', claimed_by, escalation_id, policy_class,
         )
+        return ClaimResult(record=result.record, refusal=None)
+
+    def release_policy_class(
+        self, escalation_id: str, *, refuse: Callable[[Escalation], R | None],
+    ) -> ClaimResult[R]:
+        """Clear the policy-class claim on a pending escalation (task 8477).
+
+        Sets ``policy_class``, ``claimed_at`` and ``claimed_by`` back to ``None``,
+        so the record is claimable again. A pending-tier mutation
+        (:meth:`_mutate_pending`) in :meth:`claim_policy_class`'s shape: *refuse*
+        is evaluated on the record as read under the lock, a non-``None`` return
+        is handed back as the refusal with nothing written, and ``updated_at`` is
+        left alone, as a claim leaves it.
+        """
+        refusal: R | None = None
+
+        def release(esc: Escalation) -> bool:
+            nonlocal refusal
+            refusal = refuse(esc)
+            if refusal is not None:
+                return False
+            esc.policy_class = None
+            esc.claimed_at = None
+            esc.claimed_by = None
+            return True
+
+        result = self._mutate_pending(escalation_id, release)
+        if refusal is not None:
+            return ClaimResult(record=None, refusal=refusal)
+        if result.outcome != 'mutated':
+            return ClaimResult(record=None, refusal=None)
+        logger.info('release_policy_class: released the claim on %s', escalation_id)
         return ClaimResult(record=result.record, refusal=None)
 
     def release_merge_halt(self, escalation_id: str, *, note: str) -> Escalation | None:

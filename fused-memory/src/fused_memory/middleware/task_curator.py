@@ -70,7 +70,7 @@ from shared.cli_invoke import (
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
 from shared.locking import files_to_modules
@@ -98,6 +98,7 @@ from fused_memory.middleware.cancelled_premise_blocklist import (
 )
 from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import (
+    CURATION_CAP_WAIT_SANITY_SECS,
     POOL_UNAVAILABLE_ERRORS,
     DeferReason,
     masked_prefix,
@@ -183,12 +184,6 @@ _STATUS_RANK = {
     'done': 4,
 }
 
-# Expiry of this bound raises AllAccountsCappedException, which the curator turns
-# into a defer decision for every LLM-bound candidate, so the ticket is parked and
-# retried later. The shared default of 14 days would instead hold the ticket worker
-# for up to 14 days, so a minutes-scale bound keeps the defer fast.
-_CURATOR_CAP_WAIT_SANITY_SECS = 120.0
-
 # Stem of a gated curator's per-process CLAUDE_CONFIG_DIR. The dead-PID sweep
 # builds its prefix from the same constant, so the two cannot drift apart.
 _CONFIG_DIR_TASK_PREFIX = 'fm-curator-'
@@ -233,13 +228,13 @@ def _reclaim_by_archiving(path: Path, *, archive_root: Path) -> None:
 
 
 def _sweep_stale_curator_config_dirs_once(
-    base_dir: Path | None, archive_root: Path | None,
+    base_dir: Path, archive_root: Path | None,
 ) -> None:
     """Archive, then reclaim, curator config dirs whose owning process is dead. Never raises."""
     prefix = CONFIG_DIR_PREFIX + _CONFIG_DIR_TASK_PREFIX
     sweep_stale_pid_dirs_once(
         prefix,
-        sweep=sweep_stale_pid_dirs,
+        base_dir=base_dir,
         on_reclaimed=lambda reclaimed: logger.info(
             'TaskCurator: reclaimed %d stale config dir(s) under %s (dead-PID sweep)',
             reclaimed, prefix,
@@ -248,7 +243,6 @@ def _sweep_stale_curator_config_dirs_once(
             'TaskCurator: dead-PID sweep of %s failed; continuing without it',
             prefix, exc_info=True,
         ),
-        base_dir=base_dir,
         reclaim=None if archive_root is None else partial(
             _reclaim_by_archiving, archive_root=archive_root,
         ),
@@ -505,11 +499,11 @@ _CURATOR_HEURISTICS = """\
 
 1. Coherence. The rewritten task can be described in one sentence without the word \
    "and also". If you need "plus unrelated X", it's not one task.
-2. Narrow lock. The union of files_to_modify must stay within the same 1–2 \
+2. Narrow lock. The union of files must stay within the same 1–2 \
    module-lock keys the target already touches. If combining adds a new module \
    to the lock set, refuse and "create" instead.
 3. Planning budget. The rewritten task can be planned by one architect in one \
-   session: ≤ 15 files_to_modify, ≤ 5 distinct concerns at bullet level, combined \
+   session: ≤ 15 files, ≤ 5 distinct concerns at bullet level, combined \
    details under ~8000 chars. Each follow-up item a task carries (its \
    followup_items count, or its listed items) is one concern toward that ≤ 5.
 4. No critical-path drag. If the target is high-priority and on a milestone critical \
@@ -538,7 +532,7 @@ When you combine, the rewritten task must be a single coherent rewrite:
 - PRESERVE every concrete code reference from both tasks VERBATIM: file paths, \
   line numbers, test names, function/class/symbol names. Do not paraphrase specifics \
   away — the implementer needs them.
-- Union files_to_modify (verbatim, deduplicated).
+- Union files (verbatim, deduplicated).
 - Carry the higher priority of the two.
 
 If you cannot produce a coherent rewrite that satisfies the hard constraints above, \
@@ -757,8 +751,8 @@ def _render_candidate_section(
         lines.append(f'  description: {clip_for_prompt(candidate.description, desc_cap)}')
     if candidate.details:
         lines.append(f'  details: {clip_for_prompt(candidate.details, details_cap)}')
-    if candidate.files_to_modify:
-        lines.append('  files_to_modify: ' + ', '.join(candidate.files_to_modify))
+    if candidate.files:
+        lines.append('  files: ' + ', '.join(candidate.files))
     lines.append(f'  declared_scope: {render_declared_scope(candidate.declared_scope)}')
     lines.append(f'  followup_items: {len(candidate.items)}')
     if candidate.defects:
@@ -1074,7 +1068,7 @@ class TaskCurator:
 
     @staticmethod
     def _normalize_key(candidate: CandidateTask) -> str | None:
-        """Stable 16-char hash over normalised (title, files_to_modify).
+        """Stable 16-char hash over normalised (title, files).
 
         Case + whitespace insensitive on the title, file-order insensitive.
         Designed to catch "two reviewers raced with the same suggestion"
@@ -1086,7 +1080,7 @@ class TaskCurator:
         than keeping its own hash. Returns ``None`` for a candidate whose title
         normalises to empty (see that function's docstring).
         """
-        return compute_candidate_key(candidate.title, candidate.files_to_modify)
+        return compute_candidate_key(candidate.title, candidate.files)
 
     def _evict_stale_recent_creates(self, project_id: str, now: float) -> None:
         bucket = self._recent_creates.get(project_id)
@@ -2006,7 +2000,7 @@ class TaskCurator:
             collection = await self._ensure_collection(project_id)
             embedder = await self._get_embedder()
             text = embedding_text(
-                candidate.title, candidate.description, candidate.files_to_modify,
+                candidate.title, candidate.description, candidate.files,
                 subject=task_id,
             )
             embedding = await embedder.create(text)
@@ -2014,7 +2008,7 @@ class TaskCurator:
                 project_id, task_id,
                 title=candidate.title,
                 description=candidate.description,
-                files=candidate.files_to_modify,
+                files=candidate.files,
                 priority=candidate.priority,
                 vector=embedding,
             )
@@ -2152,7 +2146,7 @@ class TaskCurator:
             score_threshold: Drop hits below this cosine score server-side.
 
         Returns:
-            List of dicts ``{task_id, title, description, files_to_modify,
+            List of dicts ``{task_id, title, description, files,
             priority, updated_at, score}``. ``[]`` means the corpus was
             searched with no hit, or its collection does not exist (nothing
             was ever filed).
@@ -2601,7 +2595,7 @@ class TaskCurator:
 
         # Stream 3: module-lock pool
         candidate_modules = set(
-            files_to_modules(candidate.files_to_modify, depth=lock_depth),
+            files_to_modules(candidate.files, depth=lock_depth),
         )
         if not candidate_modules and anchor_entry is not None:
             candidate_modules = set(anchor_entry.module_keys)
@@ -2751,7 +2745,7 @@ class TaskCurator:
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
         text = embedding_text(
-            candidate.title, candidate.description, candidate.files_to_modify,
+            candidate.title, candidate.description, candidate.files,
             subject=_cut_subject(candidate),
         )
         embedding = await embedder.create(text)
@@ -2972,7 +2966,7 @@ class TaskCurator:
             title=str(payload.get('title', '')),
             description=str(payload.get('description', '')),
             details='',
-            files_to_modify=list(payload.get(CURATOR_FILES_FIELD, []) or []),
+            files=list(payload.get(CURATOR_FILES_FIELD, []) or []),
             module_keys=files_to_modules(
                 payload.get(CURATOR_FILES_FIELD, []) or [], depth=lock_depth,
             ),
@@ -3003,14 +2997,15 @@ class TaskCurator:
         if self._usage_gate is None:
             return None
         if self._config_dir is None:
+            root = default_scratch_root() if self._config_dir_base is None else self._config_dir_base
             asyncio.get_running_loop().run_in_executor(
                 None,
                 _sweep_stale_curator_config_dirs_once,
-                self._config_dir_base,
+                root,
                 self._transcript_archive_root(),
             )
             self._config_dir = TaskConfigDir(
-                f'{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}', base_dir=self._config_dir_base,
+                f'{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}', base_dir=root,
             )
         return self._config_dir
 
@@ -3133,7 +3128,8 @@ class TaskCurator:
             output_schema=call.output_schema,
             permission_mode='bypassPermissions',
             timeout_seconds=call.timeout_seconds,
-            cap_wait_sanity_secs=_CURATOR_CAP_WAIT_SANITY_SECS,
+            # Patience and park opt-out: middleware/curation_deferral.py::CURATION_CAP_WAIT_SANITY_SECS
+            cap_wait_sanity_secs=CURATION_CAP_WAIT_SANITY_SECS,
             park_on_frozen_pool=False,
             work_class=WorkClass(
                 kind=WorkKind.ESSENTIAL, project_id=call.project_id, role=call.ledger_role,
@@ -3634,7 +3630,7 @@ def _to_pool_entry(
         title=str(task.get('title', '')),
         description=str(task.get('description', '') or ''),
         details=str(task.get('details', '') or ''),
-        files_to_modify=files,
+        files=files,
         module_keys=files_to_modules(files, depth=lock_depth),
         status=status,
         priority=str(task.get('priority', DEFAULT_TIER)),
@@ -3860,7 +3856,7 @@ def _parse_decision_dict(
                 title=str(rt.get('title', '')),
                 description=str(rt.get('description', '')),
                 details=str(rt.get('details', '')),
-                files_to_modify=[str(f) for f in (rt.get(CURATOR_FILES_FIELD) or [])],
+                files=[str(f) for f in (rt.get(CURATOR_FILES_FIELD) or [])],
                 priority=str(rt.get('priority', DEFAULT_TIER)),
             )
         except Exception as exc:

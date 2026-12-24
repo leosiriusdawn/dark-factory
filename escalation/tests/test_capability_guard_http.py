@@ -15,7 +15,9 @@ Seven boundary scenarios, each mapped to its asserting test class:
   1. Deny an out-of-set resolve on an L2 record            -> TestLevelForbidden
   2. Deny an out-of-set park on an L2 record                -> TestLevelForbidden
   3. Allowed L1 resolve + X-Escalation-Identity override    -> TestIdentityOverride
-  4. promote_to_l2 is never gated by X-Escalation-Levels    -> TestIdentityOverride
+  4. promote_to_l2 refuses a levels-only connection whose
+     ceiling lacks level 2 (S2 PRD row 18, superseding the
+     2041 "never gated by levels" contrast)                 -> TestIdentityOverride
   5. Header-less (human) connection keeps FULL L2 authority
      (resume / park / close_only all succeed; resolved_by
      comes from the tool arg, not a server override)        -> TestHumanUnrestrictedFullAuthority
@@ -29,7 +31,7 @@ plans/review-all-s3-escalation-server-and-queue-boundary-prd.md §κ): the
 mapping ``escalation.authority.watcher_connection_headers()`` returns -- the
 exact title-case headers the harness puts in the supervised watcher's
 mcp_config -- is sent verbatim to this running server, which reads it through
-``escalation.models.read_caller_headers`` after fastmcp lower-cases the names
+``escalation.models.parse_caller_identity`` after fastmcp lower-cases the names
 -> TestWatcherConnectionHeaders. Every other call here that impersonates the
 watcher sends the same mapping, so this module imports nothing from
 orchestrator.
@@ -151,8 +153,8 @@ async def _resolve_over_http(base_url: str, **kwargs: Any) -> dict[str, Any]:
 
 
 async def _promote_over_http(base_url: str, **kwargs: Any) -> dict[str, Any]:
-    """``promote_to_l2`` over real HTTP — used to prove it is never gated by
-    X-Escalation-Levels (it is intentionally left ungated)."""
+    """``promote_to_l2`` over real HTTP — used to prove a levels-only connection
+    whose ceiling lacks level 2 may not mint an L2 (S2 PRD row 18)."""
     return await escalation_http_call(base_url, 'promote_to_l2', **kwargs)
 
 
@@ -279,16 +281,17 @@ class TestLevelForbidden:
 
 # ---------------------------------------------------------------------------
 # TestIdentityOverride: X-Escalation-Identity overrides resolved_by on an
-# allowed resolve; promote_to_l2 stays ungated by X-Escalation-Levels.
+# allowed resolve; a levels-only '0,1' promote_to_l2 is level_forbidden
+# (S2 PRD row 18).
 # ---------------------------------------------------------------------------
 
 
 class TestIdentityOverride:
-    """X-Escalation-Identity wins over the resolved_by tool arg; promote_to_l2
-    is never gated by X-Escalation-Levels (contrast)."""
+    """X-Escalation-Identity wins over the resolved_by tool arg; a levels-only
+    '0,1' promote_to_l2 is level_forbidden (S2 PRD row 18)."""
 
     @pytest.mark.asyncio
-    async def test_identity_override_and_promote_ungated_contrast(
+    async def test_identity_override_and_levels_only_promote_refused(
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
         base_url, queue = http_server
@@ -310,7 +313,10 @@ class TestIdentityOverride:
             f'Expected the header identity to win over the tool arg, got: {reread.resolved_by!r}'
         )
 
-        # (b) Contrast: promote_to_l2 is never gated by X-Escalation-Levels.
+        # (b) A levels-only '0,1' promote is refused and mints no L2: PRD
+        # plans/review-all-s2-typed-escalation-record-facts-prd.md row 18 and
+        # lead ruling S2/OQ-9 (as amended) supersede the 2041 contrast that
+        # promote_to_l2 is never gated by X-Escalation-Levels.
         m1 = _seed(queue, level=1, task_id='task-promote-m1')
         m2 = _seed(queue, level=1, task_id='task-promote-m2')
         result_b = await _promote_over_http(
@@ -319,8 +325,11 @@ class TestIdentityOverride:
             member_ids=[m1.id, m2.id], root_cause='rc-α', evidence='e',
             options=['A', 'B'], summary='cluster',
         )
-        assert result_b.get('status') in {'created', 'updated'}, (
-            f"Expected status in {{'created','updated'}}, got: {result_b}"
+        assert result_b.get('code') == 'level_forbidden', (
+            f"Expected code='level_forbidden', got: {result_b}"
+        )
+        assert queue.find_pending_l2_by_root_cause('rc-α') is None, (
+            'a refused promote must mint no L2'
         )
 
 
@@ -461,6 +470,13 @@ class TestHumanUnrestrictedFullAuthority:
         assert reread_c.status == 'dismissed', f'Expected dismissed, got: {reread_c.status}'
         assert reread_c.resolved_by == 'escalation-watcher', (
             f'Expected tool-arg resolved_by (no Identity header), got: {reread_c.resolved_by!r}'
+        )
+
+        # S2 ε (row 18a): each header-less success keeps its authority but is
+        # warned until ο refuses it.
+        assert all('identity_warning' in result for result in (result_a, result_b, result_c)), (
+            f'Expected identity_warning on every header-less success, got: '
+            f'{[sorted(result) for result in (result_a, result_b, result_c)]}'
         )
 
 
@@ -861,6 +877,13 @@ class TestL2AutoCloseCarveout:
     server -- the same header pair the deployed watcher sends (mirrors
     TestWatcherConnectionHeaders, boundary row 16).
 
+    Classes (a) superseded_main_sweep and (b) self_cleared_infra are authorised
+    by the evidence quoted in ``resolution``. Class (c) stale_task_scoped is
+    authorised by no text at all: only the task store reading the subject task
+    done or cancelled (task 9765). This module's server is served with no
+    task-status lookup, so every class (c) close here is refused; its closes
+    are driven in ``tests/test_corroborated_auto_close.py``.
+
     RED at this step: ``resolve_issue`` does not yet consult
     ``l2_auto_close_class``, so both positive scenarios below (which must
     succeed once step-4 wires the carve-out in) currently return
@@ -942,51 +965,12 @@ class TestL2AutoCloseCarveout:
         )
 
     @pytest.mark.asyncio
-    async def test_stale_task_scoped_non_infra_category_closes_over_http(
-        self, http_server: tuple[str, EscalationQueue],
-    ) -> None:
-        """(1b) Class (c) stale_task_scoped is the broadest, category-agnostic
-        class — unlike (a)/(b) it can auto-close non-infra categories too
-        (e.g. task_failure). Verify the full end-to-end mutation (dismissed,
-        resolution_action stamped, resolved_by from the identity header,
-        archived out of the queue root) over HTTP, not just the pure
-        ``l2_auto_close_class`` unit return value."""
-        base_url, queue = http_server
-
-        esc = _seed(
-            queue, level=2, task_id='task-stale-task-scoped',
-            agent_role='implementer', category='task_failure',
-        )
-        result = await _resolve_over_http(
-            base_url, headers=watcher_connection_headers(),
-            escalation_id=esc.id, action='close_only',
-            resolution='Subject task status=done per get_task; escalation moot.',
-            resolved_by='spoofed-by-agent',
-            resolution_class='benign',
-        )
-        assert 'code' not in result and 'error' not in result, (
-            f'Expected a clean success (stale_task_scoped class + evidence), got: {result}'
-        )
-        reread = queue.get(esc.id)
-        assert reread is not None
-        assert reread.status == 'dismissed', f'Expected dismissed, got: {reread.status}'
-        assert reread.resolution_action == 'close_only', (
-            f"Expected resolution_action='close_only', got: {reread.resolution_action!r}"
-        )
-        assert reread.resolved_by == WATCHER_AUTO_IDENTITY, (
-            f'Expected the identity header to stamp resolved_by (not the spoofed '
-            f'tool arg), got: {reread.resolved_by!r}'
-        )
-        assert not (queue.queue_dir / f'{esc.id}.json').exists(), (
-            'Expected the auto-closed record archived out of the queue root'
-        )
-
-    @pytest.mark.asyncio
     async def test_non_allowlisted_category_still_forbidden(
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
-        """(2) A category outside the allowlist (scope_violation, no class-c
-        status citation either) stays level_forbidden — no mutation."""
+        """(2) A category outside classes (a) and (b) (scope_violation), on a
+        server with no task-status lookup to corroborate class (c), stays
+        level_forbidden — no mutation."""
         base_url, queue = http_server
         esc = _seed(
             queue, level=2, task_id='task-non-allowlisted-category',
@@ -1095,14 +1079,17 @@ class TestL2AutoCloseCarveout:
         self, http_server: tuple[str, EscalationQueue],
     ) -> None:
         """(5) The denylist wins even when a class predicate would otherwise
-        match: a design_concern record carrying valid class-c evidence, and an
-        orchestrator-deterministic-filed infra_issue carrying valid class-b
-        evidence, both stay level_forbidden."""
+        match: a design_concern record whose resolution cites a terminal task
+        status, and an orchestrator-deterministic-filed infra_issue carrying
+        valid class-b evidence, both stay level_forbidden."""
         base_url, queue = http_server
 
         # (a) design_concern — a born-at-L2 human-judgment category — is never
-        # auto-closable even though the resolution cites a terminal task status
-        # (class (c)'s evidence).
+        # auto-closable even though the resolution cites a terminal task status.
+        # Class (c) is authorised by the task store, not by that text, and this
+        # module's server has no lookup, so here (a) only re-proves that refusal.
+        # The denylist is driven against a store that reads the task done in
+        # tests/test_corroborated_auto_close.py::test_the_denylist_refuses_the_watchers_stale_close_before_the_store_is_read.
         esc_design = _seed(
             queue, level=2, task_id='task-denylist-design-concern',
             agent_role='implementer', category='design_concern',

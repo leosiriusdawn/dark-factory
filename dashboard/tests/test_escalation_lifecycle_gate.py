@@ -41,12 +41,12 @@ from unittest.mock import patch
 
 import pytest
 from _canned_mcp import CannedMCP
-from escalation.archive import archive_dir_for_date
 from escalation.classify import effective_benign
 from escalation.models import NOTE_TO_FILE_CLASS, RESOLUTION_CLASSES, Escalation
 from escalation.note_to_file import NOTE_TO_FILE_RESOLUTION, NOTE_TO_FILE_RESOLVER
 from escalation.queue import EscalationQueue
 from escalation.server import create_server
+from shared.escalation_layout import archive_dir_for_date
 from starlette.testclient import (
     TestClient,  # noqa: F401  (route tests use the `client` conftest fixture)
 )
@@ -116,7 +116,7 @@ def _live_queue(tmp_path: Path) -> EscalationQueue:
 
 
 def _make_config(tmp_path: Path, *, known_project_roots: list[Path] | None = None) -> DashboardConfig:
-    """DashboardConfig pointed at *tmp_path* (mirrors test_tab_escalation_analytics._make_config)."""
+    """DashboardConfig pointed at *tmp_path* (mirrors test_api_escalation_analytics._make_config)."""
     return DashboardConfig(project_root=tmp_path, known_project_roots=known_project_roots or [])
 
 
@@ -690,11 +690,11 @@ class TestEndpointOverLiveArchive:
 class TestFrontendPayloadContract:
     """Every leaf key the δ/ε/ζ components consume is present + typed over the live payload.
 
-    Pins the producer (γ) to its three consumers without a JS runtime: the
-    fields asserted here are exactly those read by the analytics tab (δ,
-    test_tab_escalation_analytics.py), the StatTile strip (ε,
-    test_tab_escalations.py), and the mini-Sankey flow diagram (ζ,
-    test_esc_flow_diagram.py). A subset (``<=``) check per object so a
+    Pins the producer (γ) to its three consumers: the fields asserted here
+    are exactly those read by the analytics tab (δ), the StatTile strip (ε)
+    and the mini-Sankey flow diagram (ζ), rendered in
+    dashboard/tests/js/render_escalation_analytics.test.mjs (δ, ζ) and
+    dashboard/tests/js/render_escalation_tabs.test.mjs (ε). A subset (``<=``) check per object so a
     render-when-present extra (e.g. ``triage_segments``, ``samples_downsampled``)
     never trips the contract, while a DROPPED consumed key fails loudly.
     """

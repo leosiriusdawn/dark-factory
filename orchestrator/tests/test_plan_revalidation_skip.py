@@ -24,6 +24,8 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
+from escalation.models import Escalation
+from escalation.queue import EscalationQueue
 from shared.cli_result import AgentResult
 from shared.task_statuses import TaskStatus
 from shared.task_text_fingerprint import TaskTextDrift, task_text_fingerprint
@@ -116,6 +118,9 @@ def _make(
     git_head: bool = False,
     plan_base_commit: str | None = None,
     plan_confirmed: bool = True,
+    escalation_queue: EscalationQueue | None = None,
+    rebase_distance: int = 1,
+    max_revalidation_skip_commits: int = 300,
 ) -> _Fixture:
     if plan_files is None:
         plan_files = ['mod_a/file.py']
@@ -186,6 +191,7 @@ def _make(
     config.git = GitConfig(main_branch='main')
     config.revalidation_skip_enabled = revalidation_skip_enabled
     config.max_revalidation_age_hours = max_revalidation_age_hours
+    config.max_revalidation_skip_commits = max_revalidation_skip_commits
     config.plan_text_fp_gate_enabled = plan_text_fp_gate_enabled
 
     update_task = AsyncMock(return_value=True)
@@ -230,6 +236,8 @@ def _make(
     git_ops.get_commit_subjects = AsyncMock(return_value=[])
     git_ops.find_equivalent_commit = AsyncMock(return_value=None)
     git_ops.get_commit_changed_files = AsyncMock(return_value=[])
+    # How far main moved since the plan's revalidation base (Lever B's commit bound).
+    git_ops.get_rebase_distance = AsyncMock(return_value=rebase_distance)
 
     briefing = MagicMock()
     briefing.build_revalidation_prompt = AsyncMock(return_value='revalidate-prompt')
@@ -248,6 +256,7 @@ def _make(
     wf.artifacts = artifacts
     wf.worktree = worktree
     wf._old_plan_base = old_main_sha
+    wf.escalation_queue = escalation_queue
 
     invoke_called: list[bool] = []
 
@@ -818,7 +827,7 @@ async def test_details_corrected_after_finalize_replans_and_restamps_4822(
         'plan_text_fp': plan['_task_text_fp'],
         'plan_authored_at': plan['_created_at'],
     }
-    assert mirror.kwargs == {}  # update_task's default: a shallow merge
+    assert mirror.kwargs == {'metadata_mode': 'merge'}
     assert f.wf.task['metadata']['plan_text_fp'] == current_fp
 
 
@@ -1639,3 +1648,161 @@ async def test_the_done_step_integrity_remedy_pass_carries_the_retired_review_ro
     assert first_pass.kwargs.get('integrity_refusal') is None
     assert remedy_pass.kwargs.get('integrity_refusal') is not None
     assert _carried_by(remedy_pass) == [_CARRIED['description']]
+
+
+# ---------------------------------------------------------------------------
+# Task 7708: a ruling resolved since the plan's confirmation declines the skip,
+# and a replan ruling retires the plan for a fresh architect.
+# ---------------------------------------------------------------------------
+
+def _make_with_rulings(tmp_path: Path) -> tuple[_Fixture, EscalationQueue]:
+    queue = EscalationQueue(tmp_path / 'esc')
+    return _make(worktree=tmp_path / 'wt', project_root=tmp_path / 'proj', escalation_queue=queue), queue
+
+
+def _resolve_a_ruling(queue: EscalationQueue, *, replan: bool = False) -> str:
+    ruling = Escalation(
+        id=queue.make_id('101'), task_id='101', agent_role='implementer',
+        severity='blocking', category='design_concern', level=2,
+        summary='keep or drop the solver wrap?',
+    )
+    queue.submit(ruling)
+    queue.resolve(
+        ruling.id, 'DROP the solver wrap', resolved_by='interactive',
+        resolution_class='actionable',
+        resolution_action='restart' if replan else None, replan=replan,
+    )
+    return ruling.id
+
+
+def _set_plan_confirmed_at(f: _Fixture, confirmed: datetime) -> None:
+    plan_path = f.artifacts.artifact_path('plan.json')
+    plan = json.loads(plan_path.read_text())
+    plan['_finalized_at'] = confirmed.isoformat()
+    plan_path.write_text(json.dumps(plan))
+
+
+def _ruling_after_confirmation(f: _Fixture, queue: EscalationQueue, *, replan: bool = False) -> str:
+    _set_plan_confirmed_at(f, datetime.now(UTC) - timedelta(minutes=30))
+    return _resolve_a_ruling(queue, replan=replan)
+
+
+def _ruling_before_confirmation(f: _Fixture, queue: EscalationQueue, *, replan: bool = False) -> str:
+    ruling_id = _resolve_a_ruling(queue, replan=replan)
+    _set_plan_confirmed_at(f, datetime.now(UTC))
+    return ruling_id
+
+
+def _superseded_archive(f: _Fixture) -> Path:
+    return f.artifacts.task_root / 'superseded-plans'
+
+
+@pytest.mark.asyncio
+async def test_a_ruling_resolved_since_confirmation_declines_the_skip_and_reaches_revalidation(
+    tmp_path: Path,
+):
+    f, queue = _make_with_rulings(tmp_path)
+    ruling_id = _ruling_after_confirmation(f, queue)
+
+    await _plan_falls_through_to_architect(f)
+
+    f.build_revalidation_prompt.assert_awaited_once()
+    briefed = f.build_revalidation_prompt.call_args.kwargs['rulings']
+    assert [ruling.escalation_id for ruling in briefed] == [ruling_id]
+    assert _events(f, EventType.phase_skipped) == []
+    assert f.artifacts.artifact_path('plan.json').exists()
+
+
+@pytest.mark.asyncio
+async def test_a_ruling_resolved_before_confirmation_still_skips(tmp_path: Path):
+    f, queue = _make_with_rulings(tmp_path)
+    _ruling_before_confirmation(f, queue)
+
+    assert await f.wf._plan() == WorkflowOutcome.PLANNED
+    assert f.invoke_called == []
+
+
+@pytest.mark.asyncio
+async def test_a_replan_ruling_since_confirmation_archives_the_plan_and_plans_fresh(tmp_path: Path):
+    f, queue = _make_with_rulings(tmp_path)
+    ruling_id = _ruling_after_confirmation(f, queue, replan=True)
+    plan_path = f.artifacts.artifact_path('plan.json')
+    before = plan_path.read_bytes()
+
+    await _plan_falls_through_to_architect(f)
+
+    archived = sorted(_superseded_archive(f).iterdir())
+    assert len(archived) == 1
+    assert ruling_id in archived[0].name
+    assert archived[0].read_bytes() == before
+    f.build_revalidation_prompt.assert_not_awaited()
+    f.build_architect_prompt.assert_awaited_once()
+    kwargs = f.build_architect_prompt.call_args.kwargs
+    assert kwargs['superseded_plan'].ruling.escalation_id == ruling_id
+    assert kwargs['superseded_plan'].archived_as == archived[0]
+    assert kwargs['include_prior_proposals'] is True
+    assert [
+        (data['escalation_id'], Path(data['archived_as']).name, data['plan_session_id'])
+        for data in _events(f, EventType.plan_superseded)
+    ] == [(ruling_id, archived[0].name, 'prior-session-aaa')]
+
+
+@pytest.mark.asyncio
+async def test_a_replan_ruling_resolved_before_confirmation_archives_nothing_and_skips(
+    tmp_path: Path,
+):
+    f, queue = _make_with_rulings(tmp_path)
+    _ruling_before_confirmation(f, queue, replan=True)
+
+    assert await f.wf._plan() == WorkflowOutcome.PLANNED
+    assert f.invoke_called == []
+    assert not _superseded_archive(f).exists()
+    assert f.artifacts.artifact_path('plan.json').exists()
+
+
+# ---------------------------------------------------------------------------
+# Task 7708: a plan validated against a main that has since moved too far is
+# not skip-eligible.
+# ---------------------------------------------------------------------------
+
+def _make_with_distance(tmp_path: Path, distance: int, *, bound: int = 300) -> _Fixture:
+    return _make(
+        worktree=tmp_path / 'wt', project_root=tmp_path / 'proj',
+        rebase_distance=distance, max_revalidation_skip_commits=bound,
+    )
+
+
+@pytest.mark.asyncio
+async def test_main_moved_beyond_the_commit_bound_declines_the_skip(tmp_path: Path):
+    f = _make_with_distance(tmp_path, 301)
+
+    await _plan_falls_through_to_architect(f)
+
+    f.build_revalidation_prompt.assert_awaited_once()
+    assert _events(f, EventType.phase_skipped) == []
+
+
+@pytest.mark.asyncio
+async def test_main_moved_exactly_the_commit_bound_still_skips(tmp_path: Path):
+    f = _make_with_distance(tmp_path, 300)
+
+    assert await f.wf._plan() == WorkflowOutcome.PLANNED
+    assert f.invoke_called == []
+
+
+@pytest.mark.asyncio
+async def test_an_unmeasurable_distance_declines_the_skip(tmp_path: Path):
+    f = _make_with_distance(tmp_path, -1)
+
+    await _plan_falls_through_to_architect(f)
+
+    f.build_revalidation_prompt.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_distance_is_measured_from_the_revalidation_base_to_current_main(tmp_path: Path):
+    f = _make_with_distance(tmp_path, 1)
+
+    assert await f.wf._plan() == WorkflowOutcome.PLANNED
+
+    f.git_ops.get_rebase_distance.assert_awaited_once_with('oldmain123', 'newmain456')

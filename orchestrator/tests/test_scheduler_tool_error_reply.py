@@ -345,7 +345,7 @@ async def test_json_rpc_error_metadata_update_fails_and_logs_code_and_message(
     session = _ScriptedReplySession({'update_task': [JSONRPC_ERROR_BODY]})
     scheduler = _scheduler(tmp_path, session)
 
-    updated = await scheduler.update_task('42', {'k': 'v'})
+    updated = await scheduler.update_task('42', {'k': 'v'}, metadata_mode='merge')
 
     assert updated is False
     assert len(session.calls_to('update_task')) == 1
@@ -366,7 +366,7 @@ async def test_refused_metadata_update_logs_the_error_type_beside_the_hint(
     })]})
     scheduler = _scheduler(tmp_path, session)
 
-    updated = await scheduler.update_task('42', {'k': 'v'})
+    updated = await scheduler.update_task('42', {'k': 'v'}, metadata_mode='merge')
 
     assert updated is False
     message = ' '.join(r.getMessage() for r in _scheduler_warnings(caplog))

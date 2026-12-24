@@ -1,31 +1,53 @@
-"""The ordered, pure refusal gates of ``resolve_issue`` and ``promote_to_l2`` over frozen inputs."""
+"""The ordered refusal gates of ``resolve_issue`` and ``promote_to_l2`` over frozen inputs.
+
+The gates are pure over those inputs bar one read port: ``ResolveGateInput.task_status``,
+the blocking task-store read a corroborated policy row calls (task 9765).
+"""
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, TypeVar
 
 from shared.eval_lane import eval_lane_provenance
 
 from escalation.abandon_children import AbandonDispositions
-from escalation.action_effects import RESOLVE_ACTIONS, TaskEffect
+from escalation.action_effects import (
+    DISMISSING_ACTIONS,
+    RESOLVE_ACTIONS,
+    ActionPrecondition,
+    RecordDisposition,
+    TaskEffect,
+)
 from escalation.authority import (
     PROMOTE_ALLOWED,
-    ROLE_LEVEL_ALLOWLIST,
     ClassSwitch,
+    effective_levels,
     l2_auto_close_class,
 )
 from escalation.declared_pins import blocking_pin_declarations, format_refusal
-from escalation.models import Escalation
+from escalation.models import (
+    INVALID_DUPLICATE_OF_CODE,
+    PROMOTED_LEVEL,
+    CallerIdentity,
+    Escalation,
+    duplicate_of_conflict,
+    duplicate_of_survivor_conflict,
+)
 from escalation.pins import classify_pins
-from escalation.policy_gate import automated_seat_close_refusal, identity_resolve_refusal
+from escalation.policy_gate import (
+    automated_seat_close_refusal,
+    cascade_candidates,
+    identity_resolve_refusal,
+)
 from escalation.policy_state import PolicyStateUnreadable
 from escalation.ruling_target import DEFER_HINT_DOC, defer_hint, sentinel_ruling_refusal
 from escalation.store_identity import QueueKind
+from escalation.task_status import TaskStatusLookup
 
 _RESERVED_FACT_KEYS = frozenset({'code', 'gate'})
 
@@ -86,13 +108,6 @@ def first_refusal(gates: Sequence[Gate[_In]], ctx: _In) -> Refusal | None:
 # ---------------------------------------------------------------------------
 
 
-class ResolveBranch(StrEnum):
-    """Which write a resolve that passes every gate makes: ``queue.park`` or ``queue.resolve``."""
-
-    PARK = 'park'
-    ARCHIVE = 'archive'
-
-
 @dataclass(frozen=True)
 class ResolveGateInput:
     """The parsed resolve, read once before the first gate and shared by the gates and the effect.
@@ -101,38 +116,49 @@ class ResolveGateInput:
     effect-only: no gate reads them; the archive effect does (the abandon pre-flight and
     ``queue.resolve``'s children). The gates judge ``candidates`` instead.
 
-    ``levels`` is the parsed ``X-Escalation-Levels`` header, or None when none was sent.
+    ``caller`` is the call's one parse of its capability headers (identity, levels, channel);
+    :attr:`identity` is its asserted identity.
     ``class_states`` is the policy-state file as read, or the PolicyStateUnreadable it raised.
+    :attr:`record_disposition` is the row's record column, so the write a resolve makes is
+    read from ``effect`` and never from the action name.
+    ``survivor`` is the record ``duplicate_of`` names, as read from either tier; None when
+    no duplicate_of was given or it names no record.
+    ``task_status`` is the blocking task-store read the corroborated policy rows call
+    (``authority.py::corroboration_refusal``); it raises when the store cannot answer.
     """
 
     action: str
     resolution: str
     resolution_class: str | None
     ruled_by_human: bool | None
-    identity: str | None
-    levels: frozenset[int] | None
+    caller: CallerIdentity
     rec: Escalation
     members: tuple[Escalation | None, ...]
     candidates: tuple[Escalation, ...]
     effect: TaskEffect | None
-    branch: ResolveBranch
     acknowledged_pins: tuple[str, ...]
     dispositions: AbandonDispositions
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable
     queue_kind: QueueKind
     now: datetime
+    duplicate_of: str | None
+    survivor: Escalation | None
+    task_status: TaskStatusLookup
 
+    @property
+    def identity(self) -> str | None:
+        """The caller's asserted identity, None when it sent none."""
+        return self.caller.identity
 
-def _effective_levels(identity: str | None, levels: frozenset[int] | None) -> frozenset[int] | None:
-    """The levels a connection may change; None for unrestricted (decision D7).
+    @property
+    def record_disposition(self) -> RecordDisposition | None:
+        """Where the row leaves the record; None for an action Table B has no row for."""
+        return None if self.effect is None else self.effect.record_disposition
 
-    A role in ROLE_LEVEL_ALLOWLIST is authoritative and a header only narrows it. Any other
-    connection gets its header's levels, and a header-less one is never default-denied.
-    """
-    role_ceiling = ROLE_LEVEL_ALLOWLIST.get(identity) if identity is not None else None
-    if role_ceiling is None:
-        return levels
-    return role_ceiling & levels if levels is not None else role_ceiling
+    @property
+    def archives(self) -> bool:
+        """Whether the row archives the record; False for an action Table B has no row for."""
+        return self.record_disposition is not None and self.record_disposition.archives
 
 
 def capability_ceiling(ctx: ResolveGateInput) -> Refusal | None:
@@ -140,13 +166,13 @@ def capability_ceiling(ctx: ResolveGateInput) -> Refusal | None:
 
     The carve-out (``authority.py::l2_auto_close_class``) is asked only when the ceiling denies.
     """
-    effective = _effective_levels(ctx.identity, ctx.levels)
+    effective = effective_levels(ctx.caller)
     rec = ctx.rec
     if effective is None or rec.level in effective:
         return None
     if l2_auto_close_class(
-        identity=ctx.identity, level=rec.level, action=ctx.action,
-        category=rec.category, agent_role=rec.agent_role, resolution=ctx.resolution,
+        identity=ctx.identity, action=ctx.action, record=rec, candidates=ctx.candidates,
+        resolution=ctx.resolution, task_status=ctx.task_status,
     ) is not None:
         return None
     return Refusal(
@@ -161,6 +187,7 @@ def identity_policy(ctx: ResolveGateInput) -> Refusal | None:
         ctx.identity, ctx.rec, action=ctx.action, resolution=ctx.resolution,
         resolution_class=ctx.resolution_class, ruled_by_human=ctx.ruled_by_human,
         class_states=ctx.class_states, queue_kind=ctx.queue_kind, now=ctx.now,
+        candidates=ctx.candidates, task_status=ctx.task_status,
     )
     return None if refusal is None else Refusal.from_response('identity_policy', refusal)
 
@@ -192,24 +219,41 @@ def sentinel_subject(ctx: ResolveGateInput) -> Refusal | None:
     return None if refusal is None else Refusal.from_response('sentinel_subject', refusal)
 
 
-def park_on_info(ctx: ResolveGateInput) -> Refusal | None:
-    """Refuse parking a record that never pins its task.
+@dataclass(frozen=True)
+class UnmetPrecondition:
+    """What a precondition check found: the wire *code* and its facts.
+
+    ``action_preconditions`` turns it into its own Refusal, adding the precondition and
+    the action, so a check never names the gate that asks it.
+    """
+
+    code: str
+    facts: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'facts', MappingProxyType(dict(self.facts)))
+
+
+PreconditionCheck = Callable[[ResolveGateInput], UnmetPrecondition | None]
+
+
+def _not_info_severity(ctx: ResolveGateInput) -> UnmetPrecondition | None:
+    """Find the action on a record that never pins its task.
 
     Whether it pins is the pin chain's answer (``pins.py::classify_pins``), whose
-    non-pinning class is the info record (link 1). A park could not hold that record's
-    task (task 6578). The chain is asked with no live claimant, because the park's
-    teardown kills the run before the stranded-blocked sweep looks.
+    non-pinning class is the info record (link 1). A row that keeps the record open to
+    hold its task could not hold that record's task (task 6578). The chain is asked with
+    no live claimant, because the park's teardown kills the run before the
+    stranded-blocked sweep looks.
     """
     rec = ctx.rec
-    if ctx.branch is not ResolveBranch.PARK:
-        return None
     if not classify_pins(rec.task_id, [rec], live_claimant=False).non_pinning:
         return None
-    return Refusal(gate='park_on_info', code='park_on_info', facts={
+    return UnmetPrecondition(code='park_on_info', facts={
         'error': (
-            f'refusing to park info-severity escalation {rec.id} (task '
+            f'refusing to {ctx.action} info-severity escalation {rec.id} (task '
             f'{rec.task_id}): an info record never pins its task (pins.py '
-            'link 1), so the park could not hold it and the stranded-blocked '
+            f'link 1), so the {ctx.action} could not hold it and the stranded-blocked '
             'sweep would re-pend it'
         ),
         'hint': (
@@ -222,9 +266,63 @@ def park_on_info(ctx: ResolveGateInput) -> Refusal | None:
     })
 
 
+# The check behind each ActionPrecondition a Table B row may declare; a test pins totality.
+PRECONDITION_CHECKS: Mapping[ActionPrecondition, PreconditionCheck] = MappingProxyType({
+    ActionPrecondition.NOT_INFO_SEVERITY: _not_info_severity,
+})
+
+
+def action_preconditions(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse an action whose row declares a precondition the record does not meet.
+
+    A new action's legality is its row's ``preconditions``, never its name. They are
+    checked in ``ActionPrecondition`` declaration order, so which refusal answers does not
+    depend on frozenset hash order.
+    """
+    if ctx.effect is None:
+        return None
+    for precondition in ActionPrecondition:
+        if precondition not in ctx.effect.preconditions:
+            continue
+        if (unmet := PRECONDITION_CHECKS[precondition](ctx)) is not None:
+            return Refusal(gate='action_preconditions', code=unmet.code, facts={
+                **unmet.facts, 'precondition': str(precondition), 'action': ctx.action,
+            })
+    return None
+
+
+def duplicate_of_survivor(ctx: ResolveGateInput) -> Refusal | None:
+    """Refuse a ``duplicate_of`` the row cannot carry, or one no survivor answers to (S2 PRD C5).
+
+    Both rules are the ones ``EscalationQueue.resolve`` enforces too: only a dismissing
+    row names a survivor (``models.py::duplicate_of_conflict``), and the survivor, of
+    any status, is judged by its own id (``models.py::duplicate_of_survivor_conflict``),
+    so an alias of a record, or of the record itself, is refused.
+    """
+    if ctx.duplicate_of is None or ctx.effect is None:
+        return None
+    rec = ctx.rec
+    disposition = ctx.effect.record_disposition
+    if (conflict := duplicate_of_conflict(rec.id, ctx.duplicate_of, dismiss=disposition.dismisses)) is not None:
+        error = conflict if disposition.dismisses else (
+            f'{conflict}; action {ctx.action!r} leaves the record {disposition}, and only '
+            f"{' or '.join(DISMISSING_ACTIONS)} dismiss it"
+        )
+    elif (conflict := duplicate_of_survivor_conflict(rec.id, ctx.duplicate_of, ctx.survivor)) is not None:
+        error = conflict
+    else:
+        return None
+    return Refusal(gate='duplicate_of_survivor', code=INVALID_DUPLICATE_OF_CODE, facts={
+        'error': error,
+        'escalation_id': rec.id,
+        'duplicate_of': ctx.duplicate_of,
+        'action': ctx.action,
+    })
+
+
 def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse archiving a pending candidate whose pin is declared and not acknowledged (task 4377)."""
-    if ctx.branch is not ResolveBranch.ARCHIVE:
+    if not ctx.archives:
         return None
     blocked = blocking_pin_declarations(ctx.candidates, acknowledged=ctx.acknowledged_pins)
     if not blocked:
@@ -244,7 +342,7 @@ def declared_pin(ctx: ResolveGateInput) -> Refusal | None:
 
 def automated_seat_close(ctx: ResolveGateInput) -> Refusal | None:
     """Refuse an automated seat archiving a record only a human may close (``policy_gate.py::AUTOMATED_SEAT_CLOSE_POLICIES``)."""
-    if ctx.branch is not ResolveBranch.ARCHIVE:
+    if not ctx.archives:
         return None
     refusal = automated_seat_close_refusal(ctx.identity, ctx.candidates)
     return None if refusal is None else Refusal.from_response('automated_seat_close', refusal)
@@ -255,10 +353,45 @@ RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
     identity_policy,
     table_b,
     sentinel_subject,
-    park_on_info,
+    action_preconditions,
+    duplicate_of_survivor,
     declared_pin,
     automated_seat_close,
 )
+
+
+class RefusedUnderLock(Exception):
+    """A gate refused the record as re-read under its lock, inside ``EscalationQueue.resolve`` (task 8477).
+
+    Raised by the guard ``resolve_issue`` hands ``queue.resolve``, which writes nothing
+    and propagates it; ``refusal`` is answered as a snapshot refusal is.
+    """
+
+    def __init__(self, refusal: Refusal) -> None:
+        super().__init__(f'{refusal.gate} refused under the lock: {refusal.code}')
+        self.refusal = refusal
+
+
+def rejudged(
+    ctx: ResolveGateInput,
+    fresh: Escalation,
+    *,
+    members: tuple[Escalation | None, ...],
+    class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable,
+    now: datetime,
+    task_status: TaskStatusLookup,
+) -> ResolveGateInput:
+    """*ctx* re-based on *fresh*, the record as re-read under its lock (task 8477).
+
+    *members* are the caller's reads of *fresh*'s members, not the snapshot's:
+    ``queue.resolve`` cascades over the re-read record's members, so a member folded
+    in after the snapshot is judged too. The cascade candidates are recomputed from
+    them; the class states, clock and task-status read are also the caller's fresh ones.
+    """
+    return dataclasses.replace(
+        ctx, rec=fresh, members=members, candidates=tuple(cascade_candidates(fresh, members)),
+        class_states=class_states, now=now, task_status=task_status,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -270,8 +403,13 @@ RESOLVE_GATES: tuple[Gate[ResolveGateInput], ...] = (
 class PromoteCaller:
     """What the caller gates judge: who calls, and the task id it would mint the L2 under."""
 
-    identity: str | None
+    caller: CallerIdentity
     task_id: str
+
+    @property
+    def identity(self) -> str | None:
+        """The caller's asserted identity, None when it sent none."""
+        return self.caller.identity
 
 
 @dataclass(frozen=True)
@@ -320,22 +458,35 @@ def _eval_lane_contained(gate: str, subject: str) -> Refusal:
     )})
 
 
-def promote_identity(caller: PromoteCaller) -> Refusal | None:
-    """Refuse an identity outside ``authority.PROMOTE_ALLOWED``; a header-less caller is admitted."""
-    if caller.identity is None or caller.identity in PROMOTE_ALLOWED:
-        return None
-    return Refusal(gate='promote_identity', code='level_forbidden', facts={
-        'error': f'identity {caller.identity!r} is not permitted to mint L2 escalations',
-    })
+def promote_identity(promote: PromoteCaller) -> Refusal | None:
+    """Authorise a promote by identity first, then by the levels ceiling of an unidentified caller.
+
+    An asserted identity is admitted when it is in ``authority.PROMOTE_ALLOWED`` and refused
+    otherwise, whatever its levels (the auto-watcher's {0,1} ceiling is not asked). With no
+    identity, a levels header whose ceiling lacks level 2 is refused. A header-less caller is
+    admitted, and warned and stamped unidentified by the server (S2 ε) until ο refuses it.
+    """
+    if promote.identity is not None:
+        if promote.identity in PROMOTE_ALLOWED:
+            return None
+        return Refusal(gate='promote_identity', code='level_forbidden', facts={
+            'error': f'identity {promote.identity!r} is not permitted to mint L2 escalations',
+        })
+    ceiling = effective_levels(promote.caller)
+    if ceiling is not None and PROMOTED_LEVEL not in ceiling:
+        return Refusal(gate='promote_identity', code='level_forbidden', facts={
+            'error': f'connection not permitted to mint level-{PROMOTED_LEVEL} escalations',
+        })
+    return None
 
 
-def eval_lane_task(caller: PromoteCaller) -> Refusal | None:
+def eval_lane_task(promote: PromoteCaller) -> Refusal | None:
     """Refuse a promote under an eval-lane task id."""
-    reason = eval_lane_provenance(caller.task_id)
+    reason = eval_lane_provenance(promote.task_id)
     if reason is None:
         return None
     return _eval_lane_contained(
-        'eval_lane_task', f'task_id {caller.task_id!r} is an eval-lane artifact ({reason})',
+        'eval_lane_task', f'task_id {promote.task_id!r} is an eval-lane artifact ({reason})',
     )
 
 

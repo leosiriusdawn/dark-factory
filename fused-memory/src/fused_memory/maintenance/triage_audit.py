@@ -57,10 +57,12 @@ unresolved. A
 RENDERED answer is due again when its earlier record's worst rendering changed.
 A route fault (a 429, a timeout, a refused key, a drifted model) is recorded
 on the route and sheds that reader's remaining work for the run, so a route
-that reopens takes one probe first; the daily cap and the wall deadline end
-the run. Every run leaves a heartbeat with its :class:`RunOutcome`, even when
-disabled. Nothing here writes ``link_heal.db`` or the rollout store, and no
-note text, prompt or reply is logged.
+that reopens takes one probe first. A plan-billed route's 429 (PLAN_CAPPED) is
+the plan's cap, so it is deferred instead: no reading is recorded and the item
+stays due, and the route backs off without counting toward its latch. The daily
+cap and the wall deadline end the run. Every run leaves a heartbeat with its
+:class:`RunOutcome`, even when disabled. Nothing here writes ``link_heal.db``
+or the rollout store, and no note text, prompt or reply is logged.
 """
 
 from __future__ import annotations
@@ -107,6 +109,7 @@ from fused_memory.maintenance.triage_readers import (
     Question,
     QuoteField,
     ReaderCall,
+    ReaderFault,
     ReaderId,
     ReaderItem,
     ReaderRoute,
@@ -1014,7 +1017,9 @@ _CALL_BLOCKING: Final = frozenset(AuditRefusal) - {AuditRefusal.MEMBERSHIP_INCOM
 _QUESTION_ORDER: Final[Mapping[Question, int]] = {
     Question.MEMBERSHIP: 0, Question.HARM: 1, Question.RENDERED: 2,
 }
-_COUNT_KEYS: Final = ('calls', 'readings', 'faults', 'enrolled', 'shed', 'withdrawn', 'skipped', 'unrouted')
+_COUNT_KEYS: Final = (
+    'calls', 'readings', 'faults', 'plan_capped', 'enrolled', 'shed', 'withdrawn', 'skipped', 'unrouted',
+)
 
 
 @dataclass(frozen=True)
@@ -1279,6 +1284,14 @@ async def _drain(
         counts['calls'] += 1
         outcome = await ask_reader(route, entry.item.question, _reader_item(entry), call=deps.calls[reader])
         done = deps.clock()
+        if outcome.fault is ReaderFault.PLAN_CAPPED:
+            # A plan's cap is deferred, never a failure (Leo's rule, shared/src/shared/cli_invoke.py):
+            # no reading is recorded, so the item stays due, and the back-off never counts toward the latch.
+            assert outcome.retry_after is not None
+            await asyncio.to_thread(ledger.record_plan_cap, reader, retry_after=outcome.retry_after, at=done)
+            shed.add(reader)
+            counts['plan_capped'] += 1
+            continue
         await asyncio.to_thread(
             ledger.record_reading,
             epoch.epoch_id,

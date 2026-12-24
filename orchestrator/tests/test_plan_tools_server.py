@@ -16,6 +16,7 @@ from fastmcp import FastMCP
 from orchestrator import quarantine_provenance
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_markup_stamp, plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.plan_tools import (
     _add_design_decision,
     _add_plan_step,
@@ -1624,7 +1625,9 @@ class TestArtifactsFromArgsTaskRoot:
         task = tmp_path / '.task-meta' / 'task-3155'
         argv, lane = _dual_root_argv(tmp_path, task)
         task.mkdir()
-        server = plan_tools.create_server(_artifacts_from_args(argv))
+        server = plan_tools.create_server(
+            _artifacts_from_args(argv), channels=MarkupChannels.production(),
+        )
 
         for name, arguments in (
             ('create_plan', {'task_id': '3155', 'title': 'T', 'analysis': 'A', 'files': ['m.py']}),
@@ -1645,7 +1648,9 @@ class TestArtifactsFromArgsTaskRoot:
         task = tmp_path / '.task-meta' / 'task-3155'
         argv, lane = _dual_root_argv(tmp_path, task)
         task.mkdir()
-        server = plan_tools.create_server(_artifacts_from_args(argv))
+        server = plan_tools.create_server(
+            _artifacts_from_args(argv), channels=MarkupChannels.production(),
+        )
 
         tool = await server.get_tool('report_blocking_dependency')
         assert tool is not None
@@ -1688,7 +1693,7 @@ class TestReportBlockingDependencyToolResolvesRealWorktree:
             cwd=wt, check=True, capture_output=True, text=True,
         ).stdout.strip()
 
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('report_blocking_dependency')
         assert tool is not None
         # report_blocking_dependency is a sync def — call tool.fn() directly.
@@ -1718,7 +1723,7 @@ class TestCreatePlanToolRecoversMisserializedFiles:
     """create_plan tolerates a mis-serialized (stringified) files arg."""
 
     async def test_json_array_string_recovered_via_tool_run(self, artifacts):
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('create_plan')
         assert tool is not None
 
@@ -1733,7 +1738,7 @@ class TestCreatePlanToolRecoversMisserializedFiles:
         assert plan['files'] == ['mod/a.py', 'mod/b.py']
 
     async def test_comma_delimited_string_recovered_via_tool_run(self, artifacts):
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('create_plan')
         assert tool is not None
 
@@ -1756,7 +1761,7 @@ class TestCreatePlanToolDroppedFiles:
     """
 
     async def test_missing_files_key_returns_structured_error(self, artifacts):
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('create_plan')
         assert tool is not None
 
@@ -1779,7 +1784,7 @@ class TestUpdatePlanMetadataToolRecoversMisserializedFiles:
 
     async def test_json_array_string_recovered_via_tool_run(self, artifacts):
         _setup_full_plan(artifacts)
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('update_plan_metadata')
         assert tool is not None
 
@@ -1943,7 +1948,7 @@ class TestMarkStepCommitted:
         artifacts, head = _init_git_repo_artifacts(tmp_path / 'repo')
         artifacts.write_plan(_committable_plan())
 
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('mark_step_committed')
         assert tool is not None
 
@@ -1956,7 +1961,7 @@ class TestMarkStepCommitted:
         artifacts, head = _init_git_repo_artifacts(tmp_path / 'repo')
         artifacts.write_plan(_committable_plan())
 
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('mark_step_committed')
         assert tool is not None
 
@@ -2001,7 +2006,7 @@ class TestDropPlanFileTool:
     async def test_registered_tool_drops_via_fn(self, artifacts):
         self._three_file_plan(artifacts)
 
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('drop_plan_file')
         assert tool is not None
 
@@ -2024,7 +2029,7 @@ class TestDropPlanFileTool:
         # which tool.fn() bypasses — the real wire-level boundary.
         self._three_file_plan(artifacts)
 
-        server = plan_tools.create_server(artifacts)
+        server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
         tool = await server.get_tool('drop_plan_file')
         assert tool is not None
 

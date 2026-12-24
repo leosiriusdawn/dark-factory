@@ -21,7 +21,10 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 import staleness from '../../src/dashboard/static/redux/endpoint_staleness.js';
-import { chainLink, chainOf, verifyRow, verifyingNowValue } from './wire_fixtures.mjs';
+import {
+  chainLink, chainOf, mergeVerifyRow, recentVerifiesValue, verdictVoidRow, verifyCancelRow, verifyRow,
+  verifyingNowValue,
+} from './wire_fixtures.mjs';
 
 const REDUX = '../../src/dashboard/static/redux/';
 const LOAD_CHAIN = ['datum.js', 'window_chip.js', 'merge_queue.js'].map(name => REDUX + name);
@@ -45,6 +48,8 @@ const {
   singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
   projectVerifyingNow, verifyingNowReading, verifyRows, heldRows, linkView, inFlightText,
   durationText,
+  projectVerifies, verifiesReading, verifyTableTotals, recentVerifyRows, cancelledVerifyRows,
+  voidedVerdictRows,
 } = mergeQueue;
 const { isDatum, datumView, EM_DASH, LOWER_BOUND_PREFIX, missingParts } = loadedWindow.DF_DATUM;
 const { recentMergesCaption } = loadedWindow.DF_WINDOW_CHIP;
@@ -228,14 +233,17 @@ test('the module exposes its readers and assigns window.DF_MERGE_QUEUE', () => {
     Object.keys(mergeQueue).sort(),
     [
       'attemptCount', 'attemptsHistory', 'attemptsOver',
+      'cancelledVerifyRows',
       'chainLengthRows', 'deepChainsCaption', 'deepFailRateText', 'durationText',
       'heldRows', 'inFlightText',
       'inQueueHistory', 'inQueueOver', 'itemsPerDeepVerifyHint', 'itemsPerDeepVerifyText',
       'landingRateCaption', 'landingRateReading', 'latencyCaption', 'linkView',
       'projectAttempts', 'projectChains', 'projectDepth',
-      'projectInQueue', 'projectLandingRate', 'projectVerifyingNow', 'queuedSince', 'recentTotal',
+      'projectInQueue', 'projectLandingRate', 'projectVerifies', 'projectVerifyingNow', 'queuedSince',
+      'recentTotal', 'recentVerifyRows',
       'singleVerifyPassHint', 'singleVerifyPassText',
-      'totalHint', 'verifyRows', 'verifyingNowReading', 'worstP95Over',
+      'totalHint', 'verifiesReading', 'verifyRows', 'verifyTableTotals', 'verifyingNowReading',
+      'voidedVerdictRows', 'worstP95Over',
     ],
   );
   for (const name of Object.keys(mergeQueue)) {
@@ -522,6 +530,9 @@ for (const [field, reader, value] of [
   ['chains', projectChains, DF_CHAINS],
   ['verifying_now', projectVerifyingNow, verifyingNowValue({
     verifies: [verifyRow({ ...FIXTURE_VERIFY, chain: chainOf({ ...FIXTURE_CHAIN, links: [chainLink('2', 'live')] }) })],
+  })],
+  ['verifies', projectVerifies, recentVerifiesValue({
+    rows: [mergeVerifyRow()], cancelled: [verifyCancelRow()], voided: [verdictVoidRow()],
   })],
 ]) {
   test(`${field}: the served Datum, stamped with the /merge-queue receipt as a copy`, () => {
@@ -1106,6 +1117,150 @@ test('the verifying_now readers read their input and alter none of it', () => {
   verifyRows(datum);
   heldRows(datum);
   inFlightText(value, '1');
+
+  assert.deepEqual(datum, pristine);
+});
+
+// ── verifies: the Recent verifies list ─────────────────────────────────────
+
+function verifiesDatum(value) {
+  return runsDbRead('fresh', value);
+}
+
+const UNREAD_VERIFIES = runsDbRead('unknown', null, {
+  reason: 'the merge verifies could not be read from runs.db at /x/runs.db: OperationalError: boom',
+});
+
+test('verifiesReading: each list\'s window total', () => {
+  const value = recentVerifiesValue({
+    rows: [mergeVerifyRow()], total: 262, cancelled: [verifyCancelRow()], cancelledTotal: 4,
+  });
+
+  assert.equal(verifiesReading(value), '262 verifies · 4 cancelled · 0 voided');
+});
+
+test('verifyTableTotals: each list\'s rows shown over its window total; a hole has none', () => {
+  const value = recentVerifiesValue({
+    rows: [mergeVerifyRow(), mergeVerifyRow({ taskId: '2' })], total: 63,
+    cancelled: [verifyCancelRow()], voided: [], voidedTotal: 0,
+  });
+
+  assert.deepEqual(verifyTableTotals(verifiesDatum(value)), {
+    verifies: { shown: 2, total: 63 },
+    cancelled: { shown: 1, total: 1 },
+    voided: { shown: 0, total: 0 },
+  });
+  assert.equal(verifyTableTotals(UNREAD_VERIFIES), null);
+});
+
+test('recentVerifyRows: one display row per served row, in served order', () => {
+  const datum = verifiesDatum(recentVerifiesValue({ rows: [
+    mergeVerifyRow({
+      taskId: '7', timestamp: T3, runner: 'verify-a', passed: false, durationMs: 600000,
+      runnerReason: 'prefer_remote_free', baseRelation: 'stacked', chainItems: 3, deep: true,
+      members: ['3', '1', '2'], chainId: 'chain-9',
+    }),
+    mergeVerifyRow({ taskId: '8', timestamp: T2, passed: true, durationMs: 42000 }),
+  ] }));
+
+  const [deep, single] = recentVerifyRows(datum);
+
+  assert.deepEqual(deep, {
+    taskId: '7', at: T3, runnerText: 'verify-a', outcomeText: 'failed', outcomeTone: 'bad',
+    durationText: durationText(600), reasonText: 'prefer_remote_free', baseText: 'stacked',
+    itemsText: '3', membersText: '3 · 1 · 2', chainIdText: 'chain-9',
+  });
+  assert.equal(single.taskId, '8');
+  assert.equal(single.outcomeText, 'passed');
+  assert.equal(single.outcomeTone, 'ok');
+  assert.equal(single.durationText, durationText(42));
+  assert.equal(single.membersText, '', 'a single verify has no chain to name');
+});
+
+test('recentVerifyRows: a key served null reads a dash, never blank', () => {
+  const [row] = recentVerifyRows(verifiesDatum(recentVerifiesValue({ rows: [
+    mergeVerifyRow({
+      runner: null, passed: null, durationMs: null, runnerReason: null, baseRelation: null,
+      chainItems: null, members: null, membersReading: 'before_9908', chainId: null,
+    }),
+  ] })));
+
+  assert.equal(row.runnerText, EM_DASH);
+  assert.equal(row.outcomeText, EM_DASH);
+  assert.equal(row.outcomeTone, 'info');
+  assert.equal(row.durationText, EM_DASH);
+  assert.equal(row.reasonText, EM_DASH);
+  assert.equal(row.baseText, EM_DASH);
+  assert.equal(row.itemsText, EM_DASH);
+  assert.equal(row.chainIdText, EM_DASH);
+});
+
+test('recentVerifyRows: a deep row without members says why, an unknown reading verbatim', () => {
+  const deepWith = membersReading => mergeVerifyRow({ deep: true, chainItems: 2, members: null, membersReading });
+  const rows = recentVerifyRows(verifiesDatum(recentVerifiesValue({ rows: [
+    deepWith('before_9908'), deepWith('not_recorded'), deepWith('lost_in_transit'),
+  ] })));
+
+  assert.deepEqual(rows.map(row => row.membersText), [
+    'members unknown (before 9908)', 'members not recorded', 'lost_in_transit',
+  ]);
+});
+
+test('cancelledVerifyRows: each cancel as the panel shows it', () => {
+  const datum = verifiesDatum(recentVerifiesValue({ cancelled: [
+    verifyCancelRow({ taskId: '5', timestamp: T1, cause: 'cascade', elapsedMs: 120000, fraction: 0.42, host: 'verify-a' }),
+    verifyCancelRow({ taskId: '6', cause: 'shutdown', elapsedMs: null, fraction: null, host: null }),
+  ] }));
+
+  const [full, bare] = cancelledVerifyRows(datum);
+
+  assert.deepEqual(full, {
+    taskId: '5', at: T1, causeText: 'cascade', elapsedText: durationText(120),
+    fractionText: '42% of median', hostText: 'verify-a',
+  });
+  assert.equal(bare.causeText, 'shutdown');
+  assert.equal(bare.elapsedText, EM_DASH);
+  assert.equal(bare.fractionText, EM_DASH);
+  assert.equal(bare.hostText, EM_DASH);
+});
+
+test('voidedVerdictRows: each voided verdict as the panel shows it', () => {
+  const commit = 'b'.repeat(40);
+  const datum = verifiesDatum(recentVerifiesValue({ voided: [
+    verdictVoidRow({ taskId: '9', timestamp: T2, itemCommit: commit, killerSite: 'head_failed', verifyElapsedMs: 4000, chainId: 'chain-1' }),
+    verdictVoidRow({ taskId: '10', itemCommit: null, killerSite: null }),
+  ] }));
+
+  const [full, bare] = voidedVerdictRows(datum);
+
+  assert.deepEqual(full, {
+    taskId: '9', at: T2, itemCommitText: commit.slice(0, 7), killerSiteText: 'head_failed',
+    verifyElapsedText: durationText(4), chainIdText: 'chain-1',
+  });
+  assert.equal(bare.itemCommitText, EM_DASH);
+  assert.equal(bare.killerSiteText, EM_DASH);
+  assert.equal(bare.verifyElapsedText, EM_DASH);
+  assert.equal(bare.chainIdText, EM_DASH);
+});
+
+test('the verifies row builders yield no rows for an unknown Datum', () => {
+  assert.deepEqual(recentVerifyRows(UNREAD_VERIFIES), []);
+  assert.deepEqual(cancelledVerifyRows(UNREAD_VERIFIES), []);
+  assert.deepEqual(voidedVerdictRows(UNREAD_VERIFIES), []);
+});
+
+test('the verifies readers read their input and alter none of it', () => {
+  const datum = verifiesDatum(recentVerifiesValue({
+    rows: [mergeVerifyRow({ deep: true, chainItems: 2, members: ['2', '1'] })],
+    cancelled: [verifyCancelRow()], voided: [verdictVoidRow()],
+  }));
+  const pristine = structuredClone(datum);
+
+  verifiesReading(datum.value);
+  verifyTableTotals(datum);
+  recentVerifyRows(datum);
+  cancelledVerifyRows(datum);
+  voidedVerdictRows(datum);
 
   assert.deepEqual(datum, pristine);
 });

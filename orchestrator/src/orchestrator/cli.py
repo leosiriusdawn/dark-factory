@@ -28,6 +28,7 @@ from orchestrator.cli_config import (
     pass_config,
     pass_config_loader,
 )
+from orchestrator.cli_known_red import known_red_group
 from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig, census_config_keys
 from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
@@ -848,16 +849,23 @@ def merge_test_schedule_replay_cmd(config: OrchestratorConfig, nodes: tuple[str,
     The offline lane's merge-schedule-replay command (plans/rotating-merge-test-schedule-prd.md section 6.4).
     It runs each module's scheduled test leg one at a time, prints each failure as <module>::<node id>, and
     records its wall and cpu time beside the nearest plain pass's. It plans nothing, writes no coverage and
-    advances no cursor. Exits 0 when it did not run (mode not log, the day's replay_runs_per_day spent, no
-    replayable move) or every leg passed, 1 when a leg failed or it could not run. Given NODES (the lane's
-    confirm appends them), it re-runs only those tests on the commit the newest replay record replayed (the
-    detect's, however main has moved since) and writes no record.
+    advances no cursor. Exits 0 when every leg passed and one ran a test, 1 when a leg failed or it could
+    not run. When it did not run (mode not log, the day's replay_runs_per_day spent, no replayable move) or
+    ran no test, it exits 77 when the offline lane says it reads that status (DF_LANE_READS_NO_VERDICT=1,
+    shared/src/shared/lane_probe.py::NO_VERDICT_EXIT_STATUS), else 0. Given NODES (the lane's confirm
+    appends them), it re-runs only those tests on the commit the newest replay record replayed (the
+    detect's, however main has moved since), writes no record, and exits 0 when it did not run.
     """
+    from shared.lane_probe import NO_VERDICT_VARIABLE, lane_reads_no_verdict
+
     from orchestrator.merge_test_schedule.replay import run_replay
     from orchestrator.verify_cache.audit_run import drop_runner_only_env
 
+    reads_no_verdict = lane_reads_no_verdict(os.environ)
+    # The lane's instruction is the replay's own: no replayed leg's pytest session inherits it.
+    os.environ.pop(NO_VERDICT_VARIABLE, None)
     drop_runner_only_env(os.environ)
-    sys.exit(asyncio.run(run_replay(config, nodes)))
+    sys.exit(asyncio.run(run_replay(config, nodes, lane_reads_no_verdict=reads_no_verdict)))
 
 
 def _require_probe_budget_at_floor(
@@ -2005,6 +2013,9 @@ def reap_verify_worktrees(config: OrchestratorConfig):
 
 for command in eval_cli.commands.values():
     main.add_command(command)
+
+# The known-red book's operator commands (task 12435).
+main.add_command(known_red_group)
 
 
 def _parse_duration(s: str) -> int:

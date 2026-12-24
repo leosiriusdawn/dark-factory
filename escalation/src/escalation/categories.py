@@ -56,6 +56,13 @@ class EscalationCategory(StrEnum):
     ILLEGAL_DEPLOY_TRANSITION = 'illegal_deploy_transition'
     INFRA_ISSUE = 'infra_issue'
     INTEGRATION_SKEW = 'integration_skew'
+    # The known-red book (task 12435, plans/rotating-merge-test-schedule-prd.md §6.7):
+    # orchestrator/src/orchestrator/merge_lane/known_red.py files each.
+    KNOWN_RED_BOOK_UNLOADABLE = 'known_red_book_unloadable'
+    KNOWN_RED_EXPIRED = 'known_red_expired'
+    # A request past merge_known_red.release_cap (task 12439): merge_lane/known_red_arm.py files it.
+    KNOWN_RED_RELEASE_CAP = 'known_red_release_cap'
+    KNOWN_RED_STORM = 'known_red_storm'
     LANDED_ROW_PARKED_OVERDUE = 'landed_row_parked_overdue'
     LANDING_DETECTOR_GIT_ERROR = 'landing_detector_git_error'
     LIMIT_EXHAUSTED = 'limit_exhausted'
@@ -153,6 +160,7 @@ class EscalationCategory(StrEnum):
     WORKTREE_REBASE_CONFLICT = 'worktree_rebase_conflict'
     WRITE_CLASSIFIER_FALLBACK_STORM = 'write_classifier_fallback_storm'
     WRITE_TRIAGE_FAIL_OPEN_STORM = 'write_triage_fail_open_storm'
+    WRITE_TRIAGE_ROLLOUT_STOP = 'write_triage_rollout_stop'
 
 
 _REGISTERED_VALUES: frozenset[str] = frozenset(m.value for m in EscalationCategory)

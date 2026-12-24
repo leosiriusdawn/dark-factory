@@ -52,7 +52,7 @@ async def _project_runs_dbs(config: DashboardConfig, pool: DbPool) -> list[Proje
 
 @router.get('/api/v2/dashboard/merge-queue')
 async def api_merge_queue(request: Request) -> JSONResponse:
-    """MERGE_QUEUE — per-project depth/attempts/recent/in_queue/train_throughput/landing_rate/chains/verifying_now."""
+    """MERGE_QUEUE — per-project depth/attempts/recent/in_queue/train_throughput/landing_rate/chains/verifies/verifying_now."""
     config: DashboardConfig = request.app.state.config
     labels = config.project_labels
     pool: DbPool = request.app.state.db

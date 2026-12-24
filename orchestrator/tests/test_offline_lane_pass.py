@@ -23,6 +23,7 @@ from _lane_episode_fakes import (
     _run,
 )
 from escalation.queue import EscalationQueue
+from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 from shared.project_layout import escalation_queue_dir
 
 from orchestrator.build_canon import PRIMITIVE, LegLauncher
@@ -109,15 +110,17 @@ class FakeConfirm:
     outcome: Confirmed | Unconfirmable = REPRODUCED
     ended: Callable[[RunRecord], RunRecord] = _exited
     calls: list[tuple[ConfirmTarget, RunRecord | None]] = field(default_factory=list)
+    command: str = COMMAND
 
     async def __call__(
         self, target: ConfirmTarget, detect: RunRecord | None, runner: ConfirmRunner,
     ) -> Confirmed | Unconfirmable:
         self.log.append('confirm')
         self.calls.append((target, detect))
-        lane_pass = self.store.current_pass(COMMAND)
+        lane_pass = self.store.current_pass(self.command)
         assert lane_pass is not None
-        self.store.write_run(lane_pass, self.ended(_run('confirm', lane_pass.head, self.store.now(), failing=(A,))))
+        record = self.ended(_run('confirm', lane_pass.head, self.store.now(), failing=(A,)))
+        self.store.write_run(lane_pass, dataclasses.replace(record, command=self.command))
         return self.outcome
 
 
@@ -146,13 +149,14 @@ def _detect(
     *,
     failing: tuple[str, ...] = (),
     ended: Callable[[RunRecord], RunRecord] = _exited,
+    command: str = COMMAND,
 ) -> DetectSeam:
-    """A generic command's detect seam that leaves a real detect record, red when *failing* names tests."""
+    """A *command*'s detect seam that leaves a real detect record, red when *failing* names tests."""
 
     async def detect() -> tuple[int, str]:
-        lane_pass = store.current_pass(COMMAND)
+        lane_pass = store.current_pass(command)
         assert lane_pass is not None
-        record = ended(_run('detect', lane_pass.head, store.now(), failing=failing))
+        record = dataclasses.replace(ended(_run('detect', lane_pass.head, store.now(), failing=failing)), command=command)
         store.write_run(lane_pass, record)
         return record.returncode, ''
 
@@ -442,6 +446,90 @@ async def test_the_stop_alone_never_drops_an_exit_ended_pass(tmp_path):
     assert lane.log == ['confirm', 'hook', 'observe']
     assert lane.observed().outcome == REPRODUCED
     assert lane.pass_blocks() == (outcome_to_json(REPRODUCED), EFFECT.to_json())
+
+
+
+def _no_verdict(record: RunRecord) -> RunRecord:
+    """*record* as a generic command that chose not to run exits: the lane's no-verdict status, by its own exit."""
+    return dataclasses.replace(record, returncode=NO_VERDICT_EXIT_STATUS)
+
+
+@pytest.mark.asyncio
+async def test_a_generic_detect_exiting_the_no_verdict_status_gives_no_verdict(tmp_path, caplog):
+    """Task 15015: a gated command that did not run is observed as a pass that saw nothing.
+
+    No outage probe, no confirm and no hook runs, and the engine sees no outcome, so it shows nothing
+    for any held episode (PRD ``plans/offline-lane-red-path-prd.md`` D5).
+    """
+    lane = Pass(tmp_path)
+    confirm_seam = FakeConfirm(lane.store, lane.log)
+    hook = RecordingHook(lane.log)
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.offline_lane_pass'):
+        green = await lane.run(
+            _detect(lane.store, ended=_no_verdict), target=PROBED, confirm=confirm_seam, hooks=(hook,),
+            probe_runner=_probe(lane.log, SIGTERMED_PROBE),
+        )
+
+    observation = lane.observed()
+    assert green is False
+    assert lane.log == ['observe']
+    assert (observation.outcome, observation.confirm, observation.probe) == (None, None, None)
+    assert observation.detect == lane.store.last_record(COMMAND, Phase.DETECT)
+    assert observation.detect is not None and observation.detect.returncode == NO_VERDICT_EXIT_STATUS
+    assert lane.pass_blocks() == (None, EFFECT.to_json())
+    (line,) = [r.getMessage() for r in caplog.records]
+    assert line.startswith(f'offline-lane: {COMMAND} sub-run head={HEAD1[:12]} status=NO_VERDICT ended_by=exit')
+
+
+@pytest.mark.asyncio
+async def test_an_injected_generic_detect_seam_exiting_the_no_verdict_status_gives_no_verdict(tmp_path):
+    """A seam that wrote no record is judged by its exit code alone, as a green one is."""
+    lane = Pass(tmp_path)
+    hook = RecordingHook(lane.log)
+
+    green = await lane.run(_injected(NO_VERDICT_EXIT_STATUS), confirm=FakeConfirm(lane.store, lane.log), hooks=(hook,))
+
+    observation = lane.observed()
+    assert green is False
+    assert lane.log == ['observe']
+    assert (observation.detect, observation.outcome, observation.confirm) == (None, None, None)
+    assert lane.pass_blocks() == (None, EFFECT.to_json())
+
+
+def _cut_off_no_verdict(record: RunRecord) -> RunRecord:
+    return dataclasses.replace(record, returncode=NO_VERDICT_EXIT_STATUS, ended_by='timeout')
+
+
+def _no_verdict_with_outcomes(record: RunRecord) -> RunRecord:
+    return dataclasses.replace(record, returncode=NO_VERDICT_EXIT_STATUS, outcomes={A: 'passed'})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ('target', 'command', 'failing', 'ended'),
+    [
+        pytest.param(GENERIC, COMMAND, (A,), _no_verdict, id='names-a-failing-test'),
+        pytest.param(GENERIC, COMMAND, (), _no_verdict_with_outcomes, id='carries-per-test-outcomes'),
+        pytest.param(GENERIC, COMMAND, (), _cut_off_no_verdict, id='cut-off-by-the-bound'),
+        pytest.param(LaneLeg.numeric(), LEGACY_NUMERIC_COMMAND, (), _no_verdict, id='legacy-numeric-leg'),
+        pytest.param(LaneLeg.infra(), LEGACY_INFRA_COMMAND, (), _no_verdict, id='legacy-infra-leg'),
+    ],
+)
+async def test_the_no_verdict_status_is_an_ordinary_red_unless_a_generic_detect_ran_nothing(
+    tmp_path, target: LaneLeg, command: str, failing: tuple[str, ...], ended: Callable[[RunRecord], RunRecord],
+):
+    """A run showing any sign of having run tests, or not a generic detect, cannot use 77 to hide a red."""
+    lane = Pass(tmp_path)
+    confirm_seam = FakeConfirm(lane.store, lane.log, command=command)
+
+    green = await lane.run(
+        _detect(lane.store, failing=failing, ended=ended, command=command), target=target, confirm=confirm_seam,
+    )
+
+    assert green is False
+    assert lane.log[0] == 'confirm'
+    assert lane.observed().outcome == REPRODUCED
 
 
 def test_production_registers_the_verify_cache_audit_hook(tmp_path):

@@ -1,8 +1,8 @@
 """In-process registry of reconciliation full cycles currently in flight.
 
 Source of the machine-readable ``recon_busy`` signal on the fused-memory
-``/health`` endpoint (task 2703 δ). ``ReconciliationHarness.run_full_cycle``
-wraps its stage-execution block in::
+``/health`` endpoint (task 2703 δ). ``ReconciliationHarness.drive`` wraps its
+stage-execution block in::
 
     with self._active_runs.track(run_id, project_id, started_at) as active:
         for stage in stages:
@@ -15,6 +15,8 @@ path: a normal return, an ``Exception``, or the ``asyncio.CancelledError``
 that a timeout/shutdown raises mid-stage (survey E1). That last case is why
 this is a context manager and not a pair of add/remove calls: a restart
 cancelled mid-cycle must not leak a phantom-busy entry.
+
+A remediation pass opens no entry: it ``lend``s its parent's.
 
 Each entry also carries a progress stamp (``progressed_at``, moved on entry
 and on every stage transition) and the ``stage_run_id`` whose stage CLI is
@@ -32,6 +34,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import Protocol
 
 
 def _utc_now() -> datetime:
@@ -50,6 +53,15 @@ class CycleProgress:
     progressed_at: datetime
 
 
+class RunActivity(Protocol):
+    """What a run reports its stages through: its own tracked entry, or an
+    entry lent to it."""
+
+    def stage(self, name: str | None) -> None: ...
+
+    def hand_back(self) -> None: ...
+
+
 class _RunHandle:
     """Handle yielded by ``ActiveRunRegistry.track``; ``stage(name)`` moves
     this run's entry to stage *name* through ``ActiveRunRegistry.enter_stage``.
@@ -62,6 +74,37 @@ class _RunHandle:
     def stage(self, name: str | None) -> None:
         """Set the current stage name for this run's entry."""
         self._registry.enter_stage(self._run_id, name, stage_run_id=self._run_id)
+
+    def hand_back(self) -> None:
+        """A no-op: a tracked run owns its entry, which ``track``'s exit clears."""
+
+
+class _LoanHandle:
+    """Handle returned by ``ActiveRunRegistry.lend``: the borrower reports its
+    stages on the owner's entry, then hands the entry back to the owner."""
+
+    def __init__(self, registry: ActiveRunRegistry, owner_run_id: str, borrower_run_id: str) -> None:
+        self._registry = registry
+        self._owner_run_id = owner_run_id
+        self._borrower_run_id = borrower_run_id
+        self._last_stage: str | None = None
+        self._entered = False
+
+    def stage(self, name: str | None) -> None:
+        """Move the owner's entry to stage *name*, executed by the borrower."""
+        self._last_stage = name
+        self._entered = True
+        self._registry.enter_stage(
+            self._owner_run_id, name, stage_run_id=self._borrower_run_id,
+        )
+
+    def hand_back(self) -> None:
+        """Point the owner's entry back at the owner, keeping the last stage
+        entered; a no-op when the borrower entered none."""
+        if self._entered:
+            self._registry.enter_stage(
+                self._owner_run_id, self._last_stage, stage_run_id=self._owner_run_id,
+            )
 
 
 class ActiveRunRegistry:
@@ -116,6 +159,12 @@ class ActiveRunRegistry:
         self._runs[run_id] = replace(
             entry, stage=stage, stage_run_id=stage_run_id, progressed_at=self._clock(),
         )
+
+    def lend(self, owner_run_id: str, *, borrower_run_id: str) -> _LoanHandle:
+        """A handle through which run *borrower_run_id* reports its stages on
+        *owner_run_id*'s entry. Lending against an untracked owner records
+        nothing, as ``enter_stage`` does."""
+        return _LoanHandle(self, owner_run_id, borrower_run_id)
 
     def snapshot(self) -> list[dict]:
         """Return the in-flight runs as independent, JSON-serializable dicts

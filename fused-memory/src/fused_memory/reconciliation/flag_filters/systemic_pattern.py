@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from fused_memory.reconciliation.flag_identity import FlagTypeFamily
@@ -102,7 +103,7 @@ def _is_systemic_pattern_candidate(flag: dict[str, Any]) -> bool:
 
 async def filter_already_tracked_systemic_patterns(
     taskmaster: Any,
-    known_projects: dict[str, str] | None,
+    known_projects: Mapping[str, str] | None,
     flags: list[dict[str, Any]],
     *,
     min_key_terms: int = 4,

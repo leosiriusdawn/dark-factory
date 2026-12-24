@@ -24,8 +24,7 @@ import _checkout as _checkout
 from _report_stats import parse_instant
 from shared.project_layout import default_project_root, escalation_queue_dir
 
-# Mirrors escalation/src/escalation/archive.py::ARCHIVE_SUBDIR.
-ARCHIVE_SUBDIR = 'archive'
+from shared import escalation_layout
 
 
 def default_escalations_dir() -> Path:
@@ -103,7 +102,7 @@ def _escalation_paths(root: Path) -> Iterator[Path]:
     the archive is walked newest date first, so which of two archived copies
     is read does not depend on filesystem order.
     """
-    archive = root / ARCHIVE_SUBDIR
+    archive = root / escalation_layout.ARCHIVE_SUBDIR
     archived = sorted(archive.rglob('esc-*.json'), reverse=True) if archive.is_dir() else []
     seen: set[str] = set()
     for path in [*sorted(root.glob('esc-*.json')), *archived]:
@@ -121,7 +120,7 @@ def _read_json(path: Path) -> Any:
 
 
 def _oldest_archive_date(root: Path) -> str | None:
-    archive = root / ARCHIVE_SUBDIR
+    archive = root / escalation_layout.ARCHIVE_SUBDIR
     if not archive.is_dir():
         return None
     return min((entry.name for entry in archive.iterdir() if entry.is_dir()), default=None)

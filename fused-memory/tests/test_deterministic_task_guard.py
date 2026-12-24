@@ -15,7 +15,10 @@ import pytest
 from _census_helpers import census_lines
 
 from fused_memory.middleware.deterministic_task_guard import (
+    WriteVerdict,
     deterministic_task_error,
+    deterministic_task_violations,
+    judge_update_write,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -1170,3 +1173,68 @@ class TestStatScript:
         result = deterministic_task_error('deterministic', metadata, str(tmp_path), stat_script=False)
         assert result is not None
         assert 'always_escalates' in result['error']
+
+
+class TestJudgeUpdateWrite:
+    """The update-time scoping rule: which violation of the merged result a write answers for."""
+
+    def test_a_write_stating_the_whole_result_answers_for_the_first_refusal(self, tmp_path):
+        merged = {'task_kind': 'deterministic'}
+        verdict = judge_update_write(merged, None, str(tmp_path), stat_script=False)
+        assert isinstance(verdict, WriteVerdict)
+        assert verdict.refusal == deterministic_task_error('deterministic', merged, str(tmp_path))
+        assert verdict.refusal is not None
+        assert verdict.legacy == ()
+
+    def test_a_violation_reading_a_touched_key_is_refused_behind_a_legacy_one(self, tmp_path):
+        merged = {'milestone': True, 'x_keep': 1, 'recurrence': {'key': 'daily', 'interval_secs': 86400}}
+        verdict = judge_update_write(merged, frozenset({'recurrence'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is not None
+        assert "requires task_kind='deterministic'" in verdict.refusal['error']
+        assert [v.clause for v in verdict.legacy] == ['milestone']
+
+    def test_violations_reading_only_untouched_keys_let_the_write_through(self, tmp_path):
+        merged = {'milestone': True, 'x_keep': 1}
+        verdict = judge_update_write(merged, frozenset({'always_escalates'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is None
+        assert [v.clause for v in verdict.legacy] == ['milestone']
+
+    def test_a_milestone_only_write_lets_a_legacy_recheck_secs_shape_error_through(self, tmp_path):
+        # The recheck clause's shape half reads before_done alone, so re-arming the milestone of
+        # a row whose stored recheck_secs is below the floor does not lock the row.
+        meta = _predicate_carrier(tmp_path)
+        meta['task_kind'] = 'deterministic'
+        meta['before_done']['recheck_secs'] = 1
+        meta['milestone'] = {'mode': 'dated', 'at': '2026-10-01T00:00:00+00:00'}
+        verdict = judge_update_write(meta, frozenset({'milestone'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is None
+        assert [v.clause for v in verdict.legacy] == ['recheck_secs']
+
+    def test_a_before_done_write_answers_for_the_recheck_secs_shape_error(self, tmp_path):
+        meta = _predicate_carrier(tmp_path)
+        meta['task_kind'] = 'deterministic'
+        meta['before_done']['recheck_secs'] = 1
+        verdict = judge_update_write(meta, frozenset({'before_done'}), str(tmp_path), stat_script=False)
+        assert verdict.refusal is not None
+        assert 'recheck_secs' in verdict.refusal['hint']
+        assert verdict.legacy == ()
+
+
+class TestDeterministicTaskViolationsJudgesEveryClause:
+    """deterministic_task_violations reports a clause behind an earlier violation, at its own seam."""
+
+    def test_an_invalid_task_kind_does_not_hide_the_recurrence_clause(self, tmp_path):
+        meta = _predicate_carrier(tmp_path, recurrence={'key': 'daily', 'interval_secs': 86400})
+        violations = deterministic_task_violations('decide-first', meta, str(tmp_path))
+        assert [v.clause for v in violations] == ['task_kind', 'recurrence']
+        assert violations[0].reads == frozenset({'task_kind'})
+        assert 'milestone' in violations[1].reads
+
+    def test_the_recheck_milestone_half_runs_behind_a_legacy_before_done_key(self, tmp_path):
+        meta = _predicate_carrier(tmp_path)
+        meta['before_done'].update({'recheck_secs': 86400, 'legacy_flag': 1})
+        meta['milestone'] = {'mode': 'delayed', 'after_secs': 60}
+        violations = deterministic_task_violations('deterministic', meta, str(tmp_path))
+        assert [v.clause for v in violations] == ['before_done', 'recheck_secs_milestone']
+        assert violations[0].error['error_type'] == 'UnsupportedTaskMetadata'
+        assert violations[1].reads == frozenset({'before_done', 'milestone'})

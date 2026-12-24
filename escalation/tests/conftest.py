@@ -39,17 +39,19 @@ if TYPE_CHECKING:
 # conftest wires the defence itself.  APPEND the repo root, never insert(0, ...):
 # at sys.path[0] it would make the subproject directories resolve as namespace
 # packages pointing at the project folder instead of src/<pkg>/, beating the
-# inserts below.  df_pytest_isolation is stdlib + pytest only, so it imports
-# cleanly ahead of the stubbing block in this venv, which deliberately excludes
-# aiosqlite.
+# inserts below.  df_pytest_isolation imports only the stdlib, pytest and the
+# stdlib shared leaves, so it imports cleanly ahead of the stubbing block in this
+# venv, which deliberately excludes aiosqlite.  Its shared leaf binds the real
+# installed lazy `shared` package, whose __init__ imports no submodule, so only
+# the aiosqlite-importing submodules below need stubs.
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
 from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
 from df_pytest_stable_ids import arm_stable_node_id_guard
@@ -112,15 +114,6 @@ def _checkpoint_result_stub(async_base_source: Path) -> type:
 
 
 if _SHARED_SRC.is_dir() and _ORCH_SRC.is_dir():
-    # Stub ``shared`` package before adding shared/src to sys.path so that
-    # Python never executes ``shared/__init__.py`` (which imports aiosqlite,
-    # not installed in the escalation project-scoped venv).
-    if 'shared' not in sys.modules:
-        _shared_stub = types.ModuleType('shared')
-        _shared_stub.__path__ = [str(_SHARED_SRC / 'shared')]
-        _shared_stub.__package__ = 'shared'
-        sys.modules['shared'] = _shared_stub
-
     # ``shared.async_sqlite_base`` imports aiosqlite.
     # ``shared.sqlite_sync_base`` re-exports CheckpointResult from it.
     # Provide minimal stubs so orchestrator modules that import these can load.
@@ -163,7 +156,7 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 
 
 def pytest_configure(config):
-    """Refuse a --basetemp aimed inside a live task worktree (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
+    """Refuse a --basetemp aimed inside a live task worktree (esc-3072-3); arm the suite-wide defences and the private per-test tempdir."""
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
@@ -171,9 +164,7 @@ def pytest_configure(config):
     arm_verify_cache_plugin(config)
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
-    from shared import usage_gate
-
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
 
 
 @pytest.fixture(autouse=True)
@@ -396,8 +387,9 @@ def _serve_escalation_mcp_impl():
     startup_sweep=False, dedupe_config=...)``, passing an optional
     ``store_identity=`` through (``None``, the default, keeps today's
     identity-less server), as it does ``prefix_resolver=``,
-    ``per_call_projects=``, ``task_status_lookup=`` and
-    ``task_claimant_lookup=``, and serves its ``http_app()``
+    ``per_call_projects=``, ``task_status_lookup=``,
+    ``task_claimant_lookup=`` and ``resolve_gates=`` (default
+    ``ladder_gates.RESOLVE_GATES``), and serves its ``http_app()``
     through ``uvicorn.Server`` -- production's shape -- on a localhost listener
     the fixture binds and holds from allocation onward
     (``_bind_escalation_listener``), inside a daemon thread running its own
@@ -447,6 +439,7 @@ def _serve_escalation_mcp_impl():
     import uvicorn
 
     from escalation.dedupe import DedupeConfig
+    from escalation.ladder_gates import RESOLVE_GATES
     from escalation.queue import EscalationQueue
     from escalation.server import create_server
     from escalation.store_identity import StoreIdentity
@@ -458,6 +451,7 @@ def _serve_escalation_mcp_impl():
         store_identity: StoreIdentity | None = None,
         prefix_resolver=None, per_call_projects=(),
         task_status_lookup=None, task_claimant_lookup=None,
+        resolve_gates=RESOLVE_GATES,
     ):
         queue = EscalationQueue(queue_dir)
         if dedupe_config is None:
@@ -467,6 +461,7 @@ def _serve_escalation_mcp_impl():
             store_identity=store_identity, prefix_resolver=prefix_resolver,
             per_call_projects=per_call_projects,
             task_status_lookup=task_status_lookup, task_claimant_lookup=task_claimant_lookup,
+            resolve_gates=resolve_gates,
         )
         listener = _bind_escalation_listener()
         port = listener.getsockname()[1]

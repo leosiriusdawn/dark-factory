@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from orchestrator.evals.configs import EvalConfig, codex_pi_candidates
 
 FAKE_REFRESH_TOKEN = 'fake-refresh-' + 'r' * 35
@@ -59,6 +61,32 @@ def write_chatgpt_login(codex_home: Path, *, refresh_token: object = FAKE_REFRES
         },
         'last_refresh': '2026-12-18T00:00:00Z',
     })
+
+
+def write_symlinked_chatgpt_login(codex_home: Path) -> Path:
+    """A ChatGPT login in the symlinked layout: auth.json is a relative link to auth/auth.json.
+
+    That is the layout a sandboxed codex can commit a refresh in
+    (plans/os-sandbox-codex-home-writer-audit.md §Auth layout). Returns the symlink.
+    """
+    write_chatgpt_login(codex_home / 'auth')
+    link = codex_home / 'auth.json'
+    link.symlink_to(Path('auth') / 'auth.json')
+    return link
+
+
+def write_codex_home(root: Path) -> Path:
+    """A codex home in the symlinked ChatGPT layout with an installation_id: what a sandboxed codex dispatch is granted."""
+    write_symlinked_chatgpt_login(root)
+    (root / 'installation_id').write_text('fake-installation-id\n')
+    return root
+
+
+def exported_codex_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """``write_codex_home`` at *tmp_path*/codex-home, exported as CODEX_HOME for the test's duration."""
+    root = write_codex_home(tmp_path / 'codex-home')
+    monkeypatch.setenv('CODEX_HOME', str(root))
+    return root
 
 
 def write_api_key_login(codex_home: Path, key: str) -> Path:

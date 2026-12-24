@@ -47,6 +47,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
+from shared import escalation_layout
+
 from escalation import archive
 from escalation.categories import EscalationCategory
 from escalation.classify import DONE_STEP_COMMIT_SUGGESTED_ACTION, HARNESS_ROLE
@@ -222,7 +224,7 @@ def _relocate_terminal(
         it actually performed.  See :func:`_source_vanished`.
     """
     assert esc.resolved_at is not None  # pre-condition: caller ensures terminal status
-    target_dir = archive.archive_dir_for_date(queue_dir, esc.resolved_at)
+    target_dir = escalation_layout.archive_dir_for_date(queue_dir, esc.resolved_at)
     target_path = target_dir / path.name
 
     if apply:
@@ -275,7 +277,7 @@ def sweep(queue_dir: Path, *, apply: bool = False) -> SweepReport:
     root_files = sorted(queue_dir.glob('esc-*.json'))
     report.root_before = len(root_files)
 
-    archive_root = queue_dir / archive.ARCHIVE_SUBDIR
+    archive_root = queue_dir / escalation_layout.ARCHIVE_SUBDIR
     archive_index = _build_archive_index(archive_root)
 
     for path in root_files:
@@ -715,7 +717,7 @@ def reap_loose_archive_files(queue_dir: Path, *, apply: bool = True) -> int:
           (never overwrite / lose data)
     """
     queue_dir = Path(queue_dir)
-    archive_root = queue_dir / archive.ARCHIVE_SUBDIR
+    archive_root = queue_dir / escalation_layout.ARCHIVE_SUBDIR
     if not archive_root.exists():
         return 0
 

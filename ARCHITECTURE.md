@@ -1179,10 +1179,10 @@ flowchart LR
   its branch shape, instead of leaving it to the stranded sweep.
 
   A level cap prevents the watcher's own MCP connection from resolving
-  anything at L2 (`level_forbidden`) — except a narrow, evidence-gated
-  `close_only` carve-out for three specific classes
-  (`superseded_main_sweep`, `self_cleared_infra`, `stale_task_scoped`),
-  itself denylisted for human-judgment-only categories like
+  anything at L2 (`level_forbidden`) — except a narrow `close_only`
+  carve-out for three specific classes, gated by quoted evidence
+  (`superseded_main_sweep`, `self_cleared_infra`) or by the server's own
+  task-store read (`stale_task_scoped`), itself denylisted for human-judgment-only categories like
   `design_concern` and `milestone_gate`. An unauthenticated human caller is
   never restricted by level.
 

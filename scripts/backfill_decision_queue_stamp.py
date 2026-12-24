@@ -63,6 +63,8 @@ from typing import NoReturn
 import _checkout as _checkout
 from shared.session import decisions as dr
 
+from shared import escalation_layout
+
 # The measured provenance discriminator (see resolve_queue_for_decision).
 _WATCHER_SESSION_PREFIX = 'watcher-'
 
@@ -74,19 +76,17 @@ def queues_holding(escalation_id: str, queues: list[Path]) -> list[Path]:
     order, so the caller can see that an id is ambiguous rather than being
     handed a single silently-chosen answer.
 
-    Uses the SAME two-tier lookup as ``decision_registry.read_escalation_status``
-    — the queue-root file ``<queue>/<id>.json`` first (a still-pending
-    escalation), then a recursive search under
-    ``<queue>/<ESCALATION_ARCHIVE_SUBDIR>/`` (a resolved/dismissed one, moved
-    into a dated subdir by ``escalation.queue._archive_resolved``). Matching
-    the reaper's own notion of "this queue contains that id" is load-bearing:
-    if the two diverged, this script could stamp a queue the reaper would never
-    match against, and the record would be pinned OPEN forever. That is exactly
-    why the archive subdir is read from ``dr.ESCALATION_ARCHIVE_SUBDIR`` rather
-    than re-spelled here — a hand-synced copy of the literal is a divergence
-    waiting to happen, and nothing would fail loudly when it did. The archive
-    tier also carries most of the value here — legacy records overwhelmingly
-    point at escalations that have long since resolved.
+    Uses the SAME locator as ``shared.session.decisions.read_escalation_status``,
+    ``shared/src/shared/escalation_layout.py::locate_record``: the queue-root
+    file ``<queue>/<id>.json`` (a still-pending escalation), else a dated
+    archive copy (a resolved/dismissed one, moved there by
+    ``escalation.queue._archive_resolved``). Matching the reaper's own notion
+    of "this queue contains that id" is load-bearing: if the two diverged,
+    this script could stamp a queue the reaper would never match against, and
+    the record would be pinned OPEN forever. Calling the one locator means the
+    two cannot diverge. The archive tier also carries most of the value here
+    -- legacy records overwhelmingly point at escalations that have long since
+    resolved.
 
     Duplicate spellings of one queue collapse to a single holder (compared via
     ``normalize_escalations_dir``). The real invocation passes the fleet-wide
@@ -106,11 +106,7 @@ def queues_holding(escalation_id: str, queues: list[Path]) -> list[Path]:
         try:
             if not queue.is_dir():
                 continue
-            if (queue / f'{escalation_id}.json').is_file():
-                found = True
-            else:
-                archive = queue / dr.ESCALATION_ARCHIVE_SUBDIR
-                found = any(archive.rglob(f'{escalation_id}.json'))
+            found = escalation_layout.locate_record(queue, escalation_id) is not None
         except OSError:
             continue
         if found:
@@ -348,7 +344,7 @@ def unusable_queues(queues: list[Path]) -> list[tuple[Path, str]]:
     every OSError and answers False, so a permission fault would be reported
     as "does not exist" -- a diagnosis that sends the operator to fix the
     wrong thing. And an EXISTING but unreadable directory passes is_dir(),
-    then contributes nothing when rglob walks it: silently indistinguishable
+    then contributes nothing when the locator lists it: silently indistinguishable
     from a queue that genuinely does not hold the id, which is precisely the
     holder-set shrinkage this function exists to make loud. So the readability
     of each directory is probed explicitly.
@@ -366,7 +362,7 @@ def unusable_queues(queues: list[Path]) -> list[tuple[Path, str]]:
         if not stat.S_ISDIR(mode):
             bad.append((queue, 'not a directory'))
         elif not os.access(queue, os.R_OK | os.X_OK):
-            # Walkable-but-unreadable: rglob would yield nothing and never say why.
+            # Walkable-but-unreadable: the locator would find nothing and never say why.
             bad.append((queue, 'not readable'))
     return bad
 

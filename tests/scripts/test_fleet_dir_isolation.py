@@ -17,7 +17,7 @@ that worst case a no-op against a unit that does not exist.
 
 DEFECT B — ``ORCH_FLEET_DIR`` was unset for the whole suite, so
 ``scripts/restart-all-orchestrators.sh``'s ``FLEET_DIR`` default and
-``drain_check.DEFAULT_FLEET_DIR``
+``drain_check.resolve_fleet_dir()``
 both fell through to their machine-global default,
 ``/home/leo/src/dark-factory/data/fleet``.  That directory is a CROSS-PROJECT
 rendezvous dir — measured 2026-08-07 and re-measured 2026-08-09 holding live
@@ -61,6 +61,7 @@ from pathlib import Path
 
 import pytest
 from nested_pytest_session import arming_conftest, run_nested_pytest
+from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
 import df_pytest_isolation
 from df_pytest_child_env import workspace_child_env
@@ -237,19 +238,22 @@ class TestAssertSyntheticUnits:
         )
 
 
-def test_df_pytest_isolation_stays_stdlib_and_pytest_only() -> None:
+def test_df_pytest_isolation_imports_only_stdlib_pytest_and_shared_leaves() -> None:
     """The import constraint the module docstring states, pinned.
 
     Every subproject conftest imports ``df_pytest_isolation`` and must be able
-    to, from inside its own venv — escalation's lacks aiosqlite and stubs
-    ``shared`` in ``sys.modules``.  An import of ``drain_check`` or
-    ``orchestrator.fleet_heartbeat`` here would break collection for a whole
-    subproject, loudly but far from the edit that caused it.
+    to, from inside its own venv.  Every member venv installs
+    dark-factory-shared, whose ``__init__`` is a lazy PEP 562 package, and
+    escalation/tests/conftest.py imports this module BEFORE it installs its
+    ``shared`` stub, so a stdlib shared leaf loads through the real package
+    there too.  An import of ``drain_check`` or ``orchestrator.fleet_heartbeat``
+    here would break collection for a whole subproject, loudly but far from the
+    edit that caused it.
 
     BEHAVIOURAL, not textual.  This deliberately imports the module in a clean
     interpreter and inspects ``sys.modules`` rather than scanning the source
     for forbidden substrings.  The substring form was tried and removed: it let
-    ``from orchestrator.fleet_heartbeat import DEFAULT_FLEET_DIR`` — the single
+    ``from orchestrator.fleet_heartbeat import resolve_fleet_dir`` — the single
     most likely real regression, and the exact line the comments here forbid —
     through untouched, while false-positiving on PROSE (the comment at the
     FLEET_DIR literal reads "not an import of drain_check…" and passed only by
@@ -264,13 +268,16 @@ def test_df_pytest_isolation_stays_stdlib_and_pytest_only() -> None:
     the same names lived here until it was found to be unfailable, and only
     pinned spelling a rename would have to edit twice.
 
-    ``df_test_environment`` is the one first-party name allowed: a root sibling
-    under the same stdlib-and-pytest constraint, which every conftest already
-    imports.  Only its own name is allowed, so anything it pulled in would still
-    show as leaked.
+    ``df_test_environment`` and ``shared`` are the first-party names allowed:
+    the first a root sibling under the same constraint, which every conftest
+    already imports; the second for the stdlib shared leaves
+    (``shared.fleet_coordination``).  Only their own names are allowed, so a
+    third-party module either pulled in would still appear under its own
+    top-level name and fail.
 
     An ALLOWLIST, not a denylist of the three first-party roots this task
-    happened to care about.  The constraint is "the stdlib and pytest", so a
+    happened to care about.  The constraint is "the stdlib, pytest and the
+    stdlib shared leaves", so a
     regression that added ``import yaml`` or ``import psutil`` is the same defect
     and would break collection in the same venvs — a denylist would have waved
     both through.  The baseline is captured AFTER ``import pytest``, which makes
@@ -283,7 +290,9 @@ def test_df_pytest_isolation_stays_stdlib_and_pytest_only() -> None:
         # transitive imports are covered without naming them.
         'import pytest',
         'allowed = {m.split(".")[0] for m in sys.modules}',
-        'allowed |= set(sys.stdlib_module_names) | {"df_pytest_isolation", "df_test_environment"}',
+        'allowed |= set(sys.stdlib_module_names) | {',
+        '    "df_pytest_isolation", "df_test_environment", "shared",',
+        '}',
         'import df_pytest_isolation',
         'leaked = sorted({m.split(".")[0] for m in sys.modules} - allowed)',
         'if leaked:',
@@ -300,11 +309,17 @@ def test_df_pytest_isolation_stays_stdlib_and_pytest_only() -> None:
         env=workspace_child_env(),
     )
     assert result.returncode == 0, (
-        f'df_pytest_isolation must import with nothing but the stdlib and '
-        f'pytest, so every subproject venv can import it.\n'
+        f'df_pytest_isolation must import with nothing but the stdlib, pytest '
+        f'and the stdlib shared leaves, so every subproject venv can import it.\n'
         f'exit={result.returncode}\nstdout={result.stdout}\n'
         f'stderr={result.stderr}'
     )
+
+
+def test_live_fleet_dir_is_fleet_coordinations_heartbeat_dir() -> None:
+    """LIVE_FLEET_DIR names the live directory whatever this session's env says."""
+    assert resolve(HEARTBEAT_DIR, {}) == LIVE_FLEET_DIR
+    assert Path(os.environ[HEARTBEAT_DIR.env_var]) != LIVE_FLEET_DIR
 
 
 def test_fleet_dir_is_redirected_away_from_the_live_checkout(
@@ -315,7 +330,7 @@ def test_fleet_dir_is_redirected_away_from_the_live_checkout(
 
     THE CONSEQUENCE of it being unset, which is what this pins and why the
     assertion messages say it out loud: ``restart-all-orchestrators.sh``'s
-    ``FLEET_DIR`` default and ``drain_check.DEFAULT_FLEET_DIR``
+    ``FLEET_DIR`` default and ``drain_check.resolve_fleet_dir()``
     both resolve their fleet dir from ``${ORCH_FLEET_DIR:-…}``,
     so an unset (or EMPTY — ``${VAR:-…}`` treats those identically) value falls
     through to the machine-global ``/home/leo/src/dark-factory/data/fleet``.  A
@@ -631,7 +646,7 @@ class TestLeakedFleetHeartbeatReason:
         the two ``<file>:<line>`` pointers this test used to pin went stale
         inside the very commit series that wrote them.  The remedy for that
         staleness is at the SOURCE — the messages in ``df_pytest_isolation``
-        cite symbols (``FLEET_DIR``, ``DEFAULT_FLEET_DIR``) rather than
+        cite symbols (``FLEET_DIR``, ``HEARTBEAT_DIR``) rather than
         ``<file>:<line>`` — not a further test asserting over their prose.
         """
         reason = leaked_fleet_heartbeat_reason([f'{synthetic_unit("alpha")}.json'])

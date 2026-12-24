@@ -8,14 +8,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { openWindow, panelTitled, statTile } from './_render_helpers.mjs';
+import { assertRefusesToLoad, openWindow, panelTitled, statTile, view } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
   mergeActiveRow,
   mergeQueueBlock,
   mergeRecentRow,
   mergeTrainEvent,
+  mergeVerifyRow,
   receiptsFor,
+  recentVerifiesValue,
   servingEndpoint,
   verifyRow,
   verifyingNowValue,
@@ -515,6 +517,67 @@ for (const queued of [true, false]) {
     }
   });
 }
+
+// ── "Recent verifies" (merge_verifies.jsx::RecentVerifiesPanel) ──
+// MergeTab reads each project's served verifies Datum once, through
+// merge_queue.js::projectVerifies, and mounts one panel per project after
+// Recent merges.
+
+function panelsTitled(container, title) {
+  return [...container.querySelectorAll('.panel-head > .title')]
+    .filter(head => head.textContent === title)
+    .map(head => head.closest('.panel'));
+}
+
+test('tabs.jsx::MergeTab renders one Recent verifies panel per project, after Recent merges, drawing projectVerifies\' rows', t => {
+  const harness = openWindow(t);
+  seedDashboardData(harness.window, {
+    MERGE_QUEUE: {
+      [PROJECT]: mergeQueueBlock({
+        bucketMinutes: 60,
+        verifies: recentVerifiesValue({ rows: [mergeVerifyRow({ taskId: '41' }), mergeVerifyRow({ taskId: '42' })] }),
+      }),
+      hive: mergeQueueBlock({ bucketMinutes: 60, verifies: recentVerifiesValue({ rows: [mergeVerifyRow({ taskId: '51' })] }) }),
+    },
+    __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MERGE_QUEUE']),
+  });
+  const { container } = harness.mount(harness.window.DF_TABS.MergeTab, { projectFilter: [] });
+  const { projectVerifies, recentVerifyRows } = harness.window.DF_MERGE_QUEUE;
+
+  const panels = panelsTitled(container, 'Recent verifies');
+  const merges = panelsTitled(container, 'Recent merges');
+  assert.equal(panels.length, 2, 'one Recent verifies panel per project');
+  [PROJECT, 'hive'].forEach((pid, i) => {
+    assert.ok(panels[i].parentElement === merges[i].parentElement, `${pid}'s Recent verifies must sit in its project grid`);
+    assert.ok(
+      merges[i].compareDocumentPosition(panels[i]) & harness.window.Node.DOCUMENT_POSITION_FOLLOWING,
+      `${pid}'s Recent verifies must come after its Recent merges`,
+    );
+    const expected = recentVerifyRows(projectVerifies(harness.window.DF_DATA, pid)).map(row => row.taskId);
+    const drawn = [...panels[i].querySelectorAll('tr[data-testid="recent-verify-row"]')]
+      .map(row => row.querySelector('td').textContent);
+    assert.deepEqual(drawn, expected);
+  });
+  assert.deepEqual(
+    recentVerifyRows(projectVerifies(harness.window.DF_DATA, 'hive')).map(row => row.taskId), ['51'],
+  );
+});
+
+test('tabs.jsx::MergeTab reads an unread runs.db\'s Recent verifies as unknown', t => {
+  const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, unread: true }));
+  const { projectVerifies, verifiesReading } = harness.window.DF_MERGE_QUEUE;
+  const { EM_DASH } = harness.window.DF_DATUM;
+
+  const panel = panelTitled(container, 'Recent verifies');
+  const expected = view(harness.window, projectVerifies(harness.window.DF_DATA, PROJECT), verifiesReading);
+  assert.equal(expected.text, EM_DASH);
+  assert.equal(panel.querySelector('.panel-head > .meta span').textContent, expected.text);
+  assert.equal(panel.querySelectorAll('tr[data-testid="recent-verify-row"]').length, 0);
+});
+
+test('tabs.jsx refuses to load without DF_MERGE_VERIFIES', () => {
+  assertRefusesToLoad('tabs.jsx', 'DF_MERGE_VERIFIES');
+});
 
 // ── The Train events table (data/merge_queue.py::recent_train_events) ──
 // The server decides each row's badge and detail, so the table draws them as

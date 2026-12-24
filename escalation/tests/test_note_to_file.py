@@ -14,9 +14,9 @@ from _filing_tools import call_info
 from _resolve_issue_call import call_resolve_issue
 from _submit_callers import record_submit_callers
 from fastmcp import FastMCP
+from shared.escalation_layout import archive_dir_for_date
 
 from escalation.action_effects import WORKFLOW_NONE, effect_for
-from escalation.archive import archive_dir_for_date
 from escalation.categories import EscalationCategory
 from escalation.filing import (
     EscalationDraft,

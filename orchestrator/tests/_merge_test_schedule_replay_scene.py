@@ -18,6 +18,7 @@ import pytest
 import yaml
 from _git_fixtures import RepoSeed, seed_repo
 from _scene_git import commit, git
+from shared.lane_probe import NO_VERDICT_VARIABLE
 from shared.project_layout import runs_db
 
 from orchestrator.config import OrchestratorConfig, load_config
@@ -73,6 +74,9 @@ FILES: Mapping[str, str] = {
     'beta/tests/test_d.py': fixtures.recording_test('beta/tests/test_d.py'),
     'beta/tests/test_e.py': fixtures.recording_test('beta/tests/test_e.py'),
 }
+
+#: Every test file of both modules: a selection that leaves all of them out runs no test.
+EVERY_TEST_FILE = tuple(sorted(path for path in FILES if '/tests/' in path))
 
 
 @dataclass
@@ -192,7 +196,11 @@ async def build_scene(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, left_out: Iterable[str] = LEFT_OUT,
     verdict_passed: bool = True, plain_pass: bool = True, digest: str | None = None,
 ) -> ReplayScene:
-    """The replay scene with its one replayable row: the move to main's head, its passed verdict, a plain pass."""
+    """The replay scene with its one replayable row: the move to main's head, its passed verdict, a plain pass.
+
+    The lane's no-verdict handshake is removed from the environment, so a scene run inside a lane detect stays hermetic.
+    """
+    monkeypatch.delenv(NO_VERDICT_VARIABLE, raising=False)
     main = tmp_path / 'main'
     seed_repo(main, RepoSeed(files=tuple(sorted(FILES.items())), message='init'))
     worktree = tmp_path / 'lane'

@@ -22,9 +22,9 @@ from _scan_race_helpers import (
     relocating_read_text,
     unreadable_read_text,
 )
+from shared.escalation_layout import archive_dir_for_date
 
 from escalation import sweep
-from escalation.archive import archive_dir_for_date
 from escalation.landing_index import IndexEntry, LandingIndex
 from escalation.models import Escalation, FilingSite
 from escalation.queue import EscalationQueue, landing_index_for
@@ -171,8 +171,7 @@ def _write_archive_esc(
         resolved_by=resolved_by,
         resolution_turns=resolution_turns,
     )
-    from escalation import archive as _archive
-    dated_dir = _archive.archive_dir_for_date(queue_dir, resolved_at)
+    dated_dir = archive_dir_for_date(queue_dir, resolved_at)
     dated_dir.mkdir(parents=True, exist_ok=True)
     path = dated_dir / f'{id}.json'
     path.write_text(esc.to_json())

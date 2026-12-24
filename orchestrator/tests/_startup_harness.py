@@ -49,6 +49,7 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('1c1g', '_run_interactive_worktree_reaper_pass'),
     ('1c1h', '_run_leftover_verify_scope_reaper_pass'),
     ('1c1h-t3-sweep', '_sweep_t3_sessions'),
+    ('1c1h-archive-root', '_ensure_transcript_archive_root'),
     ('1c1i', '_ensure_project_slice_weight'),
     ('2c', '_recover_crashed_tasks'),
     ('2c2', '_reconcile_lane_checkouts'),
@@ -59,7 +60,8 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('2g', '_run_scheduled_deploy_settle_pass'),
 )
 SYNC_STEPS = frozenset({
-    '_close_settle_alarms', '_file_restored_pause_escalation', '_inherit_pending_streak_alarms',
+    '_close_settle_alarms', '_ensure_transcript_archive_root', '_file_restored_pause_escalation',
+    '_inherit_pending_streak_alarms',
 })
 #: Table steps the fixtures run for real against their mocked services.
 UNSTUBBED_STEPS = frozenset({'1b', '1b-crash-loop', '2c0-first-eligible-seed', '2f'})

@@ -47,6 +47,7 @@ from orchestrator.agents.tool_surface import named_surfaces
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
 from orchestrator.triage_text import PASSAGE_CHARS
@@ -191,22 +192,22 @@ def _init_git_repo(path) -> str:
 
 
 def _assert_one_proposal_persist(scheduler) -> None:
-    """Assert exactly one dry_run_proposals persist (``append=True``) update_task.
+    """Assert exactly one dry_run_proposals persist (``metadata_mode='additive'``) update_task.
 
     task η: run_dry_run_unblock now resolves its route through
     resolve_and_record_route, which mirrors ``metadata.routing`` via a SECOND
     ``scheduler.update_task(metadata_mode='merge')`` call at resolution time —
     so ``update_task`` is no longer awaited exactly once.  These tests pin that
-    the proposal was persisted exactly once; filter to the ``append=True``
+    the proposal was persisted exactly once; filter to the ``'additive'``
     persist call rather than asserting a single total await (the routing-mirror
     call is exercised in test_out_of_band_routing.py).
     """
     persist_calls = [
         c for c in scheduler.update_task.call_args_list
-        if c.kwargs.get('append') is True
+        if c.kwargs.get('metadata_mode') == 'additive'
     ]
     assert len(persist_calls) == 1, (
-        f'expected exactly one dry_run_proposals persist (append=True) '
+        f"expected exactly one dry_run_proposals persist (metadata_mode='additive') "
         f'update_task call; got {len(persist_calls)} '
         f'(all: {scheduler.update_task.call_args_list})'
     )
@@ -245,12 +246,12 @@ class TestHappyPath:
                 config=_make_config(),
             )
 
-        # scheduler.update_task called once with append=True
+        # scheduler.update_task called once with metadata_mode='additive'
         _assert_one_proposal_persist(scheduler)
         call_args = scheduler.update_task.call_args
         assert call_args.args[0] == '42'
         metadata_arg = call_args.args[1]
-        assert call_args.kwargs.get('append') is True
+        assert call_args.kwargs.get('metadata_mode') == 'additive'
 
         # entry shape
         proposals = metadata_arg['dry_run_proposals']
@@ -698,10 +699,10 @@ class TestShaStamping:
                 config=_make_config(),
             )
 
-        # Find the append=True call (forward-compatible: step-6 adds append=False trim call)
+        # Find the 'additive' persist call (the 'merge' trim write follows it)
         append_call = next(
             c for c in scheduler.update_task.call_args_list
-            if c.kwargs.get('append') is True
+            if c.kwargs.get('metadata_mode') == 'additive'
         )
         entry = append_call.args[1]['dry_run_proposals'][0]
 
@@ -742,7 +743,7 @@ class TestShaStamping:
 
         append_call = next(
             c for c in scheduler.update_task.call_args_list
-            if c.kwargs.get('append') is True
+            if c.kwargs.get('metadata_mode') == 'additive'
         )
         entry = append_call.args[1]['dry_run_proposals'][0]
 
@@ -919,11 +920,9 @@ class _RecordingScheduler:
     Mirrors the #1827 metadata_mode contract:
     - metadata_mode='additive': recursive list-union, dict-recursive, scalar OLD-wins.
       Extends dry_run_proposals list and updates other keys.
-    - metadata_mode='merge' (default/no-append): shallow last-write-wins.
+    - metadata_mode='merge': shallow last-write-wins.
       Supplied keys overwrite wholesale; omitted keys are preserved.
     - metadata_mode='replace': whole-blob overwrite.
-
-    Legacy append kwarg accepted for back-compat: append=True → additive behaviour.
 
     get_task: returns {'metadata': <current blob>}.
     Tracks all update_task calls for assertion.
@@ -933,29 +932,20 @@ class _RecordingScheduler:
         self._meta: dict = dict(initial_metadata)
         self.update_task_calls: list[dict] = []
 
-    async def update_task(self, task_id, metadata, *, append=False, metadata_mode=None):
+    async def update_task(self, task_id, metadata, *, metadata_mode):
         self.update_task_calls.append({
             'task_id': task_id,
             'metadata': metadata,
-            'append': append,
             'metadata_mode': metadata_mode,
         })
-        # Resolve effective mode: metadata_mode > append True→additive > default merge
-        if metadata_mode is not None:
-            effective = metadata_mode
-        elif append:
-            effective = 'additive'
-        else:
-            effective = 'merge'
-
-        if effective == 'additive':
+        if metadata_mode == 'additive':
             # List-union, scalar overwrite (simplified — fake only needs list-union)
             for key, value in metadata.items():
                 if key in self._meta and isinstance(self._meta[key], list) and isinstance(value, list):
                     self._meta[key] = self._meta[key] + value
                 else:
                     self._meta[key] = value
-        elif effective == 'replace':
+        elif metadata_mode == 'replace':
             self._meta = dict(metadata)
         else:
             # merge: shallow last-write-wins (supplied keys overwrite, omitted preserved)
@@ -1031,10 +1021,10 @@ class TestKeepLastNTrim:
             'files sibling key must survive trim'
         )
 
-        # At least one update_task call was made with append=False (the RMW trim write)
-        rmw_calls = [c for c in scheduler.update_task_calls if not c['append']]
+        # At least one update_task call was a 'merge' write (the RMW trim write)
+        rmw_calls = [c for c in scheduler.update_task_calls if c['metadata_mode'] == 'merge']
         assert len(rmw_calls) >= 1, (
-            'Expected at least one update_task(append=False) trim write, got none'
+            "Expected at least one update_task(metadata_mode='merge') trim write, got none"
         )
         # The trim write must carry the full blob (including sibling keys)
         trim_call = rmw_calls[-1]
@@ -1056,10 +1046,6 @@ class TestDryRunWireMode:
 
     Uses a REAL Scheduler with monkeypatched mcp_call so we capture the raw
     MCP arguments exactly as they'll be received by fused-memory.
-
-    RED today: proposal call forwards 'append' key instead of metadata_mode;
-    trim call forwards nothing (no metadata_mode).
-    GREEN after step-5 impl (scheduler.py update_task gains metadata_mode).
     """
 
     @pytest.mark.asyncio
@@ -1152,7 +1138,7 @@ class TestDryRunWireMode:
             f'(all calls: {[p.get("name") for p in captured_payloads]})'
         )
 
-        # First update_task call is the proposal persist (append=True → additive).
+        # First update_task call is the proposal persist ('additive').
         proposal_args = update_calls[0]['arguments']
         assert proposal_args.get('metadata_mode') == 'additive', (
             f"Proposal persist must forward metadata_mode='additive'; got: {proposal_args}"
@@ -1161,7 +1147,7 @@ class TestDryRunWireMode:
             f"'append' must not appear on the wire for proposal persist; got: {proposal_args}"
         )
 
-        # Second update_task call is the trim write (append=False/omitted → merge).
+        # Second update_task call is the trim write ('merge').
         trim_args = update_calls[1]['arguments']
         assert trim_args.get('metadata_mode') == 'merge', (
             f"Trim write must forward metadata_mode='merge'; got: {trim_args}"
@@ -1631,6 +1617,39 @@ class TestDryRunResilienceScaffolding:
         assert call_kwargs.get('invoke_fn') is real_invoke_agent
         session_id_arg = call_kwargs.get('session_id')
         assert isinstance(session_id_arg, str) and session_id_arg
+
+    @pytest.mark.asyncio
+    async def test_env_names_its_escalation_identity_beside_the_investigation_keys(self, tmp_path):
+        """The dry run builds no escalation entry, but its worktree's ambient
+        .mcp.json does, so its env names the investigator (task 9817, row 26a)."""
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        agent_result = _make_agent_result(structured_output={
+            'proposal_text': 'Rebase on main and rerun verify',
+            'risk_label': 'low',
+            'files_referenced': [],
+        })
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+
+        with patch(
+            'orchestrator.dry_run_unblock.invoke_with_cap_retry',
+            new=AsyncMock(return_value=agent_result),
+        ) as mock_cap_retry:
+            await run_dry_run_unblock(
+                task_id='2101',
+                worktree=str(tmp_path),
+                reason='verify exhausted',
+                detail='',
+                scheduler=scheduler,
+                mcp=MagicMock(),
+                config=_make_config(),
+            )
+
+        env = mock_cap_retry.call_args.kwargs['env_overrides']
+        assert env[ESCALATION_IDENTITY_ENV] == 'claude-task-2101-unblock_auto'
+        assert env['CLAUDE_CODE_FORCE_SESSION_PERSISTENCE'] == '1'
+        assert env['DISABLE_AUTO_COMPACT'] == '1'
 
 
 # ---------------------------------------------------------------------------
@@ -2461,7 +2480,7 @@ def _archive_enc_of(path: Path, archive_root: Path):
     installed nowhere and is not on orchestrator's pytest pythonpath, so reuse
     the guarded sys.path insertion idiom of the other cross-package consumers
     (shared/tests/toolcall_markup_corpus_extract.py:86-94). No layering cycle:
-    inventory.py is stdlib-only and imports nothing first-party.
+    inventory.py imports only the stdlib and stdlib-only shared leaves.
     """
     import sys
 
@@ -3066,7 +3085,7 @@ class TestPromptCarriesTaskContext:
 # ---------------------------------------------------------------------------
 
 def _persisted_entry(scheduler):
-    """The proposal entry from the ``append=True`` persist call.
+    """The proposal entry from the ``metadata_mode='additive'`` persist call.
 
     Filtered rather than read off the last call: route resolution mirrors
     ``metadata.routing`` through a SECOND ``update_task``, and the trim write
@@ -3074,7 +3093,7 @@ def _persisted_entry(scheduler):
     """
     persists = [
         c for c in scheduler.update_task.call_args_list
-        if c.kwargs.get('append') is True
+        if c.kwargs.get('metadata_mode') == 'additive'
     ]
     assert len(persists) == 1, (
         f'expected exactly one persist call; got {scheduler.update_task.call_args_list}'
@@ -3892,12 +3911,12 @@ class _ReaffirmRejectingScheduler(_RecordingScheduler):
 
     reject_reaffirm = False
 
-    async def update_task(self, task_id, metadata, *, append=False, metadata_mode=None):
-        is_rewrite = metadata_mode is None and not append and 'dry_run_proposals' in metadata
+    async def update_task(self, task_id, metadata, *, metadata_mode):
+        is_rewrite = metadata_mode == 'merge' and 'dry_run_proposals' in metadata
         if self.reject_reaffirm and is_rewrite:
             raise RuntimeError('scheduler rejected the re-stamp')
         return await super().update_task(
-            task_id, metadata, append=append, metadata_mode=metadata_mode,
+            task_id, metadata, metadata_mode=metadata_mode,
         )
 
 

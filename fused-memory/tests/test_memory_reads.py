@@ -223,17 +223,19 @@ async def _seed_presence(ledger: ReconLedgerStore, journal: ReconciliationJourna
         flag_type=_STAGE,
         run_id='run-present',
     ))
-    await journal.start_run(ReconciliationRun(
+    lost_write_run = ReconciliationRun(
         id='run-lost-write',
         project_id=_PROJECT,
         run_type=RunType.full,
         trigger_reason='test',
         started_at=now,
         status=RunStatus.running,
-    ))
-    await journal.update_run_stage_reports('run-lost-write', {
-        _STAGE: StageReport(stage=StageId.task_knowledge_sync, started_at=now, completed_at=now),
-    })
+    )
+    await journal.start_run(lost_write_run)
+    lost_write_run.stage_reports[StageId(_STAGE)] = StageReport(
+        stage=StageId.task_knowledge_sync, started_at=now, completed_at=now,
+    )
+    await journal.update_run_stage_reports(lost_write_run)
     await journal.complete_run('run-lost-write', 'completed')
 
 

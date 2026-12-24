@@ -24,10 +24,10 @@ from _scan_race_helpers import (
     relocating_read_text,
     unreadable_read_text,
 )
+from shared import escalation_layout
 from shared.durability import Durability, use_durability
 from shared.testing_fsync import record_fsyncs
 
-from escalation import archive
 from escalation.amendments import (
     MAX_AMENDMENT_DETAIL_CHARS,
     MAX_AMENDMENT_LINE_CHARS,
@@ -8293,7 +8293,7 @@ class TestLateResolutionCaptureFailsClosed:
         Only a terminal record the pending section actually READ makes a
         vanish between the sections a lost capture rather than an unknown id.
         """
-        [archived] = (queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob(f'{escalation_id}.json')
+        [archived] = (queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob(f'{escalation_id}.json')
         root = queue.queue_dir / f'{escalation_id}.json'
         root.write_bytes(archived.read_bytes())
         archived.unlink()

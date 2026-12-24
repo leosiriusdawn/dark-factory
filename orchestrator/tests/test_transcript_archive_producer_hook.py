@@ -430,8 +430,9 @@ class TestProducerHookIsUncancellable:
         every other test here would still pass — while quietly restoring the
         cancellation point that loses the transcript. Making
         ``asyncio.to_thread`` explode proves archival does not route through it.
-        The one offload let through is the MCP registration check's transcript
-        read (task 4175), which is off-loop by design.
+        Two offloads are let through, both off-loop by design: the MCP
+        registration check's transcript read (task 4175), and the markup-outbox
+        delivery, which files through the door's blocking entry (task 9810).
         """
         config = _config(git_repo)
         workflow, cwd = await _make_transcript_workflow(config, git_ops, task_assignment)
@@ -439,7 +440,7 @@ class TestProducerHookIsUncancellable:
         real_to_thread = asyncio.to_thread
 
         async def _explode(fn, *args, **kwargs):
-            if fn is read_transcript_records:
+            if fn is read_transcript_records or getattr(fn, '__name__', None) == '_deliver_markup_outboxes':
                 return await real_to_thread(fn, *args, **kwargs)
             raise AssertionError('archival must not be offloaded to a thread')
 

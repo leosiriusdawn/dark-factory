@@ -58,7 +58,8 @@ from pydantic import ValidationError
 from quality_doc_texts import definition_body, heuristic_headlines
 from retained_deploy_fakes import retained_deploy
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import resolve_claude_binary
+from shared.session.records import encode_cwd
 from shared.testing_mcp_stub import StubMcpServer
 from shared.testing_sockets import refused_port
 
@@ -137,21 +138,6 @@ def _write_config(
         lines += [f"    {key}: {json.dumps(value)}" for key, value in trickle_caps.items()]
     config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return config_path
-
-
-def _encode_cwd(cwd: str) -> str:
-    """Mirror inventory.encode_cwd (kept independent -- this is fixture code,
-    not a reuse of the module under test).
-
-    '/', '.' and '_' all map to '-'. "Independent" means SEPARATELY WRITTEN,
-    not unchecked: test_legibility_inventory.py's TestEncoderLockstep pins
-    this copy to the canonical (shared.session.records.encode_cwd) and
-    to real on-disk dir names (task 3272, which found this fixture and three
-    production copies all missing the '_' rule at once). Deliberately does
-    NOT import the canonical -- a fixture that calls the code under test
-    moves in lockstep with its bugs, which is exactly how that divergence
-    survived a green suite."""
-    return cwd.replace('/', '-').replace('.', '-').replace('_', '-')
 
 
 def _write_transcript(
@@ -273,7 +259,7 @@ def test_select_scored_records_includes_matching_session(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     scored = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
@@ -296,7 +282,7 @@ def _two_session_night(tmp_path) -> tuple[config_mod.LegibilityConfig, Path]:
         ('session-b', 'why does the merge lane keep parking my task'),
     ):
         _write_transcript(
-            projects_root / _encode_cwd(work_cwd) / f'{session_id}.jsonl',
+            projects_root / encode_cwd(work_cwd) / f'{session_id}.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
             session_id=session_id, user_text=user_text,
         )
@@ -404,13 +390,13 @@ def test_select_scored_records_excludes_out_of_scope_sessions(tmp_path):
     # Wrong cwd -- outside cfg.cwd_prefixes.
     other_cwd = str(tmp_path / 'elsewhere')
     _write_transcript(
-        projects_root / _encode_cwd(other_cwd) / 'session-2.jsonl',
+        projects_root / encode_cwd(other_cwd) / 'session-2.jsonl',
         cwd=other_cwd, timestamp='2026-07-13T10:00:00Z',
     )
 
     # Right cwd, wrong date.
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-3.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-3.jsonl',
         cwd=work_cwd, timestamp='2026-07-01T10:00:00Z',
     )
 
@@ -472,7 +458,7 @@ def test_select_digest_sessions_charges_real_digest_bytes(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     sample = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -505,7 +491,7 @@ def test_select_digest_sessions_costs_at_the_max_bytes_build_digests_renders_wit
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     caps = []
@@ -544,7 +530,7 @@ def test_select_digest_sessions_selects_multi_mb_session_under_stock_budget(tmp_
     assert cfg.budgets.max_daily_digest_bytes == 300000, 'fixture must use the STOCK budget'
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-big.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-big.jsonl'
     _write_multi_mb_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
     )
@@ -568,7 +554,7 @@ def test_select_digest_sessions_returns_the_whole_sample_result(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     result = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -591,7 +577,7 @@ def test_build_digests_happy_path(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
     selected = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
 
@@ -618,7 +604,7 @@ def test_build_digests_reuses_the_costing_render(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     renders = []
@@ -655,7 +641,7 @@ def test_build_digests_re_renders_when_no_cache_is_shared(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
 
     sample = nightly.select_digest_sessions(cfg, projects_root, date(2026, 7, 13))
@@ -672,7 +658,7 @@ def test_run_nightly_shares_one_render_cache_across_both_stages(tmp_path):
     work_cwd = str(tmp_path / 'work')
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
@@ -710,7 +696,7 @@ def test_build_digests_isolates_extractor_crash(tmp_path):
     work_cwd = str(tmp_path / 'work')
     cfg = load_config(_write_config(tmp_path, project_id='proj_a', cwd_prefixes=[work_cwd]))
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     _write_transcript(session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z')
     selected = nightly.select_scored_records(cfg, projects_root, date(2026, 7, 13))
 
@@ -1683,7 +1669,7 @@ def _run_one_digest_night(tmp_path, **kwargs):
     _repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
     poster, escalations = _capture_poster()
@@ -2079,7 +2065,7 @@ def test_run_nightly_happy_path_end_to_end(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2183,7 +2169,7 @@ def test_run_nightly_logs_the_sampler_summary_on_a_healthy_night(tmp_path, caplo
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -2292,7 +2278,7 @@ def test_run_nightly_reports_a_totally_budget_suppressed_night(tmp_path, caplog)
 
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -2370,7 +2356,7 @@ def test_run_nightly_quiet_night_is_not_reported_as_suppressed(tmp_path, caplog)
     projects_root = tmp_path / 'projects'
     for session_id in ('session-quiet-a', 'session-quiet-b'):
         _write_quiet_transcript(
-            projects_root / _encode_cwd(work_cwd) / f'{session_id}.jsonl',
+            projects_root / encode_cwd(work_cwd) / f'{session_id}.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id=session_id,
         )
 
@@ -2530,7 +2516,7 @@ def test_run_nightly_capped_leaves_the_codebook_byte_identical(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
     codebook_path = repo / 'docs' / 'legibility' / 'confusion-codebook.yaml'
@@ -2590,7 +2576,7 @@ def test_run_nightly_fail_loud_on_coder_storm(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2655,7 +2641,7 @@ def test_run_nightly_fail_loud_on_commit_failure(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2819,7 +2805,7 @@ def test_run_nightly_commit_refused_by_pre_commit_hook_restores_the_checkout(tmp
     )
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2898,7 +2884,7 @@ def test_run_nightly_skips_deletion_directive_record_without_crashing(tmp_path, 
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -2958,7 +2944,7 @@ def test_run_nightly_deletion_directive_does_not_cost_the_rest_of_the_batch(tmp_
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_dir = projects_root / _encode_cwd(work_cwd)
+    session_dir = projects_root / encode_cwd(work_cwd)
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_dir / 'session-1.jsonl', cwd=work_cwd,
@@ -3040,7 +3026,7 @@ def test_run_nightly_aggregates_deletion_directive_escalations(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_dir = projects_root / _encode_cwd(work_cwd)
+    session_dir = projects_root / encode_cwd(work_cwd)
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_dir / 'session-1.jsonl', cwd=work_cwd,
@@ -3090,7 +3076,7 @@ def test_run_nightly_records_a_reason_when_the_escalation_post_fails(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3150,7 +3136,7 @@ def test_run_nightly_persists_a_disposition_conflict_sighting(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3257,7 +3243,7 @@ def test_run_nightly_persists_a_corrections_only_night(tmp_path, monkeypatch):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3306,7 +3292,7 @@ def test_run_nightly_no_change_night_commits_nothing(tmp_path, caplog):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3374,7 +3360,7 @@ def test_run_nightly_fail_loud_on_extractor_crash(tmp_path):
     repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
 
     projects_root = tmp_path / 'projects'
-    session_path = projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl'
+    session_path = projects_root / encode_cwd(work_cwd) / 'session-1.jsonl'
     target_date = date(2026, 7, 13)
     _write_transcript(
         session_path, cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
@@ -3828,7 +3814,7 @@ def _run_e2e_nightly(tmp_path, *, branch=None, recorder=None, budget_bytes=None,
     projects_root = tmp_path / 'projects'
     if transcript:
         _write_transcript(
-            projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+            projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
             cwd=work_cwd, timestamp='2026-07-13T10:00:00Z',
             session_id='session-1',
         )
@@ -4859,7 +4845,7 @@ class _NightRunner:
         )
         if kind in ('barren', 'productive', 'storm', 'capped'):
             _write_transcript(
-                self.projects_root / _encode_cwd(self.work_cwd)
+                self.projects_root / encode_cwd(self.work_cwd)
                 / f'session-{day}.jsonl',
                 cwd=self.work_cwd,
                 timestamp=f'2026-07-{day:02d}T10:00:00Z',
@@ -5475,7 +5461,7 @@ class TestAPoolRefusalDeferral:
     def test_one_digest_refused_without_a_release_keeps_the_night_loud(self, tmp_path):
         runner = _NightRunner(tmp_path)
         _write_transcript(
-            runner.projects_root / _encode_cwd(runner.work_cwd) / 'session-13-b.jsonl',
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'session-13-b.jsonl',
             cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
             session_id='session-13-b',
             user_text='why does the deploy keep failing on the second host',
@@ -6148,7 +6134,7 @@ class TestScheduledPassOverAReachedDate:
     ):
         runner = _NightRunner(tmp_path)
         _write_transcript(
-            runner.projects_root / _encode_cwd(runner.work_cwd) / 'unlanded-13.jsonl',
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'unlanded-13.jsonl',
             cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
             session_id='unlanded-13',
             user_text='why does the merge lane keep parking my task',
@@ -6190,7 +6176,7 @@ class TestScheduledPassOverAReachedDate:
     ):
         runner = _NightRunner(tmp_path)
         _write_transcript(
-            runner.projects_root / _encode_cwd(runner.work_cwd) / 'session-13-clone.jsonl',
+            runner.projects_root / encode_cwd(runner.work_cwd) / 'session-13-clone.jsonl',
             cwd=runner.work_cwd, timestamp='2026-07-13T11:00:00Z',
             session_id='session-13-clone',
         )
@@ -6693,7 +6679,7 @@ def test_deletion_directive_aggregate_journals_once_at_warning(tmp_path, caplog)
     _repo, config_path = _init_e2e_repo(tmp_path, work_cwd=work_cwd)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
 
@@ -6986,7 +6972,7 @@ def _queue_route_repo(tmp_path: Path, port: int) -> tuple[Path, Path, Path]:
     subprocess.run(['git', 'commit', '-q', '-am', 'land through the queue'], cwd=repo, check=True)
     projects_root = tmp_path / 'projects'
     _write_transcript(
-        projects_root / _encode_cwd(work_cwd) / 'session-1.jsonl',
+        projects_root / encode_cwd(work_cwd) / 'session-1.jsonl',
         cwd=work_cwd, timestamp='2026-07-13T10:00:00Z', session_id='session-1',
     )
     return repo, config_path, projects_root

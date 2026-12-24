@@ -15,6 +15,7 @@ from pathlib import Path
 
 from shared.eval_lane import is_eval_fixture_task_id, is_eval_worktree_path
 
+from orchestrator.agents.briefing import caller_agent_id
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.roles import ARCHITECT, ROLES, STEWARD, AgentRole
 from orchestrator.agents.sandbox_dispatch import Backend, resolve_active_backend
@@ -134,6 +135,7 @@ def workflow_leg(
         role,
         mcp=mcp,
         escalation_url=escalation_mcp_url(config.escalation),
+        escalation_identity=caller_agent_id(task_id, role.name),
         cwd=cwd,
         task_root=TaskArtifacts.meta_root_for(cwd.parent, cwd.name),
         strict_mcp_config=scope.strict_mcp_config,

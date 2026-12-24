@@ -382,8 +382,10 @@ class TestInFlightResolveWonTheRace:
 class TestAnAgentDismissalWonTheRace:
     """``resolve()`` returned a DISMISSED record attributed to the AGENT.
 
-    ``resolve_issue``'s dismissing actions (``abandon`` / ``close_only``, see
-    ``server._DISMISS_ACTIONS``) close the record as ``'dismissed'`` — the SAME
+    ``resolve_issue``'s dismissing actions (``abandon`` / ``close_only``, the
+    ``ARCHIVE_DISMISSED`` rows of
+    ``escalation/src/escalation/action_effects.py::ACTION_EFFECTS``) close the
+    record as ``'dismissed'`` — the SAME
     terminal state the steward's own auto-dismiss produces, so only the
     attribution tells the two apart.  Reading the status alone therefore missed
     exactly half the race: the steward logged that it had dismissed an L0 whose

@@ -32,6 +32,7 @@ from legibility import config as config_mod
 from legibility import plan_deviation_census as mod
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from shared.plan_deviation import DEVIATION_KINDS, DeviationRecord
 from shared.testing_mcp_stub import StubMcpServer
 
@@ -461,7 +462,8 @@ def test_plan_reader_returns_one_utc_finalized_plan_per_finalized_document(tmp_p
 async def _plan_and_deviate(worktree: Path, task_id: str, kind: str) -> None:
     artifacts = TaskArtifacts.for_task(worktree, task_id)
     artifacts.init(task_id, f'title {task_id}', 'description')
-    async with Client(plan_tools.create_server(artifacts)) as client:
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
+    async with Client(server) as client:
         for tool, arguments in (
             ('create_plan', {
                 'task_id': task_id, 'title': f'title {task_id}', 'analysis': 'analysis',

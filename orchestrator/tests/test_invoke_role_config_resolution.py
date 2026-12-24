@@ -47,6 +47,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
+from _codex_login_fixture import exported_codex_home
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.roles import RoleName
@@ -181,7 +182,7 @@ class TestInvokeResolvesSimpleTaskBySubmodelField:
     """
 
     async def test_simple_task_resolves_own_submodel_fields(
-        self, git_repo, git_ops, task_assignment,
+        self, git_repo, git_ops, task_assignment, tmp_path, monkeypatch,
     ):
         config = OrchestratorConfig(
             **_base_config_kwargs(git_repo),
@@ -192,6 +193,7 @@ class TestInvokeResolvesSimpleTaskBySubmodelField:
             timeouts=TimeoutsConfig(simple_task=123.0),
             backends=BackendsConfig(simple_task='codex'),
         )
+        exported_codex_home(tmp_path, monkeypatch)
 
         call_kwargs, _workflow = await _invoke_probe(
             SIMPLE_TASK, config, git_ops, task_assignment,

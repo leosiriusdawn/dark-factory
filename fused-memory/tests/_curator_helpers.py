@@ -84,7 +84,7 @@ def pool_with_ids(*pairs: tuple[str, str]) -> list[PoolEntry]:
             title='t',
             description='',
             details='',
-            files_to_modify=[],
+            files=[],
             module_keys=[],
             status=status,
             priority='medium',

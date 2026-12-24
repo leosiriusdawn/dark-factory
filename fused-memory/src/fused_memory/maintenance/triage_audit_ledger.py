@@ -18,7 +18,8 @@ needs to survive a restart and nothing else:
   receipt is EXHAUSTED: never asked again, its earlier answer kept. A
   route fault never exhausts a receipt;
 * the daily call budget (``audit_calls``), per UTC day across both readers;
-* reader route health (``reader_routes``): back-off and the failure latch;
+* reader route health (``reader_routes``): back-off and the failure latch; a
+  plan cap backs a route off without counting toward the latch;
 * run heartbeats (``audit_runs``), so a scheduler can tell a dead audit lane
   from an idle one.
 
@@ -44,6 +45,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
+from shared.async_sqlite_base import CheckpointResult
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from fused_memory.config.triage_audit import TriageAuditConfig
@@ -421,6 +423,13 @@ class AuditLedger:
         with self._lock:
             self._conn.close()
 
+    def checkpoint(self) -> CheckpointResult:
+        """Truncate the WAL, outside any transaction; a closed ledger or a sqlite failure raises :class:`AuditLedgerUnavailable`."""
+        with self._reading() as conn:
+            return CheckpointResult.from_pragma_rows(
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchall(),
+            )
+
     @contextlib.contextmanager
     def _unit(self) -> Iterator[sqlite3.Connection]:
         """One write transaction; a sqlite failure becomes :class:`AuditLedgerUnavailable`."""
@@ -674,6 +683,24 @@ class AuditLedger:
                     'UPDATE reader_routes SET latched_at = COALESCE(latched_at, ?) '
                     'WHERE reader = ? AND consecutive_failures >= ?',
                     (stamp, reader.value, self._config.latch_after_failures),
+                )
+            except sqlite3.Error as exc:
+                raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc
+
+    def record_plan_cap(self, reader: ReaderId, *, retry_after: float, at: datetime) -> None:
+        """Back the plan-billed route off *retry_after* seconds from *at*.
+
+        A plan cap is a back-off, never a failure toward the latch (Leo's rule,
+        ``shared/src/shared/cli_invoke.py``): the consecutive failures and any
+        latch are left as they were.
+        """
+        backing_off_until = _stamp(at + timedelta(seconds=retry_after))
+        with self._unit() as conn:
+            try:
+                self._route_row(conn, reader)
+                conn.execute(
+                    'UPDATE reader_routes SET backing_off_until = ?, last_fault = ? WHERE reader = ?',
+                    (backing_off_until, ReaderFault.PLAN_CAPPED.value, reader.value),
                 )
             except sqlite3.Error as exc:
                 raise AuditLedgerUnavailable(AuditLedgerFault.STORAGE, exc) from exc

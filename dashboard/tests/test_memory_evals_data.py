@@ -1702,7 +1702,7 @@ class TestEscalationJoin:
         links nothing from the archive, and a corrupt archived file earns no
         issue: it cannot hold an alarm missing from this payload.
         """
-        from escalation.archive import archive_dir_for_date
+        from shared.escalation_layout import archive_dir_for_date
 
         from dashboard.data.memory_evals import build_memory_evals
 

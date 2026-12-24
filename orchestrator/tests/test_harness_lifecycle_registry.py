@@ -35,6 +35,7 @@ import pytest
 from _escalation_server_capture import create_server_kwargs
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _flake_ledger_seed import REIFY_ROOT_TEST_COMMAND, seed_occurrence
+from _known_red_fakes import evidence, file_check, make_book
 from _l0_sweep_harness import pending_l0
 from _recording_event_store import _RecordingEventStore
 from _startup_harness import journal_merge_request, merge_lane_harness_factory
@@ -66,6 +67,10 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
+from orchestrator.merge_lane.known_red import ArmSource, ClearReason
+from orchestrator.merge_test_schedule.model import Mode, ModelFit
+from orchestrator.merge_test_schedule.state import ScheduleStore, read_model_fit, schedule_db_path
+from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
 from orchestrator.review_suggestions.deferral import DeferredSuggestion
 from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
@@ -85,7 +90,8 @@ pytestmark = pytest.mark.medium
 # 12181); task-meta-gc follows it on its own timer (task 3159), and
 # progress-age, whose kill switch is read per pass, follows (task 3171), and
 # idle-workflow-reaper, registered unconditionally with its kill switch also
-# read per pass, follows it (task 5153).
+# read per pass, follows it (task 5153). merge-test-schedule-fit, always
+# registered with its mode read per pass, follows it (task 12429).
 # shadow-eval precedes merge-worker, which is built with its coordinator as
 # the finalized sink, and shadow-settle comes last (task 5388). rejoin-wait,
 # always on, follows stranded-reconcile on its interval (task 10216).
@@ -119,6 +125,8 @@ _CANONICAL_ORDER = [
     'flake-ledger-health',
     'progress-age',
     'idle-workflow-reaper',
+    'merge-test-schedule-fit',
+    'known-red-tick',
     'shadow-settle',
 ]
 
@@ -646,6 +654,38 @@ class TestDeferredSuggestionRecoveryPass:
             assert server.tool_call_arguments('submit_task') == ()
         assert len(artifacts.read_deferred_suggestions()) == 1
 
+class TestMergeTestScheduleFitPass:
+    """The registered ``merge-test-schedule-fit`` pass writes the daily fit in a scheduling mode (task 12429)."""
+
+    @staticmethod
+    def _service(config: OrchestratorConfig, tmp_path: Path) -> BackgroundService:
+        h = Harness(config)
+        h.event_store = EventStore(tmp_path / 'runs.db', run_id='t')
+        h._build_lifecycle_registry()
+        assert h._lifecycle is not None
+        [service] = [
+            s for s in h._lifecycle.services
+            if isinstance(s, BackgroundService) and s.name == 'merge-test-schedule-fit'
+        ]
+        return service
+
+    @pytest.mark.asyncio
+    async def test_a_log_mode_pass_writes_one_model_fit(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.LOG))
+
+        await self._service(config, tmp_path).pass_fn()
+
+        assert isinstance(await read_model_fit(ScheduleStore(schedule_db_path(tmp_path))), ModelFit)
+
+    @pytest.mark.asyncio
+    async def test_a_mode_off_pass_creates_no_schedule_store(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, merge_test_schedule=MergeTestScheduleConfig(mode=Mode.OFF))
+
+        await self._service(config, tmp_path).pass_fn()
+
+        assert not schedule_db_path(tmp_path).exists()
+
+
 class TestTaskMetaGcPass:
     """The registered ``task-meta-gc`` pass reads the scheduler and the queue when it runs.
 
@@ -1064,3 +1104,39 @@ class TestMergeWorkerLaunchedAfterStartup:
 
         stop.assert_not_called()
         on_shutdown.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The known-red book's tick (task 12435)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+class TestKnownRedTick:
+    @staticmethod
+    def _tick(harness: Harness) -> BackgroundService:
+        harness._build_lifecycle_registry()
+        assert harness._lifecycle is not None
+        [service] = [s for s in harness._lifecycle.services if s.name == 'known-red-tick']
+        assert isinstance(service, BackgroundService)
+        return service
+
+    async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+
+        await self._tick(harness).pass_fn()
+
+    async def test_a_pass_ticks_the_harness_book(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+        scene = await make_book(tmp_path / 'book')
+        check = file_check('t')
+        await scene.book.arm(
+            [check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]),
+        )
+        harness._known_red_book = scene.book
+        scene.store.clear_open(check.file, reason=ClearReason.OPERATOR, by='leo', note='env', at=scene.clock())
+
+        await self._tick(harness).pass_fn()
+
+        assert scene.book.open() == ()

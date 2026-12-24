@@ -37,6 +37,7 @@ from _workflow_helpers import (
 )
 from escalation.queue import EscalationQueue
 from shared.account_state import SessionBudgetExhausted
+from shared.invocation_outcome import Failure, classify_invocation
 from shared.session import records as session_records
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import outcome_allows_status
@@ -899,14 +900,18 @@ class TestVerifyDebugfixLoop:
 
 
 class _RefusedDebuggerStub(AgentStub):
-    """The debugger is refused by its provider with an HTTP 429."""
+    """The debugger is refused by its provider with an HTTP 400 rejection.
+
+    The refusal is not a cap, so invoke_with_cap_retry returns it rather
+    than waiting it out.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.refusal = AgentResult(
             success=False,
-            output='API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour]',
-            api_error_status=429,
+            output='API Error: Request rejected (400) · [1214][Invalid request]',
+            api_error_status=400,
         )
 
     async def _debugger(self, cwd: Path) -> AgentResult:
@@ -942,9 +947,17 @@ class TestFailedInvocationsAreRecorded:
     async def test_a_refused_debugger_is_recorded_on_the_backend_it_ran_on(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = _RefusedDebuggerStub()
         # Not the default, so the record must come from the backend _invoke resolved.
-        monkeypatch.setattr(config.backends, 'debugger', 'zcode')
+        backend = 'zcode'
+        stub = _RefusedDebuggerStub()
+        assert isinstance(
+            classify_invocation(stub.refusal, strict_confirm=True, backend=backend),
+            Failure,
+        ), (
+            'the refusal must be a non-cap Failure: a cap is waited out, never '
+            'returned (task 14766), so only a non-cap refusal reaches failed_invocations'
+        )
+        monkeypatch.setattr(config.backends, 'debugger', backend)
         workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
         monkeypatch.setattr(
@@ -956,7 +969,7 @@ class TestFailedInvocationsAreRecorded:
         failures = workflow.metrics.failed_invocations
         assert failures
         assert [f.role for f in failures] == ['debugger'] * stub.calls.count('debugger')
-        assert all(f.backend == 'zcode' for f in failures)
+        assert all(f.backend == backend for f in failures)
         assert all(f.result is stub.refusal for f in failures)
 
     async def test_a_run_without_failures_records_none(

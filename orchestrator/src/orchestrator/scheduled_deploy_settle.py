@@ -22,6 +22,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
 from pydantic import ValidationError
+from shared.task_metadata_wire import MetadataMode
 from shared.task_read import TaskAbsent, TaskRead, TaskReadFailed
 
 from orchestrator.deploy_state import (
@@ -142,7 +143,9 @@ class TaskLookup(Protocol):
 class TaskStore(Protocol):
     async def read_task(self, task_id: str, /) -> TaskRead: ...
 
-    async def update_task(self, task_id: str, metadata: dict, *, metadata_mode: str) -> bool: ...
+    async def update_task(
+        self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
+    ) -> bool: ...
 
 
 class ScheduledDeploySettler:

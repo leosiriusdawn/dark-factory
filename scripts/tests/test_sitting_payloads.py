@@ -20,6 +20,7 @@ from shared.session.decisions import (
 from sitting import payloads as mod
 from sitting.inventory import OpenItem, decision_key, escalation_key, queue_tag
 
+from escalation import action_effects
 from orchestrator import session_registry
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -72,20 +73,6 @@ def _tool_parameters(tool: str) -> tuple[set[str], set[str]]:
     return {a.arg for a in [*positional, *fn.args.kwonlyargs]}, required
 
 
-def _server_resolve_actions() -> set[str]:
-    tree = ast.parse(ESCALATION_SERVER.read_text(encoding='utf-8'))
-    for node in tree.body:
-        if isinstance(node, ast.AnnAssign):
-            targets, value = [node.target], node.value
-        elif isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        else:
-            continue
-        if value is not None and any(isinstance(t, ast.Name) and t.id == 'RESOLVE_ACTIONS' for t in targets):
-            return set(ast.literal_eval(value))
-    raise AssertionError('RESOLVE_ACTIONS assignment not found in escalation/server.py')
-
-
 def _args(payload: mod.ApplyPayload) -> dict:
     assert isinstance(payload.args, dict), payload
     return payload.args
@@ -124,11 +111,8 @@ class TestSignatureContract:
 
 
 class TestResolveIssuePayload:
-    def test_actions_mirror_the_server(self):
-        assert set(mod.RESOLVE_ACTIONS) == _server_resolve_actions()
-
-    @pytest.mark.parametrize('action', sorted(_server_resolve_actions()))
-    def test_every_server_action_is_accepted(self, action):
+    @pytest.mark.parametrize('action', [str(a) for a in action_effects.RESOLVE_ACTIONS])
+    def test_every_table_action_is_accepted(self, action):
         payload = mod.resolve_issue_payload('esc-1-1', 'r', action, resolved_by='leo', resolution_turns=1,
                                             **PROVENANCE)
 
@@ -188,7 +172,7 @@ class TestResolveIssuePayload:
         assert _args(payload)['action'] == 'restart'
         assert _args(payload)['recut'] is True
 
-    @pytest.mark.parametrize('action', sorted(set(mod.RESOLVE_ACTIONS) - {'restart'}))
+    @pytest.mark.parametrize('action', [str(a) for a in action_effects.RESOLVE_ACTIONS if a != 'restart'])
     def test_recut_with_any_other_action_is_refused_in_the_servers_words(self, action):
         with pytest.raises(ValueError) as refused:
             mod.resolve_issue_payload('esc-1-1', 'r', action, recut=True, resolved_by='leo', resolution_turns=1,
@@ -235,7 +219,12 @@ class TestResolveIntent:
         with pytest.raises(ValueError) as refused:
             mod.ResolveIntent('dismiss')
 
-        assert all(legal in str(refused.value) for legal in mod.RESOLVE_ACTIONS)
+        assert all(str(legal) in str(refused.value) for legal in action_effects.RESOLVE_ACTIONS)
+        assert 'ResolveAction.' not in str(refused.value)
+
+    def test_closing_actions_are_the_tables_archiving_actions(self):
+        assert tuple(str(a) for a in action_effects.CLOSING_ACTIONS) == mod.CLOSING_ACTIONS
+        assert all(type(action) is str for action in mod.CLOSING_ACTIONS)
 
     def test_it_is_frozen(self):
         intent = mod.ResolveIntent('restart', recut=True)

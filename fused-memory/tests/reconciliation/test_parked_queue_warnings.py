@@ -21,10 +21,8 @@ from fused_memory.models.reconciliation import (
     ReconciliationEvent,
     StageId,
     StageReport,
-    Watermark,
 )
 from fused_memory.reconciliation.queue_health import summarize_graphiti_queue_health
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import (
@@ -35,7 +33,7 @@ from reconciliation.harness_fixtures import (
     open_journal,
     stub_stage_runs,
 )
-from reconciliation.stage_builders import run_stage
+from reconciliation.stage_builders import finish_stage
 
 PROJECT_ID = 'test-project'
 PARKED_ROWS = 3
@@ -73,9 +71,9 @@ async def test_the_harness_warns_on_a_queue_holding_only_parked_rows(tmp_path, c
     empty_project.get_statuses_fresh = AsyncMock(return_value={})
     stage1_queue_health: list[dict | None] = []
 
-    async def fake_run(self, events, watermark, prior_reports, run_id, model=None):
+    async def fake_run(self, events, watermark, prior_reports, run):
         if isinstance(self, MemoryConsolidator):
-            stage1_queue_health.append(self.graphiti_queue_health)
+            stage1_queue_health.append(self.inputs.graphiti_queue_health)
         return _empty_report(self.stage_id)
 
     stub_stage_runs(monkeypatch, fake_run)
@@ -113,18 +111,12 @@ async def test_stage1_warns_on_a_queue_holding_only_parked_rows(caplog):
     )
 
     with (
-        patch.object(
-            BaseStage, 'run',
-            new=AsyncMock(return_value=_empty_report(StageId.memory_consolidator)),
-        ),
         patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=AsyncMock(return_value=[])),
         caplog.at_level(logging.WARNING, logger=CONSOLIDATOR_LOGGER),
     ):
-        await run_stage(
+        await finish_stage(
             stage,
-            events=[],
-            watermark=Watermark(project_id='test_project'),
-            prior_reports=[],
+            _empty_report(StageId.memory_consolidator),
             run_id='run-parked-queue',
         )
 

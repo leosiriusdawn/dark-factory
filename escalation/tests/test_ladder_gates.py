@@ -18,7 +18,15 @@ import pytest
 from _ladder_fixtures import EVAL_FIXTURE_ID, SWEEP_EVIDENCE
 
 from escalation.abandon_children import AbandonDispositions
-from escalation.action_effects import effect_for
+from escalation.action_effects import (
+    ACTION_EFFECTS,
+    ANY,
+    WORKFLOW_PARK,
+    ActionPrecondition,
+    RecordDisposition,
+    TaskEffect,
+    effect_for,
+)
 from escalation.authority import (
     EXECUTOR_IDENTITY,
     L2_AUTO_CLOSE_ALLOWLIST,
@@ -27,6 +35,7 @@ from escalation.authority import (
     ClassSwitch,
 )
 from escalation.ladder_gates import (
+    PRECONDITION_CHECKS,
     PROMOTE_CALLER_GATES,
     PROMOTE_GATES,
     RESOLVE_GATES,
@@ -34,26 +43,27 @@ from escalation.ladder_gates import (
     PromoteCaller,
     PromoteGateInput,
     Refusal,
-    ResolveBranch,
     ResolveGateInput,
+    action_preconditions,
     already_clustered,
     automated_seat_close,
     capability_ceiling,
     declared_pin,
+    duplicate_of_survivor,
     eval_lane_members,
     eval_lane_task,
     first_refusal,
     identity_policy,
     info_only,
-    park_on_info,
     promote_identity,
     sentinel_subject,
     sentinel_task_id,
     table_b,
 )
-from escalation.models import Escalation
+from escalation.models import CallerChannel, CallerIdentity, Escalation, ResolveAction
 from escalation.policy_gate import cascade_candidates, read_class_states
 from escalation.policy_state import PolicyStateUnreadable
+from escalation.task_status import TaskStatusLookup, TaskStatusUnavailable
 
 
 class TestRefusal:
@@ -156,6 +166,17 @@ def _sweep_l2() -> Escalation:
     )
 
 
+def _no_task_store(task_id: str) -> str | None:
+    raise TaskStatusUnavailable(f'no task store in this test; asked for task {task_id!r}')
+
+
+def _store_reading(status: str | None) -> TaskStatusLookup:
+    def read(_task_id: str) -> str | None:
+        return status
+
+    return read
+
+
 def _resolve_input(
     tmp_path: Path,
     *,
@@ -164,11 +185,15 @@ def _resolve_input(
     members: tuple[Escalation | None, ...] = (),
     identity: str | None = None,
     levels: frozenset[int] | None = None,
+    channel: CallerChannel | None = None,
     resolution: str = 'resolved in a test',
     resolution_class: str | None = None,
     ruled_by_human: bool | None = None,
     acknowledged_pins: tuple[str, ...] = (),
     class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable | None = None,
+    duplicate_of: str | None = None,
+    survivor: Escalation | None = None,
+    task_status: TaskStatusLookup = _no_task_store,
 ) -> ResolveGateInput:
     rec = rec if rec is not None else _rec()
     return ResolveGateInput(
@@ -176,19 +201,47 @@ def _resolve_input(
         resolution=resolution,
         resolution_class=resolution_class,
         ruled_by_human=ruled_by_human,
-        identity=identity,
-        levels=levels,
+        caller=_caller_defaulting_in_process(identity, levels, channel),
         rec=rec,
         members=members,
         candidates=tuple(cascade_candidates(rec, members)),
         effect=effect_for(action, rec.level, rec.category),
-        branch=ResolveBranch.PARK if action == 'park' else ResolveBranch.ARCHIVE,
         acknowledged_pins=acknowledged_pins,
         dispositions=AbandonDispositions(),
         class_states=class_states if class_states is not None else read_class_states(tmp_path),
         queue_kind='project',
         now=_NOW,
+        duplicate_of=duplicate_of,
+        survivor=survivor,
+        task_status=task_status,
     )
+
+
+def _caller_defaulting_in_process(
+    identity: str | None = None,
+    levels: frozenset[int] | None = None,
+    channel: CallerChannel | None = None,
+) -> CallerIdentity:
+    """A parsed caller; the channel defaults to IDENTIFIED with an identity, else IN_PROCESS.
+
+    test_authority.py::_caller_defaulting_unidentified defaults to UNIDENTIFIED instead: name
+    the channel explicitly when a test's result depends on it.
+    """
+    if channel is None:
+        channel = CallerChannel.IDENTIFIED if identity is not None else CallerChannel.IN_PROCESS
+    return CallerIdentity(identity=identity, levels=levels, channel=channel)
+
+
+def _promote_caller(
+    identity: str | None = None,
+    levels: frozenset[int] | None = None,
+    channel: CallerChannel | None = None,
+    *,
+    task_id: str = '500',
+) -> PromoteCaller:
+    """A promote's caller, its channel defaulted as :func:`_caller_defaulting_in_process` does."""
+    caller = _caller_defaulting_in_process(identity, levels, channel)
+    return PromoteCaller(caller=caller, task_id=task_id)
 
 
 _T = TypeVar('_T')
@@ -257,6 +310,22 @@ class TestCapabilityCeiling:
         )
         assert capability_ceiling(ctx) is None
 
+    def test_a_stale_close_is_admitted_when_the_task_store_reads_done(self, tmp_path) -> None:
+        ctx = _resolve_input(
+            tmp_path, rec=_rec(level=2, category='task_failure'), identity=WATCHER_AUTO_IDENTITY,
+            resolution='get_task 100 -> status: done', task_status=_store_reading('done'),
+        )
+        assert capability_ceiling(ctx) is None
+
+    def test_a_stale_close_is_level_forbidden_when_the_task_store_reads_pending(
+        self, tmp_path,
+    ) -> None:
+        ctx = _resolve_input(
+            tmp_path, rec=_rec(level=2, category='task_failure'), identity=WATCHER_AUTO_IDENTITY,
+            resolution='get_task 100 -> status: done', task_status=_store_reading('pending'),
+        )
+        assert _refused_by(capability_ceiling, ctx).code == 'level_forbidden'
+
 
 class TestIdentityPolicy:
     def test_the_executor_must_state_a_resolution_class(self, tmp_path) -> None:
@@ -278,6 +347,22 @@ class TestIdentityPolicy:
 
     def test_a_header_less_connection_is_not_gated(self, tmp_path) -> None:
         assert identity_policy(_resolve_input(tmp_path, ruled_by_human=True)) is None
+
+    def test_the_executor_stale_close_on_a_pending_task_is_not_corroborated(self, tmp_path) -> None:
+        rec = _rec(
+            level=2, category='task_failure', policy_class='stale_task_scoped',
+            claimed_by=EXECUTOR_IDENTITY, claimed_at=_NOW.isoformat(),
+        )
+        ctx = _resolve_input(
+            tmp_path, rec=rec, identity=EXECUTOR_IDENTITY, resolution_class='benign',
+            resolution='get_task 100 -> status: done',
+            class_states={'stale_task_scoped': ClassSwitch.LIVE},
+            task_status=_store_reading('pending'),
+        )
+        refusal = _refused_by(identity_policy, ctx)
+        assert refusal.code == 'level_forbidden'
+        assert refusal.facts['policy_refusal'] == 'not_corroborated'
+        assert identity_policy(replace(ctx, task_status=_store_reading('done'))) is None
 
 
 class TestTableB:
@@ -320,21 +405,134 @@ class TestSentinelSubject:
         assert sentinel_subject(ctx) is None
 
 
-class TestParkOnInfo:
+class TestRecordDispositionInput:
+    """The input's record disposition is the row's, not a copy keyed on the action name."""
+
+    @pytest.mark.parametrize('action', [ResolveAction.PARK, ResolveAction.CLOSE_ONLY, ResolveAction.RESUME])
+    def test_it_is_the_rows_record_disposition(self, tmp_path, action: ResolveAction) -> None:
+        ctx = _resolve_input(tmp_path, action=action)
+        assert ctx.record_disposition is ACTION_EFFECTS[(action, ANY, ANY)].record_disposition
+
+    def test_an_illegal_action_has_none(self, tmp_path) -> None:
+        assert _resolve_input(tmp_path, action='bogus').record_disposition is None
+
+    @pytest.mark.parametrize(('action', 'archives'), [
+        ('resume', True), ('restart', True), ('abandon', True), ('close_only', True),
+        ('park', False), ('bogus', False),
+    ])
+    def test_archives_is_the_rows_answer(self, tmp_path, action: str, archives: bool) -> None:
+        assert _resolve_input(tmp_path, action=action).archives is archives
+
+
+class TestActionPreconditions:
     def test_parking_an_info_record_is_refused(self, tmp_path) -> None:
         info = _rec(severity='info', level=1)
-        refusal = _refused_by(park_on_info, _resolve_input(tmp_path, action='park', rec=info))
+        refusal = _refused_by(action_preconditions, _resolve_input(tmp_path, action='park', rec=info))
         assert refusal.code == 'park_on_info'
+        assert refusal.facts['precondition'] == 'not_info_severity'
+        assert refusal.facts['action'] == 'park'
         assert refusal.facts['escalation_id'] == info.id
         assert refusal.facts['task_id'] == info.task_id
         assert 'deferred' in refusal.facts['hint']
+        assert info.id in refusal.facts['error']
 
-    def test_the_archive_branch_abstains(self, tmp_path) -> None:
+    def test_a_row_without_the_precondition_admits_an_info_record(self, tmp_path) -> None:
         info = _rec(severity='info', level=1)
-        assert park_on_info(_resolve_input(tmp_path, action='close_only', rec=info)) is None
+        assert action_preconditions(_resolve_input(tmp_path, action='close_only', rec=info)) is None
 
     def test_parking_a_blocking_record_is_admitted(self, tmp_path) -> None:
-        assert park_on_info(_resolve_input(tmp_path, action='park', rec=_rec(level=1))) is None
+        assert action_preconditions(_resolve_input(tmp_path, action='park', rec=_rec(level=1))) is None
+
+    def test_legality_is_read_from_the_row_not_the_action_name(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        ctx = _resolve_input(tmp_path, action='park', rec=info)
+        unconditional_park = TaskEffect('blocked', WORKFLOW_PARK, RecordDisposition.KEEP_OPEN_AT_L2)
+        assert action_preconditions(replace(ctx, effect=unconditional_park)) is None
+
+    def test_an_illegal_action_abstains(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        ctx = _resolve_input(tmp_path, action='park', rec=info)
+        assert action_preconditions(replace(ctx, effect=None)) is None
+
+    def test_every_precondition_has_a_check(self) -> None:
+        assert set(PRECONDITION_CHECKS) == set(ActionPrecondition)
+
+    def test_a_check_answers_its_finding_and_the_gate_names_itself(self, tmp_path) -> None:
+        info = _rec(severity='info', level=1)
+        ctx = _resolve_input(tmp_path, action='park', rec=info)
+        unmet = PRECONDITION_CHECKS[ActionPrecondition.NOT_INFO_SEVERITY](ctx)
+        assert unmet is not None
+        assert not isinstance(unmet, Refusal)
+        assert unmet.code == 'park_on_info'
+        assert {'gate', 'precondition', 'action'}.isdisjoint(unmet.facts)
+        refusal = _refused_by(action_preconditions, ctx)
+        assert refusal.response() == {
+            **unmet.facts, 'precondition': 'not_info_severity', 'action': 'park',
+            'code': 'park_on_info', 'gate': 'action_preconditions',
+        }
+
+
+class TestDuplicateOfSurvivor:
+    _SURVIVOR = _rec(id='esc-100-0', status='dismissed')
+
+    def _input(self, tmp_path, action: str, **kw: Any) -> ResolveGateInput:
+        kw.setdefault('duplicate_of', self._SURVIVOR.id)
+        kw.setdefault('survivor', self._SURVIVOR)
+        return _resolve_input(tmp_path, action=action, **kw)
+
+    def _assert_refused(self, ctx: ResolveGateInput) -> Refusal:
+        refusal = _refused_by(duplicate_of_survivor, ctx)
+        assert refusal.code == 'invalid_duplicate_of'
+        assert set(refusal.facts) == {'error', 'escalation_id', 'duplicate_of', 'action'}
+        assert refusal.facts['escalation_id'] == ctx.rec.id
+        assert refusal.facts['duplicate_of'] == ctx.duplicate_of
+        assert refusal.facts['action'] == ctx.action
+        return refusal
+
+    def test_no_duplicate_of_abstains(self, tmp_path) -> None:
+        assert duplicate_of_survivor(_resolve_input(tmp_path, action='resume')) is None
+
+    def test_an_illegal_action_abstains(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'bogus')
+        assert ctx.effect is None
+        assert duplicate_of_survivor(ctx) is None
+
+    @pytest.mark.parametrize('action', ['close_only', 'abandon'])
+    def test_a_dismissing_row_naming_another_record_is_admitted(self, tmp_path, action) -> None:
+        assert duplicate_of_survivor(self._input(tmp_path, action)) is None
+
+    @pytest.mark.parametrize(('action', 'disposition'), [
+        ('resume', 'archive_resolved'),
+        ('restart', 'archive_resolved'),
+        ('park', 'keep_open_at_l2'),
+    ])
+    def test_a_row_that_does_not_dismiss_is_refused(self, tmp_path, action, disposition) -> None:
+        refusal = self._assert_refused(self._input(tmp_path, action))
+        assert disposition in refusal.facts['error']
+
+    def test_naming_the_record_itself_is_refused(self, tmp_path) -> None:
+        rec = _rec()
+        ctx = self._input(tmp_path, 'close_only', rec=rec, duplicate_of=rec.id, survivor=rec)
+        assert rec.id in self._assert_refused(ctx).facts['error']
+
+    def test_a_survivor_in_neither_tier_is_refused(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'close_only', duplicate_of='esc-nowhere-1', survivor=None)
+        assert 'esc-nowhere-1' in self._assert_refused(ctx).facts['error']
+
+    def test_a_path_alias_of_the_survivor_is_refused(self, tmp_path) -> None:
+        ctx = self._input(tmp_path, 'close_only', duplicate_of=f'./{self._SURVIVOR.id}')
+        error = self._assert_refused(ctx).facts['error']
+        assert repr(self._SURVIVOR.id) in error
+
+    def test_a_path_alias_of_the_record_itself_is_refused(self, tmp_path) -> None:
+        rec = _rec()
+        ctx = self._input(tmp_path, 'close_only', rec=rec, duplicate_of=f'./{rec.id}', survivor=rec)
+        assert 'itself' in self._assert_refused(ctx).facts['error']
+
+    def test_a_non_dismissing_row_names_the_dismissing_actions(self, tmp_path) -> None:
+        error = self._assert_refused(self._input(tmp_path, 'resume')).facts['error']
+        assert 'dismiss=' not in error
+        assert 'abandon or close_only' in error
 
 
 class TestDeclaredPin:
@@ -394,7 +592,7 @@ class TestResolveTable:
     def test_the_documented_precedence(self) -> None:
         assert (
             capability_ceiling, identity_policy, table_b, sentinel_subject,
-            park_on_info, declared_pin, automated_seat_close,
+            action_preconditions, duplicate_of_survivor, declared_pin, automated_seat_close,
         ) == RESOLVE_GATES
 
     def test_the_input_is_frozen(self, tmp_path) -> None:
@@ -431,15 +629,24 @@ def _promote_input(**kw: Any) -> PromoteGateInput:
 
 
 class TestPromoteIdentity:
-    def test_a_header_less_caller_is_admitted(self) -> None:
-        assert promote_identity(PromoteCaller(identity=None, task_id='500')) is None
+    @pytest.mark.parametrize('channel', [CallerChannel.UNIDENTIFIED, CallerChannel.IN_PROCESS])
+    def test_a_header_less_caller_is_admitted(self, channel: CallerChannel) -> None:
+        """Admitted and warned (S2 ε) until ο refuses an unidentified promote."""
+        assert promote_identity(_promote_caller(channel=channel)) is None
 
     @pytest.mark.parametrize('identity', sorted(PROMOTE_ALLOWED))
     def test_every_allowed_identity_is_admitted(self, identity) -> None:
-        assert promote_identity(PromoteCaller(identity=identity, task_id='500')) is None
+        assert promote_identity(_promote_caller(identity)) is None
+
+    def test_the_watcher_is_admitted_by_identity_whatever_its_ceiling(self) -> None:
+        """Identity first: the auto-watcher's {0,1} ceiling is not asked about level 2."""
+        assert promote_identity(_promote_caller(WATCHER_AUTO_IDENTITY, frozenset({0, 1}))) is None
+
+    def test_a_human_identity_with_no_levels_is_admitted(self) -> None:
+        assert promote_identity(_promote_caller('interactive')) is None
 
     def test_any_other_identity_is_level_forbidden(self) -> None:
-        caller = PromoteCaller(identity='not-a-promote-identity', task_id='500')
+        caller = _promote_caller('not-a-promote-identity')
         refusal = _refused_by(promote_identity, caller)
         assert refusal.response() == {
             'error': "identity 'not-a-promote-identity' is not permitted to mint L2 escalations",
@@ -447,11 +654,26 @@ class TestPromoteIdentity:
             'gate': 'promote_identity',
         }
 
+    def test_levels_without_identity_lacking_level_2_are_level_forbidden(self) -> None:
+        """PRD row 18: a levels header such as '0,1' with no identity may not mint an L2."""
+        refusal = promote_identity(
+            _promote_caller(levels=frozenset({0, 1}), channel=CallerChannel.UNIDENTIFIED),
+        )
+        assert refusal == Refusal(
+            gate='promote_identity', code='level_forbidden',
+            facts={'error': 'connection not permitted to mint level-2 escalations'},
+        )
+
+    def test_levels_without_identity_including_level_2_are_admitted(self) -> None:
+        assert promote_identity(
+            _promote_caller(levels=frozenset({0, 1, 2}), channel=CallerChannel.UNIDENTIFIED),
+        ) is None
+
 
 class TestEvalLaneTask:
     def test_an_eval_fixture_task_id_is_contained(self) -> None:
         refusal = _refused_by(
-            eval_lane_task, PromoteCaller(identity=None, task_id=EVAL_FIXTURE_ID),
+            eval_lane_task, _promote_caller(task_id=EVAL_FIXTURE_ID),
         )
         assert refusal.response() == {
             'error': (
@@ -463,7 +685,7 @@ class TestEvalLaneTask:
         }
 
     def test_a_production_task_id_is_admitted(self) -> None:
-        assert eval_lane_task(PromoteCaller(identity=None, task_id='3096')) is None
+        assert eval_lane_task(_promote_caller(task_id='3096')) is None
 
 
 class TestAlreadyClustered:

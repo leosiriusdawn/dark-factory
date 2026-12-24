@@ -19,6 +19,7 @@ from shared.mcp_missing_arguments import MISSING_ARGUMENT_CODE
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools, verdict_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 
 @pytest.fixture
@@ -45,7 +46,7 @@ async def refusal(server: FastMCP, tool: str, arguments: dict[str, Any]) -> dict
 @pytest.mark.asyncio
 async def test_create_plan_without_analysis_is_refused_structurally(artifacts):
     payload = await refusal(
-        plan_tools.create_server(artifacts),
+        plan_tools.create_server(artifacts, channels=MarkupChannels.production()),
         'create_plan',
         {'task_id': 'test-1', 'title': 'T', 'files': ['x.py']},
     )
@@ -58,7 +59,8 @@ async def test_create_plan_without_analysis_is_refused_structurally(artifacts):
 
 @pytest.mark.asyncio
 async def test_create_plan_without_files_keeps_its_in_body_answer(artifacts):
-    async with Client(plan_tools.create_server(artifacts)) as client:
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
+    async with Client(server) as client:
         result = await client.call_tool(
             'create_plan', {'task_id': 'test-1', 'title': 'T', 'analysis': 'A'}
         )
@@ -96,7 +98,8 @@ ROLE_CALLS: dict[str, tuple[str, dict[str, Any], str]] = {
 async def test_a_missing_argument_is_refused_structurally_on_every_branch(artifacts, role):
     tool, arguments, omitted = ROLE_CALLS[role]
 
-    payload = await refusal(verdict_tools.create_server(artifacts, role), tool, arguments)
+    server = verdict_tools.create_server(artifacts, role, channels=MarkupChannels.production())
+    payload = await refusal(server, tool, arguments)
 
     assert payload['code'] == MISSING_ARGUMENT_CODE
     assert payload['tool'] == tool
@@ -115,7 +118,7 @@ async def test_a_partially_repaired_leak_is_refused_for_what_is_still_missing(ar
     )
 
     payload = await refusal(
-        verdict_tools.create_server(artifacts, REVIEWER),
+        verdict_tools.create_server(artifacts, REVIEWER, channels=MarkupChannels.production()),
         'submit_review_verdict',
         {'reviewer': REVIEWER, 'summary': leaked_summary},
     )

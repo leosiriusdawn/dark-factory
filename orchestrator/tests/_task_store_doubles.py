@@ -13,6 +13,8 @@ from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock
 
+from shared.task_metadata_wire import MetadataMode
+
 
 class TaskStoreDouble:
     """Task records in one dict; every write is logged in ``calls``."""
@@ -51,8 +53,7 @@ class TaskStoreDouble:
         return None if task is None else task['status']
 
     async def update_task(
-        self, task_id: str, metadata: dict[str, Any], *,
-        append: bool = False, metadata_mode: str | None = None,
+        self, task_id: str, metadata: dict[str, Any], *, metadata_mode: MetadataMode,
     ) -> bool:
         """Refuse (return False) a patch carrying any of ``refused_metadata_keys``."""
         self.calls.append(('update_task', task_id, copy.deepcopy(metadata), metadata_mode))

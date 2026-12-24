@@ -40,7 +40,7 @@ def similar_hit(task_id: str | int, title: str, status: str | None, score: float
         'task_id': str(task_id),
         'title': title,
         'description': f'Description of {title}.',
-        'files_to_modify': [],
+        'files': [],
         'priority': 'medium',
         'updated_at': '2026-12-01T10:00:00.000Z',
         'score': score,

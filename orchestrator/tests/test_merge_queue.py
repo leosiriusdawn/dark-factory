@@ -2236,6 +2236,7 @@ class TestSpeculativeMergeWorker:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.known_red_cover = None
             result.test_output = ''
             result.passed = True
             result.summary = ''
@@ -2277,6 +2278,7 @@ class TestSpeculativeMergeWorker:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.known_red_cover = None
             result.test_output = ''
             result.passed = True
             result.summary = ''
@@ -6014,6 +6016,7 @@ class TestMergeVerifyColdTimeout:
         async def spy_verify(*args, **kwargs):
             captured_kwargs.append(kwargs)
             result = AsyncMock()
+            result.known_red_cover = None
             result.test_output = ''
             result.passed = True
             result.summary = ''

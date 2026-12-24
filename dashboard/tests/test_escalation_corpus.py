@@ -20,9 +20,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from escalation.archive import archive_dir_for_date
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.escalation_layout import archive_dir_for_date
 from shared.task_tags import DEFAULT_TAG
 from shared.testing_fake_clock import FakeClock
 

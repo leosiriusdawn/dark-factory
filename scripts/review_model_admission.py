@@ -66,12 +66,8 @@ from escalation_ladder import (
     summarize_steward_dispositions,
 )
 from orchestrator.merge_lane import DROPPED_PLAN_TARGETS_REASON_PREFIX
-from shared.cli_invoke import BUDGET_EXHAUSTED_SUBTYPE
+from shared.cli_result import CliSubtype
 from shared.route_rejection import RejectionReason
-
-# The CLI's result subtype for a run killed at its turn cap; the budget one is
-# imported from shared.cli_invoke.
-TURN_CAP_SUBTYPE = 'error_max_turns'
 
 MERGE_DONE_STATE = 'done'
 MERGE_CONFLICT_STATE = 'conflict'
@@ -140,8 +136,8 @@ def summarize_outcomes(records: Sequence[InvocationRecord]) -> OutcomeSummary:
     return OutcomeSummary(
         runs=len(records),
         succeeded=sum(1 for r in records if r.succeeded is True),
-        turn_cap_kills=sum(1 for r in records if r.subtype == TURN_CAP_SUBTYPE),
-        budget_kills=sum(1 for r in records if r.subtype == BUDGET_EXHAUSTED_SUBTYPE),
+        turn_cap_kills=sum(1 for r in records if r.subtype == CliSubtype.ERROR_MAX_TURNS),
+        budget_kills=sum(1 for r in records if r.subtype == CliSubtype.ERROR_MAX_BUDGET_USD),
         timed_out=sum(1 for r in records if r.timed_out is True),
         no_end_event=sum(1 for r in records if r.succeeded is None and r.subtype is None),
         over_flat_ceiling=sum(1 for r in records if r.at_or_over_flat_role_ceiling is True),

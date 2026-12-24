@@ -20,6 +20,11 @@ class Mode(StrEnum):
     LOG = 'log'
 
 
+def is_scheduling(configured: object) -> bool:
+    """Whether a configured mode asks for the schedule; anything that is no ``Mode`` (a config double) reads as off."""
+    return isinstance(configured, Mode) and configured is not Mode.OFF
+
+
 class FileClass(StrEnum):
     CHANGED = 'changed'
     GATE_ONLY = 'gate_only'

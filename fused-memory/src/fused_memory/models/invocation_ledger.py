@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from fused_memory.models.reconciliation import StageId
 
 if TYPE_CHECKING:
-    from shared.cli_invoke import AgentResult
+    from shared.cli_result import AgentResult
     from shared.cost_store import CostStore
 
 INVOCATIONS_LEDGER_FILENAME = 'curator_events.db'

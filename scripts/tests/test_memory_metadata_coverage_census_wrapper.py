@@ -1550,9 +1550,10 @@ def _wrapper_copy_without_a_venv(tmp_path, *beside):
     return scripts / WRAPPER.name
 
 
-def _run_copied_wrapper(tmp_path, wrapper, python3_body):
+def _run_copied_wrapper(tmp_path, wrapper, python3_body, *, cwd=None):
     """*wrapper* on a real clean $REPO, with a `python3` running
-    *python3_body* first on PATH."""
+    *python3_body* first on PATH. The wrapper runs in *cwd* (default: the
+    test's tmp dir), never in pytest's own cwd."""
     repo = _git_repo_harness(tmp_path)
     env, state_path = _wrapper_harness(tmp_path, census_writes=_REGENERATED)
     env['REPO'] = str(repo)
@@ -1560,7 +1561,7 @@ def _run_copied_wrapper(tmp_path, wrapper, python3_body):
     python3.write_text(f'#!{BASH}\n{python3_body}\n')
     python3.chmod(0o755)
     result = subprocess.run([BASH, str(wrapper)], env=env, capture_output=True, text=True,
-                            timeout=120)
+                            timeout=120, cwd=cwd or tmp_path)
     return result, json.loads(state_path.read_text()), repo
 
 
@@ -1589,4 +1590,20 @@ def test_a_landing_step_that_cannot_import_its_transport_says_so(tmp_path):
     assert 'census=skipped ' in line, _diag(result)
     assert 'commit=1 commit-step=failed:transport_not_importable)' in line, _diag(result)
     assert [c['who'] for c in calls] == ['STAMP'], calls
+    _assert_left_nothing_behind(tmp_path, repo)
+
+
+def test_a_landing_step_run_from_a_dir_holding_its_transport_still_cannot_import_it(tmp_path):
+    """The landing imports only from its own scripts dir and installed
+    packages, never from the directory the wrapper was started in."""
+    wrapper = _wrapper_copy_without_a_venv(tmp_path, '_config_reload_gate.py')
+
+    result, calls, repo = _run_copied_wrapper(tmp_path, wrapper, f'exec {sys.executable} "$@"',
+                                              cwd=TEMPLATES_DIR)
+
+    assert result.returncode == 0, _diag(result)
+    line = _done_line(result.stdout)
+    assert 'commit=1 commit-step=failed:transport_not_importable)' in line, _diag(result)
+    assert "No module named '_checkout'" in result.stderr, _diag(result)
+    assert [c['who'] for c in calls] == ['STAMP'], _diag(result)
     _assert_left_nothing_behind(tmp_path, repo)

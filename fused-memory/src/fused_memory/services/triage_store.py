@@ -31,6 +31,7 @@ from typing import NamedTuple
 import aiosqlite
 from shared.async_sqlite_base import (
     AtomicConnection,
+    CheckpointResult,
     apply_full_durability_pragmas,
     connect_daemon,
 )
@@ -274,6 +275,11 @@ class UnavailableReason(StrEnum):
     BUSY = 'busy'
     TIMEOUT = 'timeout'
     STORAGE = 'storage'
+
+    @property
+    def transient(self) -> bool:
+        """May answer on a retry, because another writer holds the lock or the op deadline ran out."""
+        return self in (UnavailableReason.BUSY, UnavailableReason.TIMEOUT)
 
 
 class TriageStoreUnavailable(RuntimeError):
@@ -894,6 +900,9 @@ class TriageStore:
             access, self._access = self._access, None
             if access is not None:
                 await access.close()
+
+    async def checkpoint(self) -> CheckpointResult:
+        return await AtomicConnection.checkpoint_or_unavailable(self._access)
 
     async def current_epoch(self) -> EpochState | None:
         """The latest epoch, live or stopped; None before the first arm."""

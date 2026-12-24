@@ -47,8 +47,9 @@ from pathlib import Path
 
 import pytest
 from df_pytest_isolation import fleet_dir_redirect_violation_reason
+from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
-from orchestrator.fleet_heartbeat import DEFAULT_FLEET_DIR, resolve_fleet_dir
+from orchestrator.fleet_heartbeat import resolve_fleet_dir
 
 # NOT `from df_pytest_isolation import _df_...`. Importing a FIXTURE into a test
 # module binds it as a module-scoped fixture that SHADOWS the conftest's — which
@@ -80,9 +81,10 @@ def test_the_production_resolver_lands_in_tmp_space_for_this_run(
     """
     resolved = resolve_fleet_dir()
     basetemp = tmp_path_factory.getbasetemp().resolve()
+    live_fleet_dir = resolve(HEARTBEAT_DIR, {})
 
-    assert resolved.resolve() != DEFAULT_FLEET_DIR.resolve(), (
-        f'resolve_fleet_dir() returned the DEFAULT fleet dir {DEFAULT_FLEET_DIR}. '
+    assert resolved.resolve() != live_fleet_dir.resolve(), (
+        f'resolve_fleet_dir() returned the DEFAULT fleet dir {live_fleet_dir}. '
         'That is a MACHINE-GLOBAL, CROSS-PROJECT rendezvous directory holding '
         "seven projects' live orchestrator heartbeats, and ~20 modules in this "
         'suite drive harness.run() for real — each one writing into it. '

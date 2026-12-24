@@ -11,6 +11,7 @@ import pytest
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.plan_tools import (
     STEP_TYPES,
     _add_plan_step,
@@ -75,7 +76,8 @@ def test_replace_plan_step_refuses_an_unknown_type_and_keeps_the_step(artifacts)
 
 @pytest.mark.asyncio
 async def test_the_registered_tool_refuses_an_unknown_type(artifacts):
-    tool = await plan_tools.create_server(artifacts).get_tool('add_plan_step')
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
+    tool = await server.get_tool('add_plan_step')
     assert tool is not None
 
     result = await tool.run({'step_id': 'step-1', 'step_type': 'red', 'description': 'X'})

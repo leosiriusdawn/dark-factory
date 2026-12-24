@@ -142,7 +142,7 @@ class TestCollectOpenItems:
         _write_escalation(
             queue, id='esc-3105-3', level=2, severity='critical', summary='pin me',
             options=['A: close', 'B: hold'], members=['esc-3105-1', 'esc-3105-2'],
-            root_cause='veto-pin-do-not-close:3105', pin_declared_by=['leo'],
+            root_cause='design-concern:3105:mu-gate', pin_declared_by=['leo'],
             triage_note='verified 2026-09-25', timestamp='2026-09-16T12:00:00+00:00',
         )
 
@@ -155,7 +155,7 @@ class TestCollectOpenItems:
         assert item.text == 'pin me'
         assert item.options == ('A: close', 'B: hold')
         assert item.members == ('esc-3105-1', 'esc-3105-2')
-        assert item.root_cause == 'veto-pin-do-not-close:3105'
+        assert item.root_cause == 'design-concern:3105:mu-gate'
         assert item.pin_declared_by == ('leo',)
         assert item.triage_note == 'verified 2026-09-25'
         assert item.filed_at == '2026-09-16T12:00:00+00:00'

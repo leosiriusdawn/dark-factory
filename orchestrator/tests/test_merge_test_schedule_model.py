@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 from _merge_test_schedule_fit import FULL_RUN_SECONDS, START_HAZARDS, model_fit
@@ -24,6 +25,7 @@ from orchestrator.merge_test_schedule.model import (
     StartHazards,
     file_class,
     fit_model,
+    is_scheduling,
     joins,
     value,
 )
@@ -57,6 +59,18 @@ class TestVocabulary:
             'changed', 'helper_changed', 'gate_only', 'full_breadth', 'must_run',
             'no_coverage', 'value', 'bound', 'rotation',
         }
+
+
+class TestIsScheduling:
+    def test_log_schedules(self):
+        assert is_scheduling(Mode.LOG) is True
+
+    def test_off_does_not_schedule(self):
+        assert is_scheduling(Mode.OFF) is False
+
+    @pytest.mark.parametrize('configured', [None, 'log', MagicMock()], ids=['none', 'plain-string', 'config-double'])
+    def test_anything_that_is_no_mode_does_not_schedule(self, configured):
+        assert is_scheduling(configured) is False
 
 
 class TestFileClass:

@@ -17,7 +17,7 @@ import os
 import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from shared.backends import AGENT_CLI_BACKENDS, Backend
 from shared.claude_md_system_prompt import claude_md_dispatch
@@ -61,6 +61,7 @@ from orchestrator.agents.codex_login import (
     codex_child_credentials,
     codex_home,
 )
+from orchestrator.agents.codex_sandbox_env import codex_read_only_cell, codex_sandbox_env
 from orchestrator.agents.mimo_backend import (
     SESSION_READ_TIMEOUT_SECS,
     MimoEndpoint,
@@ -84,6 +85,9 @@ from orchestrator.agents.zcode_backend import (
 
 # MCP startup-timeout injection (bounded drop-on-fail for all projects)
 from orchestrator.mcp_connect_limit import apply_mcp_startup_env
+
+if TYPE_CHECKING:
+    from shared.sandbox.backends import ResolvedBackend
 
 logger = logging.getLogger(__name__)
 
@@ -355,14 +359,23 @@ def _sandbox_wrap(
     sandbox_extras: list[str] | None,
     *,
     canon_root: str,
+    backend: ResolvedBackend | None = None,
 ) -> ArgvWrapper | None:
-    """The argv wrap a requested sandbox applies, or None when none is requested."""
+    """The argv wrap a requested sandbox applies, or None when none is requested.
+
+    A *backend* the caller already resolved is applied as given (see
+    ``sandbox_dispatch.wrap_command``); None resolves it at wrap time.
+    """
     if sandbox_modules is None:
         return None
     from orchestrator.agents.sandbox_dispatch import wrap_command
 
     def wrap(cmd: list[str]) -> list[str]:
-        return wrap_command(cmd, cwd, sandbox_modules, writable_extras=sandbox_extras, canon_root=canon_root)
+        if backend is None:
+            return wrap_command(cmd, cwd, sandbox_modules, writable_extras=sandbox_extras, canon_root=canon_root)
+        return wrap_command(
+            cmd, cwd, sandbox_modules, writable_extras=sandbox_extras, canon_root=canon_root, backend=backend,
+        )
     return wrap
 
 
@@ -381,9 +394,10 @@ def _sandbox_spawn(
     sandbox_extras: list[str] | None,
     *,
     canon_root: str,
+    backend: ResolvedBackend | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """The argv and env every backend spawns: a requested sandbox wraps *cmd* and turns rerere off."""
-    wrap = _sandbox_wrap(cwd, sandbox_modules, sandbox_extras, canon_root=canon_root)
+    wrap = _sandbox_wrap(cwd, sandbox_modules, sandbox_extras, canon_root=canon_root, backend=backend)
     return (wrap(cmd) if wrap is not None else cmd), _sandbox_env(env, sandbox_modules)
 
 
@@ -581,22 +595,45 @@ async def _invoke_claude_with_sandbox(
 _CODEX_WRITE_TOOLS = frozenset({'Edit', 'Write'})
 
 
-def _codex_sandbox_mode(
+def _codex_cannot_write(
     allowed_tools: list[str] | None,
     disallowed_tools: list[str] | None,
-) -> str | None:
-    """`codex exec` offers no per-tool lever, only its sandbox axis, so a role's tool lists collapse onto it.
-
-    A role that cannot write runs 'read-only'; every other caller keeps the existing bypass (None).
-    """
+) -> bool:
+    """Whether a role's tool lists deny it every write: Edit/Write or '*' denied, or an allowlist naming neither."""
     allowed = set(allowed_tools or ())
     disallowed = set(disallowed_tools or ())
-    cannot_write = (
+    return (
         '*' in disallowed
         or bool(_CODEX_WRITE_TOOLS & disallowed)
         or (bool(allowed) and not _CODEX_WRITE_TOOLS & allowed)
     )
-    return 'read-only' if cannot_write else None
+
+
+class _CodexConfinement(NamedTuple):
+    sandbox_mode: str | None
+    """The ``-s`` value codex runs, or None for its bypass flag."""
+    read_only_cell: bool
+    """Whether the outer cell must make the child read-only."""
+
+
+def _codex_confinement(
+    allowed_tools: list[str] | None,
+    disallowed_tools: list[str] | None,
+    *,
+    outer_sandbox: ResolvedBackend,
+) -> _CodexConfinement:
+    """`codex exec` offers no per-tool lever, only its sandbox axis, so a role's tool lists collapse onto it.
+
+    Under an outer sandbox every role runs codex's bypass, because codex's own
+    sandbox cannot nest there, and a role that cannot write gets a read-only
+    cell instead (``plans/os-sandbox-codex-home-writer-audit.md`` §Read-only
+    roles in a cell). Unwrapped, such a role runs 'read-only' and every other
+    one the bypass. Both the argv and the cell read this one decision.
+    """
+    cannot_write = _codex_cannot_write(allowed_tools, disallowed_tools)
+    if outer_sandbox != 'none':
+        return _CodexConfinement(sandbox_mode=None, read_only_cell=cannot_write)
+    return _CodexConfinement(sandbox_mode='read-only' if cannot_write else None, read_only_cell=False)
 
 
 _CODEX_HONOURED_TOOLS = _CODEX_WRITE_TOOLS | {'Read', 'Glob', 'Grep'}
@@ -629,9 +666,9 @@ def _codex_mcp_override_args(mcp_config: dict | None) -> list[str]:
     codex reads each server's ``command`` (the executable alone), an ``args``
     list and an optional ``env`` inline table, all JSON-encoded, which is valid
     TOML for strings, string arrays and quoted inline-table keys. Each server's
-    tools are pre-approved: ``-s read-only`` runs with approval policy
-    ``never``, which fails every unapproved MCP call, and the bypass flag
-    ignores the setting.
+    tools are pre-approved: an unwrapped read-only child (``-s read-only``)
+    runs with approval policy ``never``, which fails every unapproved MCP
+    call, and the bypass flag ignores the setting.
     """
     overrides: list[str] = []
     for name, cfg in (mcp_config or {}).get('mcpServers', {}).items():
@@ -655,11 +692,13 @@ def codex_exec_argv(
     mcp_config: dict | None = None,
     allowed_tools: list[str] | None = None,
     disallowed_tools: list[str] | None = None,
+    outer_sandbox: ResolvedBackend = 'none',
 ) -> list[str]:
     """The ``codex exec`` argv for one invocation, before any sandbox wrap; it ends in ``-``, so the prompt goes on stdin.
 
-    The tool lists only pick the confinement (see ``_codex_sandbox_mode``), and
-    every spec that axis cannot honour is logged as dropped. MCP servers ride
+    The tool lists and *outer_sandbox*, the backend that will wrap this argv,
+    pick the confinement (see ``_codex_confinement``), and every spec that
+    axis cannot honour is logged as dropped. MCP servers ride
     as ``-c`` overrides (see ``_codex_mcp_override_args``), which raises
     ValueError for a server name codex cannot carry.
     """
@@ -670,7 +709,7 @@ def codex_exec_argv(
             'sandbox axis (no per-tool allowlist): %s',
             ', '.join(dropped_specs),
         )
-    sandbox_mode = _codex_sandbox_mode(allowed_tools, disallowed_tools)
+    sandbox_mode = _codex_confinement(allowed_tools, disallowed_tools, outer_sandbox=outer_sandbox).sandbox_mode
     confinement = (
         ['-s', sandbox_mode] if sandbox_mode
         else ['--dangerously-bypass-approvals-and-sandbox']
@@ -705,8 +744,12 @@ async def _invoke_codex(
 ) -> AgentResult:
     """Invoke OpenAI Codex CLI.
 
-    The sandbox-bypass flag survives only for roles that legitimately write;
-    a role that cannot runs ``-s read-only`` (see ``codex_exec_argv``).
+    The backend is resolved once, and both the confinement and the wrap read
+    that one value. Under an OS sandbox every role runs codex's bypass, and a
+    role that cannot write gets a cell with no tree grant
+    (``codex_sandbox_env.py::codex_read_only_cell``); with no wrap, such a
+    role runs ``-s read-only``. Rationale:
+    ``plans/os-sandbox-codex-home-writer-audit.md`` §Read-only roles in a cell.
 
     No instruction file (AGENTS.md) is ever written into the worktree —
     system_prompt and prompt are folded together and delivered entirely via
@@ -719,7 +762,10 @@ async def _invoke_codex(
     (git_ops.py:5320) — can ever pick it up. MCP servers likewise arrive as
     ``-c`` overrides (see ``codex_exec_argv``), so nothing at all is
     written into *cwd*. CODEX_HOME is deliberately left alone: a temp home
-    silently drops the ChatGPT login for OPENAI_API_KEY.
+    silently drops the ChatGPT login for OPENAI_API_KEY. A sandboxed run
+    relocates only codex's sqlite state and temp files, into the worktree's
+    ``.task`` dir, because those DBs live in the codex-home root that no
+    enumerated grant can cover (``plans/os-sandbox-codex-home-writer-audit.md``).
 
     *codex_auth* picks the credential variables the child keeps
     (``agents/codex_login.py``). Under ``CHATGPT_LOGIN`` the child keeps none,
@@ -755,16 +801,27 @@ async def _invoke_codex(
             subtype=CliSubtype.ERROR_CHATGPT_LOGIN_ABSENT,
             timed_out=False,
         )
+    outer: ResolvedBackend = 'none'
+    if sandbox_modules is not None:
+        from orchestrator.agents.sandbox_dispatch import resolve_active_backend
+        outer = resolve_active_backend()
     cmd = codex_exec_argv(
         model, effort=effort, mcp_config=mcp_config,
-        allowed_tools=allowed_tools, disallowed_tools=disallowed_tools,
+        allowed_tools=allowed_tools, disallowed_tools=disallowed_tools, outer_sandbox=outer,
     )
     codex_input = f'{system_prompt}\n\n{prompt}'.encode()
 
+    cell_modules: list[str] | None
+    if _codex_confinement(allowed_tools, disallowed_tools, outer_sandbox=outer).read_only_cell:
+        cell_modules, cell_extras = codex_read_only_cell(sandbox_extras, cwd)
+    else:
+        cell_modules, cell_extras = sandbox_modules, sandbox_extras
     cmd, env = _sandbox_spawn(
         cmd, agent_subprocess_env(os.environ, credentials=codex_child_credentials(codex_auth)),
-        cwd, sandbox_modules, sandbox_extras, canon_root=canon_root,
+        cwd, cell_modules, cell_extras, canon_root=canon_root, backend=outer,
     )
+    if sandbox_modules is not None:
+        env.update(codex_sandbox_env(cwd))
 
     result = await runner(
         cmd, cwd, env, backend='codex', model=model, timeout_seconds=timeout_seconds,

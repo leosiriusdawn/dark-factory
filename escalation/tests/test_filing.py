@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from shared.escalation_layout import archive_dir_for_date
 from shared.testing_own_time import exited_unreaped, wait_on_own_time
 
-from escalation.archive import archive_dir_for_date
 from escalation.categories import EscalationCategory, UnregisteredEscalationCategory
 from escalation.dedupe import DedupeConfig
 from escalation.filing import (
@@ -56,6 +56,7 @@ from escalation.filing import (
 from escalation.models import (
     EVAL_LANE_CONTAINMENT_RESOLVER,
     PRE_SUBMIT_CHECK_RESOLVER,
+    CallerChannel,
     Escalation,
     FilingSite,
     Sentinel,
@@ -484,6 +485,9 @@ _FULL_DRAFT: dict[str, Any] = {
     # declaration is what reaches the record.
     'original_severity': 'critical',
     'hypothesis': 'a guess',
+    # Non-default channels (S2 ε, C6), so both are proven to reach the record.
+    'filed_via': 'unidentified',
+    'resolved_via': 'identified',
 }
 
 _REQUIRED_ONLY: dict[str, Any] = {
@@ -549,6 +553,12 @@ class TestFilerWriteCore:
             if name in ('subject', 'id_namespace'):
                 continue
             assert name in escalation_fields, name
+            if name == 'filed_via':
+                # The one explicit exemption: the draft's default (C6, an
+                # in-process filer) deliberately differs from a directly
+                # constructed record's None.
+                assert record.filed_via is CallerChannel.IN_PROCESS
+                continue
             assert getattr(record, name) == getattr(default, name), name
 
     def test_file_blocking_on_a_loop_thread_is_refused(self, tmp_path):

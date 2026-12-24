@@ -60,9 +60,9 @@ from escalation.authority import (
     ClassSwitch,
     IllegalClassTransition,
     audit_escape_target,
-    coordinator_denied,
 )
 from escalation.models import IDENTITY_HEADER, Escalation
+from escalation.policy_gate import coordinator_must_wait, read_class_states
 from shared.mcp_session import McpCallError, SyncMcpSession
 from shared.session.decisions import (
     AuditVerdict,
@@ -487,7 +487,7 @@ def _preflight_one(target: _Target, sessions: _Sessions, now: datetime) -> _Clea
     if not target.still_open:
         return Refusal(RefusalCode.NOT_OPEN, {'status': status})
     esc = Escalation.from_dict(record)
-    if coordinator_denied(esc, now):
+    if coordinator_must_wait(esc, read_class_states(Path(port.queue_dir)), now=now):
         return Refusal(RefusalCode.CLAIMED_BY_EXECUTOR, {'policy_class': esc.policy_class, 'claimed_at': esc.claimed_at})
     return _Cleared(port, target.escalation_id, MappingProxyType(record))
 

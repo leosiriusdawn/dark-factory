@@ -385,7 +385,7 @@ class TestGlossing:
 class TestStandingFooter:
     def test_machine_probeable_releases_show_the_measured_state(self):
         hold = Standing('hold', 'Leo', TaskStatusIs('4811', ('done',)), 'Leo HOLD 2026-08-27')
-        pin = Standing('pin', 'esc-3105-5', EscalationClosed('esc-4001-1'), 'veto-pin-do-not-close:3105')
+        pin = Standing('pin', 'esc-3105-5', EscalationClosed('esc-4001-1'), "pin_declared_by=['esc-3105-3']")
 
         text = _render([], [
             _standing(7, hold, mod.ReleaseProbe('in-progress', False, MEASURED)),

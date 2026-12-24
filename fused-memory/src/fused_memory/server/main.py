@@ -106,6 +106,8 @@ from fused_memory.server.tools import (  # noqa: E402
 from fused_memory.server.topic_cluster_store import (  # noqa: E402  # debt: task 10130
     TopicClusterStore,
 )
+from fused_memory.server.triage_controller import open_or_baseline  # noqa: E402  # debt: task 10130
+from fused_memory.server.triage_writer import build_triage_writer  # noqa: E402  # debt: task 10130
 from fused_memory.server.unknown_argument_guard import (  # noqa: E402  # debt: task 10130
     install_unknown_argument_guard,
 )
@@ -122,6 +124,7 @@ if TYPE_CHECKING:
     from fused_memory.reconciliation.harness import ReconciliationHarness
     from fused_memory.reconciliation.sqlite_watchdog import SqliteWatchdog
     from fused_memory.server.embedded_uvicorn import EmbeddedUvicornServer
+    from fused_memory.server.triage_controller import TriageController
 
 # Logging
 LOG_FORMAT = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
@@ -675,6 +678,10 @@ async def run_server():
     # pending intents ⇒ no-op — so it is safe to run on every startup; a
     # partial dual write is thus never left SILENT.
     await recover_mem0_intents_at_startup(memory_service)
+    triage_controller = await start_triage_controller(
+        config, memory_service=memory_service, journal=write_journal,
+        operator_root=config.triage_rollout.operator_project_root,
+    )
 
     # Must follow mem0 intent recovery, so no still-pending intent is pruned.
     _pruned = await prune_every_table_at_startup(write_journal, config.write_journal)
@@ -1045,6 +1052,10 @@ async def run_server():
         add_memory_replay=AddMemoryReplay.from_config(
             config.write_journal, config.server, journal=write_journal,
         ),
+        triage_observer=triage_controller.observer if triage_controller else None,
+        triage_writer=build_triage_writer(
+            triage_controller, memory_service, config.triage_rollout,
+        ) if triage_controller else None,
     )
 
     # The ToolManager.call_tool wrappers, in the ONE order that works. The
@@ -1129,6 +1140,7 @@ async def run_server():
         # run_server(), so it's always bound here — no locals() guard needed.
         recon_ledger=recon_ledger,
         invocations_store=invocations_store,
+        triage_targets=triage_controller.checkpoint_targets() if triage_controller else (),
     )
     if _checkpoint_targets:
         from fused_memory.services.journal_growth_alarm import JournalGrowthAlarm
@@ -1187,6 +1199,8 @@ async def run_server():
     )
 
     await memory_service.start()
+    if triage_controller is not None:
+        triage_controller.start()
     mem0_retry_task = start_mem0_retry_loop(memory_service)
 
     from fused_memory.services.falkor_server_alarm import start_falkor_server_alarm
@@ -1380,6 +1394,10 @@ async def run_server():
             await loop_lag_task
         with contextlib.suppress(BaseException):
             await width_sweep.aclose()
+        if triage_controller is not None:
+            # Bounded by ACLOSE_BUDGET_SECONDS, which the shutdown budget counts.
+            with contextlib.suppress(BaseException):
+                await triage_controller.aclose()
         await _shutdown_with_watchdog(
             memory_service=memory_service,
             task_interceptor=task_interceptor,
@@ -1392,6 +1410,23 @@ async def run_server():
             curator_usage_gate=curator_usage_gate,
             recon_ledger=recon_ledger,
         )
+
+
+async def start_triage_controller(
+    config: FusedMemoryConfig, *, memory_service: Any, journal: WriteJournal, operator_root: str | Path | None,
+) -> TriageController | None:
+    """The write-triage rollout controller over the resolved data dir, or None under the default config or a failed open.
+
+    ``server/triage_controller.py::open_or_baseline`` builds it with the
+    production candidate call and inputs; nothing is created unless
+    ``triage_rollout.enabled``. A failed open degrades to baseline: it is
+    logged, escalated once to *operator_root*, and answered with None, so the
+    server keeps serving.
+    """
+    return await open_or_baseline(
+        config, data_dir=resolve_data_dir(config), memory_service=memory_service, journal=journal,
+        operator_root=operator_root,
+    )
 
 
 async def _build_task_backend(config: FusedMemoryConfig) -> SqliteTaskBackend:

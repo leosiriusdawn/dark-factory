@@ -43,7 +43,7 @@ from __future__ import annotations
 from collections.abc import Set as AbstractSet
 from enum import StrEnum
 
-from escalation.authority import COORDINATOR_IDENTITY
+from escalation.authority import HUMAN_IDENTITIES
 from escalation.models import (
     HARNESS_SENTINEL_ROLE_PREFIXES,
     OPEN_STATUSES,
@@ -58,11 +58,9 @@ from escalation.models import (
 # Contract Seam 1). Exact-membership frozensets for the tiers whose
 # resolved_by values are fixed literals; 'steward' is matched by its
 # prefix/suffix instead since it is parameterised by task id.
-# The coordinator is a human sitting, so its closes count in the human tier
-# (plans/decision-stream-prd.md §3 decision 3).
-_HUMAN_RESOLVERS: frozenset[str] = frozenset({
-    'interactive', 'escalation-watcher', COORDINATOR_IDENTITY,
-})
+# The human tier is escalation/src/escalation/authority.py::HUMAN_IDENTITIES,
+# the one human set (S2 PRD D11), which includes the coordinator (a human
+# sitting, plans/decision-stream-prd.md §3 decision 3).
 _AUTO_WATCHER_RESOLVERS: frozenset[str] = frozenset(
     {'escalation-watcher-auto', WATCHER_AUTO_IDENTITY}
 )
@@ -100,7 +98,7 @@ def classify_resolver_tier(resolved_by: str | None) -> SeatTier:
     """
     if resolved_by is None:
         return SeatTier.UNKNOWN
-    if resolved_by in _HUMAN_RESOLVERS:
+    if resolved_by in HUMAN_IDENTITIES:
         return SeatTier.HUMAN
     if resolved_by in _AUTO_WATCHER_RESOLVERS:
         return SeatTier.AUTO_WATCHER

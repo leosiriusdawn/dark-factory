@@ -131,6 +131,11 @@
           "budget_bytes": 940000,
           "task": "10758",
           "reason": "Measured 2026-12-20 08:39Z against the live dashboard (127.0.0.1:8080), which still serves main's shape: m_live = 743,644 bytes with window=all, 13 projects of which 12 have a live get_merge_queue probe configured. Task 10758 adds one verifying_now Datum per project (PRD plans/merge-chain-visibility-prd.md §8.3): the committed fixture shared/tests/fixtures/merge_queue_snapshot_chain.json (one verify with a one-link chain) projects to 542 bytes served, key included, so b = 542 x 12 = 6,504 and m = 750,148. Budget = round_up_2sf(max(1.25*m, m + 16384)) = 940,000. The payload fleet (dashboard/tests/_payload_fleet.py), now serving every probed project's queue busy (a verify on each of 3 hosts and one reserved chain), measures 636,960 bytes, each busy project's verifying_now 956-961 bytes; the budget is inside the sweep's slack rule against it."
+        },
+        {
+          "budget_bytes": 1200000,
+          "task": "8547",
+          "reason": "Measured 2026-12-23 against the live dashboard (127.0.0.1:8080), which still serves main's shape: m_live = 804,277 bytes with window=all, 14 projects. Task 8547 adds one verifies Datum per project (the Recent verifies list: the newest 20 merge_verify, merge_verify_cancelled and verdict_voided rows each, with window totals). Read all-time from every configured root's runs.db through merge_verify_activity_in_window(per_type=RECENT_VERIFY_ROWS_CAP) and projected by merge_verifies.verifies_wire, served key included: dark-factory 12,558, reify 12,471, solar-challenge-platform 12,211, solar-challenge 6,841, scoping-intake 6,528, stream-touch 5,625, autopilot-video 5,573, workshop-rig 5,512, pump-web-ui 5,490, know-live 4,809, simple-algo 211 (autotrade, mission-control and market-predictor have no runs.db), so b = 77,829 and m = 882,106. Budget = round_up_2sf(max(1.25*m, m + 16384)) = round_up_2sf(1,102,633) = 1,200,000. The bytes are bounded per project by the per-type cap: about 12.5 KB where all three lists are full, as on dark-factory and reify. The payload fleet (dashboard/tests/_payload_fleet.py), now seeding 25 rows of each verify-side type per root with merges, measures 766,311 bytes (123,916 of them the verifies Datums); the budget is inside the sweep's slack rule against it."
         }
       ]
     },

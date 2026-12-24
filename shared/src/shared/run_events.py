@@ -514,6 +514,12 @@ class EventType(StrEnum):
     # in task 7302's ConflictEvidence spelling; counterpart_task_ids is [] because
     # the conflict is against main itself.
     dispatch_base_conflict = 'dispatch_base_conflict'
+    # A merger run skipped because the pre-merger rebase onto main already moved
+    # the branch past the lane's conflict (task 10465).  Sole emit site:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._resolve_and_resubmit,
+    # once per skipped run; skips never chain.  task_id-keyed.  data:
+    #   {branch, pre_rebase_head, rebased_head}
+    merger_skipped_after_rebase = 'merger_skipped_after_rebase'
     # PRD merge-worktree-lifecycle-integrity §4 C4 (task 2930/η): the serial-lane
     # TRIPWIRE — a second concurrent LOCAL merge verify was dispatched while the
     # _MERGE_AHEAD_BOUND-derived per-host in-flight bound is 1.  DETECTION ONLY:
@@ -570,6 +576,22 @@ class EventType(StrEnum):
     # abandoned, data built by merge_lane/scan_lane.py::merge_scan_data ({observation_id,
     # request_ids, outcome, reason, trees, verdict, waited_secs, probe}).
     merge_scan = 'merge_scan'
+    # Task 12435 (plans/rotating-merge-test-schedule-prd.md §6.7, §6.11): one row per (transition,
+    # episode, file) of the known-red book, data built by
+    # orchestrator/src/orchestrator/merge_lane/known_red.py::known_red_event_data ({transition, episode_id,
+    # file, module, test_ids, test_ids_overflow, first_red_sha, last_green_sha, source, reason, by, moved_sha,
+    # fix_task_id, passed_over, collects, replacements, armed_files_24h}); task_id is the fix task, or null.
+    main_known_red = 'main_known_red'
+    # Task 12435 (§6.7): one row per request released past checks that fail on main; produced by the
+    # red path of leaf B3 of the same PRD.
+    merge_main_red_release = 'merge_main_red_release'
+    # Task 12435 (§6.6): one row per root control, written when it ends; data built by
+    # orchestrator/src/orchestrator/merge_lane/root_control.py::control_run_data ({mode, detached, sha,
+    # request_id, checks, checks_overflow, secs, budget_secs, over_budget, problem, failed_twice, armed}),
+    # emitted by merge_lane/known_red_arm.py; task_id is the request's task. A start refused at
+    # known_red_arm.py's control cap writes no row and is counted in the known_red block's
+    # controls.skipped_at_cap.
+    control_run = 'control_run'
     # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
     # difference between today's base rules and the lineage judge, at a closed site (base_choice,
     # launch, detector, death, cascade), plus not_judged and failed findings. Produced by
@@ -640,7 +662,9 @@ class EventType(StrEnum):
     # its phase's threshold (task 3171, orchestrator/src/orchestrator/progress_age.py).
     # One row per L1 filed, keyed on the REAL task_id, phase = the slot's phase.
     # data: {age_secs, threshold_secs, measured_from, slot_started_at,
-    #        last_event_type, last_event_role, last_event_at}
+    #        last_event_type, last_event_role, last_event_at,
+    #        reserve_account, reserve_release_at}; the two reserve keys name the
+    #        allowance-reserve wait the task is still in, None when it is in none.
     workflow_progress_stalled = 'workflow_progress_stalled'
 
     # Warm-lane session resume (task γ, plans/warm-lane-session-resume-prd.md).
@@ -1032,6 +1056,14 @@ class EventType(StrEnum):
     #   task's current text; the Lever-B skip is declined and the architect told.
     #   data: {drift, plan_text_fp, task_text_fp, plan_session_id}
     plan_text_drift = 'plan_text_drift'
+    # Task 7708 — a replan ruling resolved after the plan's confirmation moved plan.json into
+    #   the superseded-plans archive; the architect plans fresh, keeping the branch.
+    #   data: {escalation_id, archived_as, plan_session_id}
+    plan_superseded = 'plan_superseded'
+    # Task 7708 — a confirmed crash-recovered plan was not adopted, because rulings were
+    #   resolved after its confirmation; _plan() takes it instead.
+    #   data: {escalation_ids}
+    recovered_plan_demoted = 'recovered_plan_demoted'
     # Task 4032 — a revalidated plan dropped a done step without a descope record or newly
     #   shared a done commit, and one remedy architect pass did not fix it; the prior plan is
     #   restored and the task takes the no-plan hold.

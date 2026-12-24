@@ -15,8 +15,9 @@ from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
-from escalation import archive
+from escalation.models import IDENTITY_HEADER
 from escalation.queue import EscalationQueue
+from shared import escalation_layout
 from shared.claude_argv import INVOCATION_COST_FLOOR_USD
 from shared.cli_invoke import AgentResult
 from shared.testing_resume_rejection import measured_resume_rejection
@@ -25,6 +26,7 @@ from shared.usage_gate import AccountLease, InvokeSlot
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.steward_digest import EarlierAttempts
 from orchestrator.event_store import EventType
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
 from orchestrator.steward import (
     StewardMetrics,
     TaskSteward,
@@ -2933,7 +2935,7 @@ class TestPatchResolutionMetadataDefect2:
         assert not (queue.queue_dir / 'esc-42-7.json').exists(), (
             'queue root must be empty after resolve() archives the file'
         )
-        archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(archive_files) == 1, 'exactly one archive copy must exist after resolve()'
         archived_data = json.loads(archive_files[0].read_text())
         assert archived_data['resolved_by'] is None, (
@@ -2950,7 +2952,7 @@ class TestPatchResolutionMetadataDefect2:
             'into the queue root (should have updated the archive copy in place)'
         )
         # Post-condition (b): archive still has exactly one copy (no duplication).
-        post_archive_files = list((queue.queue_dir / archive.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
+        post_archive_files = list((queue.queue_dir / escalation_layout.ARCHIVE_SUBDIR).rglob('esc-42-7.json'))
         assert len(post_archive_files) == 1, 'archive must still have exactly one copy'
         # Post-condition (c): archive copy carries the patched fields.
         patched = json.loads(post_archive_files[0].read_text())
@@ -3653,6 +3655,47 @@ async def test_steward_session_forwards_the_configs_codex_auth(make_steward, cod
         )
 
     assert mock_iwcr.call_args.kwargs['codex_auth'] is codex_auth
+
+
+@pytest.mark.asyncio
+async def test_steward_session_env_names_its_escalation_identity(make_steward):
+    """The steward's env carries its own id for the ambient .mcp.json (task 9817, row 26a)."""
+    steward = make_steward()
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    assert mock_iwcr.call_args.kwargs['env_overrides'] == {
+        ESCALATION_IDENTITY_ENV: f'claude-task-{steward.task_id}-steward',
+    }
+
+
+@pytest.mark.asyncio
+async def test_steward_escalation_entry_sends_its_identity(make_steward):
+    """The steward's escalation MCP entry names it (task 9817, row 26)."""
+    steward = make_steward()
+    steward.mcp = McpLifecycle(steward.config)
+    steward.escalation_queue.get.return_value = _make_escalation(
+        status='resolved', resolution='fixed',
+    )
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._handle_escalation(_make_escalation())
+
+    escalation_entry = mock_iwcr.call_args.kwargs['mcp_config']['mcpServers']['escalation']
+    assert escalation_entry['headers'] == {
+        IDENTITY_HEADER: f'claude-task-{steward.task_id}-steward',
+    }
 
 
 

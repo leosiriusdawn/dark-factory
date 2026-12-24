@@ -52,6 +52,9 @@ def fired(queue: EscalationQueue) -> list[ResolutionEvent]:
 
 def _assert_park_on_info_refusal(result: dict[str, Any], rec: Escalation) -> None:
     assert result.get('code') == 'park_on_info', result
+    assert result['gate'] == 'action_preconditions'
+    assert result['precondition'] == 'not_info_severity'
+    assert result['action'] == 'park'
     assert 'error' in result
     assert 'hint' in result
     assert result['escalation_id'] == rec.id

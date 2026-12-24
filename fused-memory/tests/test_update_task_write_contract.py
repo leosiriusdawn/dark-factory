@@ -47,12 +47,10 @@ from fused_memory.backends.task_backend_errors import (
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.deterministic_task_guard import (
     deterministic_task_error,
-    deterministic_task_violations,
+    judge_update_write,
 )
 from fused_memory.middleware.task_interceptor import TaskInterceptor, interceptor_write_succeeded
 from fused_memory.recon_state.event_buffer import EventBuffer
-
-pytestmark = [pytest.mark.whole_tree_guard]
 
 
 @pytest.fixture
@@ -456,12 +454,10 @@ async def test_a_refusal_the_stored_row_already_draws_does_not_lock_it(seam: _Se
 
 def _introduced(stored: dict[str, Any], delta: dict[str, Any], root: str) -> dict[str, Any]:
     """The guard's error for the first violation of the merged result that reads a key of *delta*."""
-    for violation in deterministic_task_violations(
-        {**stored, **delta}.get('task_kind', 'normal'), {**stored, **delta}, root,
-    ):
-        if not violation.reads.isdisjoint(delta):
-            return violation.error
-    raise AssertionError('the delta introduces no violation')
+    refusal = judge_update_write({**stored, **delta}, frozenset(delta), root, stat_script=True).refusal
+    if refusal is None:
+        raise AssertionError('the delta introduces no violation')
+    return refusal
 
 
 # (i) A legacy JSON-bool milestone (esc-4528-2) breaks the first clause the guard checks, so a
@@ -469,9 +465,9 @@ def _introduced(stored: dict[str, Any], delta: dict[str, Any], root: str) -> dic
 _LEGACY_MILESTONE = True
 
 
-async def _seed_legacy(seam: _Seam, stored: dict[str, Any]) -> str:
-    """A row holding *stored* as written before today's rules: seeded without, then set out of band."""
-    task_id = await seam.seed({key: value for key, value in stored.items() if key != 'milestone'})
+async def _seed_legacy(seam: _Seam, stored: dict[str, Any], *, strip: tuple[str, ...] = ('milestone',)) -> str:
+    """A row holding *stored* as written before today's rules: seeded without *strip*, then set out of band."""
+    task_id = await seam.seed({key: value for key, value in stored.items() if key not in strip})
     write_task_out_of_band(seam.root, task_id, metadata=json.dumps(stored))
     assert (await seam.row(task_id))['metadata'] == stored
     return task_id
@@ -527,6 +523,39 @@ async def test_a_delta_leaving_the_legacy_milestone_alone_still_lands(seam: _Sea
     landed = await seam.update(task_id, metadata={'always_escalates': False}, metadata_mode='merge')
     assert write_failure_reason(landed) is None, landed
     assert (await seam.row(task_id))['metadata']['always_escalates'] is False
+
+
+@pytest.mark.asyncio
+async def test_a_milestone_delta_breaking_recheck_secs_is_refused_behind_a_legacy_before_done_key(seam: _Seam):
+    """(j) the recheck clause's milestone half is judged even when before_done carries a legacy key."""
+    _install_script(seam.root)
+    stored = {
+        'task_kind': 'deterministic',
+        'before_done': {**_PREDICATE, 'recheck_secs': 86400, 'legacy_flag': 1},
+        'milestone': _DATED,
+    }
+    task_id = await seam.seed(stored)
+    legacy = deterministic_task_error('deterministic', stored, seam.root)
+    assert legacy is not None and legacy['error_type'] == 'UnsupportedTaskMetadata'
+
+    delta = {'milestone': {'mode': 'delayed', 'after_secs': 60}}
+    expected = deterministic_task_error(
+        'deterministic', {**stored, 'before_done': {**_PREDICATE, 'recheck_secs': 86400}, **delta}, seam.root,
+    )
+    assert expected is not None and "mode='dated'" in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata=delta, metadata_mode='merge')
+
+
+@pytest.mark.asyncio
+async def test_a_recurrence_on_a_row_with_an_invalid_stored_task_kind_is_refused(seam: _Seam):
+    """(j) an invalid stored task_kind does not hide the recurrence carrier clause."""
+    stored = {'task_kind': 'decide-first', 'x_keep': 1}
+    task_id = await _seed_legacy(seam, stored, strip=('task_kind',))
+    delta = {'recurrence': {'key': 'daily', 'interval_secs': 86400}}
+    expected = _introduced(stored, delta, seam.root)
+    assert "requires task_kind='deterministic'" in expected['error']
+    assert "'decide-first'" in expected['error']
+    await _refused_unchanged(seam, task_id, expected, metadata=delta, metadata_mode='merge')
 
 
 @pytest.mark.asyncio

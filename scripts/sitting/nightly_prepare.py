@@ -92,15 +92,13 @@ from orchestrator.agents.sandbox_dispatch import (
     wrap_command,
 )
 from shared.account_reserve import WorkClass, WorkKind
-from shared.cli_invoke import (
-    AgentResult,
-    AllAccountsCappedException,
-    claude_binary_spec,
-    invoke_with_cap_retry,
-)
+from shared.account_state import PoolFrozen
+from shared.claude_argv import claude_binary_spec
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
+from shared.cli_result import AgentResult
 from shared.config_dir import TaskConfigDir
 from shared.git_read_rules import git_read_rules
-from shared.usage_gate import PoolFrozen, UsageGate
+from shared.usage_gate import UsageGate
 from sitting import inventory, preparation
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]

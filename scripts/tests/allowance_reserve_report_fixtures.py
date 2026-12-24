@@ -19,6 +19,7 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.reserve_dispatch_hold import ReserveHold, ReserveHoldTick
 from orchestrator.reserve_slot_wait import SlotWait, SlotWaitOutcome, slot_wait_event_data
 from shared.account_reserve import ReserveEvent, WeeklyReset, WorkClass, WorkClassSource, WorkKind
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.project_layout import runs_db
 from shared.testing_cost_store import WRITE_TIMEOUT_SECS, SignallingCostStore
@@ -186,7 +187,7 @@ def _task(project_id: str, tier: str, task_id: str, role: str) -> WorkClass:
 
 async def _call(gate: UsageGate, work_class: WorkClass, cost_usd: float) -> None:
     async with gate.invoke_slot(work_class=work_class) as slot:
-        slot.confirm(cost_usd)
+        slot.observe(AgentResult(success=True, output='', cost_usd=cost_usd))
 
 
 def _assert_none_ended(
