@@ -302,15 +302,21 @@ class TestContestedPaths:
             Blocker(key, '10', BlockerKind.HELD),
         ]
 
-        assert contested_paths(['a/x.py'], blockers, 12) == (
-            ('a/x.py', sorted(blockers)[0].owner),
+        assert contested_paths(['a/x.py'], blockers, 12) == (('a/x.py', '10'),), (
+            'owner ids compare as strings, so "10" sorts before "9"'
         )
 
-    def test_an_uncontested_file_and_a_directory_entry_are_absent(self):
+    def test_an_uncontested_file_is_absent(self):
         blockers = [Blocker(_key('a/x.py', 12), 'o1', BlockerKind.HELD)]
 
-        assert contested_paths(['a/x.py', 'c/free.py', 'src/pkg/'], blockers, 12) == (
-            ('a/x.py', 'o1'),
+        assert contested_paths(['a/x.py', 'c/free.py'], blockers, 12) == (('a/x.py', 'o1'),)
+
+    def test_a_directory_entry_under_a_contested_key_is_absent(self):
+        assert _key('src/pkg/x.py', 2) == 'src/pkg'
+        blockers = [Blocker('src/pkg', 'o3', BlockerKind.HELD)]
+
+        assert contested_paths(['src/pkg/x.py', 'src/pkg/'], blockers, 2) == (
+            ('src/pkg/x.py', 'o3'),
         )
 
     def test_no_blockers_contest_nothing(self):
