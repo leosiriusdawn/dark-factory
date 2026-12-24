@@ -295,8 +295,15 @@ class EventStore:
     ) -> int | None:
         """Write a single event row.  Never raises.
 
-        Returns the inserted row's id, or None when the write failed.
+        Returns the inserted row's id, or None when the write failed.  A type
+        in IDEMPOTENT_EVENT_TYPES is refused and logged: it is written only by
+        :meth:`emit_idempotent`, whose mutation_id makes a replay a no-op.
         """
+        if event_type in IDEMPOTENT_EVENT_TYPES:
+            logger.error(
+                'event_store.emit refused %s: write it with emit_idempotent', event_type.value,
+            )
+            return None
         try:
             conn = self._connect()
             try:

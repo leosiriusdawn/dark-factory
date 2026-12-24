@@ -14,7 +14,7 @@ from typing import TypedDict
 
 import pytest
 from _train_landing_events import emit_attributed_train_landing, emit_coalesced_train_landing
-from shared.run_events import IdempotentEvent
+from shared.run_events import IDEMPOTENT_EVENT_TYPES, IdempotentEvent
 
 from orchestrator.event_store import EventStore, EventType, MergeFinalizedKey, TrainLanding
 
@@ -2011,7 +2011,7 @@ class TestEmitIdempotent:
                 "BEGIN SELECT RAISE(ABORT, 'events down'); END"
             )
             conn.commit()
-        assert store.emit(EventType.task_pinned, task_id='T') is None
+        assert store.emit(EventType.invocation_end, task_id='T') is None
         with pytest.raises(sqlite3.IntegrityError, match='events down'):
             store.emit_idempotent([_pin_event('m1', self._T1)])
 
@@ -2021,9 +2021,28 @@ class TestEmitIdempotent:
 
     def test_legacy_rows_without_a_mutation_id_all_persist(self, tmp_path: Path) -> None:
         store = EventStore(tmp_path / 'runs.db', 'run-1')
-        assert store.emit(EventType.task_pinned, task_id='A', data={'pin_order': 1}) is not None
-        assert store.emit(EventType.task_pinned, task_id='B', data={'pin_order': 2}) is not None
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            conn.executemany(
+                'INSERT INTO events (timestamp, run_id, task_id, event_type, data) '
+                "VALUES (?, 'run-1', ?, 'task_pinned', ?)",
+                [
+                    (self._T1.isoformat(), 'A', json.dumps({'pin_order': 1})),
+                    (self._T2.isoformat(), 'B', json.dumps({'pin_order': 2})),
+                ],
+            )
+            conn.commit()
         assert len(store.fetch_events_by_type(EventType.task_pinned)) == 2
+
+    @pytest.mark.parametrize('event_type', sorted(IDEMPOTENT_EVENT_TYPES))
+    def test_emit_refuses_an_idempotent_type(
+        self, tmp_path: Path, event_type: EventType, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-1')
+        with caplog.at_level(logging.ERROR, logger='orchestrator.event_store'):
+            assert store.emit(event_type, task_id='A', data={'pin_order': 1}) is None
+            assert store.emit_checked(event_type, task_id='A') is False
+        assert _query_all(store.db_path) == []
+        assert 'emit_idempotent' in caplog.text
 
 
 def _query_all_data(db_path: Path) -> list[dict]:
