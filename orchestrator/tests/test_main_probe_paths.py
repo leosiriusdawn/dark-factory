@@ -822,13 +822,20 @@ OTHER_NODE = 'A/tests/test_other.py::test_z'
 
 class TestWhatMainWasSeenFailing:
     def test_a_signature_match_names_the_ids_main_printed_failing(self, config, harness):
+        tests_dir = harness.config.project_root / 'probe' / 'A' / 'tests'
+        tests_dir.mkdir(parents=True, exist_ok=True)
+        (tests_dir / 'test_a.py').write_text('def test_x(): pass\n')
+        (tests_dir / 'test_other.py').write_text('def test_z(): pass\n')
         harness.scoped_result = replace(
             MAIN_ALIKE, test_output=f'FAILED {NODE} - AssertionError\nFAILED {OTHER_NODE} - boom\n2 failed\n',
         )
+        harness.main_ids = {'A': [JUNIT_X]}
 
         verdict, record = _answered(config, harness, FAILING)
 
         assert (record.decision.path, record.decision.reason) == (ProbePath.LEGACY_PROBE, ProbeReason.SIGNATURE_MATCH)
+        assert set(harness.probed_prefixes()) == {'A'}, 'the confirm gate re-ran main\'s failures and they failed again'
+        assert record.decision.flake_gate_secs is not None
         assert verdict == MainProbeVerdict(
             MainProbeAnswer.PREEXISTING, MAIN_SHA, failing_on_main=frozenset({NODE, OTHER_NODE}),
         )

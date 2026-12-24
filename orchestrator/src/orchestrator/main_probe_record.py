@@ -214,8 +214,10 @@ class ProbeDecision:
     cold_fill: ColdFill | None = None
     flake_gate_secs: float | None = None
     cache_entry_age_secs: float | None = None
-    #: The probed failure's test ids bare main was seen failing, as pytest prints them; only an inherited
-    #: decision carries any. Not part of the event row.
+    #: Test ids, as pytest prints them, that make main's failure inherited; only an inherited decision carries
+    #: any. On the signature path these are every id main's probe run printed failing, the probed failure's
+    #: or not; on the id-diff path, the probed failure's own ids, each found in main's baseline. Not part of
+    #: the event row.
     failing_on_main: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:

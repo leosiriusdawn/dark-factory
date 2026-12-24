@@ -10,6 +10,7 @@ filer counts every fix task filed.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from pathlib import Path
@@ -250,6 +251,7 @@ V2 = file_check('v2')
 PRINTED_V1 = 'FAILED pkg/tests/test_probe.py::test_v1 - AssertionError'
 PRINTED_V2 = 'FAILED pkg/tests/test_probe.py::test_v2 - AssertionError'
 PROBE_ARM_DEFECT = 'followup:15225:ec36ee048080aa07'
+HOOK_RAISED = 'the confirmed main-break hook raised'
 
 
 def _signature_red() -> VerifyResult:
@@ -288,7 +290,8 @@ class TestAProbeArmsOnlyWhatMainFailed:
         )
 
     @pytest.mark.defect(PROBE_ARM_DEFECT)
-    async def test_a_signature_cache_hit_confirms_but_arms_nothing(self, scenes) -> None:
+    async def test_a_signature_cache_hit_confirms_but_arms_nothing(self, scenes, caplog) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
         scene = await scenes(verify_admission_enabled=False)
         scene.runner.problem = TreeProblem.OVER_BUDGET
         red = _signature_red()
@@ -299,6 +302,7 @@ class TestAProbeArmsOnlyWhatMainFailed:
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert len(scene.book_scene.filer.breaks) == 1
         assert scene.entries() == {}
+        assert HOOK_RAISED not in caplog.text, 'the PROBE arm ran and chose to arm nothing'
 
 
 class TestNothingArmsWithoutAConfirmation:

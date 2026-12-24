@@ -561,8 +561,10 @@ async def arm_from_probe(
 ) -> None:
     """Arm those of *checks* the confirming *verdict* saw failing on main, owned by *fix_task_id* (PRD §6.6).
 
-    Main's probe run and its isolated confirm re-run on ``verdict.main_sha`` are K1's two failures, so only a
-    check one of whose printed spellings is in ``verdict.failing_on_main`` is armed; none is when none matches.
+    Only a check one of whose printed spellings is in ``verdict.failing_on_main`` is armed, on
+    ``verdict.main_sha``; none is when none matches. Main's probe run is K1's first failure. Its second is the
+    3597 confirm gate's isolated re-run only when the gate could run one: an unconfirmable gate still leaves the
+    verdict PREEXISTING, so a check can be armed here on one main run.
     """
     seen = [check for check in checks if check.covered.node_ids & verdict.failing_on_main]
     await arm_confirmed(book, seen, verdict.main_sha, source=ArmSource.PROBE, fix_task_id=fix_task_id)

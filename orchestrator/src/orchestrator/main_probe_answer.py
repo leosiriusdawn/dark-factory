@@ -24,7 +24,8 @@ class MainProbeAnswer(StrEnum):
 class MainProbeVerdict:
     """The probe's answer; *main_sha* is the sha main was probed at, carried exactly when PREEXISTING.
 
-    *failing_on_main* is the test ids, as pytest prints them, bare main was seen failing; only PREEXISTING carries any.
+    *failing_on_main* is the inherited probe decision's ids, as pytest prints them; only PREEXISTING carries any.
+    ``main_probe_record.py::ProbeDecision.failing_on_main`` says what each probe path puts there.
     """
 
     answer: MainProbeAnswer
