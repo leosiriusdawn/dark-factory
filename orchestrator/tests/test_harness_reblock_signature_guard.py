@@ -30,6 +30,7 @@ from escalation.models import Escalation
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import EventType, Harness
 from orchestrator.scheduler import Scheduler
+from orchestrator.task_write import MetadataWriteFailed
 
 # ---------------------------------------------------------------------------
 # Fixture
@@ -187,7 +188,6 @@ def _make_fake_scheduler(
         if isinstance(md, dict):
             persisted_metadata.update(md)
         call_order.append('update_task')
-        return True
 
     async def fake_set_task_status(tid, status, **kwargs):
         call_order.append('set_task_status')
@@ -251,6 +251,25 @@ class TestBelowThresholdFlips:
                 f'flip {expected_count}: expected update_task before set_task_status, '
                 f'got {call_order}'
             )
+
+
+@pytest.mark.asyncio
+async def test_a_refused_counter_persist_withholds_the_flip(harness: Harness, caplog):
+    """Persist before proceeding: a count the store refused withholds the flip."""
+    harness.scheduler.update_task = AsyncMock(
+        side_effect=MetadataWriteFailed.refused('42', {'error': 'refused', 'error_type': 'X'}),
+    )
+    esc = _make_l1_esc(task_id='42', cascade_parent_id='esc-100-1')
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
+        proceed = await harness._check_reblock_guard(esc, '42')
+
+    assert proceed is False
+    harness.scheduler.update_task.assert_awaited_once()
+    assert any(
+        r.levelno == logging.WARNING and '42' in r.getMessage() and 'reblock' in r.getMessage()
+        for r in caplog.records
+    ), caplog.records
 
 
 # ---------------------------------------------------------------------------
@@ -693,7 +712,6 @@ def _make_clobber_fake_scheduler(harness, initial_metadata: dict):
         else:
             task_state['metadata'] = dict(md)
         call_order.append('update_task')
-        return True
 
     async def fake_set_task_status(tid, status, **kwargs):
         # Simulate the reopen_reason audit-merge the real interceptor performs.
@@ -1070,7 +1088,8 @@ class TestReblockGuardWireMode:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_payloads.append(payload)
-            return {}
+            landed = {'id': task_id, 'updated': True}
+            return {'jsonrpc': '2.0', 'id': 1, 'result': {'structuredContent': landed}}
 
         real_scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)

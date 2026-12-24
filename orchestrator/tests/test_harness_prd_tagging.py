@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -13,6 +14,7 @@ from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
+from orchestrator.task_write import MetadataWriteFailed
 
 
 @pytest.fixture
@@ -23,6 +25,12 @@ def config(tmp_path: Path) -> OrchestratorConfig:
 @pytest.fixture
 def harness(config: OrchestratorConfig) -> Harness:
     return Harness(config)
+
+
+_LANDED = {
+    'jsonrpc': '2.0', 'id': 1,
+    'result': {'content': [{'type': 'text', 'text': json.dumps({'id': '7', 'updated': True})}]},
+}
 
 
 def _task(tid: str, *, prd: str | None = None) -> dict:
@@ -58,6 +66,28 @@ async def test_tags_new_tasks_with_prd(harness, tmp_path):
     call = harness.scheduler.update_task.call_args
     assert call.args[0] == '2'
     assert call.args[1] == {'prd': str(prd.resolve())}
+
+
+@pytest.mark.asyncio
+async def test_a_refused_tag_never_aborts_the_others(harness, tmp_path, caplog):
+    """One refused tag write is warned about; the other new tasks are still tagged."""
+    prd = tmp_path / 'feature.md'
+    prd.touch()
+    harness.scheduler.get_tasks = AsyncMock(return_value=[_task('2'), _task('3'), _task('4')])
+
+    async def _update_task(tid, metadata, *, metadata_mode):
+        if tid == '3':
+            raise MetadataWriteFailed.refused(tid, {'error': 'refused', 'error_type': 'X'})
+
+    harness.scheduler.update_task = AsyncMock(side_effect=_update_task)
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+        await harness._tag_prd_metadata(prd, set())
+
+    assert [c.args[0] for c in harness.scheduler.update_task.call_args_list] == ['2', '3', '4']
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any('3' in w and 'PRD' in w for w in warnings), warnings
+    assert any('Tagged 2 tasks' in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -135,7 +165,7 @@ async def test_prd_metadata_roundtrips_through_scheduler(harness, tmp_path, monk
 
     async def mock_mcp_call(url, method, payload, **kwargs):
         captured_args.append(payload)
-        return {}
+        return _LANDED
 
     # Wire harness to a real Scheduler so serialization logic runs
     real_scheduler = Scheduler(OrchestratorConfig(max_per_module=1))
@@ -242,7 +272,7 @@ async def test_tag_prd_metadata_forwards_merge_mode_on_wire(harness, tmp_path, m
 
     async def mock_mcp_call(url, method, payload, **kwargs):
         captured_args.append(payload)
-        return {}
+        return _LANDED
 
     # Wire harness to a real Scheduler so the full update_task wire logic runs.
     real_scheduler = Scheduler(OrchestratorConfig(max_per_module=1))

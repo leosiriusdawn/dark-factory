@@ -30,6 +30,7 @@ from shared.task_metadata import parse_metadata
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.task_write import MetadataWriteFailed
 
 
 @pytest.fixture(autouse=True)
@@ -561,7 +562,7 @@ class TestRedriveStampsMergeRetryPending:
         assert sched.statuses['5001'] == ['in-progress']
 
     @pytest.mark.parametrize(
-        'failure', ['tip_unresolved', 'main_sha_raises', 'update_raises', 'update_false'],
+        'failure', ['tip_unresolved', 'main_sha_raises', 'update_raises', 'update_refused'],
     )
     async def test_stamp_failure_never_blocks_the_pending_flip(
         self, failure: str, caplog, monkeypatch: pytest.MonkeyPatch,
@@ -577,8 +578,9 @@ class TestRedriveStampsMergeRetryPending:
             )
         elif failure == 'update_raises':
             monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=RuntimeError('mcp down')))
-        elif failure == 'update_false':
-            monkeypatch.setattr(sched, 'update_task', AsyncMock(return_value=False))
+        elif failure == 'update_refused':
+            refusal = MetadataWriteFailed.refused('5001', {'error': 'refused', 'error_type': 'X'})
+            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=refusal))
 
         cbs = build_train_callback_factory(sched, git_ops)('train-xyz')
         assert cbs.redrive_member is not None
