@@ -2,7 +2,12 @@
 """Periodic verified reclaim of ``.worktrees-orphaned/`` parkings (task 2980).
 
 Automates the 2026-07-23 manual reclaim of the orchestrator's quarantine base
-as a recurring, safety-preserving sweep. The PRODUCER is
+as a recurring, safety-preserving sweep over every root in
+``DASHBOARD_KNOWN_PROJECT_ROOTS`` (read through
+``shared.project_layout.known_project_roots``; the main checkout alone when it
+is unset). ``--repo`` narrows a run to one root. Stdout is one JSON report
+object per line per root; the operator view is OPERATIONS.md
+§"Orphaned-worktree reclaim (04:00)". The PRODUCER is
 :meth:`orchestrator.git_ops.GitOps.quarantine_worktree`: when a worktree is
 orphaned it is MOVED (``git worktree move``, so it stays a fully registered
 worktree) to ``<project_root>/.worktrees-orphaned/<branch>-<ts>`` and its branch
@@ -53,17 +58,18 @@ scripts/gc_agent_transcripts.py and docs/legibility/design-invariants.md INV-4
 loud-over-silent). Every skip / removal / failure and a summary count are logged
 with a stable greppable ``reclaim_orphaned_worktrees:`` prefix; a per-worktree
 failure is logged + counted while its siblings are still reclaimed; the run
-always exits 0. An empty or absent parking root is a no-op.
+always exits 0. An empty or absent parking root is a no-op, and a root that is
+not a verified git toplevel is refused on its own without stopping the others.
 
 Usage
 -----
   # Dry-run: scan + classify + log would-reclaim, remove/commit nothing, exit 0.
   python3 scripts/reclaim_orphaned_worktrees.py --check
 
-  # Reclaim eligible parkings under the default repo's quarantine base.
+  # Reclaim eligible parkings under every known root's quarantine base.
   python3 scripts/reclaim_orphaned_worktrees.py
 
-  # Override repo / parking root / age floor.
+  # Narrow to one repo; override its parking root / the age floor.
   python3 scripts/reclaim_orphaned_worktrees.py --repo /path/to/repo \
       --parking-root /path/to/.worktrees-orphaned --min-age-hours 72
 
@@ -791,9 +797,10 @@ def reclaim_worktrees(
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI arg parser (unit-testable in isolation).
 
-    ``--repo`` defaults to the main checkout; ``--parking-root``
-    defaults to ``None`` (derived as ``<repo>/.worktrees-orphaned`` in
-    :func:`main`); ``--min-age-hours`` is the age floor (non-positive => reclaim
+    ``--repo`` and ``--parking-root`` default to ``None``, left for
+    :func:`sweep_targets` to resolve (``--repo`` narrows the run to one root,
+    whose parking dir defaults to ``<repo>/.worktrees-orphaned``);
+    ``--min-age-hours`` is the age floor (non-positive => reclaim
     nothing); ``--check`` is a dry-run flag; ``--now`` overrides the age
     reference clock (epoch seconds) for deterministic runs.
     """
@@ -807,12 +814,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         '--repo',
         default=None,
-        help='Repository whose quarantine base is swept (default: the main checkout).',
+        help=(
+            'Narrow the sweep to this one root (default: every '
+            f'{KNOWN_PROJECT_ROOTS_ENV} root, else the main checkout).'
+        ),
     )
     parser.add_argument(
         '--parking-root',
         default=None,
-        help=f'Quarantine base to sweep (default: <repo>/{PARKING_ROOT_NAME}).',
+        help=(
+            f'Quarantine base to sweep (default: <repo>/{PARKING_ROOT_NAME}); '
+            'requires --repo.'
+        ),
     )
     parser.add_argument(
         '--min-age-hours',
@@ -845,6 +858,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def build_report(
+    repo: Path,
     root: Path,
     now: float,
     check: bool,
@@ -854,9 +868,9 @@ def build_report(
     outcome: ReclaimOutcome,
     pruned: bool,
 ) -> dict:
-    """Assemble the machine-readable JSON report (pure — no I/O).
+    """Assemble one root's machine-readable JSON report (pure — no I/O).
 
-    ``reclaimed`` is the count actually removed (0 in a dry-run); ``kept`` is the
+    ``repo`` names the swept root and ``root`` its parking dir. ``reclaimed`` is the count actually removed (0 in a dry-run); ``kept`` is the
     count classified as too-young by the age floor. ``skipped`` / ``failed``
     carry the best-effort data-loss-guard skips and per-worktree failures — the
     machine-readable signal (INV-4) a cron/watchdog wrapper reads without
@@ -881,6 +895,7 @@ def build_report(
     false under ``--check``, a refusal, or :func:`_prune_when_confined`'s skip.
     """
     return {
+        'repo': str(repo),
         'root': str(root),
         'now': now,
         'check': check,
@@ -900,53 +915,33 @@ def build_report(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Run the sweep: scan → classify → reclaim (or dry-run) → prune, report.
+def sweep_root(
+    target: SweepTarget, *, now: float, min_age_hours: float, check: bool
+) -> dict:
+    """Sweep one root: scan → classify → reclaim (or dry-run) → prune; return its report.
 
-    Best-effort and never-raising by design — the JSON report on stdout and the
-    LOUD summary on stderr carry the signal (including any skips/failures); the
-    process always exits 0 so a nightly timer does not alarm on a routine
-    per-worktree hiccup. ``--check`` never removes/commits. A ``git worktree
-    prune`` runs after real (non-check) removals to clear any stale admin
-    entries, through :func:`_prune_when_confined` so it never drops a
-    registration outside the parking root — gated on ``repo`` being the
-    VERIFIED root of the repository git resolves for it, reusing the verdict
-    :func:`reclaim_worktrees` already recorded on ``outcome.refused`` so the
-    report and the prune can never disagree about one decision.
+    ``--check`` never removes/commits. A ``git worktree prune`` runs after real
+    (non-check) removals to clear any stale admin entries, through
+    :func:`_prune_when_confined` so it never drops a registration outside the
+    parking root — gated on ``repo`` being the VERIFIED root of the repository
+    git resolves for it, reusing the verdict :func:`reclaim_worktrees` already
+    recorded on ``outcome.refused`` so the report and the prune can never
+    disagree about one decision.
 
-    When that verify fails, nothing is swept, committed or pruned and the report
-    carries ``refused_target: true`` — the machine-readable channel a
-    cron/watchdog wrapper reads, since the always-0 exit code cannot carry it. A
-    refused sweep is a MISSED nightly the next run retries, which is strictly
-    better than a sweep of a repository the caller never named, and (unlike a
-    raising or non-zero run) it cannot wedge the systemd timer.
+    When that verify fails, nothing in this root is swept, committed or pruned
+    and the report carries ``refused_target: true`` — the machine-readable
+    channel a cron/watchdog wrapper reads, since the always-0 exit code cannot
+    carry it. A refused sweep is a MISSED nightly the next run retries, which is
+    strictly better than a sweep of a repository the caller never named.
     """
-    logging.basicConfig(level=logging.INFO)
-    args = build_parser().parse_args(argv)
-
-    repo = Path(args.repo) if args.repo is not None else default_project_root()
-    parking_root = (
-        Path(args.parking_root)
-        if args.parking_root is not None
-        else repo / PARKING_ROOT_NAME
-    )
-
-    if args.min_age_hours <= 0:
-        logger.warning(
-            '%s --min-age-hours=%s is non-positive; reclaiming NOTHING '
-            '(fail-safe: the age floor is the only protection for fresh '
-            'parkings)',
-            _LOG_PREFIX,
-            args.min_age_hours,
-        )
-
+    repo, parking_root = target.repo, target.parking_root
     scanned = list_parked_worktrees(repo, parking_root)
-    decision = select_reclaimable(scanned, args.now, args.min_age_hours)
+    decision = select_reclaimable(scanned, now, min_age_hours)
     reclaim_records = [record for record, _reason in decision.reclaim]
-    outcome = reclaim_worktrees(repo, reclaim_records, dry_run=args.check)
+    outcome = reclaim_worktrees(repo, reclaim_records, dry_run=check)
 
     pruned = False
-    if not args.check:
+    if not check:
         # Conditioned on BOTH not-a-dry-run and a VERIFIED target: prune is the
         # third destructive phase, so a `--repo` that git resolves to some other
         # repository never has its admin entries rewritten.
@@ -980,21 +975,21 @@ def main(argv: list[str] | None = None) -> int:
             pruned = _prune_when_confined(repo, parking_root)
 
     report = build_report(
+        repo=repo,
         root=parking_root,
-        now=args.now,
-        check=args.check,
-        min_age_hours=args.min_age_hours,
+        now=now,
+        check=check,
+        min_age_hours=min_age_hours,
         scanned=scanned,
         decision=decision,
         outcome=outcome,
         pruned=pruned,
     )
-    print(json.dumps(report))
-
     logger.info(
-        '%s sweep complete — root=%s scanned=%d kept=%d reclaimed=%d '
+        '%s sweep complete — repo=%s root=%s scanned=%d kept=%d reclaimed=%d '
         'park_committed=%d skipped=%d failed=%d check=%s',
         _LOG_PREFIX,
+        repo,
         parking_root,
         report['scanned'],
         report['kept'],
@@ -1002,8 +997,49 @@ def main(argv: list[str] | None = None) -> int:
         report['park_committed'],
         report['skipped'],
         report['failed'],
-        args.check,
+        check,
     )
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Sweep every root :func:`sweep_targets` resolves, printing one report line each.
+
+    Best-effort and never-raising by design — each root's JSON report on stdout
+    (one object per line, flushed as that root finishes, in target order) and
+    the LOUD summaries on stderr carry the signal (including any skips,
+    failures and refusals); the process always exits 0 so a nightly timer does
+    not alarm on a routine per-worktree hiccup or one unverifiable root. The
+    one non-zero exit is argparse's usage error (2), raised before any root is
+    touched, for ``--parking-root`` without ``--repo``.
+    """
+    logging.basicConfig(level=logging.INFO)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        targets = sweep_targets(
+            Path(args.repo) if args.repo is not None else None,
+            Path(args.parking_root) if args.parking_root is not None else None,
+            os.environ,
+        )
+    except ValueError as err:
+        parser.error(str(err))
+
+    if args.min_age_hours <= 0:
+        logger.warning(
+            '%s --min-age-hours=%s is non-positive; reclaiming NOTHING '
+            '(fail-safe: the age floor is the only protection for fresh '
+            'parkings)',
+            _LOG_PREFIX,
+            args.min_age_hours,
+        )
+
+    for target in targets:
+        report = sweep_root(
+            target, now=args.now, min_age_hours=args.min_age_hours, check=args.check
+        )
+        print(json.dumps(report), flush=True)
     return 0
 
 
