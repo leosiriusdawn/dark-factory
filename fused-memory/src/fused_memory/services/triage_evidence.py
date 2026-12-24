@@ -417,6 +417,8 @@ class TrialRecord:
     child_sha256: str | None
     #: The parent the durable write actually linked to, from its receipt.
     linked_parent_id: str | None = None
+    #: The earlier record the stored note's related-note reference names, from its receipt.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,6 +431,8 @@ class Receipt:
     at: datetime
     #: The parent the stored record links to, as its journaled intent says; ``None`` for a standalone.
     linked_parent_id: str | None = None
+    #: The earlier record the stored note's related-note reference names; ``None`` when it carries none.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

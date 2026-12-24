@@ -86,12 +86,13 @@ from fused_memory.utils.private_file import (
 )
 
 STORE_FILENAME = 'write_triage.db'
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: The most rows any one list read materialises.
 MAX_PAGE = 256
 
-#: The v3 schema (v1 plus the shadow's evidence, task 14596, as v2; v2 plus erased_pairs, task 14801), one
+#: The v4 schema (v1 plus the shadow's evidence, task 14596, as v2; v2 plus erased_pairs, task 14801, as v3;
+#: v3 plus trials.related_earlier_id, task 15174), one
 #: statement each, so creating it runs inside one transaction.
 _DDL: tuple[str, ...] = (
     # A consumed release never re-arms: kept apart from everything purge or erase touches.
@@ -162,6 +163,7 @@ _DDL: tuple[str, ...] = (
         parent_sha256 TEXT,
         child_sha256 TEXT,
         linked_parent_id TEXT,
+        related_earlier_id TEXT,
         PRIMARY KEY (write_key, lifetime)
     )""",
     'CREATE INDEX trials_by_work ON trials (work, priority, offered_at)',
@@ -237,7 +239,7 @@ _LATEST_EPOCH = f'SELECT {_EPOCH_COLUMNS} FROM epochs ORDER BY seq DESC LIMIT 1'
 _TRIAL_COLUMN_NAMES = (
     'write_key', 'lifetime', 'epoch_id', 'phase_version', 'write_op_id', 'project_id', 'bucket',
     'priority', 'state', 'work', 'offered_at', 'settled_at', 'stored_id', 'parent_id',
-    'parent_sha256', 'child_sha256', 'linked_parent_id',
+    'parent_sha256', 'child_sha256', 'linked_parent_id', 'related_earlier_id',
 )
 _TRIAL_COLUMNS = ', '.join(_TRIAL_COLUMN_NAMES)
 _INSERT_TRIAL = (
@@ -357,6 +359,7 @@ def _trial_record(row: aiosqlite.Row) -> TrialRecord:
         parent_sha256=row['parent_sha256'],
         child_sha256=row['child_sha256'],
         linked_parent_id=row['linked_parent_id'],
+        related_earlier_id=row['related_earlier_id'],
     )
 
 
@@ -368,7 +371,7 @@ def _trial_values(trial: TrialRecord) -> tuple:
         trial.work.value, _stamp(trial.offered_at),
         None if trial.settled_at is None else _stamp(trial.settled_at),
         trial.stored_id, trial.parent_id, trial.parent_sha256, trial.child_sha256,
-        trial.linked_parent_id,
+        trial.linked_parent_id, trial.related_earlier_id,
     )
 
 
@@ -1165,22 +1168,22 @@ class TriageStore:
             ending = _receipt_ending(receipt)
             work, erased = await _settle_pair(unit, trial, ending, receipt)
             settled_stamp = _stamp(receipt.at)
+            stored = ending.state is TrialState.SETTLED
             settled = dataclasses.replace(
                 trial,
                 state=ending.state,
                 work=work,
                 settled_at=_instant(settled_stamp),
                 stored_id=ending.stored_id,
-                linked_parent_id=(
-                    receipt.linked_parent_id if ending.state is TrialState.SETTLED else None
-                ),
+                linked_parent_id=receipt.linked_parent_id if stored else None,
+                related_earlier_id=receipt.related_earlier_id if stored else None,
             )
             await unit.execute(
                 'UPDATE trials SET state = ?, work = ?, settled_at = ?, stored_id = ?,'
-                ' linked_parent_id = ? WHERE write_key = ? AND lifetime = ?',
+                ' linked_parent_id = ?, related_earlier_id = ? WHERE write_key = ? AND lifetime = ?',
                 (
                     settled.state.value, settled.work.value, settled_stamp, settled.stored_id,
-                    settled.linked_parent_id, *_key_values(trial.key),
+                    settled.linked_parent_id, settled.related_earlier_id, *_key_values(trial.key),
                 ),
             )
         if erased:

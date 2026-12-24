@@ -92,6 +92,7 @@ from fused_memory.services.triage_store import (
 )
 from fused_memory.services.write_journal import (
     JournaledAdd,
+    JournaledIntent,
     Mem0IntentStatus,
     Mem0WriteReceipt,
     UndecodableJournalRow,
@@ -215,13 +216,18 @@ def receipt_of(
     COMPLETED stamp named none, so the store reads it as ambiguous), or
     FAILED when none completed. Without intents, the write_ops row decides;
     with no trace at all the write is PENDING until *grace* after
-    *offered_at*, then FAILED. ``linked_parent_id`` is the parent of the
-    single COMPLETED intent.
+    *offered_at*, then FAILED. ``linked_parent_id`` and
+    ``related_earlier_id`` are the parent and the related-note reference's
+    earlier id of the single COMPLETED intent.
     """
     write_op_id = journal_receipt.write_op_id
 
-    def receipt(state: ReceiptState, ids: tuple[str, ...] = (), parent: str | None = None) -> Receipt:
-        return Receipt(write_op_id, state, ids, now, parent)
+    def receipt(
+        state: ReceiptState, ids: tuple[str, ...] = (), single: JournaledIntent | None = None,
+    ) -> Receipt:
+        if single is None:
+            return Receipt(write_op_id, state, ids, now)
+        return Receipt(write_op_id, state, ids, now, single.parent_id, single.related_earlier_id)
 
     intents = journal_receipt.intents
     if not intents:
@@ -233,11 +239,11 @@ def receipt_of(
     completed = [intent for intent in intents if intent.status is Mem0IntentStatus.COMPLETED]
     if not completed:
         return receipt(ReceiptState.FAILED)
-    parent = completed[0].parent_id if len(completed) == 1 else None
+    single = completed[0] if len(completed) == 1 else None
     if any(intent.memory_ids is None for intent in completed):
-        return receipt(ReceiptState.DURABLE, (), parent)
+        return receipt(ReceiptState.DURABLE, (), single)
     ids = tuple(dict.fromkeys(i for intent in completed for i in intent.memory_ids or ()))
-    return receipt(ReceiptState.DURABLE, ids, parent)
+    return receipt(ReceiptState.DURABLE, ids, single)
 
 
 def _finite_or_text(value: Any) -> Any:
