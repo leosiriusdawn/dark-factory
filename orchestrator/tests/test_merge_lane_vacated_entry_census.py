@@ -35,10 +35,13 @@ from _merge_lane_fakes import (
     slot_states,
 )
 from _orch_helpers import wait_responsive
+from _spec_lane_scene import always_green
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended
 from orchestrator.merge_lane import MergeLane, MergeRequest, QueuedBranch
+from orchestrator.verify import VerifyResult
+from orchestrator.verify_runner import HostAllocator, HostLease
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
@@ -111,6 +114,7 @@ class _VacatedScene:
     run: LaneRun
     queue: asyncio.Queue[Any]
     verifier: FakeVerifier
+    remote: TreeKeyedRemote
     escalations: RecordingEscalations
     head_release: asyncio.Event
     head: MergeRequest
@@ -118,8 +122,24 @@ class _VacatedScene:
     main_sha: str
 
 
-def _all_green(files: frozenset[str]) -> Any:
-    return passes().result
+@dataclasses.dataclass(frozen=True)
+class _VacateReleaseFault:
+    """Makes the first cancel-release of a local lease raise, so a vacate
+    leaves its entry un-vacated, lease and all; ``raised`` is set as it does."""
+
+    monkeypatch: pytest.MonkeyPatch
+    raised: asyncio.Event = dataclasses.field(default_factory=asyncio.Event)
+
+    def install(self, allocator: HostAllocator) -> None:
+        real = allocator.cancel_and_release
+
+        async def cancel_and_release(lease: HostLease | None, **kwargs: Any) -> bool:
+            if lease is not None and lease.is_local and not self.raised.is_set():
+                self.raised.set()
+                raise OSError('test: the vacate lease release fails')
+            return await real(lease, **kwargs)
+
+        self.monkeypatch.setattr(allocator, 'cancel_and_release', cancel_and_release)
 
 
 def _r_script(trigger: _VerifyExit, release: asyncio.Event, entered: asyncio.Event) -> VerifyScript:
@@ -135,7 +155,8 @@ def _r_script(trigger: _VerifyExit, release: asyncio.Event, entered: asyncio.Eve
 
 @contextlib.asynccontextmanager
 async def _vacated_scene(
-    scene: _Scene, trigger: _VerifyExit, *, head_verdict: TreeVerdict = _all_green,
+    scene: _Scene, trigger: _VerifyExit, *, head_verdict: TreeVerdict = always_green,
+    release_fault: _VacateReleaseFault | None = None,
 ) -> AsyncIterator[_VacatedScene]:
     """Run a lane until R's verify has exited through *trigger*.
 
@@ -150,7 +171,8 @@ async def _vacated_scene(
     from the hosts census rather than from the filter under test, and only
     then lets the retire that follows settle. A vacated entry that still
     renders therefore fails the test's own assertion, which names it, rather
-    than timing out this wait.
+    than timing out this wait. With a *release_fault* that lease is never
+    handed back, so the scene waits for the fault to fire instead.
     """
     head = await _request(scene, 'head')
     req = await _request(scene, 'req')
@@ -172,6 +194,8 @@ async def _vacated_scene(
         verifier=verifier, clock=clock, escalation_queue=escalations,
         speculation_depth=2, remote_runners=[remote],
     )
+    if release_fault is not None:
+        release_fault.install(lane.ensure_host_allocator(scene.config))
 
     async with running_lane(lane) as run:
         await queue.put(head)
@@ -179,7 +203,12 @@ async def _vacated_scene(
         await queue.put(req)
         await wait_responsive(r_entered.wait(), label='R verify under way on local')
         assert slot_states(lane).get('local') == 'busy', lane.snapshot()['hosts']
-        if trigger == 'abandon':
+        if trigger == 'abandon' and release_fault is not None:
+            req.result.cancel()
+            await wait_responsive(
+                release_fault.raised.wait(), label="abandoned R's vacate failed its lease release",
+            )
+        elif trigger == 'abandon':
             req.result.cancel()
             await wait_responsive(
                 _until(lambda: slot_states(lane).get('local') == 'free'),
@@ -199,7 +228,8 @@ async def _vacated_scene(
                 label=f'R requeued by {trigger} into its lane buffer',
             )
         yield _VacatedScene(
-            lane=lane, run=run, queue=queue, verifier=verifier, escalations=escalations,
+            lane=lane, run=run, queue=queue, verifier=verifier, remote=remote,
+            escalations=escalations,
             head_release=head_release, head=head, req=req, main_sha=main_sha,
         )
 
@@ -293,7 +323,7 @@ class TestVacatedInflightEntryRendersAtMostOnce:
             )
 
 
-def _red_iff_head(files: frozenset[str]) -> Any:
+def _red_iff_head(files: frozenset[str]) -> VerifyResult:
     if 'head.txt' in files:
         return fails(category='test_failure', summary='red head').result
     return passes().result
@@ -309,12 +339,20 @@ class TestDroppedEntryStaysDroppedThroughHeadFailure:
     dispatched once the cascade iteration has ended, whereas H's outcome
     resolves before the cascade runs and the lane's stop drains in-flight
     entries.
+
+    'release_fails' covers the entry that only its DROPPED status marks as
+    settled: R's vacate could not release its lease, so the entry is not
+    vacated when the cascade tears it down.
     """
 
+    @pytest.mark.parametrize('vacate', ['releases', 'release_fails'])
     async def test_a_dropped_request_is_not_reparked_when_the_head_fails(
-        self, scene: _Scene,
+        self, scene: _Scene, monkeypatch: pytest.MonkeyPatch, vacate: str,
     ) -> None:
-        async with _vacated_scene(scene, 'abandon', head_verdict=_red_iff_head) as vacated:
+        fault = _VacateReleaseFault(monkeypatch) if vacate == 'release_fails' else None
+        async with _vacated_scene(
+            scene, 'abandon', head_verdict=_red_iff_head, release_fault=fault,
+        ) as vacated:
             vacated.head_release.set()
             head_outcome = await vacated.run.outcome(vacated.head)
             zed = await _request(scene, 'zed')
@@ -330,10 +368,15 @@ class TestDroppedEntryStaysDroppedThroughHeadFailure:
                 f'{[e.summary for e in rejected]!r}'
             )
             assert vacated.verifier.verified.count(vacated.req.task_id) == 1, (
-                f'the dropped request must never be re-verified: {vacated.verifier.verified!r}'
+                f"R's own verify ran once, locally: {vacated.verifier.verified!r}"
+            )
+            remote_trees = [await commit_tree(scene.repo, sha) for sha in vacated.remote.calls]
+            assert not [t for t in remote_trees if 'req.txt' in t], (
+                f'the dropped request must never be re-verified remotely: '
+                f'{[sorted(t) for t in remote_trees]!r}'
             )
             on_main = await commit_tree(scene.repo, 'main')
             assert 'req.txt' not in on_main, f'{sorted(on_main)!r}'
             assert 'head.txt' not in on_main, f'{sorted(on_main)!r}'
-            assert head_outcome.status != 'done', f'{head_outcome!r}'
+            assert head_outcome.status == 'blocked', f'{head_outcome!r}'
             assert zed_outcome.status == 'done', f'{zed_outcome!r}'
