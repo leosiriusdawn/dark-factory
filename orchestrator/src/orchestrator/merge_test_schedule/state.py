@@ -690,6 +690,7 @@ def _record_verdict_sync(
 
 async def record_verdict(
     store: ScheduleStore,
+    git: ScheduleGit,
     selection: MergeTestSelection | None,
     credited: Mapping[str, frozenset[str]],
     tip_commit: str,
@@ -697,6 +698,7 @@ async def record_verdict(
     mode: Mode,
     *,
     now: datetime,
+    config: MergeTestScheduleConfig,
 ) -> None:
     """Cover the credited files (module to the files that ran) at *tip_commit*; last writer wins.
 
@@ -1006,7 +1008,9 @@ async def cache_guard_flags(store: ScheduleStore, git: ScheduleGit, commit: str)
     return await asyncio.to_thread(_cache_guard_flags_sync, store, git, commit)
 
 
-def last_green_main_commit(store: ScheduleStore, git: ScheduleGit, path: str) -> str | None:
+def last_green_main_commit(
+    store: ScheduleStore, git: ScheduleGit, path: str, *, config: MergeTestScheduleConfig,
+) -> str | None:
     """The main commit *path* last ran green on: its covered commit's merge-base with main; call off the loop thread."""
     try:
         row = _read_row(store, 'SELECT covered_commit FROM file_coverage WHERE path = ?', (path,))

@@ -136,9 +136,10 @@ async def _states(store, git, tree, **kwargs) -> dict[str, FileState]:
     return {state.path: state for state in snapshot.files}
 
 
-async def _credit(store, tip, *paths, selection=None, run_key='r0'):
+async def _credit(store, git, tip, *paths, selection=None, run_key='r0'):
     await record_verdict(
-        store, selection, {'A': frozenset(paths)}, tip_commit=tip, run_key=run_key, mode=Mode.LOG, now=NOW,
+        store, git, selection, {'A': frozenset(paths)}, tip_commit=tip, run_key=run_key, mode=Mode.LOG, now=NOW,
+        config=CONFIG,
     )
 
 
@@ -240,7 +241,7 @@ class TestColdStart:
 class TestCoverageAndMoves:
     async def test_covered_at_the_root_is_this_tree_and_what_is_in_flight_below(self, repo, git, store):
         root = repo.head()
-        await _credit(store, root, F)
+        await _credit(store, git, root, F)
 
         states = await _states(store, git, tree_for(_tip_above(repo), root, members=2), in_flight_below=1)
 
@@ -250,7 +251,7 @@ class TestCoverageAndMoves:
 
     async def test_rows_sharing_a_run_key_are_one_move_and_members_add_up(self, repo, git, store):
         root0 = repo.head()
-        await _credit(store, root0, F)
+        await _credit(store, git, root0, F)
         for key in ('k1', 'k1', 'k2'):
             await _move(store, git, repo.commit({'README.md': f'{key}{repo.head()}\n'}), key)
         root = repo.head()
@@ -262,7 +263,7 @@ class TestCoverageAndMoves:
 
     async def test_moved_from_an_unrecorded_head_is_one_move_with_no_run_key(self, repo, git, store):
         root0 = repo.head()
-        await _credit(store, root0, F)
+        await _credit(store, git, root0, F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
         direct = repo.commit({'README.md': '2\n'})
         await _move(store, git, repo.commit({'README.md': '3\n'}), 'k2', moved_from=direct)
@@ -273,7 +274,7 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_members == 1 + 3
 
     async def test_moved_from_the_newest_recorded_tip_writes_no_extra_row(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         first = repo.commit({'README.md': '1\n'})
         await _move(store, git, first, 'k1')
         await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2', moved_from=first)
@@ -284,7 +285,7 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_members == 1 + 2
 
     async def test_moved_from_with_no_move_recorded_yet_is_one_move_with_no_run_key(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         direct = repo.commit({'README.md': '1\n'})
         await _move(store, git, repo.commit({'README.md': '2\n'}), 'k1', moved_from=direct)
 
@@ -294,7 +295,7 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_members == 1 + 2
 
     async def test_direct_commits_above_the_newest_row_are_one_advance_and_one_request(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
         repo.commit({'README.md': '2\n'})
         repo.commit({'README.md': '3\n'})
@@ -305,7 +306,7 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_members == 1 + 1 + 1
 
     async def test_coverage_deeper_than_the_history_cap_is_none(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         for n in range(3):
             repo.commit({'README.md': f'{n}\n'})
         tree = tree_for(_tip_above(repo), repo.head())
@@ -318,10 +319,10 @@ class TestCoverageAndMoves:
         assert within[F].uncovered_members == 1 + 1
 
     async def test_an_unlanded_tree_commit_covers_from_its_merge_base_with_the_root(self, repo, git, store):
-        await _credit(store, repo.head(), G)
+        await _credit(store, git, repo.head(), G)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
         side = repo.branch_commit({'README.md': 'side\n'})
-        await _credit(store, side, F, run_key='rs')
+        await _credit(store, git, side, F, run_key='rs')
         await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2')
 
         states = await _states(store, git, tree_for(_tip_above(repo), repo.head()))
@@ -331,7 +332,7 @@ class TestCoverageAndMoves:
         assert states[G].uncovered_moves == 2
 
     async def test_a_tip_already_recorded_writes_no_second_row(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         moved = repo.commit({'README.md': '1\n'})
         await _move(store, git, moved, 'k1')
         await _move(store, git, moved, 'k9', members=5)
@@ -344,7 +345,7 @@ class TestCoverageAndMoves:
     async def test_a_verdict_credits_nothing_the_selection_left_out(self, repo, git, store):
         root = repo.head()
         selection = _selection(root, {F: RunReason.VALUE, G: None})
-        await _credit(store, root, F, G, selection=selection)
+        await _credit(store, git, root, F, G, selection=selection)
 
         states = await _states(store, git, tree_for(_tip_above(repo), root))
 
@@ -356,7 +357,7 @@ class TestCoverageAndMoves:
 class TestChanged:
     async def test_a_file_the_tree_changes(self, repo, git, store):
         root = repo.head()
-        await _credit(store, root, F, G)
+        await _credit(store, git, root, F, G)
 
         states = await _states(store, git, tree_for(_tip_above(repo, {F: _test('a') + '# edit\n'}), root))
 
@@ -364,7 +365,7 @@ class TestChanged:
         assert states[G].changed is False
 
     async def test_a_file_changed_on_main_since_its_covered_commit(self, repo, git, store):
-        await _credit(store, repo.head(), F, G)
+        await _credit(store, git, repo.head(), F, G)
         root = repo.commit({F: _test('a') + '# on main\n'})
 
         states = await _states(store, git, tree_for(_tip_above(repo), root))
@@ -578,7 +579,7 @@ class TestRestart:
     async def test_fresh_store_objects_over_one_file_give_equal_snapshots_and_selections(self, repo, git, tmp_path):
         path = tmp_path / 's.db'
         writer = ScheduleStore(path)
-        await _credit(writer, repo.head(), F)
+        await _credit(writer, git, repo.head(), F)
         await _move(writer, git, repo.commit({'README.md': '1\n'}), 'k1')
         await advance_cursor(writer)
         tip = _tip_above(repo, {G: _test('b') + '# edit\n'})
@@ -612,7 +613,7 @@ async def _move_leaving_out(store, git, tip, run_key, *left_out, mode=Mode.LOG):
 @pytest.mark.asyncio
 class TestBoundCheck:
     async def test_a_file_left_out_after_n_minus_one_earlier_moves_is_a_breach(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
         await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2', config=BOUND3)
 
@@ -623,7 +624,7 @@ class TestBoundCheck:
         assert check.breaches == (BoundBreach(F, expected, 3),)
 
     async def test_a_file_left_out_after_n_minus_two_earlier_moves_is_no_breach(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
 
         check = await _move_leaving_out(store, git, repo.commit({'README.md': '2\n'}), 'k2', F)
@@ -636,7 +637,7 @@ class TestBoundCheck:
         assert check.breaches == (BoundBreach(G, None, 3),)
 
     async def test_rows_of_this_run_key_are_this_move_not_earlier_ones(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
 
         first = await _move_leaving_out(store, git, repo.commit({'README.md': '2\n'}), 'k2', F)
@@ -647,7 +648,7 @@ class TestBoundCheck:
 
     async def test_a_stacked_tree_planned_with_its_in_flight_base_is_no_breach(self, repo, git, store):
         root = repo.head()
-        await _credit(store, root, F)
+        await _credit(store, git, root, F)
         planned = await _states(
             store, git, tree_for(_tip_above(repo), root, members=2), in_flight_below=1, config=BOUND3,
         )
@@ -659,7 +660,7 @@ class TestBoundCheck:
         assert check.breaches == ()
 
     async def test_a_listing_git_cannot_give_makes_every_left_out_file_a_breach(self, repo, git, store, caplog):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         tip = repo.commit({'README.md': '1\n'})
         blind = _SeamGit(git, failing=frozenset({'first_parent'}))
 
@@ -672,7 +673,7 @@ class TestBoundCheck:
         assert 'bound unchecked' in caplog.text
 
     async def test_no_selection_is_no_breach(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         for key in ('k1', 'k2', 'k3', 'k4'):
             check = await _move(store, git, repo.commit({'README.md': f'{key}\n'}), key, config=BOUND3)
             assert check.breaches == ()
@@ -703,11 +704,11 @@ class _Stack:
 async def _stacked_on_landed_entries(repo: SchedRepo, git, store) -> _Stack:
     """F covered three recorded moves below the root R and G covered at R; three built-on entries landed above R,
     each a recorded move; a live batch entry of four built-on members, then the own tip, unlanded above them."""
-    await _credit(store, repo.head(), F)
+    await _credit(store, git, repo.head(), F)
     for n in range(1, 4):
         await _move(store, git, repo.commit({'README.md': f'{n}\n'}), f'k{n}', config=BOUND8)
     root = repo.head()
-    await _credit(store, root, G, run_key='rg')
+    await _credit(store, git, root, G, run_key='rg')
     landed: list[str] = []
     for n in range(4, 7):
         landed.append(repo.commit({'README.md': f'{n}\n'}))
@@ -801,33 +802,33 @@ class TestStackedOnLandedEntries:
 @pytest.mark.asyncio
 class TestLastGreenMainCommit:
     async def test_no_store_and_no_row_are_none(self, repo, git, store):
-        assert last_green_main_commit(store, git, F) is None
+        assert last_green_main_commit(store, git, F, config=CONFIG) is None
         assert not store.path.exists()
-        await _credit(store, repo.head(), G)
-        assert last_green_main_commit(store, git, F) is None
+        await _credit(store, git, repo.head(), G)
+        assert last_green_main_commit(store, git, F, config=CONFIG) is None
 
     async def test_coverage_at_a_landed_commit_is_that_commit(self, repo, git, store):
         covered = repo.head()
-        await _credit(store, covered, F)
+        await _credit(store, git, covered, F)
         repo.commit({'README.md': '1\n'})
 
-        assert last_green_main_commit(store, git, F) == covered
+        assert last_green_main_commit(store, git, F, config=CONFIG) == covered
 
     async def test_the_last_verdict_for_a_path_wins_even_at_an_older_commit(self, repo, git, store):
         older = repo.head()
         newer = repo.commit({'README.md': '1\n'})
-        await _credit(store, newer, F)
-        await _credit(store, older, F, run_key='r1')
+        await _credit(store, git, newer, F)
+        await _credit(store, git, older, F, run_key='r1')
 
-        assert last_green_main_commit(store, git, F) == older
+        assert last_green_main_commit(store, git, F, config=CONFIG) == older
 
     async def test_coverage_at_an_unlanded_tree_is_its_merge_base_with_main(self, repo, git, store):
         landed = repo.commit({'README.md': '1\n'})
         side = repo.branch_commit({'README.md': 'side\n'})
-        await _credit(store, side, F)
+        await _credit(store, git, side, F)
         repo.commit({'README.md': '2\n'})
 
-        assert last_green_main_commit(store, git, F) == landed
+        assert last_green_main_commit(store, git, F, config=CONFIG) == landed
 
 
 @pytest.mark.asyncio

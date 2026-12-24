@@ -352,7 +352,8 @@ class ReadoutScene:
         """file_coverage rows for *paths* under *run_key*, through state.record_verdict."""
         asyncio.run(
             record_verdict(
-                self.store, None, {'alpha': frozenset(paths)}, self.head(), run_key, Mode.LOG, now=at,
+                self.store, GitCli(self.root, 'main'), None, {'alpha': frozenset(paths)}, self.head(), run_key,
+                Mode.LOG, now=at, config=CONFIG,
             ),
         )
 

@@ -342,9 +342,10 @@ class TestScenario17:
 
     @pytest.mark.large
     async def test_scenario_17_writes_no_coverage_and_moves_no_cursor(self, scene, capsys):
+        schedule = scene.config().merge_test_schedule
         before = (
             read_store_status(scene.store),
-            {path: last_green_main_commit(scene.store, scene.git, path) for path in scene.enumeration},
+            {path: last_green_main_commit(scene.store, scene.git, path, config=schedule) for path in scene.enumeration},
             await read_newest_moves(scene.store, 50),
         )
 
@@ -352,7 +353,7 @@ class TestScenario17:
 
         after = (
             read_store_status(scene.store),
-            {path: last_green_main_commit(scene.store, scene.git, path) for path in scene.enumeration},
+            {path: last_green_main_commit(scene.store, scene.git, path, config=schedule) for path in scene.enumeration},
             await read_newest_moves(scene.store, 50),
         )
         assert after == before
