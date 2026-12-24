@@ -140,6 +140,7 @@ from fused_memory.services.triage_evidence import (
     EvaluatedTrial,
     Phase,
     TrialKey,
+    TrialRecord,
     WorkState,
 )
 from fused_memory.services.triage_observation import ObservedAction
@@ -289,19 +290,9 @@ def baseline_link(trial: EvaluatedTrial) -> BaselineLink | None:
     parent hash of its own; see :attr:`Membership.unhashed_links`.
     """
     record = trial.evidence.record
-    if (
-        record.linked_parent_id is None or record.stored_id is None
-        or record.parent_sha256 is None or record.child_sha256 is None
-        or record.linked_parent_id != record.parent_id
-    ):
+    if record.linked_parent_id != record.parent_id:
         return None
-    return BaselineLink(
-        project_id=record.project_id,
-        child_id=record.stored_id,
-        parent_id=record.linked_parent_id,
-        child_sha256=record.child_sha256,
-        parent_sha256=record.parent_sha256,
-    )
+    return _link(record, record.linked_parent_id)
 
 
 def withheld_link(trial: EvaluatedTrial) -> BaselineLink | None:
@@ -312,16 +303,22 @@ def withheld_link(trial: EvaluatedTrial) -> BaselineLink | None:
     sweep.
     """
     record = trial.evidence.record
+    if _action(trial) not in SEPARATIONS or record.linked_parent_id is not None:
+        return None
+    return _link(record, record.parent_id)
+
+
+def _link(record: TrialRecord, parent_id: str | None) -> BaselineLink | None:
+    """*record*'s stored write linked to *parent_id* at its pair's write-time texts; ``None`` when any is unknown."""
     if (
-        _action(trial) not in SEPARATIONS or record.linked_parent_id is not None
-        or record.stored_id is None or record.parent_id is None
+        parent_id is None or record.stored_id is None
         or record.parent_sha256 is None or record.child_sha256 is None
     ):
         return None
     return BaselineLink(
         project_id=record.project_id,
         child_id=record.stored_id,
-        parent_id=record.parent_id,
+        parent_id=parent_id,
         child_sha256=record.child_sha256,
         parent_sha256=record.parent_sha256,
     )
@@ -492,15 +489,15 @@ async def collect_membership(
         trials.extend(rows)
         after = rows[-1].cursor
     links: dict[BaselineLink, None] = {}
-    withheld: list[BaselineLink] = []
+    withheld_links: list[BaselineLink] = []
     linked: list[EvaluatedTrial] = []
     changed: list[EvaluatedTrial] = []
     retained: list[EvaluatedTrial] = []
     for trial in trials:
         link = baseline_link(trial)
         if link is None:
-            if (treated := withheld_link(trial)) is not None:
-                withheld.append(treated)
+            if (withheld := withheld_link(trial)) is not None:
+                withheld_links.append(withheld)
                 changed.append(trial)
             continue
         links[link] = None
@@ -523,7 +520,7 @@ async def collect_membership(
         retained=tuple(retained),
         controls=choice.controls,
         baseline_links=tuple(links),
-        withheld_links=tuple(withheld),
+        withheld_links=tuple(withheld_links),
         projects=frozenset(trial.evidence.record.project_id for trial in trials),
         unevaluated=sum(1 for trial in linked if _awaiting_verdict(trial)),
         verdict_lost=sum(
