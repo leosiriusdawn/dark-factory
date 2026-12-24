@@ -249,11 +249,13 @@ class KnownRedLeakTracker:
         groups: Mapping[_Key, Sequence[KnownRed]],
         settings: MergeKnownRedConfig,
     ) -> None:
-        searched = [group for key, group in groups.items() if key[0] == episode_id]
-        if not searched:
+        findings = [
+            await self._search_file(group, settings)
+            for key, group in groups.items() if key[0] == episode_id
+        ]
+        if not findings:
             logger.warning('known-red leaks: episode %s has no open entry in this pass; not searched', episode_id)
             return
-        findings = [await self._search_file(group, settings) for group in searched]
         causes = {search.cause.sha if search.cause is not None else None for search, _ in findings}
         cause_sha = next(iter(causes)) if len(causes) == 1 else None
         if cause_sha is not None and await self._joined(book, episode_id, cause_sha, groups):

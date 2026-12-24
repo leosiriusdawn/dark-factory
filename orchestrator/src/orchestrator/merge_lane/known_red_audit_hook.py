@@ -44,24 +44,23 @@ def _candidate_checks(node: PytestNode) -> tuple[FileCheck, ...]:
     )
 
 
-def _owner_of(node: PytestNode, owned: Mapping[tuple[str, str], str]) -> str | None:
-    keys = ((check.file, check.test_id) for check in _candidate_checks(node))
-    return next((owned[key] for key in keys if key in owned), None)
+def _owner_of(text: str, owned: Mapping[tuple[str, str], str]) -> str | None:
+    node = parse_node(text)
+    candidates = _candidate_checks(node) if isinstance(node, PytestNode) else ()
+    return next((owned[(c.file, c.test_id)] for c in candidates if (c.file, c.test_id) in owned), None)
+
+
+def _owners_among(book: KnownRedBook, nodes: Collection[str]) -> dict[str, str]:
+    owned = {(e.check.file, e.check.test_id): e.fix_task_id for e in book.open() if e.fix_task_id}
+    found = {text: _owner_of(text, owned) for text in nodes}
+    return {text: task_id for text, task_id in found.items() if task_id is not None}
 
 
 def audit_book_owners(book: KnownRedBook | None) -> BookOwners:
     """For the audit command, each asked node an open entry with a fix task holds, to that task; nothing otherwise."""
 
     def owners(command: str, nodes: Collection[str]) -> Mapping[str, str]:
-        if book is None or command != AUDIT_COMMAND:
-            return {}
-        owned = {(e.check.file, e.check.test_id): e.fix_task_id for e in book.open() if e.fix_task_id}
-        found: dict[str, str] = {}
-        for text in nodes:
-            node = parse_node(text)
-            if isinstance(node, PytestNode) and (task_id := _owner_of(node, owned)) is not None:
-                found[text] = task_id
-        return found
+        return {} if book is None or command != AUDIT_COMMAND else _owners_among(book, nodes)
 
     return owners
 
