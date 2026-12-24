@@ -1,0 +1,18 @@
+{
+  "task_id": "7250",
+  "reason": "verify_dispatch.py: VerifyDispatcher.dispatch judges a conflict decided on a speculative base by INV-3 and re-merges it when that base is dead (_dispatch_decided, _remerge_decided), requeuing it under a halt; _launch_replacement is the shared launch-or-discard tail of both re-merge paths",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_dispatch.py",
+      "baseline": 67,
+      "current": 74
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7288,
+      "current": 7295
+    }
+  ]
+}

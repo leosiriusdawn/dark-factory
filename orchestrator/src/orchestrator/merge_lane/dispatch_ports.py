@@ -137,10 +137,10 @@ class DispatchRemerge:
 
     previous_failed: Callable[[], bool]
     """Whether the last head result was a failure."""
-    claim_remerge_base: Callable[[RealMergeItem, str, SpecPermit | None], RemergeClaim]
+    claim_remerge_base: Callable[[SpeculativeItem, str, SpecPermit | None], RemergeClaim]
     emit_stale_discard: Callable[[str, str, RemergeBase], None]
     """``(task_id, reason, anchor)``: the ``speculative_discard`` row of a stale merge."""
-    remerge: Callable[[RealMergeItem, RemergeClaim], Awaitable[SpeculativeItem]]
+    remerge: Callable[[SpeculativeItem, RemergeClaim], Awaitable[SpeculativeItem]]
     """``(item, claim)``: re-merge *item*'s request onto the claim's anchor, keeping the CAS retries it spent."""
     dispatch_anchor: Callable[[RealMergeItem, str], DispatchAnchor]
     """(item, main_sha): the base policy for *item*, whether its tree lacks the live tip, and whether that tip is still provisional (``tip_pending``, task 12569) (merge_lane/remerge_base.py::dispatch_anchor)"""

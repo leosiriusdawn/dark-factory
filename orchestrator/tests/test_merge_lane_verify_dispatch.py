@@ -132,10 +132,10 @@ class _LivePolicy:
         self.ledger: PermitLedger[SpecPermit] = PermitLedger(asyncio.Semaphore(2), 2)
         self.dead: set[str] = set()
 
-    def inputs(self, item: RealMergeItem) -> tuple[list[InflightEntry], set[str]]:
+    def inputs(self, item: SpeculativeItem) -> tuple[list[InflightEntry], set[str]]:
         """The frontier without *item*'s own request, and the dead bases with
         *item*'s own commit added, as the worker hands them to the policy."""
-        own = (item.merge_result.merge_commit or '').strip()
+        own = (item.merge_result.merge_commit or '').strip() if isinstance(item, RealMergeItem) else ''
         frontier = [
             e for e in self.frontier if e.item.request.request_id != item.request.request_id
         ]
@@ -208,7 +208,7 @@ class _Ports:
         self.record('main_sha_or_empty', reader)
         return self.main
 
-    async def _remerge(self, item: RealMergeItem, claim: RemergeClaim) -> Any:
+    async def _remerge(self, item: SpeculativeItem, claim: RemergeClaim) -> Any:
         self.record('remerge', item.request.task_id)
         replacement = self.remerged if self.remerge_with is None else await self.remerge_with(claim)
         self.replacements.append(replacement)
@@ -228,7 +228,7 @@ class _Ports:
         return DispatchAnchor(RemergeBase(None, RemergeReason.NO_TIP), restack=False)
 
     def _claim_remerge_base(
-        self, item: RealMergeItem, main: str, permit: SpecPermit | None,
+        self, item: SpeculativeItem, main: str, permit: SpecPermit | None,
     ) -> RemergeClaim:
         if self.policy is None:
             return RemergeClaim(anchor=RemergeBase(tip=None, reason=RemergeReason.NO_TIP), permit=None)
@@ -1579,6 +1579,29 @@ class TestADecidedConflictOnADeadBase:
         assert isinstance(entry, InflightEntry) and entry.item is item
         assert entry.passthrough_outcome is item.immediate_outcome
         assert scene.ports.calls == []
+
+    @pytest.mark.parametrize('halt', ['operator', 'admission'])
+    async def test_a_halt_requeues_it_instead_of_remerging(self, scene: _Scene, halt: str) -> None:
+        """A halt holds new merges and verifies back, so the request is
+        requeued, as a built item is, rather than re-merged or delivered."""
+        dispatcher = scene.dispatcher(FakeVerifier(passes()))
+        item = await _speculative_conflict(scene)
+        scene.ports.dead_link = _DEAD_LINK
+        if halt == 'operator':
+            scene.halt.operator_halt('test halt')
+        else:
+            scene.ports.admission_halted = True
+
+        entry = await dispatcher.dispatch(item)
+
+        assert isinstance(entry, InflightEntry)
+        assert entry.status == InflightStatus.REQUEUED_PREDISPATCH
+        assert scene.ports.calls == [
+            ('main_sha_or_empty', 'dispatch chain check'),
+            ('cleanup_owned', None),
+            ('requeue_built_item', 'vd-1'),
+        ]
+        assert not item.request.result.done()
 
     async def test_a_remerge_that_raises_propagates(self, scene: _Scene) -> None:
         dispatcher = scene.dispatcher(FakeVerifier(passes()))
