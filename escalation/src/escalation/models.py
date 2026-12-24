@@ -1070,6 +1070,7 @@ class Sentinel(StrEnum):
     DURABLE_WRITE_DEAD_LETTER = 'durable-write-dead-letter'
     ENTITY_MINT_STORM = 'entity-mint-storm'
     FOLLOWUP_PROMOTION_FAILURE = 'followup-promotion-failure'
+    FUSED_MEMORY_ON_MERGE_RESTART = 'fused-memory-on-merge-restart'
     HOST_HALF_SUCCESSOR_FAILURE = 'host-half-successor-failure'
     INV12_OWNER_SWEEP = 'inv12-owner-sweep'
     L2_AMENDMENT_TRUNCATION = 'l2-amendment-truncation'
