@@ -322,11 +322,11 @@ class TestLegacyDecode:
 
 class TestIdempotentEvent:
     def test_projected_types_are_exactly_six(self) -> None:
-        assert IDEMPOTENT_EVENT_TYPES == frozenset({
+        assert frozenset({
             EventType.task_pinned, EventType.task_unpinned,
             EventType.pin_queue_reordered, EventType.pin_owner_changed,
             EventType.pin_journal_checkpoint, EventType.pin_dispatch_cohort,
-        })
+        }) == IDEMPOTENT_EVENT_TYPES
 
     def test_refuses_a_non_idempotent_type(self) -> None:
         with pytest.raises(ValueError, match='invocation_end'):

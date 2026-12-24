@@ -24,8 +24,9 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.pin_vocab import OverrideSource
 from shared.psi import PsiSample
-from shared.scheduler_overrides import OverrideSource, OverrideStore
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.config import (
     OrchestratorConfig,

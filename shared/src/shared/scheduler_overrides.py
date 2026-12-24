@@ -40,17 +40,16 @@ from collections.abc import Callable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from shared.pin_vocab import OverrideSource
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
 from shared.task_priorities import PRIORITY_TIERS, pinned_storage_refusal
 
 __all__ = [
     'VALID_CLEAR_FIELDS',
     'OverrideRow',
-    'OverrideSource',
     'OverrideStore',
     'OverrideValidationError',
     'ParkEvictionRequestStore',
@@ -125,22 +124,6 @@ VALID_CLEAR_FIELDS: frozenset[str] = frozenset(
     {'boost_tier', 'pinned', 'reserve_now', 'ttl'}
 )
 """The field names :meth:`OverrideStore.clear_override` accepts besides None."""
-
-
-class OverrideSource(StrEnum):
-    """Who owns an overrides row.
-
-    An operator write always takes ownership.  The starvation watchdog only
-    ever creates a row where none exists and only ever deletes rows it still
-    owns, so it can never clobber or clear an operator's override.  The
-    main-health fix owner pins at the head and moves every other pin back one
-    place in order; it never takes over an operator row, and it does take
-    over a watchdog row.
-    """
-
-    OPERATOR = 'operator'
-    STARVATION_WATCHDOG = 'starvation_watchdog'
-    MAIN_HEALTH_FIX = 'main_health_fix'
 
 
 class OverrideValidationError(ValueError):

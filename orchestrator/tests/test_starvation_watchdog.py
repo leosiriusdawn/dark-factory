@@ -7,7 +7,8 @@ signal, so a task that is merely old (backlog depth) never fires.
 from __future__ import annotations
 
 import pytest
-from shared.scheduler_overrides import OverrideRow, OverrideSource
+from shared.pin_vocab import OverrideSource
+from shared.scheduler_overrides import OverrideRow
 
 from orchestrator.config import StarvationWatchdogConfig
 from orchestrator.pin_reservation import Blocker, BlockerKind

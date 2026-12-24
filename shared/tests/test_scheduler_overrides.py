@@ -54,7 +54,8 @@ class TestSchema:
 
 class TestSetGet:
     def test_set_boost_then_get_overrides_returns_row(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideRow, OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'task-A', boost_tier='high')
@@ -547,7 +548,8 @@ class TestSeparateDB:
         SQLite file from taskmaster state.  If someone ever consolidates the
         storage, this test will fail and force a conscious decision.
         """
-        from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideRow, OverrideStore
 
         db_path = tmp_path / 'scheduler_overrides.db'
         store = OverrideStore(db_path)
@@ -615,7 +617,8 @@ def _write_legacy_overrides_db(db_path: Path) -> None:
 
 class TestOverrideSource:
     def test_operator_pin_reads_back_operator_owned(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'A', pinned=True)
@@ -626,7 +629,8 @@ class TestOverrideSource:
         assert row.source is OverrideSource.OPERATOR
 
     def test_legacy_db_migrates_to_operator_source(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         db_path = tmp_path / 'scheduler_overrides.db'
         _write_legacy_overrides_db(db_path)
@@ -643,7 +647,7 @@ class TestOverrideSource:
     def test_source_vocabulary_is_closed(self) -> None:
         from enum import StrEnum
 
-        from shared.scheduler_overrides import OverrideSource
+        from shared.pin_vocab import OverrideSource
 
         assert issubclass(OverrideSource, StrEnum)
         assert {s.value for s in OverrideSource} == {
@@ -664,7 +668,8 @@ def _raw_row(db_path: Path, task_id: str) -> tuple[object, ...] | None:
 
 class TestWatchdogPin:
     def test_create_appends_after_operator_pins(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'O1', pinned=True)
@@ -721,7 +726,8 @@ class TestWatchdogPin:
     def test_operator_write_takes_ownership_of_a_watchdog_pin(
         self, tmp_path: Path
     ) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.create_watchdog_pin(
@@ -734,7 +740,8 @@ class TestWatchdogPin:
         assert store.get_overrides('proj')['W'].pinned is True
 
     def test_count_pins_counts_pinned_rows_of_one_source(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         ttl = datetime(2026, 10, 29, tzinfo=UTC)
@@ -770,7 +777,8 @@ class TestMainHealthFixPin:
     def test_empty_queue_pins_the_fix_first_with_reserve_now(
         self, tmp_path: Path
     ) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
 
@@ -786,7 +794,8 @@ class TestMainHealthFixPin:
     def test_fix_goes_ahead_of_operator_pins_which_keep_their_settings(
         self, tmp_path: Path
     ) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         ttl = datetime(2026, 12, 1, tzinfo=UTC)
@@ -924,7 +933,8 @@ class TestMainHealthFixPin:
     def test_watchdog_row_is_taken_over_at_the_head_without_ttl(
         self, tmp_path: Path
     ) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'O1', pinned=True)

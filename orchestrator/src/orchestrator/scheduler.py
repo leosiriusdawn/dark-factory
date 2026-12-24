@@ -54,11 +54,11 @@ from shared.mcp_envelope import (
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY, carrier_held
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
+from shared.pin_vocab import OverrideSource
 from shared.project_layout import scheduler_state_json
 from shared.psi import PsiSample, read_psi_sample
 from shared.scheduler_overrides import (
     OverrideRow,
-    OverrideSource,
     OverrideStore,
     ParkEvictionRequestStore,
 )
