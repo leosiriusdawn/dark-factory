@@ -132,12 +132,12 @@ class _Scene:
     ) -> MergeOutcome | MainRedRelease:
         """One red, and every probe and control it spawned run to the end with main answering *answer*.
 
-        A PREEXISTING answer says main was seen failing every one of *checks*.
+        A PREEXISTING answer says main failed every one of *checks* twice.
         """
         preexisting = answer is MainProbeAnswer.PREEXISTING
         verdict = MainProbeVerdict(
             answer, MAIN if preexisting else '',
-            failing_on_main=frozenset().union(*(c.covered.node_ids for c in checks)) if preexisting else frozenset(),
+            failed_twice_on_main=frozenset(c.run_check.test_id for c in checks) if preexisting else frozenset(),
         )
         with patch(
             'orchestrator.merge_lane.main_health_probe.main_probe_verdict', new=AsyncMock(return_value=verdict),
@@ -439,7 +439,9 @@ class TestArmConfirmed:
     async def test_arm_from_probe_still_arms_with_probe_and_its_fix_task(self, tmp_path) -> None:
         scene = await make_book(tmp_path)
 
-        verdict = MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN, failing_on_main=T.covered.node_ids)
+        verdict = MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN, failed_twice_on_main=frozenset({T.run_check.test_id}),
+        )
 
         await arm_from_probe(scene.book, (T,), verdict, FIX_TASK)
 
@@ -448,12 +450,20 @@ class TestArmConfirmed:
             T, ArmSource.PROBE, FIX_TASK, MAIN, None,
         )
 
-    async def test_arm_from_probe_arms_nothing_main_was_not_seen_failing(self, tmp_path) -> None:
+    async def test_arm_from_probe_arms_nothing_main_did_not_fail_twice(self, tmp_path) -> None:
         scene = await make_book(tmp_path)
         verdict = MainProbeVerdict(
-            MainProbeAnswer.PREEXISTING, MAIN, failing_on_main=frozenset({'pkg/tests/test_other.py::test_x'}),
+            MainProbeAnswer.PREEXISTING, MAIN, failed_twice_on_main=frozenset({'pkg/tests/test_other.py::test_x'}),
         )
 
         await arm_from_probe(scene.book, (T, NON_COLLECTING), verdict, FIX_TASK)
+
+        assert scene.book.open() == ()
+
+    async def test_arm_from_probe_ignores_a_module_relative_spelling(self, tmp_path) -> None:
+        scene = await make_book(tmp_path)
+        verdict = MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN, failed_twice_on_main=frozenset({T.test_id}))
+
+        await arm_from_probe(scene.book, (T,), verdict, FIX_TASK)
 
         assert scene.book.open() == ()
