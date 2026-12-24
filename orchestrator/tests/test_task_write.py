@@ -1,4 +1,4 @@
-"""MetadataWriteFailed and metadata_write_failure: when an update_task reply did not land.
+"""The update_task write contract: the TaskMetadataWriter port, MetadataWriteFailed, and metadata_write_failure.
 
 The classifier reads the JSON-RPC body ``Scheduler.dispatch_tool`` returns, so
 every case here is a hand-built body.
@@ -9,6 +9,7 @@ import copy
 import pickle
 from collections.abc import MutableMapping
 from typing import Any
+from unittest.mock import create_autospec
 
 import pytest
 from _tool_reply_fixtures import (
@@ -18,8 +19,8 @@ from _tool_reply_fixtures import (
     structured_result,
 )
 from shared.mcp_envelope import EnvelopeParseError, EnvelopeShape
-from shared.task_metadata_wire import MetadataMode
 
+from orchestrator.scheduler import SchedulerFacade
 from orchestrator.task_write import MetadataWriteFailed, TaskMetadataWriter, metadata_write_failure
 
 
@@ -175,21 +176,16 @@ def test_a_copied_failure_keeps_its_one_cause():
     assert copied.reason == failure.reason
 
 
-class _SchedulerShapedRecorder:
-    def __init__(self) -> None:
-        self.writes: list[tuple[str, str | dict, MetadataMode]] = []
-
-    async def update_task(
-        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> None:
-        self.writes.append((task_id, metadata, metadata_mode))
+def _as_writer(scheduler: SchedulerFacade) -> TaskMetadataWriter:
+    return scheduler.update_task
 
 
 @pytest.mark.asyncio
-async def test_the_scheduler_update_task_shape_is_a_task_metadata_writer() -> None:
-    recorder = _SchedulerShapedRecorder()
-    writer: TaskMetadataWriter = recorder.update_task
+async def test_the_scheduler_facade_update_task_is_a_task_metadata_writer() -> None:
+    scheduler = create_autospec(SchedulerFacade, instance=True)
 
-    await writer('7', {'strand_converted': {'shape': 'x'}}, metadata_mode='merge')
+    await _as_writer(scheduler)('7', {'strand_converted': {'shape': 'x'}}, metadata_mode='merge')
 
-    assert recorder.writes == [('7', {'strand_converted': {'shape': 'x'}}, 'merge')]
+    scheduler.update_task.assert_awaited_once_with(
+        '7', {'strand_converted': {'shape': 'x'}}, metadata_mode='merge',
+    )
