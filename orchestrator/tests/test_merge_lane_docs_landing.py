@@ -748,25 +748,31 @@ class TestADocsLaneRequestRidesBehindAVerifyingCodeRequest:
 
     async def test_it_is_stacked_on_the_code_request_and_lands_after_it(self, scene: _Scene) -> None:
         remote_release = asyncio.Event()
-        async with _running_lane(scene, verify_host_policy='prefer_remote', remote_release=remote_release) as run:
+        release_d = asyncio.Event()
+        async with _running_lane(
+            scene, held={'dl-d': release_d}, verify_host_policy='prefer_remote', remote_release=remote_release,
+        ) as run:
             seed = git(run.repo, 'rev-parse', 'main')
             req_a = await run.submit('dl-a', _CODE_CHANGE)
             await poll_responsive(lambda: run.state_of(req_a) == 'verifying', timeout=_SETTLE_SECS, label='A to verify')
             req_d = await run.submit('dl-d', _DOCS_CHANGE)
             assert req_d.lane == 'docs'
-            await poll_responsive(
-                lambda: run.rows(EventType.merge_verify, req_d) != [],
-                timeout=_SETTLE_SECS, label='D verified while A is held on the remote',
+            await wait_responsive(
+                run.entered['dl-d'].wait(), timeout=_SETTLE_SECS,
+                label='D verifying on local while A is held on the remote',
             )
 
             assert not req_d.result.done()
             assert git(run.repo, 'rev-parse', 'main') == seed
 
-            await poll_responsive(
-                lambda: req_a.result.done(), timeout=_SETTLE_SECS, label='D settles while A is held on the remote',
-            )
             remote_release.set()
             outcome_a = await run.outcome(req_a)
+
+            assert not req_d.result.done()
+            assert outcome_a.vouched_by is None, outcome_a
+            assert git(run.repo, 'rev-parse', 'main') == outcome_a.merge_sha
+
+            release_d.set()
             outcome_d = await run.outcome(req_d)
 
         assert (outcome_a.status, outcome_d.status) == ('done', 'done'), (outcome_a, outcome_d)
@@ -774,6 +780,7 @@ class TestADocsLaneRequestRidesBehindAVerifyingCodeRequest:
         assert run.docs_routes(req_d) == ['pipeline']
         assert run.docs_routes(req_a) == [None]
         [a_verify] = run.rows(EventType.merge_verify, req_a)
+        assert a_verify['runner'] == 'remote-docs-lane'
         assert [row['base_sha'] for row in run.rows(EventType.speculative_merge, req_d)] == [a_verify['merge_sha']]
         assert 'docs_delta' not in [row['reason'] for row in run.rows(EventType.merge_reverify_gate, req_a)]
         assert run.docs_lane_gates(req_d) == []
