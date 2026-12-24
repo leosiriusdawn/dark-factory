@@ -5,7 +5,10 @@ uncalled built-ins are denied inside ``invoke_agent`` itself (task 14135), so
 tests assert on the argv ``invoke_agent`` hands its runner for the captured
 ``invoke_with_cap_retry`` / ``invoke_agent`` kwargs, not on the role attribute
 alone. The spawn env is rendered the same way, so a call site's env_overrides
-are checked after every layer ``invoke_agent`` adds over them.
+are checked after the layers ``invoke_agent``'s unsandboxed claude path adds
+over them (``apply_mcp_startup_env``, the bash-cwd reset, the
+``agent_subprocess_env`` merge); ``invoke_agent_env`` names the layers it does
+not render.
 """
 
 from __future__ import annotations
@@ -81,7 +84,13 @@ async def invoke_agent_env(
     """The env the real ``invoke_agent`` hands its runner for *dispatch_kwargs*.
 
     Forwards what ``invoke_agent_argv`` does, with the same fallbacks, plus
-    ``env_overrides``.
+    ``env_overrides``, so the env is the unsandboxed claude path's. The layers
+    the other dropped keys add are NOT rendered, and a clobber by one of them
+    stays invisible here: ``claude_md_in_system_prompt`` (the CLAUDE.md
+    disable var), ``config_dir`` (``CLAUDE_CONFIG_DIR``), ``spawn_env``
+    (``CLAUDE_SPAWN_*``), ``oauth_token`` (the credential var), and
+    ``sandbox_modules`` / ``sandbox_extras`` / ``canon_root`` (the sandbox
+    git-config layer and the whole sandboxed sub-path).
     """
     _, env = await _render_spawn(dispatch_kwargs, (*_ARGV_SHAPING_KEYS, 'env_overrides'), cwd=cwd)
     return env
