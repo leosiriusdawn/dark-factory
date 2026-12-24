@@ -339,7 +339,7 @@ import time
 import unittest.mock
 import uuid
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, NamedTuple, assert_never
 
@@ -2388,7 +2388,7 @@ def _df_private_tempdir_parent(tmp_path_factory: pytest.TempPathFactory) -> Path
 
 
 @pytest.fixture(autouse=True)
-def private_tempdir(_df_private_tempdir_parent: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def private_tempdir(_df_private_tempdir_parent: Path) -> Iterator[Path]:
     """Re-base ``tempfile.gettempdir()`` onto a fresh, empty, private dir for this test.
 
     Every in-process scratch-root owner resolves its default root through
@@ -2397,10 +2397,14 @@ def private_tempdir(_df_private_tempdir_parent: Path, monkeypatch: pytest.Monkey
     (a sweep of a ~300k-entry /tmp blocked for >300s in esc-5296-7). Autouse, so
     safety never rests on which test first set a sweep's once-per-process mark.
     Request it by name to plant dirs a default-rooted sweep should see.
+
+    It patches through its own ``MonkeyPatch``, not the test's, so a test that
+    calls ``monkeypatch.undo()`` mid-test cannot lift the confinement.
     """
     root = Path(tempfile.mkdtemp(dir=_df_private_tempdir_parent))
-    monkeypatch.setattr(tempfile, 'tempdir', str(root))
-    return root
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tempfile, 'tempdir', str(root))
+        yield root
 
 
 # Above Linux's PID_MAX_LIMIT (2**22): no process can ever own this PID.

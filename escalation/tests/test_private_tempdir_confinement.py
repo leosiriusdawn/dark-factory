@@ -1,7 +1,7 @@
 """Pins escalation/tests' arming of the suite-wide private tempdir (task 11171, D15).
 
 It is armed by ``df_pytest_isolation.py::arm_private_tempdir``; the full contract
-is ``shared/tests/test_usage_gate_sweep_confinement.py``.
+is ``shared/tests/test_private_tempdir.py``.
 """
 
 from __future__ import annotations

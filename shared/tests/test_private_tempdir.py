@@ -33,13 +33,23 @@ def _fresh_usage_gate_sweep_mark():
     reset_sweep_once_state(PROBE_PREFIX)
 
 
-def test_the_tempdir_is_a_fresh_private_dir_beside_tmp_path(
-    private_tempdir, tmp_path, tmp_path_factory,
+def test_a_test_that_never_asks_for_it_still_gets_a_fresh_private_tempdir_beside_tmp_path(
+    tmp_path, tmp_path_factory,
 ):
+    tempdir = Path(tempfile.gettempdir())
+    assert tempdir.is_relative_to(tmp_path_factory.getbasetemp()), (
+        f'tempfile.gettempdir() is {tempdir}, outside pytest\'s basetemp, in a test '
+        f'that never asks for private_tempdir: the fixture is no longer autouse'
+    )
+    assert not tempdir.is_relative_to(tmp_path)
+    assert list(tempdir.iterdir()) == []
+
+
+def test_a_mid_test_monkeypatch_undo_cannot_lift_the_confinement(monkeypatch, private_tempdir):
+    monkeypatch.setattr(tempfile, 'tempdir', None)
+    monkeypatch.undo()
+
     assert Path(tempfile.gettempdir()) == private_tempdir
-    assert private_tempdir.is_relative_to(tmp_path_factory.getbasetemp())
-    assert not private_tempdir.is_relative_to(tmp_path)
-    assert list(private_tempdir.iterdir()) == []
 
 
 def test_a_gate_with_no_scratch_root_sweeps_and_keeps_its_probe_dir_in_the_private_tempdir(
