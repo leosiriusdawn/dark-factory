@@ -119,8 +119,7 @@ from orchestrator.review_due import (
     first_completion_gate,
     human_gate_chain,
 )
-from orchestrator.scheduler import SetTaskStatusRejected
-from orchestrator.status_write import Written, file_and_block
+from orchestrator.status_write import Failed, Rejected, Written, file_and_block, write_status
 from orchestrator.stop_instruction import detect_stop_instruction
 from orchestrator.systemd_inspect import (
     _deterministic_deploy_health_verdict,
@@ -250,6 +249,10 @@ SELF_RESTART_FAILURE_CATEGORY: str = 'infra_issue'
 
 # The actor named in this runner's own filings and their log lines.
 _RUNNER_ACTOR = 'DeterministicRunner'
+
+# The sites write_status names in its log lines for the done and re-arm writes.
+_DONE_WRITE_SITE = 'DeterministicRunner done write'
+_REARM_SITE = 'DeterministicRunner._rearm_predicate'
 
 # Task 2803 (γ, PRD plans/operational-ask-routing-prd.md): stable, fixed
 # token emitted on a pure-gate born-at-L2 escalation's summary/detail when
@@ -1483,6 +1486,45 @@ class DeterministicRunner:
             logger.info('DeterministicRunner: task %s blocked — %s', task_id, draft.category)
         return WorkflowOutcome.BLOCKED
 
+    async def _write_done(
+        self,
+        task_id: str,
+        done_provenance: dict,
+        *,
+        description: str,
+        category: str = 'infra_issue',
+    ) -> WorkflowOutcome | Failed:
+        """Write done; a refused write blocks the task behind one *category* escalation naming the refusal.
+
+        A refusal reporting the row already terminal lost a race, so it is DONE
+        with nothing filed. ``metadata=None`` skips the deploy-phase advance:
+        the action ran and only the done write was refused. A write that
+        raised (``set_task_status``'s transient-exhaustion ``RuntimeError``
+        included) comes back as :class:`Failed` for the caller to route.
+        """
+        outcome = await write_status(
+            self.scheduler, task_id, TaskStatus.DONE,
+            done_provenance=done_provenance, site=_DONE_WRITE_SITE,
+        )
+        match outcome:
+            case Written():
+                return WorkflowOutcome.DONE
+            case Rejected(error=error) if error.row_already_terminal:
+                logger.info(
+                    'DeterministicRunner: task %s done write refused but the row is '
+                    'already %s — nothing to block',
+                    task_id, error.old_status,
+                )
+                return WorkflowOutcome.DONE
+            case Rejected(error=error):
+                refused = describe_refused_done(error, description=description)
+                return await self._file_infra_issue_and_block(
+                    task_id, summary=refused.summary, detail=refused.detail,
+                    metadata=None, category=category,
+                )
+            case Failed():
+                return outcome
+
     async def _set_done(
         self,
         task_id: str,
@@ -1491,35 +1533,13 @@ class DeterministicRunner:
         description: str,
         category: str = 'infra_issue',
     ) -> WorkflowOutcome:
-        """Write done; a refused write blocks the task behind one *category* escalation naming the refusal.
-
-        A refusal reporting the row already terminal lost a race, so it is DONE
-        with nothing filed. ``metadata=None`` skips the deploy-phase advance:
-        the action ran and only the done write was refused. Any other
-        exception, including ``set_task_status``'s transient-exhaustion
-        ``RuntimeError``, propagates.
-        """
-        try:
-            await self.scheduler.set_task_status(task_id, 'done', done_provenance=done_provenance)
-        except SetTaskStatusRejected as exc:
-            if exc.row_already_terminal:
-                logger.info(
-                    'DeterministicRunner: task %s done write refused but the row is '
-                    'already %s — nothing to block',
-                    task_id, exc.old_status,
-                )
-                return WorkflowOutcome.DONE
-            logger.warning(
-                'DeterministicRunner: task %s done write refused (%s) — blocking '
-                'behind an escalation instead of leaving the task pending: %s',
-                task_id, exc.error_code, exc,
-            )
-            refused = describe_refused_done(exc, description=description)
-            return await self._file_infra_issue_and_block(
-                task_id, summary=refused.summary, detail=refused.detail,
-                metadata=None, category=category,
-            )
-        return WorkflowOutcome.DONE
+        """:meth:`_write_done`, with a write that raised propagating its exception."""
+        outcome = await self._write_done(
+            task_id, done_provenance, description=description, category=category,
+        )
+        if isinstance(outcome, Failed):
+            raise outcome.exc
+        return outcome
 
     async def _file_stop_instruction_and_block(
         self,
@@ -1958,33 +1978,30 @@ class DeterministicRunner:
                 'pid=%s unit=%s — setting done',
                 task_id, pid, target_unit,
             )
-            try:
-                return await self._set_done(
-                    task_id,
-                    _build_done_provenance(
-                        _deploy_done_kind(target_unit),
-                        pid=pid,
-                        active_enter_timestamp=active_enter_timestamp,
-                        unit=target_unit,
-                    ),
-                    description=description,
-                )
-            except Exception as exc:
-                # set_task_status already exhausted its own transient retry
-                # budget (the shared orchestrator.fm_retry schedule, task
-                # 2706) before raising — the connection may still be
-                # severed.  Retry the done-write within the SAME writeback
-                # budget rather than letting this propagate out of run()
-                # (stamped stays True — no re-stamp).
-                logger.warning(
-                    'DeterministicRunner: task %s done-write failed (attempt %d/%d): '
-                    '%s: %s — connection may still be severed; retrying',
-                    task_id, attempt + 1, attempts,
-                    type(exc).__name__, exc,
-                )
-                if attempt < len(backoffs):
-                    await self._sleeper(backoffs[attempt])
-                continue
+            done = await self._write_done(
+                task_id,
+                _build_done_provenance(
+                    _deploy_done_kind(target_unit),
+                    pid=pid,
+                    active_enter_timestamp=active_enter_timestamp,
+                    unit=target_unit,
+                ),
+                description=description,
+            )
+            if not isinstance(done, Failed):
+                return done
+            # set_task_status already exhausted its own transient retry budget
+            # (the shared orchestrator.fm_retry schedule, task 2706) before
+            # raising — the connection may still be severed.  Retry the
+            # done-write within the SAME writeback budget (stamped stays True —
+            # no re-stamp).
+            logger.info(
+                'DeterministicRunner: task %s done-write attempt %d/%d failed — '
+                'connection may still be severed; retrying',
+                task_id, attempt + 1, attempts,
+            )
+            if attempt < len(backoffs):
+                await self._sleeper(backoffs[attempt])
 
         # Budget exhausted — fused-memory never recovered in-window.  File a
         # durable, connection-independent local escalation (EscalationQueue.submit
@@ -2665,15 +2682,19 @@ class DeterministicRunner:
             task_id, record.consecutive, self._predicate_recheck_stall_cap, next_check_at,
             render_verdict(verdict),
         )
-        try:
-            await self.scheduler.set_task_status(task_id, 'pending')
-        except Exception as exc:
-            logger.warning(
-                'DeterministicRunner: task %s pending-status writeback failed after the '
-                're-arm (%s: %s) — milestone.at is already advanced, so the gate stays '
-                'withheld until next_check_at regardless',
-                task_id, type(exc).__name__, exc,
-            )
+        status_write = await write_status(
+            self.scheduler, task_id, TaskStatus.PENDING, site=_REARM_SITE,
+        )
+        match status_write:
+            case Written():
+                pass
+            case Rejected() | Failed():
+                logger.info(
+                    'DeterministicRunner: task %s re-arm pending write lost — milestone.at '
+                    'is already advanced, so the gate stays withheld until next_check_at '
+                    'regardless',
+                    task_id,
+                )
         return WorkflowOutcome.REQUEUED
 
     async def _stall_predicate(
@@ -3713,8 +3734,8 @@ class DeterministicRunner:
 
                 async def _completion_failure(exc: Exception) -> WorkflowOutcome:
                     # Defense-in-depth (task 2004): ANY exception in the restart-fn ->
-                    # stamp -> scheduled-done-write window (including a terminal write
-                    # rejected by the provenance validator) must surface LOUDLY instead
+                    # stamp window, and a scheduled-done write that raised (a refused
+                    # one blocks through _write_done itself), must surface LOUDLY instead
                     # of bubbling past Harness._run_slot's generic `except Exception`
                     # handler, which returns a silent BLOCKED TaskReport with no
                     # escalation and no way to self-heal — the exact signature observed
@@ -3788,25 +3809,27 @@ class DeterministicRunner:
                             'fire_delay_secs': on_active_secs,
                         }},
                     )
-
-                    if not always_escalates:
-                        logger.info(
-                            'DeterministicRunner: task %s self-restart scheduled — '
-                            'transient_unit=%s on_active_secs=%d — setting done',
-                            task_id, transient_unit, on_active_secs,
-                        )
-                        return await self._set_done(
-                            task_id,
-                            _build_done_provenance(
-                                SCHEDULED_DEPLOY_PROVENANCE_KIND,
-                                unit=target_unit,
-                                transient_unit=transient_unit,
-                                fire_delay_secs=on_active_secs,
-                            ),
-                            description=description,
-                        )
+                    scheduled_provenance = _build_done_provenance(
+                        SCHEDULED_DEPLOY_PROVENANCE_KIND,
+                        unit=target_unit,
+                        transient_unit=transient_unit,
+                        fire_delay_secs=on_active_secs,
+                    )
                 except Exception as exc:
                     return await _completion_failure(exc)
+
+                if not always_escalates:
+                    logger.info(
+                        'DeterministicRunner: task %s self-restart scheduled — '
+                        'transient_unit=%s on_active_secs=%d — setting done',
+                        task_id, transient_unit, on_active_secs,
+                    )
+                    done = await self._write_done(
+                        task_id, scheduled_provenance, description=description,
+                    )
+                    if isinstance(done, Failed):
+                        return await _completion_failure(done.exc)
+                    return done
                 # always_escalates=True (act-then-ask, non-exemplar): fall through
                 # to the gate (section 3) WITHOUT running the blocking cross-unit
                 # deploy.  The `if not self_target:` guard below ensures the
