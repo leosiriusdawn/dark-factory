@@ -1,0 +1,156 @@
+"""MetadataWriteFailed and metadata_write_failure: when an update_task reply did not land.
+
+The classifier reads the JSON-RPC body ``Scheduler.dispatch_tool`` returns, so
+every case here is a hand-built body.
+"""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import pytest
+
+from orchestrator.task_write import MetadataWriteFailed, metadata_write_failure
+from shared.mcp_envelope import EnvelopeShape
+
+
+def _structured(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'result': {
+            'structuredContent': payload,
+            'content': [{'type': 'text', 'text': json.dumps(payload)}],
+        },
+    }
+
+
+def _text_only(payload: dict[str, Any]) -> dict[str, Any]:
+    return {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]},
+    }
+
+
+_DONE_PROVENANCE_REFUSAL = {
+    'error': 'done_provenance_via_update_task',
+    'error_type': 'DoneProvenanceWriteAuthorityError',
+    'task_id': '7',
+}
+
+
+@pytest.mark.parametrize('body', [
+    _structured({
+        'id': '7', 'message': 'updated', 'updated': True,
+        'updated_task': {'id': '7', 'metadata': {}},
+    }),
+    _text_only({'id': '7', 'title': 'T', 'description': 'D'}),
+], ids=['structured', 'text-only'])
+def test_a_landed_write_is_no_failure(body):
+    assert metadata_write_failure('7', body) is None
+
+
+@pytest.mark.parametrize('wrap', [_structured, _text_only], ids=['structured', 'text-only'])
+def test_a_refusal_is_a_failure_carrying_the_reply_verbatim(wrap):
+    failure = metadata_write_failure('7', wrap(_DONE_PROVENANCE_REFUSAL))
+
+    assert failure is not None
+    assert failure.task_id == '7'
+    assert failure.error_type == 'DoneProvenanceWriteAuthorityError'
+    assert failure.rejection == _DONE_PROVENANCE_REFUSAL
+    assert failure.transport is None
+    assert failure.envelope is None
+    assert 'DoneProvenanceWriteAuthorityError' in failure.reason
+    assert failure.rejection is not None
+    with pytest.raises(TypeError):
+        failure.rejection['error'] = 'rewritten'  # type: ignore[index]
+
+
+@pytest.mark.parametrize('payload', [
+    {'success': False, 'error_type': 'X'},
+    {},
+], ids=['success-false', 'empty'])
+def test_a_reply_without_a_positive_write_signal_is_a_refusal(payload):
+    failure = metadata_write_failure('7', _structured(payload))
+
+    assert failure is not None
+    assert failure.rejection == payload
+
+
+def test_an_is_error_envelope_is_an_unreadable_failure():
+    body = {
+        'jsonrpc': '2.0',
+        'id': 1,
+        'result': {
+            'isError': True,
+            'content': [{'type': 'text', 'text': 'Error: backend refused'}],
+        },
+    }
+
+    failure = metadata_write_failure('7', body)
+
+    assert failure is not None
+    assert failure.envelope is not None
+    assert failure.envelope.shape is EnvelopeShape.IS_ERROR
+    assert 'IS_ERROR' in failure.reason
+    assert 'backend refused' in failure.reason
+    assert failure.rejection is None
+    assert failure.transport is None
+    assert failure.error_type is None
+
+
+def test_a_json_rpc_error_body_is_an_unreadable_failure():
+    body = {'jsonrpc': '2.0', 'id': 1, 'error': {'code': -32603, 'message': 'internal'}}
+
+    failure = metadata_write_failure('7', body)
+
+    assert failure is not None
+    assert failure.envelope is not None
+    assert failure.envelope.shape is EnvelopeShape.JSON_RPC_ERROR
+    assert 'JSON_RPC_ERROR' in failure.reason
+    assert failure.rejection is None
+    assert failure.transport is None
+    assert failure.error_type is None
+
+
+def test_an_unreachable_backend_is_a_transport_failure():
+    exc = ConnectionError('fused-memory is down')
+
+    failure = MetadataWriteFailed.unreachable('7', exc)
+
+    assert failure.transport is exc
+    assert 'ConnectionError' in failure.reason
+    assert 'fused-memory is down' in failure.reason
+    assert failure.rejection is None
+    assert failure.envelope is None
+    assert failure.error_type is None
+
+
+def test_str_names_the_task_and_the_reason():
+    failure = MetadataWriteFailed.refused('7', _DONE_PROVENANCE_REFUSAL)
+
+    rendered = str(failure)
+
+    assert '7' in rendered
+    assert failure.reason in rendered
+
+
+def test_a_failure_with_no_cause_is_refused():
+    with pytest.raises(ValueError, match='exactly one cause'):
+        MetadataWriteFailed('7')
+
+
+def test_a_failure_with_two_causes_is_refused_naming_them():
+    exc = ConnectionError('down')
+
+    with pytest.raises(ValueError, match='exactly one cause') as raised:
+        MetadataWriteFailed('7', rejection=_DONE_PROVENANCE_REFUSAL, transport=exc)
+
+    assert 'down' in str(raised.value)
+    assert 'DoneProvenanceWriteAuthorityError' in str(raised.value)
+
+
+def test_refused_will_not_wrap_a_reply_that_reads_as_a_landed_write():
+    with pytest.raises(ValueError):
+        MetadataWriteFailed.refused('7', {'id': '7', 'title': 'T'})
