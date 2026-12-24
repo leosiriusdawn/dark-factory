@@ -28,6 +28,11 @@ from _batch_state_scene import (
     running,
     task_request,
 )
+from _known_red_fakes import ByShaRunner
+from _known_red_lane_scene import scenario_18, scenario_23
+from _known_red_leak_rig import T as LEAK_T
+from _known_red_leak_rig import W as LEAK_W
+from _known_red_leak_rig import red_from, rig_of
 from _merge_lane_fakes import (
     TreeKeyedRemote,
     TreeKeyedVerifier,
@@ -94,6 +99,10 @@ NO_ROWS_KIND_BY_SECTION = {
     'builds cut short': 'chain_build',
     'queue depth by day': 'merge_heartbeat',
     'queue wait by day': 'merge_finalized',
+    'verifies that passed over a known red': 'over_known_red merge_verify',
+    'known-red releases, by source and by release count': 'merge_main_red_release',
+    'leaks by class': 'classified merge_schedule_leak',
+    'landed requests named as a causing landing': 'cause_task_id merge_schedule_leak',
 }
 
 #: The lineage shadow's sections (task 13293), after the batch evidence's; each opens with its counting rule.
@@ -1069,4 +1078,77 @@ class TestLineageShadowSections:
         assert self.lineage_section_of(db, 'verify seconds run after a base died, by cause', capsys) == [
             '  link_decided withdrawn: 500.0s, n 1',
             '  already counted under an earlier death: 1',
+        ]
+
+
+# ---------------------------------------------------------------------------
+# The known-red rows (rotating-schedule PRD 6.12 row 3, task 12442)
+# ---------------------------------------------------------------------------
+
+
+def expected_tally(counts: Counter[str], *, depth: int = 2) -> list[str]:
+    return [f'{"  " * depth}{label}: {count}' for label, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+async def readout_of_db(db: Path, capsys: pytest.CaptureFixture[str]) -> tuple[dict[str, list[str]], datetime]:
+    """The readout's sections over *db* for the day up to a minute after its last row, and that instant."""
+    now = last_row_at(db) + timedelta(minutes=1)
+    return sections(await asyncio.to_thread(run_readout, db, capsys, window='1d', now=now)), now
+
+
+def release_lines(rows: list[Row]) -> list[str]:
+    sources = Counter(row['data']['source'] for row in rows)
+    counts = Counter(str(row['data']['release_count']) for row in rows)
+    return ['  by source', *expected_tally(sources), '  by release count', *expected_tally(counts)]
+
+
+@pytest.mark.asyncio
+class TestKnownRedSections:
+
+    async def test_scenario_18_a_verify_passed_over_t_and_one_root_control_release(self, tmp_path, capsys):
+        ran = await scenario_18(tmp_path)
+        assert ran.outcomes['R'].status == 'done'
+
+        out, now = await readout_of_db(ran.scene.events_db, capsys)
+
+        verifies = [row['data'] for row in await scene_rows(ran.scene.events_db, EventType.merge_verify, now)]
+        over = [
+            data for data in verifies
+            if data['passed'] and (data['over_known_red']['checks'] or data['over_known_red']['overflow'])
+        ]
+        assert len(over) == 1
+        passed_over = Counter(check['test_id'] for data in over for check in data['over_known_red']['checks'])
+        assert passed_over == {T: 1}
+        assert out['verifies that passed over a known red'] == [f'  verifies {len(over)}', *expected_tally(passed_over)]
+        released = await scene_rows(ran.scene.events_db, EventType.merge_main_red_release, now)
+        assert [(row['data']['source'], row['data']['release_count']) for row in released] == [('ROOT_CONTROL', 1)]
+        assert out['known-red releases, by source and by release count'] == release_lines(released)
+
+    async def test_scenario_23_the_scan_s_releases_are_counted_by_source(self, tmp_path, capsys):
+        ran = await scenario_23(tmp_path)
+
+        out, now = await readout_of_db(ran.scene.events_db, capsys)
+
+        released = await scene_rows(ran.scene.events_db, EventType.merge_main_red_release, now)
+        assert Counter(row['data']['source'] for row in released) == {'SCAN': 3}
+        assert out['known-red releases, by source and by release count'] == release_lines(released)
+
+    async def test_scenario_36_leaks_by_class_and_the_causing_landing(self, tmp_path, capsys):
+        rig = await rig_of(tmp_path, ByShaRunner(red_from(3, LEAK_T, LEAK_W)))
+        await rig.arm(LEAK_T)
+        await rig.arm(LEAK_W)
+        await rig.tracker.run_pass()
+        await rig.tracker.run_pass()
+
+        out, now = await readout_of_db(rig.scene.db, capsys)
+
+        leaks = [row['data'] for row in await scene_rows(rig.scene.db, EventType.merge_schedule_leak, now)]
+        classified = [data for data in leaks if data['transition'] == 'classified']
+        by_class = Counter(data['leak_class'] for data in classified)
+        assert set(by_class) == {'SCHEDULE'}
+        assert out['leaks by class'] == expected_tally(by_class, depth=1)
+        caused = [data for data in classified if data['cause_task_id'] is not None]
+        assert {data['cause_task_id'] for data in caused} == {'103'}
+        assert out['landed requests named as a causing landing'] == [
+            f'  task 103: rows {len(caused)}  classes {",".join(sorted({d["leak_class"] for d in caused}))}',
         ]

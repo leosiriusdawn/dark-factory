@@ -104,6 +104,8 @@ class _Scene:
         self.tasks: set[asyncio.Task[Any]] = set()
         self.runner = ByCheckRunner()
         self.scanning = False
+        #: Each ``(own_members, facts, tree, result)`` the arm asked the would-scan rule.
+        self.would_scan_asked: list[tuple[Any, ...]] = []
         #: The dry runs and main probes the reds spawned, each cancelled before it ran any git.
         self.dry_run_tasks: list[asyncio.Task[Any]] = []
         self.probe_tasks: list[asyncio.Task[Any]] = []
@@ -114,8 +116,12 @@ class _Scene:
 
     def handles(self) -> KnownRedHandles:
         return KnownRedHandles(
-            self.book_scene.book, LogControls(self.tasks, run=self.runner), scanning=lambda: self.scanning,
+            self.book_scene.book, LogControls(self.tasks, run=self.runner), would_scan=self._would_scan,
         )
+
+    def _would_scan(self, own_members: int, facts: Any, tree: Any, result: Any) -> bool:
+        self.would_scan_asked.append((own_members, facts, tree, result))
+        return self.scanning
 
     def context(self, *checks: FileCheck, with_book: bool = True, **overrides: Any) -> RedVerifyContext:
         fields: dict[str, Any] = {
