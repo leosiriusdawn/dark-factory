@@ -34,10 +34,12 @@ from shared.fleet_coordination import (
     resolve,
 )
 from shared.project_layout import default_project_root
+from shared.testing_own_time import run_on_own_time
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _SHARED_SRC = Path(__file__).resolve().parents[1] / 'src'
+_CHILD_INTERPRETER_BUDGET_S = 15
 _SYSTEM_PYTHON = Path('/usr/bin/python3')
 _LOGGER = 'shared.fleet_coordination'
 
@@ -201,13 +203,11 @@ class TestCliInProcess:
 
 def _run_cli(shared_src: Path, cwd: Path, environ: dict[str, str]) -> subprocess.CompletedProcess[str]:
     env = {**environ, 'PYTHONPATH': str(shared_src)}
-    return subprocess.run(
+    return run_on_own_time(
         [sys.executable, '-m', 'shared.fleet_coordination', 'path', 'lease'],
+        budget=_CHILD_INTERPRETER_BUDGET_S,
         env=env,
         cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=60,
     )
 
 
@@ -273,11 +273,9 @@ print(json.dumps(sorted(n for n in added if n not in sys.stdlib_module_names and
 def test_imports_under_the_system_interpreter_loading_no_third_party_module() -> None:
     if not _SYSTEM_PYTHON.exists():
         pytest.skip(f'{_SYSTEM_PYTHON} is absent; PURE_STDLIB_LEAVES covers the venv interpreter')
-    proc = subprocess.run(
+    proc = run_on_own_time(
         [str(_SYSTEM_PYTHON), '-I', '-c', _PURITY_PROBE, str(_SHARED_SRC)],
-        capture_output=True,
-        text=True,
-        timeout=60,
+        budget=_CHILD_INTERPRETER_BUDGET_S,
     )
     assert proc.returncode == 0, proc.stderr
     assert json.loads(proc.stdout) == []
