@@ -137,7 +137,7 @@ def model_fit_background_service(
     backoff: BackoffPolicy,
     stop_timeout_secs: float,
     max_failure_logs: int,
-    failure_streak: FailureStreakPort | None,
+    streak_port: FailureStreakPort | None,
     clock: Callable[[], datetime] = _utc_now,
 ) -> BackgroundService:
     """The harness's daily-fit service; nothing reads *config* until a pass runs."""
@@ -158,5 +158,5 @@ def model_fit_background_service(
         backoff=backoff,
         stop_timeout_secs=stop_timeout_secs,
         max_failure_logs=max_failure_logs,
-        failure_streak=failure_streak,
+        streak_port=streak_port,
     )

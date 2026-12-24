@@ -32,7 +32,7 @@ def queue(tmp_path: Path) -> EscalationQueue:
 
 
 def _alarm(queue: EscalationQueue | None) -> BackgroundServiceAlarm:
-    return BackgroundServiceAlarm(queue=lambda: queue)
+    return BackgroundServiceAlarm(queue_provider=lambda: queue)
 
 
 def _filed(queue: EscalationQueue, name: str) -> list[Escalation]:

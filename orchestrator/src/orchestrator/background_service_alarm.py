@@ -56,22 +56,22 @@ def _streak_l1(name: str, consecutive: int, exc: Exception) -> SentinelL1:
 class BackgroundServiceAlarm:
     """Files and resolves the per-service failure-streak L1s; never raises.
 
-    *queue* is read on every call, because the harness creates its escalation
-    queue after it builds the services that report here.
+    *queue_provider* is called on every report, because the harness creates its
+    escalation queue after it builds the services that report here.
     """
 
-    def __init__(self, queue: Callable[[], EscalationQueue | None]) -> None:
-        self._queue = queue
+    def __init__(self, queue_provider: Callable[[], EscalationQueue | None]) -> None:
+        self._queue_provider = queue_provider
         self._open: set[str] | None = None
 
     def on_streak(self, name: str, consecutive: int, exc: Exception) -> None:
         l1 = _streak_l1(name, consecutive, exc)
-        file_sentinel_l1(self._queue(), l1)
+        file_sentinel_l1(self._queue_provider(), l1)
         if self._open is not None:
             self._open.add(l1.sentinel)
 
     def on_recovered(self, name: str) -> None:
-        queue = self._queue()
+        queue = self._queue_provider()
         if queue is None:
             return
         sentinel = failing_sentinel(name)

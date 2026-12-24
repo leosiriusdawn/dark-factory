@@ -59,9 +59,9 @@ class TestEveryBackgroundServiceReportsItsStreak:
         _, services = _registered_background_services(tmp_path)
 
         assert {s.name for s in services} >= _EXPECTED_AMONG
-        unwired = [s.name for s in services if not isinstance(s.failure_streak, BackgroundServiceAlarm)]
+        unwired = [s.name for s in services if not isinstance(s.streak_port, BackgroundServiceAlarm)]
         assert unwired == []
-        assert len({id(s.failure_streak) for s in services}) == 1
+        assert len({id(s.streak_port) for s in services}) == 1
 
     @virtual_clock_test
     async def test_a_failing_registered_sweep_files_an_l1_and_its_recovery_resolves_it(

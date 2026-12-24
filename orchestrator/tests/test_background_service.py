@@ -95,7 +95,7 @@ def _make_service(pass_fn, **overrides):
         'backoff': BackoffPolicy(60.0),
         'stop_timeout_secs': 1.0,
         'max_failure_logs': 3,
-        'failure_streak': None,
+        'streak_port': None,
     }
     kwargs.update(overrides)
     return BackgroundService(**kwargs)
@@ -352,7 +352,7 @@ async def _run_scripted(
             run.raised[index] = exc
             raise exc
 
-    svc = _make_service(scripted_pass, failure_streak=port, max_failure_logs=3)
+    svc = _make_service(scripted_pass, streak_port=port, max_failure_logs=3)
     svc.start()
     await exhausted.wait()
     await svc.stop()

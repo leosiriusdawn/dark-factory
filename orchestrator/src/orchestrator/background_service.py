@@ -67,7 +67,7 @@ class BackgroundService:
     idempotent; ``stop_timeout_secs`` is read by ``LifecycleRegistry.stop_all``
     to bound how long a wedging service may delay shutdown (LR-2).
 
-    A failure streak is reported to ``failure_streak`` at the last logged
+    A failure streak is reported to ``streak_port`` at the last logged
     failure, the moment the loop would otherwise go silent, and its end is
     reported at the next successful pass. Recovery is owed from start, since a
     predecessor process may have reported a streak nobody closed.
@@ -79,7 +79,7 @@ class BackgroundService:
     backoff: BackoffPolicy
     stop_timeout_secs: float
     max_failure_logs: int
-    failure_streak: FailureStreakPort | None
+    streak_port: FailureStreakPort | None
     _task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _consecutive_failures: int = field(default=0, init=False, repr=False)
     _recovery_owed: bool = field(default=True, init=False, repr=False)
@@ -116,7 +116,7 @@ class BackgroundService:
         tight-spin. A successful pass resets the consecutive-failure counter
         so a later failure streak logs again.
 
-        The last logged failure reports the streak through ``failure_streak``,
+        The last logged failure reports the streak through ``streak_port``,
         and the next successful pass reports its recovery. A port that raises
         is logged and swallowed: it neither ends the loop nor counts as a
         failed pass.
@@ -149,10 +149,10 @@ class BackgroundService:
             self._report(lambda port: port.on_recovered(self.name))
 
     def _report(self, call: Callable[[FailureStreakPort], None]) -> None:
-        if self.failure_streak is None:
+        if self.streak_port is None:
             return
         try:
-            call(self.failure_streak)
+            call(self.streak_port)
         except Exception as exc:
             logger.error(
                 '%s failure-streak report failed: %s: %s', self.name, type(exc).__name__, exc
