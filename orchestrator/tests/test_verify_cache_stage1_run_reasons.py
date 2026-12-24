@@ -68,6 +68,9 @@ class _CountingGit:
     def merge_base(self, a: str, b: str) -> str | None:
         return self.inner.merge_base(a, b)
 
+    def is_ancestor(self, a: str, b: str) -> bool | None:
+        return self.inner.is_ancestor(a, b)
+
     def blobs(self, ids: Iterable[str]) -> Mapping[str, bytes] | None:
         return self.inner.blobs(ids)
 

@@ -33,6 +33,8 @@ class ScheduleGit(Protocol):
 
     def merge_base(self, a: str, b: str) -> str | None: ...
 
+    def is_ancestor(self, a: str, b: str) -> bool | None: ...
+
     def blobs(self, ids: Iterable[str]) -> Mapping[str, bytes] | None: ...
 
 
@@ -67,6 +69,16 @@ class GitCli:
         out = self._run('merge-base', a, b)
         return None if out is None else _decode(out).strip() or None
 
+    def is_ancestor(self, a: str, b: str) -> bool | None:
+        """Whether *a* is *b* or an ancestor of it; git answers no with exit 1, so only another exit is None."""
+        proc = self._completed('merge-base', '--is-ancestor', a, b)
+        if proc is None:
+            return None
+        if proc.returncode in (0, 1):
+            return proc.returncode == 0
+        self._warn_exit(proc)
+        return None
+
     def blobs(self, ids: Iterable[str]) -> Mapping[str, bytes] | None:
         wanted = list(ids)
         if not wanted:
@@ -82,20 +94,30 @@ class GitCli:
             return None
 
     def _run(self, *args: str, stdin: bytes | None = None) -> bytes | None:
+        proc = self._completed(*args, stdin=stdin)
+        if proc is None:
+            return None
+        if proc.returncode != 0:
+            self._warn_exit(proc)
+            return None
+        return proc.stdout
+
+    def _completed(self, *args: str, stdin: bytes | None = None) -> subprocess.CompletedProcess[bytes] | None:
+        """The finished git process, whatever its exit; None when it could not run or timed out."""
         command = ['git', '-C', str(self.repo), *args]
         try:
-            proc = subprocess.run(
+            return subprocess.run(
                 command, input=stdin, capture_output=True, check=False, timeout=self.timeout_secs,
                 env=contained_git_env(self.repo),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning('merge test schedule: %s failed: %s', ' '.join(command), exc)
             return None
-        if proc.returncode != 0:
-            stderr = _decode(proc.stderr).strip()[:500]
-            logger.warning('merge test schedule: %s exited %d: %s', ' '.join(command), proc.returncode, stderr)
-            return None
-        return proc.stdout
+
+    @staticmethod
+    def _warn_exit(proc: subprocess.CompletedProcess[bytes]) -> None:
+        stderr = _decode(proc.stderr).strip()[:500]
+        logger.warning('merge test schedule: %s exited %d: %s', ' '.join(proc.args), proc.returncode, stderr)
 
 
 def _decode(raw: bytes) -> str:

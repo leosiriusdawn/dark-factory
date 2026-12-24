@@ -185,6 +185,9 @@ class _SeamGit:
     def merge_base(self, a, b):
         return self._ask('merge_base', a, b)
 
+    def is_ancestor(self, a, b):
+        return self._ask('is_ancestor', a, b)
+
     def blobs(self, ids):
         return self._ask('blobs', ids)
 
