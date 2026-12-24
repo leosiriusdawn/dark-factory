@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Cycle-aware restart of fused-memory (task 2703 δ).
 #
-# Usage: restart-fused-memory.sh [--now|--drain] [--rebind-socket]
+# Usage: restart-fused-memory.sh [--now|--drain] [--rebind-socket] [--lease-wait SECS]
 #
 # Two independent choices. WHEN to restart (the gate, at most one flag):
 #   (no gate flag)     # DEFAULT: defer while a full recon cycle is in
@@ -17,9 +17,21 @@ set -euo pipefail
 #   --rebind-socket    # adopt the committed fused-memory.socket template,
 #                      #   then stop and start socket and service together
 #
-# --rebind-socket composes with --now or --drain, in either order. It refuses
-# (exit 3) while fm-staleness-redeploy.service runs, asking before the chosen
-# gate and again after it. Seconds before it stops then starts, it installs
+# ONE RESTART AT A TIME: the script holds a kernel flock on the fused-memory
+# sweep lock (`python3 -m shared.fleet_coordination path sweep-lock --tier
+# fused-memory`) from before any gate to its exit, SIGKILL included, and
+# records its lease entry under it (PRD C2). A second fused-memory restart,
+# the staleness redeploy included, is refused with 75 before it drains,
+# installs or restarts anything, unless --lease-wait SECS (default 5, capped
+# at the tier's lease max-age) outlasts the holder. The entry names
+# fused-memory.service only from the restart step on.
+#
+# Exit statuses: 0, 1 (health), 2 (usage), 70 (the fleet_coordination CLI
+# failed; nothing was written), 75 (refused); --rebind-socket otherwise exits
+# with the exposure check's status.
+#
+# --rebind-socket composes with --now or --drain, in either order. Seconds
+# before it stops then starts, it installs
 # scripts/fused-memory.socket.template verbatim and daemon-reloads. Once
 # /health answers, it exits with scripts/check_network_exposure.py's
 # status. On a converged host it is
@@ -51,21 +63,19 @@ DRAIN_POLL_INTERVAL="${DRAIN_POLL_INTERVAL:-5}"
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-30}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(dirname "$SCRIPT_DIR")"
 NETWORK_EXPOSURE_CHECK="${NETWORK_EXPOSURE_CHECK:-$SCRIPT_DIR/check_network_exposure.py}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
-# scripts/orchestrator-watchdog.py::FM_STALENESS_REDEPLOY_UNIT — a transient
-# systemd-run unit, so `is-active` answers inactive when it is absent.
-STALENESS_REDEPLOY_UNIT="fm-staleness-redeploy.service"
-
 usage_error() {
     echo "ERROR: $1" >&2
-    echo "Usage: restart-fused-memory.sh [--now|--drain] [--rebind-socket]" >&2
+    echo "Usage: restart-fused-memory.sh [--now|--drain] [--rebind-socket] [--lease-wait SECS]" >&2
     exit 2
 }
 
 gate="recon"
 rebind_socket=0
+LEASE_WAIT_SECS=5
 
 set_gate() {
     if [[ "$gate" != "recon" && "$gate" != "$1" ]]; then
@@ -74,33 +84,88 @@ set_gate() {
     gate="$1"
 }
 
-for arg in "$@"; do
-    case "$arg" in
-        --now)           set_gate now ;;
-        --drain)         set_gate drain ;;
-        --rebind-socket) rebind_socket=1 ;;
-        *)               usage_error "unknown argument: ${arg}" ;;
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --now)           set_gate now; shift ;;
+        --drain)         set_gate drain; shift ;;
+        --rebind-socket) rebind_socket=1; shift ;;
+        --lease-wait)
+            if [[ $# -ge 2 && "$2" =~ ^(0|[1-9][0-9]*)$ ]]; then
+                LEASE_WAIT_SECS="$2"
+                shift 2
+            else
+                usage_error "--lease-wait takes a non-negative integer SECS"
+            fi
+            ;;
+        *)               usage_error "unknown argument: $1" ;;
     esac
 done
 
-# The fused-memory tier has no restart lease, so a staleness redeploy in
-# flight would restart the service again underneath the rebind.
-refuse_while_staleness_redeploy_runs() {
-    local state
-    state="$(systemctl --user is-active "$STALENESS_REDEPLOY_UNIT" || true)"
-    if [[ "$state" == "inactive" || "$state" == "failed" ]]; then
-        return 0
-    fi
-    echo "rebind_socket: REFUSED: ${STALENESS_REDEPLOY_UNIT} is '${state:-no answer}'; the socket unit was not installed and fused-memory was not restarted." >&2
-    echo "rebind_socket: re-run once \`systemctl --user is-active ${STALENESS_REDEPLOY_UNIT}\` answers inactive." >&2
-    exit 3
+# Return channel for fleet_cli -- module globals, never `local x="$(...)"`,
+# which would hide the status. restart-all-orchestrators.sh keeps its own copy:
+# no bash library is shared between the two scripts.
+_FLEET_CLI_OUT=""
+_FLEET_CLI_STATUS=0
+
+fleet_coordination() {
+    PYTHONPATH="$REPO_DIR/shared/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m shared.fleet_coordination "$@"
 }
 
-# 0. --rebind-socket: refuse before a gate that can hold for RECON_GATE_TIMEOUT
-#    or DRAIN_TIMEOUT.
-if [[ "$rebind_socket" == 1 ]]; then
-    refuse_while_staleness_redeploy_runs
+fleet_cli() {
+    # $1 = the statuses the verb may return, |-separated; the rest = CLI argv.
+    # Any other status is a broken CLI: its stderr has passed through, and the
+    # run ends with 70.
+    local accepted="$1"
+    shift
+    _FLEET_CLI_STATUS=0
+    _FLEET_CLI_OUT="$(fleet_coordination "$@")" || _FLEET_CLI_STATUS=$?
+    if [[ "|${accepted}|" != *"|${_FLEET_CLI_STATUS}|"* ]]; then
+        echo "ERROR: fleet_coordination CLI ${1:-} ${2:-} exited ${_FLEET_CLI_STATUS}" >&2
+        exit 70
+    fi
+}
+
+release_lease() {
+    # Removes the entry only while it names this pid (C2 L5); `|| true`
+    # because this is the EXIT trap and must not replace the earned status.
+    fleet_coordination lease release --tier fused-memory --pid "$$" || true
+}
+
+# 0. The fused-memory sweep lock, before anything that waits, signals or
+#    restarts. Resolve, then trap, then lock, then entry: a refused run's
+#    EXIT-trap release leaves the holder's entry alone (it is not this pid's).
+fleet_cli 0 path sweep-lock --tier fused-memory
+SWEEP_LOCK="$_FLEET_CLI_OUT"
+fleet_cli 0 lease max-age --tier fused-memory
+LEASE_MAX_AGE="$_FLEET_CLI_OUT"
+if [[ $LEASE_WAIT_SECS -gt $LEASE_MAX_AGE ]]; then
+    echo "capping --lease-wait ${LEASE_WAIT_SECS} at the fused-memory lease max-age, ${LEASE_MAX_AGE}s" >&2
+    LEASE_WAIT_SECS="$LEASE_MAX_AGE"
 fi
+trap release_lease EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+mkdir -p "$(dirname "$SWEEP_LOCK")"
+exec 9>"$SWEEP_LOCK"
+if ! flock -w "$LEASE_WAIT_SECS" 9; then
+    echo "REFUSED: another fused-memory restart holds ${SWEEP_LOCK}" >&2
+    fleet_cli 0 lease show --tier fused-memory
+    echo "$_FLEET_CLI_OUT" >&2
+    exit 75
+fi
+fleet_cli "0|75" lease acquire --tier fused-memory --pid "$$"
+if [[ $_FLEET_CLI_STATUS -eq 75 ]]; then
+    exit 75
+fi
+
+publish_restart_unit() {
+    # Status 1 (the entry no longer names this pid) costs only the liveness
+    # probe's scoping: the sweep lock, not the entry, is the exclusion.
+    fleet_cli "0|1" lease set-units --tier fused-memory --pid "$$" fused-memory.service
+    if [[ $_FLEET_CLI_STATUS -eq 1 ]]; then
+        echo "WARNING: the fused-memory lease entry no longer names pid $$; continuing under the sweep lock" >&2
+    fi
+}
 
 # 1. DEFAULT: defer while a full recon cycle is in flight.
 if [[ "$gate" == "recon" ]]; then
@@ -177,15 +242,16 @@ fi
 #    reload, a restart of fused-memory may no longer inherit a listener whose
 #    endpoint the template changed.
 if [[ "$rebind_socket" == 1 ]]; then
-    refuse_while_staleness_redeploy_runs
     install -m 0644 "$SCRIPT_DIR/fused-memory.socket.template" "$UNIT_DIR/fused-memory.socket"
     systemctl --user daemon-reload
     echo "rebind_socket: installed $SCRIPT_DIR/fused-memory.socket.template as $UNIT_DIR/fused-memory.socket"
     echo "rebind_socket: stopping fused-memory (its ExecStopPost stops fused-memory.socket), then starting both"
+    publish_restart_unit
     systemctl --user stop fused-memory
     systemctl --user start fused-memory.socket fused-memory
 else
     echo "Restarting fused-memory..."
+    publish_restart_unit
     systemctl --user restart "$SERVICE"
 fi
 
