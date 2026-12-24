@@ -121,7 +121,10 @@ set -euo pipefail
 # A unit's request is removed right after its restart, success or failure, and
 # the EXIT trap removes any still carrying this sweep's pid -- never another
 # sweep's. An orchestrator also drops a request whose sweep pid is dead, so a
-# SIGKILLed sweep cannot leave a merge lane halted.
+# SIGKILLed sweep cannot leave a merge lane halted. A SIGKILLed sweep's gate
+# jobs keep the sweep lock (an inherited fd 9) until they notice the sweep is
+# gone and abandon, removing their own requests, at most one poll interval
+# later.
 #
 # Env knobs (all optional, ${VAR:-default} style):
 #   ORCH_RESTART_CONCURRENCY              the most restart jobs in flight at
@@ -703,6 +706,25 @@ drain_check_verdict() {
     printf '%s\n' "$verdict"
 }
 
+drain_poll_sleep() {
+    # $1 = unit name.  One poll interval, through the PATH `sleep` (so a
+    # virtual clock still drives it), then a check that this gate job's
+    # parent is still the sweep, read from /proc without forking.  A job
+    # reparented away from $$ has outlived its sweep (a SIGKILL no trap can
+    # catch): it removes its own request, whose sweep_pid is $$, and stops.
+    # Gates never restart a unit, so an orphan's harm is bounded by one poll.
+    local stat
+    local -a fields=()
+    sleep "$DRAIN_POLL_INTERVAL_SECS"
+    read -r stat < "/proc/$BASHPID/stat" || stat=""
+    read -r -a fields <<< "${stat##*) }"
+    if [[ "${fields[1]:-}" =~ ^[0-9]+$ && "${fields[1]}" -ne $$ ]]; then
+        echo "the sweep (pid $$) is gone; abandoning the drain gate of ${1}" >&2
+        drain_request_release "$(drain_request_path "$1")"
+        exit 1
+    fi
+}
+
 drain_await_fresh() {
     # $1 = unit name.  Waits up to DRAIN_UNKNOWN_GRACE_SECS for a stale or
     # absent heartbeat to become fresh (idle or busy), re-polling every
@@ -735,7 +757,10 @@ drain_await_fresh() {
     # of the contract above: it runs only at _DRAIN_GATE_SHELL_DEPTH, the
     # depth gate_job recorded, so a command substitution inside the job is
     # refused, and so is a call from the main shell, where no gate job set
-    # the depth. drain_gate's _drain_validate_verdict is a further,
+    # the depth. The gate job is the one sanctioned subshell because three
+    # things bound it that a command substitution lacks: main's job table
+    # tracks it, the EXIT trap kills it, and drain_poll_sleep abandons it at
+    # its next poll once the sweep is gone. drain_gate's _drain_validate_verdict is a further,
     # independent backstop -- see that function for why it is still needed
     # even with this guard in place (task 3852).
     _DRAIN_VERDICT=""
@@ -752,7 +777,7 @@ drain_await_fresh() {
         if [[ $(( now - grace_start )) -ge $DRAIN_UNKNOWN_GRACE_SECS ]]; then
             break
         fi
-        sleep "$DRAIN_POLL_INTERVAL_SECS"
+        drain_poll_sleep "$unit"
         _DRAIN_VERDICT="$(drain_check_verdict "$unit")"
     done
     return 0
@@ -916,7 +941,7 @@ drain_gate() {
                 fi
                 ;;
         esac
-        sleep "$DRAIN_POLL_INTERVAL_SECS"
+        drain_poll_sleep "$unit"
         verdict="$(drain_check_verdict "$unit")"
         if [[ "$verdict" == "stale" || "$verdict" == "absent" ]]; then
             # Stopped heartbeating mid-wait -- apply the shorter bounded grace
