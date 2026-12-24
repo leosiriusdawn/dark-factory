@@ -5836,32 +5836,6 @@ class OrchestratorConfig(BaseSettings):
             'force_fire_after_secs + this. 0 disables. 10-min default.'
         ),
     )
-    # Max age of the in-flight fleet-redeploy lease (task 4755) before the
-    # orchestrator's own coordinator stops believing it. While
-    # scripts/restart-all-orchestrators.sh is mid-sweep it holds that lease and
-    # the coordinator stands down; the bound is what keeps a lease stranded by
-    # a SIGKILLed sweep (whose EXIT trap cannot run, by construction) from
-    # wedging the fleet. FIXED: a --drain sweep is fitted under it at
-    # scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS.
-    # Far below the 72h orchestrator_restart_min_interval_secs, so a leaked
-    # lease delays at most ONE redeploy window. Deliberately NOT
-    # in RELOADABLE_FIELDS:
-    # red-tier / restart-only, matching its siblings
-    # orchestrator_restart_merge_phase_grace_secs /
-    # orchestrator_restart_force_fire_after_secs /
-    # orchestrator_restart_min_interval_secs (captured at coordinator
-    # construction).
-    orchestrator_restart_lease_max_age_secs: float = Field(
-        default=14400.0,
-        description=(
-            'Max age of the in-flight fleet-redeploy lease before the '
-            'orchestrator coordinator stops honouring it and redeploys anyway. '
-            'Fixed; a --drain sweep is fitted under it at '
-            'scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS. '
-            'Kept far below the 72h min-interval, so a lease stranded by a '
-            'SIGKILLed sweep delays at most one window. 4h default.'
-        ),
-    )
 
     # Orphan L0 reaper — re-escalates level-0 escalations whose task has no
     # active workflow/steward (e.g. escalations emitted by the deep reviewer

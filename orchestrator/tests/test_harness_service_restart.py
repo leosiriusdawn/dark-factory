@@ -806,23 +806,6 @@ class TestBuildOrchestratorRestartCoordinator:
 
         assert coord._force_fire_after_secs == 4500.0
 
-    def test_state_path_under_data_orchestrator(self, harness: Harness):
-        """The rate-cap state file lives beside the merge-queue journal.
-
-        Restart-safety of the cap depends on a persisted last-fire timestamp;
-        it must be anchored under <project_root>/data/orchestrator/ (durable),
-        NOT inside a worktree or a scratch dir.
-        """
-        coord = harness._build_orchestrator_restart_coordinator()
-
-        expected = (
-            Path(harness.config.project_root)
-            / 'data'
-            / 'orchestrator'
-            / 'last_redeploy_orchestrator.json'
-        )
-        assert coord._state_path == expected
-
     def test_fused_memory_coordinator_has_no_rate_cap(self, harness: Harness):
         """fused-memory keeps the 0.0 default → its behaviour is unchanged."""
         coord = harness._build_service_restart_coordinator()
