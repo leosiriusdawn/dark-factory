@@ -311,6 +311,60 @@ class TestBackoff:
         assert isinstance(await _live(lane, 'lane-c'), CandidateDecision)
 
     @pytest.mark.asyncio
+    async def test_a_background_decision_parked_behind_a_throttled_live_one_makes_no_call(
+        self, clock: SettableClock,
+    ):
+        transport = GatedTransport({'lane-l1': throttled(90)})
+        lane = _lane(transport, clock)
+        running = asyncio.create_task(lane.decide_background(live_request('lane-b1')))
+        preempted = asyncio.create_task(lane.decide_background(live_request('lane-b2')))
+        await transport.entered('lane-b1')
+        await transport.entered('lane-b2')
+        live = asyncio.create_task(_live(lane, 'lane-l1'))
+        await transport.entered('lane-l1')
+        parked = asyncio.create_task(lane.decide_background(live_request('lane-b3')))
+        await _settle()
+        assert 'lane-b3' not in transport.arrived
+
+        transport.release('lane-l1')
+        assert isinstance(await live, CandidateDecision)
+
+        assert await parked is Admission.BACKING_OFF
+        assert lane.shedding
+        assert 'lane-b3' not in transport.arrived
+        transport.release('lane-b1', 'lane-b2')
+        assert {await running, await preempted} & {Admission.PREEMPTED}
+
+    @pytest.mark.asyncio
+    async def test_a_parked_background_decision_needs_the_probe_once_the_lane_reopens(
+        self, clock: SettableClock,
+    ):
+        transport = GatedTransport()
+        lane = _lane(transport, clock)
+        await self._backed_off(lane, transport, clock)
+        probe = asyncio.create_task(_live(lane, 'lane-p1'))
+        other = asyncio.create_task(_live(lane, 'lane-p2'))
+        await transport.entered('lane-p1')
+        assert await other is Admission.BACKING_OFF
+
+        assert await lane.decide_background(live_request('lane-b1')) is Admission.BACKING_OFF
+
+        assert 'lane-b1' not in transport.arrived
+        transport.release('lane-p1')
+        assert isinstance(await probe, CandidateDecision)
+
+    @pytest.mark.asyncio
+    async def test_a_background_probe_pass_decides_its_one_trial(self, clock: SettableClock):
+        transport = GatedTransport()
+        transport.release('lane-b1')
+        lane = _lane(transport, clock)
+        await self._backed_off(lane, transport, clock)
+
+        async with lane.background_pass(clock()) as mode:
+            assert mode is ScoreMode.PROBE
+            assert isinstance(await lane.decide_background(live_request('lane-b1')), CandidateDecision)
+
+    @pytest.mark.asyncio
     async def test_five_consecutive_failed_live_decisions_latch(self, clock: SettableClock):
         transport = GatedTransport()
         lane = _lane(transport, clock)
