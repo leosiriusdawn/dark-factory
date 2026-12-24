@@ -2024,12 +2024,13 @@ class Scheduler:
         # Public alias for shutdown-path callers (harness checkpoint) — read-only.
         self.override_store: OverrideStore | None = override_store
         # Snapshot from the previous tick, used to diff-detect override changes
-        # and emit the priority_override_* / task_pinned / pin_queue_reordered events.
+        # and emit the priority_override_* / reserve_now_armed events. Pin
+        # events come from orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector.
         self._prev_overrides_snapshot: dict[str, OverrideRow] = {}
         # Whether the snapshot has been seeded from the store on the first tick.
         # On scheduler restart, pre-existing overrides must NOT fire spurious
-        # priority_override_set / task_pinned events — they represent state that
-        # was already known, not fresh user actions.  The first tick seeds the
+        # priority_override_set / reserve_now_armed events — they represent state
+        # that was already known, not fresh user actions.  The first tick seeds the
         # snapshot without emitting events; subsequent ticks diff-emit normally.
         self._overrides_initialized: bool = False
         # --- Park-eviction store (task 1871) ---
@@ -7400,7 +7401,7 @@ class Scheduler:
         self,
         read: OverrideRead,
         status_map: Mapping[str, str],
-        terminal_statuses: Mapping[str, str | None] | None = None,
+        terminal_statuses: Mapping[str, str | None],
     ) -> dict[str, OverrideRow]:
         """The write part: ``clear_terminal`` on the read's terminal-or-missing ids, then the
         store-side watchdog release, the record of each lapsed watchdog pin
@@ -7414,8 +7415,6 @@ class Scheduler:
         if store is None or not current:
             return current
         if read.terminal_or_missing:
-            if terminal_statuses is None:
-                terminal_statuses = {tid: status_map.get(tid) for tid in read.terminal_or_missing}
             for tid in store.clear_terminal(self._project_root, terminal_statuses):
                 current.pop(tid, None)
         for tid in self._release_unpending_watchdog_pins(current, status_map):
