@@ -2181,8 +2181,11 @@ def _sweep_in_background(
     full_env["ORCH_FLEET_LEASE"] = str(lease_path)
     if env:
         full_env.update(env)
-    if ready is None:
-        ready = lambda _proc: lease_path.exists()  # noqa: E731
+
+    def lease_written(_proc):
+        return lease_path.exists()
+
+    is_ready = lease_written if ready is None else ready
     proc = subprocess.Popen(
         ["bash", str(SCRIPT), *extra_args],
         env=full_env,
@@ -2196,7 +2199,7 @@ def _sweep_in_background(
         deadline = time.monotonic() + load_scaled_grace(
             10, cap_secs=WAIT_PROOF_SPAWN_TIMEOUT_CAP_SECS,
         )
-        while not ready(proc):
+        while not is_ready(proc):
             assert proc.poll() is None, (
                 f"the sweep exited (rc={proc.returncode}) before it was ready "
                 f"(lease {lease_path})"
