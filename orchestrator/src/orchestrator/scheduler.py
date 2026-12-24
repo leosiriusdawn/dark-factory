@@ -9845,6 +9845,21 @@ class Scheduler:
         # hazard: contract C5 / task 3818, written up in
         # orchestrator/tests/test_lock_release_single_writer_guard.py.
         self.release(task_id, requeued=True)
+        if self.event_store:
+            self.event_store.emit(
+                EventType.blast_radius_requeue,
+                task_id=task_id,
+                data={
+                    'modules': sorted(needed_set),
+                    'requested': additional,
+                    'persisted': recorded is not None,
+                    'repended': repend_error is None,
+                    'repend_error': (
+                        None if repend_error is None
+                        else f'{type(repend_error).__name__}: {repend_error}'
+                    ),
+                },
+            )
         if repend_error is not None:
             return BlastRadiusResult(applied=False, repend_error=repend_error)
         if sealed_only:
