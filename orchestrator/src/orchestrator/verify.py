@@ -856,7 +856,7 @@ _XDIST_WORKER_CRASH_RE = re.compile(
 # plugin terminal summaries after its FAILURES section, whose body the own
 # stream drops, so the barred form counts only when no report section
 # precedes it. The unanchored _XDIST_SESSION_ABORTED_RE serves only
-# _shows_xdist_worker_death, which is deliberately wider.
+# shows_xdist_worker_death, which is deliberately wider.
 #
 # Both emissions are gated on ``verbose >= 0``, so under ``-q`` (every
 # module-scoped leg in dark-factory-orchestrator.yaml) the literal is absent;
@@ -1060,7 +1060,7 @@ def _session_truncation_evidence(stream: str) -> str | None:
     return f'run stopped at {stop_percent}% of collected tests'
 
 
-def _is_worker_death_truncated_session(output: str) -> bool:
+def is_worker_death_truncated_session(output: str) -> bool:
     """Return True when *output* shows xdist ABANDONING the rest of the suite.
 
     True means: a worker died, the `--max-worker-restart` cap was exceeded,
@@ -1080,10 +1080,10 @@ def _is_worker_death_truncated_session(output: str) -> bool:
     return _worker_death_truncation_evidence(output) is not None
 
 
-def _shows_xdist_worker_death(output: str) -> bool:
+def shows_xdist_worker_death(output: str) -> bool:
     """Return True when *output* carries ANY xdist worker-death marker.
 
-    Deliberately WIDER than ``_is_worker_death_truncated_session``: under
+    Deliberately WIDER than ``is_worker_death_truncated_session``: under
     ``--max-worker-restart=0`` every worker death aborts the session, and the
     ``-q`` witness reads only the FINAL progress line, which
     ``_aggregate_results``'s per-module join can hand to a later, completed
@@ -1893,7 +1893,7 @@ def _extract_cause_hint(output: str) -> str:
         filtered. If only progress lines remain, returns an opaque-exit message.
 
     RUNG 0 (task 5082, ``_worker_death_cause_hint``) fires only when
-    `_is_worker_death_truncated_session` confirms xdist ABANDONED the rest of
+    `is_worker_death_truncated_session` confirms xdist ABANDONED the rest of
     the suite, and it must precede two specific rungs for two specific
     reasons:
 
@@ -3573,7 +3573,7 @@ def _summarize_checks(
         # task 3173's wording for that case must not regress.
         if is_external_kill_rc(rc):
             parts.append(_killed_leg_note(label, rc, duration, module=module))
-        elif label is LegSlot.TEST and _is_worker_death_truncated_session(out):
+        elif label is LegSlot.TEST and is_worker_death_truncated_session(out):
             if _first_surviving_failure_line(out) is not None:
                 parts.append(tool_verdict)
             parts.append(_worker_death_leg_note(
@@ -6204,7 +6204,7 @@ class VerifyResult:
         # generic `asdict`/`VerifyResult(**d)` codec and compared by equality
         # in the CLI transparency tests, so every added field carries codec
         # and `compare=` risk for a fact that is already recoverable here.
-        if self.test_output and _is_worker_death_truncated_session(self.test_output):
+        if self.test_output and is_worker_death_truncated_session(self.test_output):
             sections.append(
                 '## Session Aborted After Worker Death\n\n'
                 'A pytest-xdist worker died and the --max-worker-restart cap '
@@ -8788,7 +8788,7 @@ def _leg_incomplete_cause(
     if cause is not None or slot is not LegSlot.TEST:
         return cause
     output = attempt.test.output
-    if _is_worker_death_truncated_session(output) and _first_surviving_failure_line(output) is None:
+    if is_worker_death_truncated_session(output) and _first_surviving_failure_line(output) is None:
         return IncompleteRunCause.WORKER_DIED
     channel = attempt.test.event_channel
     return channel.incomplete_run_cause() if channel is not None else None
@@ -15076,7 +15076,7 @@ def _unmeasured_session_reason(failing_result: VerifyResult) -> str | None:
     )
     if without_verdict is not None:
         return f'leg_without_verdict:{without_verdict}'
-    if _shows_xdist_worker_death(failing_result.test_output):
+    if shows_xdist_worker_death(failing_result.test_output):
         return 'session_truncated'
     if not recorded:
         return 'leg_categories_unrecorded'
