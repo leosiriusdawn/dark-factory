@@ -2,7 +2,8 @@
 heartbeat producer (task 2395, α of the fleet-redeploy PRD).
 
 Covers the pure module functions in isolation (no Harness required):
-  - ``DEFAULT_FLEET_DIR`` / ``resolve_fleet_dir`` — fleet-common directory resolution.
+  - ``resolve_fleet_dir`` — fleet-common directory resolution, defaulting to
+    shared.fleet_coordination's HEARTBEAT_DIR.
   - ``build_heartbeat_payload`` — the ten-field on-disk payload shape.
   - ``renderer_verdict`` — whether a unit runs the required renderer.
   - ``verify_host_benches`` — the benched verify hosts the payload carries.
@@ -18,10 +19,10 @@ import json
 from pathlib import Path
 
 import pytest
+from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
 from orchestrator.agents.related_notes import RELATED_NOTES_KEY, RENDERER_VERSION
 from orchestrator.fleet_heartbeat import (
-    DEFAULT_FLEET_DIR,
     RendererWitnessVerdict,
     build_heartbeat_payload,
     renderer_verdict,
@@ -31,28 +32,27 @@ from orchestrator.fleet_heartbeat import (
 )
 
 # ---------------------------------------------------------------------------
-# DEFAULT_FLEET_DIR / resolve_fleet_dir
+# resolve_fleet_dir
 # ---------------------------------------------------------------------------
 
 
 class TestDefaultFleetDir:
-    """DEFAULT_FLEET_DIR matches the watchdog's hardcoded REPO_DIR + /data/fleet."""
+    """The producer's default is C1's heartbeat dir (shared.fleet_coordination)."""
 
-    def test_default_fleet_dir_matches_watchdog_repo_dir(self):
-        """Pins the constant to scripts/orchestrator-watchdog.py's REPO_DIR (task 2395 analysis)."""
-        assert Path('/home/leo/src/dark-factory/data/fleet') == DEFAULT_FLEET_DIR
+    def test_producer_default_is_fleet_coordinations_heartbeat_dir(self):
+        assert resolve_fleet_dir({}) == resolve(HEARTBEAT_DIR, {})
 
 
 class TestResolveFleetDir:
     """resolve_fleet_dir(env) — ORCH_FLEET_DIR override with a hardcoded default."""
 
     def test_returns_default_when_env_unset(self):
-        """No ORCH_FLEET_DIR key in the mapping → DEFAULT_FLEET_DIR."""
-        assert resolve_fleet_dir({}) == DEFAULT_FLEET_DIR
+        """No ORCH_FLEET_DIR key in the mapping → C1's HEARTBEAT_DIR default."""
+        assert resolve_fleet_dir({}) == resolve(HEARTBEAT_DIR, {})
 
     def test_returns_default_when_env_empty(self):
-        """ORCH_FLEET_DIR present but empty string → falls back to DEFAULT_FLEET_DIR."""
-        assert resolve_fleet_dir({'ORCH_FLEET_DIR': ''}) == DEFAULT_FLEET_DIR
+        """ORCH_FLEET_DIR present but empty string → falls back to the default."""
+        assert resolve_fleet_dir({'ORCH_FLEET_DIR': ''}) == resolve(HEARTBEAT_DIR, {})
 
     def test_returns_path_of_env_value_when_set(self):
         """ORCH_FLEET_DIR set and non-empty → Path(ORCH_FLEET_DIR), via an explicit env mapping."""
@@ -67,10 +67,10 @@ class TestResolveFleetDir:
         assert resolve_fleet_dir() == Path('/tmp/monkeypatched-fleet-dir')
 
     def test_defaults_to_os_environ_unset(self, monkeypatch):
-        """With no env arg and ORCH_FLEET_DIR unset in the real environment → DEFAULT_FLEET_DIR."""
+        """With no env arg and ORCH_FLEET_DIR unset in the real environment → the default."""
         monkeypatch.delenv('ORCH_FLEET_DIR', raising=False)
 
-        assert resolve_fleet_dir() == DEFAULT_FLEET_DIR
+        assert resolve_fleet_dir() == resolve(HEARTBEAT_DIR, {})
 
 
 # ---------------------------------------------------------------------------

@@ -1,5 +1,6 @@
-"""Tests for scripts/drain_check.py — the STDLIB-ONLY reader of α's (task
-2395) per-unit merge-idle heartbeat, consumed by γ's drain gate in
+"""Tests for scripts/drain_check.py — the reader of α's (task 2395) per-unit
+merge-idle heartbeat (stdlib plus the stdlib shared leaves, no orchestrator
+import), consumed by γ's drain gate in
 restart-all-orchestrators.sh (task 2397).
 
 step-1: pure classify(heartbeat, now, fresh_window) taxonomy -- idle / busy
@@ -16,6 +17,7 @@ from pathlib import Path
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from drain_check import classify, heartbeat_path, resolve_fleet_dir
+from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -97,7 +99,7 @@ def test_exactly_at_fresh_window_boundary_is_still_fresh():
 
 
 # ---------------------------------------------------------------------------
-# step-3: resolve_fleet_dir / heartbeat_path / drift-vs-α test
+# step-3: resolve_fleet_dir / heartbeat_path
 # ---------------------------------------------------------------------------
 
 def test_resolve_fleet_dir_honours_env_override():
@@ -106,31 +108,16 @@ def test_resolve_fleet_dir_honours_env_override():
 
 
 def test_resolve_fleet_dir_falls_back_to_default_when_unset():
-    assert resolve_fleet_dir({}) == drain_check_default_fleet_dir()
+    assert resolve_fleet_dir({}) == resolve(HEARTBEAT_DIR, {})
 
 
 def test_resolve_fleet_dir_falls_back_to_default_when_empty():
-    assert resolve_fleet_dir({"ORCH_FLEET_DIR": ""}) == drain_check_default_fleet_dir()
+    assert resolve_fleet_dir({"ORCH_FLEET_DIR": ""}) == resolve(HEARTBEAT_DIR, {})
 
 
 def test_heartbeat_path_joins_fleet_dir_and_unit_json():
     fleet_dir = Path("/tmp/some-fleet-dir")
     assert heartbeat_path(fleet_dir, UNIT) == fleet_dir / f"{UNIT}.json"
-
-
-def drain_check_default_fleet_dir():
-    from drain_check import DEFAULT_FLEET_DIR
-
-    return DEFAULT_FLEET_DIR
-
-
-def test_default_fleet_dir_matches_orchestrator_fleet_heartbeat():
-    """DRIFT GUARD: the stdlib-only mirror in drain_check.py must never
-    silently diverge from α's canonical DEFAULT_FLEET_DIR."""
-    import drain_check
-    import orchestrator.fleet_heartbeat as fleet_heartbeat
-
-    assert drain_check.DEFAULT_FLEET_DIR == fleet_heartbeat.DEFAULT_FLEET_DIR
 
 
 def test_classify_reads_the_orchestrators_own_drain_heartbeat():
