@@ -7,6 +7,12 @@ carries nothing: every write looks failed, or a refusal looks landed. The one
 allowed shape is ``await <...>.update_task(...)`` as a statement of its own.
 
 AST, not text grep: the allowed shape is a property of the call's parent nodes.
+
+What it cannot see: a read through a callable alias of ``update_task``, such as
+``recut_ruling``'s ``persist`` ``functools.partial`` and the injected
+``TaskMetadataWriter``, ``MarkerWriter`` and ``skew_tripwire`` ``update_task``
+callables. A green run is no proof that those have no reader; what closes them
+is their ``-> None`` / ``Awaitable[None]`` typing.
 """
 
 from __future__ import annotations
