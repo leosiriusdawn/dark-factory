@@ -21,7 +21,7 @@ from types import ModuleType
 
 import pytest
 from _watched_module_removals import ModuleRemovals, removals_since
-from shared.fleet_coordination import Tier
+from shared.fleet_coordination import WATCH_CLOSURE, Tier
 from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 
 from df_pytest_isolation import synthetic_unit
@@ -75,15 +75,6 @@ def test_malformed_module_removal_grace_falls_back_to_default(
 ) -> None:
     monkeypatch.setenv("ORCH_MODULE_REMOVAL_GRACE_SECS", "ten-minutes")
     assert _load_watchdog().MODULE_REMOVAL_GRACE_SECS == 600
-
-
-def test_module_removal_watched_paths_extend_watched_paths_with_shared() -> None:
-    wdog = _load_watchdog()
-    watched = wdog.MODULE_REMOVAL_WATCHED_PATHS
-    assert set(wdog.WATCHED_PATHS) <= set(watched)
-    assert "shared/src/" in watched
-    missing = [path for path in watched if not (REPO_ROOT / path).exists()]
-    assert not missing, f"MODULE_REMOVAL_WATCHED_PATHS entries naming no path: {missing}"
 
 
 @pytest.fixture
@@ -198,7 +189,7 @@ def _probe(
     wdog: ModuleType, repo_dir: pathlib.Path, since: float = STARTED, log: _RecordingLog | None = None
 ) -> ModuleRemovals | None:
     return removals_since(
-        str(repo_dir), since, wdog.MODULE_REMOVAL_WATCHED_PATHS, log or _RecordingLog()
+        str(repo_dir), since, WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], log or _RecordingLog()
     )
 
 

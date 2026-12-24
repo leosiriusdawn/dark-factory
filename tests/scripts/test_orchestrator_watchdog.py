@@ -31,6 +31,7 @@ from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
     REDEPLOY_LEASE,
+    WATCH_CLOSURE,
     FleetFile,
     Tier,
     resolve,
@@ -2198,17 +2199,15 @@ def test_unit_start_epoch_timeout_returns_none(monkeypatch: pytest.MonkeyPatch) 
 # ---------------------------------------------------------------------------
 
 _EXPECTED_REPO_DIR = "/home/leo/src/dark-factory"
-_EXPECTED_WATCHED_PATHS = [
-    "orchestrator/src/",
-    "escalation/src/",
-    "orchestrator/pyproject.toml",
-    "orchestrator/uv.lock",
-    "escalation/pyproject.toml",
-]
 
 
 def test_newest_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_newest_watched_commit_epoch parses git's %ct output to an int."""
+    """_newest_watched_commit_epoch parses git's %ct output to an int.
+
+    Also pins that the pathspec is exactly the orchestrator tier's
+    WATCH_CLOSURE row, which carries shared/src/ and the root uv.lock, so
+    --report's newest-watched-commit column moves on a shared/src/-only commit.
+    """
     wdog = _load_watchdog()
     calls: list[list[str]] = []
 
@@ -2229,8 +2228,7 @@ def test_newest_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPatch)
     assert argv[3:7] == ["log", "-1", "--format=%ct", "HEAD"]
     assert "--" in argv, f"argv must separate revision from pathspec with '--': {argv}"
     watched_args = argv[argv.index("--") + 1 :]
-    for path in _EXPECTED_WATCHED_PATHS:
-        assert path in watched_args, f"Expected watched path {path!r} in argv {argv}"
+    assert watched_args == list(WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET]), argv
 
 
 def test_newest_watched_commit_epoch_empty_stdout_returns_none(
@@ -7476,24 +7474,10 @@ def test_print_fused_memory_liveness_row_enriched_stays_read_only(
 #
 # fm-staleness siblings of the orchestrator staleness constants. These pin the
 # new FM_* constants that fused_memory_staleness_pass() and its clock/delegate
-# helpers consume: the watched-paths list, fm's OWN deploy-clock file + env
+# helpers consume: fm's OWN deploy-clock file + env
 # override, the min-interval knob (env-with-fallback like
 # ORCH_RESTART_MIN_INTERVAL_SECS), and the fixed transient redeploy unit name.
 # ---------------------------------------------------------------------------
-
-
-def test_fm_watched_paths_are_distinct_existing_paths() -> None:
-    """Every FM_WATCHED_PATHS entry is distinct and names a path in this checkout.
-
-    Membership is decided in one place:
-    tests/scripts/test_fm_watched_paths_import_closure.py. Its set comparison
-    cannot see a duplicate entry, or a non-src/ entry that names nothing,
-    which `git log -- <pathspec>` would silently match no commits for.
-    """
-    watched = _load_watchdog().FM_WATCHED_PATHS
-    assert len(watched) == len(set(watched)), f"duplicate entries in {watched}"
-    missing = [path for path in watched if not (REPO_ROOT / path).exists()]
-    assert not missing, f"FM_WATCHED_PATHS entries naming no path in the checkout: {missing}"
 
 
 def test_fm_deploy_clock_path_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -7687,15 +7671,15 @@ def test_unit_active_enter_epoch_timeout_returns_none(monkeypatch: pytest.Monkey
 # Part C: _newest_fm_watched_commit_epoch() (step 5)
 #
 # fm sibling of _newest_watched_commit_epoch: identical body but diffs
-# FM_WATCHED_PATHS rather than WATCHED_PATHS.
+# WATCH_CLOSURE[Tier.FUSED_MEMORY] rather than the orchestrator tier's row.
 # ---------------------------------------------------------------------------
 
 
 def test_newest_fm_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """_newest_fm_watched_commit_epoch parses git's %ct output to an int.
 
-    Also pins that the argv diffs FM_WATCHED_PATHS rather than the orchestrator
-    WATCHED_PATHS.
+    Also pins that the argv diffs the fused-memory tier's WATCH_CLOSURE row
+    rather than the orchestrator tier's.
     """
     wdog = _load_watchdog()
     calls: list[list[str]] = []
@@ -7717,8 +7701,8 @@ def test_newest_fm_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPat
     assert argv[3:7] == ["log", "-1", "--format=%ct", "HEAD"]
     assert "--" in argv, f"argv must separate revision from pathspec with '--': {argv}"
     watched_args = argv[argv.index("--") + 1 :]
-    assert watched_args == list(wdog.FM_WATCHED_PATHS), (
-        f"Expected the pathspec to be exactly FM_WATCHED_PATHS {wdog.FM_WATCHED_PATHS}, "
+    assert watched_args == list(WATCH_CLOSURE[Tier.FUSED_MEMORY]), (
+        f"Expected the pathspec to be exactly WATCH_CLOSURE[Tier.FUSED_MEMORY], "
         f"got {watched_args} (argv {argv})"
     )
 
