@@ -92,6 +92,7 @@ if TYPE_CHECKING:
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.ports import VerifyPort
+    from orchestrator.warm_base_promote import PromoteDecision
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -105,8 +106,9 @@ _DRIFT_ARCHIVE_SUBDIR = 'drift'
 
 @dataclass(frozen=True)
 class DriftCheckPorts:
-    """What the drift check reads from the lane, each resolved when it is used, and how it
-    waits (*sleep*) before it reports an overdue slot claim."""
+    """What the drift check reads from the lane, each resolved when it is used, how it
+    waits (*sleep*) before it reports an overdue slot claim, and where a passing local
+    leg hands its warm-base promote decision (*on_promote_decision*)."""
 
     git_ops: Callable[[], GitOps]
     allocator: Callable[[OrchestratorConfig], HostAllocator]
@@ -115,6 +117,7 @@ class DriftCheckPorts:
     escalation_queue: Callable[[], Any]
     on_unavailable: RunnerUnavailableSink
     halted: Callable[[], bool]
+    on_promote_decision: Callable[[PromoteDecision | None, str], Awaitable[object]]
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
 
 
@@ -627,7 +630,7 @@ class DriftCheck:
                 result = await runner.run_merge_verify(sha, run.spec)
                 settle(result)
                 if result.passed:
-                    await git_ops.promote_warm_base_if_due(wt, sha)
+                    await self._ports.on_promote_decision(await git_ops.promote_warm_base_if_due(wt, sha), sha)
                 return result
         except WarmSeedUnavailable as unseeded:
             raise _DriftLegHeld(f'no warm lane could be seeded: {unseeded}') from unseeded

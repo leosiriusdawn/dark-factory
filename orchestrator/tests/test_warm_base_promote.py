@@ -1,12 +1,18 @@
 """Tests for orchestrator.warm_base_promote: the promote-by-need policy (task 6696 ruling 2)."""
 
+import logging
 import subprocess
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 import pytest
 from _git_fixtures import seed_repo
-from _warm_base_fixtures import make_stamped_base, pinned_built_commit
+from _warm_base_fixtures import (
+    RecordingRefresh,
+    lock_built_at_ref,
+    make_stamped_base,
+    pinned_built_commit,
+)
 
 from orchestrator.warm_base_promote import (
     BaseLag,
@@ -220,18 +226,6 @@ class TestBuiltAtPin:
         assert pinned_built_commit(repo) is None
 
 
-class _RecordingRefresh:
-    """A refresh that records the pin the project script would read at each call."""
-
-    def __init__(self, repo: Path) -> None:
-        self._repo = repo
-        self.pins_seen: list[str | None] = []
-
-    async def __call__(self) -> bool:
-        self.pins_seen.append(pinned_built_commit(self._repo))
-        return True
-
-
 async def _promote(
     repo: Path, base_target: Path, built_commit: str, refresh: Callable[[], Awaitable[bool]],
 ) -> PromoteDecision:
@@ -254,7 +248,7 @@ class TestPromoteIfDue:
         self, tmp_path: Path, side_branched_repo: tuple[Path, dict[str, str]],
     ) -> None:
         repo, shas = side_branched_repo
-        refresh = _RecordingRefresh(repo)
+        refresh = RecordingRefresh(repo)
         decision = await _promote(repo, tmp_path / 'no-base' / 'target', shas['D'], refresh)
         assert decision.reason is PromoteReason.STAMP_UNREADABLE
         assert refresh.pins_seen == [shas['D']]
@@ -264,7 +258,7 @@ class TestPromoteIfDue:
     ) -> None:
         repo, shas = side_branched_repo
         base_target = make_stamped_base(tmp_path / 'base', stamp=f"{shas['C']}\n")
-        refresh = _RecordingRefresh(repo)
+        refresh = RecordingRefresh(repo)
         decision = await _promote(repo, base_target, shas['D'], refresh)
         assert decision.reason is PromoteReason.WITHIN_LAG
         assert decision.lag == BaseLag(stamp=shas['C'], landings_behind=1, build_inputs_changed=False)
@@ -277,7 +271,7 @@ class TestPromoteIfDue:
         repo, shas = side_branched_repo
         base_target = make_stamped_base(tmp_path / 'base', stamp=f"{shas['C']}\n")
         offered = _offered_build_changing_cargo_lock(repo)
-        refresh = _RecordingRefresh(repo)
+        refresh = RecordingRefresh(repo)
         decision = await _promote(repo, base_target, offered, refresh)
         assert decision.reason is PromoteReason.BUILD_INPUTS_CHANGED
         assert refresh.pins_seen == [offered]
@@ -286,8 +280,22 @@ class TestPromoteIfDue:
         self, tmp_path: Path, side_branched_repo: tuple[Path, dict[str, str]],
     ) -> None:
         repo, _shas = side_branched_repo
-        refresh = _RecordingRefresh(repo)
+        refresh = RecordingRefresh(repo)
         decision = await _promote(repo, tmp_path / 'no-base' / 'target', '0' * 40, refresh)
         assert decision == PromoteDecision(PromoteReason.PIN_FAILED, None)
         assert refresh.pins_seen == []
         assert pinned_built_commit(repo) is None
+
+    async def test_a_stale_lock_on_the_built_at_ref_fails_the_pin_with_gits_reason(
+        self, tmp_path: Path, side_branched_repo: tuple[Path, dict[str, str]],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        repo, shas = side_branched_repo
+        lock_built_at_ref(repo)
+        refresh = RecordingRefresh(repo)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.warm_base_promote'):
+            decision = await _promote(repo, tmp_path / 'no-base' / 'target', shas['D'], refresh)
+        assert decision == PromoteDecision(PromoteReason.PIN_FAILED, None)
+        assert refresh.pins_seen == []
+        assert pinned_built_commit(repo) is None
+        assert 'merge-verify-built-at.lock' in caplog.text

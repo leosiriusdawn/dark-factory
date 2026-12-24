@@ -399,6 +399,7 @@ from orchestrator.verify_runner import (
     RunnerUnavailable,
     VerifyRunner,
 )
+from orchestrator.warm_base_pin_alarm import WarmBasePinAlarm
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -5279,6 +5280,7 @@ class SpeculativeMergeWorker:
         self._verifier: VerifyPort = verifier
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
+        self._warm_base_pin_alarm = WarmBasePinAlarm(escalation_queue)
         self._phantom_heads = PhantomHeadMonitor()
         self._finalize_running: set[str] = set()
         # Alone, cleared, released and in scan, per request (task 11051,
@@ -5351,6 +5353,7 @@ class SpeculativeMergeWorker:
                 escalation_queue=lambda: self._escalation_queue,
                 on_unavailable=lambda name, exc: self.bench_unavailable_runner(name, exc),
                 halted=lambda: self._new_work_halted(),
+                on_promote_decision=self._warm_base_pin_alarm.observe,
             ),
         )
         # Durable landed-row journal (task 2153 / W1 α): survives until the
@@ -16192,7 +16195,8 @@ class SpeculativeMergeWorker:
             )
             # Which landings promote, and when:
             # orchestrator/src/orchestrator/git_ops.py::GitOps::promote_warm_base_if_due.
-            await self._git_ops.promote_warm_base_if_due(merge_wt, candidate.built_commit)
+            decision = await self._git_ops.promote_warm_base_if_due(merge_wt, candidate.built_commit)
+            await self._warm_base_pin_alarm.observe(decision, candidate.built_commit)
         # ── task 3186 (PRD δ): THE IN-ORDER CAS WALK ────────────
         # Chain item #1 (this entry) is now on main; I2..Ik follow,
         # in order, on the SAME tip verdict's authority.  Placed
