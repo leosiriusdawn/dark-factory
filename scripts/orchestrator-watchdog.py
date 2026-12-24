@@ -49,7 +49,6 @@ scripts/orchestrator-watchdog.timer).
 """
 
 import contextlib
-import math
 import os
 import shlex
 import subprocess
@@ -86,9 +85,11 @@ from _watched_module_removals import removals_since
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
-    REDEPLOY_LEASE,
+    LeaseReading,
     Tier,
-    lease_max_age_secs,
+    classify,
+    describe,
+    report_line,
     resolve,
 )
 
@@ -258,33 +259,6 @@ except (KeyError, ValueError):
 # shared/src/shared/fleet_coordination.py (C1), whose ORCH_FLEET_DEPLOY_CLOCK
 # override lets tests point every tier at a tmp file.
 FLEET_DEPLOY_CLOCK_PATH = str(resolve(FLEET_DEPLOY_CLOCK))
-
-# Path to the IN-FLIGHT LEASE (task 4755), sibling of the clock above and
-# deliberately NOT the same file: the clock says "a sweep FINISHED and
-# verified", the lease says "a sweep is RUNNING RIGHT NOW". The clock alone
-# cannot express the second, because restart-all-orchestrators.sh stamps it
-# only on its verified-fresh exit-0 path (I2), so for the whole ~80-minute
-# duration of a --drain sweep every other tier sees a clock that is 8h stale
-# and concludes nothing is happening. Written by that script at sweep start,
-# removed on every catchable exit path. Resolved through
-# shared/src/shared/fleet_coordination.py (C1).
-FLEET_LEASE_PATH = str(resolve(REDEPLOY_LEASE))
-
-# How long a lease may go unrefreshed before every reader treats it as expired,
-# whatever its pid says. FIXED: a --drain sweep is fitted under it by the
-# script's sweep-wide verify-wait ceiling, derived at
-# scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS. 4h stays far below
-# the 72h ORCH_RESTART_MIN_INTERVAL_SECS, and that inequality is the whole
-# point: a leaked lease can therefore delay at most ONE redeploy window and can
-# never wedge the fleet indefinitely — the same reasoning that makes the pid
-# test alone insufficient. A sweep that overruns the bound loses the lease
-# mid-sweep and degrades to exactly the pre-4755 collision; that is bounded and
-# deliberate, never a new failure.
-#
-# Resolved through shared/src/shared/fleet_coordination.py (C1), which ignores a
-# malformed or non-positive ORCH_FLEET_LEASE_MAX_AGE_SECS with a WARNING rather
-# than crash the oneshot watchdog.
-FLEET_LEASE_MAX_AGE_SECS = lease_max_age_secs(Tier.ORCHESTRATOR_FLEET)
 
 # staleness_pass() is a stateless oneshot: every ~60s timer tick
 # (orchestrator-watchdog.timer's OnUnitActiveSec=60) is a FRESH process (see
@@ -1242,124 +1216,18 @@ def _within_fleet_deploy_min_interval() -> bool:
     )
 
 
-def _pid_alive(pid) -> bool:
-    """Return True iff *pid* names a live process.
+def _sweep_in_flight(tier: Tier) -> LeaseReading | None:
+    """*tier*'s lease reading when its restart sweep holds its kernel lock, else None.
 
-    A COPY of shared/src/shared/proc_liveness.py::pid_alive, kept for now,
-    with parity pinned by tests/scripts/test_watchdog_pid_alive_parity.py
-    until it is retired. The copy is no longer forced: since S24 alpha this
-    script binds the checkout's shared package through scripts/_checkout.py,
-    and proc_liveness is a stdlib leaf it could import instead.
+    Any held state is in flight, OVERRUN included (PRD C2 L2): only the
+    kernel, never an age or a pid, frees a tier.
     """
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except (OSError, OverflowError):
-        return False
+    reading = classify(tier, now=time.time(), log=log)
+    return reading if reading.held else None
 
 
-def _read_fleet_lease() -> dict | None:
-    """Return the in-flight fleet-redeploy lease body at FLEET_LEASE_PATH, or None.
-
-    The LEASE-layer read primitive, one level above read_json_state (which
-    owns the missing/corrupt/non-object branches), so the lease inherits one
-    fail-open contract shared with the clocks rather than introducing another.
-    A MISSING file is the normal "no sweep running" case and is
-    deliberately SILENT — logging it would spam the journal every 60s tick;
-    corrupt/unreadable/non-object IS logged and swallowed.
-
-    Returns the RAW body, liveness unevaluated, so report() can distinguish
-    WHY a lease is not live (pid dead vs. past the bound) — a distinction
-    _live_fleet_lease below deliberately collapses.
-
-    Reads FLEET_LEASE_PATH at CALL time, not at def time, so tests that
-    monkeypatch the module global still work — the same requirement
-    _read_last_fleet_deploy_epoch states.
-    """
-    return read_json_state(FLEET_LEASE_PATH, log)
-
-
-def _fleet_lease_age_secs(lease: dict) -> float | None:
-    """Wall-clock age of *lease* in seconds, or None when its started_ts is unusable.
-
-    THE single place a lease's age is derived, for _live_fleet_lease,
-    _describe_lease and _format_fleet_lease alike. Two independent parses of
-    one field are how the gate and --report came to disagree about the same
-    lease in the first place (heuristic 11).
-
-    Unusable means missing, non-numeric, OR non-finite. json.loads accepts
-    bare NaN / Infinity / -Infinity and hands back a float, so float() lets
-    them straight through and they then DEFEAT the bound rather than failing
-    it: every comparison against NaN is False, and an Infinity started_ts
-    gives an age of -inf, which is under any bound. A lease whose age cannot
-    be computed has no age, and saying so once here is what keeps every reader
-    of it in agreement.
-    """
-    try:
-        age = time.time() - float(lease["started_ts"])
-    except (KeyError, TypeError, ValueError):
-        return None
-    return age if math.isfinite(age) else None
-
-
-def _live_fleet_lease() -> dict | None:
-    """Return the lease body iff a fleet sweep is genuinely in flight, else None.
-
-    LIVE requires BOTH tests, and they fail in opposite directions so neither
-    alone suffices. Age alone would let a lease left behind by a SIGKILLed
-    sweep suppress every redeploy for the full bound — the exact hole the
-    stamp-on-verified-success clock (I2) exists to close, which a naive lease
-    would reintroduce. Pid alone would be defeated by pid reuse, where an
-    unrelated process inherits the number and the lease becomes immortal.
-    Requiring both means a crashed sweep costs at most ONE delayed window.
-
-    Any unusable pid or started_ts yields None: a lease that cannot be
-    evaluated must fail toward RELEASING, never toward holding the fleet. A
-    FUTURE-dated lease (negative age) is released for that same reason, and the
-    asymmetry is the one the bound itself rests on — honouring a negative age
-    makes the lease immortal, since no bound can expire it, while releasing it
-    costs at most one collision. Note the deliberate divergence from the repo's
-    OTHER lease (session_leases.LEASE_HEARTBEAT_TTL), which fails toward
-    KEEPING the lease — that one protects a holder against eviction, this one
-    suppresses fleet redeploys.
-
-    The AGE is tested before the pid deliberately: it is the cheaper test, and
-    it means a nonsense lease never reaches os.kill at all.
-
-    Both module globals are read INSIDE the body (not defaulted at def time)
-    so tests that monkeypatch them still work.
-    """
-    lease = _read_fleet_lease()
-    if lease is None:
-        return None
-    age = _fleet_lease_age_secs(lease)
-    if age is None or age < 0.0 or age >= FLEET_LEASE_MAX_AGE_SECS:
-        return None
-    if not _pid_alive(lease.get("pid")):
-        return None
-    return lease
-
-
-def _describe_lease(lease: dict) -> str:
-    """Render *lease* for a human: ``pid N, unit U, age Xs``.
-
-    Every tier that suppresses an action because of a lease says so in the
-    journal, and each needs the SAME three facts — they are exactly what
-    distinguishes a genuinely held lease from a leftover one without opening
-    the file. Rendering them in one place keeps those lines readable as a set.
-    """
-    age = _fleet_lease_age_secs(lease)
-    return (
-        f"pid {lease.get('pid')}, "
-        f"unit {lease.get('current_unit') or '-'}, "
-        f"age {'unknown' if age is None else f'{age:.0f}s'}"
-    )
+def _render_reading(reading: LeaseReading) -> str:
+    return f"lease {reading.state.value}: {describe(reading.lease, now=time.time())}"
 
 
 def _within_fleet_staleness_head_start() -> bool:
@@ -1946,8 +1814,8 @@ def _revive_if_dead(port: int, unit: str, status: UnitRestartStatus) -> None:
     revive cap (ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS, task 8270), and the
     log line names which signal fired.
 
-    One exception, scoped to ONE unit (task 4755): the unit an in-flight fleet
-    sweep is currently restarting is skipped, because a unit mid-restart is
+    One exception (task 4755): every unit in the held lease's current_units
+    is skipped, because a unit an in-flight sweep is restarting is
     indistinguishable from a dead one to either probe.
 
     A unit whose *status* is start-limit-hit is never revived (task 8270):
@@ -2003,17 +1871,17 @@ def _revive_if_dead(port: int, unit: str, status: UnitRestartStatus) -> None:
     # overwhelmingly common case) costs zero extra I/O, and the
     # read is maximally fresh at the decision point.
     #
-    # Scoped to current_unit and nothing else: I5 (liveness is not
+    # Scoped to the held lease's current_units and nothing else: I5 (liveness is not
     # gated by any deploy clock and never stamps one; it is capped only
     # by its own per-unit revive clock, task 8270 — brokenness is not a
     # scheduled deploy) must survive for every OTHER unit. A blanket
     # liveness disable for the ~80 minutes of a sweep would leave a
     # genuinely wedged unit unattended for over an hour.
-    lease = _live_fleet_lease()
-    if lease is not None and lease.get("current_unit") == unit:
+    reading = _sweep_in_flight(Tier.ORCHESTRATOR_FLEET)
+    if reading is not None and reading.lease is not None and unit in reading.lease.current_units:
         log(
             f"{unit} {reason}, but an "
-            f"in-flight fleet redeploy (lease {_describe_lease(lease)}) "
+            f"in-flight fleet redeploy ({_render_reading(reading)}) "
             "is restarting this unit; skipping the liveness restart"
         )
         return
@@ -2523,18 +2391,12 @@ def staleness_pass() -> None:
     event-driven coordinator" is true AT THE WINDOW BOUNDARY for the first
     time.
 
-    In-flight lease (task 4755): a THIRD clock-layer gate, checked after the
-    head start and still ahead of the commit-grace gate. The two gates above
-    order this tier against the OTHER tier at each window boundary; neither
-    can see THIS tier's own in-flight sweep, because the clock they read is
-    stamped only when a sweep FINISHES and verifies (I2). For the ~80 minutes
-    a --drain sweep takes, every gate above therefore sees an 8h-stale clock
-    and concludes nothing is happening — measured: the backstop delegated a
-    second redeploy into its own running sweep. restart-all-orchestrators.sh
-    now writes a lease for the duration, and this gate honours it. A lease is
-    live only while its pid is alive AND it is under FLEET_LEASE_MAX_AGE_SECS,
-    so a SIGKILLed sweep costs at most one delayed window rather than wedging
-    the fleet — see scripts/orchestrator-watchdog.py::_live_fleet_lease.
+    In-flight sweep (task 4755): a THIRD gate, checked after the head start
+    and still ahead of the commit-grace gate. The clock gates cannot see this
+    tier's own running sweep, because the clock is stamped only when a sweep
+    FINISHES and verifies (I2). The sweep's kernel lock can (PRD C2 L2): any
+    held state defers, OVERRUN included, and the kernel frees the lock on any
+    exit, SIGKILL included.
 
     That gate and the min-interval cap are BOTH re-evaluated a second time
     immediately before delegating (task 4755), because the unit probes between
@@ -2555,26 +2417,20 @@ def staleness_pass() -> None:
     (liveness is not gated by any deploy clock and never stamps one; it is
     capped only by its own per-unit revive clock, task 8270 — I5:
     brokenness is not a scheduled deploy). Task 4755 added the single
-    exception, and it is deliberately as narrow as one: main() skips the
-    liveness restart of the ONE unit a live lease names as current_unit,
-    because a unit mid-restart is indistinguishable from a wedged one to a
+    exception, and it is deliberately narrow: main() skips the liveness
+    restart of every unit in the held lease's current_units, because a unit mid-restart is indistinguishable from a wedged one to a
     port probe. Every other unit, and every other tick, is unchanged.
     """
     mode = _staleness_mode()
     if mode is None:
         return
 
-    lease = _live_fleet_lease()
-    if lease is not None:
-        # Same bucket idiom again. The skip line names the pid, the unit and
-        # the age because those are exactly what distinguishes a HELD lease
-        # from a stale one in the journal — an operator asking "why didn't the
-        # backstop fire?" must not have to hand-read JSON to find out.
+    reading = _sweep_in_flight(Tier.ORCHESTRATOR_FLEET)
+    if reading is not None:
+        # Same bucket idiom again; the line names the state, pid, units and
+        # age, so "why didn't the backstop fire?" needs no hand-read JSON.
         if time.time() % SKIP_LOG_INTERVAL_SECS < 120:
-            log(
-                "skip: a fleet redeploy is already in flight "
-                f"(lease {_describe_lease(lease)})"
-            )
+            log(f"skip: a fleet redeploy is already in flight ({_render_reading(reading)})")
         return
 
     commit_epoch = mode.newest_commit_epoch()
@@ -2638,11 +2494,11 @@ def staleness_pass() -> None:
                 "probing units; another tier got there first"
             )
             return
-        lease = _live_fleet_lease()
-        if lease is not None:
+        reading = _sweep_in_flight(Tier.ORCHESTRATOR_FLEET)
+        if reading is not None:
             log(
                 "skip: a fleet redeploy started while this pass was probing "
-                f"units (lease {_describe_lease(lease)})"
+                f"units ({_render_reading(reading)})"
             )
             return
         log(mode.delegation_line)
@@ -2686,19 +2542,9 @@ def fused_memory_staleness_pass() -> None:
     an orchestrator fleet redeploy does not open or reset fm's head-start
     window and vice-versa.
 
-    SCOPE, and a RESIDUAL the orchestrator tier no longer has: this orders the
-    two TIERS at each clock-open only. It does NOT address the fm backstop
-    colliding with its OWN in-flight sweep (a tick whose min-interval check
-    passed before an in-flight redeploy stamped the clock), because fm has no
-    in-flight state. Task 4755 added a lease for the ORCHESTRATOR fleet only,
-    written by restart-all-orchestrators.sh and read by staleness_pass above;
-    this tier is a genuinely separate fleet — its own unit, its own
-    restart-fused-memory.sh, its own clock (deliberately never shared in
-    either direction, see the FM_DEPLOY_CLOCK_PATH module comment) and its own
-    transient unit name — so gating it on the orchestrator fleet's lease would
-    be exactly the cross-fleet coupling that two-clock design forbids, and no
-    writer ever creates a lease for fm anyway. Closing this needs an fm lease
-    of its own, on 4755's four-tier-mirror-plus-drift-test template.
+    A held fused-memory sweep lock (PRD C2 L2) defers the pass, read after the
+    head-start gate and again immediately before delegating; the
+    orchestrator-fleet lock never does (L3).
 
     Stateless (I6): staleness is recomputed from live systemd + git each tick,
     so a successful restart (from this pass or the fm coordinator) advances
@@ -2739,6 +2585,12 @@ def fused_memory_staleness_pass() -> None:
             )
         return
 
+    reading = _sweep_in_flight(Tier.FUSED_MEMORY)
+    if reading is not None:
+        if time.time() % SKIP_LOG_INTERVAL_SECS < 120:
+            log(f"skip: a fused-memory restart is already in flight ({_render_reading(reading)})")
+        return
+
     commit_epoch = _newest_fm_watched_commit_epoch()
     if commit_epoch is None:
         return  # undeterminable — fall safe, no restart this tick
@@ -2764,6 +2616,13 @@ def fused_memory_staleness_pass() -> None:
                 f"WARNING: {FUSED_MEMORY_UNIT} activated at {active} before the newest "
                 f"fm-watched commit ({commit_epoch}); delegating fused-memory staleness redeploy"
             )
+            reading = _sweep_in_flight(Tier.FUSED_MEMORY)
+            if reading is not None:
+                log(
+                    "skip: a fused-memory restart started while this pass was "
+                    f"probing ({_render_reading(reading)})"
+                )
+                return
             _delegate_fm_restart()
     except Exception as exc:
         log(f"fm staleness probe error for {FUSED_MEMORY_UNIT}: {exc}")
@@ -2774,53 +2633,6 @@ def _format_epoch(epoch: int | None) -> str:
     if epoch is None:
         return "unknown"
     return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(epoch))
-
-
-def _format_fleet_lease() -> str:
-    """Render the in-flight fleet-redeploy lease for ``--report``, in one line.
-
-    Reads via _read_fleet_lease, NOT _live_fleet_lease, deliberately: the
-    latter collapses every not-live reason into None, and the not-live reasons
-    call for DIFFERENT operator actions. A dead holder means a sweep crashed
-    with its work unfinished; an overrun one means the sweep is probably still
-    running and merely past the bound; a future-dated one means a clock
-    stepped, and no sweep is implicated at all. An operator must be able to
-    tell which without opening the file — that is the whole reason the lease
-    is surfaced at all.
-
-    Distinguishing WHY is this function's purpose, but agreeing with
-    _live_fleet_lease about WHETHER is its contract: both derive the age from
-    _fleet_lease_age_secs and test it in the same order, so a lease the gate
-    treats as expired can never be rendered here as live.
-
-    Strictly read-only, like every other --report field (I7/I8): this never
-    creates, rewrites or removes the lease. The producer's lease_release is an
-    ``rm -f``, so doctor mode must be visibly not that.
-    """
-    lease = _read_fleet_lease()
-    if lease is None:
-        # _read_fleet_lease cannot distinguish absent from corrupt (both are
-        # None by its fail-open contract), so ask the filesystem directly.
-        return "none" if not os.path.exists(FLEET_LEASE_PATH) else "unreadable"
-    age = _fleet_lease_age_secs(lease)
-    if age is None:
-        return "unreadable"
-    pid = lease.get("pid")
-    # Arm order mirrors _live_fleet_lease's test order, which is what keeps
-    # the two from ever disagreeing about whether a lease is live.
-    if age < 0.0:
-        return f"future-dated (pid {pid}, stamped {-age / 60:.0f}m ahead of this clock)"
-    if not _pid_alive(pid):
-        return f"stale (pid {pid} not running, age {age / 60:.0f}m)"
-    if age >= FLEET_LEASE_MAX_AGE_SECS:
-        return (
-            f"expired (pid {pid}, age {age / 3600:.1f}h > "
-            f"{FLEET_LEASE_MAX_AGE_SECS / 3600:.1f}h bound)"
-        )
-    return (
-        f"live (pid {pid}, unit {lease.get('current_unit') or '-'}, "
-        f"age {age / 60:.0f}m)"
-    )
 
 
 def _render_age_hours(epoch: float | None) -> str:
@@ -3048,15 +2860,11 @@ def report() -> int:
     Restart= restarts and resets on any manual start; OPERATIONS.md §8,
     "Crash loop", says what the detector does with it.
 
-    FLEET-LEASE is a single fleet-wide LINE printed above the table (task
-    4755), not an eighth column: the lease is one fact about the whole fleet,
-    so a column would repeat it on every row for no gain — DEPLOY-AGE already
-    pays that cost and is the reason not to add a second. It renders six
-    distinguishable states — none / live / stale (holder not running) /
-    expired (past FLEET_LEASE_MAX_AGE_SECS) / future-dated (stamped ahead of
-    this clock) / unreadable — because the not-live reasons call for different
-    operator actions. It is the only way to see, without hand-reading JSON,
-    why the backstop and the coordinator are both declining to redeploy.
+    FLEET-LEASE is one LINE per tier above the table (task 4755, PRD C2),
+    orchestrator-fleet then fused-memory, not a column: each is one fact about
+    a whole tier. shared/src/shared/fleet_coordination.py::report_line renders
+    it with the tier's LeaseState, so an operator sees, without hand-reading
+    JSON, why the backstop and the coordinator are declining to redeploy.
 
     VERIFY-HOST-BENCHES (task 9050) is a fleet LINE printed right after
     FLEET-LEASE, not a column, for the same reason: one line per unit whose
@@ -3065,9 +2873,8 @@ def report() -> int:
     'power' bench is a laptop draining its battery) and is read-only too.
 
     Read-only: report() never writes the fleet-deploy clock file, never
-    creates, rewrites or removes the in-flight lease, and issues zero mutating
-    systemctl calls (I8). The lease clause is explicit because the producer's
-    lease_release is an ``rm -f``: doctor mode must be visibly not that.
+    creates, rewrites or removes the lease, its sweep locks or its body lock,
+    and issues zero mutating systemctl calls (I8).
     """
     commit_epoch = _newest_watched_commit_epoch()
     units = _enumerate_running_units()
@@ -3081,7 +2888,8 @@ def report() -> int:
         "head-start / commit-grace restraint gates staleness_pass() applies "
         "before actually restarting a unit."
     )
-    print(f"FLEET-LEASE: {_format_fleet_lease()}")
+    for tier in Tier:
+        print(report_line(tier, now=now, log=log))
     for line in _format_verify_host_benches(units):
         print(line)
     print(
