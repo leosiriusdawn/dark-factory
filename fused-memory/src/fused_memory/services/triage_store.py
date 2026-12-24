@@ -78,7 +78,7 @@ from fused_memory.services.triage_evidence import (
     require_cause,
     require_gap_in,
 )
-from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
+from fused_memory.services.triage_observation import ObservedAction, ShadowVerdict, TrialMeasures
 from fused_memory.utils.private_file import (
     PrivateFileFault,
     PrivateFileRefused,
@@ -609,12 +609,13 @@ async def _settle_pair(
 ) -> tuple[WorkState, bool]:
     """Keep *trial*'s pair only while it can still be evaluated; returns its work and whether an erasure dropped text.
 
-    The pair is kept, its child id bound, only when *ending* is SETTLED, the
-    durable write links to the pair's own parent (a fallback stored standalone
-    has nothing to compare), the evaluation is still pending and no stored id
-    was erased. Any other ending deletes it and ends pending work, counting a
-    SOURCE_ERASED gap when an erasure is what stopped a settled trial's
-    evaluation.
+    The pair is kept, its child id bound, only when *ending* is SETTLED, no
+    stored id was erased, and either the durable write links to the pair's own
+    parent while the evaluation is still pending or already has a verdict (a
+    live verdict recorded before settle), or a recorded separating verdict
+    came with a standalone receipt (a treated separation). Any other ending
+    deletes it and ends pending work, counting a SOURCE_ERASED gap when an
+    erasure is what stopped a settled trial's evaluation.
     """
     stored_ids = receipt.stored_ids
     key = _key_values(trial.key)
@@ -622,11 +623,7 @@ async def _settle_pair(
         unit, 'SELECT 1 FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key,
     ) is not None
     erased = has_pair and await _erased(unit, stored_ids)
-    links_pair = receipt.linked_parent_id is not None and receipt.linked_parent_id == trial.parent_id
-    if (
-        has_pair and ending.state is TrialState.SETTLED and links_pair
-        and trial.work is WorkState.PENDING and not erased
-    ):
+    if has_pair and ending.state is TrialState.SETTLED and not erased and await _evaluable(unit, trial, receipt):
         await unit.execute(
             'UPDATE trial_pairs SET child_id = ? WHERE write_key = ? AND lifetime = ?',
             (ending.stored_id, *key),
@@ -641,6 +638,21 @@ async def _settle_pair(
     if ending.state is TrialState.SETTLED and erased:
         await _count_gap(unit, trial.epoch_id, GapReason.SOURCE_ERASED)
     return WorkState.DONE, erased
+
+
+async def _evaluable(unit: aiosqlite.Connection, trial: TrialRecord, receipt: Receipt) -> bool:
+    """Whether a settled *trial*'s pair can still be evaluated against what *receipt* stored."""
+    links_pair = receipt.linked_parent_id is not None and receipt.linked_parent_id == trial.parent_id
+    if trial.work is WorkState.PENDING:
+        return links_pair
+    row = await _first(
+        unit, 'SELECT verdict_json FROM trial_verdicts WHERE write_key = ? AND lifetime = ?',
+        _key_values(trial.key),
+    )
+    if row is None:
+        return False
+    separates = ShadowVerdict.from_json(row[0]).action is not ObservedAction.KEEP
+    return links_pair or (separates and receipt.linked_parent_id is None)
 
 
 class _Refused(Exception):
@@ -1140,9 +1152,11 @@ class TriageStore:
     async def settle(self, receipt: Receipt) -> SettleResult:
         """Settle the trial bound to *receipt.write_op_id* from the journal's account, once.
 
-        The pair text stays only for a SETTLED trial whose evaluation is still
-        pending and whose stored id was never erased; any other ending deletes
-        it in the same unit.
+        The pair text stays only for a SETTLED trial whose stored id was never
+        erased and whose evaluation is still pending, or already holds a live
+        verdict recorded before settle that the stored write can still be
+        judged against (``_settle_pair``); any other ending deletes it in the
+        same unit.
 
         When a receipt id was erased, the WAL is truncated after the unit
         commits, and that truncation can itself raise
