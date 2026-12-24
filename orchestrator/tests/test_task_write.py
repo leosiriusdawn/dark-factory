@@ -9,9 +9,9 @@ import json
 from typing import Any
 
 import pytest
+from shared.mcp_envelope import EnvelopeShape
 
 from orchestrator.task_write import MetadataWriteFailed, metadata_write_failure
-from shared.mcp_envelope import EnvelopeShape
 
 
 def _structured(payload: dict[str, Any]) -> dict[str, Any]:
