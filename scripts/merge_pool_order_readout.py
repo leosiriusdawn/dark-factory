@@ -127,8 +127,17 @@ def _conflict_pairs(payload: Mapping[str, object]) -> frozenset[frozenset[str]]:
 
 
 def _pickable(entry: object, halted_lanes: list[object]) -> bool:
-    """Mirrors orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._pickable."""
-    return isinstance(entry, Mapping) and entry.get('reserved') is not True and entry.get('lane') not in halted_lanes
+    """Mirrors orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake._pickable.
+
+    A hidden entry is chain-reserved or in a culprit scan. A row written before
+    ``in_scan`` was recorded apart carries both facts in ``reserved``.
+    """
+    return (
+        isinstance(entry, Mapping)
+        and entry.get('reserved') is not True
+        and entry.get('in_scan') is not True
+        and entry.get('lane') not in halted_lanes
+    )
 
 
 def parse_pick(payload: Mapping[str, object]) -> Pick | None:

@@ -30,7 +30,7 @@ from shared.merge_evidence import VerdictFacts
 
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld, _run
-from orchestrator.merge_lane.batch_state import MemberTip
+from orchestrator.merge_lane.batch_state import EntryVerdict, MemberTip
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
     DispatchCustody,
@@ -51,7 +51,6 @@ from orchestrator.merge_lane.liveness import (
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
 from orchestrator.merge_lane.observation import ChainBuild, VerdictCapture, write_merge_observation
 from orchestrator.merge_lane.ports import ClockPort
-from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
     build_warm_shadow_results,

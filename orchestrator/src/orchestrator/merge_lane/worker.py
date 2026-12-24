@@ -77,7 +77,7 @@ from orchestrator.main_health_fix_owner import (
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
-from orchestrator.merge_lane.batch_state import AloneReason, BatchState
+from orchestrator.merge_lane.batch_state import AloneReason, BatchState, EntryVerdict
 from orchestrator.merge_lane.cas_cursor import (
     CasCursor,
     CasExhausted,
@@ -267,7 +267,7 @@ from orchestrator.merge_lane.reverify_gate_decision import (
 )
 from orchestrator.merge_lane.root_control import run_control
 from orchestrator.merge_lane.rule_rates import RateWindow
-from orchestrator.merge_lane.scan_lane import EntryVerdict, ScanProbe, ScanQueue, ScanRunner
+from orchestrator.merge_lane.scan_lane import ScanProbe, ScanQueue, ScanRunner
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
@@ -5699,9 +5699,8 @@ class SpeculativeMergeWorker:
             assert_merger_owns=lambda structure: self._assert_single_writer(
                 self._merger_task, structure,
             ),
-            is_reserved=lambda rid: (
-                self._chain_reservations.holds(rid) or self._batch_state.in_scan(rid)
-            ),
+            is_chain_reserved=lambda rid: self._chain_reservations.holds(rid),
+            is_in_scan=lambda rid: self._batch_state.in_scan(rid),
             task_priority=task_priority,
             finalized_sink=shadow_coordinator,
             on_outcome=lambda request: self._note_outcome(request),
@@ -6728,11 +6727,7 @@ class SpeculativeMergeWorker:
                 quarantine_divergent=self._host_quarantine.quarantine_divergent,
                 halt_hook=lambda reason: self.operator_halt(reason),
                 dry_run_handles=lambda: self._dry_run_handles,
-                main_health_probe=lambda: MainHealthProbeHandles(
-                    background_tasks=self._background_tasks,
-                    auto_heal=self._auto_heal_main_health_deferred,
-                    probe_turns=self._main_probe_turns,
-                ),
+                main_health_probe=self._main_health_probe_handles,
                 known_red=lambda: self._known_red,
             ),
             custody=DispatchCustody(
@@ -7307,11 +7302,10 @@ class SpeculativeMergeWorker:
         """*req* is no train, no other round owns it, its outcome is undecided, and it may verify chained."""
         return (
             not isinstance(req, GroupMergeRequest)
-            and not self._chain_reservations.holds(req.request_id)
+            and not self._intake.is_hidden(req.request_id)
             and req.request_id not in self._coalescing_ids
             and not req.result.done()
             and not self._batch_state.alone(req.request_id)
-            and not self._batch_state.in_scan(req.request_id)
         )
 
     def _newest_frozen_commit(self) -> str | None:
@@ -11784,9 +11778,8 @@ class SpeculativeMergeWorker:
             and req.lane == 'normal'
             and not req.result.done()
             and not req.result.cancelled()
-            and not self._chain_reservations.holds(req.request_id)
+            and not self._intake.is_hidden(req.request_id)
             and not self._batch_state.alone(req.request_id)
-            and not self._batch_state.in_scan(req.request_id)
         ]
 
         # Guard: need at least 2 candidates to form a train.
@@ -14116,14 +14109,18 @@ class SpeculativeMergeWorker:
         self._lineage_shadow.on_verdict(verdict)
         return self._scan_queue.note_verdict(verdict)
 
+    def _main_health_probe_handles(self) -> MainHealthProbeHandles:
+        """What a deferred main-health probe needs from the worker, read as it stands now."""
+        return MainHealthProbeHandles(
+            background_tasks=self._background_tasks,
+            auto_heal=self._auto_heal_main_health_deferred,
+            probe_turns=self._main_probe_turns,
+        )
+
     def _spawn_scan_probe(self, probe: ScanProbe) -> None:
         """The deferred main-health probe for a scanned batch's owner whose root failed."""
         spawn_main_health_probe(
-            MainHealthProbeHandles(
-                background_tasks=self._background_tasks,
-                auto_heal=self._auto_heal_main_health_deferred,
-                probe_turns=self._main_probe_turns,
-            ),
+            self._main_health_probe_handles(),
             self._git_ops, probe.owner, probe.result,
             escalation_queue=self._escalation_queue, event_store=self._event_store,
             origin_is_local=probe.origin_is_local,
