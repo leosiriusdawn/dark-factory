@@ -56,16 +56,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class MarkerWriter(Protocol):
-    """The ``update_task`` the dedup marker is stamped through; the merge mode is explicit."""
-
-    async def __call__(
-        self, task_id: str, metadata: dict[str, Any], /, *, metadata_mode: MetadataMode,
-    ) -> bool: ...
-
 __all__ = [
     'DURABLE_MERGE_FAILURE_STATUSES',
     'MERGE_REQUEST_RESUBMIT_GRACE_S',
+    'MarkerWriter',
     'SUCCESS_TRANSIENT_MERGE_STATUSES',
     'VerifiedGreenMatch',
     'detect_verified_green',
@@ -73,6 +67,15 @@ __all__ = [
     'merge_request_marker_is_fresh',
     'submit_verified_green_merge_request',
 ]
+
+
+class MarkerWriter(Protocol):
+    """The ``update_task`` the dedup marker is stamped through; the merge mode is explicit."""
+
+    async def __call__(
+        self, task_id: str, metadata: dict[str, Any], /, *, metadata_mode: MetadataMode,
+    ) -> bool: ...
+
 
 DURABLE_MERGE_FAILURE_STATUSES: frozenset[str] = frozenset({
     'conflict', 'blocked', 'error', 'unknown_branch',

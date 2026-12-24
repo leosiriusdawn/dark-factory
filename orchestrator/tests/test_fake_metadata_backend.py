@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-
 import pytest
 from _workflow_helpers import FakeMetadataBackend
 from shared.task_metadata_wire import WriteModeError
@@ -26,10 +24,8 @@ class TestAModeOutsideTheVocabularyIsRefused:
     async def test_the_refusal_names_the_mode_and_lands_before_any_record_or_mutation(self):
         backend = _seeded()
 
-        decoded_wire_call = json.loads('{"metadata_mode": "shallow"}')
-
         with pytest.raises(WriteModeError) as excinfo:
-            await backend.update_task('1', {'k': 'v'}, **decoded_wire_call)
+            await backend.update_task('1', {'k': 'v'}, metadata_mode='shallow')
 
         assert excinfo.value.code == 'invalid_metadata_mode'
         assert excinfo.value.value == 'shallow'

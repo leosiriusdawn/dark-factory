@@ -332,7 +332,8 @@ class FakeMetadataBackend:
       ``shared/src/shared/task_metadata_wire.py::write_modes``, the one resolver
       the backend (``SqliteTaskBackend.update_task``) also calls, so an
       unrecognised mode raises the same ``WriteModeError`` before anything is
-      recorded or mutated.  It then applies the per-mode semantics
+      recorded or mutated.  Like that backend, ``update_task`` takes the mode
+      as an unparsed ``str`` and parses it at this boundary.  It then applies the per-mode semantics
       ``sqlite_task_backend.py::_merge_metadata`` implements — ``'merge'``
       shallow last-write-wins (supplied keys overwrite wholesale, omitted keys
       preserved), ``'replace'`` whole-blob overwrite, ``'additive'`` recursive
@@ -382,7 +383,7 @@ class FakeMetadataBackend:
         task_id: str,
         metadata: str | dict,
         *,
-        metadata_mode: MetadataMode,
+        metadata_mode: str,
     ) -> bool:
         mode, _ = write_modes(
             metadata_present=True, metadata_mode=metadata_mode, text_present=False,
@@ -393,7 +394,7 @@ class FakeMetadataBackend:
             'metadata': metadata,
             'metadata_mode': metadata_mode,
         })
-        payload = json.loads(metadata) if isinstance(metadata, str) else (metadata or {})
+        payload = json.loads(metadata) if isinstance(metadata, str) else metadata
         match mode:
             case 'merge':
                 self.blob = {**self.blob, **payload}

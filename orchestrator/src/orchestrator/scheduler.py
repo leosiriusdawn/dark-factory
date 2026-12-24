@@ -4768,15 +4768,10 @@ class Scheduler:
         """Update task metadata via fused-memory. Returns True on success.
 
         *metadata* is a dict or a pre-serialised JSON string. *metadata_mode*
-        is forwarded verbatim (#1827 contract):
-
-        - ``'merge'``: shallow last-write-wins. Supplied keys overwrite
-          wholesale, omitted keys are preserved.
-        - ``'additive'``: recursive list-union, dict-recursive, scalar
-          OLD-wins. For list-growth writes such as dry_run_proposals.
-        - ``'replace'``: whole-blob overwrite, delete-by-omission. Also the
-          only repair path for a corrupt (non-dict) persisted blob, which the
-          backend refuses to overwrite under the other two modes.
+        is forwarded verbatim; its semantics are defined at
+        ``shared/src/shared/task_metadata_wire.py::MetadataMode``. ``'replace'``
+        is the only repair path for a corrupt (non-dict) persisted blob, which
+        the backend refuses to overwrite under the other two modes.
         """
         # fused-memory update_task expects metadata as a JSON string
         if isinstance(metadata, dict):

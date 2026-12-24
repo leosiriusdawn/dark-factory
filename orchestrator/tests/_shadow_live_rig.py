@@ -341,7 +341,8 @@ def every_shadow_session(answer: AgentResult | BaseException) -> ShadowScript:
 class LiveScheduler(FakeScheduler):
     """A FakeScheduler whose task record takes every metadata write, as the task store's does.
 
-    ``metadata_mode='additive'`` seeds a key and never replaces one.
+    ``metadata_mode='additive'`` seeds a key and never replaces one; ``'replace'``
+    swaps the whole blob, so a key the write omits is gone.
     """
 
     def __init__(self, task: dict) -> None:
@@ -354,6 +355,9 @@ class LiveScheduler(FakeScheduler):
         await super().update_task(task_id, metadata, metadata_mode=metadata_mode)
         fields = json.loads(metadata) if isinstance(metadata, str) else metadata
         record = self.task_data.setdefault(task_id, {'id': task_id, 'metadata': {}})
+        if metadata_mode == 'replace':
+            record['metadata'] = dict(fields)
+            return True
         current = record.setdefault('metadata', {})
         seeding = metadata_mode == 'additive'
         current.update({k: v for k, v in fields.items() if not (seeding and k in current)})

@@ -938,16 +938,14 @@ class _RecordingScheduler:
             'metadata': metadata,
             'metadata_mode': metadata_mode,
         })
-        effective = metadata_mode
-
-        if effective == 'additive':
+        if metadata_mode == 'additive':
             # List-union, scalar overwrite (simplified — fake only needs list-union)
             for key, value in metadata.items():
                 if key in self._meta and isinstance(self._meta[key], list) and isinstance(value, list):
                     self._meta[key] = self._meta[key] + value
                 else:
                     self._meta[key] = value
-        elif effective == 'replace':
+        elif metadata_mode == 'replace':
             self._meta = dict(metadata)
         else:
             # merge: shallow last-write-wins (supplied keys overwrite, omitted preserved)
