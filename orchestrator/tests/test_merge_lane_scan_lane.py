@@ -460,6 +460,34 @@ _ROWS: dict[str, tuple[Mapping[str, Any], Callable[[], EntryVerdict], tuple[str,
 }
 
 
+class TestWouldScan:
+    """``would_scan`` answers what ``note_verdict`` then does: the known-red arm's 'will be scanned' (task 12442)."""
+
+    @pytest.mark.parametrize(('own', 'passed', 'facts', 'tree', 'settings', 'expected'), [
+        pytest.param(_OWN, False, _red(), _tree(_OWN), {}, True, id='red_batch_of_four'),
+        pytest.param(('S',), False, _red(), _tree(('S',)), {}, False, id='single'),
+        pytest.param(_OWN, False, _red(blocker=ScanBlocker.UNSCOPED_GATE), _tree(_OWN), {}, False, id='blocker'),
+        pytest.param(_OWN, False, _red(), _tree(_OWN, root=None), {}, False, id='no_root'),
+        pytest.param(_OWN, False, _red(), _tree(_OWN), {'scan': 'off'}, False, id='scan_off'),
+        pytest.param(_OWN, True, VerdictFacts(
+            evidence=Evidence.PASS, no_evidence=None, failing=None, duration_secs=60.0, host='local',
+        ), _tree(_OWN), {}, False, id='passed'),
+        pytest.param(_OWN, False, _red(), _tree(_OWN), {'scan_queue_max': 0}, False, id='queue_busy'),
+    ])
+    async def test_would_scan_is_note_verdict_s_own_rule(
+        self, make_scene: Callable[..., Scene], own: tuple[str, ...], passed: bool, facts: VerdictFacts,
+        tree: TestedTree, settings: dict[str, Any], expected: bool,
+    ) -> None:
+        scene = make_scene(**settings)
+
+        answer = scene.queue.would_scan(len(own), facts, tree, _RED_RESULT)
+        began = scene.queue.note_verdict(
+            entry_verdict(own, observation_id=f'obs-{len(own)}-{passed}', passed=passed, facts=facts, tree=tree),
+        )
+
+        assert answer is began is expected
+
+
 class TestApplyingAVerdict:
 
     @pytest.mark.parametrize('row', list(_ROWS))
