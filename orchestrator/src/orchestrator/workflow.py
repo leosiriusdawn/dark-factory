@@ -74,7 +74,6 @@ from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRec
 from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, merge_retry_pending_stamp
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
-from shared.python_env import without_python_env_selection
 from shared.quality_series.rows import CharterClass
 from shared.route_rejection import RouteRejection
 from shared.session.records import build_session_slug
@@ -173,7 +172,7 @@ from orchestrator.branch_stack import (
     StackRecordState,
     StackTarget,
 )
-from orchestrator.build_canon import agent_path
+from orchestrator.build_canon import with_canon_path
 from orchestrator.completion_record import completion_record_metadata
 from orchestrator.config import (
     ENV_OVERRIDE_ROLES,
@@ -16690,7 +16689,8 @@ class TaskWorkflow:
         for the clobber warning.
 
         build_canon.shim_dir, when set, is prepended to every role's PATH
-        with $HOME/.cargo/bin after it (PRD C8).
+        with $HOME/.cargo/bin after it (PRD C8;
+        build_canon.py::with_canon_path).
         """
         merged: dict[str, str] = {}
         if role.name in ('architect', 'implementer', 'debugger'):
@@ -16715,13 +16715,7 @@ class TaskWorkflow:
                 role.name,
                 clobbered,
             )
-        env = {**(tool_env or {}), **merged, **role_overrides}
-        canon_path = agent_path(
-            self.config.build_canon.shim_dir, Path.home(),
-            env.get('PATH') or without_python_env_selection(os.environ).get('PATH', ''),
-        )
-        if canon_path is not None:
-            env['PATH'] = canon_path
+        env = with_canon_path(self.config.build_canon, {**(tool_env or {}), **merged, **role_overrides})
         return env or None
 
     def _build_spawn_env(self, role: AgentRole) -> dict[str, str]:

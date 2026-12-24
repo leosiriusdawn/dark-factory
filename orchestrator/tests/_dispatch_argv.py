@@ -4,14 +4,18 @@ A role-level tool policy only binds if its call site forwards it, and the
 uncalled built-ins are denied inside ``invoke_agent`` itself (task 14135), so
 tests assert on the argv ``invoke_agent`` hands its runner for the captured
 ``invoke_with_cap_retry`` / ``invoke_agent`` kwargs, not on the role attribute
-alone.
+alone. The spawn env is rendered the same way, so a call site's env_overrides
+are checked after the layers ``invoke_agent``'s unsandboxed claude path adds
+over them (``apply_mcp_startup_env``, the bash-cwd reset, the
+``agent_subprocess_env`` merge); ``invoke_agent_env`` names the layers it does
+not render.
 """
 
 from __future__ import annotations
 
 import json
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +64,8 @@ async def invoke_agent_argv(
     (``test_invoke_argv_parity.py`` proves both paths byte-identical);
     ``claude_md_in_system_prompt``, ``config_dir``, ``env_overrides``,
     ``spawn_env`` and ``required_mcp_servers`` because they shape the env, the
-    system prompt or the transcript watch, not a tool flag; and the cap-retry
+    system prompt or the transcript watch, not a tool flag (``invoke_agent_env``
+    forwards ``env_overrides``); and the cap-retry
     keys (``usage_gate``, ``label``, ``invoke_fn``, ``rebuild_prompt``,
     ``work_class``, ...) because they never reach ``invoke_agent``.
 
@@ -69,14 +74,39 @@ async def invoke_agent_argv(
     ``shared.claude_argv.INVOCATION_COST_FLOOR_USD``, so a mock config's tiny
     budget must not reach it.
     """
-    spawned: list[list[str]] = []
+    argv, _ = await _render_spawn(dispatch_kwargs, _ARGV_SHAPING_KEYS, cwd=cwd)
+    return argv
+
+
+async def invoke_agent_env(
+    dispatch_kwargs: Mapping[str, Any], *, cwd: Path | None = None,
+) -> dict[str, str]:
+    """The env the real ``invoke_agent`` hands its runner for *dispatch_kwargs*.
+
+    Forwards what ``invoke_agent_argv`` does, with the same fallbacks, plus
+    ``env_overrides``, so the env is the unsandboxed claude path's. The layers
+    the other dropped keys add are NOT rendered, and a clobber by one of them
+    stays invisible here: ``claude_md_in_system_prompt`` (the CLAUDE.md
+    disable var), ``config_dir`` (``CLAUDE_CONFIG_DIR``), ``spawn_env``
+    (``CLAUDE_SPAWN_*``), ``oauth_token`` (the credential var), and
+    ``sandbox_modules`` / ``sandbox_extras`` / ``canon_root`` (the sandbox
+    git-config layer and the whole sandboxed sub-path).
+    """
+    _, env = await _render_spawn(dispatch_kwargs, (*_ARGV_SHAPING_KEYS, 'env_overrides'), cwd=cwd)
+    return env
+
+
+async def _render_spawn(
+    dispatch_kwargs: Mapping[str, Any], forwarded_keys: Sequence[str], *, cwd: Path | None,
+) -> tuple[list[str], dict[str, str]]:
+    spawned: list[tuple[list[str], dict[str, str]]] = []
 
     async def recording_runner(cmd, cwd, env, **kwargs) -> SubprocessResult:
-        del cwd, env, kwargs  # only the argv is recorded
-        spawned.append(list(cmd))
+        del cwd, kwargs  # only the argv and env are recorded
+        spawned.append((list(cmd), dict(env)))
         return _parseable_success()
 
-    forwarded = {k: dispatch_kwargs[k] for k in _ARGV_SHAPING_KEYS if k in dispatch_kwargs}
+    forwarded = {k: dispatch_kwargs[k] for k in forwarded_keys if k in dispatch_kwargs}
     forwarded['max_budget_usd'] = dispatch_kwargs.get('max_budget_usd') or 1.0
     forwarded['model'] = dispatch_kwargs.get('model') or 'opus'
     forwarded['max_turns'] = dispatch_kwargs.get('max_turns') or 1

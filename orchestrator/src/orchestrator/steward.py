@@ -79,6 +79,7 @@ from orchestrator.agents.steward_digest import (
     StewardBriefingChoice,
     choose_steward_briefing,
 )
+from orchestrator.build_canon import with_canon_path
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
 from orchestrator.git_ops import WorktreeMissing
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
@@ -996,7 +997,10 @@ class TaskSteward:
             claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
             codex_auth=scope.codex_auth,
             effort=decision.effort,
-            env_overrides={ESCALATION_IDENTITY_ENV: caller_agent_id(self.task_id, STEWARD.name)},
+            env_overrides=with_canon_path(
+                self.config.build_canon,
+                {ESCALATION_IDENTITY_ENV: caller_agent_id(self.task_id, STEWARD.name)},
+            ),
         )
         if self._session_id is not None:
             kwargs['resume_session_id'] = self._session_id
