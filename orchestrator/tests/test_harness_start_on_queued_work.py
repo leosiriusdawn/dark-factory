@@ -8,6 +8,7 @@ which records what that agent would see.  Edges are compared as
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 from pathlib import Path
 
@@ -18,7 +19,12 @@ from _queued_work_launch_rig import AgentView, LaunchRig, SlotRun, build_launch_
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _stacked_repo import (
+    F_FILE,
+    S_FILE,
+    ReplayScene,
     add_worktree,
+    build_base_on_main,
+    build_conflicting_replay,
     commit_files,
     fail_git_calls_starting,
     git,
@@ -27,6 +33,7 @@ from _stacked_repo import (
 )
 from shared.early_start_mark import early_start_mark
 
+from orchestrator.branch_stack import BaseEdge, EdgeKind, RestackTrialOutcome, StackTarget
 from orchestrator.event_store import EventType
 from orchestrator.queued_work_claim import QueuedWorkRefusal, pause_sentinel
 from orchestrator.requeue_cause import RequeueCause
@@ -572,3 +579,173 @@ class TestAHolderWorktreeThatIsGone:
         answer_git(monkeypatch, tmp_path / 'shim' / 'bin', 'worktree list --porcelain*', porcelain)
 
         _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'git_failed')
+
+
+# ---------------------------------------------------------------------------
+# Replay conflicts on main alone (task 14698, PRD 5.4 and 5.5).
+# ---------------------------------------------------------------------------
+
+
+def _main_conflicts(rig: LaunchRig, task_id: str) -> list[dict]:
+    return [
+        event['data'] for event in rig.store.fetch_events_by_type(EventType.early_start_main_conflict)
+        if event['task_id'] == task_id
+    ]
+
+
+def _base_refusals(rig: LaunchRig, task_id: str) -> list[dict]:
+    return [
+        event['data'] for event in rig.store.fetch_events_by_type(EventType.early_start_base_refused)
+        if event['task_id'] == task_id
+    ]
+
+
+def _dispatches(rig: LaunchRig, task_id: str) -> list[dict]:
+    return [
+        event['data'] for event in rig.store.fetch_events_by_type(EventType.early_start_dispatched)
+        if event['task_id'] == task_id
+    ]
+
+
+def _lines(middle: str) -> str:
+    return f'one\n{middle}\nthree\n'
+
+
+async def _lands(rig: LaunchRig, task_id: str) -> None:
+    rig.scheduler.release(task_id)
+    del rig.queued[task_id]
+
+
+class TestReplayConflictsOnMain:
+    @staticmethod
+    async def _conflicting_on_main(rig: LaunchRig) -> tuple[ReplayScene, asyncio.Future]:
+        """task/N, unrecorded, rewrites f.py, which main rewrote after N's branch point; sealed S holds f.py."""
+        scene = await build_conflicting_replay(rig.git_ops, name='N')
+        request = await rig.queue('S', ('f.py',), {S_FILE: 's\n'})
+        return scene, request
+
+    async def test_a_refusal_that_conflicts_on_main_alone_offers_only_ordinary_starts_across_holder_churn(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        scene, s_request = await self._conflicting_on_main(rig)
+        worktrees = await git(rig.repo, 'worktree', 'list', '--porcelain')
+        n = pending('N', 'f.py')
+
+        _assert_abandoned(rig, await rig.launch(n), 'N', 'replay_conflicts')
+
+        [confirmed] = _main_conflicts(rig, 'N')
+        assert (confirmed['commit'], confirmed['paths']) == (scene.tip, [F_FILE])
+        assert await rig.tip('N') == scene.tip
+        assert await rev_parse(scene.worktree, 'HEAD') == scene.tip
+        assert await git(rig.repo, 'worktree', 'list', '--porcelain') == worktrees
+        assert rig.scheduler.lock_table.snapshot_holder_roles()[F_FILE] == ((), ('S',))
+
+        rig.past_the_requeue_cooldown()
+        await rig.answer(s_request, ok=True)
+        await _lands(rig, 'S')
+        await rig.queue('S2', ('f.py',), {'s2.txt': 's2\n'})
+        assert await rig.claim(n) is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
+        assert len(_base_refusals(rig, 'N')) == 1
+
+        await _lands(rig, 'S2')
+        assignment = await rig.claim(n)
+        assert assignment is not None and assignment.task_id == 'N'
+        assert assignment.built_on == ()
+        _seen((await rig.run_slot(assignment)).agent.view)
+        assert _dispatches(rig, 'N') == []
+
+    async def test_the_12427_shape_a_clean_whole_tip_trial_and_a_per_commit_conflict_is_confirmed(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """task/N's first own commit rewrites a line main rewrote, and its second puts the line back: the tip, as a whole, does not touch it."""
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        await commit_files(rig.repo, {F_FILE: _lines('X')}, 'main writes f.py')
+        branch_point = await rig.main()
+        n_worktree = await add_worktree(rig.git_ops, 'N', 'main')
+        first = await commit_files(n_worktree, {F_FILE: _lines('own')}, 'n1: rewrite line X')
+        await commit_files(n_worktree, {F_FILE: _lines('X')}, 'n2: put line X back')
+        await ledger_of(rig.git_ops).record('task/N', branch_point)
+        await commit_files(rig.repo, {F_FILE: _lines('main')}, 'main rewrites line X')
+        await rig.queue('S', ('f.py',), {S_FILE: 's\n'})
+        base = await build_base_on_main(rig.git_ops, BaseEdge('S', await rig.tip('S'), EdgeKind.LOCK))
+        trial = await rig.git_ops.restack_trial('task/N', StackTarget('task/N+queued-work', base))
+        assert trial.outcome is RestackTrialOutcome.CLEAN
+        n = pending('N', 'f.py')
+
+        _assert_abandoned(rig, await rig.launch(n), 'N', 'replay_conflicts')
+
+        [confirmed] = _main_conflicts(rig, 'N')
+        assert (confirmed['commit'], confirmed['paths'], confirmed['record_base']) == (
+            first, [F_FILE], branch_point,
+        )
+        rig.past_the_requeue_cooldown()
+        assert await rig.claim(n) is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
+
+    async def test_a_conflict_the_whole_tip_trial_finds_is_probed_on_main_alone_too(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        await commit_files(rig.repo, {F_FILE: 'a\n'}, 'main writes f.py')
+        branch_point = await rig.main()
+        n_worktree = await add_worktree(rig.git_ops, 'N', 'main')
+        n_tip = await commit_files(n_worktree, {F_FILE: 'n\n'}, 'n1: rewrite f.py')
+        await ledger_of(rig.git_ops).record('task/N', branch_point)
+        await commit_files(rig.repo, {F_FILE: 'main\n'}, 'main rewrites f.py')
+        await rig.queue('S', ('f.py',), {S_FILE: 's\n'})
+
+        refused = _assert_abandoned(rig, await rig.launch(pending('N', 'f.py')), 'N', 'replay_conflicts')
+
+        assert 'conflicts with the base in f.py' in refused['detail']
+        [confirmed] = _main_conflicts(rig, 'N')
+        assert (confirmed['commit'], confirmed['paths']) == (n_tip, [F_FILE])
+
+    async def test_own_commits_that_conflict_only_with_the_holders_tip_are_not_suppressed(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """task/N sits on an unlanded old base that main lacks, as in row 41, and conflicts with S's tip alone."""
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        await commit_files(rig.repo, {F_FILE: 'a\n'}, 'main writes f.py')
+        old = await add_worktree(rig.git_ops, 'OLD', 'main')
+        old_base = await commit_files(old, {'o.txt': 'old\n'}, 'old base')
+        n_worktree = await add_worktree(rig.git_ops, 'N', old_base)
+        await commit_files(n_worktree, {F_FILE: 'n\n'}, 'N: own work')
+        await ledger_of(rig.git_ops).record('task/N', old_base)
+        s_request = await rig.queue('S', ('f.py',), {F_FILE: 's\n'})
+        n = pending('N', 'f.py')
+
+        _assert_abandoned(rig, await rig.launch(n), 'N', 'replay_conflicts')
+
+        assert _main_conflicts(rig, 'N') == []
+        assert rig.scheduler.queued_work_main_conflict('N') is None
+        rig.past_the_requeue_cooldown()
+        assert await rig.claim(n) is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
+
+        await rig.answer(s_request, ok=True)
+        rig.open_request('S')
+
+        again = await rig.claim(n)
+        assert again is not None and again.task_id == 'N' and again.built_on
+
+    async def test_a_probe_that_git_fails_abandons_as_today_and_suppresses_nothing(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        await self._conflicting_on_main(rig)
+        n = pending('N', 'f.py')
+
+        with pytest.MonkeyPatch.context() as faults:
+            reached = fail_git_calls_starting(
+                faults, tmp_path / 'probe-shim', 'rev-list --reverse --topo-order --no-merges',
+            )
+            _assert_abandoned(rig, await rig.launch(n), 'N', 'replay_conflicts')
+
+        assert reached.exists(), 'the probe never ran its replay'
+        assert _main_conflicts(rig, 'N') == []
+        assert rig.scheduler.queued_work_main_conflict('N') is None
+        rig.past_the_requeue_cooldown()
+        assert await rig.claim(n) is None
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
