@@ -36,13 +36,14 @@ from _merge_lane_fakes import (
     TreeScanRunner,
     TreeTest,
     TreeVerdict,
+    lane_scene_config,
     passes,
     pinned_batch_size,
 )
 from _orch_helpers import make_placeholder_future
 from shared.merge_evidence import Check, CheckKind, Evidence, VerdictFacts
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import MergeRequest
@@ -329,9 +330,10 @@ def own_tree(own: Sequence[str], *, stacked: bool = False, root: str | None = 'r
 
 def scan_owner() -> MergeRequest:
     """The batch's owner, request S: never run, only named by a scan's probe."""
-    config = OrchestratorConfig(
-        project_root=Path('/nonexistent'), max_concurrent_tasks=1,
-        git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
+    config = lane_scene_config(
+        Path('/nonexistent'),
+        GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
+        max_concurrent_tasks=1,
     )
     return MergeRequest(
         task_id='S', branch=QueuedBranch.parse('task/S', 'task/'), worktree=Path('/nonexistent/wt'), pre_rebased=False,
