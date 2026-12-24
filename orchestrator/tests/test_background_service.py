@@ -46,6 +46,8 @@ from shared.testing_virtual_clock import virtual_clock_test
 
 pytestmark = pytest.mark.medium
 
+_SCENARIO_BOUND_SECS = 60.0
+
 
 class TestBackoffPolicy:
     """step-1: BackoffPolicy constant-delay contract."""
@@ -334,7 +336,8 @@ async def _run_scripted(
 
     'fail' raises RuntimeError(f'boom-{i}'); 'ok' returns. Once the outcomes
     are spent the pass signals and parks, so the test stops the service at a
-    known point.
+    known point. A failed pass backs off 1s, so a scenario of a few failures
+    ends well inside ``_SCENARIO_BOUND_SECS`` of virtual time.
     """
     run = _ScriptedRun()
     exhausted = asyncio.Event()
@@ -352,10 +355,14 @@ async def _run_scripted(
             run.raised[index] = exc
             raise exc
 
-    svc = _make_service(scripted_pass, streak_port=port, max_failure_logs=3)
+    from orchestrator.background_service import BackoffPolicy
+
+    svc = _make_service(scripted_pass, backoff=BackoffPolicy(1.0), streak_port=port, max_failure_logs=3)
     svc.start()
-    await exhausted.wait()
-    await svc.stop()
+    try:
+        await exhausted.wait()
+    finally:
+        await svc.stop()
     return run
 
 
@@ -368,7 +375,7 @@ class TestFailureStreakPort:
     async def test_a_streak_is_reported_once_at_the_last_logged_failure(self) -> None:
         port = _RecordingPort()
 
-        run = await _run_scripted(['fail'] * 5, port)
+        run = await asyncio.wait_for(_run_scripted(['fail'] * 5, port), _SCENARIO_BOUND_SECS)
 
         assert port.records == [('streak', 'test-service', 3, run.raised[2])]
         assert port.records[0][3] is run.raised[2]
@@ -377,15 +384,16 @@ class TestFailureStreakPort:
     async def test_failures_below_the_threshold_report_no_streak(self) -> None:
         port = _RecordingPort()
 
-        await _run_scripted(['fail', 'fail', 'ok'], port)
+        await asyncio.wait_for(_run_scripted(['fail', 'fail', 'ok'], port), _SCENARIO_BOUND_SECS)
 
         assert [record for record in port.records if record[0] == 'streak'] == []
 
     @virtual_clock_test
     async def test_each_streak_reports_once_and_recovers_once(self) -> None:
         port = _RecordingPort()
+        outcomes = ['fail'] * 3 + ['ok', 'ok'] + ['fail'] * 3 + ['ok']
 
-        await _run_scripted(['fail'] * 3 + ['ok', 'ok'] + ['fail'] * 3 + ['ok'], port)
+        await asyncio.wait_for(_run_scripted(outcomes, port), _SCENARIO_BOUND_SECS)
 
         assert [record[:3] for record in port.records] == [
             ('streak', 'test-service', 3),
@@ -398,21 +406,24 @@ class TestFailureStreakPort:
     async def test_the_first_healthy_pass_after_start_owes_one_recovery(self) -> None:
         port = _RecordingPort()
 
-        await _run_scripted(['ok', 'ok'], port)
+        await asyncio.wait_for(_run_scripted(['ok', 'ok'], port), _SCENARIO_BOUND_SECS)
 
         assert port.records == [('recovered', 'test-service')]
 
     @virtual_clock_test
     async def test_consecutive_failures_reads_the_live_streak(self) -> None:
-        run = await _run_scripted(['fail', 'fail', 'ok', 'ok'], _RecordingPort(), read_streak=True)
+        scripted = _run_scripted(['fail', 'fail', 'ok', 'ok'], _RecordingPort(), read_streak=True)
+
+        run = await asyncio.wait_for(scripted, _SCENARIO_BOUND_SECS)
 
         assert run.entry_streaks[:4] == [0, 1, 2, 0]
 
     @virtual_clock_test
     async def test_a_raising_port_neither_stops_the_loop_nor_counts_as_a_failure(self) -> None:
         port = _RecordingPort(raises=True)
+        scripted = _run_scripted(['fail'] * 3 + ['ok', 'fail'], port, read_streak=True)
 
-        run = await _run_scripted(['fail'] * 3 + ['ok', 'fail'], port, read_streak=True)
+        run = await asyncio.wait_for(scripted, _SCENARIO_BOUND_SECS)
 
         assert run.passes == 6
         assert run.entry_streaks[4] == 0

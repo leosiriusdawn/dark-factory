@@ -1,10 +1,6 @@
 """Every BackgroundService the harness registers reports its failure streak to
 the harness's one BackgroundServiceAlarm (task 15100), so a dead sweep files
 an L1 instead of going silent after its last logged failure.
-
-This lives apart from test_harness_lifecycle_registry.py because that file
-imports merge_lane modules, and the merge-lane ratchet freezes its private
-reads; this file imports none.
 """
 
 from __future__ import annotations
@@ -18,12 +14,14 @@ from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared.testing_virtual_clock import virtual_clock_test
 
-from orchestrator.background_service import BackgroundService
+from orchestrator.background_service import BackgroundService, BackoffPolicy
 from orchestrator.background_service_alarm import BackgroundServiceAlarm, failing_sentinel
 from orchestrator.config import OrchestratorConfig
 from orchestrator.harness import Harness
 
 pytestmark = pytest.mark.medium
+
+_SCENARIO_BOUND_SECS = 60.0
 
 _EXPECTED_AMONG = {
     'orphan-l0-reaper',
@@ -47,9 +45,7 @@ def _registered_background_services(tmp_path: Path) -> tuple[Harness, list[Backg
     config = OrchestratorConfig(project_root=tmp_path)
     config.ptodo_liveness_sweep_enabled = True
     harness = Harness(config)
-    harness._build_lifecycle_registry()
-    assert harness._lifecycle is not None
-    services = [s for s in harness._lifecycle.services if isinstance(s, BackgroundService)]
+    services = [s for s in harness.lifecycle_services() if isinstance(s, BackgroundService)]
     return harness, services
 
 
@@ -87,9 +83,7 @@ class TestEveryBackgroundServiceReportsItsStreak:
             recovered.set()
             await asyncio.Event().wait()
 
-        svc = dataclasses.replace(reaper, pass_fn=scripted)
-        svc.start()
-        try:
+        async def streak_then_recovery() -> None:
             await streaked.wait()
             [l1] = queue.get_by_task(failing_sentinel('orphan-l0-reaper'), status='pending')
             assert l1.level == 1
@@ -101,5 +95,10 @@ class TestEveryBackgroundServiceReportsItsStreak:
             resolved = queue.get(l1.id)
             assert resolved is not None
             assert resolved.status == 'resolved'
+
+        svc = dataclasses.replace(reaper, pass_fn=scripted, interval_secs=1.0, backoff=BackoffPolicy(1.0))
+        svc.start()
+        try:
+            await asyncio.wait_for(streak_then_recovery(), _SCENARIO_BOUND_SECS)
         finally:
             await svc.stop()
