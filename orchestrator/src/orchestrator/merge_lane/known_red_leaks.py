@@ -4,7 +4,8 @@ Contract: plans/rotating-merge-test-schedule-prd.md ยง6.3 (the leak table) and ย
 book's observer, but the book calls an observer under its lock, so the callbacks only note what cleared and at
 which move. Everything else happens in :meth:`KnownRedLeakTracker.run_pass`, the 'known-red-search' background
 pass: it reads the book and the schedule store afresh each time, so a restart loses nothing but a clear's move.
-One pass searches at most one episode, so searches run one at a time.
+One pass searches at most one episode, so searches run one at a time; the pass reads the book's open entries and
+pending searches together.
 """
 from __future__ import annotations
 
@@ -183,10 +184,10 @@ class KnownRedLeakTracker:
             return
         try:
             groups = {_key(group): group for group in group_by_episode_file(book.open())}
+            pending = book.searches_pending()
             await self._close_cleared(groups)
             await self._reconcile(groups)
             settings = self._settings()
-            pending = book.searches_pending()
             if settings.mode is KnownRedMode.ON and settings.search and pending:
                 await self._search_episode(book, pending[0], groups, settings)
         except asyncio.CancelledError:
@@ -248,10 +249,11 @@ class KnownRedLeakTracker:
         groups: Mapping[_Key, Sequence[KnownRed]],
         settings: MergeKnownRedConfig,
     ) -> None:
-        findings = [
-            await self._search_file(group, settings)
-            for key, group in groups.items() if key[0] == episode_id
-        ]
+        searched = [group for key, group in groups.items() if key[0] == episode_id]
+        if not searched:
+            logger.warning('known-red leaks: episode %s has no open entry in this pass; not searched', episode_id)
+            return
+        findings = [await self._search_file(group, settings) for group in searched]
         causes = {search.cause.sha if search.cause is not None else None for search, _ in findings}
         cause_sha = next(iter(causes)) if len(causes) == 1 else None
         if cause_sha is not None and await self._joined(book, episode_id, cause_sha, groups):
