@@ -1,0 +1,18 @@
+{
+  "task_id": "13665",
+  "reason": "MergeIntake.is_hidden makes the one hide policy (PRD 6.4) a named method; its single or was already composed in a worker lambda that complexipy scores 0, so the rise is the measure now seeing existing logic, not new logic",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/intake_buffers.py",
+      "baseline": 84,
+      "current": 85
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7240,
+      "current": 7241
+    }
+  ]
+}
