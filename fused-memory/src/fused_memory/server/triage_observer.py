@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import dataclasses
 import hashlib
 import json
 import logging
@@ -29,7 +30,6 @@ from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
 from typing import Any
 
-from fused_memory.llm.openai_responses import ResponsesCall
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.models.enums import MEM0_PRIMARY
 from fused_memory.server.triage_candidate import (
@@ -39,7 +39,12 @@ from fused_memory.server.triage_candidate import (
     CandidateDecision,
     CandidateRequest,
     TargetRecord,
-    decide_candidate,
+)
+from fused_memory.server.triage_candidate_lane import (
+    CANDIDATE_REQUESTS_IN_FLIGHT,
+    STOPPING_FAULTS,
+    Admission,
+    CandidateLane,
 )
 from fused_memory.server.write_triage import (
     BandDecision,
@@ -107,12 +112,6 @@ ParentReader = Callable[[str, str], Awaitable[TargetRecord | None]]
 HANDOFF_CAPACITY = 128
 #: Dropped write_op_ids buffered for the store; past this a drop is counted in status() only.
 DROP_ID_CAPACITY = 256
-#: Candidate decisions in flight at once (PRD §6: two candidate requests in flight total).
-SCORE_CONCURRENCY = 2
-#: A fault that clears only with time or a human: once seen, a scoring pass starts nothing more.
-STOPPING_FAULTS: frozenset[CallFault] = frozenset({
-    CallFault.THROTTLED, CallFault.QUOTA_EXHAUSTED, CallFault.AUTHENTICATION,
-})
 #: The categories triage runs on, so the only adds a missing trial can be owed for.
 _TRIAGED_CATEGORIES = frozenset(category.value for category in MEM0_PRIMARY)
 _UNFINISHED = frozenset({Mem0IntentStatus.PENDING, Mem0IntentStatus.RETRYING})
@@ -184,6 +183,8 @@ class ScoreSummary:
     counts: Mapping[CandidateAction, int]
     stopped_by: CallFault | None
     retry_after_seconds: float | None
+    #: Trials whose slot a live decision took: still pending, not a failure.
+    preempted: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -703,22 +704,26 @@ class TriageObserver:
         ))
         return AuditSummary(read, MappingProxyType(dict(settled)), result.recorded, applied=result.applied)
 
-    async def score_pending(self, model_call: ResponsesCall, *, limit: int) -> ScoreSummary:
-        """Run the candidate on up to *limit* settled, linked trials, at most two at once.
+    async def score_pending(self, lane: CandidateLane, *, limit: int) -> ScoreSummary:
+        """Run the candidate on up to *limit* settled, linked trials through *lane*'s background admission.
 
         Each decision is kept as a :class:`ShadowVerdict` and finishes the
         trial's work. A throttle, an exhausted quota or a refused key starts
-        no further work; the summary names it with any Retry-After.
+        no further work, nor does a lane that live work has backed off; the
+        summary names a stopping fault with any Retry-After. A trial whose slot
+        a live decision took stays pending and is counted as preempted.
         """
-        semaphore = asyncio.Semaphore(SCORE_CONCURRENCY)
+        # Paces this pass to the lane's budget, so a stop is seen before the next trial starts.
+        turns = asyncio.Semaphore(CANDIDATE_REQUESTS_IN_FLIGHT)
         counts: collections.Counter[CandidateAction] = collections.Counter()
         stop: list[CandidateDecision] = []
         halted = False
+        preempted = 0
 
         async def score(pending: PendingTrial) -> None:
-            nonlocal halted
+            nonlocal halted, preempted
             try:
-                decision = await self._score_one(pending, model_call)
+                decision = await self._score_one(pending, lane)
             except Exception as exc:  # a fault ends the pass; the trial stays pending
                 halted = True
                 if isinstance(exc, TriageStoreUnavailable):
@@ -731,22 +736,24 @@ class TriageObserver:
                 )
                 return
             finally:
-                semaphore.release()
-            if decision is not None:
+                turns.release()
+            if decision is Admission.PREEMPTED:
+                preempted += 1
+            elif decision is not None and not isinstance(decision, Admission):
                 counts[decision.action] += 1
                 if any(call.fault in STOPPING_FAULTS for call in decision.calls):
                     stop.append(decision)
 
         async with asyncio.TaskGroup() as group:
             for pending in await self._store.pending_work(limit):
-                await semaphore.acquire()
-                if stop or halted:
-                    semaphore.release()
+                await turns.acquire()
+                if stop or halted or lane.shedding:
+                    turns.release()
                     break
                 group.create_task(score(pending))
-        return _score_summary(counts, stop)
+        return dataclasses.replace(_score_summary(counts, stop), preempted=preempted)
 
-    async def _score_one(self, pending: PendingTrial, model_call: ResponsesCall) -> CandidateDecision | None:
+    async def _score_one(self, pending: PendingTrial, lane: CandidateLane) -> CandidateDecision | Admission | None:
         trial, pair = pending.trial, pending.pair
         evidence = await self._store.trial_evidence(trial.write_op_id)
         measures = None if evidence is None else evidence.measures
@@ -762,7 +769,9 @@ class TriageObserver:
             target=TargetRecord(pair.parent_id, pair.parent_text),
             caller_controls=frozenset(CallerControl(c.value) for c in measures.caller_controls),
         )
-        decision = await decide_candidate(request, model_call=model_call)
+        decision = await lane.decide_background(request)
+        if isinstance(decision, Admission):
+            return decision
         await self._store.finish_work(trial.key, verdict=_verdict(decision))
         logger.debug(
             'triage observer: scored write_op_id=%s action=%s',

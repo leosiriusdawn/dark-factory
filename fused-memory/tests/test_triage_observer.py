@@ -44,9 +44,11 @@ from _triage_observer_fixtures import (
 )
 from server.write_triage_harness import configure_triage_config
 
+from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server import triage_candidate, write_triage
 from fused_memory.server.triage_candidate import CallerControl, CallFault, CandidateAction
+from fused_memory.server.triage_candidate_lane import CandidateLane
 from fused_memory.server.triage_observer import ParentReader as ParentReaderFn
 from fused_memory.server.triage_observer import (
     TriageCapture,
@@ -918,6 +920,10 @@ def _tagged(name: str) -> str:
     return f'{CHILD_TEXT} trial-{name}'
 
 
+def _lane(transport: CandidateTransport, clock: SettableClock) -> CandidateLane:
+    return CandidateLane(transport, config=TriageRolloutConfig(), clock=clock)
+
+
 class TestScorePending:
     async def _settled_pairs(
         self, observer: TriageObserver, journal: WriteJournal, reader: ParentReader, names: list[str],
@@ -943,7 +949,7 @@ class TestScorePending:
     @pytest.mark.asyncio
     async def test_scores_only_settled_linked_pairs_two_at_a_time(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
-        reader: ParentReader,
+        reader: ParentReader, clock: SettableClock,
     ):
         store, _ = live
         scored = await self._settled_pairs(
@@ -976,7 +982,7 @@ class TestScorePending:
             {'trial-malformed': candidate_reply('not json at all')}, await_peak=2,
         )
 
-        summary = await settling.score_pending(transport, limit=50)
+        summary = await settling.score_pending(_lane(transport, clock), limit=50)
 
         assert transport.trials_sent([f'trial-{n}' for n in [*scored, *unscored]]) == {
             f'trial-{n}' for n in scored
@@ -1006,13 +1012,13 @@ class TestScorePending:
     @pytest.mark.asyncio
     async def test_a_throttle_stops_the_pass_with_its_retry_after(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
-        reader: ParentReader,
+        reader: ParentReader, clock: SettableClock,
     ):
         store, _ = live
         await self._settled_pairs(settling, journal, reader, ['t-1', 't-2', 't-3', 't-4'])
         transport = CandidateTransport({'trial-t-': throttled(30)})
 
-        summary = await settling.score_pending(transport, limit=50)
+        summary = await settling.score_pending(_lane(transport, clock), limit=50)
 
         assert summary.stopped_by is CallFault.THROTTLED
         assert summary.retry_after_seconds == 30

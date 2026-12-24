@@ -10,14 +10,15 @@ answer is the STORE_LOST fault: at once for a closed, unreadable, refused or
 foreign-schema store, and after ``failure_latch`` consecutive ticks for one
 that was only busy or slow.
 
-:class:`CandidateBackoff` is the one home of the PRD's candidate back-off. One
-candidate 429 keeps the baseline (the observer records its verdict) and sheds
-scoring for at least ``throttle_floor_seconds`` or the longer Retry-After.
-Scoring then reopens with a single probe. ``failure_latch`` consecutive
-failures latch PROBE_FAILURES. A candidate failure is a scoring pass ended by
-a stopping fault (throttle, exhausted quota, refused key), by an error, or by
-the pass deadline. A call that times out inside the candidate's own budget is
-the candidate keeping the baseline as LATE, not a failed pass: coverage counts
+The candidate's budget and back-off live in the controller's one
+``server/triage_candidate_lane.py::CandidateLane``, shared with the live
+writer: a live throttle sheds the next scoring pass, and live failures count
+toward PROBE_FAILURES. A scoring pass enters the lane's background admission
+(full, shed, or a single probe) and folds its result once. A candidate failure
+is a scoring pass ended by a stopping fault (throttle, exhausted quota,
+refused key), by an error, or by the pass deadline. A call that times out
+inside the candidate's own budget is the candidate keeping the baseline as
+LATE, not a failed pass: coverage counts
 it at evaluation. :class:`SaturationWatch` times continuous queue saturation.
 
 Nothing here transitions an epoch or writes a control: the controller
@@ -35,20 +36,23 @@ import math
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from enum import StrEnum
 from typing import Any, TypeVar
 
 from fused_memory.config.triage_rollout import TriageRolloutConfig
-from fused_memory.llm.openai_responses import ResponsesCall
 from fused_memory.maintenance.triage_rollout_status import (
     PRODUCER_ATTEMPTS,
     PRODUCER_JOURNAL_ADDS,
     PRODUCER_RUNNING,
 )
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY, CallFault
-from fused_memory.server.triage_observer import (
-    SCORE_CONCURRENCY,
+from fused_memory.server.triage_candidate_lane import (
+    CANDIDATE_REQUESTS_IN_FLIGHT,
     STOPPING_FAULTS,
+    CandidateLane,
+    ScoreMode,
+    ScoreResult,
+)
+from fused_memory.server.triage_observer import (
     ObserverStatus,
     ScoreSummary,
     TriageObserver,
@@ -64,66 +68,6 @@ from fused_memory.services.triage_store import (
 logger = logging.getLogger(__name__)
 
 _T = TypeVar('_T')
-
-
-class ScoreMode(StrEnum):
-    """What the next scoring pass may do."""
-
-    #: A full page.
-    SCORE = 'score'
-    #: Backed off: no candidate call at all.
-    SHED = 'shed'
-    #: Reopening: exactly one trial.
-    PROBE = 'probe'
-
-
-class ScoreResult(StrEnum):
-    """What one scoring pass came to, as the back-off reads it."""
-
-    SUCCESS = 'success'
-    FAILURE = 'failure'
-    #: Nothing was scored and nothing failed: the back-off stands as it was.
-    IDLE = 'idle'
-
-
-@dataclass
-class CandidateBackoff:
-    """The candidate's back-off and failure latch, a pure state machine on the caller's clock."""
-
-    floor_seconds: float
-    failure_latch: int
-    failures: int = 0
-    reopen_at: datetime | None = None
-
-    @classmethod
-    def from_config(cls, config: TriageRolloutConfig) -> CandidateBackoff:
-        return cls(floor_seconds=config.throttle_floor_seconds, failure_latch=config.failure_latch)
-
-    def mode(self, now: datetime) -> ScoreMode:
-        if self.reopen_at is None:
-            return ScoreMode.SCORE
-        return ScoreMode.SHED if now < self.reopen_at else ScoreMode.PROBE
-
-    def record(self, result: ScoreResult, now: datetime, *, retry_after_seconds: float | None = None) -> None:
-        """Fold one pass's *result* in: a failure backs off, a success reopens, idle changes nothing."""
-        if result is ScoreResult.FAILURE:
-            self.failures += 1
-            wait = max(self.floor_seconds, retry_after_seconds or 0.0)
-            self.reopen_at = now + timedelta(seconds=wait)
-        elif result is ScoreResult.SUCCESS:
-            self.failures = 0
-            self.reopen_at = None
-
-    @property
-    def latched(self) -> bool:
-        return self.failures >= self.failure_latch
-
-    def as_detail(self, now: datetime) -> dict[str, Any]:
-        return {
-            'mode': self.mode(now).value,
-            'failures': self.failures,
-            'reopen_at': None if self.reopen_at is None else self.reopen_at.isoformat(),
-        }
 
 
 @dataclass
@@ -221,13 +165,13 @@ def _score_result(
 
 
 class WorkerPasses:
-    """One supervised tick over the store, the observer and the candidate's transport; see the module docstring."""
+    """One supervised tick over the store, the observer and the shared candidate lane; see the module docstring."""
 
     def __init__(
         self,
         store: TriageStore,
         observer: TriageObserver,
-        model_call: ResponsesCall,
+        lane: CandidateLane,
         *,
         config: TriageRolloutConfig,
         limits: TriageLimits | None = None,
@@ -237,12 +181,11 @@ class WorkerPasses:
             raise ValueError(f'score_deadline_seconds must be positive; got {score_deadline_seconds}')
         self._store = store
         self._observer = observer
-        self._model_call = model_call
+        self._lane = lane
         self._page = config.pass_page
         self._store_deadline = config.store_deadline_seconds
         self._capacity = (TriageLimits() if limits is None else limits).pending_capacity
         self._score_deadline = score_deadline_seconds
-        self.backoff = CandidateBackoff.from_config(config)
         self.saturation = SaturationWatch(config.saturation_latch_seconds)
         self.store_loss = StoreLossWatch(config.failure_latch)
         self._journal_adds = 0
@@ -251,7 +194,7 @@ class WorkerPasses:
         """The scoring pass's deadline: the candidate's budget for each round of in-flight trials, plus a store bound."""
         if self._score_deadline is not None:
             return self._score_deadline
-        rounds = math.ceil(limit / SCORE_CONCURRENCY)
+        rounds = math.ceil(limit / CANDIDATE_REQUESTS_IN_FLIGHT)
         return CANDIDATE_POLICY.budget_seconds * rounds + self._store_deadline
 
     async def _bounded(
@@ -322,33 +265,37 @@ class WorkerPasses:
         await self._queue(tick, now)
         self._judge_store_loss(tick)
         tick.detail.update(_observer_detail(self._observer.status(), self._journal_adds))
-        tick.detail['candidate'] = self.backoff.as_detail(now)
+        tick.detail['candidate'] = self._lane.as_detail(now)
         tick.detail['shed'] = tick.shed
         tick.detail['pass_errors'] = dict(tick.errors)
         return TickReport(tick.detail, frozenset(tick.faults), tick.shed)
 
     async def _score(self, tick: _Tick, now: datetime) -> None:
-        mode = self.backoff.mode(now)
-        tick.shed = mode is ScoreMode.SHED
         tick.detail['scored'] = {}
-        if tick.shed:
-            return
-        limit = 1 if mode is ScoreMode.PROBE else self._page
+        async with self._lane.background_pass(now) as mode:
+            tick.shed = mode is ScoreMode.SHED
+            if not tick.shed:
+                await self._score_pass(tick, now, limit=1 if mode is ScoreMode.PROBE else self._page)
+        if self._lane.latched:
+            tick.faults.add(ControlFault.PROBE_FAILURES)
+        if self._lane.auth_lost:
+            tick.faults.add(ControlFault.AUTH_LOST)
+
+    async def _score_pass(self, tick: _Tick, now: datetime, *, limit: int) -> None:
         before = self._observer.status()
         summary = await self._bounded(
             tick, 'score', self._score_bound(limit),
-            lambda: self._observer.score_pending(self._model_call, limit=limit),
+            lambda: self._observer.score_pending(self._lane, limit=limit),
         )
         result = _score_result(summary, tick, before, self._observer.status())
         if summary is not None:
             tick.detail['scored'] = _counts(summary.counts)
+            tick.detail['preempted'] = summary.preempted
             if summary.stopped_by is CallFault.AUTHENTICATION:
                 tick.faults.add(ControlFault.AUTH_LOST)
-        self.backoff.record(
+        self._lane.record_pass(
             result, now, retry_after_seconds=None if summary is None else summary.retry_after_seconds,
         )
-        if self.backoff.latched:
-            tick.faults.add(ControlFault.PROBE_FAILURES)
 
     async def _queue(self, tick: _Tick, now: datetime) -> None:
         """The pending count and the live epoch's watermarks; saturation is timed only on a count that was read."""

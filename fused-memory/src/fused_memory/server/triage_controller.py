@@ -87,6 +87,7 @@ from fused_memory.server.triage_alerts import (
     incident_standing,
 )
 from fused_memory.server.triage_candidate import TargetRecord, candidate_model_call
+from fused_memory.server.triage_candidate_lane import CandidateLane
 from fused_memory.server.triage_evaluation import (
     Applied,
     InputsSource,
@@ -275,6 +276,7 @@ class TriageController:
         control: TriageControlStore,
         audit_ledger: AuditLedger,
         observer: TriageObserver,
+        candidates: CandidateLane,
         passes: WorkerPasses,
         inputs: InputsSource,
         operator_root: str | None,
@@ -288,6 +290,8 @@ class TriageController:
         self.control = control
         self.audit_ledger = audit_ledger
         self.observer = observer
+        #: The one candidate budget and back-off, shared by the worker and the live writer.
+        self.candidates = candidates
         self._passes = passes
         self._inputs = inputs
         self._operator_root = operator_root
@@ -333,6 +337,7 @@ class TriageController:
             )
             if model_call is None:
                 model_call = candidate_model_call(candidate_client_kwargs(memory_service))
+            candidates = CandidateLane(model_call, config=config.triage_rollout, clock=clock)
             if inputs is None:
                 inputs = await asyncio.to_thread(  # its expectations read the deployed prompt files
                     _production_inputs,
@@ -341,7 +346,8 @@ class TriageController:
                 )
             controller = cls(
                 config=config, memory_service=memory_service, store=store, control=control, audit_ledger=ledger,
-                observer=observer, passes=WorkerPasses(store, observer, model_call, config=config.triage_rollout),
+                observer=observer, candidates=candidates,
+                passes=WorkerPasses(store, observer, candidates, config=config.triage_rollout),
                 inputs=inputs, operator_root=None if operator_root is None else str(operator_root), clock=clock,
             )
             await controller._startup()

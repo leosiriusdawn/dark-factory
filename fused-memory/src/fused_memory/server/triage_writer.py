@@ -50,13 +50,14 @@ from fused_memory.server.triage_candidate import (
     candidate_model_call,
     decide_candidate,
 )
+from fused_memory.server.triage_candidate_lane import STOPPING_FAULTS
 from fused_memory.server.triage_controller import (
     OverrideGrant,
     OverrideRefusal,
     TriageController,
     mem0_parent_reader,
 )
-from fused_memory.server.triage_observer import STOPPING_FAULTS, ParentReader
+from fused_memory.server.triage_observer import ParentReader
 from fused_memory.server.write_triage import BandDecision
 from fused_memory.server.write_triage_judge import candidate_client_kwargs
 from fused_memory.services.write_journal import IntentAuthorization, Mem0IntentNotCommitted
@@ -500,7 +501,7 @@ def build_triage_writer(
     """The production writer over *controller*: the candidate on the judge route's client, Mem0 reads for the rest.
 
     Its back-off floor is *rollout*'s, the one the background worker's
-    ``server/triage_worker.py::CandidateBackoff`` also reads.
+    ``server/triage_candidate_lane.py::CandidateBackoff`` also reads.
     """
     return TriageWriter(
         controller,
