@@ -23,6 +23,7 @@ from shared.pin_vocab import (
     decode_checkpoint_event,
     decode_cohort_event,
     decode_transition_event,
+    read_optional_source,
     read_reason,
     read_source,
     transition_from_row,
@@ -193,6 +194,11 @@ class TestReadings:
     @pytest.mark.parametrize('raw', ['bogus', None])
     def test_read_source_maps_unknown_values(self, raw: str | None) -> None:
         assert read_source(raw) == 'unknown'
+
+    def test_read_optional_source_keeps_absence_apart_from_unknown(self) -> None:
+        assert read_optional_source(None) is None
+        assert read_optional_source('operator') is OverrideSource.OPERATOR
+        assert read_optional_source('bogus') == 'unknown'
 
     @pytest.mark.parametrize('reason', list(PinTransitionReason))
     def test_read_reason_maps_known_values(self, reason: PinTransitionReason) -> None:

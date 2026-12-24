@@ -12,16 +12,19 @@ pin-queue read and pinned throughput (plans/dashboard-tasks-pin-queue-overhaul-p
 - :func:`pin_coverage_checkpoint`: the newest membership checkpoint at or before an instant.
 
 Windows are ``since <= timestamp < until``; bounds must be timezone-aware.  A
-row whose data is not a JSON object raises
-shared/src/shared/runs_read/events.py::MalformedEventRow naming the row.
+row whose data is not a JSON object, or whose payload lacks a required key or
+carries an unrecognised kind, raises
+shared/src/shared/runs_read/events.py::MalformedEventRow naming the row, its
+event type and the offending key or value.
 """
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import MappingProxyType
+from typing import TypeVar
 
 from shared.pin_vocab import (
     DispatchCohort,
@@ -35,6 +38,7 @@ from shared.pin_vocab import (
 from shared.run_events import EventType
 from shared.runs_read.events import (
     EventRow,
+    MalformedEventRow,
     events_of_types,
     newest_event_rows_per_task,
 )
@@ -51,6 +55,8 @@ __all__ = [
     "pin_dispatch_cohorts_in_window",
     "pin_transitions_in_window",
 ]
+
+T = TypeVar("T")
 
 _TRANSITION_TYPES = (
     EventType.task_pinned,
@@ -122,13 +128,25 @@ class PinCheckpointRow:
     checkpoint: PinCheckpoint
 
 
+def _decoded(row: EventRow, decode: Callable[[], T]) -> T:
+    """*decode*'s result, with a payload it cannot read re-raised as MalformedEventRow naming *row*."""
+    try:
+        return decode()
+    except KeyError as exc:
+        raise MalformedEventRow(
+            f"events row {row.id} ({row.event_type}): payload has no {exc.args[0]!r}",
+        ) from exc
+    except (ValueError, TypeError) as exc:
+        raise MalformedEventRow(f"events row {row.id} ({row.event_type}): {exc}") from exc
+
+
 def _transition(row: EventRow) -> PinTransitionRow:
     return PinTransitionRow(
         event_id=row.id,
         timestamp=row.timestamp,
         task_id=row.task_id,
         mutation_id=_mutation_id(row),
-        transition=decode_transition_event(str(row.event_type), row.data),
+        transition=_decoded(row, lambda: decode_transition_event(str(row.event_type), row.data)),
     )
 
 
@@ -136,7 +154,7 @@ def _cohort(row: EventRow) -> PinDispatchCohortRow:
     return PinDispatchCohortRow(
         event_id=row.id,
         mutation_id=_mutation_id(row),
-        cohort=decode_cohort_event(row.data, task_id=str(row.task_id)),
+        cohort=_decoded(row, lambda: decode_cohort_event(row.data, task_id=str(row.task_id))),
     )
 
 
@@ -211,7 +229,10 @@ def pin_coverage_checkpoint(*, as_of: datetime) -> RunsQuery[PinCheckpointRow | 
         found = base.decode(rows)
         if not found:
             return None
-        return PinCheckpointRow(event_id=found[0].id, checkpoint=decode_checkpoint_event(found[0].data))
+        row = found[0]
+        return PinCheckpointRow(
+            event_id=row.id, checkpoint=_decoded(row, lambda: decode_checkpoint_event(row.data)),
+        )
 
     return RunsQuery(base.sql, base.params, decode=decode)
 

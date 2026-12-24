@@ -109,6 +109,21 @@ class TestPinTransitionsInWindow:
         with pytest.raises(MalformedEventRow, match="events row 7"):
             read_runs_db(db, pin_transitions_in_window(since=_T0, until=_T0 + timedelta(hours=1), limit=1))
 
+    def test_an_unrecognised_v2_kind_raises_naming_the_row_and_the_key(self, tmp_path: Path) -> None:
+        pin = _pin("A", 1, 1, _T0)
+        row = {**_row(pin), "id": 7, "data": {**pin.data, "kind": "future_kind"}}
+        db = write_runs_db_fixture(tmp_path / "runs.db", events=[row])
+        with pytest.raises(MalformedEventRow, match=r"events row 7 \(task_pinned\).*future_kind"):
+            read_runs_db(db, pin_transitions_in_window(since=_T0, until=_T0 + timedelta(hours=1), limit=1))
+
+    def test_a_pre_v2_owner_change_raises_naming_the_row(self, tmp_path: Path) -> None:
+        db = write_runs_db_fixture(tmp_path / "runs.db", events=[{
+            "id": 8, "event_type": EventType.pin_owner_changed, "task_id": "A",
+            "timestamp": _T0.isoformat(), "data": {"pin_order": 1},
+        }])
+        with pytest.raises(MalformedEventRow, match=r"events row 8 \(pin_owner_changed\).*legacy"):
+            read_runs_db(db, pin_transitions_in_window(since=_T0, until=_T0 + timedelta(hours=1), limit=1))
+
 
 class TestPinDispatchCohortsInWindow:
     def test_typed_rows_and_an_unrecognised_source(self, tmp_path: Path) -> None:
@@ -125,6 +140,14 @@ class TestPinDispatchCohortsInWindow:
             DispatchCohort("/p", "B", _T0 + timedelta(minutes=1), "unknown", 1),
         ]
         assert rows[0].mutation_id == known.data["mutation_id"]
+
+    def test_a_missing_key_raises_naming_the_row_and_the_key(self, tmp_path: Path) -> None:
+        event = DispatchCohort("/p", "A", _T0, _OP, 1).to_event()
+        data = {k: v for k, v in event.data.items() if k != "dispatched_at"}
+        cohort = {**_row(event), "id": 9, "data": data}
+        db = write_runs_db_fixture(tmp_path / "runs.db", events=[cohort])
+        with pytest.raises(MalformedEventRow, match=r"events row 9 \(pin_dispatch_cohort\).*'dispatched_at'"):
+            read_runs_db(db, pin_dispatch_cohorts_in_window(since=_T0, until=_T0 + timedelta(hours=1), limit=1))
 
 
 def _blocked(task_id: str, order: int, at: datetime) -> dict[str, object]:
@@ -173,3 +196,11 @@ class TestPinCoverageCheckpoint:
             _row(PinCheckpoint("/p", 3, _T0, ()).to_event()),
         ])
         assert _read(db, pin_coverage_checkpoint(as_of=_T0 - timedelta(seconds=1))) is None
+
+    def test_a_missing_key_raises_naming_the_row_and_the_key(self, tmp_path: Path) -> None:
+        event = PinCheckpoint("/p", 3, _T0, ()).to_event()
+        data = {k: v for k, v in event.data.items() if k != "synced_seq"}
+        checkpoint = {**_row(event), "id": 11, "data": data}
+        db = write_runs_db_fixture(tmp_path / "runs.db", events=[checkpoint])
+        with pytest.raises(MalformedEventRow, match=r"events row 11 \(pin_journal_checkpoint\).*'synced_seq'"):
+            read_runs_db(db, pin_coverage_checkpoint(as_of=_T0))

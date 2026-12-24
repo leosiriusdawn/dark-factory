@@ -46,6 +46,7 @@ __all__ = [
     'decode_cohort_event',
     'decode_transition_event',
     'read_actor',
+    'read_optional_source',
     'read_reason',
     'read_source',
     'transition_from_row',
@@ -119,6 +120,11 @@ def read_source(raw: object) -> SourceReading:
         return OverrideSource(raw)
     except ValueError:
         return UNKNOWN
+
+
+def read_optional_source(raw: object) -> SourceReading | None:
+    """Read a source that may be absent: None stays None, anything else is :func:`read_source`."""
+    return None if raw is None else read_source(raw)
 
 
 def read_reason(raw: object) -> ReasonReading:
@@ -524,21 +530,20 @@ _REMOVAL_KINDS = frozenset({
 })
 
 
-def _opt_source(data: Mapping[str, Any], key: str) -> SourceReading | None:
-    raw = data.get(key)
-    return None if raw is None else read_source(raw)
-
-
 def decode_transition_event(
     event_type: str, data: Mapping[str, Any],
 ) -> PinTransitionReading:
-    """Decode a task_pinned / task_unpinned / pin_queue_reordered / pin_owner_changed payload."""
+    """Decode a task_pinned / task_unpinned / pin_queue_reordered / pin_owner_changed payload.
+
+    Raises KeyError for a missing required key and ValueError for an
+    unrecognised kind, or a pin_owner_changed payload older than schema_version 2.
+    """
     if data.get('schema_version') == PIN_SCHEMA_VERSION:
         return PinTransitionReading(
             kind=PinTransitionKind(data['kind']),
             seq=data.get('seq'),
-            before_source=_opt_source(data, 'before_source'),
-            after_source=_opt_source(data, 'after_source'),
+            before_source=read_optional_source(data.get('before_source')),
+            after_source=read_optional_source(data.get('after_source')),
             before_order=data.get('before_order'),
             after_order=data.get('after_order'),
             reason=read_reason(data.get('reason')),
@@ -547,9 +552,15 @@ def decode_transition_event(
             terminal_status=data.get('terminal_status'),
             legacy_new_order=None,
         )
+    legacy_kind = _LEGACY_KINDS.get(event_type)
+    if legacy_kind is None:
+        raise ValueError(
+            f'{event_type} has no legacy reading: only a schema_version '
+            f'{PIN_SCHEMA_VERSION} payload of this type is decodable',
+        )
     new_order = data.get('new_order')
     return PinTransitionReading(
-        kind=_LEGACY_KINDS[event_type],
+        kind=legacy_kind,
         seq=None,
         before_source=UNKNOWN,
         after_source=UNKNOWN,

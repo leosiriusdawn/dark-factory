@@ -41,7 +41,7 @@ from pydantic import (
 )
 
 from shared.built_on_edge import EdgeKind
-from shared.pin_vocab import SourceReading, read_source
+from shared.pin_vocab import SourceReading, read_optional_source
 from shared.project_layout import StrPath, runs_db, scheduler_state_json
 from shared.runs_read.query import Absent, Unreadable, read_runs_db
 from shared.runs_read.scheduler import MalformedSchedulerStateRow, scheduler_state_rows
@@ -82,11 +82,7 @@ class ParkRecord(BaseModel):
     installed_at: str = ''
 
 
-def _read_optional_source(raw: object) -> SourceReading | None:
-    return None if raw is None else read_source(raw)
-
-
-_PinSource = Annotated[SourceReading | None, BeforeValidator(_read_optional_source)]
+_PinSource = Annotated[SourceReading | None, BeforeValidator(read_optional_source)]
 """A pin's stored source; one this reader does not know reads 'unknown', and None means the producer predates the field."""
 
 
