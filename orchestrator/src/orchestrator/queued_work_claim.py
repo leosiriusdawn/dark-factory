@@ -44,6 +44,7 @@ from orchestrator.sentinel_l1 import SentinelL1
 __all__ = [
     'BuiltOnPlan',
     'ClaimFacts',
+    'ORDINARY_ONLY_REASONS',
     'PlannedEdge',
     'QueuedWorkRefusal',
     'RefusalStreakPause',
@@ -76,9 +77,23 @@ class QueuedWorkRefusal(StrEnum):
     HOLDS_KEYS = 'holds_keys'
     OWN_ATTEMPT_SEALED = 'own_attempt_sealed'
     STORM_ESCAPE = 'storm_escape'
+    MAIN_REPLAY_CONFLICT = 'main_replay_conflict'
     REMEMBERED_REFUSAL = 'remembered_refusal'
     EARLY_START_OFF = 'early_start_off'
     EARLY_START_PAUSED = 'early_start_paused'
+
+
+#: The reasons a requester is offered only ordinary starts (PRD 5.4): its
+#: uncounted requeues reached the storm threshold, or its own commits are
+#: confirmed to conflict with main alone.
+ORDINARY_ONLY_REASONS = frozenset({
+    QueuedWorkRefusal.STORM_ESCAPE, QueuedWorkRefusal.MAIN_REPLAY_CONFLICT,
+})
+
+
+def _require_ordinary_only_reason(reason: QueuedWorkRefusal | None) -> None:
+    if reason is not None and reason not in ORDINARY_ONLY_REASONS:
+        raise ValueError(f'{reason} is not a reason to offer only ordinary starts')
 
 
 @dataclass(frozen=True)
@@ -125,19 +140,21 @@ class UnfinishedDependency:
 
 @dataclass(frozen=True)
 class ClaimFacts:
-    """What the scheduler knows about one pending task at its claim."""
+    """What the scheduler knows about one pending task at its claim.  *ordinary_only*
+    is why it is offered only ordinary starts, if it is (:data:`ORDINARY_ONLY_REASONS`)."""
 
     requester: str
     sealed_holders: tuple[SealedHolder, ...] = ()
     dependencies: tuple[UnfinishedDependency, ...] = ()
     holds_keys: bool = False
     train_member: bool = False
-    escaped: bool = False
+    ordinary_only: QueuedWorkRefusal | None = None
     requester_sealed: bool = False
     switch_on: bool = True
     paused: bool = False
 
     def __post_init__(self) -> None:
+        _require_ordinary_only_reason(self.ordinary_only)
         named = [holder.attempt.task_id for holder in self.sealed_holders]
         named += [dependency.task_id for dependency in self.dependencies]
         if self.requester in named:
@@ -158,8 +175,9 @@ def plan_built_on(
     other sealed holder gets a LOCK edge.  Nothing it is built on may lead
     back to it (invariant 14).  A start built on anything is refused while
     the switch reads off at the claim, ahead of any other reason, then while
-    the feature is paused after faults in a row, and for a train member, a task already holding keys, an escaped task, and a set of
-    attempts *remembered* as refused; an ordinary start never is.
+    the feature is paused after faults in a row, and for a train member, a task already holding keys, a task offered
+    only ordinary starts (its *ordinary_only* reason), and a set of attempts *remembered* as refused; an ordinary
+    start never is.
     """
     if facts.requester_sealed:
         return QueuedWorkRefusal.OWN_ATTEMPT_SEALED
@@ -186,8 +204,8 @@ def plan_built_on(
         return QueuedWorkRefusal.TRAIN_MEMBER
     if facts.holds_keys:
         return QueuedWorkRefusal.HOLDS_KEYS
-    if facts.escaped:
-        return QueuedWorkRefusal.STORM_ESCAPE
+    if facts.ordinary_only is not None:
+        return facts.ordinary_only
     if remembered(plan.attempts):
         return QueuedWorkRefusal.REMEMBERED_REFUSAL
     return plan
@@ -199,14 +217,17 @@ def dependency_start_refusal(
     tip_checks: Mapping[str, ChecksAtCommit],
     *,
     deterministic: bool,
-    escaped: bool = False,
+    ordinary_only: QueuedWorkRefusal | None = None,
 ) -> QueuedWorkRefusal | None:
     """Why *task* may not start on its *sealed_dependencies*, or None when it may (PRD 5.3, 5.4).
 
     It must be a code task with no milestone outside any train, every
     sealed dependency's checks must read PASSED at its branch tip in
-    *tip_checks*, and it must not be *escaped*.  First match wins.
+    *tip_checks*, and it must not be offered only ordinary starts: its
+    *ordinary_only* reason, if any (:data:`ORDINARY_ONLY_REASONS`), is the
+    refusal.  First match wins.
     """
+    _require_ordinary_only_reason(ordinary_only)
     if deterministic:
         return QueuedWorkRefusal.NOT_CODE_TASK
     if (task.get('metadata') or {}).get('milestone'):
@@ -220,9 +241,7 @@ def dependency_start_refusal(
         return QueuedWorkRefusal.DEPENDENCY_CHECK_FAILED
     if any(verdict is not ChecksAtCommit.PASSED for verdict in verdicts):
         return QueuedWorkRefusal.DEPENDENCY_CHECK_UNREAD
-    if escaped:
-        return QueuedWorkRefusal.STORM_ESCAPE
-    return None
+    return ordinary_only
 
 
 @dataclass(frozen=True)

@@ -5409,7 +5409,7 @@ class Scheduler:
         return dependency_start_refusal(
             task, sealed_dependencies, tip_checks,
             deterministic=self.is_deterministic(task),
-            escaped=self._storm_escapes.escaped(tid),
+            ordinary_only=QueuedWorkRefusal.STORM_ESCAPE if self._storm_escapes.escaped(tid) else None,
         )
 
     def _bump_skip(
@@ -8610,7 +8610,7 @@ class Scheduler:
             dependencies=dependencies,
             holds_keys=self.lock_table.is_held(task_id),
             train_member=train_id_of(task) is not None,
-            escaped=self._storm_escapes.escaped(task_id),
+            ordinary_only=QueuedWorkRefusal.STORM_ESCAPE if self._storm_escapes.escaped(task_id) else None,
             requester_sealed=self.lock_table.counts_as_sealed(task_id),
             switch_on=self.config.early_start.enabled,
             paused=self._queued_work_pause.paused,
