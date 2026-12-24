@@ -3445,7 +3445,7 @@
     "orchestrator/tests/test_workflow_terminal_report.py": {"patch_targets": [], "private_reads": 12},
     "orchestrator/tests/test_workflow_train_attribution.py": {"patch_targets": ["worker.reverify_member_solo"], "private_reads": 69},
     "orchestrator/tests/test_workflow_train_completion.py": {"patch_targets": [], "private_reads": 12},
-    "orchestrator/tests/test_workflow_train_former.py": {"patch_targets": [], "private_reads": 26},
+    "orchestrator/tests/test_workflow_train_former.py": {"patch_targets": [], "private_reads": 28},
     "orchestrator/tests/test_workflow_train_halt_owner.py": {"patch_targets": [], "private_reads": 10},
     "orchestrator/tests/test_workflow_train_worktree.py": {"patch_targets": [], "private_reads": 6},
     "orchestrator/tests/test_workflow_truthful_commit_stamp.py": {"patch_targets": [], "private_reads": 28},
