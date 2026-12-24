@@ -35,8 +35,10 @@ without running git; that is logged once and read as
 :attr:`LedgerLoadState.NO_CHECKOUT`.
 
 INV-15 (c), dropped: each verdict's last-checked time is dropped at a restart,
-so every suppressed task is re-checked at the first refresh after it.  Owner:
-task 14698.
+so every suppressed task is re-checked at the first refresh after it (PRD 5.8,
+restart row "Confirmed replay conflicts on main").  Owner: task 11063, the
+scheduler's register of restart-surviving state, which lists each plan's
+declared drops (PRD section 11, seam row for tasks 11062/11063).
 
 The scheduler owns the only instance.  This module never imports the
 scheduler, the harness or git_ops: the event sink and the lift callback are
