@@ -242,7 +242,9 @@ class TestStampHelper:
         assert backend.blob['merge_phase_liveness']['entered_at']
 
     @pytest.mark.asyncio
-    async def test_unreadable_stamp_read_does_not_revert_files_into_the_scope_check(self):
+    async def test_unreadable_stamp_read_does_not_revert_files_into_the_scope_check(
+        self, monkeypatch,
+    ):
         # The merge-entry pair as _run_merge_phase runs it: the stamp's read
         # fails, so the scope check does its own read. That read must see the
         # backend-persisted files, not a revert the stamp just wrote.
@@ -262,7 +264,7 @@ class TestStampHelper:
 
         f.scheduler.get_task = AsyncMock(side_effect=_get_task)
         spy = MagicMock()
-        f.wf._escalate_scope_invariant_violation = spy  # type: ignore[method-assign]
+        monkeypatch.setattr(f.wf, '_escalate_scope_invariant_violation', spy)
 
         returned = await f.wf._stamp_merge_phase_entered()
         await f.wf._check_scope_invariant(backend_metadata=returned)
