@@ -580,7 +580,39 @@ class TestMaybeFormTrainFormation:
         warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
         [half_formed] = [w for w in warnings if train_id in w]
         assert "['200', '202']" in half_formed
-        assert "['201']" in half_formed
+        assert "'201': " in half_formed
+        assert 'LockCharterViolation' in half_formed
+
+    @pytest.mark.asyncio
+    async def test_a_refused_anchor_write_abandons_the_train_before_any_member(self, caplog):
+        """The anchor's own order-0 write refused: no member is written, nothing in
+        memory claims a train, no train_formed event, and the anchor merges solo."""
+        fix = _make(
+            task_id='200',
+            former_enabled=True,
+            max_members=3,
+            get_tasks_return=[_ip_task('201')],
+        )
+        event_store = MagicMock()
+        fix.wf.event_store = event_store
+
+        async def _update_task(task_id, metadata, *, metadata_mode):
+            if task_id == '200':
+                raise MetadataWriteFailed.refused(
+                    task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+                )
+
+        fix.scheduler.update_task = AsyncMock(side_effect=_update_task)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            result = await fix.wf._maybe_form_train()
+
+        assert result is False
+        assert [c.args[0] for c in fix.scheduler.update_task.call_args_list] == ['200']
+        assert fix.wf._train is None
+        event_store.emit.assert_not_called()
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any('abandoned' in w and 'LockCharterViolation' in w for w in warnings)
 
     @pytest.mark.asyncio
     async def test_no_train_when_candidate_overlaps_self(self):

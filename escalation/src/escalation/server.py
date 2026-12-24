@@ -5820,17 +5820,21 @@ def create_server(
         scheduler = getattr(harness, 'scheduler', None)
 
         async def _write(tid: str) -> LaneMetadataWrite:
-            written = False
-            if scheduler is not None:
-                try:
-                    await scheduler.update_task(tid, {'merge_lane': lane}, metadata_mode='merge')
-                except MetadataWriteFailed:
-                    pass
-                else:
-                    written = True
-            if not written:
-                logger.warning('merge_relane: metadata.merge_lane=%s not written for task %s', lane, tid)
-            return LaneMetadataWrite(task_id=tid, written=written)
+            if scheduler is None:
+                logger.warning(
+                    'merge_relane: metadata.merge_lane=%s not written for task %s: no scheduler',
+                    lane, tid,
+                )
+                return LaneMetadataWrite(task_id=tid, written=False)
+            try:
+                await scheduler.update_task(tid, {'merge_lane': lane}, metadata_mode='merge')
+            except MetadataWriteFailed as exc:
+                logger.warning(
+                    'merge_relane: metadata.merge_lane=%s did not land for task %s: %s',
+                    lane, tid, exc,
+                )
+                return LaneMetadataWrite(task_id=tid, written=False)
+            return LaneMetadataWrite(task_id=tid, written=True)
 
         return tuple(await asyncio.gather(*(_write(tid) for tid in task_ids)))
 

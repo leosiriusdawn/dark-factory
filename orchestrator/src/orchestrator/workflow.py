@@ -2705,7 +2705,9 @@ class TaskWorkflow:
         # train write (or the process dies mid-loop), some survivors will have
         # train metadata and others will not — their branches are already
         # stacked but there is no metadata recording the relationship.
-        # A refusal is logged naming the members written and refused; this is
+        # The anchor is written first, and if its own write does not land the
+        # train is abandoned before any member is written.  A member refusal is
+        # logged naming the members written and refused, with reasons; this is
         # a tolerated window: the former is off-by-default
         # (merge_train_former_enabled=False), and the solo-merge fallback
         # recovers the survivors gracefully — a member without train metadata
@@ -2716,7 +2718,7 @@ class TaskWorkflow:
         all_members = survivors  # anchor first (order-0), then surviving members
 
         written: list[str] = []
-        refused: list[str] = []
+        not_landed: dict[str, str] = {}
         for order, member_id in enumerate(all_members):
             train_meta: dict = {
                 'id': train_id,
@@ -2727,15 +2729,22 @@ class TaskWorkflow:
                 await self.scheduler.update_task(
                     member_id, {'train': train_meta}, metadata_mode='additive',
                 )
-            except MetadataWriteFailed:
-                refused.append(member_id)
+            except MetadataWriteFailed as exc:
+                if member_id == self.task_id:
+                    logger.warning(
+                        'Task %s: train %s abandoned — the anchor\'s own train write '
+                        'did not land (%s); no member was written, anchor merges solo.',
+                        self.task_id, train_id, exc,
+                    )
+                    return False
+                not_landed[member_id] = exc.reason
             else:
                 written.append(member_id)
-        if refused:
+        if not_landed:
             logger.warning(
                 'Task %s: train %s is half-formed — train metadata written for %s, '
-                'refused for %s; members without it merge solo',
-                self.task_id, train_id, written, refused,
+                'did not land for %s; members without it merge solo',
+                self.task_id, train_id, written, not_landed,
             )
 
         # Set self's metadata in-memory so self._train flips truthy immediately
@@ -2757,6 +2766,7 @@ class TaskWorkflow:
                     'size': len(all_members),
                     # Include ejected for δ failure-attribution telemetry.
                     'ejected': list(ejected),
+                    'train_write_not_landed': sorted(not_landed),
                 },
             )
 
