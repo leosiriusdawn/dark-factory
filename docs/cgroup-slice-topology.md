@@ -27,7 +27,8 @@ user@UID.service/
 └── df.slice/
     └── df-<project_id>.slice/
         ├── orchestrator-<project>.service/
-        │   └── daemon/                     uv, the daemon and its ungoverned agents
+        │   ├── daemon/                     uv, the daemon and everything that is not an agent
+        │   └── agent-<task>-<role>-<attempt>-<id>/   one per live agent attempt
         └── df-verify-<tag>-<uuid>.scope    one per verify leg or segment
 ```
 
@@ -45,8 +46,10 @@ user@UID.service/
   `tests/scripts/test_orchestrator_service_files.py::test_unit_carries_slice_and_memory_delegation_together_or_not_at_all`.
   The subgroup name's code home is
   `shared/src/shared/cgroup_slice.py::DAEMON_SUBGROUP`.
-- Ungoverned agents are children of the daemon. They inherit its `daemon/`
-  cgroup, and nothing places them separately.
+- Each ungoverned agent attempt runs in its own `agent-*` child of the
+  service, beside `daemon/` (§Agent cgroups). This supersedes task 3394's
+  "agents inherit the service cgroup" (Leo, 2026-11-16, PRD D9). When the
+  split is off or fails, the agent stays in `daemon/`.
 - Verify scopes are placed by `systemd-run --user --scope --slice=<slice>`
   (`orchestrator/src/orchestrator/verify.py::_scope_launch_argv`), alongside
   their per-role `-p CPUWeight=` and memory properties.
@@ -78,6 +81,39 @@ which sits under `df-reify.slice`. That keeps reify's C-G2 true across the seam
 between the two repos. Re-homing `scripts/lib_cgroup.sh::cgroup_role_slice`
 there is reify task 9998.
 
+## Agent cgroups
+
+Each agent attempt gets its own memory-only cgroup inside its orchestrator
+service, and its reading lands on its `invocations` row
+(`plans/per-consumer-resource-recording-prd.md` D9, D10 and C5). The code homes
+are `orchestrator/src/orchestrator/agent_cgroups.py` and
+`shared/src/shared/cgroup_slice.py::AGENT_CHILD_PREFIX`.
+
+- **Startup split.** Step `1c1j` writes `+memory`, and only that, to the
+  service's `cgroup.subtree_control`. It does so when the daemon's own cgroup
+  is `df-<project_id>.slice/orchestrator-*.service/daemon` and the service
+  offers the memory controller and lets the daemon write that file. It does so
+  whatever the switch below says.
+- **Opt-in.** The step acts only on `Harness.run(split_agent_cgroups=True)`,
+  which only `orchestrator/src/orchestrator/cli.py::run` passes, for the
+  reason given in §Slice weight (i).
+- **Switch.** One child is made per spawn only while `agent_cgroups.enabled`
+  is on and `cpu_governance.exec_path` is empty. The switch defaults to on, is
+  reloadable, and a reload affects new spawns only.
+  `agent_cgroups.sweep_interval_secs` is restart-tier.
+- **Reading.** The child is read at the end of the attempt onto its
+  `invocations` row: the C5 columns, and `cgroup_capture` set to `exit`,
+  `lingering` or `unavailable` with its reason.
+- **Removal.** An empty child is removed at once. A child that still holds
+  processes is kept and recorded as `lingering`. The startup sweep and the
+  periodic sweep (`agent_cgroups.sweep_interval_secs`, default 600 s) remove
+  it once the kernel reports it empty. No process is ever killed.
+- **Failure.** Any failure leaves the agent in `daemon/`, with the reason on
+  its row.
+- **CPU.** The cpu controller is never enabled, so CPU sharing is unchanged.
+- **Unsplit service.** `orchestrator-scoping-intake.service` has no committed
+  unit, so it is not split. Its rows record `unavailable`.
+
 ## Slice weight
 
 Startup step `1c1i`
@@ -89,9 +125,9 @@ runs two `systemctl --user set-property --runtime` calls. One sets
 
 - (i) `Harness.run` got `apply_project_slice_weight=True`. Only
   `orchestrator/src/orchestrator/cli.py::run`, every unit's ExecStart, passes
-  it. This opt-in is what keeps tests off the production slice: agents are
-  children of the daemon and share its leaf cgroup, and so does every pytest
-  they run, `Harness.run` tests included.
+  it. This opt-in is what keeps tests off the production slice: an agent sits
+  in `daemon/` or in its own `agent-*` child of the service, and every pytest
+  it runs, `Harness.run` tests included, inherits that placement.
 - (ii) The daemon's own leaf cgroup is a `.service` directly under its project
   slice, or that service's `daemon` subgroup (from the first start after the
   reinstall). This is a ROLLOUT check (was the unit reinstalled with
