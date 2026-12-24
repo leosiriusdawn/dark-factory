@@ -5898,8 +5898,9 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   the holder's `current_units`, so a genuinely wedged *other* unit is still
   revived immediately. Past the tier's max-age
   (`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`: 14400 s
-  orchestrator-fleet, 3600 s fused-memory) a held sweep reads `overrun` and
-  stays in flight; the hourly page for it arrives with the S24 engine tasks.
+  orchestrator-fleet, 7800 s fused-memory, which covers the 7200 s drain
+  bound plus the 60 s escalation submit, the 90 s stop and the 30 s health
+  wait) a held sweep reads `overrun` and stays in flight; the hourly page for it arrives with the S24 engine tasks.
   A `--drain` sweep is kept inside the max-age by the sweep-wide verify-wait
   ceiling, `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
   So "one deploy per 8h" is now the normal case rather than merely the intent,
@@ -6342,8 +6343,9 @@ that fused-memory loads. The coordinator is built by
 - **Clock.** `data/fused-memory/last_on_merge_restart_fused_memory.json`
   (env `FM_ON_MERGE_CLOCK`), stamped on each fire and read fail-open. It is
   separate from the watchdog's 8 h fm staleness clock, which stays the backstop.
-- **Mode.** `scripts/restart-fused-memory.sh --drain`, run as a transient user
-  unit `fm-on-merge-restart-<n>.service`. The unit escapes the orchestrator's
+- **Mode.** `scripts/restart-fused-memory.sh --drain` (what it waits for, and
+  what a timeout does: [fused-memory drain restart](#fused-memory-drain-restart---drain)),
+  run as a transient user unit `fm-on-merge-restart-<n>.service`. The unit escapes the orchestrator's
   cgroup, so an orchestrator stop during a drain cannot kill the script after
   it has sent SIGUSR1. A non-zero exit files one born-at-L2 escalation, task
   `fused-memory-on-merge-restart`. The coordinator still defers while the
@@ -6364,6 +6366,50 @@ that fused-memory loads. The coordinator is built by
 - **Scope.** Only dark-factory runs it. `fused_memory_restart_on_merge_enabled`
   defaults to false, and `dark-factory-orchestrator.yaml` sets it true (S24
   decision 16).
+
+### fused-memory drain restart (`--drain`)
+
+`scripts/restart-fused-memory.sh --drain` restarts fused-memory without
+cutting a reconciliation run short, unless one outlasts the bound.
+
+- **What it waits for.** The script sends SIGUSR1
+  (`fused-memory/src/fused_memory/server/main.py::_register_drain_signal_handler`),
+  which calls
+  `fused-memory/src/fused_memory/reconciliation/harness.py::ReconciliationHarness.drain`:
+  no new reconciliation cycle starts, for any project, and each running run
+  finishes. The script polls `journalctl --user -u fused-memory` for the
+  `Harness fully drained` line and restarts as soon as it appears. The drain
+  is one-way: a drained fused-memory starts no cycle until it restarts.
+- **The bound.** `shared/src/shared/fleet_coordination.py::FM_DRAIN_MAX_WAIT_SECS`,
+  7,200 s (2 h). Every measured reconciliation run finishes inside it. The
+  script reads it with `python3 -m shared.fleet_coordination drain max-wait`
+  after it takes the sweep lock, and names it on its `Draining ...` line.
+  `DRAIN_TIMEOUT=<secs>` overrides it. A broken CLI exits **70** before
+  SIGUSR1 is sent, so nothing is drained.
+- **A timed-out drain.** The script reads `/health` once through
+  `scripts/recon_busy_check.py`, logs `WARNING: Drain timed out after <n>s
+  (bound <b>s)` with the runs the restart will cut, and files one born-at-L2
+  escalation: task `fused-memory-drain-timeout`, severity `urgent`, category
+  `infra_issue`, role `harness-fused-memory-restart`. Its detail names the
+  bound and where it came from, the elapsed time and the cut runs
+  (`recon_busy_cycle ... run_id=...` lines). The submit runs under `timeout 60`
+  (`DRAIN_ESCALATION_SUBMIT_TIMEOUT`). A submit that fails, hangs or finds no
+  uv is logged as `not filed` with its status, and the restart goes ahead
+  either way.
+- **Acting on that escalation.** `journalctl --user -u fused-memory` around the
+  timeout names the cut runs and what they were doing. The next fused-memory
+  instance recovers a run left at `running`
+  (`fused-memory/src/fused_memory/reconciliation/harness.py::ReconciliationHarness._recover_stale_runs`),
+  so no manual cleanup is needed. A run that keeps outlasting the bound is a
+  reconciliation defect to file, not a reason to raise the bound.
+- **A drain is never abandoned.** Once SIGUSR1 is sent, any exit before the
+  restart step (TERM, INT or a script error) logs `drain abandoned: exiting
+  <rc> ...` and issues `systemctl --user restart --no-block fused-memory`,
+  with the script's exit status unchanged. Only SIGKILL skips it. A run
+  refused with 75 or failing with 70 exits before the signal and restarts
+  nothing.
+- **Unchanged.** The default path's recon gate (`RECON_GATE_TIMEOUT`, 2,100 s)
+  and `--now` do not read the drain bound.
 
 ### fused-memory manifest re-sync sweep
 
