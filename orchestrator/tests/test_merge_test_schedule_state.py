@@ -1227,7 +1227,7 @@ _OLD_LEAK_SCHEMA = (
 )
 
 
-def _pending(episode_id='e1', file=F, *, first_red_sha='b' * 40, opened_at=NOW) -> LeakRow:
+def _pending(episode_id='e1', file=F, *, first_red_sha: str | None = 'b' * 40, opened_at=NOW) -> LeakRow:
     return LeakRow(
         episode_id=episode_id, file=file, leak_class=LeakClass.PENDING, cause_sha=None, cause_task_id=None,
         detected_by='ROOT_CONTROL', move_seq=None, members_exposed=None, first_red_sha=first_red_sha,
@@ -1235,7 +1235,9 @@ def _pending(episode_id='e1', file=F, *, first_red_sha='b' * 40, opened_at=NOW) 
     )
 
 
-async def _classify(store, episode_id='e1', file=F, *, leak_class=LeakClass.SCHEDULE, move_seq=3, **fields):
+async def _classify(
+    store, episode_id='e1', file=F, *, leak_class=LeakClass.SCHEDULE, move_seq: int | None = 3, **fields,
+):
     facts = dict(cause_sha='c' * 40, cause_task_id='101', last_green_sha='a' * 40, classified_at=NOW)
     return await classify_leak(
         store, episode_id, file, leak_class=leak_class, move_seq=move_seq, **{**facts, **fields},
