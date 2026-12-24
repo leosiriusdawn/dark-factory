@@ -112,9 +112,9 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
     scrub_secret_env as scrub_secret_env,
 )
 
-from orchestrator.agent_cgroups_config import AgentCgroupsConfig  # noqa: E402
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
+    AgentCgroupsConfig,
     BuildCanonConfig,
     EscalationConfig,
     FusedMemoryConfig,

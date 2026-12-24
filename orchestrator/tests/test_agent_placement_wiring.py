@@ -28,8 +28,7 @@ from _workflow_helpers import fixed_prompt
 from escalation.queue import EscalationQueue
 from shared.billing_mode import BillingMode
 from shared.cgroup_placement import AttemptResources, CgroupPlacement
-from shared.cli_invoke import SubprocessResult
-from shared.cli_result import AgentResult
+from shared.cli_result import AgentResult, SubprocessResult
 from shared.usage_gate import UsageGate
 
 from orchestrator.agent_cgroups import AgentCgroups, SplitService
@@ -207,8 +206,8 @@ def _workflow(cost_store: MagicMock, agent_cgroups: AgentCgroups | None) -> Task
         scheduler=MagicMock(),
         briefing=MagicMock(),
         mcp=MagicMock(),
-        event_store=_RecordingEventStore(),  # type: ignore[arg-type]
-        cost_store=cost_store,  # type: ignore[arg-type]
+        event_store=_RecordingEventStore(),
+        cost_store=cost_store,
         agent_cgroups=agent_cgroups,
     )
 
@@ -271,8 +270,8 @@ async def _run_review(agent_cgroups: AgentCgroups, cost_store: MagicMock) -> Non
         rig.config.project_root = project_root
         rig.config.review.reports_dir = 'reports'
         checkpoint = ReviewCheckpoint(rig.config, rig.mcp, None, agent_cgroups=agent_cgroups)
-        checkpoint.event_store = _RecordingEventStore()  # type: ignore[assignment]
-        checkpoint.cost_store = cost_store  # type: ignore[assignment]
+        checkpoint.event_store = _RecordingEventStore()
+        checkpoint.cost_store = cost_store
         await checkpoint.run_focused()
 
 
