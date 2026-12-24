@@ -499,6 +499,10 @@ class EventType(StrEnum):
     # readers filter state='done'.  The three vouching_* keys (task 7810) name
     # the verify a request landed on -- its request, verified commit and host
     # -- and are null unless that verify was another request's, not its own.
+    # conflicted_paths, conflicted_paths_total and, when attributed,
+    # counterpart_task_ids are present only when the outcome carries task
+    # 7302's ConflictEvidence, in its spelling: a 'conflict', a train whose tip
+    # merge conflicted, or a needs-rebase bounce (task 5733).
     # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
     # A merge worker stop writes merge_suspended instead (task 6310); rows
     # written before that task record a restart as state 'blocked' with reason
