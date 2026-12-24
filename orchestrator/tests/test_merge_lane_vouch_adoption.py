@@ -498,6 +498,7 @@ class TestAnAdoptedChainOwnerKeepsWhatItLandsFrom:
         assert s.worker.check_frozen_prefix_invariant(s.main_sha) == [], (
             "H's chain tip must not be recorded dead: T is built on it"
         )
+        assert s.worker.frozen_prefix() == (h.request.request_id, scene.t.request.request_id)
         assert h_entry.merge_wt is not None and h_entry.merge_wt.is_dir(), (
             'the worktree H lands from must survive its cancelled run'
         )
@@ -525,6 +526,42 @@ class TestAnAdoptedChainOwnerKeepsWhatItLandsFrom:
             assert _vouching(row) == _names(verdict), (tid, row)
             assert row['landed_via_chain'] == 1, (tid, row)
         assert _verified_task_ids(s) == ['341', '344']
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(DEEP_LANDING_SCENE_TEST_TIMEOUT)
+class TestAnAdoptedEntryStaysFrozenUntilItLands:
+    @pytest.mark.defect('followup:13878:5d9d9f8569ce190e')
+    async def test_an_adopted_entry_ahead_of_its_adopter_keeps_the_base_chain_intact(
+        self, git_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verifies: VerifyTasks,
+    ) -> None:
+        s = await _scene(git_repo, tmp_path, monkeypatch)
+        a = await _merged(s, '501')
+        b = await _merged(s, '502', onto=_commit(a))
+        c = await _merged(s, '503', onto=_commit(b))
+        s.frontier.append(a, verify_task=verifies.held(asyncio.Event(), _green(a)), lease=_local_lease())
+        s.frontier.append(b, verify_task=verifies.held(asyncio.Event(), _green(b)), lease=_local_lease())
+        c_slot = s.frontier.append(c)
+
+        await _run_green_tip(s, c_slot)
+
+        rids = tuple(item.request.request_id for item in (a, b, c))
+        assert s.worker.frozen_prefix() == rids
+        assert s.worker.check_frozen_prefix_invariant(s.main_sha) == []
+
+        at_landing: list[tuple[tuple[str, ...], list[str]]] = []
+
+        async def _at_landing(ordinal: int) -> None:
+            if ordinal == 1:
+                at_landing.append((
+                    s.worker.frozen_prefix(), s.worker.check_frozen_prefix_invariant(s.main_sha),
+                ))
+
+        _spy_advance_main(s.git_ops, monkeypatch, hook=_at_landing)
+        assert await s.frontier.finalize_in_order() == [True, True, True]
+        assert at_landing == [(rids, [])], (
+            "while A lands, B (adopted, on the deque) stays in the frozen prefix under C"
+        )
 
 
 @pytest.mark.asyncio
