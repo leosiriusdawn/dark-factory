@@ -27,10 +27,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _merge_lane_fakes import drive_merge
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _workflow_helpers import FakeMetadataBackend
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
 from orchestrator.merge_lane.worker import DROPPED_PLAN_TARGETS_REASON_PREFIX, MergeOutcome
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -681,3 +683,39 @@ async def test_ensure_l1_escalation_stamps_root_cause():
     assert esc.root_cause == expected_root_cause, (
         f'Expected root_cause={expected_root_cause!r}, got {esc.root_cause!r}'
     )
+
+
+def _refusing_backend(task_id: str) -> FakeMetadataBackend:
+    backend = FakeMetadataBackend()
+    backend.refusal = MetadataWriteFailed.refused(
+        task_id, {'error': 'store refused the write', 'error_type': 'LockCharterViolation'},
+    )
+    return backend
+
+
+def _assert_escalated_naming_the_lost_counter(f, backend: FakeMetadataBackend, counter: str) -> None:
+    assert backend.update_task_calls, 'the counter write must have been attempted'
+    assert backend.blob == {}
+    f.mark_blocked.assert_awaited_once()
+    args, kwargs = f.mark_blocked.await_args
+    assert kwargs.get('escalate_to_human') is True
+    assert counter in args[0]
+    assert 'store refused the write' in args[0]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_counter_write_escalates_to_human():
+    """Boundary row 7: a store that refuses the merge-thrash counter write is a lost increment."""
+    f = _make(
+        metadata={'retry_ledger': {'consecutive_merge_thrash': 0}},
+        max_consecutive_merge_thrash=3,
+    )
+    backend = _refusing_backend(f.wf.task_id)
+    f.update_task.side_effect = backend.update_task
+
+    outcome = await f.wf._check_merge_outcome_thrash(
+        prev_signature=None, current_signature='sig-abc',
+    )
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    _assert_escalated_naming_the_lost_counter(f, backend, 'merge-thrash counter')

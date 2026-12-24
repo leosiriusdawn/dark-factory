@@ -20,6 +20,7 @@ Follows the mock-fixture style of ``test_workflow_merge_retry_pending.py``.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +31,7 @@ from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
 from shared.task_metadata import parse_metadata
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
@@ -283,6 +285,31 @@ class TestClearHelper:
         assert meta['memory_hints'] == {'q': 1}
         assert 'merge_phase_liveness' not in meta
         assert f.update_task.await_args.kwargs['metadata_mode'] == 'replace'
+
+    @pytest.mark.asyncio
+    async def test_a_refused_clear_keeps_the_stamp_in_memory_and_warns(self, caplog):
+        """Boundary row 8 (task 6129's half): memory follows only a landed clear."""
+        f = _make(
+            metadata={
+                'merge_phase_liveness': dict(_STAMP),
+                'retry_ledger': {'x': 1},
+            },
+        )
+        f.update_task.side_effect = MetadataWriteFailed.refused(
+            f.wf.task_id, {'error': 'store refused the clear', 'error_type': 'X'},
+        )
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
+            await f.wf._clear_merge_phase_entered()   # must not raise
+
+        f.update_task.assert_awaited_once()
+        assert f.wf.task['metadata']['merge_phase_liveness'] == dict(_STAMP)
+        assert any(
+            r.levelno == logging.WARNING
+            and f.wf.task_id in r.getMessage()
+            and 'store refused the clear' in r.getMessage()
+            for r in caplog.records
+        ), f'a refused clear must be logged naming the reason; records={caplog.records}'
 
     @pytest.mark.asyncio
     async def test_clear_skips_durable_write_when_fresh_read_fails(self):
