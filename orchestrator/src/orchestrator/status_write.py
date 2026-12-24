@@ -7,12 +7,21 @@ The block-write rule the deterministic runner's tails share is stated in
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Protocol
 
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingOutcome,
+    FilingPolicy,
+    written_id,
+)
 from shared.task_statuses import TaskStatus
 
 from orchestrator.scheduler import SetTaskStatusRejected
+from orchestrator.task_status import TERMINAL_STATUSES
 
 logger = logging.getLogger(__name__)
 
@@ -72,3 +81,53 @@ async def write_status(
         )
         return Failed(exc=exc)
     return Written()
+
+
+@dataclass(frozen=True)
+class FileAndBlockOutcome:
+    """The filing, and the block write: None when the re-read showed the task had left *expected_status*."""
+
+    filing: FilingOutcome
+    block: StatusWriteOutcome | None
+
+
+async def file_and_block(
+    filer: EscalationFiler, store: StatusStore, task_id: str, draft: EscalationDraft,
+    policy: FilingPolicy, *, expected_status: TaskStatus, site: str,
+    before_block: Callable[[], Awaitable[None]] | None = None,
+) -> FileAndBlockOutcome:
+    """File *draft*, run *before_block*, re-read the status, and block only a task still in *expected_status*.
+
+    A ``FilingFailed`` propagates before anything else runs.
+    """
+    filing = await filer.file(draft, policy)
+    if before_block is not None:
+        await before_block()
+    row = await store.get_task(task_id)
+    observed = row.get('status') if isinstance(row, dict) else None
+    if observed is not None and observed != expected_status:
+        logger.info(
+            'not blocking task %s at %s: status is %r, expected %r; filing %s',
+            task_id, site, observed, expected_status, written_id(filing),
+        )
+        if observed in TERMINAL_STATUSES:
+            await _resolve_moot(filer, filing, task_id, observed, site)
+        return FileAndBlockOutcome(filing=filing, block=None)
+    block = await write_status(store, task_id, TaskStatus.BLOCKED, site=site)
+    if isinstance(block, Rejected) and block.error.row_already_terminal:
+        await _resolve_moot(filer, filing, task_id, block.error.old_status, site)
+    return FileAndBlockOutcome(filing=filing, block=block)
+
+
+async def _resolve_moot(
+    filer: EscalationFiler, filing: FilingOutcome, task_id: str, status: str | None, site: str,
+) -> None:
+    """Resolve this filing's own open record benign: its task is terminal; a failure is logged, never raised."""
+    try:
+        await filer.resolve_filed(
+            filing,
+            f'Moot: task {task_id} is already {status}, so {site} did not block it',
+            resolution_class='benign', resolved_by=site,
+        )
+    except Exception:
+        logger.exception('could not resolve filing %s for terminal task %s at %s', written_id(filing), task_id, site)

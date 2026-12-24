@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-
 from pathlib import Path
 
 import pytest
+from escalation.categories import EscalationCategory
 from escalation.filing import (
     EscalationDraft,
     EscalationFiler,
@@ -145,7 +145,7 @@ _OWN_ROLE_OPEN = FilingPolicy(dedup=OpenAtLevel(any_level=True, agent_role=_ROLE
 def _draft(summary: str = 'deploy script failed') -> EscalationDraft:
     return EscalationDraft(
         subject=TaskSubject('42'), agent_role=_ROLE, severity='critical',
-        category='infra_issue', summary=summary, detail='rc=1',
+        category=EscalationCategory.INFRA_ISSUE, summary=summary, detail='rc=1',
     )
 
 
@@ -253,7 +253,7 @@ class TestFileAndBlock:
         seen: list[str] = []
 
         async def before_block() -> None:
-            open_records = queue.find_open('42')
+            open_records = queue.find_open('42', level=None)
             assert [r.category for r in open_records] == ['infra_issue']
             assert store.get_calls == []
             assert store.status_calls == []
