@@ -167,7 +167,7 @@ def _make_fake_scheduler(
     Returns (persisted_metadata, call_order) so tests can inspect state.
     The backend simulates:
       - get_task: returns the current persisted_metadata, under *status*
-      - update_task: applies update (with optional append/merge semantics)
+      - update_task: applies update (a shallow merge, whatever the mode)
       - set_task_status: records the call in call_order
 
     *status* must AGREE with the ``harness`` fixture's ``get_status`` stub.

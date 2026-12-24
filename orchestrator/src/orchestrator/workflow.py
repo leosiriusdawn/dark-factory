@@ -2623,8 +2623,9 @@ class TaskWorkflow:
           1. Fetch line ranges for self + each candidate.
           2. Select a mutually-stackable subset via select_train_members (greedy, capped).
           3. Assign metadata.train={id, order, members} to every selected member via
-             scheduler.update_task(append=True) — backend recursive-merge touches only
-             the train key, preserving all other metadata keys without a race.
+             scheduler.update_task(metadata_mode='additive') — backend recursive-merge
+             touches only the train key, preserving all other metadata keys without a
+             race.
           4. Set self.task['metadata']['train'] in-memory so self._train flips truthy
              for the immediate merge-decision routing.
           5. Emit EventType.train_formed.
@@ -2647,7 +2648,7 @@ class TaskWorkflow:
 
         # TOCTOU NOTE: Between _train_candidates() and the update_task writes
         # below, another anchor's former (running concurrently for a different
-        # task) may assign trains to the same candidates.  The append=True
+        # task) may assign trains to the same candidates.  The 'additive'
         # recursive merge is last-write-wins on the 'train' key, so a member
         # could end up carrying a train id whose members list disagrees with
         # its own.  Full closure via a compare-and-set or serialised-formation
@@ -2965,8 +2966,8 @@ class TaskWorkflow:
         Sibling keys such as ``memory_hints`` and ``_causation_id`` (added by
         Stage-2 reconciliation after the workflow loaded ``self.task``) are
         preserved via the ``_merge_fresh_metadata`` read-modify-write; a
-        pre-fix bare ``{'files': files}`` write clobbered them under the
-        default ``append=False``.
+        pre-fix bare ``{'files': files}`` write clobbered them under a
+        whole-blob replace.
 
         Directory-shaped entries from the merge diff (extension-less files like
         ``Dockerfile``, or non-allowlisted dotfiles like ``.gitignore``) are
@@ -3344,10 +3345,10 @@ class TaskWorkflow:
     async def _write_branch_base_sha(self, sha: str, *, overwrite: bool) -> None:
         """Write ``metadata.branch_base_sha``; a failure is logged and never raised.
 
-        ``overwrite=False`` writes with ``append=True`` (fused-memory's
-        'additive' mode, scalar OLD-wins), so it only seeds an absent base:
-        that is how a branch carrying work keeps the base its work sits on.
-        ``overwrite=True`` uses the default 'merge' mode, which replaces it.
+        ``overwrite=False`` writes with fused-memory's 'additive' mode (scalar
+        OLD-wins), so it only seeds an absent base: that is how a branch
+        carrying work keeps the base its work sits on. ``overwrite=True``
+        writes with 'merge', which replaces it.
         Without a recorded base the already-landed checks fall back to the
         citation guard alone.
         """
@@ -7408,8 +7409,8 @@ class TaskWorkflow:
 
     async def _mirror_plan_text_fp(self, fp: str, authored_at: object) -> None:
         mirror = {'plan_text_fp': fp, 'plan_authored_at': authored_at}
-        # Best-effort: plan.json is authoritative. update_task's default is a
-        # shallow merge, so this two-key payload clobbers no sibling key.
+        # Best-effort: plan.json is authoritative. This is a 'merge' write, so
+        # this two-key payload clobbers no sibling key.
         try:
             if not await self.scheduler.update_task(self.task_id, mirror, metadata_mode='merge'):
                 logger.warning('Task %s: plan_text_fp mirror write refused', self.task_id)
@@ -20255,7 +20256,7 @@ class TaskWorkflow:
             # the fire-and-forget _spawn_dry_run_unblock below appends its
             # own later-timestamped proposal — so a fresh investigation's
             # proposal.timestamp always lands after last_blocked_at.
-            # Default metadata_mode ('merge') preserves sibling keys
+            # A 'merge' write preserves sibling keys
             # (incl. dry_run_proposals). Never raises — mirrors the
             # existing best-effort dry_run proposal-list trim in
             # dry_run_unblock.py.

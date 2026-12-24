@@ -4,8 +4,6 @@ The wire refuses ``append`` (``append_retired``) and states two axes instead:
 ``metadata_mode`` for metadata and ``text_mode='append'`` for ``details``/``prompt``
 (``shared/src/shared/task_metadata_wire.py``). The surfaces below tell an agent how
 to call it, so a stale spelling there prescribes a call the server refuses.
-In-process ``Scheduler.update_task(append=True)`` callers never reach the wire and
-are deliberately not scanned.
 """
 
 import re

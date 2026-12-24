@@ -964,7 +964,7 @@ class TestReblockGuardB11B12:
 
     async def test_b12_metadata_survives_full_cycle(self, harness: Harness):
         """[B12/C3.4] Counter continues 1→2 across blocked→pending→in-progress→blocked
-        cycle; sibling metadata keys ('files', 'memory_hints') survive (append=True)."""
+        cycle; sibling metadata keys ('files', 'memory_hints') survive the 'merge' write."""
         task_id = '42'
         esc = _make_l1_esc(
             task_id=task_id,
@@ -1001,9 +1001,11 @@ class TestReblockGuardB11B12:
             f'Counter must continue to 2; got {guard["count"]}'
         )
 
-        # Sibling metadata must survive (C3.4 append=True).
+        # Sibling metadata must survive (C3.4 'merge' write).
         meta = task_state['metadata']
-        assert 'files' in meta, "Sibling 'files' was clobbered — update_task must use append=True"
+        assert 'files' in meta, (
+            "Sibling 'files' was clobbered — the reblock guard must write with metadata_mode='merge'"
+        )
         assert meta['files'] == ['foo.py', 'bar.py']
         assert 'memory_hints' in meta, "Sibling 'memory_hints' was clobbered"
         assert meta['memory_hints'] == ['hint1', 'hint2']

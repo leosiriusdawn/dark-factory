@@ -19287,7 +19287,7 @@ class Harness:
           - Withhold iff same-sig AND prev_count >= _REBLOCK_GUARD_THRESHOLD
             (check BEFORE incrementing — so 3 same-sig flips proceed and the
             4th is withheld; this matches the "4th flip withheld" contract).
-          - Otherwise: increment/reset, persist via update_task(append=True)
+          - Otherwise: increment/reset, persist via update_task(metadata_mode='merge')
             BEFORE the flip (crash-safe: over-count never under-count — C5),
             then return True.
         """
