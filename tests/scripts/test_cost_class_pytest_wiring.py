@@ -387,6 +387,7 @@ _GATE_REFUSAL_MODULE = (
 
 
 class TestGateRefusal:
+    @pytest.mark.defect('followup:8398:cost-class-tidyups-message-probes-docs')
     @pytest.mark.parametrize('role', ['merge', 'task'])
     def test_a_gate_role_refuses_every_selected_large_or_host_item(
         self, inner: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, role: str,
@@ -398,8 +399,11 @@ class TestGateRefusal:
         result.stdout.fnmatch_lines_random([
             f'*{test_file.name}::test_large is large*cost-class-off-gate-<leg> offline-lane entry*',
             f'*{test_file.name}::test_host is host*cost-class-off-gate-<leg> offline-lane entry*',
-            f'*{test_file.name}::test_integration is host*cost-class-off-gate-<leg> offline-lane entry*',
+            f'*{test_file.name}::test_integration is host*-m integration*',
         ])
+        integration_refusals = [line for line in result.outlines if '::test_integration is host' in line]
+        assert integration_refusals, result.stdout.str()
+        assert not any('cost-class-off-gate' in line for line in integration_refusals), result.stdout.str()
         assert sorted(p.name for p in inner.path.glob('ran-*')) == ['ran-small']
 
     def test_a_gate_marker_expression_deselects_before_refusal(
