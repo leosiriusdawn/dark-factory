@@ -6,7 +6,8 @@ every case here is a hand-built body.
 from __future__ import annotations
 
 import json
-from typing import Any, cast
+from collections.abc import MutableMapping
+from typing import Any
 
 import pytest
 from shared.mcp_envelope import EnvelopeShape
@@ -53,18 +54,18 @@ def test_a_landed_write_is_no_failure(body):
 
 @pytest.mark.parametrize('wrap', [_structured, _text_only], ids=['structured', 'text-only'])
 def test_a_refusal_is_a_failure_carrying_the_reply_verbatim(wrap):
-    failure = metadata_write_failure('7', wrap(_DONE_PROVENANCE_REFUSAL))
+    payload = dict(_DONE_PROVENANCE_REFUSAL)
+    failure = metadata_write_failure('7', wrap(payload))
+    payload['error'] = 'rewritten'
 
     assert failure is not None
     assert failure.task_id == '7'
     assert failure.error_type == 'DoneProvenanceWriteAuthorityError'
-    assert failure.rejection == _DONE_PROVENANCE_REFUSAL
     assert failure.transport is None
     assert failure.envelope is None
     assert 'DoneProvenanceWriteAuthorityError' in failure.reason
-    assert failure.rejection is not None
-    with pytest.raises(TypeError):
-        cast(Any, failure.rejection)['error'] = 'rewritten'
+    assert not isinstance(failure.rejection, MutableMapping)
+    assert failure.rejection == _DONE_PROVENANCE_REFUSAL
 
 
 @pytest.mark.parametrize('payload', [
