@@ -26,8 +26,9 @@ set -euo pipefail
 # restarted LAST, in a batch of its own that starts only once every other
 # unit has completed, so if this script is ever mistakenly run blocking from
 # inside that unit, every other orchestrator still gets restarted before the
-# caller dies. Every other unit's restart runs as a background restart job, at
-# most ORCH_RESTART_CONCURRENCY at a time, on every sweep.
+# caller dies. Every restart, SELF's included, runs as a background restart
+# job, at most ORCH_RESTART_CONCURRENCY at a time, on every sweep; SELF's is
+# the one restart job of its own batch.
 #
 # Usage:
 #   restart-all-orchestrators.sh [--drain] [--only UNIT] [--lease-wait SECS]
@@ -35,8 +36,8 @@ set -euo pipefail
 # Exit codes: 0 = every selected unit verified fresh, or nothing to restart;
 # 1 = an unknown argument, a failed verify or an unreadable monotonic clock;
 # 2 = --only or --lease-wait usage error, an ORCH_RESTART_CONCURRENCY that is
-# not a positive whole number, or a --drain knob that is not a whole number of
-# seconds; 70 = the fleet_coordination CLI
+# not a whole number from 1 to 999, or a --drain knob that is not a whole
+# number of seconds; 70 = the fleet_coordination CLI
 # failed while resolving the fleet paths (nothing was written or locked);
 # 75 = another orchestrator-fleet sweep holds the sweep lock, or a live
 # pre-S24-gamma lease names a running sweep.
@@ -79,8 +80,9 @@ set -euo pipefail
 #     grace elapses, the restart proceeds anyway. Fails toward CONVERGENCE
 #     (the opposite direction from busy — a not-reporting unit must not block
 #     the fleet restart forever).
-# Without --drain, the script behaves exactly as before: an immediate,
-# uncapped restart-all with zero heartbeat reads.
+# Without --drain there is no gate and zero heartbeat reads: every unit is
+# ready at once and restarted at most ORCH_RESTART_CONCURRENCY at a time,
+# SELF last.
 #
 # TWO-STAGE DRAIN (task 5371), PER UNIT (task 7297), CONCURRENT (task 7314):
 # "busy" above only says the merge QUEUE is non-empty, which on a
@@ -131,14 +133,16 @@ set -euo pipefail
 # The EXIT trap first ends every gate and restart job still running, then
 # removes any request still carrying this sweep's pid -- never another
 # sweep's. An orchestrator also drops a request whose sweep pid is dead, so a
-# SIGKILLed sweep cannot leave a merge lane halted. A SIGKILLed sweep's gate
-# jobs keep the sweep lock (an inherited fd 9) until they notice the sweep is
-# gone and abandon, removing their own requests, at most one poll interval
-# later.
+# SIGKILLed sweep cannot leave a merge lane halted. A SIGKILLed sweep's jobs
+# keep the sweep lock (an inherited fd 9): each gate job until it notices the
+# sweep is gone and abandons, removing its own request, at most one poll
+# interval later; each restart job in flight until its verify ends, at most
+# VERIFY_TIMEOUT + VERIFY_GRACE after the stop.
 #
 # Env knobs (all optional, ${VAR:-default} style):
 #   ORCH_RESTART_CONCURRENCY              the most restart jobs in flight at
-#                                         once, on every sweep (default: 2:
+#                                         once, on every sweep, a whole number
+#                                         from 1 to 999 (default: 2:
 #                                         each restart runs crash recovery,
 #                                         warm-lane prewarm and a first
 #                                         scheduler tick, so cold starts are
@@ -176,7 +180,8 @@ set -euo pipefail
 #   ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS sweep-wide ceiling on verify-awaiting,
 #                                         counted from sweep start (default:
 #                                         derived at sweep start from the unit
-#                                         count and the lease max-age, see its
+#                                         count, ORCH_RESTART_CONCURRENCY and
+#                                         the lease max-age, see its
 #                                         assignment below)
 #   ORCH_RESTART_MONOTONIC_CLOCK          file whose first field is seconds on a
 #                                         monotonic clock; every deadline in
@@ -215,7 +220,8 @@ VERIFY_TIMEOUT="${RESTART_VERIFY_TIMEOUT:-30}"
 #      DELAYS a genuine FAILED verdict either way.
 #   3. The fleet redeploy re-fires at most once per
 #      orchestrator_restart_min_interval_secs (default 28800s = 8h), so even a
-#      ~7-unit outage's ~14m of added serial latency is <4% of one interval and
+#      ~7-unit outage's added latency, ~VERIFY_GRACE per wave (~8m in 4 waves
+#      at the default cap of 2, ~14m at a cap of 1), is <4% of one interval and
 #      only postpones an escalation that is not time-critical (a dead fleet
 #      stays dead until repaired regardless).
 # A cumulative per-run grace cap was considered and deliberately NOT added: it
@@ -332,6 +338,10 @@ JOB_DONE_FD=""
 # How often reap_next_job also probes every job for liveness, the backstop for
 # a job killed by a signal from outside, which exits without reporting.
 readonly JOB_LIVENESS_POLL_SECS=5
+# The current batch's units in flight, in ordered_units order: each from its
+# gate entry to the end of its restart job. Set by sweep_batch, shrunk by
+# restart_job_done, published to the lease by both.
+SWEEP_IN_FLIGHT=()
 # reap_next_job's return channel, never captured through `$(...)`.
 _REAPED_PID=""
 _REAPED_STATUS=0
@@ -371,10 +381,12 @@ drain_knobs_valid() {
 }
 
 restart_concurrency_valid() {
-    # A positive decimal count: no sign, fraction, whitespace or leading zero.
-    # Returns rather than exits, like drain_knobs_valid.
-    if [[ ! "$RESTART_CONCURRENCY" =~ ^[1-9][0-9]*$ ]]; then
-        echo "ERROR: ORCH_RESTART_CONCURRENCY='${RESTART_CONCURRENCY}' is not a positive whole number; refusing the sweep" >&2
+    # A decimal count from 1 to 999: no sign, fraction, whitespace or leading
+    # zero, and never past what bash arithmetic can compare (a 19-digit value
+    # wraps negative, so no restart would ever be dispatched). Returns rather
+    # than exits, like drain_knobs_valid.
+    if [[ ! "$RESTART_CONCURRENCY" =~ ^[1-9][0-9]{0,2}$ ]]; then
+        echo "ERROR: ORCH_RESTART_CONCURRENCY='${RESTART_CONCURRENCY}' is not a whole number from 1 to 999; refusing the sweep" >&2
         return 1
     fi
 }
@@ -1039,6 +1051,30 @@ reap_next_job() {
     done
 }
 
+restart_job_done() {
+    # $1 = unit, $2 = its restart job's status, 0 or RESTART_JOB_UNVERIFIED.
+    # Records an unverified restart, releases the unit's drain request (as
+    # the serial loop did, success or failure) and republishes the in-flight
+    # set without the unit.
+    local unit="$1" other
+    local -a remaining=()
+    if [[ $2 -ne 0 ]]; then
+        failures+=("$unit")
+    fi
+    if [[ $DRAIN_ENABLED -eq 1 ]]; then
+        drain_request_release "$(drain_request_path "$unit")"
+    fi
+    for other in "${SWEEP_IN_FLIGHT[@]}"; do
+        if [[ "$other" != "$unit" ]]; then
+            remaining+=("$other")
+        fi
+    done
+    SWEEP_IN_FLIGHT=(${remaining[@]+"${remaining[@]}"})
+    if [[ ${#SWEEP_IN_FLIGHT[@]} -gt 0 ]]; then
+        publish_in_flight_units "${SWEEP_IN_FLIGHT[@]}"
+    fi
+}
+
 sweep_batch() {
     # $@ = one batch's units, in ordered_units order.  The main shell owns
     # dispatch: under --drain every unit's gate starts at once as a gate job
@@ -1048,9 +1084,10 @@ sweep_batch() {
     # in an `||` context, so set -e never fires on it: a gate job's 0 is
     # ready, a restart job's 0 is verified and RESTART_JOB_UNVERIFIED a
     # recorded failure; anything else ends the sweep.
-    local -a in_flight=("$@") ready=() remaining
-    local unit other kind status restarts=0
-    publish_in_flight_units "${in_flight[@]}"
+    local -a ready=()
+    local unit kind status restarts=0
+    SWEEP_IN_FLIGHT=("$@")
+    publish_in_flight_units "${SWEEP_IN_FLIGHT[@]}"
     for unit in "$@"; do
         if [[ $DRAIN_ENABLED -eq 1 ]]; then
             gate_job "$unit" &
@@ -1068,6 +1105,12 @@ sweep_batch() {
             ready=("${ready[@]:1}")
             restarts=$(( restarts + 1 ))
         done
+        # Ready units with no job left to free a slot would block the reap
+        # forever, holding the sweep lock; end the sweep through the trap.
+        if [[ ${#JOB_UNIT[@]} -eq 0 ]]; then
+            echo "BUG: ${ready[*]} ready to restart with no job in flight (ORCH_RESTART_CONCURRENCY=${RESTART_CONCURRENCY}); ending the sweep" >&2
+            exit 1
+        fi
         reap_next_job
         status="$_REAPED_STATUS"
         unit="${JOB_UNIT[$_REAPED_PID]}"
@@ -1077,22 +1120,7 @@ sweep_batch() {
             ready+=("$unit")
         elif [[ "$kind" == "restart" && ( $status -eq 0 || $status -eq $RESTART_JOB_UNVERIFIED ) ]]; then
             restarts=$(( restarts - 1 ))
-            if [[ $status -ne 0 ]]; then
-                failures+=("$unit")
-            fi
-            if [[ $DRAIN_ENABLED -eq 1 ]]; then
-                drain_request_release "$(drain_request_path "$unit")"
-            fi
-            remaining=()
-            for other in "${in_flight[@]}"; do
-                if [[ "$other" != "$unit" ]]; then
-                    remaining+=("$other")
-                fi
-            done
-            in_flight=(${remaining[@]+"${remaining[@]}"})
-            if [[ ${#in_flight[@]} -gt 0 ]]; then
-                publish_in_flight_units "${in_flight[@]}"
-            fi
+            restart_job_done "$unit" "$status"
         else
             echo "ERROR: the ${kind} job of ${unit} exited ${status}; ending the sweep" >&2
             exit 1

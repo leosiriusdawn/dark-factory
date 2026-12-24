@@ -5885,8 +5885,8 @@ stages run concurrently, from sweep start, for every unit but dark-factory
 soon as its own gate clears and a restart slot is free. At most
 `ORCH_RESTART_CONCURRENCY` restarts (default 2; every sweep, plain or
 `--drain`) run at once, because each restart runs crash recovery, warm-lane
-prewarm and a first scheduler tick; a value that is not a positive whole
-number refuses the sweep with exit 2. dark-factory is gated and restarted
+prewarm and a first scheduler tick; a value that is not a whole number from 1
+to 999 refuses the sweep with exit 2. dark-factory is gated and restarted
 only after every other unit has completed, so its lane keeps admitting merges
 while another unit is awaited (task 7297: on 2026-10-20 dark-factory sat with
 its lane halted for 2 h 13 m while the sweep awaited reify). **Stage A**: the
