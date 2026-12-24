@@ -1640,7 +1640,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1664,7 +1664,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1687,7 +1687,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1711,7 +1711,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1733,7 +1733,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1755,7 +1755,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -5198,7 +5198,7 @@ class TestSchedulerMcpSessionDI:
 
     @pytest.mark.asyncio
     async def test_update_task_routes_through_stub(self):
-        """update_task returns True (non-error envelope) via the stub without calling mcp_call."""
+        """update_task returns None (a landed write) via the stub without calling mcp_call."""
         stub = _StubMcpSession()
         cfg = OrchestratorConfig()
         sched = Scheduler(cfg, mcp_session=stub)
@@ -5206,9 +5206,9 @@ class TestSchedulerMcpSessionDI:
         no_http = AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected'))
 
         with patch('orchestrator.scheduler.mcp_call', new=no_http):
-            ok = await sched.update_task('77', {'modules': ['foo']}, metadata_mode='merge')
+            result = await sched.update_task('77', {'modules': ['foo']}, metadata_mode='merge')
 
-        assert ok is True
+        assert result is None
         no_http.assert_not_called()
 
     @pytest.mark.asyncio
