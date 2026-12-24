@@ -198,19 +198,26 @@ file_drain_timeout_escalation() {
     # runs the restart cuts. Best-effort: always returns 0, so the restart
     # that follows is never blocked or skipped.
     local task_id="fused-memory-drain-timeout"
-    local uv_bin uv_rc=0 submit_rc=0
+    local UV_RESOLVED queue_dir uv_rc=0 queue_rc=0 submit_rc=0
     if ! source "$SCRIPT_DIR/lib/resolve_uv.sh"; then
         echo "WARNING: ${task_id} escalation not filed: cannot load $SCRIPT_DIR/lib/resolve_uv.sh" >&2
         return 0
     fi
-    uv_bin="$(require_uv_bin)" || uv_rc=$?
+    UV_RESOLVED="$(require_uv_bin)" || uv_rc=$?
     if [[ $uv_rc -ne 0 ]]; then
         echo "WARNING: ${task_id} escalation not filed: uv did not resolve (status ${uv_rc})" >&2
         return 0
     fi
-    timeout "$DRAIN_ESCALATION_SUBMIT_TIMEOUT" "$uv_bin" run --no-sync --project "$REPO_DIR/escalation" \
+    queue_dir="$(PYTHONPATH="$REPO_DIR/shared/src${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
+        'import sys; from shared.project_layout import escalation_queue_dir; print(escalation_queue_dir(sys.argv[1]))' \
+        "$REPO_DIR")" || queue_rc=$?
+    if [[ $queue_rc -ne 0 ]]; then
+        echo "WARNING: ${task_id} escalation not filed: the escalation queue dir did not resolve (status ${queue_rc})" >&2
+        return 0
+    fi
+    timeout "$DRAIN_ESCALATION_SUBMIT_TIMEOUT" "$UV_RESOLVED" run --no-sync --project "$REPO_DIR/escalation" \
         escalation submit \
-        --queue-dir "$REPO_DIR/data/escalations" \
+        --queue-dir "$queue_dir" \
         --task "$task_id" \
         --severity urgent \
         --category infra_issue \
