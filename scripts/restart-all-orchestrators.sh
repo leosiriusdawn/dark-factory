@@ -231,8 +231,8 @@ LEASE_WAIT_SECS=5
 # fire) is history: the backstop head start (task 4754) and the in-flight fleet
 # lease (task 4755) are live. The value is load-bearing for the sweep-wide
 # ceiling's derivation below: DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS counts this
-# 600s, so raising it means raising that term with it, or a sweep can outlast
-# the fleet lease max-age.
+# 600s inside its 840s gate share, so raising it means raising that term with
+# it, or a sweep can outlast the fleet lease max-age.
 # TRADE-OFF: a genuinely mid-merge legacy-gate unit gets 10m before it is
 # force-restarted. I9 keeps that crash-safe (recover_pending_merges), but a
 # long verify can lose more work.
@@ -247,21 +247,31 @@ DRAIN_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_VERIFY_MAX_WAIT_SECS:-11400}"
 # orchestrator-fleet` after argument parsing (its default lives in
 # shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS) -- this is the
 # one home of that arithmetic. A sweep that outlasts the lease only reads
-# OVERRUN; the sweep lock, not the age, keeps a second sweep out. Past the
-# ceiling a sweep can still spend, at worst:
-#   - on the unit in progress when it elapses, DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS
-#     = 1080s: one that never acknowledges spends a 120s opening stale grace,
-#     its 600s busy grace and a final 120s stale re-probe, then a restart of
-#     TimeoutStopSec 90 + VERIFY_TIMEOUT 30 + VERIFY_GRACE 120 = 240s. A
-#     verifying unit is caught sooner: within one poll + one stale re-probe,
-#     150s, before the same restart.
-#   - on each later unit, DRAIN_SWEEP_LATER_UNIT_SECS = 420s: two 30s polls to
-#     see its acknowledgement, one 120s stale re-probe and the 240s restart.
-# When the knob is unset, drain_sweep_safe_ceiling computes the ceiling at
-# sweep start for the n units this sweep restarts:
+# OVERRUN; the sweep lock, not the age, keeps a second sweep out. Two
+# per-unit costs, with a restart of TimeoutStopSec 90 + VERIFY_TIMEOUT 30 +
+# VERIFY_GRACE 120 = 240s:
+#   - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS = 1080s for a unit whose gate is
+#     running when the ceiling elapses: one that never acknowledges spends a
+#     120s opening stale grace, its 600s busy grace and a final 120s stale
+#     re-probe, 840s of gate, then its 240s restart. A verifying unit is
+#     caught sooner: within one poll + one stale re-probe, 150s.
+#   - DRAIN_SWEEP_LATER_UNIT_SECS = 420s for a unit whose gate opens after the
+#     ceiling elapsed: two 30s polls to see its acknowledgement, one 120s
+#     stale re-probe and the 240s restart.
+# Past the ceiling, with c = RESTART_CONCURRENCY and k = n - 1 for the n units
+# this sweep restarts: every non-SELF unit's gate is already running (they
+# all start at sweep start), so those gates overlap and each ends within the
+# 840s gate share; their restarts then queue in waves of at most c, ceil(k/c)
+# x 240s; SELF, whose gate opens only after every other unit, is a later unit
+# at 420s. That worst case, 840 + ceil(k/c) x 240 + 420 (or 840 + ceil(n/c) x
+# 240 with no SELF), never exceeds 1080 + ceil(k/c) x 420, because
+# ceil(k/c) >= 1 whenever k >= 1. When the knob is unset,
+# drain_sweep_safe_ceiling computes that closed form at sweep start:
 #   LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS
-#     - (n - 1) x DRAIN_SWEEP_LATER_UNIT_SECS, clamped at 0;
-# 14400 - 1080 - 7 x 420 = 10380 at 8 units. A set knob above the derived
+#     - ceil((n - 1) / c) x DRAIN_SWEEP_LATER_UNIT_SECS, clamped at 0;
+# 14400 - 1080 - 4 x 420 = 11640 at 8 units with c = 2; c = 1 gives back the
+# serial 14400 - 1080 - 7 x 420 = 10380. The lease max-age stays 14400: this
+# derivation is what keeps a sweep inside it. A set knob above the derived
 # value draws a WARNING and still governs.
 # Residual: a later unit that never acknowledges while merge-busy (pre-5371
 # code, a refused request, or an unwritable request) waits out its busy grace
@@ -813,7 +823,8 @@ drain_sweep_safe_ceiling() {
     # $1 = the number of units this sweep restarts.  Prints the sweep-wide
     # ceiling that keeps the sweep inside LEASE_MAX_AGE; derived at the
     # assignment of DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS.
-    local ceiling=$(( LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS - ($1 - 1) * DRAIN_SWEEP_LATER_UNIT_SECS ))
+    local later_waves=$(( ($1 - 1 + RESTART_CONCURRENCY - 1) / RESTART_CONCURRENCY ))
+    local ceiling=$(( LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS - later_waves * DRAIN_SWEEP_LATER_UNIT_SECS ))
     printf '%s\n' "$(( ceiling > 0 ? ceiling : 0 ))"
 }
 
@@ -1176,9 +1187,9 @@ if [[ $DRAIN_ENABLED -eq 1 ]]; then
     drain_sweep_safe_ceiling_secs="$(drain_sweep_safe_ceiling "${#ordered_units[@]}")"
     if [[ -z "$DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS" ]]; then
         DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS="$drain_sweep_safe_ceiling_secs"
-        echo "sweep-wide drain verify-wait ceiling: ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s, derived for ${#ordered_units[@]} unit(s) under the ${LEASE_MAX_AGE}s orchestrator-fleet lease"
+        echo "sweep-wide drain verify-wait ceiling: ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s, derived for ${#ordered_units[@]} unit(s) restarted at most ${RESTART_CONCURRENCY} at a time under the ${LEASE_MAX_AGE}s orchestrator-fleet lease"
     elif [[ $DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS -gt $drain_sweep_safe_ceiling_secs ]]; then
-        echo "WARNING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS=${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS} exceeds the ${drain_sweep_safe_ceiling_secs}s derived for ${#ordered_units[@]} unit(s) under the ${LEASE_MAX_AGE}s orchestrator-fleet lease; this sweep can outlast the lease" >&2
+        echo "WARNING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS=${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS} exceeds the ${drain_sweep_safe_ceiling_secs}s derived for ${#ordered_units[@]} unit(s) restarted at most ${RESTART_CONCURRENCY} at a time under the ${LEASE_MAX_AGE}s orchestrator-fleet lease; this sweep can outlast the lease" >&2
     fi
 fi
 
