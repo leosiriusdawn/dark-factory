@@ -5835,9 +5835,9 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
     """Scenario 4 (I3) -- drain-defer: a unit R with a fresh
     merge_idle:false heartbeat is withheld from restart while its force-fire
     grace is in effect, mirroring scripts/tests/test_restart_all_orchestrators.py::
-    test_defer_withholds_restart_while_busy. R is ordered AFTER a plain idle
-    unit, so the idle unit's restart being recorded while R defers shows
-    other units proceed.
+    test_defer_withholds_restart_while_busy. Beside it a plain idle unit is
+    gated concurrently (task 7314), so the idle unit's restart being recorded
+    while R defers shows other units proceed.
 
     The run is stopped on the gate's own poll ledger, not by a wall-clock
     kill. Once R has polled busy twice -- the opening read that produced the
@@ -5866,7 +5866,8 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
 
     def r_polled_busy_enough() -> bool:
         polls_so_far = read_drain_poll_trace(trace_path, complete_only=True)
-        return polls_so_far.count(("busy", unit_r)) >= busy_polls_needed
+        idle_restarted = ["--user", "restart", unit_idle] in _boundary_load_state(state_path)["calls"]
+        return idle_restarted and polls_so_far.count(("busy", unit_r)) >= busy_polls_needed
 
     try:
         outcome = _boundary_run_drain_script_until(
@@ -5896,16 +5897,16 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
         f"{busy_polls_needed} times, i.e. it stopped deferring (force-fired or "
         f"restarted {unit_r}) instead of still polling; {context}"
     )
-    assert polls[:1] == [("idle", unit_idle)], (
-        f"the gate's first poll must read {unit_idle} idle: it is ordered "
-        f"first and passes the gate transparently, before {unit_r}'s; {context}"
+    assert polls.count(("idle", unit_idle)) == 1, (
+        f"{unit_idle}'s gate must poll once and pass transparently; {context}"
     )
-    assert len(polls[1:]) >= busy_polls_needed, (
-        f"expected at least {busy_polls_needed} polls of {unit_r} after "
-        f"{unit_idle}'s; a short ledger means the run was stopped early; {context}"
+    r_polls = [poll for poll in polls if poll != ("idle", unit_idle)]
+    assert len(r_polls) >= busy_polls_needed, (
+        f"expected at least {busy_polls_needed} polls of {unit_r}; a short "
+        f"ledger means the run was stopped early; {context}"
     )
-    assert all(poll == ("busy", unit_r) for poll in polls[1:]), (
-        f"every poll after {unit_idle}'s must read {unit_r} busy; a different "
+    assert all(poll == ("busy", unit_r) for poll in r_polls), (
+        f"every poll but {unit_idle}'s must read {unit_r} busy; a different "
         f"record means drain_check_verdict wrote the wrong thing; {context}"
     )
     assert f"deferring restart of {unit_r}: mid-merge" in stdout, context
@@ -5915,7 +5916,7 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
         f"{unit_r}'s restart must NOT have been recorded; got calls={state['calls']!r}"
     )
     assert ["--user", "restart", unit_idle] in state["calls"], (
-        f"the idle unit ordered before {unit_r} must already be restarted "
+        f"the idle unit gated beside {unit_r} must already be restarted "
         f"while {unit_r} defers; got calls={state['calls']!r}"
     )
 
