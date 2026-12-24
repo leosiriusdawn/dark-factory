@@ -373,6 +373,28 @@ class TestTheQueueAppliesAScanThroughTheBook:
         assert {rid: queue_scene.state.alone_reason(rid) for rid in ('S', 'B1', 'B3')} == dict.fromkeys(
             ('S', 'B1', 'B3'),
         )
+        assert [row['uncounted_releases'] for row in queue_scene.scan_applied_rows()] == [['B1', 'B3', 'S']] * 2
+        assert [
+            (row['request_id'], row['release_count']) for row in queue_scene.rows(EventType.merge_main_red_release)
+        ] == [('S', 1), ('B1', 1), ('B3', 1), ('S', 2), ('B1', 2), ('B3', 2)]
+
+    async def test_past_the_release_cap_the_counted_rule_sends_the_released_alone(
+        self, queue_scene: QueueScene,
+    ) -> None:
+        for observation_id in ('obs-1', 'obs-2', 'obs-3'):
+            await queue_scene.scanned(observation_id)
+        assert queue_scene.scan_applied_rows()[-1]['uncounted_releases'] == []
+        assert {rid: queue_scene.state.alone_reason(rid) for rid in ('S', 'B1', 'B3')} == dict.fromkeys(
+            ('S', 'B1', 'B3'),
+        )
+
+        await queue_scene.scanned('obs-4')
+
+        twice = Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
+        assert {rid: queue_scene.state.alone_reason(rid) for rid in ('S', 'B1', 'B3')} == dict.fromkeys(
+            ('S', 'B1', 'B3'), twice,
+        )
+        assert len(queue_scene.rows(EventType.merge_main_red_release)) == 6
 
     @pytest.mark.parametrize('queue_scene', ['off', 'log'], indirect=True)
     async def test_every_other_mode_spawns_the_probe_and_arms_nothing(self, queue_scene: QueueScene) -> None:
