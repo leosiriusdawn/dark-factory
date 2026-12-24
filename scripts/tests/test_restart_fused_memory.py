@@ -1065,19 +1065,60 @@ def _journal_polled(tmp_path):
         return False
 
 
-@pytest.mark.parametrize(("sig", "rc"), [(signal.SIGTERM, 143), (signal.SIGINT, 130)], ids=["TERM", "INT"])
-def test_a_signalled_drain_wait_releases_its_entry_and_the_lock(tmp_path, sig, rc):
-    env = _script_env(
-        tmp_path, env={"DRAIN_TIMEOUT": "600", "DRAIN_POLL_INTERVAL": "0.2"},
-    )
+# ---------------------------------------------------------------------------
+# (m) a drain is never abandoned (row 26b): once SIGUSR1 is sent, every exit
+# before the restart step still restarts fused-memory with --no-block, with
+# its status unchanged; a run refused before the signal restarts nothing.
+# ---------------------------------------------------------------------------
+
+_ABANDONED_DRAIN_ENV = {"DRAIN_TIMEOUT": "600", "DRAIN_POLL_INTERVAL": "0.2"}
+
+
+def _abandon_by_signal(tmp_path, sig):
+    env = _script_env(tmp_path, env=_ABANDONED_DRAIN_ENV)
     with _in_background(["bash", str(SCRIPT), "--drain"], env) as (proc, pgid):
         _await(lambda: _journal_polled(tmp_path), "polled the journal", proc=proc)
         assert _fm_held(tmp_path)
         os.killpg(pgid, sig)
         stdout, stderr = proc.communicate(timeout=30)
-    assert proc.returncode == rc, f"stdout={stdout!r} stderr={stderr!r}"
+    return proc.returncode, stdout, stderr
+
+
+def _abandon_by_error(tmp_path):
+    result = _run_script(
+        tmp_path, "--drain", env={**_ABANDONED_DRAIN_ENV, "DRAIN_POLL_INTERVAL": "not-a-number"},
+    )
+    return result.returncode, result.stdout, result.stderr
+
+
+@pytest.mark.parametrize(
+    ("abandon", "rc"),
+    [
+        (lambda tmp_path: _abandon_by_signal(tmp_path, signal.SIGTERM), 143),
+        (lambda tmp_path: _abandon_by_signal(tmp_path, signal.SIGINT), 130),
+        (_abandon_by_error, 1),
+    ],
+    ids=["TERM", "INT", "set-e-error"],
+)
+def test_drain_is_never_abandoned_after_the_signal(tmp_path, abandon, rc):
+    returncode, stdout, stderr = abandon(tmp_path)
+    state = _state(tmp_path)
+    context = f"stdout={stdout!r} stderr={stderr!r} state={state!r}"
+    assert returncode == rc, context
+    assert state["systemctl_calls"].count(["restart", "--no-block", UNIT]) == 1, context
+    assert ["restart", UNIT] not in state["systemctl_calls"], context
+    (abandoned,) = [line for line in stderr.splitlines() if "drain abandoned" in line]
+    assert re.search(rf"\b{rc}\b", abandoned), context
     assert not _lease_path(tmp_path).exists(), _lease_path(tmp_path).read_text()
     assert not _fm_held(tmp_path)
+
+
+def test_a_drain_refused_before_the_signal_restarts_nothing(tmp_path):
+    with hold_sweep_lock(Tier.FUSED_MEMORY, _lease_env(tmp_path)):
+        result = _run_script(tmp_path, "--drain", "--lease-wait", "0", journalctl_marker=DRAIN_MARKER)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 75, context
+    assert _state(tmp_path)["systemctl_calls"] == [], context
 
 
 _REAL_SHARED_PACKAGE = SCRIPT.parent.parent / "shared" / "src" / "shared"
