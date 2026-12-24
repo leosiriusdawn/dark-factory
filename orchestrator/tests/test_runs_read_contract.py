@@ -36,6 +36,7 @@ import shared.runs_read
 from shared.chain_telemetry import ChainTelemetry
 from shared.cost_store import CostStore
 from shared.merge_outcomes import OutcomeKind
+from shared.pin_vocab import OverrideSource, PinActor, PinTransitionKind
 from shared.run_events import EventType
 from shared.runs_read.events import (
     EventRow,
@@ -45,6 +46,7 @@ from shared.runs_read.events import (
     events_of_types,
     first_event_at,
     latest_event_per_task,
+    newest_event_rows_per_task,
     newest_events_per_type,
     tasks_with_event,
 )
@@ -77,6 +79,16 @@ from shared.runs_read.merge_lane import (
     merge_verify_activity_in_window,
     train_lifecycle_events,
     train_throughput_counts,
+)
+from shared.runs_read.pin_history import (
+    PinBlockedRow,
+    PinCheckpointRow,
+    PinDispatchCohortRow,
+    PinTransitionRow,
+    latest_pin_blocked_by_task,
+    pin_coverage_checkpoint,
+    pin_dispatch_cohorts_in_window,
+    pin_transitions_in_window,
 )
 from shared.runs_read.quality import (
     AttemptCost,
@@ -114,6 +126,7 @@ from shared.runs_read.task_results import (
     review_cycle_totals,
     task_results_in_window,
 )
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.event_store import EventStore
 from orchestrator.flake_ledger import (
@@ -137,6 +150,7 @@ from orchestrator.merge_verify_facts import (
     RunnerReason,
 )
 from orchestrator.pause_policy import PauseClass
+from orchestrator.pin_journal import PinJournalProjector
 from orchestrator.run_reports import TaskReport
 from orchestrator.run_store import RunStore
 from orchestrator.workflow_types import WorkflowOutcome
@@ -148,6 +162,10 @@ _RUN_ID = "run-c"
 _PROJECT = "project-c"
 _TASK = "4242"
 _LONG_AGO = datetime(2000, 1, 1, tzinfo=UTC)
+_FAR_AHEAD = datetime(2100, 1, 1, tzinfo=UTC)
+_PIN_ROOT = "/project-c"
+_PIN_SYNCED_AT = datetime(2026, 6, 2, 12, tzinfo=UTC)
+_PIN_DISPATCHED_AT = datetime(2026, 6, 2, 11, tzinfo=UTC)
 _EMITTED = (EventType.task_started, EventType.task_completed)
 _PAUSE_REASON = "halted by contract"
 _DONE_SHA = "d" * 40
@@ -403,7 +421,63 @@ def _check_model_id_first_uses(rows: list[ModelIdFirstUse]) -> None:
     assert [(r.alias, r.model_id) for r in rows] == [("opus", _RETURNED_MODEL_ID)]
 
 
+def _check_pin_transitions(rows: list[PinTransitionRow]) -> None:
+    assert [(r.task_id, r.transition.kind) for r in rows] == [
+        ("P1", PinTransitionKind.PINNED), ("P2", PinTransitionKind.PINNED),
+        ("P1", PinTransitionKind.REORDERED), ("P2", PinTransitionKind.REORDERED),
+        ("P2", PinTransitionKind.UNPINNED), ("P1", PinTransitionKind.TERMINAL_GC),
+    ]
+    assert [r.seq for r in rows] == [1, 2, 3, 4, 5, 6]
+    assert all(r.mutation_id and r.source is OverrideSource.OPERATOR for r in rows)
+    assert rows[-1].transition.terminal_status == "done"
+    assert rows[0].transition.actor is PinActor.FUSED_MEMORY
+
+
+def _check_pin_cohorts(rows: list[PinDispatchCohortRow]) -> None:
+    (row,) = rows
+    assert (row.cohort.task_id, row.cohort.source, row.cohort.pin_order) == ("P1", OverrideSource.OPERATOR, 2)
+    assert row.cohort.dispatched_at == _PIN_DISPATCHED_AT
+
+
+def _check_pin_blocked(latest: Mapping[str, PinBlockedRow]) -> None:
+    assert list(latest) == ["P3"]
+    assert (latest["P3"].pin_order, latest["P3"].head) == (1, True)
+    assert [b.owner for b in latest["P3"].blockers] == ["P9"]
+
+
+def _check_pin_checkpoint(row: PinCheckpointRow | None) -> None:
+    assert row is not None
+    assert (row.checkpoint.synced_seq, row.checkpoint.members) == (6, ())
+    assert row.checkpoint.effective_at == _PIN_SYNCED_AT
+
+
+def _check_newest_pin_blocked(rows: list[EventRow]) -> None:
+    assert [(r.event_type, r.task_id) for r in rows] == [(EventType.pin_blocked, "P3")]
+
+
 _ROWS: dict[str, _Row[Any]] = {
+    "shared.runs_read.pin_history.pin_transitions_in_window": _Row(
+        build=lambda: pin_transitions_in_window(since=_LONG_AGO, until=_FAR_AHEAD, limit=50),
+        check_real=_check_pin_transitions,
+    ),
+    "shared.runs_read.pin_history.pin_dispatch_cohorts_in_window": _Row(
+        build=lambda: pin_dispatch_cohorts_in_window(since=_LONG_AGO, until=_FAR_AHEAD, limit=50),
+        check_real=_check_pin_cohorts,
+    ),
+    "shared.runs_read.pin_history.latest_pin_blocked_by_task": _Row(
+        build=lambda: latest_pin_blocked_by_task(["P3"], since=_LONG_AGO, limit=10),
+        check_real=_check_pin_blocked,
+    ),
+    "shared.runs_read.pin_history.pin_coverage_checkpoint": _Row(
+        build=lambda: pin_coverage_checkpoint(as_of=_FAR_AHEAD),
+        check_real=_check_pin_checkpoint,
+    ),
+    "shared.runs_read.events.newest_event_rows_per_task": _Row(
+        build=lambda: newest_event_rows_per_task(
+            EventType.pin_blocked, task_ids=["P3"], since=_LONG_AGO, limit=5,
+        ),
+        check_real=_check_newest_pin_blocked,
+    ),
     "shared.runs_read.events.events_of_types": _Row(
         build=lambda: events_of_types(_EMITTED),
         check_real=_check_events,
@@ -587,6 +661,27 @@ def _exported_query_constructors() -> set[str]:
     return found
 
 
+def _write_pin_events(db: Path, events: EventStore) -> None:
+    """Pin events as production writes them: a real OverrideStore, one projector tick, the pin phase."""
+    overrides = OverrideStore(db.parent / "scheduler_overrides.db")
+    for task_id in ("P1", "P2"):
+        overrides.set_override(_PIN_ROOT, task_id, pinned=True, actor=PinActor.FUSED_MEMORY)
+    overrides.reorder_pin_queue(_PIN_ROOT, ["P2", "P1"])
+    overrides.clear_override(_PIN_ROOT, "P2")
+    overrides.settle_dispatch(_PIN_ROOT, "P1", dispatched_at=_PIN_DISPATCHED_AT)
+    overrides.clear_terminal(_PIN_ROOT, {"P1": "done"})
+    asyncio.run(
+        PinJournalProjector(lambda: _PIN_SYNCED_AT).tick(overrides.journal, events, _PIN_ROOT, None),
+    )
+    assert events.emit(
+        EventType.pin_blocked, task_id="P3",
+        data={
+            "task_id": "P3", "pin_order": 1, "head": True,
+            "blockers": [{"module": "m/src", "owner": "P9", "kind": "held"}],
+        },
+    ) is not None
+
+
 def _write_through_the_real_producers(db: Path) -> Path:
     now = datetime.now(UTC).isoformat()
 
@@ -660,6 +755,8 @@ def _write_through_the_real_producers(db: Path) -> Path:
             "unchanged": 0, "error": None,
         },
     ) is not None
+
+    _write_pin_events(db, events)
 
     runs = RunStore(db)
     runs.start_run(_RUN_ID, _PROJECT, now, code_sha=_CODE_SHA)
