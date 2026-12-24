@@ -36,6 +36,7 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.billing_mode import BillingMode, bills_api_key
+from shared.fleet_coordination import FM_ON_MERGE_MIN_INTERVAL_SECS, WATCH_CLOSURE, Tier
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
@@ -5738,16 +5739,34 @@ class OrchestratorConfig(BaseSettings):
     # reap the provably-empty ones, then prune stale git admin entries.
     worktree_orphan_reaper_enabled: bool = Field(default=True)
 
-    # Post-merge staleness hook — restarts fused-memory.service exactly once
-    # (debounced) after a merge whose landed diff touches fused-memory/src/.
-    # Prefers the orchestrator's idle quiet-window (no dispatched agents), but
-    # additionally force-fires after a bounded owed-age window under chronic
-    # saturation — see fused_memory_restart_force_fire_after_secs below.
-    # See orchestrator/src/orchestrator/service_restart.py for policy details.
-    fused_memory_restart_on_merge_enabled: bool = Field(default=True)
+    # Post-merge staleness hook — drain-restarts fused-memory.service
+    # (debounced) after a merge whose landed diff touches fused-memory's
+    # import closure, shared/src/shared/fleet_coordination.py::WATCH_CLOSURE
+    # [Tier.FUSED_MEMORY]. At most one restart per
+    # fused_memory_restart_min_interval_secs, persisted to FM_ON_MERGE_CLOCK.
+    # The restart runs `restart-fused-memory.sh --drain` in its own transient
+    # unit (Harness._build_service_restart_coordinator). Prefers the
+    # orchestrator's idle quiet-window, but force-fires after a bounded
+    # owed-age window under chronic saturation — see
+    # fused_memory_restart_force_fire_after_secs below. Off by default: only
+    # dark-factory's merges change fused-memory, so only its yaml enables it
+    # (S24 decision 16). See orchestrator/src/orchestrator/service_restart.py
+    # for policy details.
+    fused_memory_restart_on_merge_enabled: bool = Field(default=False)
     fused_memory_restart_debounce_secs: float = Field(default=120.0)
     fused_memory_restart_watch_prefixes: list[str] = Field(
-        default_factory=lambda: ['fused-memory/src/']
+        default_factory=lambda: list(WATCH_CLOSURE[Tier.FUSED_MEMORY])
+    )
+    # Restart-only (not in RELOADABLE_FIELDS), like
+    # orchestrator_restart_min_interval_secs: the coordinator captures it at
+    # construction.
+    fused_memory_restart_min_interval_secs: float = Field(
+        default=float(FM_ON_MERGE_MIN_INTERVAL_SECS),
+        description=(
+            'Minimum wall-clock seconds between fused-memory on-merge '
+            'restarts, persisted to FM_ON_MERGE_CLOCK so it survives an '
+            'orchestrator restart; force-fire never bypasses it. 0 disables.'
+        ),
     )
     fused_memory_restart_script: str = Field(
         default='scripts/restart-fused-memory.sh'
@@ -5757,9 +5776,9 @@ class OrchestratorConfig(BaseSettings):
     # indefinitely (esc-2814-1). Once a restart has been owed this long,
     # maybe_restart bypasses agents_idle and the debounce; the
     # stale-service-restart service evaluates it whatever the dispatch loop
-    # is doing (task 5344). 0 disables. No
-    # min_interval cap throttles it. Restart-only (not in RELOADABLE_FIELDS),
-    # like orchestrator_restart_force_fire_after_secs.
+    # is doing (task 5344). 0 disables. Force-fire never bypasses
+    # fused_memory_restart_min_interval_secs. Restart-only (not in
+    # RELOADABLE_FIELDS), like orchestrator_restart_force_fire_after_secs.
     fused_memory_restart_force_fire_after_secs: float = Field(
         default=900.0,
         description=(
@@ -5785,8 +5804,10 @@ class OrchestratorConfig(BaseSettings):
     )
 
     # Post-merge staleness hook — restarts orchestrator-dark-factory.service
-    # after a merge whose landed diff touches orchestrator/src/. Unlike the
-    # fused-memory/dashboard restarts (plain subprocess spawn), this restart
+    # after a merge whose landed diff touches the orchestrator's import
+    # closure, shared/src/shared/fleet_coordination.py::WATCH_CLOSURE
+    # [Tier.ORCHESTRATOR_FLEET], the watched set the watchdog's staleness pass
+    # also reads. Unlike the dashboard restart (plain subprocess spawn), this restart
     # MUST cgroup-escape via `systemd-run --user` (see
     # service_restart.schedule_detached_systemd_restart): under
     # orchestrator-dark-factory.service's KillMode=control-group, a
@@ -5810,7 +5831,7 @@ class OrchestratorConfig(BaseSettings):
     orchestrator_restart_on_merge_enabled: bool = Field(default=False)
     orchestrator_restart_debounce_secs: float = Field(default=300.0)
     orchestrator_restart_watch_prefixes: list[str] = Field(
-        default_factory=lambda: ['orchestrator/src/']
+        default_factory=lambda: list(WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET])
     )
     orchestrator_restart_script: str = Field(
         default='scripts/restart-orchestrator.sh'

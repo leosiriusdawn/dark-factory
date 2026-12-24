@@ -86,6 +86,7 @@ from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
     HEARTBEAT_DIR,
+    WATCH_CLOSURE,
     LeaseReading,
     Tier,
     classify,
@@ -194,19 +195,8 @@ FUSED_MEMORY_ALIVE_URL = f"http://127.0.0.1:{FUSED_MEMORY_PORT}/alive"
 FUSED_MEMORY_ALIVE_TIMEOUT_SECS = 15
 
 # Working directory shared by every orchestrator-*.service unit; the repo the
-# staleness pass diffs against.
+# staleness passes diff against, each over its tier's WATCH_CLOSURE row.
 REPO_DIR = "/home/leo/src/dark-factory"
-
-# Paths whose newest commit defines "fresh" for the staleness pass (mirrors
-# orchestrator/config.yaml's orchestrator_restart_watch_prefixes — see
-# plans/orchestrator-fleet-staleness-prd.md §Resolved 1/4).
-WATCHED_PATHS = [
-    "orchestrator/src/",
-    "escalation/src/",
-    "orchestrator/pyproject.toml",
-    "orchestrator/uv.lock",
-    "escalation/pyproject.toml",
-]
 
 # Fleet-wide head start for the polite event-driven restart coordinator
 # (PRD: orchestrator-fleet-staleness) before the backstop staleness pass acts
@@ -239,10 +229,6 @@ try:
     ORCH_RESTART_MIN_INTERVAL_SECS = int(os.environ["ORCH_RESTART_MIN_INTERVAL_SECS"])
 except (KeyError, ValueError):
     ORCH_RESTART_MIN_INTERVAL_SECS = 259200
-
-# Watched trees whose .py removal arms a ModuleNotFoundError in every running
-# orchestrator; shared/src/ is added because the fleet imports shared.
-MODULE_REMOVAL_WATCHED_PATHS = [*WATCHED_PATHS, "shared/src/"]
 
 # Bounds how long a removal of one of those modules may wait, after it first
 # lands on main, before the staleness backstop redeploys the fleet ahead of
@@ -307,18 +293,10 @@ except (KeyError, ValueError):
 # (staleness_pass below): a merged fm change otherwise sits undeployed until a
 # human/PRD files a deploy task (survey finding A2). fused_memory_staleness_pass()
 # is a single-unit mirror of staleness_pass() over FUSED_MEMORY_UNIT; the
-# constants below are fm siblings of WATCHED_PATHS / FLEET_DEPLOY_CLOCK_PATH /
+# constants below are fm siblings of FLEET_DEPLOY_CLOCK_PATH /
 # ORCH_RESTART_MIN_INTERVAL_SECS, kept deliberately independent so fm's redeploy
-# cadence never couples to the orchestrator fleet's.
-
-# Paths whose newest commit defines "fresh" for the fm staleness pass: the src/
-# of fused-memory and of every workspace member the fm process loads, directly
-# or through another member (shared.*; escalation.queue and escalation.server;
-# orchestrator.* via fused_memory/reconciliation/sandbox_guard.py and
-# escalation.server's lazy imports). A change to any of them can alter fm's
-# behaviour. Derived and enforced by
-# tests/scripts/test_fm_watched_paths_import_closure.py.
-FM_WATCHED_PATHS = ["fused-memory/src/", "shared/src/", "escalation/src/", "orchestrator/src/"]
+# cadence never couples to the orchestrator fleet's. Its watched set is
+# WATCH_CLOSURE[Tier.FUSED_MEMORY].
 
 # fused-memory's OWN deploy-clock file — a DIFFERENT file than the orchestrator
 # fleet clock (FLEET_DEPLOY_CLOCK_PATH), so an orchestrator fleet redeploy never
@@ -1080,12 +1058,11 @@ def _unit_active_enter_epoch(unit: str) -> int | None:
         return None
 
 
-def _newest_watched_commit_epoch(paths: list[str] | None = None) -> int | None:
-    """Return the newest committer epoch touching *paths* on HEAD, or None.
+def _newest_watched_commit_epoch() -> int | None:
+    """Return the newest committer epoch touching the orchestrator closure on HEAD, or None.
 
-    Runs ``git -C REPO_DIR log -1 --format=%ct HEAD -- <paths>``. *paths*
-    defaults to WATCHED_PATHS, read at call time; _module_removal_staleness_mode
-    passes MODULE_REMOVAL_WATCHED_PATHS.
+    Runs ``git -C REPO_DIR log -1 --format=%ct HEAD -- <paths>`` over
+    WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], which both staleness modes read.
     Committer time approximates landing time (the merge queue rebases
     immediately before merging; direct-to-main commits are committed at
     landing) — file mtimes are rejected as a source since they drift under
@@ -1109,7 +1086,7 @@ def _newest_watched_commit_epoch(paths: list[str] | None = None) -> int | None:
                 "--format=%ct",
                 "HEAD",
                 "--",
-                *(WATCHED_PATHS if paths is None else paths),
+                *WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
             ],
             capture_output=True,
             text=True,
@@ -1133,10 +1110,10 @@ def _newest_watched_commit_epoch(paths: list[str] | None = None) -> int | None:
 
 
 def _newest_fm_watched_commit_epoch() -> int | None:
-    """Return the newest committer epoch touching FM_WATCHED_PATHS on HEAD, or None.
+    """Return the newest committer epoch touching the fused-memory closure on HEAD, or None.
 
     fm sibling of _newest_watched_commit_epoch, identical body but diffing
-    FM_WATCHED_PATHS instead of WATCHED_PATHS.
+    WATCH_CLOSURE[Tier.FUSED_MEMORY] instead of the orchestrator tier's row.
     fused_memory_staleness_pass() (task 2714) compares this against
     fused-memory.service's ActiveEnterTimestamp to detect a merged-but-
     undeployed fm change.
@@ -1158,7 +1135,7 @@ def _newest_fm_watched_commit_epoch() -> int | None:
                 "--format=%ct",
                 "HEAD",
                 "--",
-                *FM_WATCHED_PATHS,
+                *WATCH_CLOSURE[Tier.FUSED_MEMORY],
             ],
             capture_output=True,
             text=True,
@@ -1325,7 +1302,7 @@ def _due_module_removals() -> tuple[str, ...]:
     if oldest_start is None:
         return ()
     removals = removals_since(
-        REPO_DIR, oldest_start, MODULE_REMOVAL_WATCHED_PATHS, _bucketed_logger
+        REPO_DIR, oldest_start, WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], _bucketed_logger
     )
     if removals is None or time.time() - removals.first_landed < MODULE_REMOVAL_GRACE_SECS:
         return ()
@@ -2302,13 +2279,13 @@ def _routine_staleness_mode() -> _StalenessMode:
 def _module_removal_staleness_mode(removed: tuple[str, ...]) -> _StalenessMode:
     """The mode for a tick a clock gate holds but a due module removal waives (task 7198).
 
-    Units are measured against MODULE_REMOVAL_WATCHED_PATHS, the commit grace
-    is waived, and a cap found held just before delegating is crossed only
+    Units are measured against WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], as in
+    the routine mode, the commit grace is waived, and a cap found held just before delegating is crossed only
     while a fresh probe still finds the removal due: a sweep that restarted
     the units mid-pass has already covered it.
     """
     return _StalenessMode(
-        newest_commit_epoch=lambda: _newest_watched_commit_epoch(MODULE_REMOVAL_WATCHED_PATHS),
+        newest_commit_epoch=_newest_watched_commit_epoch,
         honours_commit_grace=False,
         waives_held_cap=lambda: bool(_due_module_removals()),
         delegation_line=(
@@ -2344,7 +2321,8 @@ def staleness_pass() -> None:
 
     Fleet-wide backstop for the event-driven restart-all coordinator
     (plans/orchestrator-fleet-staleness-prd.md): a unit is stale when its
-    realtime start epoch predates the newest commit touching WATCHED_PATHS.
+    realtime start epoch predates the newest commit touching
+    WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET].
     Stateless — staleness is recomputed from live systemd + git state on
     every call, so a successful restart (from this pass, the coordinator, a
     deploy capstone, or manual operator action) makes the unit read fresh on

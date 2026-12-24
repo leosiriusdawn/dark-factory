@@ -60,6 +60,7 @@ from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
+    FM_ON_MERGE_CLOCK,
     HEARTBEAT_DIR,
     Tier,
     lease_max_age_secs,
@@ -537,6 +538,10 @@ except ImportError:
     HAS_STEWARD = False
 
 logger = logging.getLogger(__name__)
+
+# RestartPlan's own --on-active floor. The fused-memory on-merge restart does
+# not stop this process, so it needs no longer settle window.
+FM_ON_MERGE_RESTART_ON_ACTIVE_SECS = 5
 
 # Bounded claimant lease reconciles that outlived their bound, kept referenced until they unwind.
 _UNDRAINED_CLAIMANT_RECONCILES: set[asyncio.Task] = set()
@@ -13861,22 +13866,43 @@ class Harness:
             )
             return False
 
-    def _build_service_restart_coordinator(self) -> StaleServiceRestartCoordinator:
-        """Construct a StaleServiceRestartCoordinator from the current config.
+    def _build_service_restart_coordinator(
+        self,
+        *,
+        systemd_run: Callable[..., Awaitable[Any]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> StaleServiceRestartCoordinator:
+        """Construct the fused-memory on-merge restart coordinator from the current config.
 
         Called once from _start_merge_worker (where git_ops, event_store, and
         config are all live); the stale-service-restart service polls it.
 
-        require_idle stays at its True default: a fused-memory ``--drain``
-        restart disrupts in-flight reconciliation, so a quiet window with no
-        live agents is preferred.  ``force_fire_after_secs`` is the
-        anti-starvation backstop (task 2817): under chronic fleet saturation
-        there may be no such window, so once owed past the bound the restart
-        fires anyway (bypassing agents_idle + the debounce).  No min_interval
-        cap (state_path=None) throttles it.  ``lease_tier`` defers it while a
-        fused-memory restart holds that tier's sweep lock (the staleness
-        redeploy or a hand-run restart-fused-memory.sh).  See
+        It arms on any landed merge into fused-memory's import closure
+        (``config.fused_memory_restart_watch_prefixes``, which defaults to
+        ``WATCH_CLOSURE[Tier.FUSED_MEMORY]``) and fires at most once per
+        ``config.fused_memory_restart_min_interval_secs``, on its own persisted
+        clock ``resolve(FM_ON_MERGE_CLOCK)``, stamped on each fire and read
+        fail-open. Force-fire never bypasses that interval.
+
+        The fire runs ``restart-fused-memory.sh --drain`` as a cgroup-escaping
+        ``fm-on-merge-restart-<n>.service`` transient unit, so an orchestrator
+        stop mid-drain cannot kill the script after it has drained
+        fused-memory and strand it. A non-zero exit files a born-at-L2
+        escalation about ``Sentinel.FUSED_MEMORY_ON_MERGE_RESTART``.
+
+        require_idle stays at its True default: a drain restart disrupts
+        in-flight reconciliation, so a quiet window with no live agents is
+        preferred. ``force_fire_after_secs`` is the anti-starvation backstop
+        (task 2817): under chronic fleet saturation there may be no such
+        window, so once owed past the bound the restart fires anyway
+        (bypassing agents_idle + the debounce). ``lease_tier`` defers it while
+        a fused-memory restart holds that tier's sweep lock (the staleness
+        redeploy or a hand-run restart-fused-memory.sh). See
         ``StaleServiceRestartCoordinator.maybe_restart``.
+
+        ``systemd_run``, ``clock`` and ``wall_clock`` are test seams;
+        production passes none of them.
         """
         return StaleServiceRestartCoordinator(
             git_ops=self.git_ops,
@@ -13888,7 +13914,83 @@ class Harness:
             project_root=self.config.project_root,
             force_fire_after_secs=self.config.fused_memory_restart_force_fire_after_secs,
             lease_tier=Tier.FUSED_MEMORY,
+            min_interval_secs=self.config.fused_memory_restart_min_interval_secs,
+            state_path=resolve(FM_ON_MERGE_CLOCK),
+            stamp_clock_on_fire=True,
+            clock=clock,
+            wall_clock=wall_clock,
+            restart_executor=self._transient_unit_restart_executor(
+                unit_stem='fm-on-merge-restart-',
+                script=self.config.fused_memory_restart_script,
+                script_args=['--drain'],
+                on_active_secs=lambda: FM_ON_MERGE_RESTART_ON_ACTIVE_SECS,
+                failure_sentinel=Sentinel.FUSED_MEMORY_ON_MERGE_RESTART,
+                failure_summary='fused-memory on-merge restart fire-time failure',
+                systemd_run=systemd_run,
+            ),
         )
+
+    def _transient_unit_restart_executor(
+        self,
+        *,
+        unit_stem: str,
+        script: str,
+        script_args: list[str],
+        on_active_secs: Callable[[], int],
+        failure_sentinel: Sentinel,
+        failure_summary: str,
+        systemd_run: Callable[..., Awaitable[Any]] | None = None,
+    ) -> Callable[[], Awaitable[None]]:
+        """A restart executor that registers ``<unit_stem><n>.service`` via systemd-run.
+
+        The transient unit escapes the orchestrator's cgroup, so the script
+        survives this process being stopped. Each fire takes the next ``n``
+        from the executor's own counter, so no two fires in one process share
+        a unit name. When the escalation queue is wired at fire time, a
+        non-zero exit of the deferred script files an escalation about
+        *failure_sentinel* (RP-4). *systemd_run* is
+        ``schedule_detached_systemd_restart``'s runner seam.
+
+        Inputs are read at two times. *unit_stem*, *script*, *script_args*,
+        *failure_sentinel* and *failure_summary* are fixed when the
+        coordinator is built. ``self.config.project_root``,
+        ``self._escalation_queue`` and the *on_active_secs* thunk are read on
+        each fire. The thunk is fire-time only so that harness tests whose
+        MagicMock config leaves ``orchestrator_restart_on_active_secs`` unset
+        can still build every coordinator; both delay values are
+        restart-only, so production sees no difference.
+        """
+        counter = itertools.count()
+
+        async def _systemd_run_restart_executor() -> None:
+            # next(counter) advances once per fire: the unit name is reused for
+            # the escalation detail and the registration below.
+            transient_unit = f'{unit_stem}{next(counter)}.service'
+            on_failure_escalation = (
+                EscalationSpec(
+                    queue_dir=str(self._escalation_queue.queue_dir),
+                    task_id=failure_sentinel.value,
+                    summary=failure_summary,
+                    detail=(
+                        f'systemd-run transient unit {transient_unit} exited '
+                        'non-zero at fire time (after registration already '
+                        f'returned). See: journalctl --user -u {transient_unit}'
+                    ),
+                )
+                if self._escalation_queue is not None
+                else None
+            )
+            await schedule_detached_systemd_restart(
+                script=script,
+                script_args=script_args,
+                project_root=self.config.project_root,
+                transient_unit=transient_unit,
+                on_active_secs=on_active_secs(),
+                on_failure_escalation=on_failure_escalation,
+                runner=systemd_run,
+            )
+
+        return _systemd_run_restart_executor
 
     def _build_dashboard_restart_coordinator(self) -> StaleServiceRestartCoordinator:
         """Construct a StaleServiceRestartCoordinator for the dashboard (leaf service).
@@ -13977,9 +14079,11 @@ class Harness:
           17300s" force-fired on top of a running sweep).
 
         ``require_idle=True`` mirrors the fused-memory coordinator (idle-only).
-        ``script_args`` is the one local ``['--drain']`` both the coordinator
-        and its executor are given, so the two cannot drift. Called once from
-        _start_merge_worker alongside the other two builders.
+        ``['--drain']`` is given to the executor only: the coordinator reads
+        its own script_args solely in its default executor, which the injected
+        one replaces, so the executor's args are the one statement of this
+        restart's mode. Called once from _start_merge_worker alongside the
+        other two builders.
 
         ``on_active_secs`` is clamped to a minimum of 5 (mirroring
         ``DeterministicRunner``'s ``max(int(...), 5)`` clamp on the
@@ -13988,37 +14092,14 @@ class Harness:
         can't remove the settle window entirely or produce an invalid
         ``--on-active=`` argument at registration.
         """
-        counter = itertools.count()
-        script_args = ['--drain']
-
-        async def _systemd_run_restart_executor() -> None:
-            # transient_unit is computed once and reused below (both for the
-            # escalation detail text and the schedule_ call) — next(counter)
-            # must only advance once per fire, or the collision-avoidance unit
-            # numbering (see class docstring) would skip a number every fire.
-            transient_unit = f'orch-selfrestart-on-merge-{next(counter)}.service'
-            on_failure_escalation = (
-                EscalationSpec(
-                    queue_dir=str(self._escalation_queue.queue_dir),
-                    task_id=Sentinel.ORCHESTRATOR_SELF_REDEPLOY.value,
-                    summary='Orchestrator self-restart fire-time failure',
-                    detail=(
-                        f'systemd-run transient unit {transient_unit} exited '
-                        'non-zero at fire time (after registration already '
-                        f'returned). See: journalctl --user -u {transient_unit}'
-                    ),
-                )
-                if self._escalation_queue is not None
-                else None
-            )
-            await schedule_detached_systemd_restart(
-                script=self.config.orchestrator_restart_script,
-                script_args=script_args,
-                project_root=self.config.project_root,
-                transient_unit=transient_unit,
-                on_active_secs=max(self.config.orchestrator_restart_on_active_secs, 5),
-                on_failure_escalation=on_failure_escalation,
-            )
+        restart_executor = self._transient_unit_restart_executor(
+            unit_stem='orch-selfrestart-on-merge-',
+            script=self.config.orchestrator_restart_script,
+            script_args=['--drain'],
+            on_active_secs=lambda: max(self.config.orchestrator_restart_on_active_secs, 5),
+            failure_sentinel=Sentinel.ORCHESTRATOR_SELF_REDEPLOY,
+            failure_summary='Orchestrator self-restart fire-time failure',
+        )
 
         # Restart-safe rate cap on the self-redeploy (task 2371), read from the
         # machine-global fleet-deploy clock (S24 decision 5); the coordinator's
@@ -14036,9 +14117,8 @@ class Harness:
             project_root=self.config.project_root,
             service_name='orchestrator',
             require_idle=True,
-            script_args=script_args,
             restart_precondition=self._merge_pipeline_idle,
-            restart_executor=_systemd_run_restart_executor,
+            restart_executor=restart_executor,
             min_interval_secs=self.config.orchestrator_restart_min_interval_secs,
             force_fire_after_secs=self.config.orchestrator_restart_force_fire_after_secs,
             # Bounded pre-enqueue MERGE-phase hold (task 2753). merge_phase_hold

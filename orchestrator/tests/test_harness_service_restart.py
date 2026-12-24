@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shlex
 import time
 from pathlib import Path
@@ -27,8 +28,15 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import yaml
+from escalation.filing import SentinelSubject, subject_for
+from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
-from shared.fleet_coordination import Tier
+from shared.fleet_coordination import (
+    FM_ON_MERGE_CLOCK,
+    FM_ON_MERGE_MIN_INTERVAL_SECS,
+    WATCH_CLOSURE,
+    Tier,
+)
 from shared.testing_fleet_lease import hold_sweep_lock
 
 from orchestrator.harness import Harness
@@ -49,8 +57,11 @@ DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"
 
 
 @pytest.fixture
-def harness(tmp_path: Path, mock_orch_config):
+def harness(tmp_path: Path, mock_orch_config, monkeypatch: pytest.MonkeyPatch):
     """Minimal harness with mocked heavy deps, configured for both service restarts."""
+    # A fresh fused-memory on-merge clock per test, so no fire in one test
+    # holds another behind the 4 h interval.
+    monkeypatch.setenv(FM_ON_MERGE_CLOCK.env_var, str(tmp_path / 'fm_on_merge_clock.json'))
     # fused-memory restart config
     mock_orch_config.fused_memory_restart_on_merge_enabled = True
     mock_orch_config.fused_memory_restart_debounce_secs = 60.0
@@ -62,6 +73,7 @@ def harness(tmp_path: Path, mock_orch_config):
     # restart still fires under chronic fleet saturation once its owed-age
     # crosses the bound — spec_set returns a real float (not a child MagicMock).
     mock_orch_config.fused_memory_restart_force_fire_after_secs = 900.0
+    mock_orch_config.fused_memory_restart_min_interval_secs = float(FM_ON_MERGE_MIN_INTERVAL_SECS)
     # dashboard restart config
     mock_orch_config.dashboard_restart_on_merge_enabled = True
     mock_orch_config.dashboard_restart_debounce_secs = 20.0
@@ -528,11 +540,11 @@ class TestMaybeRestartStaleServiceWhileAgentsDispatch:
         (esc-2814-1).
         """
         current_time: list[float] = [0.0]
-        executor = AsyncMock()
+        systemd_run = _RecordingSystemdRun()
 
-        coord = harness._build_service_restart_coordinator()
-        coord._clock = lambda: current_time[0]
-        coord._restart_executor = executor
+        coord = harness._build_service_restart_coordinator(
+            systemd_run=systemd_run, clock=lambda: current_time[0],
+        )
         harness._service_restart_coordinators = [coord]
 
         # Arm: a fused-memory/src merge lands. _first_pending_monotonic anchors
@@ -549,15 +561,21 @@ class TestMaybeRestartStaleServiceWhileAgentsDispatch:
         # agents dispatch — force-fire not yet armed.
         current_time[0] = 899.0
         assert await harness._maybe_restart_stale_service(agents_idle=False) is False
-        executor.assert_not_awaited()
+        assert systemd_run.calls == []
         assert coord.is_pending is True
 
         # Owed-age 900s >= bound: force-fire bypasses agents_idle + the debounce
-        # and fires even under saturation. fused-memory has no min_interval rate
-        # cap (state_path=None), so nothing throttles the force-fire.
+        # and fires even under saturation. The fixture gives each test a fresh
+        # FM_ON_MERGE_CLOCK, so the 4 h interval has nothing to hold.
         current_time[0] = 900.0
         assert await harness._maybe_restart_stale_service(agents_idle=False) is True
-        executor.assert_awaited_once()
+        assert len(systemd_run.calls) == 1
+        argv = systemd_run.calls[0]
+        assert '--unit=fm-on-merge-restart-0.service' in argv
+        assert argv[-1].startswith(shlex.join([
+            str(Path(harness.config.project_root) / 'scripts/restart-fused-memory.sh'),
+            '--drain',
+        ]))
         assert coord.is_pending is False
 
 
@@ -805,13 +823,6 @@ class TestBuildOrchestratorRestartCoordinator:
         coord = harness._build_orchestrator_restart_coordinator()
 
         assert coord._force_fire_after_secs == 4500.0
-
-    def test_fused_memory_coordinator_has_no_rate_cap(self, harness: Harness):
-        """fused-memory keeps the 0.0 default → its behaviour is unchanged."""
-        coord = harness._build_service_restart_coordinator()
-
-        assert coord._min_interval_secs == 0.0
-        assert coord._state_path is None
 
     def test_dashboard_coordinator_has_no_rate_cap(self, harness: Harness):
         """dashboard keeps the 0.0 default → its behaviour is unchanged."""
@@ -1207,6 +1218,113 @@ class TestOrchestratorRestartExecutorEscalationWiring:
         call_kwargs = spy.call_args.kwargs
         assert 'on_failure_escalation' in call_kwargs
         assert call_kwargs['on_failure_escalation'] is None
+
+
+# ---------------------------------------------------------------------------
+# S24 W6, boundary row 28: the fused-memory on-merge restart is a drain restart
+# in its own transient unit, at most once per FM_ON_MERGE_MIN_INTERVAL_SECS.
+# Observed only through the systemd-run argv the injected runner records.
+# ---------------------------------------------------------------------------
+
+_SHARED_ONLY_DIFF = ['shared/src/shared/fleet_coordination.py']
+
+
+class _RecordingSystemdRun:
+    """An async runner with asyncio.create_subprocess_exec's signature."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, ...]] = []
+
+    async def __call__(self, *argv: str, **_kwargs: object) -> MagicMock:
+        self.calls.append(argv)
+        proc = MagicMock()
+        proc.communicate = AsyncMock(return_value=(b'', None))
+        proc.returncode = 0
+        return proc
+
+
+def _unit_arg(argv: tuple[str, ...]) -> str:
+    return next(arg for arg in argv if arg.startswith('--unit='))
+
+
+async def _merge_and_poll(coord: StaleServiceRestartCoordinator, monotonic: list[float]) -> bool:
+    await coord.note_merge('t', 'base', 'head', prefetched_diff=_SHARED_ONLY_DIFF)
+    monotonic[0] += 61.0
+    return await coord.maybe_restart(agents_idle=True)
+
+
+@pytest.mark.asyncio
+class TestFusedMemoryOnMergeRestart:
+    def _build(self, harness: Harness, monotonic: list[float], wall: list[float]):
+        harness.config.fused_memory_restart_on_merge_enabled = True
+        harness.config.fused_memory_restart_watch_prefixes = list(WATCH_CLOSURE[Tier.FUSED_MEMORY])
+        systemd_run = _RecordingSystemdRun()
+        coord = harness._build_service_restart_coordinator(
+            systemd_run=systemd_run,
+            clock=lambda: monotonic[0],
+            wall_clock=lambda: wall[0],
+        )
+        return coord, systemd_run
+
+    async def test_a_closure_merge_drain_restarts_once_per_interval(
+        self, harness: Harness, tmp_path: Path,
+    ):
+        harness._escalation_queue = EscalationQueue(tmp_path / 'escalations')
+        monotonic, wall = [0.0], [1_000_000.0]
+        coord, systemd_run = self._build(harness, monotonic, wall)
+
+        assert await _merge_and_poll(coord, monotonic) is True
+
+        assert len(systemd_run.calls) == 1
+        argv = systemd_run.calls[0]
+        assert '--unit=fm-on-merge-restart-0.service' in argv
+        assert '--on-active=5' in argv
+        assert argv[-3:-1] == ('/bin/sh', '-c')
+        wrapped = argv[-1]
+        script = str(Path(harness.config.project_root) / 'scripts/restart-fused-memory.sh')
+        assert wrapped.startswith(shlex.join([script, '--drain']))
+        assert '__rc=$?' in wrapped
+        assert '--task fused-memory-on-merge-restart' in wrapped
+        clock_body = json.loads(Path(os.environ[FM_ON_MERGE_CLOCK.env_var]).read_text())
+        assert clock_body['ts'] == wall[0]
+
+        wall[0] += 1800.0
+        assert await _merge_and_poll(coord, monotonic) is False
+        assert len(systemd_run.calls) == 1
+        assert coord.is_pending is True
+
+        wall[0] += 5 * 3600.0
+        assert await coord.maybe_restart(agents_idle=True) is True
+        assert len(systemd_run.calls) == 2
+        assert _unit_arg(systemd_run.calls[1]) == '--unit=fm-on-merge-restart-1.service'
+
+    async def test_a_corrupt_clock_fails_open(self, harness: Harness):
+        Path(os.environ[FM_ON_MERGE_CLOCK.env_var]).write_text('not json')
+        monotonic, wall = [0.0], [1_000_000.0]
+        coord, systemd_run = self._build(harness, monotonic, wall)
+
+        assert await _merge_and_poll(coord, monotonic) is True
+        assert len(systemd_run.calls) == 1
+
+    async def test_without_an_escalation_queue_the_fire_has_no_failure_branch(
+        self, harness: Harness,
+    ):
+        harness._escalation_queue = None
+        monotonic, wall = [0.0], [1_000_000.0]
+        coord, systemd_run = self._build(harness, monotonic, wall)
+
+        assert await _merge_and_poll(coord, monotonic) is True
+        assert len(systemd_run.calls) == 1
+        wrapped = systemd_run.calls[0][-1]
+        assert '__rc=$?' not in wrapped
+        assert '--task' not in wrapped
+
+
+def test_the_fm_on_merge_failure_escalation_files_about_a_registered_sentinel():
+    assert Sentinel.FUSED_MEMORY_ON_MERGE_RESTART == 'fused-memory-on-merge-restart'
+    assert subject_for('fused-memory-on-merge-restart') == SentinelSubject(
+        Sentinel.FUSED_MEMORY_ON_MERGE_RESTART
+    )
 
 
 # ---------------------------------------------------------------------------

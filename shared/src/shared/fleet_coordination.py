@@ -1,6 +1,7 @@
-"""Where the fleet's shared state files live, how old a redeploy lease may grow, and who holds it.
+"""Where the fleet's shared state files live, how old a redeploy lease may grow, who holds it,
+and which code each tier loads, so which merges make it stale.
 
-Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1 and C2.
+Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1, C2 and C5.
 Imports only the stdlib, shared.project_layout, shared.safe_io and
 shared.proc_liveness, so the stdlib watchdog, scripts/drain_check.py and
 df_pytest_isolation can import it.
@@ -31,11 +32,14 @@ from shared.safe_io import atomic_write_text
 __all__ = [
     'FLEET_DEPLOY_CLOCK',
     'FM_DEPLOY_CLOCK',
+    'FM_ON_MERGE_CLOCK',
+    'FM_ON_MERGE_MIN_INTERVAL_SECS',
     'HEARTBEAT_DIR',
     'LEASE_MAX_AGE_SECS',
     'PROTECTED_FILES',
     'REDEPLOY_LEASE',
     'SUPERVISION_STATE',
+    'WATCH_CLOSURE',
     'Acquired',
     'FleetFile',
     'Lease',
@@ -81,6 +85,9 @@ FLEET_DEPLOY_CLOCK: Final = FleetFile(
 FM_DEPLOY_CLOCK: Final = FleetFile(
     'data/fused-memory/last_redeploy_fused_memory.json', 'FM_DEPLOY_CLOCK', False
 )
+FM_ON_MERGE_CLOCK: Final = FleetFile(
+    'data/fused-memory/last_on_merge_restart_fused_memory.json', 'FM_ON_MERGE_CLOCK', False
+)
 REDEPLOY_LEASE: Final = FleetFile(
     'data/orchestrator/fleet_redeploy_lease.json', 'ORCH_FLEET_LEASE', True
 )
@@ -96,10 +103,37 @@ SUPERVISION_STATE: Final[Mapping[str, FleetFile]] = MappingProxyType({
 PROTECTED_FILES: Final[tuple[FleetFile, ...]] = (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
+    FM_ON_MERGE_CLOCK,
     REDEPLOY_LEASE,
     *SUPERVISION_STATE.values(),
 )
 HEARTBEAT_DIR: Final = FleetFile('data/fleet', 'ORCH_FLEET_DIR', True)
+
+FM_ON_MERGE_MIN_INTERVAL_SECS: Final[int] = 14400
+
+# Derived from the source and pinned by tests/scripts/test_watched_paths_import_closure.py.
+WATCH_CLOSURE: Final[Mapping[Tier, tuple[str, ...]]] = MappingProxyType({
+    Tier.ORCHESTRATOR_FLEET: (
+        'orchestrator/src/',
+        'escalation/src/',
+        'shared/src/',
+        'uv.lock',
+        'orchestrator/pyproject.toml',
+        'escalation/pyproject.toml',
+        'shared/pyproject.toml',
+    ),
+    Tier.FUSED_MEMORY: (
+        'fused-memory/src/',
+        'escalation/src/',
+        'orchestrator/src/',
+        'shared/src/',
+        'uv.lock',
+        'fused-memory/pyproject.toml',
+        'escalation/pyproject.toml',
+        'orchestrator/pyproject.toml',
+        'shared/pyproject.toml',
+    ),
+})
 
 _DEPLOY_CLOCKS: Final[Mapping[Tier, FleetFile]] = MappingProxyType({
     Tier.ORCHESTRATOR_FLEET: FLEET_DEPLOY_CLOCK,

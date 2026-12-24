@@ -343,7 +343,6 @@ class TestDefaults:
         config = OrchestratorConfig()
         assert config.orchestrator_restart_on_merge_enabled is False
         assert config.orchestrator_restart_debounce_secs == 300.0
-        assert config.orchestrator_restart_watch_prefixes == ['orchestrator/src/']
         assert config.orchestrator_restart_script == 'scripts/restart-orchestrator.sh'
         assert config.orchestrator_restart_on_active_secs == 10
         assert config.orchestrator_restart_force_fire_after_secs == 4500.0

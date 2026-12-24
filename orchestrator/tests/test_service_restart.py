@@ -11,7 +11,16 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from shared.fleet_coordination import Tier
+from df_pytest_isolation import (
+    CLOCK_PROVENANCE_SESSION_KEY,
+    CLOCK_PROVENANCE_SOURCE_KEY,
+    PYTEST_SESSION_TOKEN_ENV,
+    ClockVerdict,
+    clock_stamp_provenance,
+    deploy_clock_change_report,
+    deploy_clock_snapshot,
+)
+from shared.fleet_coordination import FM_ON_MERGE_CLOCK, Tier
 from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 
 from orchestrator.service_restart import (
@@ -1689,6 +1698,55 @@ async def test_rate_cap_persists_timestamp_after_successful_fire(tmp_path: Path)
         min_interval_secs=28800.0, wall_now=[55_555.0], state_path=state_path
     )
     assert coord2._last_fire_wall == 55_555.0
+
+
+async def _fire_once(state_path: Path, wall_now: float) -> None:
+    coord, executor, _ = _make_rate_capped_coordinator(
+        min_interval_secs=28800.0, wall_now=[wall_now], state_path=state_path
+    )
+    await coord.note_merge('task-1', 'base', 'head')
+    assert await coord.maybe_restart(agents_idle=True) is True
+    executor.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_persisted_clock_names_its_writer_and_pytest_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rate-cap clock carries task 4823's provenance, read through
+    df_pytest_isolation's own spellings, so a live fused-memory on-merge fire
+    on the change-detected FM_ON_MERGE_CLOCK is attributable."""
+    monkeypatch.setenv(PYTEST_SESSION_TOKEN_ENV, 'this-pytest-run')
+    state_path = tmp_path / FM_ON_MERGE_CLOCK.relpath
+
+    await _fire_once(state_path, 55_555.0)
+
+    body = json.loads(state_path.read_text(encoding='utf-8'))
+    assert body[CLOCK_PROVENANCE_SESSION_KEY] == os.environ[PYTEST_SESSION_TOKEN_ENV]
+    assert isinstance(body[CLOCK_PROVENANCE_SOURCE_KEY], str)
+    assert body[CLOCK_PROVENANCE_SOURCE_KEY]
+    assert body['ts'] == 55_555.0
+    assert 'iso' in body
+    entry = (state_path.read_bytes(), state_path.stat().st_mtime_ns)
+    assert clock_stamp_provenance(entry) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_genuine_fire_reads_as_an_external_redeploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no pytest session above the writer, the clock change is a redeploy,
+    not a falsification, so a live fire never fails a concurrent verify run."""
+    monkeypatch.delenv(PYTEST_SESSION_TOKEN_ENV)
+    before = deploy_clock_snapshot(tmp_path)
+
+    await _fire_once(tmp_path / FM_ON_MERGE_CLOCK.relpath, 55_555.0)
+
+    report = deploy_clock_change_report(
+        before, deploy_clock_snapshot(tmp_path), session_token='this-run', root=tmp_path,
+    )
+    assert report is not None
+    assert report[0] is ClockVerdict.EXTERNAL_REDEPLOY, report[1]
 
 
 @pytest.mark.asyncio

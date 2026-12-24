@@ -5798,7 +5798,10 @@ are read with a fallback, so a typo'd value cannot crash the oneshot watchdog:
 
 **Module-removal fast path (task 7198).** A watched commit that deletes or
 renames a `.py` module under `orchestrator/src`, `escalation/src` or
-`shared/src` arms a `ModuleNotFoundError` in every running orchestrator that
+`shared/src` (the src trees of
+`shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET]`,
+the same row the orchestrator staleness pass diffs, which since S24 zeta also
+carries `shared/src/` and the root `uv.lock`) arms a `ModuleNotFoundError` in every running orchestrator that
 started before it and imports it lazily (the 2026-10-17 `merge_disposition`
 incident, task 7098). Once `ORCH_MODULE_REMOVAL_GRACE_SECS` (default 600s) has
 passed since the first such commit landed on main after the oldest running,
@@ -5840,7 +5843,9 @@ any reader extracts; `iso` is the same instant rendered for a human. The two
 provenance fields are for triage:
 
 - `source` — which writer stamped it, `restart-all-orchestrators.sh` or
-  `orchestrator-watchdog.py`.
+  `orchestrator-watchdog.py`, or `orchestrator.service_restart:fused-memory`
+  for the fused-memory on-merge clock, which the coordinator stamps on each
+  fire (see [fused-memory on-merge restart](#fused-memory-on-merge-restart)).
 - `pytest_session` — empty for every genuine deploy. It is non-empty ONLY
   when a pytest session was an ancestor of the write, i.e. a test suite
   falsified a real clock. A non-empty value in a clock file on this machine
@@ -6317,6 +6322,48 @@ Two gates run *before* any of this and return early without reading or
 writing streak state: `is_unit_enabled` (operator intent) and the 120s
 `STARTUP_GRACE_SECS` window after the unit starts (a not-yet-bound port is
 neither failure evidence nor recovery).
+
+### fused-memory on-merge restart
+
+dark-factory's orchestrator restarts fused-memory after a merge lands code
+that fused-memory loads. The coordinator is built by
+`orchestrator/src/orchestrator/harness.py::Harness._build_service_restart_coordinator`.
+
+- **Trigger.** Any landed merge touching
+  `shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.FUSED_MEMORY]`:
+  the `src/` of fused-memory, shared, escalation and orchestrator, the root
+  `uv.lock`, and those members' `pyproject.toml`. The row is fused-memory's
+  import closure, pinned by `tests/scripts/test_watched_paths_import_closure.py`.
+- **Interval.** At most one restart per `fused_memory_restart_min_interval_secs`,
+  default `shared/src/shared/fleet_coordination.py::FM_ON_MERGE_MIN_INTERVAL_SECS`
+  (14,400 s, 4 h). The field is restart-only. Force-fire never bypasses it.
+  S24 theta lowers it to 1 h once task 9521 confirms that the stop fix (task
+  9493) is in effect on this host.
+- **Clock.** `data/fused-memory/last_on_merge_restart_fused_memory.json`
+  (env `FM_ON_MERGE_CLOCK`), stamped on each fire and read fail-open. It is
+  separate from the watchdog's 8 h fm staleness clock, which stays the backstop.
+- **Mode.** `scripts/restart-fused-memory.sh --drain`, run as a transient user
+  unit `fm-on-merge-restart-<n>.service`. The unit escapes the orchestrator's
+  cgroup, so an orchestrator stop during a drain cannot kill the script after
+  it has sent SIGUSR1. A non-zero exit files one born-at-L2 escalation, task
+  `fused-memory-on-merge-restart`. The coordinator still defers while the
+  fused-memory sweep lock is held.
+- **Exit 75 in that escalation.** The coordinator checks the sweep lock
+  before it registers the unit, and the script then waits `--on-active=5`
+  plus its default 5 s `--lease-wait`. If the watchdog's fm staleness
+  restart or a hand-run `restart-fused-memory.sh` takes the lock in that
+  window, the script exits 75 and the escalation is filed. fused-memory was
+  still restarted, by the lock holder, onto the same merged code, so this
+  escalation needs no action beyond checking that holder's journal. The
+  executor does not pass a longer `--lease-wait` on purpose: waiting out the
+  holder would drain-restart fused-memory a second time for no new code.
+- **Reading it.** `journalctl --user -u orchestrator-dark-factory` has the
+  registration and `restart pending` lines. `journalctl --user -u
+  'fm-on-merge-restart-*'`, or `-u <unit>` for one fire, has the script's own
+  output.
+- **Scope.** Only dark-factory runs it. `fused_memory_restart_on_merge_enabled`
+  defaults to false, and `dark-factory-orchestrator.yaml` sets it true (S24
+  decision 16).
 
 ### fused-memory manifest re-sync sweep
 

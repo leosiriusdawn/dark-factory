@@ -1617,21 +1617,22 @@ review_blocker_severity_check: true
 # orchestrator restart — these knobs are not in the config hot-reload
 # allowlist. Activation is a separate deterministic capstone task.
 #
-# WATCH-PREFIX CONVENTION: every entry below must be a full, existing path
-# (directory or file) relative to the repo root — enforced by
-# tests/scripts/test_orchestrator_restart_config_drift.py. This is stricter
-# than the runtime matcher (service_restart.diff_touches_watched_paths does
-# plain boundary-safe string-prefix matching against changed file paths with
-# no filesystem check), chosen deliberately so a typo'd prefix fails CI
-# instead of silently never matching a changed file at fire time.
+# WATCH-PREFIX CONVENTION: the watched set is the code default,
+# shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
+# the orchestrator's import closure that the watchdog's staleness pass also
+# reads. This file deliberately does not set orchestrator_restart_watch_prefixes
+# (S24 W2), so the coordinator and the watchdog cannot drift apart;
+# tests/scripts/test_orchestrator_restart_config_drift.py pins that.
 orchestrator_restart_on_merge_enabled: true
 orchestrator_restart_script: "scripts/restart-all-orchestrators.sh"
-orchestrator_restart_watch_prefixes:
-  - "orchestrator/src/"
-  - "escalation/src/"
-  - "orchestrator/pyproject.toml"
-  - "orchestrator/uv.lock"
-  - "escalation/pyproject.toml"
+
+# fused-memory on-merge restart: drain-restarts fused-memory after any merge
+# into its import closure (WATCH_CLOSURE[Tier.FUSED_MEMORY]), at most once per
+# fused_memory_restart_min_interval_secs (4h default). Off by default; only
+# dark-factory's merges change fused-memory, so only this orchestrator runs
+# the coordinator (S24 decision 16). Restart-only: inert until the next
+# orchestrator restart.
+fused_memory_restart_on_merge_enabled: true
 
 # Merge-landed redeploy cadence: at most one coordinator-fired fleet restart
 # per 72h, not the 8h it was (Leo, 2026-10-19). Measured at 8h: DF's own
@@ -1642,7 +1643,7 @@ orchestrator_restart_watch_prefixes:
 #
 # To put landed code live sooner, file an explicit deploy task:
 # task_kind='deterministic' with before_done
-# scripts/restart-all-orchestrators.sh --drain (the pattern of tasks
+# scripts/restart-all-orchestrators.sh --drain --lease-wait 14400 (the pattern of tasks
 # 2776/5049; task 7175 is the first under this ruling).
 #
 # Red tier like its siblings: inert until the next orchestrator restart.
@@ -1708,9 +1709,9 @@ recovery_emission:
 # (RELOADABLE_FIELDS, orchestrator/src/orchestrator/config.py) — so this edit
 # is inert in the running daemon until the next orchestrator restart. Unlike
 # most restart-only edits, this one is NOT auto-covered by the U2 coordinator
-# either: orchestrator/config.yaml itself is not listed in
-# orchestrator_restart_watch_prefixes above (config.yaml:122-127), so a merge
-# of this file alone does not auto-fire a fleet restart. Activation is the
+# either: this file is not in the watched set,
+# shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
+# so a merge of this file alone does not auto-fire a fleet restart. Activation is the
 # separate τ deterministic-deploy capstone task.
 merge_verify_breadth: "full"
 # Rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md, leaf A6):
