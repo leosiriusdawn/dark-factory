@@ -67,11 +67,22 @@ _LANES = MappingProxyType({
 
 COST_CLASS_MARKERS = MappingProxyType({c.marker: c for c in CostClass if c.marker is not None})
 
-IMPLIED_COST_CLASSES = MappingProxyType({
-    'integration': CostClass.HOST,
-    'smoke': CostClass.HOST,
-    'warm_lane_bash': CostClass.LARGE,
+
+@dataclass(frozen=True)
+class OffGateBucket:
+    implies: CostClass
+    lane: str
+
+
+_OFF_GATE_BUCKETS = MappingProxyType({
+    'integration': OffGateBucket(
+        CostClass.HOST, 'an `-m integration` run (for fused-memory, the qdrant-integration offline-lane entry)',
+    ),
+    'smoke': OffGateBucket(CostClass.HOST, 'a hand-run `-m smoke` on a live X11/tmux host'),
+    'warm_lane_bash': OffGateBucket(CostClass.LARGE, 'the warm-lane-bash offline-lane entry, `-m warm_lane_bash`'),
 })
+
+IMPLIED_COST_CLASSES = MappingProxyType({name: bucket.implies for name, bucket in _OFF_GATE_BUCKETS.items()})
 
 
 _CLASS_BY_MARKER = MappingProxyType({**IMPLIED_COST_CLASSES, **COST_CLASS_MARKERS})
@@ -825,9 +836,18 @@ def runs_off_gate(cost_class: CostClass) -> bool:
     return cost_class >= CostClass.LARGE
 
 
-def gate_refusal_message(nodeid: str, cost_class: CostClass, role: str) -> str:
+def _selecting_lanes(names: frozenset[str]) -> tuple[str, ...]:
+    """The lanes that select an item marked *names*: its large/host cost marks' lane, then each bucket's own."""
+    cost_lanes = (c.lane for c in CostClass if c.marker in names and runs_off_gate(c))
+    bucket_lanes = (_OFF_GATE_BUCKETS[name].lane for name in sorted(names) if name in _OFF_GATE_BUCKETS)
+    return tuple(dict.fromkeys((*cost_lanes, *bucket_lanes)))
+
+
+def gate_refusal_message(nodeid: str, marker_names: Iterable[str], role: str) -> str:
+    names = frozenset(marker_names)
+    lanes = ' and '.join(_selecting_lanes(names))
     return (
-        f'{nodeid} is {cost_class.label}: it belongs on {cost_class.lane}, and '
+        f'{nodeid} is {declared_cost_class(names).label}: it belongs on {lanes}, and '
         f'{VERIFY_ROLE_ENV}={role} is a gate role. See docs/test-cost-classes.md'
     )
 
@@ -956,9 +976,9 @@ class _CostClassPlugin:
         if role not in GATE_ROLES:
             return
         for item in items:
-            cost_class = item_cost_class(item)
-            if runs_off_gate(cost_class):
-                item.stash[_GATE_REFUSAL] = gate_refusal_message(item.nodeid, cost_class, role)
+            names = frozenset(mark.name for mark in item.iter_markers())
+            if runs_off_gate(declared_cost_class(names)):
+                item.stash[_GATE_REFUSAL] = gate_refusal_message(item.nodeid, names, role)
 
     @pytest.hookimpl(tryfirst=True, specname='pytest_runtest_setup')
     def pytest_runtest_setup_refusal(self, item: pytest.Item) -> None:
