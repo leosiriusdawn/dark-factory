@@ -5353,6 +5353,7 @@ class SpeculativeMergeWorker:
                 escalation_queue=lambda: self._escalation_queue,
                 on_unavailable=lambda name, exc: self.bench_unavailable_runner(name, exc),
                 halted=lambda: self._new_work_halted(),
+                on_promote_decision=self._warm_base_pin_alarm.observe,
             ),
         )
         # Durable landed-row journal (task 2153 / W1 α): survives until the
