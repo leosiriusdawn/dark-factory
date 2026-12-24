@@ -13176,15 +13176,20 @@ class Harness:
             await self._shadow_coordinator.settle_observed()
             await self._shadow_coordinator.expire(datetime.now(UTC))
 
-    async def _build_known_red_book(self) -> KnownRedBook:
+    async def _install_known_red_book(self) -> None:
+        """Build the leak tracker and the known-red book it observes, and set both where the merge worker and the
+        'known-red-search' and 'known-red-tick' passes read them."""
+        self._known_red_leaks = tracker = self._build_known_red_leaks()
+        self._known_red_book = await self._build_known_red_book(tracker)
+
+    async def _build_known_red_book(self, observer: KnownRedLeakTracker) -> KnownRedBook:
         """The project's known-red book over runs.db (plans/rotating-merge-test-schedule-prd.md §6.7).
 
-        A book whose tables cannot be read starts empty and files its own L1 (K9). Its observer is the leak
-        tracker, kept for the 'known-red-search' pass, and its fix tasks carry compose_brief's text.
+        A book whose tables cannot be read starts empty and files its own L1 (K9). *observer* hears its arms and
+        clears, and its fix tasks carry compose_brief's text.
         """
         db = runs_db(self.config.project_root) if self.event_store is None else self.event_store.db_path
         scheduler = self.scheduler
-        self._known_red_leaks = tracker = self._build_known_red_leaks()
         return await KnownRedBook.load(
             tables=KnownRedStore(db),
             event_store=self.event_store,
@@ -13197,7 +13202,7 @@ class Harness:
             ),
             project_root=str(self.config.project_root),
             is_ancestor=self._known_red_ancestry,
-            observer=tracker,
+            observer=observer,
             composer=compose_brief,
         )
 
@@ -13333,7 +13338,7 @@ class Harness:
             recovery_emission=self.config.recovery_emission,
         )
 
-        self._known_red_book = await self._build_known_red_book()
+        await self._install_known_red_book()
         self._merge_worker = SpeculativeMergeWorker(
             self.git_ops,
             self._merge_queue,

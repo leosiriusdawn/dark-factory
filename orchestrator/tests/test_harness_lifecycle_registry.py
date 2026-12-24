@@ -1137,8 +1137,11 @@ def _sweep(harness: Harness, name: str) -> BackgroundService:
 
 
 async def _built_book(harness: Harness) -> KnownRedBook:
-    """The book the harness builds beside its merge worker, set where its services read it."""
-    harness._known_red_book = book = await harness._build_known_red_book()
+    """The book the harness builds beside its merge worker, installed with its leak tracker where its services
+    read them."""
+    await harness._install_known_red_book()
+    book = harness._known_red_book
+    assert book is not None
     return book
 
 
