@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -295,13 +295,14 @@ def _covered_nodes(metadata: Mapping[str, Any], command: str) -> Sequence[str]:
     return legacy if isinstance(legacy, list) else ()
 
 
-#: For one lane command, each node another owner (the known-red book) already holds, to that owner's fix task.
-BookOwners = Callable[[str], Mapping[str, str]]
+#: For one lane command and the nodes the lane is about to file for, each of those nodes another owner (the
+#: known-red book) already holds, to that owner's fix task.
+BookOwners = Callable[[str, Collection[str]], Mapping[str, str]]
 
 _NOTHING_OWNED: Mapping[str, str] = MappingProxyType({})
 
 
-def no_book_owners(command: str) -> Mapping[str, str]:
+def no_book_owners(command: str, nodes: Collection[str]) -> Mapping[str, str]:
     """No other owner holds any node."""
     return _NOTHING_OWNED
 

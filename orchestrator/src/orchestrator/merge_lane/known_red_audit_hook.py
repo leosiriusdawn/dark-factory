@@ -3,6 +3,9 @@
 Contract: plans/rotating-merge-test-schedule-prd.md §6.6 (the audit as an arming source) and open question 8. The
 offline lane runs a pass's detect and its confirm in the one worktree reset to the pass head, so a confirmed audit red
 whose two run records are both at that head failed twice on one main commit, which is K1's proof.
+
+An audit node maps to its checks in ``_candidate_checks`` alone: ``KnownRedAuditHook`` arms the first one present at
+the head, and ``audit_book_owners`` finds the book's fix task through the same candidates.
 """
 from __future__ import annotations
 
@@ -33,18 +36,32 @@ LaneRecord = Callable[[str], CommandRecord]
 _ONE_COMMIT_PHASES = frozenset({Phase.DETECT, Phase.CONFIRM})
 
 
-def node_of(check: FileCheck) -> str:
-    """The audit's spelling of *check*: its module prefix, then its module-relative test id."""
-    return str(PytestNode(check.module or '', check.test_id))
+def _candidate_checks(node: PytestNode) -> tuple[FileCheck, ...]:
+    """The one home of the audit-node-to-check mapping: its module rooted at its own directory, then at the tree."""
+    return tuple(
+        FileCheck(Check(CheckKind.TEST, None, node.test), nodeid.split(NODE_SEPARATOR, 1)[0])
+        for nodeid in node.repo_nodeids
+    )
+
+
+def _owner_of(node: PytestNode, owned: Mapping[tuple[str, str], str]) -> str | None:
+    keys = ((check.file, check.test_id) for check in _candidate_checks(node))
+    return next((owned[key] for key in keys if key in owned), None)
 
 
 def audit_book_owners(book: KnownRedBook | None) -> BookOwners:
-    """For the audit command, the audit node of each open entry with a fix task, to that task; nothing otherwise."""
+    """For the audit command, each asked node an open entry with a fix task holds, to that task; nothing otherwise."""
 
-    def owners(command: str) -> Mapping[str, str]:
+    def owners(command: str, nodes: Collection[str]) -> Mapping[str, str]:
         if book is None or command != AUDIT_COMMAND:
             return {}
-        return {node_of(entry.check): entry.fix_task_id for entry in book.open() if entry.fix_task_id}
+        owned = {(e.check.file, e.check.test_id): e.fix_task_id for e in book.open() if e.fix_task_id}
+        found: dict[str, str] = {}
+        for text in nodes:
+            node = parse_node(text)
+            if isinstance(node, PytestNode) and (task_id := _owner_of(node, owned)) is not None:
+                found[text] = task_id
+        return found
 
     return owners
 
@@ -65,11 +82,6 @@ def _on_one_commit(head: str, run_records: Sequence[RunRecord]) -> bool:
 def _pytest_nodes(reproduced: Sequence[str]) -> tuple[PytestNode, ...]:
     parsed = (parse_node(text) for text in reproduced)
     return tuple(dict.fromkeys(node for node in parsed if isinstance(node, PytestNode)))
-
-
-def _candidate_files(node: PytestNode) -> tuple[str, ...]:
-    """The test's file under each rooting of its module, in ``PytestNode.repo_nodeids`` order."""
-    return tuple(nodeid.split(NODE_SEPARATOR, 1)[0] for nodeid in node.repo_nodeids)
 
 
 def _last_green(record: CommandRecord, node: PytestNode) -> str | None:
@@ -115,15 +127,15 @@ class KnownRedAuditHook:
 
     async def _file_checks(self, head: str, nodes: Sequence[PytestNode]) -> dict[PytestNode, FileCheck]:
         """Each node whose file is in *head*'s tree, as the check of that file; a node naming none is skipped."""
-        candidates = {node: _candidate_files(node) for node in nodes}
+        candidates = {node: _candidate_checks(node) for node in nodes}
         if not candidates:
             return {}
-        present = await self._present(head, {file for files in candidates.values() for file in files})
-        checks: dict[PytestNode, FileCheck] = {}
-        for node, files in candidates.items():
-            file = next((file for file in files if file in present), None)
-            if file is None:
+        present = await self._present(head, {check.file for checks in candidates.values() for check in checks})
+        found: dict[PytestNode, FileCheck] = {}
+        for node, checks in candidates.items():
+            check = next((check for check in checks if check.file in present), None)
+            if check is None:
                 logger.info('known-red audit hook: %s names no file present at %s; not armed', node, head)
                 continue
-            checks[node] = FileCheck(Check(CheckKind.TEST, None, node.test), file)
-        return checks
+            found[node] = check
+        return found

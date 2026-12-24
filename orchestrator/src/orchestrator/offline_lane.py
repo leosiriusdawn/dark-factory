@@ -129,8 +129,8 @@ class OfflineLaneWorker:
         task_client, escalation_queue: The engine's filing and escalation
             seams; without them it files and raises nothing, and logs so.
         pass_outcome_hooks: The section 5.7 hooks each red pass asks.
-        book_owners: For a command, the nodes the known-red book already owns, each to its fix task;
-            the engine adopts that task rather than filing one.  Defaults to none.
+        book_owners: For a command and the nodes about to be filed for, the ones the known-red book owns,
+            each to its fix task; the engine adopts that task rather than filing one.  Defaults to none.
         now: The clock the run records and the engine share.
         stopping: True while the lane's host is stopping; a sub-run a signal
             ended then leaves its pass with no effect.  Defaults to never.

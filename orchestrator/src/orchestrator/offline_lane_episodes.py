@@ -1127,7 +1127,7 @@ class LaneEngine:
             logger.warning('offline-lane: %s: filing for %s not attempted, still due: %s',
                            record.command, list(nodes), failure)
             return await self._saved(record, _with_episodes(record, nodes, filing_failure=failure)), ()
-        owned = self._book_owners(record.command)
+        owned = self._book_owners(record.command, nodes)
         adopted = {
             node: task_id for node in nodes
             if (task_id := covering_lane_task(open_tasks, record.command, node, owned)) is not None
