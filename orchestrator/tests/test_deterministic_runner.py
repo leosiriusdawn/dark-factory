@@ -4599,14 +4599,13 @@ class TestWritebackBackoffsSeam:
         # attempts, recovered on the 4th — K is less than the patched
         # schedule's attempt count (7), so a DEFAULT-constructed runner must
         # outlast it.
-        verified_call_returns: list[bool] = []
+        verified_attempts: list[str] = []
 
-        def _update_task_side_effect(_task_id, metadata, **_kwargs):
+        def _update_task_side_effect(task_id, metadata, **_kwargs):
             if 'before_done_verified_at' in metadata:
-                result = len(verified_call_returns) >= 3
-                verified_call_returns.append(result)
-                return result
-            return True
+                verified_attempts.append(task_id)
+                if len(verified_attempts) <= 3:
+                    raise _severed(task_id)
 
         scheduler.update_task = AsyncMock(side_effect=_update_task_side_effect)
 
@@ -4628,6 +4627,10 @@ class TestWritebackBackoffsSeam:
         )
         outcome = await runner.run(assignment)
 
+        assert len(verified_attempts) == 4, (
+            'the outage must sever the first 3 verified-stamp attempts and '
+            f'land on the 4th; got {len(verified_attempts)} attempts'
+        )
         assert outcome == WorkflowOutcome.DONE, (
             'a connection outage shorter than the default writeback window '
             'must converge to done, not strand the task'
