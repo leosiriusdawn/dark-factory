@@ -4804,6 +4804,20 @@ _VERIFY_PHASES = frozenset({
     ItemLifecycleState.GATE_REVERIFY.value,
     ItemLifecycleState.FINALIZING.value,
 })
+# Statuses with which an entry's own verify settled its request: re-queued
+# (operator halt, or released unblamed past a known-red check) or dropped
+# (tasks 4582, 4151).
+_VERIFY_SETTLED_STATUSES = frozenset({
+    InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE, InflightStatus.DROPPED,
+})
+
+
+def _settled_by_own_verify(entry: InflightEntry, finished: InflightStatus | None) -> bool:
+    """The entry's own verify already requeued, released or dropped its request
+    (tasks 4582, 4151), so a teardown must dispose of the entry and not re-park it."""
+    return entry.vacated or finished in _VERIFY_SETTLED_STATUSES
+
+
 # Outcome of a coalesce train dissolved, unstarted, by an admission halt.
 _COALESCE_DISSOLVED_REASON = (
     'Coalesce train dissolved before its verify started (restart-drain '
@@ -13431,10 +13445,10 @@ class SpeculativeMergeWorker:
                     for _entry in _downstream:
                         try:
                             # Default (non-shutdown-defensive) teardown; the
-                            # status peek detects REQUEUED (operator halt):
-                            # the request is already back on _queue via the
-                            # abort-poll, so it must not be re-parked, to avoid
-                            # a duplicate re-dispatch.
+                            # status peek finds a request its own verify already
+                            # settled: back on _queue (halt or release), or
+                            # dropped and retired (sole-waiter abandon).
+                            # Neither may be re-parked.
                             _entry_status = await self._tear_down_inflight_entry(
                                 _entry, VerifyCancelCause.CASCADE,
                             )
@@ -13443,7 +13457,7 @@ class SpeculativeMergeWorker:
                             # is freed on a skip path below, or stays with the
                             # parked item, or moves to its replacement's claim
                             # (plans/merge-lane-policy-prd.md D1).
-                            if _entry_status in (InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE):
+                            if _settled_by_own_verify(_entry, _entry_status):
                                 await self._discard_entry_merge_wt(_entry)
                                 self._free_entry_permit(_entry)
                                 continue
@@ -15508,9 +15522,7 @@ class SpeculativeMergeWorker:
             # REQUEUED -> idempotent bounce to QUEUED, guarded on a non-vacated
             # entry and on VERIFYING so a merger-loop-raced requeue already past
             # QUEUED, or a re-dispatched incarnation, is left alone.
-            if vr is not None and vr.status in (
-                InflightStatus.DROPPED, InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE,
-            ):
+            if vr is not None and vr.status in _VERIFY_SETTLED_STATUSES:
                 _cancel_release = True
                 # abandon / operator-halt / deep-tip non-adoption → chain stale.
                 #
@@ -16531,7 +16543,7 @@ class SpeculativeMergeWorker:
         self, entry: InflightEntry, main_sha: str,
     ) -> SpeculativeItem | None:
         status = await self._tear_down_inflight_entry(entry, VerifyCancelCause.GATE_REANCHOR)
-        if entry.vacated or status in (InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE):
+        if _settled_by_own_verify(entry, status):
             await self._discard_entry_merge_wt(entry)
             self._free_entry_permit(entry)
             return None
