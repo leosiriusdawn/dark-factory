@@ -90,6 +90,27 @@ def test_scenario_26_a_red_partly_covered_keeps_only_the_rest():
     assert result.over_known_red == (T,)
 
 
+@pytest.mark.parametrize(
+    ('printed', 'junit'),
+    [
+        pytest.param(T_ID, 'tests.test_t::test_t', id='function'),
+        pytest.param('tests/test_t.py::TestX::test_y', 'tests.test_t.TestX::test_y', id='class_method'),
+        pytest.param('tests/test_t.py::test_p[1]', 'tests.test_t::test_p[1]', id='parametrized'),
+        pytest.param(T_ID, f'{MODULE}.tests.test_t::test_t', id='repo_rootdir'),
+    ],
+)
+def test_a_junit_spelled_failing_id_matches_its_printed_check(printed: str, junit: str):
+    check = CoveredCheck(module=MODULE, test_id=printed, file='orchestrator/tests/test_t.py')
+    unrelated = 'tests.test_v::test_v'
+
+    result = subtract_known_red(_red(junit, unrelated), _cover(check))
+
+    assert not result.passed
+    assert result.failing_test_ids == [unrelated]
+    assert result.failing_test_ids_by_module == {MODULE: [unrelated]}
+    assert result.over_known_red == (check,)
+
+
 def test_a_cover_of_nothing_failing_or_no_cover_leaves_the_red_unchanged():
     red = _red(V_ID)
 

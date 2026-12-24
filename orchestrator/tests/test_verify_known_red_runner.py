@@ -8,14 +8,19 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from _merge_test_schedule_fixtures import SchedRepo
+from _orch_helpers import VERIFY_CLI_PER_TEST_TIMEOUT
 
 from orchestrator import verify, verify_runner
-from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.flake_ledger import FlakeVerdict
 from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_breadth import Breadth
@@ -220,3 +225,57 @@ async def test_the_merge_verify_row_carries_breadth_and_the_bounded_cover(tmp_pa
     assert row['data']['over_known_red'] == json.loads(json.dumps(
         {'checks': [{'file': T.file, 'test_id': T.test_id}], 'overflow': 0},
     ))
+
+
+def _real_pytest_config(worktree: Path) -> OrchestratorConfig:
+    """The merge gate's own path over a real bare ``pytest``, as test_merge_gate_rerun_end_to_end.py builds it."""
+    return OrchestratorConfig(
+        project_root=worktree,
+        max_concurrent_tasks=1,
+        git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
+        merge_verify_breadth='full',
+        verify_admission_enabled=False,
+        verify_cold_preprovision_command='',
+        verify_env={'PATH': f'{Path(sys.executable).parent}{os.pathsep}{os.environ["PATH"]}'},
+    )
+
+
+def _pkg_module() -> ModuleConfig:
+    return ModuleConfig(prefix='pkg', test_command='pytest', lint_command=None, type_check_command=None)
+
+
+@pytest.mark.large
+@pytest.mark.xdist_group('merge_gate_rerun_real_pytest')
+@pytest.mark.timeout(VERIFY_CLI_PER_TEST_TIMEOUT)
+@pytest.mark.asyncio
+async def test_a_junit_spelled_red_on_a_known_red_and_a_flake_lands_through_the_real_flake_gate(tmp_path):
+    (tmp_path / 'pkg' / 'tests').mkdir(parents=True)
+    (tmp_path / 'pkg' / 'tests' / 'test_t.py').write_text('def test_t():\n    assert False\n')
+    (tmp_path / 'pkg' / 'tests' / 'test_v.py').write_text('def test_v():\n    assert True\n')
+    printed = ('tests/test_t.py::test_t', 'tests/test_v.py::test_v')
+    junit = ['tests.test_t::test_t', 'tests.test_v::test_v']
+    scoped = VerifyResult(
+        passed=False,
+        test_output=''.join(f'FAILED {node_id} - AssertionError\n' for node_id in printed),
+        lint_output='', type_output='', summary='red', category='test',
+        failing_test_ids=list(junit), failing_test_ids_by_module={'pkg': list(junit)},
+        failing_leg_categories=['test_failure'], incomplete_causes=[],
+        units=(VerifyUnit(module_leg_name('pkg', Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+    )
+    known_t = CoveredCheck('pkg', 'tests/test_t.py::test_t', 'pkg/tests/test_t.py')
+    config = _real_pytest_config(tmp_path)
+    unscoped = _Unscoped()
+    runner = LocalRunner(
+        tmp_path, config, [_pkg_module()], None,
+        run_scoped=_Scoped(scoped), run_unscoped=unscoped, known_red=WireCover(ROOT, (known_t,)),
+    )
+
+    result = await runner.run_merge_verify('c' * 40, build_merge_verify_spec(config, [_pkg_module()], None))
+
+    assert result.passed, (result.summary, result.flake_suppression)
+    assert result.category == 'merge_flake_suppressed'
+    assert result.flake_suppression is not None
+    assert result.flake_suppression.verdict is FlakeVerdict.passes_in_isolation
+    assert result.flake_suppression.test_ids == ('tests/test_v.py::test_v',)
+    assert result.over_known_red == (known_t,)
+    assert unscoped.calls == 1
