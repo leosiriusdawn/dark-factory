@@ -657,7 +657,7 @@ async def _ensure_verify_disk_space(
     task_id: str,
     keep_worktrees: Collection[Path] | None = None,
     *,
-    free_bytes: FreeSpaceProbe,
+    free_space_probe: FreeSpaceProbe,
 ) -> str | None:
     """Pre-verify disk guard.  Returns a blocked-reason string (prefixed with
     ``TRANSIENT_INFRA_REASON_PREFIX``) when free space on *merge_wt*'s volume
@@ -667,7 +667,7 @@ async def _ensure_verify_disk_space(
     proceed with verify (either there was already enough space, or pruning
     freed enough).
 
-    Fails open: any ``OSError`` from *free_bytes* returns ``None``.  A
+    Fails open: any ``OSError`` from *free_space_probe* returns ``None``.  A
     merge must never be blocked because we couldn't stat the volume — the
     post-verify ENOSPC retry/escalate path is the backstop for builds that
     pass this guard (≥ threshold free) but still exhaust the disk mid-run.
@@ -679,7 +679,7 @@ async def _ensure_verify_disk_space(
     """
     gib = 1024**3
     try:
-        free = free_bytes(merge_wt)
+        free = free_space_probe(merge_wt)
     except OSError as exc:
         logger.warning(
             'Task %s: pre-verify disk guard: free-space probe of %s failed (%s); '
@@ -697,7 +697,7 @@ async def _ensure_verify_disk_space(
     keep = {merge_wt, *(keep_worktrees or ())}
     pruned = await git_ops.prune_stale_merge_worktrees(keep=keep)
     try:
-        free = free_bytes(merge_wt)
+        free = free_space_probe(merge_wt)
     except OSError as exc:
         logger.warning(
             'Task %s: pre-verify disk guard: post-prune free-space probe of %s failed '
@@ -729,7 +729,7 @@ PRODUCTION_VERIFIER: ProductionVerifier = ProductionVerifier(
     disk_guard=lambda: _ensure_verify_disk_space,
     cold_shadow_verify=lambda: _run_cold_shadow_verify,
     dry_run=lambda: run_dry_run_unblock,
-    free_bytes=volume_free_bytes,
+    free_space_probe=volume_free_bytes,
 )
 PRODUCTION_CLOCK: ClockPort = ProductionClock(
     content_mtime=lambda: newest_content_mtime, cpu_ticks=lambda: verify_tree_cpu_ticks,

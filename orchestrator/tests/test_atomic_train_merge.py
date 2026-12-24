@@ -2094,7 +2094,7 @@ class TestGate01TrainDiskGuard:
             git_ops,
             queue,
             # 1 GiB << 10 GiB threshold
-            verifier=dataclasses.replace(PRODUCTION_VERIFIER, free_bytes=ScriptedFreeSpace(1 * _GIB)),
+            verifier=dataclasses.replace(PRODUCTION_VERIFIER, free_space_probe=ScriptedFreeSpace(1 * _GIB)),
         )
 
         with (

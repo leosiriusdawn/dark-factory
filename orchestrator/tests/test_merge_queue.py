@@ -9734,7 +9734,7 @@ _GIB = 1024**3
 
 
 def _verifier_reading(probe: ScriptedFreeSpace) -> ProductionVerifier:
-    return dataclasses.replace(PRODUCTION_VERIFIER, free_bytes=probe)
+    return dataclasses.replace(PRODUCTION_VERIFIER, free_space_probe=probe)
 
 
 @pytest.mark.asyncio

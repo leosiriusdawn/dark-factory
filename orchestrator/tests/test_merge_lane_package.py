@@ -429,13 +429,13 @@ class _RecordingStub:
         return {}
 
 
-_NOT_RESOLVERS = frozenset({'verify_cache', 'free_bytes'})
+_NOT_RESOLVERS = frozenset({'verify_cache', 'free_space_probe'})
 
 
 def _recording_production_verifier() -> tuple[ProductionVerifier, dict[str, _RecordingStub]]:
     """A port whose every resolver hands back a recording stub.
 
-    ``verify_cache`` and ``free_bytes`` are no resolvers: the cache is left unset
+    ``verify_cache`` and ``free_space_probe`` are no resolvers: the cache is left unset
     and the free-space probe is a scripted one of its own.
     """
     stubs = {
@@ -443,7 +443,7 @@ def _recording_production_verifier() -> tuple[ProductionVerifier, dict[str, _Rec
         for field in dataclasses.fields(ProductionVerifier) if field.name not in _NOT_RESOLVERS
     }
     resolvers: dict[str, Any] = {name: (lambda stub=stub: stub) for name, stub in stubs.items()}
-    return ProductionVerifier(**resolvers, free_bytes=ScriptedFreeSpace(0)), stubs
+    return ProductionVerifier(**resolvers, free_space_probe=ScriptedFreeSpace(0)), stubs
 
 
 @pytest.mark.asyncio
@@ -470,8 +470,8 @@ async def test_the_disk_guard_port_reads_free_space_through_its_own_probe() -> N
 
     (call,) = stubs['disk_guard'].calls
     assert call.args == ('git_ops', 'wt', 10, 't')
-    assert call.options == {'keep_worktrees': {'k'}, 'free_bytes': port.free_bytes}
-    assert port.free_bytes is not PRODUCTION_VERIFIER.free_bytes
+    assert call.options == {'keep_worktrees': {'k'}, 'free_space_probe': port.free_space_probe}
+    assert port.free_space_probe is not PRODUCTION_VERIFIER.free_space_probe
     assert all(not stub.calls for name, stub in stubs.items() if name != 'disk_guard')
 
 

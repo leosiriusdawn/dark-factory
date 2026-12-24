@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 
 import pytest
+from _orch_helpers import HostDiskUsage
 
 from orchestrator.host_disk import (
     HostDiskReading,
@@ -110,8 +111,13 @@ class TestReadHostDisk:
 
 
 class TestVolumeFreeBytes:
-    def test_is_the_volume_free_figure(self, tmp_path):
-        assert volume_free_bytes(tmp_path) == shutil.disk_usage(tmp_path).free
+    def test_is_the_volume_free_figure(self, tmp_path, monkeypatch):
+        def _known_usage(path):
+            return HostDiskUsage(total=50_000, used=37_655, free=12_345)
+
+        monkeypatch.setattr(shutil, 'disk_usage', _known_usage)
+
+        assert volume_free_bytes(tmp_path) == 12_345
 
     def test_an_unreadable_volume_raises_to_the_caller(self, tmp_path, monkeypatch):
         def _stat_failed(path):
