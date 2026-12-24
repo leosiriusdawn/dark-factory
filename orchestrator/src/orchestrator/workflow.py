@@ -6481,9 +6481,11 @@ class TaskWorkflow:
           ``_mark_blocked``, which writes the row itself.
         * ``_requeue_on_lock_conflict`` — the row is already re-pended one
           layer down, by ``Scheduler.handle_blast_radius_expansion``'s
-          acquire-failure branch.  A failed write there comes back as
-          ``BlastRadiusResult.repend_error``, which
-          ``_requeue_on_lock_conflict`` hands to the exit-write ledger.
+          acquire-failure branch, unless that write died.  A failed write
+          there comes back as ``BlastRadiusResult.repend_error``, which
+          ``_requeue_on_lock_conflict`` hands to the exit-write ledger, and
+          leaves the ``(in-progress, NULL claimant)`` shape; why that strand
+          is accepted is docs/task-escalation-state-spec.md §8 E6.
           Routing it through here would RETRY a write whose transient retries
           are already exhausted (dead arm) or duplicate one that landed
           (healthy arm); either way the scheduler has already released the
@@ -6496,7 +6498,7 @@ class TaskWorkflow:
           handler's verdict, whose status write that handler made.
 
         So the strand class this helper closes IS closed for the exits that
-        can produce it.  A future REQUEUED return that EXITS the slot is a new
+        can produce it, save that dead write.  A future REQUEUED return that EXITS the slot is a new
         member and belongs here — that, not the count, is the invariant.
 
         Rejection handling (INV-4). ``Scheduler.set_task_status`` already owns
