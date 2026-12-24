@@ -5914,10 +5914,10 @@ class TaskWorkflow:
         persisted ``metadata.files=plan_files`` and requeued the task to
         pending on its own). Either way it returns the scheduler's
         ``BlastRadiusResult``. A not-applied result means the scheduler has
-        already taken the row out of this slot's hands: either it re-pended
-        the row and released every lock, or (``repend_error``) that write
-        failed with the locks still held. The caller's only correct response
-        is to exit through ``_requeue_on_lock_conflict``.
+        already taken the row out of this slot's hands: it released every
+        lock and re-pended the row, unless ``repend_error`` says that write
+        died, which leaves the row in-progress. The caller's only correct
+        response is to exit through ``_requeue_on_lock_conflict``.
         """
         new_modules = derive_modules(
             plan_files, self.config.lock_depth, task_id=self.task_id,
@@ -6481,10 +6481,15 @@ class TaskWorkflow:
           ``_mark_blocked``, which writes the row itself.
         * ``_requeue_on_lock_conflict`` — the row is already re-pended one
           layer down, by ``Scheduler.handle_blast_radius_expansion``'s
-          acquire-failure branch.  A failed write there comes back as
-          ``BlastRadiusResult.repend_error``, which
-          ``_requeue_on_lock_conflict`` hands to the exit-write ledger.
-          Routing it through here would be a duplicate write.
+          acquire-failure branch, unless that write died.  A failed write
+          there comes back as ``BlastRadiusResult.repend_error``, which
+          ``_requeue_on_lock_conflict`` hands to the exit-write ledger, and
+          leaves the ``(in-progress, NULL claimant)`` shape; why that strand
+          is accepted is docs/task-escalation-state-spec.md §8 E6.
+          Routing it through here would RETRY a write whose transient retries
+          are already exhausted (dead arm) or duplicate one that landed
+          (healthy arm); either way the scheduler has already released the
+          locks.
         * ``_run_single_session`` — its provider-5xx exit IS a member, through
           :meth:`_exit_requeued`. Its other REQUEUED returns are not: it no
           longer uses REQUEUED as a fall-through (its give-up sentinel is
@@ -6493,7 +6498,7 @@ class TaskWorkflow:
           handler's verdict, whose status write that handler made.
 
         So the strand class this helper closes IS closed for the exits that
-        can produce it.  A future REQUEUED return that EXITS the slot is a new
+        can produce it, save that dead write.  A future REQUEUED return that EXITS the slot is a new
         member and belongs here — that, not the count, is the invariant.
 
         Rejection handling (INV-4). ``Scheduler.set_task_status`` already owns
@@ -7917,9 +7922,9 @@ class TaskWorkflow:
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
 
-        # A conflict means the scheduler already re-pended the row and
-        # released every lock (or, with repend_error, failed that write with
-        # the locks held), so this dispatch exits here.
+        # A conflict means the scheduler already released every lock and
+        # re-pended the row (unless repend_error says that write died, which
+        # leaves the row in-progress), so this dispatch exits here.
         plan_files = self.plan.get('files', [])
         if plan_files and not (
             scope := await self._reconcile_plan_scope(plan_files)

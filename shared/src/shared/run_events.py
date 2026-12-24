@@ -129,6 +129,15 @@ class EventType(StrEnum):
     # by evidencing the DURABLE write; persisted=False means the in-memory
     # narrowing applied but the metadata write failed (non-critical).
     set_to_plan = 'set_to_plan'
+    # One row per acquire-failure requeue in
+    # orchestrator/src/orchestrator/scheduler.py::Scheduler.handle_blast_radius_expansion,
+    # on both arms.  data: {modules: the needed lock set, requested: the
+    # additional modules the refused acquire asked for, persisted: whether the
+    # metadata.files write landed, repended: whether the pending write landed,
+    # repend_error: 'Type: message' or null}.  repended=false is the
+    # store-unavailable arm: the locks are released and the row is left
+    # in-progress for the stranded sweep (docs/task-escalation-state-spec.md §8 E6).
+    blast_radius_requeue = 'blast_radius_requeue'
     # A writer's scope moving past its declared files, one row per boundary
     # that had something to apply; the row's phase is the workflow phase the
     # boundary ran in.  Payload: {reason, boundary, role, iteration,

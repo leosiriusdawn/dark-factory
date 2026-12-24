@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _paging_statuses_session import PagingStatusesSession, numbered_statuses
+from _queued_work_rig import build_rig, dispatch, pending, running
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
@@ -4747,20 +4748,50 @@ class TestBlastRadiusRequeueEmitsRelease:
         scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
     @staticmethod
-    async def _requeue(scheduler: Scheduler) -> BlastRadiusResult:
+    async def _dispatch_into_contention(
+        scheduler: Scheduler, schedulers: Schedulers, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """'936' starts through ``acquire_next`` holding HELD, then the contention is arranged.
+
+        The tick is why the scheduler is owned: a ticked Scheduler must be
+        closed (``_scheduler_owner.py``).
+        """
+        schedulers.own(scheduler)
+        row = {
+            'id': '936',
+            'title': 'blast-radius requeue',
+            'status': 'pending',
+            'dependencies': [],
+            'metadata': {'files': [TestBlastRadiusRequeueEmitsRelease.HELD]},
+        }
+        monkeypatch.setattr(scheduler, 'get_tasks', AsyncMock(return_value=[row]))
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == '936', assignment
+        TestBlastRadiusRequeueEmitsRelease._arrange_contention(scheduler)
+
+    @staticmethod
+    async def _requeue(
+        scheduler: Scheduler, *, needed: list[str] | None = None
+    ) -> BlastRadiusResult:
         return await scheduler.handle_blast_radius_expansion(
             '936',
             current=[TestBlastRadiusRequeueEmitsRelease.HELD],
-            needed=[TestBlastRadiusRequeueEmitsRelease.NEEDED],
+            needed=(
+                [TestBlastRadiusRequeueEmitsRelease.NEEDED]
+                if needed is None else needed
+            ),
         )
 
     @staticmethod
-    def _lock_released_events(scheduler: Scheduler) -> list[tuple[str, dict]]:
+    def _events(
+        scheduler: Scheduler, event_type: EventType, *, task_id: str | None = None
+    ) -> list[tuple[str, dict]]:
         event_store = scheduler.event_store
         assert event_store is not None
         return [
             e for e in event_store.events  # type: ignore[attr-defined]
-            if e[0] == str(EventType.lock_released)
+            if e[0] == str(event_type)
+            and (task_id is None or e[1]['task_id'] == task_id)
         ]
 
     @pytest.mark.asyncio
@@ -4783,7 +4814,7 @@ class TestBlastRadiusRequeueEmitsRelease:
             'a healthy conflict requeue re-pends the row, so it carries no '
             f're-pend error; got {result!r}'
         )
-        released = self._lock_released_events(scheduler)
+        released = self._events(scheduler, EventType.lock_released)
         assert len(released) == 1, (
             'the blast-radius requeue must emit exactly one lock_released '
             f'(routing through Scheduler.release); got {released}'
@@ -4795,32 +4826,49 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'status_write_error',
+        [None, RuntimeError('backend unreachable')],
+        ids=['healthy', 'dead_write'],
+    )
     async def test_teardown_release_after_requeue_still_emits_exactly_once(
-        self, scheduler: Scheduler
+        self,
+        scheduler: Scheduler,
+        status_write_error: RuntimeError | None,
+        monkeypatch: pytest.MonkeyPatch,
     ):
-        """Exactly one lock_released per acquire across requeue AND teardown.
+        """Exactly one lock_released per acquire across requeue AND teardown, on both arms.
 
-        The requeue returns False, and the workflow then runs its ordinary
-        slot-exit ``scheduler.release(task_id)``.  That second call must find
-        nothing held and stay silent, so a consumer pairing lock_acquired with
+        The requeue returns a not-applied ``BlastRadiusResult``, and the
+        harness then runs its unconditional slot-exit
+        ``scheduler.release(task_id)``.  That second call must find nothing
+        held and stay silent, so a consumer pairing lock_acquired with
         lock_released sees exactly one close — not two, and (the bypass's
         actual failure mode, where the emptied _held made *both* releases
         silent) not zero.
         """
         self._arrange_contention(scheduler)
+        if status_write_error is not None:
+            monkeypatch.setattr(
+                scheduler,
+                'set_task_status',
+                AsyncMock(side_effect=status_write_error),
+            )
         depth = scheduler.config.lock_depth
         expected = [normalize_lock(self.HELD, depth)]
 
         ok = await self._requeue(scheduler)
         assert ok.applied is False
 
-        # The teardown release the workflow runs when the slot exits.
+        released = self._events(scheduler, EventType.lock_released, task_id='936')
+        assert len(released) == 1, (
+            f'the requeue itself must close the hold exactly once; got {released}'
+        )
+
+        # The teardown release the harness runs when the slot exits.
         scheduler.release('936')
 
-        released = [
-            e for e in self._lock_released_events(scheduler)
-            if e[1]['task_id'] == '936'
-        ]
+        released = self._events(scheduler, EventType.lock_released, task_id='936')
         assert len(released) == 1, (
             'requeue + teardown must close the hold exactly once; got '
             f'{released}'
@@ -4831,57 +4879,200 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
-    async def test_status_write_failure_keeps_locks_held_and_silent(
-        self, scheduler: Scheduler
+    async def test_status_write_failure_still_releases_through_the_single_writer(
+        self,
+        scheduler: Scheduler,
+        schedulers: Schedulers,
+        monkeypatch: pytest.MonkeyPatch,
     ):
-        """The complementary half of INV-6: a failed status write must NOT
-        release.
+        """A dead pending write still releases, through ``Scheduler.release``, after the write was attempted.
 
-        When ``set_task_status`` exhausts its retries the branch early-returns
-        with the locks deliberately still held, so the modules stay reserved
-        for a task that is still nominally in-progress and the next reconcile
-        can revert it.  Since the reroute this is the *only* path that leaves
-        the task dispatched-and-locked, so a refactor that hoisted the release
-        above the try/except — or added one inside the handler — would
-        silently free locks under a running task.
+        The slot is about to end and would release anyway
+        (``slot_lease.py::SlotLease.release``); why the scheduler releases now
+        rather than keeping the locks is docs/task-escalation-state-spec.md §8 E6.
         """
-        self._arrange_contention(scheduler)
+        await self._dispatch_into_contention(scheduler, schedulers, monkeypatch)
+        # Non-vacuity: the dispatch made '936' a live claimant, so the
+        # not-held assertions below are the requeue's doing.
+        assert scheduler.is_actively_held('936'), 'the dispatch must hold 936'
+        assert '936' in scheduler.held_task_ids(), 'the dispatch must hold 936'
+        depth = scheduler.config.lock_depth
         dead = RuntimeError('backend unreachable')
-        scheduler.set_task_status = AsyncMock(  # type: ignore[method-assign]
-            side_effect=dead
-        )
-        scheduler._dispatched.add('936')
-        scheduler._dispatched_priority['936'] = 'medium'
+        order: list[str] = []
+
+        def _note_status_then_die(*_args, **_kwargs) -> None:
+            order.append('status')
+            raise dead
+
+        status_write = AsyncMock(side_effect=_note_status_then_die)
+        monkeypatch.setattr(scheduler, 'set_task_status', status_write)
+        event_store = scheduler.event_store
+        assert event_store is not None
+        real_emit = event_store.emit
+
+        def _spy_emit(event_type, **kwargs) -> int | None:
+            if str(event_type) == str(EventType.lock_released):
+                order.append('release')
+            return real_emit(event_type, **kwargs)
+
+        monkeypatch.setattr(event_store, 'emit', _spy_emit)
 
         result = await self._requeue(scheduler)
 
-        assert result.applied is False
+        assert result == BlastRadiusResult(applied=False, repend_error=dead), (
+            f'a dead pending write is a not-applied result carrying it; got {result!r}'
+        )
         assert result.repend_error is dead, (
             'the dead pending write must come back as the exact error, so the '
             'workflow can report it to its run()-exit write-failure ledger; '
             f'got {result!r}'
         )
         # Non-vacuity: the branch under test is only reached if the status
-        # write was actually attempted (and raised) — without this the
-        # still-held / still-dispatched assertions below would also pass if
-        # the requeue had bailed out earlier for an unrelated reason.
-        assert scheduler.set_task_status.await_count == 1, (  # type: ignore[attr-defined]
+        # write was actually attempted (and raised).
+        assert status_write.await_count == 1, (
             'the status write must have been attempted and raised; got '
-            f'{scheduler.set_task_status.await_count} awaits'  # type: ignore[attr-defined]
+            f'{status_write.await_count} awaits'
         )
-        assert scheduler.lock_table.is_held('936'), (
-            'locks must stay held when the status write fails, else another '
-            'task claims the modules of a still-in-progress task'
+        assert scheduler.is_actively_held('936') is False, (
+            'kept locks or a kept dispatch guard read as a live claimant to '
+            'TaskGroundTruth._resolve_live_claimant, so the stranded sweep '
+            'would leave the row until restart'
         )
-        assert self._lock_released_events(scheduler) == [], (
-            'no lock_released may be emitted on the status-write-failed path'
+        assert '936' not in scheduler.held_task_ids(), (
+            'held_task_ids feeds the claimant lease; a kept hold would keep '
+            'stamping the row as owned by this process'
         )
-        assert '936' in scheduler._dispatched, (
-            'the task stays dispatched for reconcile to recover'
+        released = self._events(scheduler, EventType.lock_released, task_id='936')
+        assert len(released) == 1, (
+            'the dead-write arm must close the hold exactly once, through '
+            f'Scheduler.release; got {released}'
         )
-        assert '936' not in scheduler._requeue_until, (
-            'no requeue happened, so no cooldown may be armed'
+        assert released[0][1]['data'].get('modules') == [
+            normalize_lock(self.HELD, depth)
+        ], f'lock_released must carry the held modules; got {released[0][1]["data"]}'
+        assert order.index('status') < order.index('release'), (
+            'the pending write must be attempted before the release (INV-6); '
+            f'got {order}'
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('status_write_error', 'repended', 'rendered_error'),
+        [
+            (None, True, None),
+            (
+                RuntimeError('backend unreachable'),
+                False,
+                'RuntimeError: backend unreachable',
+            ),
+        ],
+        ids=['healthy', 'dead_write'],
+    )
+    @pytest.mark.parametrize(
+        ('needed', 'requested'),
+        [([NEEDED], [NEEDED]), ([HELD, NEEDED], [NEEDED])],
+        ids=['shift', 'widen'],
+    )
+    async def test_conflict_requeue_event_tells_the_arms_apart(
+        self,
+        scheduler: Scheduler,
+        needed: list[str],
+        requested: list[str],
+        status_write_error: RuntimeError | None,
+        repended: bool,
+        rendered_error: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Every acquire-failure requeue leaves one blast_radius_requeue row, whose ``repended`` names the arm.
+
+        On the widen the task already holds part of what it needs, so
+        ``modules`` (the whole needed set) and ``requested`` (what the
+        refused acquire asked for) differ.
+        """
+        self._arrange_contention(scheduler)
+        if status_write_error is not None:
+            monkeypatch.setattr(
+                scheduler,
+                'set_task_status',
+                AsyncMock(side_effect=status_write_error),
+            )
+        depth = scheduler.config.lock_depth
+
+        await self._requeue(scheduler, needed=needed)
+
+        rows = self._events(scheduler, EventType.blast_radius_requeue, task_id='936')
+        assert len(rows) == 1, (
+            f'one blast_radius_requeue row per conflict requeue; got {rows}'
+        )
+        assert rows[0][1]['data'] == {
+            'modules': sorted(normalize_lock(m, depth) for m in needed),
+            'requested': [normalize_lock(m, depth) for m in requested],
+            'persisted': True,
+            'repended': repended,
+            'repend_error': rendered_error,
+        }
+
+    @pytest.mark.asyncio
+    async def test_conflict_requeue_event_records_a_files_persist_that_did_not_land(
+        self, scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch
+    ):
+        """``persisted`` is False when the metadata.files write is refused; the requeue still re-pends and releases."""
+        self._arrange_contention(scheduler)
+        monkeypatch.setattr(
+            scheduler,
+            'update_task',
+            AsyncMock(
+                side_effect=MetadataWriteFailed.refused(
+                    '936', {'error': 'no', 'error_type': 'X'}
+                )
+            ),
+        )
+        depth = scheduler.config.lock_depth
+
+        result = await self._requeue(scheduler)
+
+        assert result == BlastRadiusResult(applied=False), result
+        rows = self._events(scheduler, EventType.blast_radius_requeue, task_id='936')
+        assert [row[1]['data'] for row in rows] == [{
+            'modules': [normalize_lock(self.NEEDED, depth)],
+            'requested': [normalize_lock(self.NEEDED, depth)],
+            'persisted': False,
+            'repended': True,
+            'repend_error': None,
+        }]
+
+    @pytest.mark.asyncio
+    async def test_conflict_requeue_event_is_recorded_on_the_sealed_only_arm(
+        self, schedulers: Schedulers, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A widening only sealed attempts refuse requeues uncounted, and still leaves its blast_radius_requeue row."""
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
+        rig.sealed('S', 'g.py')
+        await dispatch(rig, pending('N', 'a.py'), running('S', 'g.py'))
+        monkeypatch.setattr(
+            rig.scheduler, 'get_task', AsyncMock(return_value=running('N', 'a.py'))
+        )
+        monkeypatch.setattr(rig.scheduler, 'update_task', AsyncMock(return_value=None))
+
+        result = await rig.scheduler.handle_blast_radius_expansion(
+            'N', ['a.py'], ['a.py', 'g.py'], persist_files=['a.py', 'g.py'],
+        )
+
+        assert result == BlastRadiusResult(
+            applied=False, counts_against_requeue_cap=False
+        ), result
+        rows = [
+            event['data']
+            for event in rig.store.fetch_events_by_type(EventType.blast_radius_requeue)
+            if event['task_id'] == 'N'
+        ]
+        assert rows == [{
+            'modules': ['a.py', 'g.py'],
+            'requested': ['g.py'],
+            'persisted': True,
+            'repended': True,
+            'repend_error': None,
+        }]
 
     @pytest.mark.asyncio
     async def test_status_write_precedes_lock_release(
