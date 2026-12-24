@@ -684,6 +684,7 @@ def test_cli_default_parking_root_derived_from_repo(tmp_path):
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     report = json.loads(result.stdout)
     assert report["root"] == str(repo / ".worktrees-orphaned")
+    assert report["repo"] == str(repo)
 
 
 # ---------------------------------------------------------------------------
@@ -1364,3 +1365,102 @@ def test_sweep_target_is_frozen():
     for field in dataclasses.fields(target):
         with pytest.raises(dataclasses.FrozenInstanceError):
             setattr(target, field.name, Path("/elsewhere"))
+
+
+# ---------------------------------------------------------------------------
+# Every known root is swept, one JSON report line per root (boundary row 25)
+# ---------------------------------------------------------------------------
+
+def _roots_env(roots: list[Path] | None = None) -> dict[str, str]:
+    """This process's env without an inherited roots list, plus *roots* if given."""
+    env = {key: value for key, value in os.environ.items() if key != KNOWN_PROJECT_ROOTS_ENV}
+    if roots is not None:
+        env[KNOWN_PROJECT_ROOTS_ENV] = ",".join(str(root) for root in roots)
+    return env
+
+
+def _repo_under(tmp_path: Path, name: str) -> Path:
+    base = tmp_path / name
+    base.mkdir()
+    return _init_repo(base)
+
+
+def _reports(stdout: str) -> list[dict]:
+    return [json.loads(line) for line in stdout.splitlines()]
+
+
+def test_cli_sweeps_every_known_root_one_report_per_root(tmp_path):
+    r1 = _repo_under(tmp_path, "r1")
+    clean = _add_parking(r1, f"2920-{TS_OLD}")
+    dirty = _add_parking(r1, f"_lane-0-{TS_LANE}", dirty=True)
+
+    r2 = _repo_under(tmp_path, "r2")
+    foreign = _add_normal_worktree(r2, "lane-0")
+    shutil.rmtree(foreign)
+
+    r3 = tmp_path / "r3"
+    r3.mkdir()
+
+    r2_refs = _ref_snapshot(r2)
+    r2_porcelain = _git(r2, "worktree", "list", "--porcelain").stdout
+
+    result = _run_cli(
+        "--now", str(CLI_NOW), "--min-age-hours", "48", env=_roots_env([r1, r2, r3])
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    reports = _reports(result.stdout)
+    assert [report["repo"] for report in reports] == [str(r1), str(r2), str(r3)]
+    first, second, third = reports
+
+    assert first["reclaimed"] == 2
+    assert first["park_committed"] == 1
+    assert first["refused_target"] is False
+    assert not clean.exists()
+    assert not dirty.exists()
+    assert _branch_resolves(r1, f"task/2920-{TS_OLD}")
+    assert _branch_resolves(r1, f"task/_lane-0-{TS_LANE}")
+    assert _git(r1, "show", f"task/_lane-0-{TS_LANE}:wip.txt").stdout == "uncommitted work\n"
+
+    assert second["scanned"] == 0
+    assert second["reclaimed"] == 0
+    assert second["refused_target"] is False
+    assert second["pruned"] is False
+    assert _ref_snapshot(r2) == r2_refs
+    assert _git(r2, "worktree", "list", "--porcelain").stdout == r2_porcelain
+    assert foreign.resolve() in _worktree_paths(r2)
+
+    assert third["refused_target"] is True
+    assert third["reclaimed"] == 0
+    assert "REFUSING" in result.stderr
+    assert str(r3) in result.stderr
+
+
+def test_cli_repo_narrows_to_one_root_even_when_roots_are_listed(tmp_path):
+    r1 = _repo_under(tmp_path, "r1")
+    _add_parking(r1, f"2920-{TS_OLD}")
+    r2 = _repo_under(tmp_path, "r2")
+    r2_parking = _add_parking(r2, f"2920-{TS_OLD}")
+    r2_refs = _ref_snapshot(r2)
+
+    result = _run_cli(
+        "--repo", str(r1),
+        "--now", str(CLI_NOW),
+        "--min-age-hours", "48",
+        env=_roots_env([r2]),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    reports = _reports(result.stdout)
+    assert [report["repo"] for report in reports] == [str(r1)]
+    assert reports[0]["reclaimed"] == 1
+    assert r2_parking.exists()
+    assert _ref_snapshot(r2) == r2_refs
+
+
+def test_cli_parking_root_without_repo_is_a_usage_error(tmp_path):
+    result = _run_cli("--parking-root", str(tmp_path / "p"), env=_roots_env())
+
+    assert result.returncode == 2, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert "--repo" in result.stderr
+    assert result.stdout == ""
