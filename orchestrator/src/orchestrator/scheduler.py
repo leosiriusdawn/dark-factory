@@ -9186,7 +9186,9 @@ class Scheduler:
         if self._override_store:
             try:
                 for tid, row in self._override_store.get_pin_queue(self._project_root):
-                    pin_queue.append(PinQueueEntry(task_id=tid, order=row.pin_order))
+                    pin_queue.append(
+                        PinQueueEntry(task_id=tid, order=row.pin_order, source=row.source),
+                    )
             except Exception:
                 if not self._override_store_warned:
                     self._override_store_warned = True
@@ -9206,6 +9208,8 @@ class Scheduler:
                         pinned=row.pinned,
                         reserve_now=row.reserve_now,
                         ttl_until=row.ttl_until.isoformat() if row.ttl_until else None,
+                        source=row.source,
+                        pin_order=row.pin_order,
                     )
             except Exception:
                 if not self._override_store_warned:
