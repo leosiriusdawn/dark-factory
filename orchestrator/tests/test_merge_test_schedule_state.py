@@ -20,6 +20,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict, ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.leaks import LeakClass, LeakRow
 from orchestrator.merge_test_schedule.model import (
     PRICED_CLASSES,
     FileClass,
@@ -41,16 +42,19 @@ from orchestrator.merge_test_schedule.plan import (
 )
 from orchestrator.merge_test_schedule.state import (
     BoundBreach,
-    LeakRow,
     MainMove,
     ModeState,
     ScheduleStore,
     WouldLeakRow,
     advance_cursor,
     cache_guard_flags,
+    classify_leak,
+    close_leak,
     effective_mode,
     last_green_main_commit,
     left_out_at,
+    move_seqs,
+    open_leak,
     read_leaks,
     read_mode_state,
     read_model_fit,
@@ -1217,46 +1221,200 @@ class TestReadModelFits:
         assert f'model fit {bad}' in result.detail
 
 
-def _insert_leak(store: ScheduleStore, *row) -> None:
-    """Leaf B4 writes the leak table; until then a test inserts its rows by hand."""
-    with sqlite3.connect(store.path) as conn:
-        conn.execute(
-            'INSERT INTO leak (episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
-            'members_exposed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            row,
+_OLD_LEAK_SCHEMA = (
+    'CREATE TABLE leak (episode_id TEXT PRIMARY KEY, file TEXT, leak_class TEXT, cause_sha TEXT, '
+    'cause_task_id TEXT, detected_by TEXT, move_seq INTEGER, members_exposed INTEGER)'
+)
+
+
+def _pending(episode_id='e1', file=F, *, first_red_sha='b' * 40, opened_at=NOW) -> LeakRow:
+    return LeakRow(
+        episode_id=episode_id, file=file, leak_class=LeakClass.PENDING, cause_sha=None, cause_task_id=None,
+        detected_by='ROOT_CONTROL', move_seq=None, members_exposed=None, first_red_sha=first_red_sha,
+        opened_at=opened_at,
+    )
+
+
+async def _classify(store, episode_id='e1', file=F, *, leak_class=LeakClass.SCHEDULE, move_seq=3, **fields):
+    facts = dict(cause_sha='c' * 40, cause_task_id='101', last_green_sha='a' * 40, classified_at=NOW)
+    return await classify_leak(
+        store, episode_id, file, leak_class=leak_class, move_seq=move_seq, **{**facts, **fields},
+    )
+
+
+async def _seqs(store) -> dict[str, int]:
+    moves = await read_newest_moves(store, 100)
+    assert isinstance(moves, tuple), moves
+    return {move.tip_commit: move.seq for move in moves}
+
+
+@pytest.mark.asyncio
+class TestLeakRows:
+    """The leak table's writers (task 12440), keyed (episode_id, file); moves are seeded through record_move."""
+
+    async def test_open_writes_a_row_once(self, store):
+        row = _pending()
+
+        assert await open_leak(store, row) is True
+        assert await open_leak(store, dataclasses.replace(row, detected_by='SCAN')) is False
+
+        assert await read_leaks(store) == (row,)
+
+    async def test_two_files_of_one_episode_are_two_rows(self, store):
+        await open_leak(store, _pending('e1', F))
+        await open_leak(store, _pending('e1', G))
+
+        leaks = await read_leaks(store)
+
+        assert isinstance(leaks, tuple)
+        assert [(leak.episode_id, leak.file) for leak in leaks] == [('e1', F), ('e1', G)]
+
+    async def test_classify_sets_the_class_and_its_facts_once(self, store):
+        await open_leak(store, _pending())
+        later = NOW + timedelta(minutes=5)
+
+        assert await _classify(store, classified_at=later) is True
+        assert await _classify(store, leak_class=LeakClass.UNSETTLED, cause_sha=None, move_seq=None) is False
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        (leak,) = leaks
+        assert leak.leak_class is LeakClass.SCHEDULE
+        assert leak == dataclasses.replace(
+            _pending(), leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='101', move_seq=3,
+            last_green_sha='a' * 40, classified_at=later,
         )
+
+    async def test_classify_of_no_row_is_false(self, store):
+        assert await _classify(store) is False
+
+    async def test_close_counts_the_lane_members_landed_after_the_cause_up_to_the_clearing_move(
+        self, repo, git, store,
+    ):
+        seed = repo.head()
+        cause = repo.commit({'README.md': '1\n'})
+        await _move(store, git, cause, 'k1', members=2, moved_from=seed)
+        after = repo.commit({'README.md': '2\n'})
+        await _move(store, git, after, 'k2', members=3)
+        direct = repo.commit({'README.md': '3\n'})
+        clearing = repo.commit({'README.md': '4\n'})
+        await _move(store, git, clearing, 'k3', members=4, moved_from=direct)
+        beyond = repo.commit({'README.md': '5\n'})
+        await _move(store, git, beyond, 'k4', members=5)
+        seqs = await _seqs(store)
+        await open_leak(store, _pending())
+        await _classify(store, move_seq=seqs[cause])
+        closed_at = NOW + timedelta(hours=1)
+
+        closed = await close_leak(store, 'e1', F, moved_sha=clearing, closed_at=closed_at)
+
+        assert closed is not None
+        assert closed.members_exposed == 3 + 4
+        assert closed.closed_at == closed_at
+        assert not closed.is_open
+        assert await read_leaks(store) == (closed,)
+        assert await close_leak(store, 'e1', F, moved_sha=beyond, closed_at=closed_at) is None
+
+    @pytest.mark.parametrize('clearing', ['none', 'unrecorded'])
+    async def test_close_at_an_unknown_clearing_move_counts_nothing(self, repo, git, store, clearing):
+        cause = repo.commit({'README.md': '1\n'})
+        await _move(store, git, cause, 'k1')
+        await open_leak(store, _pending())
+        await _classify(store, move_seq=(await _seqs(store))[cause])
+        moved_sha = None if clearing == 'none' else 'f' * 40
+
+        closed = await close_leak(store, 'e1', F, moved_sha=moved_sha, closed_at=NOW)
+
+        assert closed is not None
+        assert closed.members_exposed is None
+        assert closed.closed_at == NOW
+
+    async def test_close_of_a_row_with_no_cause_move_counts_nothing(self, repo, git, store):
+        clearing = repo.commit({'README.md': '1\n'})
+        await _move(store, git, clearing, 'k1', members=4)
+        await open_leak(store, _pending())
+
+        closed = await close_leak(store, 'e1', F, moved_sha=clearing, closed_at=NOW)
+
+        assert closed is not None
+        assert closed.members_exposed is None
+        assert closed.leak_class is LeakClass.PENDING
+
+    async def test_close_of_no_row_is_none(self, store):
+        assert await close_leak(store, 'e1', F, moved_sha=None, closed_at=NOW) is None
+
+    async def test_move_seqs_maps_each_recorded_tip_and_omits_the_rest(self, repo, git, store):
+        first = repo.commit({'README.md': '1\n'})
+        await _move(store, git, first, 'k1')
+        second = repo.commit({'README.md': '2\n'})
+        await _move(store, git, second, 'k2')
+        seqs = await _seqs(store)
+
+        assert await move_seqs(store, [second, 'f' * 40, first]) == {first: seqs[first], second: seqs[second]}
+        assert await move_seqs(store, []) == {}
+
+    async def test_move_seqs_of_a_store_that_does_not_exist_is_empty_and_never_created(self, store):
+        assert await move_seqs(store, ['f' * 40]) == {}
+        assert not store.path.exists()
+
+    async def test_an_old_schema_store_keeps_its_row_and_takes_a_second_file_of_the_episode(self, store):
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(_OLD_LEAK_SCHEMA)
+            conn.execute(
+                'INSERT INTO leak VALUES (?, ?, ?, ?, ?, ?, ?, ?)', ('e1', F, 'SCHEDULE', 'c' * 40, '101', 'PROBE', 4, 2),
+            )
+        conn.close()
+        old = LeakRow(
+            episode_id='e1', file=F, leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='101',
+            detected_by='PROBE', move_seq=4, members_exposed=2,
+        )
+
+        assert await read_leaks(store) == (old,)
+        assert await open_leak(store, _pending('e1', G)) is True
+
+        assert await read_leaks(store) == (old, _pending('e1', G))
+
+    async def test_a_stored_class_that_is_no_leak_class_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE leak SET leak_class = 'MAIN'")
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+
+    async def test_a_naive_stored_time_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute('UPDATE leak SET opened_at = ?', (NOW.replace(tzinfo=None).isoformat(),))
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
 
 
 @pytest.mark.asyncio
 class TestReadLeaks:
-    """The leak table's rows (task 12430); no producer writes them before leaf B4."""
+    """The leak table's rows in write order (task 12430), written through the leak writers."""
 
     async def test_rows_come_back_in_write_order_with_every_column(self, store):
-        await write_model_fit(store, _fit(fit_id=0), source_counts={})
-        _insert_leak(store, 'ep-z', F, 'SCHEDULE', 'c' * 40, '777', 'probe', 4, 2)
-        _insert_leak(store, 'ep-a', G, 'MAIN', None, None, 'lane', None, None)
+        await open_leak(store, _pending('ep-z', F))
+        await open_leak(store, _pending('ep-a', G, first_red_sha=None))
+        await _classify(store, 'ep-z', F, cause_task_id='777', move_seq=4)
 
         leaks = await read_leaks(store)
 
         assert leaks == (
-            LeakRow(
-                episode_id='ep-z', file=F, leak_class='SCHEDULE', cause_sha='c' * 40, cause_task_id='777',
-                detected_by='probe', move_seq=4, members_exposed=2,
+            dataclasses.replace(
+                _pending('ep-z', F), leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='777',
+                move_seq=4, last_green_sha='a' * 40, classified_at=NOW,
             ),
-            LeakRow(
-                episode_id='ep-a', file=G, leak_class='MAIN', cause_sha=None, cause_task_id=None,
-                detected_by='lane', move_seq=None, members_exposed=None,
-            ),
+            _pending('ep-a', G, first_red_sha=None),
         )
-
-    async def test_a_leak_row_is_frozen(self):
-        row = LeakRow(
-            episode_id='e', file=F, leak_class='SCHEDULE', cause_sha=None, cause_task_id=None, detected_by=None,
-            move_seq=None, members_exposed=None,
-        )
-        field = 'file'
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(row, field, G)
 
     async def test_an_empty_table_is_no_rows(self, repo, git, store):
         await _move(store, git, repo.head(), 'k1')
