@@ -3368,6 +3368,7 @@
     "orchestrator/tests/test_merge_lane_rule_rates.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_scan_known_red.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_scan_lane.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_merge_lane_speculative_conflict_on_dead_base.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_stacked_dispatch.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_stale_candidate.py": {"patch_targets": ["git_read.run_in_worktree_triple"], "private_reads": 0},
     "orchestrator/tests/test_merge_lane_suspension.py": {"patch_targets": [], "private_reads": 0},
