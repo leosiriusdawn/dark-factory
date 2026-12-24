@@ -13244,7 +13244,9 @@ class Harness:
         main = GitCli(project_root, git.main_branch)
 
         async def last_green(file: str) -> str | None:
-            return await asyncio.to_thread(last_green_main_commit, store, main, file)
+            return await asyncio.to_thread(
+                last_green_main_commit, store, main, file, config=self.config.merge_test_schedule,
+            )
 
         return KnownRedLeakTracker(
             book=lambda: self._known_red_book,

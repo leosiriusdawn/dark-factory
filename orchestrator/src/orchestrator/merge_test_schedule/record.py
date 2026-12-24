@@ -25,7 +25,7 @@ from escalation.dedupe import DedupeConfig, content_fingerprint_key, submit_or_d
 from escalation.models import Escalation
 from shared.run_events import EventType
 
-from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.git_reads import GitCli, ScheduleGit
 from orchestrator.merge_test_schedule.model import Mode, RunReason, ScheduleParams, is_scheduling
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.event_store import EventStore
     from orchestrator.merge_lane.tested_tree import TestedTree
+    from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
     from orchestrator.verify import VerifyResult
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,8 @@ class ScheduledDispatch:
     planned: MergeTestSelection | ScheduleUnavailable
     tree: ScheduleTree | None
     store: ScheduleStore | None = None
+    git: ScheduleGit | None = None
+    config: MergeTestScheduleConfig | None = None
 
     @property
     def selection(self) -> MergeTestSelection | None:
@@ -367,7 +370,7 @@ async def _plan(
     dispatch = ScheduledDispatch(
         run_key=uuid.uuid4().hex, configured=configured, mode=configured, params=params, snapshot=None,
         planned=ScheduleUnavailable(ScheduleUnavailableReason.STATE_UNREADABLE, 'not planned'), tree=tree,
-        store=store,
+        store=store, git=_git_of(config), config=schedule,
     )
     try:
         return await _planned(dispatch, config, module_configs, cursor, now)
@@ -386,8 +389,8 @@ async def _planned(
     cursor: int | None,
     now: datetime,
 ) -> ScheduledDispatch:
-    store = dispatch.store
-    assert store is not None
+    store, git = dispatch.store, dispatch.git
+    assert store is not None and git is not None
     schedule = config.merge_test_schedule
     mode_state = await read_mode_state(store)
     if isinstance(mode_state, ScheduleUnavailable):
@@ -406,7 +409,7 @@ async def _planned(
     since = now - timedelta(days=schedule.older_red_days)
     flake_rows = await asyncio.to_thread(recent_red_rows, project_root, since)
     snapshot = await read_snapshot(
-        store, _git_of(config), flake_rows, dispatch.tree.tree, dispatch.tree.in_flight_below, module_configs,
+        store, git, flake_rows, dispatch.tree.tree, dispatch.tree.in_flight_below, module_configs,
         frozenset(), False, now, config=schedule, cursor=at,
     )
     if isinstance(snapshot, ScheduleUnavailable):
@@ -428,10 +431,13 @@ async def record_verdict_outcome(
 
     Never raises: a store fault is a WARNING.
     """
-    if dispatch is None or dispatch.store is None or dispatch.snapshot is None:
+    if dispatch is None or dispatch.snapshot is None:
+        return
+    store, git, schedule = dispatch.store, dispatch.git, dispatch.config
+    if store is None or git is None or schedule is None:
         return
     try:
-        await _record_verdict_outcome(dispatch, dispatch.store, dispatch.snapshot, verdict, module_configs,
+        await _record_verdict_outcome(dispatch, store, git, schedule, dispatch.snapshot, verdict, module_configs,
                                       tip_commit, infrastructure_red, now)
     except Exception as exc:  # S1: recording never fails a merge verify
         logger.warning('merge test schedule: verdict of %s unrecorded: %r', dispatch.run_key, exc, exc_info=True)
@@ -440,6 +446,8 @@ async def record_verdict_outcome(
 async def _record_verdict_outcome(
     dispatch: ScheduledDispatch,
     store: ScheduleStore,
+    git: ScheduleGit,
+    schedule: MergeTestScheduleConfig,
     snapshot: ScheduleSnapshot,
     verdict: VerifyResult,
     module_configs: Sequence[ModuleConfig],
@@ -451,7 +459,9 @@ async def _record_verdict_outcome(
     selection = dispatch.selection
     credits = credited(selection, enumeration, (module.prefix for module in module_configs), verdict)
     if credits:
-        await record_verdict(store, selection, credits, tip_commit, dispatch.run_key, dispatch.mode, now=now)
+        await record_verdict(
+            store, git, selection, credits, tip_commit, dispatch.run_key, dispatch.mode, now=now, config=schedule,
+        )
     if dispatch.mode is not Mode.LOG or selection is None or verdict.passed or infrastructure_red:
         return
     leaked = _would_leaked_files(verdict, enumeration, selection)
