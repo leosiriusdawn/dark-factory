@@ -45,7 +45,13 @@ from fused_memory.maintenance.triage_audit import (
 )
 from fused_memory.maintenance.triage_readers import Clutter, Question, ReaderId
 from fused_memory.maintenance.triage_sweep_evidence import SweepRating
-from fused_memory.services.triage_evidence import EvaluatedTrial, Phase, TrialRecord, WorkState
+from fused_memory.services.triage_evidence import (
+    SEPARATIONS,
+    EvaluatedTrial,
+    Phase,
+    TrialRecord,
+    WorkState,
+)
 from fused_memory.services.triage_observation import (
     ObservedAction,
     ShadowVerdict,
@@ -58,7 +64,6 @@ __all__ = [
     'MISSING_USAGE_INPUT_TOKENS',
     'MISSING_USAGE_OUTPUT_TOKENS',
     'PENDING_FLAGS',
-    'SEPARATIONS',
     'Arm',
     'CohortOp',
     'Component',
@@ -80,7 +85,6 @@ MISSING_USAGE_INPUT_TOKENS: Final = 32_000
 #: ...and as the judge's whole output allowance (``server/write_triage_judge.py``'s max_output_tokens).
 MISSING_USAGE_OUTPUT_TOKENS: Final = 2_048
 
-SEPARATIONS: Final = frozenset({ObservedAction.STANDALONE, ObservedAction.STANDALONE_WITH_PREVIEW})
 DECISIVE_RATINGS: Final = frozenset({SweepRating.WRONG, SweepRating.USEFUL})
 #: Op facts that say evidence is still owed.
 PENDING_FLAGS: Final = frozenset({OpFlag.UNRESOLVED, OpFlag.OVERDUE})
@@ -754,8 +758,9 @@ def cohort_ops(
     MISSING, and so is an unhashed link. A verdict is pending only on a hashed
     link whose candidate work is still pending, so an unhashed link is never
     owed one; a link whose work ended without a verdict is priced
-    baseline-only, the candidate never having run. Delivery and duplicate checks
-    are left unknown for the caller to supply.
+    baseline-only, the candidate never having run. A treated separation's
+    delivery is derived from its receipt (:func:`_delivered`); the duplicate
+    checks are left unknown for the caller to supply.
 
     *prior* maps an op id to the op this function returned at the caller's
     previous evaluation, which the caller persisted unchanged; the caller never
@@ -807,13 +812,14 @@ def cohort_ops(
         flags = audit.flags if audit is not None else frozenset()
         before = prior.get(_op_id(record))
         kept = _last_resolved(before)
+        arm = arm_of(record)
         if trial.pair is None and kept is not None:
             readers, flags = kept.readers, kept.standing_flags(flags)
         op = CohortOp(
             op_id=_op_id(record),
             project_id=record.project_id,
             settled_at=record.settled_at,
-            arm=arm_of(record),
+            arm=arm,
             parent_id=parent_id,
             sweep=sweep,
             action=action,
@@ -822,11 +828,24 @@ def cohort_ops(
             cost=write_cost(measures, verdict, candidate_due=candidate_due),
             verdict_pending=pending,
             pair_erased=trial.pair_erased,
+            delivered=_delivered(record, action, arm),
         )
         if op.owes_evidence:
             op = dataclasses.replace(op, owed_since=_owed_since(op, before, now), last_resolved=kept)
         ops.append(op)
     return tuple(ops)
+
+
+def _delivered(record: TrialRecord, action: ObservedAction | None, arm: Arm) -> bool | None:
+    """Whether a treated separation reached the store as decided; ``None`` for any other op.
+
+    Delivered means the receipt stored a standalone, carrying a related-note
+    reference to the pair's parent exactly when the action asked for a preview.
+    """
+    if arm is not Arm.TREATED or action not in SEPARATIONS:
+        return None
+    wanted = record.parent_id if action is ObservedAction.STANDALONE_WITH_PREVIEW else None
+    return record.linked_parent_id is None and record.related_earlier_id == wanted
 
 
 def _last_resolved(before: CohortOp | None) -> ResolvedEvidence | None:

@@ -35,6 +35,7 @@ from _triage_observer_fixtures import (
     capture,
     journal_intent,
     journal_write_op,
+    live_request,
     open_journal,
     parent_record,
     shadow_store,
@@ -44,11 +45,24 @@ from _triage_observer_fixtures import (
 )
 from server.write_triage_harness import configure_triage_config
 
+from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server import triage_candidate, write_triage
-from fused_memory.server.triage_candidate import CallerControl, CallFault, CandidateAction
+from fused_memory.server.triage_candidate import (
+    CallerControl,
+    CallFault,
+    CandidateAction,
+    CandidateDecision,
+    decide_candidate,
+)
+from fused_memory.server.triage_candidate_lane import CandidateLane
 from fused_memory.server.triage_observer import ParentReader as ParentReaderFn
-from fused_memory.server.triage_observer import TriageCapture, TriageObserver, settings_digest
+from fused_memory.server.triage_observer import (
+    TriageCapture,
+    TriageObserver,
+    receipt_of,
+    settings_digest,
+)
 from fused_memory.services.triage_evidence import (
     EpochState,
     GapReason,
@@ -57,6 +71,7 @@ from fused_memory.services.triage_evidence import (
     ReceiptState,
     SettleOutcome,
     Tally,
+    TransitionCause,
     TriageLimits,
     TrialRecord,
     TrialState,
@@ -82,7 +97,12 @@ from fused_memory.services.triage_store import (
     TriageStoreUnavailable,
     UnavailableReason,
 )
-from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
+from fused_memory.services.write_journal import (
+    JournaledIntent,
+    Mem0IntentStatus,
+    Mem0WriteReceipt,
+    WriteJournal,
+)
 
 pytestmark = pytest.mark.medium
 
@@ -570,6 +590,31 @@ class TestSettleOffered:
         assert fresh.state is TrialState.OFFERED
 
 
+class TestReceiptOf:
+    """The one journal-to-store mapping carries the stored note's related-note reference."""
+
+    _AT = datetime(2026, 12, 24, tzinfo=UTC)
+
+    def _receipt(self, *intents: JournaledIntent) -> Receipt:
+        return receipt_of(
+            Mem0WriteReceipt('op', intents, write_op_logged=True, write_op_success=True),
+            offered_at=self._AT, now=self._AT, grace=GRACE,
+        )
+
+    def test_a_single_completed_intent_carries_its_earlier_id(self):
+        receipt = self._receipt(
+            JournaledIntent(Mem0IntentStatus.COMPLETED, ('m-1',), None, related_earlier_id='e-1'),
+        )
+        assert receipt.related_earlier_id == 'e-1'
+
+    def test_two_completed_intents_carry_none_as_the_link_does(self):
+        receipt = self._receipt(
+            JournaledIntent(Mem0IntentStatus.COMPLETED, ('m-1',), 'p-1', related_earlier_id='e-1'),
+            JournaledIntent(Mem0IntentStatus.COMPLETED, ('m-2',), 'p-1', related_earlier_id='e-1'),
+        )
+        assert (receipt.linked_parent_id, receipt.related_earlier_id) == (None, None)
+
+
 class TestAuditJournal:
     @pytest.mark.asyncio
     async def test_counts_a_missing_offer_once_and_settles_a_known_write(
@@ -883,6 +928,10 @@ def _tagged(name: str) -> str:
     return f'{CHILD_TEXT} trial-{name}'
 
 
+def _lane(transport: CandidateTransport, clock: SettableClock) -> CandidateLane:
+    return CandidateLane(transport, config=TriageRolloutConfig(), clock=clock)
+
+
 class TestScorePending:
     async def _settled_pairs(
         self, observer: TriageObserver, journal: WriteJournal, reader: ParentReader, names: list[str],
@@ -908,7 +957,7 @@ class TestScorePending:
     @pytest.mark.asyncio
     async def test_scores_only_settled_linked_pairs_two_at_a_time(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
-        reader: ParentReader,
+        reader: ParentReader, clock: SettableClock,
     ):
         store, _ = live
         scored = await self._settled_pairs(
@@ -941,7 +990,7 @@ class TestScorePending:
             {'trial-malformed': candidate_reply('not json at all')}, await_peak=2,
         )
 
-        summary = await settling.score_pending(transport, limit=50)
+        summary = await settling.score_pending(_lane(transport, clock), limit=50)
 
         assert transport.trials_sent([f'trial-{n}' for n in [*scored, *unscored]]) == {
             f'trial-{n}' for n in scored
@@ -969,20 +1018,191 @@ class TestScorePending:
             assert evidence is not None and evidence.verdict is None, name
 
     @pytest.mark.asyncio
+    async def test_a_trial_decided_live_is_finished_without_a_verdict_or_a_call(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+        reader: ParentReader, clock: SettableClock,
+    ):
+        store, _ = live
+        ops = await self._settled_pairs(settling, journal, reader, ['u-1', 'u-2'])
+        transport = CandidateTransport()
+
+        async def every_trial(_record: object) -> bool:
+            return True
+
+        summary = await settling.score_pending(_lane(transport, clock), limit=50, decided_live=every_trial)
+
+        assert transport.sent == []
+        assert summary.live_unrecorded == 2
+        assert sum(summary.counts.values()) == 0
+        for op in ops.values():
+            evidence = await store.trial_evidence(op)
+            assert evidence is not None
+            assert evidence.verdict is None
+            assert evidence.record.work is WorkState.DONE
+
+    @pytest.mark.asyncio
     async def test_a_throttle_stops_the_pass_with_its_retry_after(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
-        reader: ParentReader,
+        reader: ParentReader, clock: SettableClock,
     ):
         store, _ = live
         await self._settled_pairs(settling, journal, reader, ['t-1', 't-2', 't-3', 't-4'])
         transport = CandidateTransport({'trial-t-': throttled(30)})
 
-        summary = await settling.score_pending(transport, limit=50)
+        summary = await settling.score_pending(_lane(transport, clock), limit=50)
 
         assert summary.stopped_by is CallFault.THROTTLED
         assert summary.retry_after_seconds == 30
         assert len(transport.trials_sent([f'trial-t-{i}' for i in range(1, 5)])) <= 2
         assert len(await store.pending_work(50)) >= 2
+
+
+class TestLiveReports:
+    """record_live hands the live writer's decision to the drainer, which records it as the trial's verdict."""
+
+    async def _decision(self) -> CandidateDecision:
+        return await decide_candidate(live_request('live-x'), model_call=CandidateTransport())
+
+    async def _offered(self, observer: TriageObserver, reader: ParentReader, name: str = 'l-1') -> str:
+        parent = f'mem-parent-{name}'
+        reader.answers = {**reader.answers, parent: parent_record(parent)}
+        return observer.offer(capture(f'wk-{name}', decision=attach_decision(parent), content=_tagged(name)))
+
+    @pytest.mark.asyncio
+    async def test_a_live_decision_becomes_the_trial_verdict(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], reader: ParentReader,
+    ):
+        store, _ = live
+        decision = await self._decision()
+        op = await self._offered(settling, reader)
+
+        settling.record_live(op, decision)
+        await _drain(settling)
+
+        evidence = await store.trial_evidence(op)
+        assert evidence is not None and evidence.verdict is not None
+        verdict = evidence.verdict
+        assert verdict.action.value == decision.action.value
+        assert verdict.keep_reason is None and decision.keep_reason is None
+        assert verdict.policy_digest == decision.policy_digest
+        assert (verdict.spend_usd, verdict.spend_is_bound) == (decision.spend_usd, decision.spend_is_bound)
+        assert [(c.check.value, c.fault, c.input_tokens, c.output_tokens) for c in verdict.calls] == [
+            (c.check.value, None, CANDIDATE_USAGE.input_tokens, CANDIDATE_USAGE.output_tokens)
+            for c in decision.calls
+        ]
+        assert (evidence.record.state, evidence.record.work) == (TrialState.OFFERED, WorkState.DONE)
+        assert settling.status().live_recorded == 1
+
+    @pytest.mark.asyncio
+    async def test_a_report_without_a_decision_ends_the_work_with_no_verdict(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], reader: ParentReader,
+    ):
+        store, _ = live
+        op = await self._offered(settling, reader)
+
+        settling.record_live(op, None)
+        await _drain(settling)
+
+        evidence = await store.trial_evidence(op)
+        assert evidence is not None
+        assert evidence.verdict is None
+        assert evidence.record.work is WorkState.DONE
+
+    @pytest.mark.asyncio
+    async def test_a_report_for_a_write_that_never_became_a_trial_is_unenrolled(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], reader: ParentReader,
+        clock: SettableClock,
+    ):
+        store, epoch = live
+        decision = await self._decision()
+        settling.record_live('op-never-offered', decision)
+        await _drain(settling)
+        stopped = await store.stop(epoch.epoch_id, cause=TransitionCause.OPERATOR_STOP, at=clock())
+        assert stopped.applied
+        op = await self._offered(settling, reader, 'l-stopped')
+        settling.record_live(op, decision)
+        await _drain(settling)
+
+        status = settling.status()
+        assert status.offers[OfferOutcome.NO_LIVE_EPOCH] == 1
+        assert status.live_unenrolled == 2
+        assert status.live_recorded == 0
+        assert await store.trial_evidence(op) is None
+
+    @pytest.mark.asyncio
+    async def test_a_report_the_handoff_cannot_take_is_dropped_and_never_raises(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        decision = await self._decision()
+        full = _observer(live[0], journal, reader, handoff_capacity=1)
+        op = await self._offered(full, reader)
+
+        full.record_live(op, decision)
+        assert full.status().live_dropped == 1
+        await full.aclose()
+        full.record_live(op, decision)
+        assert full.status().live_dropped == 2
+
+    @pytest.mark.asyncio
+    async def test_a_report_still_queued_at_close_is_dropped(
+        self, live: tuple[TriageStore, EpochState], journal: WriteJournal, reader: ParentReader,
+    ):
+        queued = _observer(live[0], journal, reader)
+        op = await self._offered(queued, reader)
+        queued.record_live(op, None)
+
+        await queued.aclose()
+
+        assert queued.status().live_dropped == 1
+
+    @pytest.mark.asyncio
+    async def test_a_queued_report_owns_its_write_until_recorded(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+        reader: ParentReader, clock: SettableClock,
+    ):
+        store, epoch = live
+        op = await self._offered(settling, reader)
+        await _drain(settling)
+        await journal_write_op(journal, op)
+        await journal_intent(
+            journal, op, status=Mem0IntentStatus.COMPLETED, memory_ids=('mem-child-l-1',),
+            parent_id='mem-parent-l-1',
+        )
+        clock.advance(GRACE * 2)
+        reporting = _observer(store, journal, reader, clock=clock, settle_grace=GRACE)
+        try:
+            reporting.record_live(op, await self._decision())
+
+            assert sum((await reporting.settle_offered(10)).values()) == 0
+            assert (await _record(store, op)).state is TrialState.OFFERED
+            assert (await reporting.audit_journal(10)).scanned == 0
+
+            await _drain(reporting)
+            counts = await reporting.settle_offered(10)
+        finally:
+            await reporting.aclose()
+
+        assert counts[SettleOutcome.SETTLED] == 1
+        (row,) = await store.evaluated_trials(epoch.epoch_id, limit=10)
+        assert row.evidence.verdict is not None
+        assert row.pair is not None
+
+    @pytest.mark.asyncio
+    async def test_live_reports_log_and_count_ids_only(
+        self, settling: TriageObserver, reader: ParentReader, caplog: pytest.LogCaptureFixture,
+    ):
+        caplog.set_level(logging.DEBUG)
+        decision = await self._decision()
+        op = await self._offered(settling, reader)
+        settling.record_live(op, decision)
+        settling.record_live('op-never-offered', None)
+        await _drain(settling)
+
+        for record in caplog.records:
+            rendered = record.getMessage() + repr(record.args) + str(record.exc_text or '')
+            assert CHILD_TEXT not in rendered
+            assert PARENT_TEXT not in rendered
+        assert CHILD_TEXT not in repr(settling.status())
 
 
 class TestRedirects:

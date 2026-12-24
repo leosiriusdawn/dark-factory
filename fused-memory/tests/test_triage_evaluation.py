@@ -77,6 +77,7 @@ from fused_memory.server.triage_evaluation import (
     apply_decision,
     arm_of,
     evaluate_once,
+    trial_arms,
 )
 from fused_memory.services.triage_control_store import TriageControlStore
 from fused_memory.services.triage_controls import AlertKind, Pulse, StopFlag, StopReason
@@ -92,6 +93,11 @@ from fused_memory.services.triage_evidence import (
     TransitionCause,
     TransitionRefusal,
     TransitionRequest,
+    TrialKey,
+    TrialRecord,
+    TrialState,
+    WorkPriority,
+    WorkState,
 )
 from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.triage_store import TriageStore
@@ -275,6 +281,23 @@ class TestArmRule:
     @pytest.mark.parametrize('phase', [Phase.OFF, Phase.STOPPED])
     def test_a_phase_with_no_authority_is_never_treated(self, phase):
         assert arm_of(phase, 0) is Arm.SHADOW
+
+    @pytest.mark.parametrize(('version', 'bucket', 'arm'), [
+        (3, 0, Arm.TREATED),
+        (3, CANARY_BUCKETS, Arm.CONTROL),
+        (2, 0, Arm.SHADOW),
+        (4, 0, Arm.TREATED),
+        (9, 0, Arm.SHADOW),
+    ])
+    def test_trial_arms_maps_a_records_phase_version_and_bucket(self, version, bucket, arm):
+        phases = {1: Phase.BASELINE, 2: Phase.SHADOW, 3: Phase.CANARY, 4: Phase.FULL}
+        at = datetime(2026, 12, 24, 9, 0).astimezone()
+        record = TrialRecord(
+            key=TrialKey('wk', 1), epoch_id='e', phase_version=version, write_op_id='op', project_id='p',
+            bucket=bucket, priority=WorkPriority.LIVE, state=TrialState.SETTLED, work=WorkState.PENDING,
+            offered_at=at, settled_at=at, stored_id='m', parent_id='mp', parent_sha256=None, child_sha256=None,
+        )
+        assert trial_arms(phases)(record) is arm
 
 
 class TestCollectedOps:

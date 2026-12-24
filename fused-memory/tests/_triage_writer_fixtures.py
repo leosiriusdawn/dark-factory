@@ -270,6 +270,8 @@ class WriterRig:
     clock: SteppedClock
     epoch: EpochState
     server: Any
+    #: The controller's wall clock: move it past the settle grace before a tick.
+    controller_clock: SettableClock
 
     async def add(self, content: str = CHILD_TEXT, **arguments: Any) -> dict:
         ack = await self.server._tool_manager.call_tool('add_memory', {
@@ -305,8 +307,8 @@ class WriterRig:
         return (await self.journal.mem0_receipt(write_op_id)).intents
 
     def build_writer(self, **overrides: Any) -> TriageWriter:
-        """A writer over this rig's authority, transport, Mem0 reads and clock, with *overrides* applied."""
-        return _writer(self.authority, self.service, self.transport, self.clock, self.config, **overrides)
+        """A writer over this rig's authority, the controller's lane and observer, Mem0 reads and clock, with *overrides* applied."""
+        return _writer(self.authority, self.service, self.controller, self.clock, **overrides)
 
     def standalone_write(self, write_op_id: str, content: str = CHILD_TEXT) -> Callable[..., Awaitable[Any]]:
         """The standalone write ``finalize_triage`` performs, as the handler binds it."""
@@ -326,14 +328,13 @@ def live_request(write_op_id: str, content: str = CHILD_TEXT) -> LiveRequest:
 
 
 def _writer(
-    authority: HookedAuthority, service: Any, transport: CheckTransport, clock: SteppedClock, config: Any,
-    **overrides: Any,
+    authority: HookedAuthority, service: Any, controller: TriageController, clock: SteppedClock, **overrides: Any,
 ) -> TriageWriter:
     arguments: dict[str, Any] = {
-        'model_call': transport,
+        'lane': controller.candidates,
+        'live_verdicts': controller.observer,
         'parent_reader': mem0_parent_reader(service),
         'duplicate_probe': mem0_duplicate_probe(service),
-        'backoff_floor_seconds': config.triage_rollout.throttle_floor_seconds,
         'clock': clock,
         **overrides,
     }
@@ -391,16 +392,17 @@ async def writer_rig(
     epoch = await _arm(tmp_path, config, service, phase)
     transport = CheckTransport() if transport is None else transport
     clock = SteppedClock()
+    controller_clock = SettableClock(datetime.now(UTC))
     controller = await TriageController.from_config(
         config, data_dir=tmp_path / 'data', memory_service=service, journal=journal,
-        operator_root=tmp_path / 'operator', clock=SettableClock(datetime.now(UTC)),
+        operator_root=tmp_path / 'operator', clock=controller_clock,
         inputs=ParkedInputs(), model_call=transport,
     )
     assert controller is not None
     try:
         await controller.run_tick()
         authority = HookedAuthority(controller)
-        writer = _writer(authority, service, transport, clock, config)
+        writer = _writer(authority, service, controller, clock)
         server = create_mcp_server(
             service, write_journal=journal,
             add_memory_replay=AddMemoryReplay(journal, window=REPLAY_WINDOW, deadline_seconds=math.inf),
@@ -411,7 +413,7 @@ async def writer_rig(
         with patch('openai.AsyncOpenAI', return_value=amends_client()):
             yield WriterRig(
                 tmp_path, config, mem0, service, journal, controller, authority, writer, transport, clock, epoch,
-                server,
+                server, controller_clock,
             )
     finally:
         await controller.aclose()
