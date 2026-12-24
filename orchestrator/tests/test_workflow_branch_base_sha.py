@@ -361,10 +361,10 @@ class TestRestampAfterRebase:
     @pytest.mark.parametrize(
         'reply',
         [
-            {'side_effect': RuntimeError('mcp down')},
+            {'side_effect': MetadataWriteFailed.unreachable('101', ConnectionError('mcp down'))},
             {'side_effect': MetadataWriteFailed.refused('101', {'error': 'no', 'error_type': 'X'})},
         ],
-        ids=['raises', 'refused'],
+        ids=['unreachable', 'refused'],
     )
     async def test_a_failed_restamp_write_is_logged_and_never_raised(
         self, real_git_ops: GitOps, tmp_path: Path,

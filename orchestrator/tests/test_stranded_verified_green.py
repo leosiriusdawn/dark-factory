@@ -58,6 +58,7 @@ from orchestrator.stranded_verified_green import (
     submit_verified_green_merge_request,
 )
 from orchestrator.task_ground_truth import EscalationRef
+from orchestrator.task_write import MetadataWriteFailed
 
 pytestmark = pytest.mark.medium
 
@@ -1710,7 +1711,9 @@ class TestSubmitVerifiedGreenMergeRequest:
         """Best-effort marker stamp: a lost marker only risks a benign
         re-submit, so a write failure must never abort the remediation (the
         request is already enqueued)."""
-        update_task = AsyncMock(side_effect=RuntimeError('scheduler down'))
+        update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.unreachable('42', ConnectionError('scheduler down')),
+        )
         req, queue = await self._submit(tmp_path, update_task=update_task)
 
         assert queue.qsize() == 1

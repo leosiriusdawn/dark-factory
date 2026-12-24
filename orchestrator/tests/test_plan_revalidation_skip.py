@@ -956,9 +956,9 @@ async def test_architect_is_told_of_drift_when_skip_is_disabled(tmp_path: Path):
         MetadataWriteFailed.refused(
             '1', {'error': 'refused', 'error_type': 'LockCharterViolation'},
         ),
-        RuntimeError('fused-memory down'),
+        MetadataWriteFailed.unreachable('1', ConnectionError('fused-memory down')),
     ],
-    ids=['refused', 'raises'],
+    ids=['refused', 'unreachable'],
 )
 @pytest.mark.asyncio
 async def test_mirror_failure_never_fails_the_plan(

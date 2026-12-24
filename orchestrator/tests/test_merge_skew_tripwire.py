@@ -25,6 +25,8 @@ from unittest.mock import AsyncMock
 import pytest
 import pytest_asyncio
 
+from orchestrator.task_write import MetadataWriteFailed
+
 pytestmark = pytest.mark.medium
 
 
@@ -748,7 +750,9 @@ class TestEmitTripwire:
 
         script = _write_oracle_script(tmp_path, exit_code=0)
         fake_eq = _FakeEscalationQueue()
-        update_task = AsyncMock(side_effect=RuntimeError('update boom'))
+        update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.unreachable('202', ConnectionError('update boom')),
+        )
 
         async def get_branch_diff(branch: str) -> list[str] | None:
             return ['src/a.py']

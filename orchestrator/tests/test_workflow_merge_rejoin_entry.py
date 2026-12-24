@@ -75,11 +75,11 @@ class _Scene(RejoinWorkflowRig):
         )
 
     def refuse_the_stamp_consume(self, refusal: str) -> None:
-        """The store does not land a ``merge_rejoin`` write: it refuses it, or the call raises."""
+        """The store does not land a ``merge_rejoin`` write: it refuses it, or it is unreachable."""
         async def _update_task(task_id: str, metadata: dict | None = None, **kwargs: Any) -> None:
             if isinstance(metadata, dict) and set(metadata) == {MERGE_REJOIN_METADATA_KEY}:
                 if refusal == 'raises':
-                    raise RuntimeError('task store unreachable')
+                    raise MetadataWriteFailed.unreachable(task_id, ConnectionError('task store unreachable'))
                 raise MetadataWriteFailed.refused(
                     task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
                 )

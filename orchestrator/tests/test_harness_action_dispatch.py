@@ -1538,7 +1538,9 @@ class TestRestartClearsMergeRetryPending:
         harness.scheduler.get_task = AsyncMock(
             return_value={'id': 'task-1', 'metadata': dict(_MRP_METADATA)},
         )
-        harness.scheduler.update_task = AsyncMock(side_effect=RuntimeError('mcp down'))
+        harness.scheduler.update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.unreachable('task-1', ConnectionError('mcp down')),
+        )
         harness.is_workflow_active = MagicMock(return_value=False)
 
         await harness._action_teardown_and_set_status('task-1', 'pending', 'restart', escalation_id='esc-task-1-1')

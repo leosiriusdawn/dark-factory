@@ -5892,7 +5892,7 @@ class TestFileMilestoneGateAdvanceIsBestEffort:
         task = _deploy_task(task_id='4048', phase='ran')
         queue = EscalationQueue(tmp_path)
         scheduler = _mock_scheduler(task)
-        scheduler.update_task = AsyncMock(side_effect=RuntimeError('connection severed'))
+        scheduler.update_task = AsyncMock(side_effect=_severed('4048'))
         runner = DeterministicRunner(scheduler=scheduler, escalation_queue=queue)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.deterministic_runner'):
@@ -5930,7 +5930,7 @@ class TestFileMilestoneGateAdvanceIsBestEffort:
         task = _deploy_task(task_id='4048', phase=seeded_phase)
         queue = EscalationQueue(tmp_path)
         scheduler = _mock_scheduler(task)
-        scheduler.update_task = AsyncMock(side_effect=RuntimeError('connection severed'))
+        scheduler.update_task = AsyncMock(side_effect=_severed('4048'))
         runner = DeterministicRunner(scheduler=scheduler, escalation_queue=queue)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.deterministic_runner'):
