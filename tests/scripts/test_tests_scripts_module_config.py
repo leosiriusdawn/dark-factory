@@ -392,7 +392,7 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
 # produced it, and the sizing rule are recorded ONCE, in the MEASUREMENT
 # PROVENANCE block above verify_command_timeout_secs in
 # tests/scripts/orchestrator.yaml. Read them there rather than copying them here.
-MEASURED_SUITE_WORST_SECS = 735.0351408086717
+MEASURED_SUITE_WORST_SECS = 843.4122545998544
 # DERIVED from the measurement above, never hand-set beside it, so the two
 # cannot silently diverge again — see the docstring of
 # test_min_module_budget_is_derived_from_the_measured_worst_run below for the
