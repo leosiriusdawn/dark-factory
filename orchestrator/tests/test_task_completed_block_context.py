@@ -36,7 +36,7 @@ from orchestrator.harness import Harness
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.run_reports import TaskReport
 from orchestrator.slot_lease import SlotLease
-from orchestrator.workflow import TerminalReport, WorkflowOutcome, WorkflowState
+from orchestrator.workflow import TerminalReport, WorkflowMetrics, WorkflowOutcome, WorkflowState
 
 # ---------------------------------------------------------------------------
 # Fixtures and helpers
@@ -130,17 +130,7 @@ async def _drive_slot(
         else:
             mock_wf.run.return_value = terminal
         mock_wf.state = state
-        mock_wf.metrics = MagicMock(
-            total_cost_usd=1.25,
-            total_duration_ms=4200,
-            agent_invocations=0,
-            execute_iterations=0,
-            verify_attempts=0,
-            review_cycles=0,
-            steward_invocations=0,
-            steward_cost_usd=0.0,
-        )
-        mock_wf._steward = None
+        mock_wf.metrics = WorkflowMetrics(total_cost_usd=1.25, total_duration_ms=4200)
         MockWorkflow.return_value = mock_wf
         report = await harness._run_slot(assignment, SlotLease(assignment.task_id, harness.scheduler, sem))
     # ``_run_slot`` is typed ``TaskReport | None``; every path this driver

@@ -16,6 +16,7 @@ from typing import NamedTuple
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _run_slot_driver import build_slot_harness
 
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
@@ -45,25 +46,13 @@ class _Rig(NamedTuple):
 
 
 def _rig(tmp_path: Path, mock_orch_config: MagicMock) -> _Rig:
+    """The shared slot harness, persisting to a real ``RunStore`` and ``EventStore``."""
     db_path = tmp_path / 'runs.db'
     events = EventStore(db_path, RUN_ID)
     store = RunStore(db_path)
     store.start_run(RUN_ID, 'dark_factory', '2026-12-21T00:00:00+00:00')
     mock_orch_config.fused_memory.project_id = 'dark_factory'
-    with (
-        patch('orchestrator.harness.McpLifecycle'),
-        patch('orchestrator.harness.OverrideStore'),
-        patch('orchestrator.harness.Scheduler'),
-        patch('orchestrator.harness.BriefingAssembler'),
-    ):
-        h = Harness(mock_orch_config)
-    h.scheduler = MagicMock()
-    h.scheduler.is_deterministic = MagicMock(return_value=False)
-    h.scheduler.get_status = AsyncMock(return_value='in-progress')
-    h.scheduler.set_task_status = AsyncMock()
-    h.scheduler.get_task = AsyncMock(return_value={'id': TASK_ID, 'metadata': {}})
-    h.scheduler.update_task = AsyncMock(return_value=True)
-    h.scheduler.release = MagicMock()
+    h = build_slot_harness(mock_orch_config, task_id=TASK_ID)
     h._run_store = store
     h._run_id = RUN_ID
     h.event_store = events
@@ -71,13 +60,16 @@ def _rig(tmp_path: Path, mock_orch_config: MagicMock) -> _Rig:
 
 
 def _stub_workflow(terminal_report: TerminalReport, metrics: WorkflowMetrics) -> AsyncMock:
-    """A finished workflow double whose ``run`` returns *terminal_report*, carrying real *metrics*."""
+    """A finished workflow double whose ``run`` returns *terminal_report*, carrying real *metrics*.
+
+    Local rather than ``_run_slot_driver``'s stub, which carries an empty
+    ``WorkflowMetrics`` and takes none from its caller.
+    """
     workflow = AsyncMock()
     workflow.artifacts = None
     workflow.run = AsyncMock(return_value=terminal_report)
     workflow.state = WorkflowState.DONE
     workflow.metrics = metrics
-    workflow._steward = None
     return workflow
 
 
