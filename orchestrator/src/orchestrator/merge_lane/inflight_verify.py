@@ -691,8 +691,8 @@ class InflightVerifyRun:
         await self._dispose_verify_worktree()
 
     async def _abort_abandoned(self) -> InflightVerifyResult:
-        """Trigger 1: the sole waiter gave up, so DROP the request, retiring it
-        at this site (task 3082) since nothing re-enters for its id."""
+        """Trigger 1: the sole waiter gave up, so DROP the request, retiring it here
+        (task 3082); a later teardown skips the vacated entry (worker.py::_settled_by_own_verify)."""
         lane, task_id = self._lane, self._req.task_id
         await self._tear_down(VerifyCancelCause.ABANDONED)
         lane.counters.forget_dead_verify(task_id)
