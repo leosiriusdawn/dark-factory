@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -24,6 +23,7 @@ from _agent_cgroup_tree import (
 )
 from shared.cgroup_placement import CgroupCapture, CgroupPlacement
 from shared.cgroup_slice import AGENT_CHILD_PREFIX
+from shared.testing_own_time import run_on_own_time
 
 from orchestrator.agent_cgroups import (
     AgentCgroups,
@@ -375,6 +375,11 @@ class TestSweep:
         assert _agent_children(service_dir) == []
 
 
+#: One shell that joins its child cgroup and pipes 64 MB through head and tail,
+#: bounded by the child's own time rather than the host's wall clock.
+_ATTEMPT_OWN_TIME_BUDGET_SECS = 30.0
+
+
 class TestRealDelegatedService:
     @pytest.mark.host
     def test_a_real_service_splits_with_memory_only_and_reads_an_attempt(self, config):
@@ -391,10 +396,10 @@ class TestRealDelegatedService:
             assert not (placed.cgroup_dir / 'cpu.weight').exists()
 
             procs = placed.cgroup_dir / 'cgroup.procs'
-            joined = subprocess.run(
+            joined = run_on_own_time(
                 ['/bin/sh', '-c',
                  f'printf "%s\\n" $$ > {procs} || exit 97; head -c 64000000 /dev/zero | tail -c 1 >/dev/null'],
-                capture_output=True, text=True, timeout=60,
+                budget=_ATTEMPT_OWN_TIME_BUDGET_SECS,
             )
             if joined.returncode == 97:
                 placement.after_attempt(placed)
