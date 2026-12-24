@@ -186,7 +186,7 @@ class TestNoteMoved:
         ((_, data),) = scene.events('cleared')
         assert (data['reason'], data['by'], data['moved_sha']) == ('PASSED_AT_LANDING', 'lane', OTHER)
         assert data['test_ids'] == [T.test_id]
-        assert scene.observer.cleared == [(cleared, ClearReason.PASSED_AT_LANDING)]
+        assert scene.observer.cleared == [(cleared, ClearReason.PASSED_AT_LANDING, OTHER)]
 
     async def test_a_file_the_move_did_not_report_clears_nothing(self, tmp_path):
         scene = await make_book(tmp_path)
@@ -240,6 +240,8 @@ class TestOperatorClear:
         assert scene.book.open() == ()
         ((_, data),) = scene.events('cleared')
         assert (data['reason'], data['by'], data['moved_sha']) == ('OPERATOR', 'leo', None)
+        ((entries, reason, moved_sha),) = scene.observer.cleared
+        assert ([entry.check for entry in entries], reason, moved_sha) == ([T], ClearReason.OPERATOR, None)
 
 
 async def test_the_release_count_is_persisted(tmp_path):
@@ -268,3 +270,32 @@ class TestJoinEpisodes:
         assert await scene.book.join_episodes(kept.episode_id, absorbed.episode_id) is False
         assert await scene.book.join_episodes(absorbed.episode_id, kept.episode_id) is False
         assert mapping_of(scene.book.open())[V.test_id].episode_id == absorbed.episode_id
+
+
+class TestSearchesPending:
+    async def test_an_armed_episode_is_pending_in_arming_order(self, tmp_path):
+        scene = await make_book(tmp_path)
+        (first,) = await _arm(scene, [T])
+        (second,) = await _arm(scene, [V])
+        await _arm(scene, [U])
+
+        assert scene.book.searches_pending() == (first.episode_id, second.episode_id)
+
+    async def test_a_noted_search_is_no_longer_pending(self, tmp_path):
+        scene = await make_book(tmp_path)
+        (first,) = await _arm(scene, [T])
+        (second,) = await _arm(scene, [V])
+
+        await scene.book.note_search_done(first.episode_id, brief_note='n')
+
+        assert scene.book.searches_pending() == (second.episode_id,)
+
+    async def test_a_joined_episode_whose_kept_rows_were_noted_is_not_pending(self, tmp_path):
+        scene = await make_book(tmp_path)
+        (kept,) = await _arm(scene, [T])
+        (absorbed,) = await _arm(scene, [V])
+        await scene.book.note_search_done(kept.episode_id)
+
+        assert await scene.book.join_episodes(kept.episode_id, absorbed.episode_id) is True
+
+        assert scene.book.searches_pending() == ()
