@@ -574,6 +574,13 @@ holds: its last landed built-on member, else its root. A stacked tree keeps the 
 history, not live entries, and `new_members` counts only the members main does not yet hold (2026-12-23, task
 15124: the first S2 breach, 38 files, was this undercount). Coverage is the tested commit, compared by git
 ancestry, so the tree need not land.
+(2026-12-24, task 15324, esc-5317-4) A covered commit is placed at the newest commit on main's first-parent
+line that is its ancestor, found with `git merge-base --is-ancestor`, never at its merge base with the tip. Once
+a red stacked tree's members land through new merge commits, that merge base is a member's branch tip, which is
+off the line, and 178 files read as having no usable coverage. The planner, the bound check,
+`last_green_main_commit` and `record_verdict` share this one rule
+(`orchestrator/src/orchestrator/merge_test_schedule/state.py::_MainLine.position`). A verdict whose tree is
+placed older than a file's held coverage leaves that coverage in place.
 Every advance of main writes one `main_move` row with the mode in force; the advances of one landing walk share
 their verdict's run key and count as one move. In `log` mode coverage is what the schedule would have run,
 which is always a subset of what really ran, so `log` to `on` needs no reset. `history_cap_commits`: a covered
