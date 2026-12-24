@@ -33,6 +33,8 @@ import time
 from pathlib import Path
 
 import pytest
+from escalation.filing import SentinelSubject, subject_for
+from escalation.models import Sentinel
 from escalation.queue import EscalationQueue
 from escalation.submit import main as escalation_submit
 from shared.fleet_coordination import FM_DRAIN_MAX_WAIT_SECS, Tier, sweep_held, sweep_lock
@@ -1244,6 +1246,7 @@ def test_the_drain_timeout_argv_files_through_escalation_submit(tmp_path):
     assert (record.severity, record.category, record.agent_role) == (
         "urgent", "infra_issue", "harness-fused-memory-restart",
     )
+    assert subject_for(_flag(argv, "--task")) == SentinelSubject(Sentinel.FUSED_MEMORY_DRAIN_TIMEOUT)
 
 
 @pytest.mark.parametrize(
