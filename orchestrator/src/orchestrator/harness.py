@@ -3057,6 +3057,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         registry.register(BackgroundService(
             name='shadow-settle',
