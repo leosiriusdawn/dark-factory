@@ -29,8 +29,9 @@ from fused_memory.reconciliation.run_context import (
     TierConfig,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
-from fused_memory.reconciliation.task_filter import FilteredTaskTree, cross_verify_task_counts
+from fused_memory.reconciliation.task_filter import FilteredTaskTree
 from fused_memory.services.overreach_shadow import OverreachFlagPage
+from reconciliation.escalation_server_capture import create_escalation_server_kwargs
 from reconciliation.harness_fixtures import (
     make_memory_service,
     make_reconciliation_config,
@@ -54,7 +55,7 @@ ACTIONABLE = {
     'suggested_action': 'Delete stale edge',
 }
 PRIOR_S3 = [{'description': 'prior finding', 'category': 'memory_stale'}]
-STATUSES = {'1': 'pending'}
+TASK_COUNT_VERIFICATION = {'record': 'task-count'}
 STATUS_CORRECTION = {'record': 'status-correction'}
 QUEUE_HEALTH = {'record': 'graphiti-queue'}
 INDEX_HEALTH = {'record': 'index-health'}
@@ -114,15 +115,20 @@ def _stub_runs(monkeypatch, *, flag_in_full_runs: bool) -> None:
 
 
 def _seed_prologue(harness: ReconciliationHarness):
-    """Make every pipeline-prologue read return a distinguishable value."""
-    return patch.multiple(
-        harness,
-        _get_prior_s3_findings=AsyncMock(return_value=PRIOR_S3),
-        _fetch_task_count_census=AsyncMock(return_value=STATUSES),
-        _reconcile_status_correction=AsyncMock(return_value=STATUS_CORRECTION),
-        _check_graphiti_queue_health=AsyncMock(return_value=QUEUE_HEALTH),
-        _detect_index_drift=AsyncMock(return_value=INDEX_HEALTH),
-    )
+    """Keep the prologue's real task-tree read; make each of its diagnostics reads distinguishable."""
+    read_run_prologue = harness._read_run_prologue
+
+    async def seeded(scope: ProjectScope, run_id: str):
+        return dataclasses.replace(
+            await read_run_prologue(scope, run_id),
+            prior_s3_findings=PRIOR_S3,
+            task_count_verification=TASK_COUNT_VERIFICATION,
+            status_correction_reconciliation=STATUS_CORRECTION,
+            graphiti_queue_health=QUEUE_HEALTH,
+            index_health=INDEX_HEALTH,
+        )
+
+    return patch.object(harness, '_read_run_prologue', seeded)
 
 
 def _config() -> FusedMemoryConfig:
@@ -218,20 +224,8 @@ async def test_runs_after_the_escalation_server_starts_carry_its_url(tmp_path, m
     queue = MagicMock(queue_dir=tmp_path / 'esc')
     async with open_harness(tmp_path, **_harness_kwargs(factory, escalation_queue=queue)) as harness:
         await harness.run_full_cycle(PROJECT, 'before-start', tier=TIER)
-        with (
-            patch('fused_memory.reconciliation.harness.create_escalation_server', return_value=MagicMock()),
-            patch(
-                'fused_memory.reconciliation.harness.EmbeddedUvicornServer',
-                return_value=MagicMock(serve=AsyncMock()),
-            ),
-            patch('fused_memory.reconciliation.harness._sleep', AsyncMock()),
-            patch('fused_memory.reconciliation.harness.HAS_ESCALATION', True),
-        ):
-            try:
-                await harness._start_escalation_server()
-                await harness.run_full_cycle(PROJECT, 'after-start', tier=TIER)
-            finally:
-                await harness._stop_escalation_server()
+        await create_escalation_server_kwargs(harness)
+        await harness.run_full_cycle(PROJECT, 'after-start', tier=TIER)
     config = harness.config
     before, after = (build.collaborators.escalation for build in factory.builds)
     assert before == EscalationEndpoint(queue=queue, url=None)
@@ -275,7 +269,7 @@ async def test_a_full_runs_inputs_carry_what_its_prologue_read(tmp_path, monkeyp
     tree = stage1.filtered_task_tree
     assert isinstance(tree, FilteredTaskTree)
     assert [task['id'] for task in tree.active_tasks] == [1]
-    assert stage1.task_count_verification == cross_verify_task_counts(tree, STATUSES)
+    assert stage1.task_count_verification == TASK_COUNT_VERIFICATION
     read_at = stage1.filtered_task_tree_fetched_at
     assert read_at is not None and before <= read_at <= datetime.now(UTC)
 
