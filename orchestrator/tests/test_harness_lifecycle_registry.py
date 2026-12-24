@@ -260,9 +260,7 @@ class TestLifecycleRegistrationOrder:
     ) -> None:
         config = OrchestratorConfig(project_root=tmp_path, agent_cgroups=AgentCgroupsConfig(sweep_interval_secs=123.0))
         harness = Harness(config)
-        harness._build_lifecycle_registry()
-        assert harness._lifecycle is not None
-        [sweep] = [s for s in harness._lifecycle.services if s.name == 'agent-cgroup-sweep']
+        [sweep] = [s for s in harness.lifecycle_services() if s.name == 'agent-cgroup-sweep']
         assert isinstance(sweep, BackgroundService)
         assert sweep.interval_secs == 123.0
 
