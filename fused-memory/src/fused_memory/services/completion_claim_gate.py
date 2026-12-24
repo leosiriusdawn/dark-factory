@@ -46,7 +46,7 @@ tests/test_completion_claim_mood.py and
 docs/completion-claim-mood-filter-2026-10/measurement.md.
 
 Verification is split from detection behind INJECTED probes (mirroring
-:func:`middleware.recon_claim_verification_guard.verify_attributed_claims`),
+:func:`recon_state.recon_claim_verification_guard.verify_attributed_claims`),
 so the acceptance criterion is unit-testable with no ticket DB and no git.
 
 Since task 12460 a claim about a task is read but not judged: extraction still
@@ -72,7 +72,7 @@ from typing import Any, Literal
 from shared.project_id import fold_project_token
 
 from fused_memory.escalators.folded_escalation import file_folded_escalation
-from fused_memory.middleware.recon_claim_verification_guard import (
+from fused_memory.recon_state.recon_claim_verification_guard import (
     _GIT_PROBE_TIMEOUT_SECS,
     _resolve_git_toplevel,
 )
@@ -1073,7 +1073,7 @@ def make_commit_probe(repo_root: Path | str) -> Callable[[str], bool | None]:
     any other non-zero exit). NEVER raises.
 
     Rooted at *repo_root*'s resolved git top level via the sibling guard's
-    :func:`~middleware.recon_claim_verification_guard._resolve_git_toplevel`, so
+    :func:`~recon_state.recon_claim_verification_guard._resolve_git_toplevel`, so
     a package subdirectory probes the whole repository rather than nothing.
 
     ``cat-file -e <sha>^{commit}`` (not ``rev-parse``) is the check: the
@@ -1082,7 +1082,7 @@ def make_commit_probe(repo_root: Path | str) -> Callable[[str], bool | None]:
     ``-e`` keeps the output empty on success.
 
     NOTE the return type differs from
-    :func:`~middleware.recon_claim_verification_guard.make_source_and_history_probe`,
+    :func:`~recon_state.recon_claim_verification_guard.make_source_and_history_probe`,
     which fails OPEN to ``True`` on a git error. That probe DROPS a candidate on
     a False, so a hiccup must not manufacture a fabrication flag. This one only
     labels, so its errors resolve to ``None`` -> ``'unverifiable'`` -> tagged.

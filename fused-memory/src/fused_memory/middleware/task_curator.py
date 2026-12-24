@@ -140,12 +140,6 @@ from fused_memory.middleware.operational_ask_registry import (
 from fused_memory.middleware.operational_ask_registry import (
     match_candidate as match_operational_ask,
 )
-from fused_memory.middleware.recon_claim_verification_guard import (
-    AttributedClaim,
-    extract_attributed_claims,
-    make_source_and_history_probe,
-    verify_attributed_claims,
-)
 from fused_memory.middleware.recon_code_fix_premise_guard import (
     PremiseEntry,
     load_premise_registry,
@@ -155,6 +149,12 @@ from fused_memory.middleware.recon_code_fix_premise_guard import (
     match_candidate as match_refuted_premise,
 )
 from fused_memory.middleware.zero_output_breaker import ZeroOutputBreaker
+from fused_memory.recon_state.recon_claim_verification_guard import (
+    AttributedClaim,
+    extract_attributed_claims,
+    make_source_and_history_probe,
+    verify_attributed_claims,
+)
 from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
 from fused_memory.reconciliation.context_assembler import estimate_tokens
 from fused_memory.services.provider_billing import billing_source_of

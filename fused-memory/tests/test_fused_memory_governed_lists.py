@@ -19,11 +19,11 @@ from fused_memory.memory_metadata import BLESSED_METADATA_KEYS
 from fused_memory.middleware import (
     gitignored_deliverable_guard,
     operational_suggestion_guard,
-    recon_claim_verification_guard,
     routing_intent_guard,
 )
 from fused_memory.middleware.cancelled_premise_blocklist import load_blocklist
 from fused_memory.middleware.recon_code_fix_premise_guard import load_premise_registry
+from fused_memory.recon_state import recon_claim_verification_guard
 from fused_memory.reconciliation import flag_dedup, internal_writers, mem0_tombstone
 
 pytestmark = [pytest.mark.whole_tree_guard]
@@ -121,7 +121,7 @@ OPERATIONAL_SUGGESTION_WEAK_MARKERS = governed_exceptions(
 )
 
 CLAIM_VERIFICATION_EXCLUDED_PATHSPECS = governed_exceptions(
-    'fused_memory.middleware.recon_claim_verification_guard._EXCLUDED_PATHSPECS',
+    'fused_memory.recon_state.recon_claim_verification_guard._EXCLUDED_PATHSPECS',
     'A pathspec excluded from the recon claim-verification presence probe, so an example '
     'token there never verifies a fabricated claim.',
     sorted(recon_claim_verification_guard._EXCLUDED_PATHSPECS),

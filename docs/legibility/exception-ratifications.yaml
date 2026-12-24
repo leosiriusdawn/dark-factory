@@ -155,7 +155,7 @@
   covers: >-
     Pathspecs (tests, docs, prompts) excluded from the recon claim-verification
     presence probe, so an example token there never verifies a fabricated claim
-    (fused-memory/src/fused_memory/middleware/recon_claim_verification_guard.py::_EXCLUDED_PATHSPECS).
+    (fused-memory/src/fused_memory/recon_state/recon_claim_verification_guard.py::_EXCLUDED_PATHSPECS).
 
 - id: inv12-routing-intent-exempt-classes
   date: 2026-10-19
