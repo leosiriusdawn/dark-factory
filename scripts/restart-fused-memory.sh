@@ -29,6 +29,12 @@ set -euo pipefail
 # at the tier's lease max-age) outlasts the holder. The entry names
 # fused-memory.service only from the restart step on.
 #
+# A DRAIN IS NEVER ABANDONED: once SIGUSR1 is sent, every exit before the
+# restart step (TERM, INT, a set -e error) still issues `systemctl --user
+# restart --no-block fused-memory`, with the exit status unchanged; only
+# SIGKILL skips it. The 75 and 70 exits come before the signal and restart
+# nothing.
+#
 # Exit statuses: 0, 1 (health), 2 (usage), 70 (the fleet_coordination CLI
 # failed; nothing was written), 75 (refused); --rebind-socket otherwise exits
 # with the exposure check's status.
@@ -126,6 +132,18 @@ fleet_cli() {
     fi
 }
 
+drain_signalled=0
+
+on_exit() {
+    # The EXIT trap: every command is guarded, so the earned status stands.
+    local rc=$?
+    if [[ $drain_signalled -eq 1 ]]; then
+        echo "WARNING: drain abandoned: exiting ${rc} after SIGUSR1, before the restart step; restarting fused-memory with --no-block" >&2
+        systemctl --user restart --no-block "$SERVICE" || true
+    fi
+    release_lease
+}
+
 release_lease() {
     # Removes the entry only while it names this pid (C2 L5); `|| true`
     # because this is the EXIT trap and must not replace the earned status.
@@ -143,7 +161,7 @@ if [[ $LEASE_WAIT_SECS -gt $LEASE_MAX_AGE ]]; then
     echo "capping --lease-wait ${LEASE_WAIT_SECS} at the fused-memory lease max-age, ${LEASE_MAX_AGE}s" >&2
     LEASE_WAIT_SECS="$LEASE_MAX_AGE"
 fi
-trap release_lease EXIT
+trap on_exit EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 mkdir -p "$(dirname "$SWEEP_LOCK")"
@@ -255,6 +273,7 @@ if [[ "$gate" == "drain" ]]; then
         drain_bound_source="fleet_coordination FM_DRAIN_MAX_WAIT_SECS"
     fi
     echo "Draining fused-memory recon (SIGUSR1 via systemctl kill); waiting up to ${DRAIN_TIMEOUT}s for the drained marker..."
+    drain_signalled=1
     systemctl --user kill --kill-who=main --signal=SIGUSR1 "$SERVICE" \
         || echo "WARNING: failed to signal ${SERVICE}; proceeding to drain wait anyway." >&2
 
@@ -305,11 +324,13 @@ if [[ "$rebind_socket" == 1 ]]; then
     echo "rebind_socket: installed $SCRIPT_DIR/fused-memory.socket.template as $UNIT_DIR/fused-memory.socket"
     echo "rebind_socket: stopping fused-memory (its ExecStopPost stops fused-memory.socket), then starting both"
     publish_restart_unit
+    drain_signalled=0
     systemctl --user stop fused-memory
     systemctl --user start fused-memory.socket fused-memory
 else
     echo "Restarting fused-memory..."
     publish_restart_unit
+    drain_signalled=0
     systemctl --user restart "$SERVICE"
 fi
 
