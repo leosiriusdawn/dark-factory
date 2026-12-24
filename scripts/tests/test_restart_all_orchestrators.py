@@ -110,12 +110,15 @@ the save stays an atomic os.replace, so lock-free readers see a whole state.
 `restart UNIT` records an OVERLAP LEDGER: state["restarts_in_flight"] and
 state["restart_events"], a {"event": "begin"|"end", "unit", "in_flight"}
 entry as each restart starts and ends (in_flight counted after the change).
-Two optional per-unit keys make an overlap deterministic:
+Optional per-unit keys make an overlap deterministic:
     "restart_barrier": N   hold the restart until N restarts are in flight,
                            or until "restart_barrier_timeout_secs" (default
                            20) passes;
+    "restart_hold_until_line": [PATH, LINE]
+                           then hold it until LINE is a whole line of the
+                           file PATH, or until that same timeout passes;
     "restart_hold_secs": S then hold it S more seconds.
-A unit with neither key restarts at once, as before. Both waits are Python's
+A unit with none of these keys restarts at once, as before. Both waits are Python's
 time.sleep, never the PATH `sleep` a virtual clock shadows.
 """
 import contextlib
@@ -269,16 +272,28 @@ def _await_restart_barrier(barrier, timeout_secs):
         time.sleep(BARRIER_POLL_SECS)
 
 
+def _await_line(path, line, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        with contextlib.suppress(OSError), open(path) as f:
+            if line in f.read().splitlines():
+                return
+        time.sleep(BARRIER_POLL_SECS)
+
+
 def _restart(argv, args, unit):
     with _locked_state() as state:
         _record_call(state, argv, args)
         ustate = state.setdefault("units", {}).setdefault(unit, {})
         barrier = ustate.get("restart_barrier")
         barrier_timeout_secs = ustate.get("restart_barrier_timeout_secs", 20)
+        hold_until_line = ustate.get("restart_hold_until_line")
         hold_secs = ustate.get("restart_hold_secs", 0)
         _restart_event(state, "begin", unit, +1)
     if barrier:
         _await_restart_barrier(barrier, barrier_timeout_secs)
+    if hold_until_line:
+        _await_line(*hold_until_line, barrier_timeout_secs)
     time.sleep(hold_secs)
     with _locked_state() as state:
         ustate = state.setdefault("units", {}).setdefault(unit, {})
@@ -450,7 +465,8 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     ledger = shlex.quote(str(_delayed_starts_ledger(bin_dir)))
     delay = f"{shlex.quote(real_sleep)} {secs} && echo >> {ledger}"
     if until_first_poll_in is not None:
-        delay = f"[ -s {shlex.quote(str(until_first_poll_in))} ] || {delay}"
+        # Grouped: `[ -s t ] || sleep && echo` would still log an undelayed start.
+        delay = f"[ -s {shlex.quote(str(until_first_poll_in))} ] || {{ {delay}; }}"
     shim = bin_dir / "python3"
     shim.write_text(
         '#!/bin/sh\n'
@@ -467,6 +483,23 @@ def _delayed_starts_ledger(bin_dir):
 def _delayed_starts(bin_dir) -> int:
     ledger = _delayed_starts_ledger(bin_dir)
     return len(ledger.read_text().splitlines()) if ledger.exists() else 0
+
+
+def test_the_first_poll_spawn_latency_shim_logs_only_the_starts_it_delays(tmp_path):
+    """Under until_first_poll_in, a start made once the poll ledger is
+    non-empty is neither delayed nor logged, so `_delayed_starts` counts
+    exactly the delayed starts."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    trace = tmp_path / "trace"
+    _install_spawn_latency(bin_dir, 0, until_first_poll_in=trace)
+    shim = [str(bin_dir / "python3"), "-c", "pass"]
+
+    subprocess.run(shim, check=True, timeout=30)
+    assert _delayed_starts(bin_dir) == 1
+    trace.write_text(f"idle\t{UNIT_R}\n")
+    subprocess.run(shim, check=True, timeout=30)
+    assert _delayed_starts(bin_dir) == 1, "an undelayed start was logged as delayed"
 
 
 def _assert_genuinely_starved(*, sweep_secs, starts, latency_secs, latency_name, whole_run_bound_secs):
@@ -2918,13 +2951,17 @@ def test_a_plain_sweep_ignores_a_malformed_drain_knob(tmp_path):
 
 
 @pytest.mark.parametrize("drain", [False, True], ids=["plain", "drain"])
-# A leading zero would be read as octal, and " 2" is not a count either.
-@pytest.mark.parametrize("value", ["two", "0", "-1", "1.5", "02", " 2"])
+# A leading zero would be read as octal, and " 2" is not a count either. Past
+# 999 is refused too: 2**63 passes a bare digits pattern, yet bash arithmetic
+# wraps it negative, and the dispatcher would never start a restart.
+@pytest.mark.parametrize(
+    "value", ["two", "0", "-1", "1.5", "02", " 2", "1000", "9223372036854775808"],
+)
 def test_a_malformed_restart_concurrency_refuses_the_sweep_before_anything_is_written(
     tmp_path, value, drain,
 ):
     """ORCH_RESTART_CONCURRENCY caps how many restarts are in flight on EVERY
-    sweep, so a value that is not a positive whole number is refused by name
+    sweep, so a value that is not a whole number from 1 to 999 is refused by name
     with exit 2, before the sweep locks, leases, enumerates or writes a drain
     request: a cap of 0 would restart nothing, and a non-count would break the
     dispatcher's arithmetic silently."""
@@ -2951,9 +2988,12 @@ def test_a_malformed_restart_concurrency_refuses_the_sweep_before_anything_is_wr
         line for line in result.stderr.splitlines()
         if "ERROR" in line and "ORCH_RESTART_CONCURRENCY" in line and f"'{value}'" in line
     ], f"expected an ERROR line naming ORCH_RESTART_CONCURRENCY and {value!r}. {context}"
-    assert _restart_calls(state_path) == [], context
     assert not lease_path.exists(), f"the lease was written. {context}"
+    assert not _sweep_lock_path(lease_path).exists(), f"the sweep lock was taken. {context}"
     assert _drain_requests(fleet_dir) == {}, context
+    assert _load_state(state_path)["calls"] == [], (
+        f"the sweep enumerated or restarted units before refusing. {context}"
+    )
 
 
 def test_every_numeric_drain_knob_is_validated():
@@ -3423,8 +3463,11 @@ def test_the_lease_names_every_unit_in_flight(tmp_path):
 def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
     """ORCH_RESTART_CONCURRENCY (default 2) restarts run at once, never more:
     UNIT_R's and UNIT_S's restarts each hold until two are in flight, so a
-    sweep that restarts one at a time cannot reach two. dark-factory's restart
-    begins only after every other unit's has ended."""
+    sweep that restarts one at a time cannot reach two. They then hold until
+    UNIT_C is ready (at once on a plain sweep; on --drain, once its idle poll
+    is in the trace) and a second more, so a third restart started past the
+    cap would be in flight beside them. dark-factory's restart begins only
+    after every other unit's has ended."""
     units = [UNIT_R, UNIT_S, UNIT_C, UNIT_SELF]
     bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path, {unit: _hb_drain([]) for unit in units},
@@ -3432,6 +3475,8 @@ def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
     state = _load_state(state_path)
     for unit in (UNIT_R, UNIT_S):
         state["units"][unit].update(restart_barrier=2, restart_hold_secs=1)
+        if drain:
+            state["units"][unit]["restart_hold_until_line"] = [str(trace_path), f"idle\t{UNIT_C}"]
     state_path.write_text(json.dumps(state))
 
     result = _run_sweep_while_progressing(
@@ -4492,6 +4537,9 @@ def _two_units_awaited_forever(tmp_path, *, self_unit=None):
     return bin_dir, state_path, fleet_dir, lease_path, trace_path, env
 
 
+@pytest.mark.timing(
+    reason="an orphaned or trapped sweep's gate jobs end within one poll interval",
+)
 def test_sigterm_to_the_sweep_alone_kills_its_gate_jobs_and_releases_exactly_its_requests(
     tmp_path,
 ):
@@ -4535,6 +4583,9 @@ def test_sigterm_to_the_sweep_alone_kills_its_gate_jobs_and_releases_exactly_its
     assert f"{foreign.name} in place" in stderr, context
 
 
+@pytest.mark.timing(
+    reason="an orphaned or trapped sweep's gate jobs end within one poll interval",
+)
 def test_a_sigkilled_sweeps_gate_jobs_abandon_at_their_next_poll_without_restarting(tmp_path):
     """Task 3852's invariant for the background gate jobs: SIGKILL reaches the
     sweep's shell alone and no trap runs, so each orphaned gate job must notice

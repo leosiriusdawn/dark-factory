@@ -5154,16 +5154,28 @@ def _await_restart_barrier(barrier, timeout_secs):
         time.sleep(BARRIER_POLL_SECS)
 
 
+def _await_line(path, line, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        with contextlib.suppress(OSError), open(path) as f:
+            if line in f.read().splitlines():
+                return
+        time.sleep(BARRIER_POLL_SECS)
+
+
 def _restart(argv, args, unit):
     with _locked_state() as state:
         _record_call(state, argv, args)
         ustate = state.setdefault("units", {}).setdefault(unit, {})
         barrier = ustate.get("restart_barrier")
         barrier_timeout_secs = ustate.get("restart_barrier_timeout_secs", 20)
+        hold_until_line = ustate.get("restart_hold_until_line")
         hold_secs = ustate.get("restart_hold_secs", 0)
         _restart_event(state, "begin", unit, +1)
     if barrier:
         _await_restart_barrier(barrier, barrier_timeout_secs)
+    if hold_until_line:
+        _await_line(*hold_until_line, barrier_timeout_secs)
     time.sleep(hold_secs)
     with _locked_state() as state:
         ustate = state.setdefault("units", {}).setdefault(unit, {})
