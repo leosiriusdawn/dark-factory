@@ -6,14 +6,30 @@ comes from the engine's own ``culprit_scan.attribute`` over ``TreeRun``s built h
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import asyncio
+from collections.abc import AsyncIterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+import pytest_asyncio
 from _known_red_fakes import BookScene, GatedLoadTables, make_book
-from shared.merge_evidence import Check, CheckKind
+from _merge_lane_fakes import FakeClock, RecordingEscalations, TreeAnswer, TreeScanRunner
+from _orch_helpers import make_placeholder_future, wait_responsive
+from _scan_scene import red_result
+from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 
+from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.event_store import EventStore, EventType
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Kind
+from orchestrator.merge_lane.batch_state import (
+    Alone,
+    AloneReason,
+    BatchState,
+    EntryVerdict,
+    MemberTip,
+)
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
     MemberVerdict,
@@ -24,13 +40,18 @@ from orchestrator.merge_lane.culprit_scan import (
     attribute,
 )
 from orchestrator.merge_lane.known_red import ArmSource, KnownRed
+from orchestrator.merge_lane.ports import escalation_port
 from orchestrator.merge_lane.root_control import FileCheck
+from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.scan_known_red import (
     UNCHANGED,
     ScanBookOutcome,
     released_by_armed_only,
     scan_book_outcome,
 )
+from orchestrator.merge_lane.scan_lane import ScanProbe, ScanQueue
+from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
+from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 
 T = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_t.py::test_t')
 U = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_u.py::test_u')
@@ -231,3 +252,148 @@ class TestScanBookOutcome:
 
         assert outcome is UNCHANGED
         assert outcome.probes(verdict) is True
+
+
+# ---------------------------------------------------------------------------
+# The scan queue applies a scan through the book
+# ---------------------------------------------------------------------------
+
+_LANE_ROOT = 'root'
+_SCENARIO_23_TREES = {
+    'root': TreeAnswer(statuses={T: FAIL}),
+    'tip': TreeAnswer(statuses={T: FAIL, U: FAIL}),
+    'B2': TreeAnswer(statuses={U: FAIL}),
+}
+_PASSING = TreeAnswer(statuses={})
+
+
+def _owner() -> MergeRequest:
+    config = OrchestratorConfig(
+        project_root=Path('/nonexistent'), max_concurrent_tasks=1,
+        git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
+    )
+    return MergeRequest(
+        task_id='S', branch=QueuedBranch.parse('task/S', 'task/'), worktree=Path('/nonexistent/wt'), pre_rebased=False,
+        task_files=None, module_configs=[], config=config, result=make_placeholder_future(), lane='normal',
+    )
+
+
+def _red_batch(observation_id: str) -> EntryVerdict:
+    """The four own members S, B1, B2, B3 verified red on T and U, the module's test leg red."""
+    return EntryVerdict(
+        members=tuple(MemberTip(rid, f't{rid}') for rid in MEMBERS),
+        passed=False,
+        facts=VerdictFacts(
+            evidence=Evidence.RED, no_evidence=None, failing=FailingChecks(checks=(T, U), complete=True, blocker=None),
+            duration_secs=60.0, host='local',
+        ),
+        observation_id=observation_id,
+        tree=TestedTree(
+            base_commit=_LANE_ROOT, root_commit=_LANE_ROOT,
+            members=tuple(TreeMember(rid, rid, f'm{rid}', f't{rid}', True) for rid in MEMBERS),
+        ),
+        result=red_result(str(T.test_id), str(U.test_id)),
+        owner=_owner(),
+        origin_is_local=False,
+    )
+
+
+class QueueScene:
+    """A ScanQueue over a real BatchState on an EventStore, answering scenario 23's trees, with a book."""
+
+    def __init__(self, tmp_path: Path, book: BookScene) -> None:
+        self.book = book
+        self.store = EventStore(tmp_path / 'events.db', 'run-a')
+        self.settings = MergeEvidenceConfig(scan='on')
+        escalations = escalation_port(RecordingEscalations())
+        self.state = BatchState(store=self.store, escalations=escalations, settings=self.settings, now=lambda: 0.0)
+        self.runner = TreeScanRunner(lambda tree, files, checks: _SCENARIO_23_TREES.get(tree, _PASSING))
+        self.probes: list[ScanProbe] = []
+        self.woken = asyncio.Event()
+        self.wakes = 0
+        self.queue = ScanQueue(
+            batch_state=self.state, runner=self.runner, settings=self.settings,
+            rates=lambda: start_rates(self.settings), event_store=self.store, escalations=escalations,
+            clock=FakeClock(), wake=self._wake, spawn_probe=self.probes.append, background_tasks=set(),
+            known_red_book=lambda: self.book.book,
+        )
+
+    def _wake(self) -> None:
+        self.wakes += 1
+        self.woken.set()
+
+    async def scanned(self, observation_id: str) -> None:
+        """Note scenario 23's red batch under *observation_id* and wait until its scan is applied."""
+        target = self.wakes + 1
+        assert self.queue.note_verdict(_red_batch(observation_id))
+
+        async def until() -> None:
+            while self.wakes < target:
+                self.woken.clear()
+                await self.woken.wait()
+        await wait_responsive(until(), label=f'scan {observation_id} applied')
+
+    def rows(self, event_type: EventType) -> list[dict[str, Any]]:
+        return [r['data'] for r in self.store.fetch_events_after([event_type], 0, 1000)]
+
+    def scan_applied_rows(self) -> list[dict[str, Any]]:
+        return [row for row in self.rows(EventType.merge_batch_state) if row['change'] == 'scan_applied']
+
+
+@pytest_asyncio.fixture
+async def queue_scene(tmp_path: Path, request: pytest.FixtureRequest) -> AsyncIterator[QueueScene]:
+    mode = getattr(request, 'param', 'on')
+    scene = QueueScene(tmp_path / 'queue', await make_book(tmp_path / 'book', mode=mode))
+    scene.queue.start()
+    yield scene
+    await scene.queue.stop()
+
+
+@pytest.mark.asyncio
+class TestTheQueueAppliesAScanThroughTheBook:
+
+    async def test_scenario_23_the_root_s_main_check_arms_the_book_with_no_probe_and_the_release_is_not_counted(
+        self, queue_scene: QueueScene,
+    ) -> None:
+        await queue_scene.scanned('obs-1')
+
+        [entry] = queue_scene.book.book.open()
+        assert (entry.check, entry.armed_by) == (T_FILE, ArmSource.SCAN)
+        assert queue_scene.probes == []
+        assert [row['probe'] for row in queue_scene.rows(EventType.merge_scan)] == [False]
+        assert set(queue_scene.state.pending_convictions()) == {'B2'}
+        for rid in ('S', 'B1', 'B3'):
+            assert queue_scene.state.alone_reason(rid) is None
+            assert queue_scene.state.kind(rid, f't{rid}') is Kind.NEW
+        assert [row['uncounted_releases'] for row in queue_scene.scan_applied_rows()] == [['B1', 'B3', 'S']]
+        releases = queue_scene.rows(EventType.merge_main_red_release)
+        assert [(row['request_id'], row['source']) for row in releases] == [
+            ('S', 'SCAN'), ('B1', 'SCAN'), ('B3', 'SCAN'),
+        ]
+
+    async def test_the_same_red_batch_scanned_again_still_sends_nobody_alone(self, queue_scene: QueueScene) -> None:
+        await queue_scene.scanned('obs-1')
+        await queue_scene.scanned('obs-2')
+
+        assert {rid: queue_scene.state.alone_reason(rid) for rid in ('S', 'B1', 'B3')} == dict.fromkeys(
+            ('S', 'B1', 'B3'),
+        )
+
+    @pytest.mark.parametrize('queue_scene', ['off', 'log'], indirect=True)
+    async def test_every_other_mode_spawns_the_probe_and_arms_nothing(self, queue_scene: QueueScene) -> None:
+        await queue_scene.scanned('obs-1')
+
+        assert [probe.owner.task_id for probe in queue_scene.probes] == ['S']
+        assert [row['probe'] for row in queue_scene.rows(EventType.merge_scan)] == [True]
+        assert queue_scene.book.book.open() == ()
+        assert queue_scene.rows(EventType.merge_main_red_release) == []
+
+    @pytest.mark.parametrize('queue_scene', ['off', 'log'], indirect=True)
+    async def test_every_other_mode_counts_each_release(self, queue_scene: QueueScene) -> None:
+        await queue_scene.scanned('obs-1')
+        await queue_scene.scanned('obs-2')
+
+        twice = Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
+        assert {rid: queue_scene.state.alone_reason(rid) for rid in ('S', 'B1', 'B3')} == dict.fromkeys(
+            ('S', 'B1', 'B3'), twice,
+        )

@@ -31,7 +31,9 @@ from _merge_lane_fakes import (
     ProcessEnd,
     RecordingEscalations,
     RestartScene,
+    TreeAnswer,
     TreeKeyedVerifier,
+    TreeScanRunner,
     TreeTest,
     TreeVerdict,
     killed,
@@ -40,11 +42,22 @@ from _merge_lane_fakes import (
     running_lane,
     stopped,
 )
-from _scan_scene import T, event_rows, holding, red_result, scan_runner, scanning, verifies
+from _scan_scene import (
+    T,
+    answers_by_tree,
+    event_rows,
+    holding,
+    red_result,
+    scan_rows,
+    scan_runner,
+    scanning,
+    verifies,
+)
 from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
+from orchestrator.merge_lane.culprit_scan import CheckStatus
 from orchestrator.merge_lane.known_red import ArmSource
 from orchestrator.merge_lane.root_control import FileCheck
 from orchestrator.merge_lane.types import InflightStatus, InflightVerifyResult
@@ -53,12 +66,14 @@ from orchestrator.verify import VerifyResult
 T_FILE = f'orchestrator/{T.split("::")[0]}'
 T_CHECK = FileCheck(Check(CheckKind.TEST, None, T), T_FILE)
 T_LISTED = {'file': T_FILE, 'test_id': T}
+U = 'tests/test_u.py::test_u'
 
 
-def _red_on_t() -> VerifyResult:
-    """A complete test-failure red on T alone: what a cover may subtract from (K4)."""
+def _red_on_t(*more: str) -> VerifyResult:
+    """A complete test-failure red on T alone (and *more*): what a cover may subtract from (K4)."""
     return dataclasses.replace(
-        red_result(T), category='test_failure', failing_leg_categories=['test_failure'], incomplete_causes=[],
+        red_result(T, *more), category='test_failure', failing_leg_categories=['test_failure'],
+        incomplete_causes=[],
     )
 
 
@@ -216,6 +231,44 @@ class TestARedTheScanTakes:
         assert outcomes['X'].status == 'blocked'
         assert 'a culprit scan of a red batch' in outcomes['X'].reason
         assert (outcomes['A'].status, outcomes['B'].status) == ('done', 'done')
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium  # a real tmp repo: the scene runs git
+class TestScenario23:
+    async def test_scenario_23_a_batch_red_on_main_s_t_and_a_member_s_u_arms_t_from_the_scan_and_lands_the_rest(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = _on_scene(tmp_path / 'lane', chain_cap=4)
+        book = (await make_book(tmp_path / 'book', mode='on')).book
+        names = ('A', 'B', 'C', 'D')
+        requests = {name: await task_request(scene, name) for name in names}
+        red_t_u, red_t = _red_on_t(U), _red_on_t()
+        verifier = TreeKeyedVerifier(lambda files: red_t_u if holding('C')(files) else red_t)
+        t_check, u_check = Check(CheckKind.TEST, None, T), Check(CheckKind.TEST, None, U)
+        trees = answers_by_tree({
+            'root': TreeAnswer(statuses={t_check: CheckStatus.FAIL}),
+            'tip': TreeAnswer(statuses={t_check: CheckStatus.FAIL, u_check: CheckStatus.FAIL}),
+            'C': TreeAnswer(statuses={u_check: CheckStatus.FAIL}),
+        }, {'C': requests['C'].request_id})
+        runner = ByCheckRunner(failing={T})
+
+        async with scanning(
+            scene, verifier, TreeScanRunner(trees), merge_evidence=pinned_batch_size(4, scan='on'),
+            known_red_book=book, root_control_run=runner,
+        ) as run:
+            run.put(*requests.values())
+            outcomes = {name: await run.run.outcome(request) for name, request in requests.items()}
+
+        assert runner.calls == []
+        assert [(entry.check, entry.armed_by) for entry in book.open()] == [(T_CHECK, ArmSource.SCAN)]
+        assert [row['probe'] for row in scan_rows(scene)] == [False]
+        assert outcomes['C'].status == 'blocked'
+        assert U in outcomes['C'].reason
+        assert {name: outcomes[name].status for name in ('A', 'B', 'D')} == dict.fromkeys(('A', 'B', 'D'), 'done')
+        assert batch_rows(scene, 'alone') == []
+        released = [row['request_id'] for row in _releases(scene) if row['source'] == ArmSource.SCAN.value]
+        assert sorted(released) == sorted(requests[name].request_id for name in ('A', 'B', 'D'))
 
 
 @pytest.mark.asyncio
