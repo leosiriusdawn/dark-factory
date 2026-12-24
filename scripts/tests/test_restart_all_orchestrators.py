@@ -1266,32 +1266,67 @@ def test_the_poll_ledger_records_idle_on_the_gate_fast_path(tmp_path):
     )
 
 
-def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(tmp_path):
+_DRAIN_CHECK_STUB_MARKER = "drain_check.py stubbed by the test's python3 shim"
+
+
+def _install_drain_check_stub(bin_dir, *, stdout, exit_code):
+    """Shadow `python3` so `drain_check.py` prints *stdout* and exits *exit_code*.
+
+    Modelled on `_install_spawn_latency`: the real interpreter is resolved
+    here, before bin_dir is ever on PATH, and every start that is not
+    drain_check.py is exec'd into it unchanged, so the fake systemctl's
+    `#!/usr/bin/env python3` shebang and `python3 -m shared.fleet_coordination`
+    still run for real. The stub announces itself on stderr with
+    _DRAIN_CHECK_STUB_MARKER, which is how a test sees that the script left the
+    subprocess's stderr unsuppressed.
+    """
+    real = shutil.which("python3")
+    if real is None:
+        pytest.fail("no python3 on PATH to delegate the drain_check stub to")
+    shim = bin_dir / "python3"
+    shim.write_text(
+        '#!/bin/sh\n'
+        'case "$1" in\n'
+        '    */drain_check.py)\n'
+        f'        echo {shlex.quote(_DRAIN_CHECK_STUB_MARKER)} >&2\n'
+        f'        printf %s {shlex.quote(stdout)}\n'
+        f'        exit {int(exit_code)}\n'
+        '        ;;\n'
+        'esac\n'
+        f'exec {shlex.quote(real)} "$@"\n'
+    )
+    shim.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("stub_stdout", "stub_exit_code"),
+    [
+        pytest.param("", 2, id="nonzero-exit-takes-the-or-absent-arm"),
+        pytest.param("not-a-verdict", 0, id="unrecognised-token-takes-the-whitelist-arm"),
+    ],
+)
+def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(
+    tmp_path, stub_stdout, stub_exit_code,
+):
     """The ledger records what the GATE acted on, not what drain_check.py said.
 
-    Here drain_check.py says nothing at all: ORCH_DRAIN_FRESH_WINDOW_SECS is
-    passed straight through to its --fresh-window, so a non-numeric value
-    makes argparse exit 2 with an empty stdout and drain_check_verdict's
-    `|| raw="absent"` fail-toward-convergence fallback supplies the verdict.
-    The heartbeat on disk is fresh and IDLE, so an "absent" in the ledger can
-    only have come from that coercion -- and the run must still complete and
-    restart, since an unreadable verdict is exactly the case the gate is
-    built to fail forward through.
-
-    This is the REACHABLE half of the coercion. The other arm -- exit 0 with
-    an unrecognized token -- cannot be driven from the script's public
-    surface: drain_check.py's main() prints one of four literals and returns
-    0, and this harness deliberately does not shim `python3` (a fake first on
-    bin_dir would also shadow the fake systemctl's own `#!/usr/bin/env
-    python3` shebang, see _rewrites_on_gate_polls). It stays a defensive backstop
-    against a future drain_check.py change.
+    A python3 shim stands in for drain_check.py (`_install_drain_check_stub`),
+    because the script now refuses a malformed numeric drain knob before any
+    poll, so a bad ORCH_DRAIN_FRESH_WINDOW_SECS can no longer make the real one
+    fail. The stub drives both arms of drain_check_verdict's coercion: a
+    non-zero exit, which the `|| raw="absent"` fail-toward-convergence fallback
+    replaces, and an exit 0 with a token outside the seven verdicts, which the
+    whitelist replaces. The heartbeat on disk is fresh and IDLE, so an "absent"
+    in the ledger can only have come from that coercion -- and the run must
+    still complete and restart, since an unreadable verdict is exactly the case
+    the gate is built to fail forward through.
     """
     fleet_dir = tmp_path / "fleet"
     trace_path = tmp_path / "drain-poll-trace.tsv"
-    bad_window = "not-a-number"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
     )
+    _install_drain_check_stub(bin_dir, stdout=stub_stdout, exit_code=stub_exit_code)
     _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True)
 
     result = _run_script(
@@ -1300,7 +1335,6 @@ def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(tmp_path)
             "RESTART_VERIFY_TIMEOUT": "5",
             # 0, so the grace breaks on its first elapsed-check: one poll.
             "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0",
-            "ORCH_DRAIN_FRESH_WINDOW_SECS": bad_window,
             "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
         },
     )
@@ -1317,9 +1351,9 @@ def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(tmp_path)
         f"ledger is recording drain_check.py's raw reading instead. got "
         f"{polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     )
-    assert bad_window in result.stderr, (
+    assert _DRAIN_CHECK_STUB_MARKER in result.stderr, (
         f"drain_check_verdict leaves the subprocess's stderr unsuppressed so "
-        f"an unreadable verdict is not silent; expected {bad_window!r} in "
+        f"an unreadable verdict is not silent; expected the stub's marker in "
         f"stderr. got stderr={result.stderr!r}"
     )
     state = _load_state(state_path)
@@ -2704,6 +2738,121 @@ def test_lease_wait_above_the_max_age_is_capped(tmp_path):
     assert len(cap_lines) == 1, f"expected one line naming the 3s cap. {context}"
 
 
+@pytest.mark.parametrize(
+    ("knob", "value"),
+    [
+        ("ORCH_RESTART_FORCE_FIRE_AFTER_SECS", "10m"),
+        ("ORCH_DRAIN_FRESH_WINDOW_SECS", "2m"),
+        # A leading zero: bash arithmetic reads it as octal, and 08 as an error.
+        ("ORCH_DRAIN_POLL_INTERVAL_SECS", "08"),
+        ("ORCH_DRAIN_UNKNOWN_GRACE_SECS", "-1"),
+        ("ORCH_DRAIN_VERIFY_MAX_WAIT_SECS", "3h"),
+        ("ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS", "1.5"),
+    ],
+)
+def test_a_malformed_drain_knob_refuses_the_sweep_before_anything_is_written(
+    tmp_path, knob, value,
+):
+    """A numeric drain knob that is not a whole number of seconds would break
+    the gate's arithmetic tests silently -- an `if` reads bash's arithmetic
+    error as false, so a deadline never trips -- or, for the freshness window,
+    make every drain_check.py poll fail into "absent". The --drain sweep
+    therefore refuses it at startup with exit 2, naming the knob and its value,
+    before it locks, leases, enumerates or writes a drain request."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True)
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir, "--drain",
+        env={
+            "RESTART_VERIFY_TIMEOUT": "5",
+            # 0, so a sweep that wrongly proceeds does not wait out a 120 s grace.
+            "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0",
+            knob: value,
+        },
+        timeout=60,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    assert any(knob in line and value in line for line in result.stderr.splitlines()), (
+        f"expected a stderr line naming {knob} and its value {value!r}. {context}"
+    )
+    assert _drain_requests(fleet_dir) == {}, context
+    assert not lease_path.exists(), f"the lease was written. {context}"
+    assert not _sweep_lock_path(lease_path).exists(), f"the sweep lock was taken. {context}"
+    assert _load_state(state_path)["calls"] == [], (
+        f"the sweep enumerated or restarted units before refusing. {context}"
+    )
+
+
+def test_every_malformed_drain_knob_is_reported_before_the_refusal(tmp_path):
+    """All malformed knobs are named before the sweep exits 2, so one run tells
+    the operator everything to fix rather than one knob per attempt."""
+    fleet_dir = tmp_path / "fleet"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True)
+    bad = {"ORCH_DRAIN_POLL_INTERVAL_SECS": "3h", "ORCH_DRAIN_FRESH_WINDOW_SECS": "2m"}
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir, "--drain",
+        env={"RESTART_VERIFY_TIMEOUT": "5", "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0", **bad},
+        timeout=60,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    for knob, value in bad.items():
+        assert [
+            line for line in result.stderr.splitlines()
+            if "ERROR" in line and knob in line and value in line
+        ], f"expected an ERROR line naming {knob}={value!r}. {context}"
+    assert _load_state(state_path)["calls"] == [], context
+
+
+def test_a_plain_sweep_ignores_a_malformed_drain_knob(tmp_path):
+    """Knob validation runs only under --drain: a plain sweep reads none of the
+    drain knobs, so a stray malformed one in its environment changes nothing."""
+    fleet_dir = tmp_path / "fleet"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir,
+        env={"RESTART_VERIFY_TIMEOUT": "5", "ORCH_DRAIN_POLL_INTERVAL_SECS": "3h"},
+        timeout=60,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _restart_calls(state_path) == [["--user", "restart", UNIT_R]], context
+
+
+def test_every_numeric_drain_knob_is_validated():
+    """Referential integrity, not wording: every ORCH_DRAIN_*_SECS knob and
+    ORCH_RESTART_FORCE_FIRE_AFTER_SECS the script assigns from the environment
+    is listed in DRAIN_WHOLE_SECONDS_KNOBS, so a new numeric drain knob cannot
+    skip validation by a missed second edit."""
+    text = SCRIPT.read_text()
+    assigned = set(re.findall(
+        r"\$\{(ORCH_DRAIN_[A-Z_]+_SECS|ORCH_RESTART_FORCE_FIRE_AFTER_SECS):-", text,
+    ))
+    array = re.search(r"^readonly DRAIN_WHOLE_SECONDS_KNOBS=\((.*?)^\)$", text, re.M | re.S)
+    assert array, "DRAIN_WHOLE_SECONDS_KNOBS array not found"
+    listed = set(array.group(1).split())
+    assert assigned, "no numeric drain knob assignment found: the pattern is stale"
+    assert assigned <= listed, (
+        f"knobs assigned but not validated: {sorted(assigned - listed)!r}"
+    )
+
+
 def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
     """(f)+(j) Trap COVERAGE, asserted structurally -- the only way it can be.
 
@@ -3156,7 +3305,10 @@ def _assert_each_units_cap_counts_from_its_own_request(
         f"of its own {cap_secs}s cap and once more when that cap is spent: fewer polls for "
         f"{UNIT_S} mean its cap's clock was already running before its request. {context}"
     )
-    assert "sweep-wide drain verify-wait ceiling" not in result.stdout, (
+    assert _ceiling_trips(result.stdout) == [], (
+        f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
+    )
+    assert "sweep-wide drain verify-wait ceiling spent" not in result.stdout, (
         f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
     )
     return sweep_secs, len(_load_state(state_path)["calls"]) + len(polls)
@@ -3618,6 +3770,154 @@ def _restart_calls(state_path):
         call for call in _load_state(state_path)["calls"]
         if [arg for arg in call if arg != "--user"][:1] == ["restart"]
     ]
+
+
+_DERIVED_CEILING_LINE = re.compile(
+    r"^sweep-wide drain verify-wait ceiling: (?P<ceiling>\d+)s, derived for "
+    r"(?P<units>\d+) unit\(s\) under the (?P<lease>\d+)s orchestrator-fleet lease$",
+    re.MULTILINE,
+)
+
+
+def _derived_ceilings(stdout):
+    return [m.groupdict() for m in _DERIVED_CEILING_LINE.finditer(stdout)]
+
+
+def _idle_fleet_sweep(tmp_path, units, env):
+    """Fake systemctl over *units*, each restarting fresh behind an idle
+    heartbeat whose freshness window outlasts any slow run. Returns
+    (bin_dir, state_path, fleet_dir, trace_path, env) with *env* on top of the
+    trace file and a short verify timeout."""
+    fleet_dir = tmp_path / "fleet"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=units, units={unit: {"scenario": "fresh"} for unit in units},
+    )
+    for unit in units:
+        _write_heartbeat(fleet_dir, unit, merge_idle=True)
+    full_env = {
+        "RESTART_VERIFY_TIMEOUT": "5",
+        "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_WALL_CLOCK_HORIZON_SECS),
+        "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+        **env,
+    }
+    return bin_dir, state_path, fleet_dir, trace_path, full_env
+
+
+@pytest.mark.parametrize(
+    ("running", "only", "lease_max_age", "ceiling", "units"),
+    [
+        pytest.param(8, False, 14400, 10380, 8, id="eight-units"),
+        pytest.param(9, False, 14400, 9960, 9, id="a-ninth-unit-lowers-it-by-one-later-unit-term"),
+        pytest.param(1, False, 7200, 6120, 1, id="the-lease-is-read-through-the-cli"),
+        pytest.param(3, True, 14400, 13320, 1, id="only-counts-the-units-it-restarts"),
+        pytest.param(1, False, 1000, 0, 1, id="clamped-never-negative"),
+    ],
+)
+def test_an_unset_sweep_ceiling_is_derived_from_the_unit_count_and_the_lease(
+    tmp_path, running, only, lease_max_age, ceiling, units,
+):
+    """With ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS unset, the ceiling is derived
+    at sweep start from the units this sweep restarts and the orchestrator-fleet
+    lease max-age, and printed once, so a fleet that grows a unit gets a lower
+    ceiling instead of a sweep that outlasts its lease."""
+    fleet = [synthetic_unit(f"fleet-{i}") for i in range(running)]
+    bin_dir, state_path, fleet_dir, trace_path, env = _idle_fleet_sweep(
+        tmp_path, fleet, {"ORCH_FLEET_LEASE_MAX_AGE_SECS": str(lease_max_age)},
+    )
+    extra_args = ["--drain", *(["--only", fleet[0]] if only else [])]
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, *extra_args, env=env,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _derived_ceilings(result.stdout) == [
+        {"ceiling": str(ceiling), "units": str(units), "lease": str(lease_max_age)},
+    ], f"expected one derived-ceiling line. {context}"
+
+
+@pytest.mark.parametrize(
+    ("knob_value", "warns"),
+    [
+        pytest.param("13321", True, id="one-second-above-the-safe-value-warns"),
+        pytest.param("13320", False, id="at-the-safe-value-stays-quiet"),
+    ],
+)
+def test_a_set_sweep_ceiling_above_the_derived_safe_value_warns(tmp_path, knob_value, warns):
+    """A set ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS still governs, but a value
+    above what the lease leaves for this sweep's units draws one WARNING naming
+    the knob, its value and the safe value: 14400 - 1080 = 13320 for one unit."""
+    bin_dir, state_path, fleet_dir, trace_path, env = _idle_fleet_sweep(
+        tmp_path, [UNIT_R],
+        {
+            "ORCH_FLEET_LEASE_MAX_AGE_SECS": "14400",
+            "ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS": knob_value,
+        },
+    )
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _restart_calls(state_path) == [["--user", "restart", UNIT_R]], context
+    assert _derived_ceilings(result.stdout) == [], (
+        f"a set knob is not replaced by the derived value. {context}"
+    )
+    stderr_lines = result.stderr.splitlines()
+    if warns:
+        warnings = [
+            line for line in stderr_lines
+            if "WARNING" in line
+            and f"ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS={knob_value}" in line
+            and "13320s" in line
+        ]
+        assert len(warnings) == 1, f"expected one WARNING naming the safe 13320s. {context}"
+    else:
+        assert not [
+            line for line in stderr_lines
+            if "WARNING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS" in line
+        ], f"a knob at the safe value must not warn. {context}"
+
+
+def test_the_derived_ceiling_is_the_one_the_gate_enforces(tmp_path):
+    """The derived value is the ceiling the gate trips on, not only a printed
+    figure: a 1180 s lease leaves 100 s for one unit, so a unit verifying
+    forever is force-restarted at the third 50 s poll, long before its own
+    300 s cap. Runs on the virtual clock, so each poll is exactly 50 s."""
+    fleet_dir = tmp_path / "fleet"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    _write_heartbeat(
+        fleet_dir, UNIT_R, **_hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
+    )
+    env = {
+        "RESTART_VERIFY_TIMEOUT": "5",
+        "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+        "ORCH_FLEET_LEASE_MAX_AGE_SECS": "1180",
+        "ORCH_DRAIN_POLL_INTERVAL_SECS": "50",
+        "ORCH_DRAIN_VERIFY_MAX_WAIT_SECS": "300",
+    }
+    _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
+
+    polls = read_drain_poll_trace(trace_path)
+    context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    out = result.stdout
+    assert polls == [("verifying", UNIT_R)] * 3, context
+    assert _ceiling_trips(out) == [{"ceiling": "100", "elapsed": "100", "unit": UNIT_R}], context
+    assert f"force-restarting {UNIT_R}: sweep-wide drain verify-wait ceiling spent" in out, context
+    assert "drain verify-wait cap of" not in out, context
 
 
 def _assert_the_script_named_the_clock(stderr, clock_path, context):
