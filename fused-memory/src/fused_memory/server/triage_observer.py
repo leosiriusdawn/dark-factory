@@ -72,6 +72,7 @@ from fused_memory.services.triage_evidence import (
     SettleOutcome,
     TrialOffer,
     TrialPair,
+    TrialRecord,
     TrialState,
     WatermarkSource,
     WorkPriority,
@@ -193,6 +194,8 @@ class ScoreSummary:
     retry_after_seconds: float | None
     #: Trials whose slot a live decision took: still pending, not a failure.
     preempted: int = 0
+    #: Treated trials the live writer decides, ended with no verdict because none was reported.
+    live_unrecorded: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -771,14 +774,19 @@ class TriageObserver:
         ))
         return AuditSummary(read, MappingProxyType(dict(settled)), result.recorded, applied=result.applied)
 
-    async def score_pending(self, lane: CandidateLane, *, limit: int) -> ScoreSummary:
+    async def score_pending(
+        self, lane: CandidateLane, *, limit: int, decided_live: Callable[[TrialRecord], bool] = lambda _record: False,
+    ) -> ScoreSummary:
         """Run the candidate on up to *limit* settled, linked trials through *lane*'s background admission.
 
         Each decision is kept as a :class:`ShadowVerdict` and finishes the
         trial's work. A throttle, an exhausted quota or a refused key starts
         no further work, nor does a lane that live work has backed off; the
         summary names a stopping fault with any Retry-After. A trial whose slot
-        a live decision took stays pending and is counted as preempted.
+        a live decision took stays pending and is counted as preempted. A
+        trial *decided_live* names is the live writer's to decide, never the
+        candidate's here: still pending, it has no live verdict, so its work
+        ends without one and is counted as live_unrecorded.
         """
         # Paces this pass to the lane's budget, so a stop is seen before the next trial starts.
         turns = asyncio.Semaphore(CANDIDATE_REQUESTS_IN_FLIGHT)
@@ -786,6 +794,7 @@ class TriageObserver:
         stop: list[CandidateDecision] = []
         halted = False
         preempted = 0
+        live_unrecorded = 0
 
         async def score(pending: PendingTrial) -> None:
             nonlocal halted, preempted
@@ -813,12 +822,18 @@ class TriageObserver:
 
         async with asyncio.TaskGroup() as group:
             for pending in await self._store.pending_work(limit):
+                if decided_live(pending.trial):
+                    await self._store.finish_work(pending.trial.key)
+                    live_unrecorded += 1
+                    continue
                 await turns.acquire()
                 if stop or halted or lane.shedding:
                     turns.release()
                     break
                 group.create_task(score(pending))
-        return dataclasses.replace(_score_summary(counts, stop), preempted=preempted)
+        return dataclasses.replace(
+            _score_summary(counts, stop), preempted=preempted, live_unrecorded=live_unrecorded,
+        )
 
     async def _score_one(self, pending: PendingTrial, lane: CandidateLane) -> CandidateDecision | Admission | None:
         trial, pair = pending.trial, pending.pair

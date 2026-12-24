@@ -141,7 +141,7 @@ def arm_of(phase: Phase, bucket: int) -> Arm:
     return Arm.SHADOW
 
 
-def _trial_arms(phases: Mapping[int, Phase]) -> Callable[[TrialRecord], Arm]:
+def trial_arms(phases: Mapping[int, Phase]) -> Callable[[TrialRecord], Arm]:
     """Each trial's arm by the phase its *phase_version* names in the epoch's history; SHADOW when unknown."""
 
     def arm(record: TrialRecord) -> Arm:
@@ -317,7 +317,7 @@ class StoreInputs:
         phases = {change.version: change.to_phase for change in await store.transitions(epoch.epoch_id)}
         carry = await control.carry(epoch.epoch_id, epoch.version)
         ops = await asyncio.to_thread(
-            cohort_ops, snapshot, trials, arm_of=_trial_arms(phases), now=now, prior=_prior_ops(carry.ops),
+            cohort_ops, snapshot, trials, arm_of=trial_arms(phases), now=now, prior=_prior_ops(carry.ops),
         )
         refusals = {
             refusal: min(carry.refusals.get(refusal.value, now), now) for refusal in snapshot.refusals
