@@ -518,6 +518,29 @@ class TestTheLiveDecisionIsTheVerdict:
             assert rig.transport.calls == live_calls
             assert (await _evaluated(rig, op)).pair is not None
 
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:15174:esc-15174-1-deferred-suggestions')
+    async def test_a_treated_grant_already_late_reports_no_decision_once(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            async def slow_authorize() -> None:
+                rig.clock.advance(15.05)  # past the 15 s deadline, inside the cancellation allowance
+
+            rig.authority.on_authorize = slow_authorize
+            ack = await rig.add()
+            await rig.controller.observer.drained()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert _kept(rig, LiveKeep.LATE) == 1
+            assert rig.transport.calls == []
+            assert rig.controller.observer.status().live_recorded == 1
+            evidence = await rig.controller.store.trial_evidence(await _last_op(rig))
+            assert evidence is not None
+            assert evidence.verdict is None
+            assert evidence.record.work is WorkState.DONE
+            assert not await rig.controller.control.faults(rig.epoch.epoch_id)
+
 
 class TestOneSharedLane:
     @pytest.mark.asyncio
