@@ -21,15 +21,17 @@ the scheduler forgets the refusals it remembered under the old inputs.
 INV-15 (a), restored (plans/start-on-queued-work-prd.md 5.5): the verdicts are
 restored from the main-replay-conflict ledger
 (``main_replay_conflict.py::MainReplayConflictLedger``), loaded at the first
-refresh after a start, after the records of deleted branches are pruned.
+refresh after a start, after the records of deleted branches are pruned.  A
+root that is not a git checkout (no ``.git``) holds no ledger and loads empty,
+without running git.
 
 INV-15 (c), dropped: each verdict's last-checked time is dropped at a restart,
 so every suppressed task is re-checked at the first refresh after it.  Owner:
 task 14698.
 
 The scheduler owns the only instance.  This module never imports the
-scheduler, the harness or git_ops: the git runner, the event sink and the lift
-callback are injected.
+scheduler, the harness or git_ops: the event sink and the lift callback are
+injected, and so is the git runner, by default ``shared.git_async.run_git``.
 """
 
 from __future__ import annotations
@@ -39,6 +41,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+
+from shared.git_async import run_git
 
 from orchestrator.branch_stack import StackBaseLedger
 from orchestrator.event_store import EventType
@@ -61,6 +65,11 @@ logger = logging.getLogger(__name__)
 EmitEvent = Callable[[EventType, str, dict[str, object]], object]
 
 
+async def _run_git(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+    result = await run_git(cmd, cwd=cwd)
+    return result.returncode, result.stdout, result.stderr
+
+
 class LiftReason(StrEnum):
     RESOLVED = 'resolved'
     BRANCH_GONE = 'branch_gone'
@@ -78,8 +87,8 @@ class MainConflicts:
     """The suppressed tasks, each with the verdict that confirmed it."""
 
     def __init__(
-        self, *, repo_root: Path, branch_prefix: str, main_ref: str, run: GitRunner,
-        emit: EmitEvent, on_lift: Callable[[str], object],
+        self, *, repo_root: Path, branch_prefix: str, main_ref: str,
+        emit: EmitEvent, on_lift: Callable[[str], object], run: GitRunner = _run_git,
     ) -> None:
         self._repo_root = repo_root
         self._branch_prefix = branch_prefix
@@ -148,6 +157,9 @@ class MainConflicts:
                 logger.exception('Could not refresh task %s conflict with main alone', task_id)
 
     async def _load(self) -> None:
+        if not (self._repo_root / '.git').exists():
+            self._loaded = True
+            return
         try:
             await self._ledger.prune_orphans()
             read = await self._ledger.read_all()

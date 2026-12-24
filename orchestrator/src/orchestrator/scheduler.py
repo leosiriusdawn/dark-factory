@@ -156,6 +156,7 @@ from orchestrator.lock_table import (
     one_holder_per_key,
 )
 from orchestrator.main_health_fix_owner import is_main_health_fix
+from orchestrator.main_replay_conflict import MainReplayConflict
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
@@ -191,6 +192,7 @@ from orchestrator.queued_work_claim import (
     plan_built_on,
 )
 from orchestrator.queued_work_later_start import LaterStartVerdict, UnknownStreaks
+from orchestrator.queued_work_main_conflicts import MainConflicts
 from orchestrator.recovery_emission import (
     LeaveReason,
     RecoverySite,
@@ -1741,14 +1743,26 @@ class Scheduler:
         self._unfinished_deps = UnfinishedDependencyGraph.empty()
         # Starts on queued work (plans/start-on-queued-work-prd.md 5.4, 5.5):
         # refused starts kept until an attempt changes, the storm escape with
-        # its escalation, and the last reason each task was refused.  All
-        # dropped at a restart.  The storm escape's lambdas read the late
-        # attribute-injected escalation_queue at call time, as the
-        # work-product probe's do.
+        # its escalation, and the last reason each task was refused, all
+        # dropped at a restart; and the tasks whose own commits conflict with
+        # main alone, restored from their git-ref ledger (task 14698).  The
+        # storm escape's lambdas read the late attribute-injected
+        # escalation_queue at call time, as the work-product probe's do, and
+        # the main conflicts' emit reads event_store the same way.
         self._remembered_refusals = RememberedRefusals()
         self._storm_escapes = StormEscapes(
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+        )
+        self._main_conflicts = MainConflicts(
+            repo_root=config.project_root,
+            branch_prefix=config.git.branch_prefix,
+            main_ref=config.git.main_branch,
+            emit=lambda event_type, task_id, data: (
+                self.event_store.emit(event_type, task_id=task_id, data=data)
+                if self.event_store is not None else None
+            ),
+            on_lift=self._remembered_refusals.forget,
         )
         # Later starts that answered unknown in a row (task 12591): the bound
         # the storm escape cannot give, as each start ends that escape.
@@ -5409,8 +5423,19 @@ class Scheduler:
         return dependency_start_refusal(
             task, sealed_dependencies, tip_checks,
             deterministic=self.is_deterministic(task),
-            ordinary_only=QueuedWorkRefusal.STORM_ESCAPE if self._storm_escapes.escaped(tid) else None,
+            ordinary_only=self._ordinary_only(tid),
         )
+
+    def _ordinary_only(self, task_id: str) -> QueuedWorkRefusal | None:
+        """Why *task_id* is offered only ordinary starts, if it is (PRD 5.4): the storm escape first, then a conflict with main alone."""
+        if self._storm_escapes.escaped(task_id):
+            return QueuedWorkRefusal.STORM_ESCAPE
+        suppressing = self._main_conflicts.suppressing(
+            task_id,
+            wall_now=self._wall_now().timestamp(),
+            retry_secs=self.config.early_start.main_conflict_retry_secs,
+        )
+        return None if suppressing is None else QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
 
     def _bump_skip(
         self,
@@ -7300,8 +7325,21 @@ class Scheduler:
         return _CONTINUE
 
     async def _read_queued_work(self, ctx: TickContext) -> None:
-        """Fill ``ctx.sealed_tasks`` and ``ctx.tip_checks``, then record each waiting dependent's refusal."""
+        """Fill ``ctx.sealed_tasks``; while any task is sealed, refresh the tasks that conflict with main alone; fill ``ctx.tip_checks``, then record each waiting dependent's refusal.
+
+        With nothing sealed no start can be built on queued work, so the
+        refresh, which reads git, waits for a pass that has a sealed task.
+        """
         ctx.sealed_tasks = frozenset(task_id for task_id in ctx.tasks_by_id if self._is_sealed(task_id))
+        if ctx.sealed_tasks:
+            early_start = self.config.early_start
+            await self._main_conflicts.refresh(
+                [str(task.get('id')) for task in ctx.tasks if task.get('status') == TaskStatus.PENDING],
+                now=self._time_source(),
+                wall_now=self._wall_now().timestamp(),
+                poll_secs=early_start.settle_poll_secs,
+                retry_secs=early_start.main_conflict_retry_secs,
+            )
         waiting = self._waiting_on_sealed(ctx.tasks, ctx.sealed_tasks)
         for dependency in sorted(frozenset().union(*waiting.values())):
             ctx.tip_checks[dependency] = await self._tip_verdict(ctx.tasks_by_id[dependency])
@@ -8610,7 +8648,7 @@ class Scheduler:
             dependencies=dependencies,
             holds_keys=self.lock_table.is_held(task_id),
             train_member=train_id_of(task) is not None,
-            ordinary_only=QueuedWorkRefusal.STORM_ESCAPE if self._storm_escapes.escaped(task_id) else None,
+            ordinary_only=self._ordinary_only(task_id),
             requester_sealed=self.lock_table.counts_as_sealed(task_id),
             switch_on=self.config.early_start.enabled,
             paused=self._queued_work_pause.paused,
@@ -8668,6 +8706,22 @@ class Scheduler:
         section 9, "T9. Operator views and the wait report").
         """
         return self._queued_work_refusals.get(task_id)
+
+    async def note_replay_conflict(self, task_id: str) -> None:
+        """*task_id*'s start on queued work was refused as replay_conflicts: offer it only ordinary starts if its own commits conflict with main alone (PRD 5.4).
+
+        The LaunchScheduler port T5's abandon calls
+        (orchestrator/src/orchestrator/queued_work_launch.py).  Never raises.
+        """
+        await self._main_conflicts.note_replay_conflict(
+            task_id,
+            wall_now=self._wall_now().timestamp(),
+            retry_secs=self.config.early_start.main_conflict_retry_secs,
+        )
+
+    def queued_work_main_conflict(self, task_id: str) -> MainReplayConflict | None:
+        """The verdict that *task_id*'s own commits conflict with main alone, if one is held. A READ."""
+        return self._main_conflicts.verdict(task_id)
 
     def remember_start_refusal(
         self,
