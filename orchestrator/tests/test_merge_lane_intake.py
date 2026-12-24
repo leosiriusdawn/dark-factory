@@ -1073,6 +1073,35 @@ async def test_a_workflow_enqueue_beside_a_live_holder_is_recorded_as_one_twin(
     holder.result.cancel()
 
 
+class HolderLandsDuringPut(asyncio.Queue):
+    """A queue whose put lets the slot's holder land, and release, before accepting."""
+
+    def __init__(self, holder: MergeRequest) -> None:
+        super().__init__()
+        self.holder = holder
+
+    async def put(self, item: Any) -> None:
+        self.holder.result.set_result(MergeOutcome('done', merge_sha='abc123'))
+        await asyncio.sleep(0)
+        await super().put(item)
+
+
+@pytest.mark.asyncio
+async def test_a_holder_that_releases_during_the_enqueue_is_still_named_as_the_twin(
+    config: OrchestratorConfig, stored: EventStore, registry: InFlightMergeRegistry,
+) -> None:
+    holder = merge_request(config, request_id='mr-holder')
+    registry.acquire('900', holder.task_id, holder.result, request_id='mr-holder')
+    twin = merge_request(config, request_id='mr-twin')
+
+    await register_and_enqueue_merge_request(HolderLandsDuringPut(holder), twin, stored, registry)
+
+    assert registry.entry('900') is None, 'the holder released while the enqueue awaited'
+    [row] = stored.fetch_events_after([EventType.merge_twin_enqueued], 0, 10)
+    assert row['data']['request_id'] == 'mr-twin'
+    assert row['data']['holder_request_id'] == 'mr-holder'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('case', ['free-slot', 'no-registry', 'same-request'])
 async def test_no_twin_is_recorded_unless_another_request_holds_the_slot(

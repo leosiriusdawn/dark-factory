@@ -525,10 +525,10 @@ def _report_twin_enqueued(
     """Log and emit merge_twin_enqueued: *req* is now queued beside *holder*.  None-safe."""
     branch = req.branch.bare_id
     logger.warning(
-        f'Task {req.task_id}: merge request {req.request_id} for branch {branch} '
-        f'enqueued beside live request {holder.request_id} '
-        f'(task {holder.task_id}, source {holder.source}); '
-        f'tips new={req.snapshot_tip!r} holder={holder.snapshot_tip!r}'
+        'Task %s: merge request %s for branch %s enqueued beside live request %s '
+        '(task %s, source %s); tips new=%r holder=%r',
+        req.task_id, req.request_id, branch, holder.request_id,
+        holder.task_id, holder.source, req.snapshot_tip, holder.snapshot_tip,
     )
     if event_store is None:
         return

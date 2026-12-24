@@ -442,6 +442,9 @@ class EventType(StrEnum):
     # Emitted by orchestrator/src/orchestrator/merge_lane/intake.py::register_and_enqueue_merge_request.
     # data: {branch, request_id, snapshot_tip, holder_request_id, holder_task_id,
     # holder_source, holder_snapshot_tip}; a tip is null when unknown.
+    # holder_source is the registry's acquire label: 'recovery' for a
+    # journal-recovered slot, 'mcp' for both MCP-door and workflow-dispatched
+    # slots; tell same-task holders apart via holder_task_id.
     merge_twin_enqueued = 'merge_twin_enqueued'
     # Periodic queue-depth heartbeat: emitted while items wait in the pipeline.
     # Queue-scoped (task_id=None). Payload: {depth, oldest_age_secs, head_of_line,

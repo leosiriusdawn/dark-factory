@@ -1797,16 +1797,13 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         monkeypatch.setattr('orchestrator.workflow._run', fake_run)
 
         events = _RecordingEventStore()
-        wf.event_store = cast(EventStore, events)
+        wf.event_store = events
 
         submit_task = asyncio.create_task(
             wf._submit_to_merge_queue('B', merge_phase=True)
         )
-        for _ in range(10):
-            await asyncio.sleep(0)
-
-        assert real_queue.qsize() == 1
-        enqueued_req = real_queue.get_nowait()
+        enqueued_req = await real_queue.get()
+        assert enqueued_req.snapshot_tip == TIP
         twins = [d['data'] for t, d in events.events if t == 'merge_twin_enqueued']
         assert len(twins) == 1, f'events={events.events}'
         [twin] = twins
@@ -1815,8 +1812,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         assert twin['holder_task_id'] == 'B'
         assert twin['holder_snapshot_tip'] is None
         assert twin['request_id'] == enqueued_req.request_id
-        # Against the request, not None: holds whether or not task 10465 has landed.
-        assert twin['snapshot_tip'] == enqueued_req.snapshot_tip
+        assert twin['snapshot_tip'] == TIP
         assert _merge_deduplicated_count(events) == 0
         entry = registry.entry('B')
         assert entry is not None and len(entry.waiters) == 1
