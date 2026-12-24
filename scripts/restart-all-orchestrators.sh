@@ -249,7 +249,9 @@ DRAIN_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_VERIFY_MAX_WAIT_SECS:-11400}"
 # sweep start for the n units this sweep restarts:
 #   LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS
 #     - (n - 1) x DRAIN_SWEEP_LATER_UNIT_SECS, clamped at 0;
-# 14400 - 1080 - 7 x 420 = 10380 at 8 units.
+# 14400 - 1080 - 7 x 420 = 10380 at 8 units. A set knob above the derived
+# value draws a WARNING and still governs; an overrun lease only reads OVERRUN
+# under the sweep lock.
 # Residual: a later unit that never acknowledges while merge-busy (pre-5371
 # code, a refused request, or an unwritable request) waits out its busy grace
 # instead of two polls, up to ~660s more each.
@@ -952,6 +954,8 @@ if [[ $DRAIN_ENABLED -eq 1 ]]; then
     if [[ -z "$DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS" ]]; then
         DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS="$drain_sweep_safe_ceiling_secs"
         echo "sweep-wide drain verify-wait ceiling: ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s, derived for ${#ordered_units[@]} unit(s) under the ${LEASE_MAX_AGE}s orchestrator-fleet lease"
+    elif [[ $DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS -gt $drain_sweep_safe_ceiling_secs ]]; then
+        echo "WARNING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS=${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS} exceeds the ${drain_sweep_safe_ceiling_secs}s derived for ${#ordered_units[@]} unit(s) under the ${LEASE_MAX_AGE}s orchestrator-fleet lease; this sweep can outlast the lease" >&2
     fi
 fi
 
