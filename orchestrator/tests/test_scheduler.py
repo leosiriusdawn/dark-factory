@@ -4795,32 +4795,50 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'status_write_error',
+        [None, RuntimeError('backend unreachable')],
+        ids=['healthy', 'dead_write'],
+    )
     async def test_teardown_release_after_requeue_still_emits_exactly_once(
-        self, scheduler: Scheduler
+        self, scheduler: Scheduler, status_write_error: RuntimeError | None
     ):
-        """Exactly one lock_released per acquire across requeue AND teardown.
+        """Exactly one lock_released per acquire across requeue AND teardown, on both arms.
 
-        The requeue returns False, and the workflow then runs its ordinary
-        slot-exit ``scheduler.release(task_id)``.  That second call must find
-        nothing held and stay silent, so a consumer pairing lock_acquired with
+        The requeue returns a not-applied ``BlastRadiusResult``, and the
+        harness then runs its unconditional slot-exit
+        ``scheduler.release(task_id)``.  That second call must find nothing
+        held and stay silent, so a consumer pairing lock_acquired with
         lock_released sees exactly one close — not two, and (the bypass's
         actual failure mode, where the emptied _held made *both* releases
         silent) not zero.
         """
         self._arrange_contention(scheduler)
+        if status_write_error is not None:
+            scheduler.set_task_status = AsyncMock(  # type: ignore[method-assign]
+                side_effect=status_write_error
+            )
         depth = scheduler.config.lock_depth
         expected = [normalize_lock(self.HELD, depth)]
 
         ok = await self._requeue(scheduler)
         assert ok.applied is False
 
-        # The teardown release the workflow runs when the slot exits.
+        def _released_for_936() -> list[tuple[str, dict]]:
+            return [
+                e for e in self._lock_released_events(scheduler)
+                if e[1]['task_id'] == '936'
+            ]
+
+        assert len(_released_for_936()) == 1, (
+            'the requeue itself must close the hold exactly once; got '
+            f'{_released_for_936()}'
+        )
+
+        # The teardown release the harness runs when the slot exits.
         scheduler.release('936')
 
-        released = [
-            e for e in self._lock_released_events(scheduler)
-            if e[1]['task_id'] == '936'
-        ]
+        released = _released_for_936()
         assert len(released) == 1, (
             'requeue + teardown must close the hold exactly once; got '
             f'{released}'
@@ -4831,56 +4849,79 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
-    async def test_status_write_failure_keeps_locks_held_and_silent(
+    async def test_status_write_failure_still_releases_through_the_single_writer(
         self, scheduler: Scheduler
     ):
-        """The complementary half of INV-6: a failed status write must NOT
-        release.
+        """A dead pending write still releases, through ``Scheduler.release``, after the write was attempted.
 
-        When ``set_task_status`` exhausts its retries the branch early-returns
-        with the locks deliberately still held, so the modules stay reserved
-        for a task that is still nominally in-progress and the next reconcile
-        can revert it.  Since the reroute this is the *only* path that leaves
-        the task dispatched-and-locked, so a refactor that hoisted the release
-        above the try/except — or added one inside the handler — would
-        silently free locks under a running task.
+        The slot is about to end and would release anyway
+        (``slot_lease.py::SlotLease.release``); why the scheduler releases now
+        rather than keeping the locks is docs/task-escalation-state-spec.md §8 E6.
         """
         self._arrange_contention(scheduler)
+        depth = scheduler.config.lock_depth
         dead = RuntimeError('backend unreachable')
+        order: list[str] = []
+
+        def _note_status_then_die(*_args, **_kwargs) -> None:
+            order.append('status')
+            raise dead
+
         scheduler.set_task_status = AsyncMock(  # type: ignore[method-assign]
-            side_effect=dead
+            side_effect=_note_status_then_die
         )
+        event_store = scheduler.event_store
+        assert event_store is not None
+        real_emit = event_store.emit
+
+        def _spy_emit(event_type, **kwargs) -> int | None:
+            if str(event_type) == str(EventType.lock_released):
+                order.append('release')
+            return real_emit(event_type, **kwargs)
+
+        event_store.emit = _spy_emit  # type: ignore[method-assign]
         scheduler._dispatched.add('936')
         scheduler._dispatched_priority['936'] = 'medium'
 
         result = await self._requeue(scheduler)
 
-        assert result.applied is False
+        assert result == BlastRadiusResult(applied=False, repend_error=dead), (
+            f'a dead pending write is a not-applied result carrying it; got {result!r}'
+        )
         assert result.repend_error is dead, (
             'the dead pending write must come back as the exact error, so the '
             'workflow can report it to its run()-exit write-failure ledger; '
             f'got {result!r}'
         )
         # Non-vacuity: the branch under test is only reached if the status
-        # write was actually attempted (and raised) — without this the
-        # still-held / still-dispatched assertions below would also pass if
-        # the requeue had bailed out earlier for an unrelated reason.
+        # write was actually attempted (and raised).
         assert scheduler.set_task_status.await_count == 1, (  # type: ignore[attr-defined]
             'the status write must have been attempted and raised; got '
             f'{scheduler.set_task_status.await_count} awaits'  # type: ignore[attr-defined]
         )
-        assert scheduler.lock_table.is_held('936'), (
-            'locks must stay held when the status write fails, else another '
-            'task claims the modules of a still-in-progress task'
+        assert scheduler.is_actively_held('936') is False, (
+            'kept locks or a kept dispatch guard read as a live claimant to '
+            'TaskGroundTruth._resolve_live_claimant, so the stranded sweep '
+            'would leave the row until restart'
         )
-        assert self._lock_released_events(scheduler) == [], (
-            'no lock_released may be emitted on the status-write-failed path'
+        assert '936' not in scheduler.held_task_ids(), (
+            'held_task_ids feeds the claimant lease; a kept hold would keep '
+            'stamping the row as owned by this process'
         )
-        assert '936' in scheduler._dispatched, (
-            'the task stays dispatched for reconcile to recover'
+        released = [
+            e for e in self._lock_released_events(scheduler)
+            if e[1]['task_id'] == '936'
+        ]
+        assert len(released) == 1, (
+            'the dead-write arm must close the hold exactly once, through '
+            f'Scheduler.release; got {released}'
         )
-        assert '936' not in scheduler._requeue_until, (
-            'no requeue happened, so no cooldown may be armed'
+        assert released[0][1]['data'].get('modules') == [
+            normalize_lock(self.HELD, depth)
+        ], f'lock_released must carry the held modules; got {released[0][1]["data"]}'
+        assert order.index('status') < order.index('release'), (
+            'the pending write must be attempted before the release (INV-6); '
+            f'got {order}'
         )
 
     @pytest.mark.asyncio
