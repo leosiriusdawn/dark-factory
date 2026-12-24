@@ -5699,9 +5699,8 @@ class SpeculativeMergeWorker:
             assert_merger_owns=lambda structure: self._assert_single_writer(
                 self._merger_task, structure,
             ),
-            is_reserved=lambda rid: (
-                self._chain_reservations.holds(rid) or self._batch_state.in_scan(rid)
-            ),
+            is_chain_reserved=lambda rid: self._chain_reservations.holds(rid),
+            is_in_scan=lambda rid: self._batch_state.in_scan(rid),
             task_priority=task_priority,
             finalized_sink=shadow_coordinator,
             on_outcome=lambda request: self._note_outcome(request),
@@ -7307,11 +7306,10 @@ class SpeculativeMergeWorker:
         """*req* is no train, no other round owns it, its outcome is undecided, and it may verify chained."""
         return (
             not isinstance(req, GroupMergeRequest)
-            and not self._chain_reservations.holds(req.request_id)
+            and not self._intake.is_hidden(req.request_id)
             and req.request_id not in self._coalescing_ids
             and not req.result.done()
             and not self._batch_state.alone(req.request_id)
-            and not self._batch_state.in_scan(req.request_id)
         )
 
     def _newest_frozen_commit(self) -> str | None:
@@ -11784,9 +11782,8 @@ class SpeculativeMergeWorker:
             and req.lane == 'normal'
             and not req.result.done()
             and not req.result.cancelled()
-            and not self._chain_reservations.holds(req.request_id)
+            and not self._intake.is_hidden(req.request_id)
             and not self._batch_state.alone(req.request_id)
-            and not self._batch_state.in_scan(req.request_id)
         ]
 
         # Guard: need at least 2 candidates to form a train.
