@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from types import MappingProxyType
@@ -718,7 +719,7 @@ class TestLeaseCli:
     def test_acquire_over_a_live_legacy_entry_exits_75(
         self, env: dict[str, str], capsys: pytest.CaptureFixture[str]
     ) -> None:
-        write_lease_body(env, _legacy(os.getpid(), _NOW - 30, 'orchestrator-df.service'))
+        write_lease_body(env, _legacy(os.getpid(), time.time() - 30, 'orchestrator-df.service'))
         before = _bytes(env)
         with hold_sweep_lock(_OF, env):
             status = fleet_coordination.main(['lease', 'acquire', '--tier', 'orchestrator-fleet', '--pid', '11'])

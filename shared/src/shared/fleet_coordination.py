@@ -15,7 +15,9 @@ import logging
 import math
 import os
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -24,6 +26,7 @@ from typing import Final, NamedTuple, TypeGuard
 
 from shared.proc_liveness import pid_alive
 from shared.project_layout import default_project_root
+from shared.safe_io import atomic_write_text
 
 __all__ = [
     'FLEET_DEPLOY_CLOCK',
@@ -33,11 +36,15 @@ __all__ = [
     'PROTECTED_FILES',
     'REDEPLOY_LEASE',
     'SUPERVISION_STATE',
+    'Acquired',
     'FleetFile',
     'Lease',
     'LeaseReading',
     'LeaseState',
+    'Refused',
+    'SweepLockNotHeld',
     'Tier',
+    'acquire',
     'classify',
     'deploy_clock',
     'describe',
@@ -45,8 +52,10 @@ __all__ = [
     'lease_max_age_secs',
     'main',
     'read_leases',
+    'release',
     'report_line',
     'resolve',
+    'set_current_units',
     'sweep_held',
     'sweep_lock',
 ]
@@ -342,6 +351,144 @@ def classify(
     return LeaseReading(LeaseState.HOLDER_GONE, slot.lease, False)
 
 
+
+class SweepLockNotHeld(RuntimeError):
+    """``acquire`` was called by a caller that does not hold the tier's sweep lock."""
+
+
+class Acquired(NamedTuple):
+    lease: Lease
+    displaced: Lease | None
+
+
+class Refused(NamedTuple):
+    holder: Lease
+    age_secs: float
+
+
+@contextmanager
+def _body_lock(lease_path: Path) -> Iterator[None]:
+    """Exclusive for one read-modify-write of the lease body; never held across a wait."""
+    lock = Path(f'{lease_path}.lock')
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _entry_json(lease: Lease) -> dict[str, object]:
+    return {'pid': lease.pid, 'started_ts': lease.started_ts, 'current_units': list(lease.current_units)}
+
+
+def _write_body(path: Path, tiers: Mapping[str, object], legacy_keys: Mapping[str, object]) -> None:
+    if not tiers and not legacy_keys:
+        path.unlink(missing_ok=True)
+        return
+    body = {**legacy_keys, 'schema': 1, 'tiers': dict(tiers)}
+    atomic_write_text(path, json.dumps(body) + '\n', mkdir=True)
+
+
+def _raw_tiers(body: _Body) -> dict[str, object]:
+    tiers = body.raw.get('tiers', {})
+    return dict(tiers) if isinstance(tiers, dict) else {}
+
+
+def _raw_legacy_keys(body: _Body) -> dict[str, object]:
+    return {key: body.raw[key] for key in _LEGACY_KEYS if key in body.raw}
+
+
+def _unreadable_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def acquire(
+    tier: Tier,
+    *,
+    pid: int,
+    units: Sequence[str] = (),
+    now: float,
+    environ: Mapping[str, str] = os.environ,
+    log: Log = _log.warning,
+) -> Acquired | Refused:
+    """Record *pid* as *tier*'s holder; the caller must already hold the tier's sweep lock."""
+    if not sweep_held(tier, environ, log=log):
+        raise SweepLockNotHeld(
+            f'lease acquire --tier {tier.value}: the sweep lock {sweep_lock(tier, environ)} is not held; '
+            'take it (flock) before recording the entry'
+        )
+    path = resolve(REDEPLOY_LEASE, environ)
+    with _body_lock(path):
+        body = _read_body(path, log)
+        if body.unreadable:
+            log(f'rewriting the unreadable redeploy lease {path} ({_unreadable_size(path)} bytes displaced)')
+        tiers, legacy_keys = _raw_tiers(body), _raw_legacy_keys(body)
+        slot = body.slot(tier)
+        if slot.legacy and slot.lease is not None:
+            reading = _judge_legacy(slot.lease, now, environ, log)
+            if reading.held:
+                return Refused(slot.lease, _age_secs(slot.lease, now))
+        if slot.legacy:
+            legacy_keys = {}
+        if slot.lease is not None:
+            log(f'displacing the {tier.value} lease entry its holder left behind ({describe(slot.lease, now=now)})')
+        lease = Lease(tier, pid, now, tuple(units))
+        tiers[tier.value] = _entry_json(lease)
+        _write_body(path, tiers, legacy_keys)
+    return Acquired(lease, slot.lease)
+
+
+def _rewrite_own_entry(
+    tier: Tier,
+    pid: int,
+    environ: Mapping[str, str],
+    change: Callable[[Lease], Lease | None],
+    *,
+    when_absent: bool,
+) -> bool:
+    path = resolve(REDEPLOY_LEASE, environ)
+    with _body_lock(path):
+        body = _read_body(path, _log.warning)
+        if body.unreadable:
+            return False
+        tiers = _raw_tiers(body)
+        if tier.value not in tiers:
+            return when_absent
+        lease = _keyed_entry(tier, tiers[tier.value])
+        if lease is None or lease.pid != pid:
+            return False
+        changed = change(lease)
+        if changed is None:
+            del tiers[tier.value]
+        else:
+            tiers[tier.value] = _entry_json(changed)
+        _write_body(path, tiers, _raw_legacy_keys(body))
+    return True
+
+
+def set_current_units(
+    tier: Tier, *, pid: int, units: Sequence[str], environ: Mapping[str, str] = os.environ
+) -> bool:
+    """Replace the holder's current_units; False, changing nothing, unless *pid* holds the entry (L5)."""
+    return _rewrite_own_entry(
+        tier,
+        pid,
+        environ,
+        lambda lease: Lease(lease.tier, lease.pid, lease.started_ts, tuple(units)),
+        when_absent=False,
+    )
+
+
+def release(tier: Tier, *, pid: int, environ: Mapping[str, str] = os.environ) -> bool:
+    """Remove *pid*'s entry (and the file once no tier remains); True also when the tier has none."""
+    return _rewrite_own_entry(tier, pid, environ, lambda _lease: None, when_absent=True)
+
+
 def describe(lease: Lease | None, *, now: float) -> str:
     if lease is None:
         return 'holder entry not yet written'
@@ -370,6 +517,10 @@ _FIXED_PATHS: Final[Mapping[str, FleetFile]] = MappingProxyType({
 })
 
 
+def _stderr(line: str) -> None:
+    print(line, file=sys.stderr)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='python3 -m shared.fleet_coordination')
     verbs = parser.add_subparsers(dest='verb', required=True)
@@ -377,6 +528,18 @@ def _parser() -> argparse.ArgumentParser:
     path.add_argument('target', choices=[*_TIER_PATHS, *_FIXED_PATHS])
     path.add_argument('--tier', type=Tier, choices=list(Tier))
     path.set_defaults(handler=_path_verb)
+    lease = verbs.add_parser('lease', help='record, read and release redeploy lease entries')
+    lease_verbs = lease.add_subparsers(dest='lease_verb', required=True)
+    for name, handler, needs_pid in _LEASE_VERBS:
+        verb = lease_verbs.add_parser(name)
+        verb.add_argument('--tier', type=Tier, choices=list(Tier), required=name != 'show')
+        if needs_pid:
+            verb.add_argument('--pid', type=int, required=True)
+        verb.set_defaults(handler=handler)
+        if name == 'acquire':
+            verb.add_argument('--units', nargs='*', default=[])
+        if name == 'set-units':
+            verb.add_argument('units', nargs='*')
     return parser
 
 
@@ -390,6 +553,50 @@ def _path_verb(parser: argparse.ArgumentParser, args: argparse.Namespace) -> int
         parser.error(f'path {args.target} takes no --tier: one file serves every tier')
     print(resolve(_FIXED_PATHS[args.target]))
     return 0
+
+
+def _acquire_verb(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    now = time.time()
+    try:
+        result = acquire(args.tier, pid=args.pid, units=args.units, now=now, log=_stderr)
+    except SweepLockNotHeld as exc:
+        _stderr(str(exc))
+        return 2
+    if isinstance(result, Refused):
+        _stderr(f'REFUSED: {describe(result.holder, now=now)}')
+        return 75
+    print(json.dumps(_entry_json(result.lease)))
+    return 0
+
+
+def _set_units_verb(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    return 0 if set_current_units(args.tier, pid=args.pid, units=args.units) else 1
+
+
+def _release_verb(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    return 0 if release(args.tier, pid=args.pid) else 1
+
+
+def _max_age_verb(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    print(lease_max_age_secs(args.tier))
+    return 0
+
+
+def _show_verb(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
+    now = time.time()
+    for tier in Tier if args.tier is None else (args.tier,):
+        print(report_line(tier, now=now, log=_stderr))
+    return 0
+
+
+_Handler = Callable[[argparse.ArgumentParser, argparse.Namespace], int]
+_LEASE_VERBS: Final[tuple[tuple[str, _Handler, bool], ...]] = (
+    ('acquire', _acquire_verb, True),
+    ('set-units', _set_units_verb, True),
+    ('release', _release_verb, True),
+    ('max-age', _max_age_verb, False),
+    ('show', _show_verb, False),
+)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
