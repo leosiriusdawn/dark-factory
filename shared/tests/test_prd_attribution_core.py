@@ -4,7 +4,10 @@ dashboard-prd-lanes §4.1–§4.3)."""
 
 from __future__ import annotations
 
+import json
+import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +38,9 @@ pytestmark = pytest.mark.medium
 _PROBE_OWN_TIME_BUDGET_SECS = 60.0
 
 ROOT = '/home/leo/src/dark-factory'
+
+#: This worktree's src tree, which the layering probe's child must import.
+_SRC = Path(__file__).resolve().parents[1] / 'src'
 
 
 # ---------------------------------------------------------------------------
@@ -299,11 +305,19 @@ def test_attribution_refuses_an_impossible_value(kwargs, named):
 # ---------------------------------------------------------------------------
 
 
-def test_importing_the_core_loads_no_dashboard_module():
+def test_importing_the_core_loads_nothing_but_the_stdlib():
     probe = (
-        'import sys, shared.prd_attribution_core; '
-        "print(sorted(m for m in sys.modules if m.split('.')[0] == 'dashboard'))"
+        'import json, sys; before = set(sys.modules); '
+        'import shared.prd_attribution_core as core; '
+        'print(json.dumps({"file": core.__file__, "loaded": sorted('
+        'm for m in set(sys.modules) - before '
+        "if m.split('.')[0] not in sys.stdlib_module_names)}))"
     )
-    result = run_on_own_time([sys.executable, '-c', probe], budget=_PROBE_OWN_TIME_BUDGET_SECS)
+    env = {**os.environ, 'PYTHONPATH': f'{_SRC}{os.pathsep}' + os.environ.get('PYTHONPATH', '')}
+    result = run_on_own_time(
+        [sys.executable, '-c', probe], budget=_PROBE_OWN_TIME_BUDGET_SECS, env=env,
+    )
     assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == '[]'
+    measured = json.loads(result.stdout)
+    assert Path(measured['file']).resolve() == _SRC / 'shared' / 'prd_attribution_core.py'
+    assert measured['loaded'] == ['shared', 'shared.prd_attribution_core']

@@ -46,7 +46,11 @@ __all__ = [
 
 
 class UnresolvedReason(enum.StrEnum):
-    """Why a task carries no PRD attribution: the closed set of §4.3."""
+    """Why a task carries no PRD attribution: the closed set of §4.3.
+
+    :func:`attribute` returns every member but ``LINEAGE_PENDING``, which a
+    reader sets for a task whose lineage it has not loaded yet.
+    """
 
     NO_LINK = 'no_link'
     ROOT_WITHOUT_PRD = 'root_without_prd'
