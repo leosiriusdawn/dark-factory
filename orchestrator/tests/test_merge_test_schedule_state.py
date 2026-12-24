@@ -869,13 +869,33 @@ class TestLastGreenMainCommit:
 
         assert last_green_main_commit(store, git, F, config=CONFIG) == covered
 
-    async def test_the_last_verdict_for_a_path_wins_even_at_an_older_commit(self, repo, git, store):
+    async def test_a_verdict_placed_older_than_the_held_coverage_leaves_it(self, repo, git, store):
         older = repo.head()
         newer = repo.commit({'README.md': '1\n'})
         await _credit(store, git, newer, F)
         await _credit(store, git, older, F, run_key='r1')
 
-        assert last_green_main_commit(store, git, F, config=CONFIG) == older
+        assert last_green_main_commit(store, git, F, config=CONFIG) == newer
+
+    async def test_a_verdict_placed_newer_replaces_the_held_coverage(self, repo, git, store):
+        older = repo.head()
+        newer = repo.commit({'README.md': '1\n'})
+        await _credit(store, git, older, F)
+        await _credit(store, git, newer, F, run_key='r1')
+
+        assert last_green_main_commit(store, git, F, config=CONFIG) == newer
+
+    async def test_a_red_stacked_tree_finishing_after_its_members_landed_leaves_the_landed_coverage(
+        self, repo, git, store,
+    ):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+        await _credit(store, git, scene.tip, F, run_key='landing')
+        await _credit(store, git, scene.stacked, F, run_key='late-red')
+
+        states = await _states(store, git, tree_for(_tip_above(repo), scene.tip))
+
+        assert last_green_main_commit(store, git, F, config=CONFIG) == scene.tip
+        assert states[F].uncovered_moves == 0
 
     async def test_coverage_at_an_unlanded_tree_is_its_fork_point_on_main(self, repo, git, store):
         landed = repo.commit({'README.md': '1\n'})
