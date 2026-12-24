@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -32,7 +33,7 @@ import time
 from pathlib import Path
 
 import pytest
-from shared.fleet_coordination import Tier, sweep_held, sweep_lock
+from shared.fleet_coordination import FM_DRAIN_MAX_WAIT_SECS, Tier, sweep_held, sweep_lock
 from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -1033,19 +1034,67 @@ def test_a_signalled_drain_wait_releases_its_entry_and_the_lock(tmp_path, sig, r
     assert not _fm_held(tmp_path)
 
 
+_REAL_SHARED_PACKAGE = SCRIPT.parent.parent / "shared" / "src" / "shared"
+
+
+def _planted_tree(tmp_path, init_src, leaf_src):
+    """Copy the script and the helpers it runs from SCRIPT_DIR into a tree
+    whose shared/src/shared package is planted, and return the copied script.
+    The script puts $REPO_DIR/shared/src first on PYTHONPATH, so the planted
+    package shadows the editable install."""
+    scripts = tmp_path / "tree" / "scripts"
+    (scripts / "lib").mkdir(parents=True)
+    copy = scripts / SCRIPT.name
+    shutil.copy2(SCRIPT, copy)
+    shutil.copy2(SCRIPT.parent / "recon_busy_check.py", scripts / "recon_busy_check.py")
+    shutil.copy2(SCRIPT.parent / "lib" / "resolve_uv.sh", scripts / "lib" / "resolve_uv.sh")
+    leaf = tmp_path / "tree" / "shared" / "src" / "shared"
+    leaf.mkdir(parents=True)
+    (leaf / "__init__.py").write_text(init_src)
+    (leaf / "fleet_coordination.py").write_text(leaf_src)
+    return copy
+
+
+def _delegating_leaf(answer_src):
+    """(init_src, leaf_src) for a planted package whose leaf runs
+    *answer_src* for `drain max-wait` and hands every other verb to the real
+    fleet_coordination, so the sweep lock and lease verbs stay real."""
+    init_src = f"__path__.append({str(_REAL_SHARED_PACKAGE)!r})\n"
+    leaf_src = (
+        "import importlib.util\n"
+        "import sys\n"
+        "if sys.argv[1:] == ['drain', 'max-wait']:\n"
+        + "".join(f"    {line}\n" for line in answer_src.splitlines())
+        + "else:\n"
+        "    spec = importlib.util.spec_from_file_location(\n"
+        f"        '_real_fleet_coordination', {str(_REAL_SHARED_PACKAGE / 'fleet_coordination.py')!r}\n"
+        "    )\n"
+        "    real = importlib.util.module_from_spec(spec)\n"
+        "    sys.modules['_real_fleet_coordination'] = real\n"
+        "    spec.loader.exec_module(real)\n"
+        "    sys.exit(real.main())\n"
+    )
+    return init_src, leaf_src
+
+
+def _env_without_drain_timeout(tmp_path, **fakes):
+    env = _script_env(tmp_path, **fakes)
+    env.pop("DRAIN_TIMEOUT", None)
+    return env
+
+
+def _run(script, args, env, timeout=30):
+    return subprocess.run(
+        ["bash", str(script), *args], env=env, capture_output=True, text=True, timeout=timeout,
+    )
+
+
 def test_a_broken_lease_cli_exits_70_before_any_restart(tmp_path):
     """Row 9b (fm): a fleet_coordination leaf that fails at import ends the
     run with 70 and its ImportError, having signalled, restarted and written
     nothing. A broken leaf earlier on PYTHONPATH shadows the editable install."""
-    tree = tmp_path / "tree"
-    (tree / "scripts").mkdir(parents=True)
-    copy = tree / "scripts" / SCRIPT.name
-    shutil.copy2(SCRIPT, copy)
-    leaf = tree / "shared" / "src" / "shared"
-    leaf.mkdir(parents=True)
-    (leaf / "__init__.py").write_text("")
-    (leaf / "fleet_coordination.py").write_text(
-        'raise ImportError("planted broken fleet_coordination leaf")\n'
+    copy = _planted_tree(
+        tmp_path, "", 'raise ImportError("planted broken fleet_coordination leaf")\n'
     )
     result = _run_script(tmp_path, "--drain", script=copy, journalctl_marker=DRAIN_MARKER)
     context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
@@ -1054,3 +1103,45 @@ def test_a_broken_lease_cli_exits_70_before_any_restart(tmp_path):
     assert _state(tmp_path)["systemctl_calls"] == [], context
     assert not _lease_path(tmp_path).exists(), context
     assert not sweep_lock(Tier.FUSED_MEMORY, _lease_env(tmp_path)).exists(), context
+
+
+# ---------------------------------------------------------------------------
+# (k) the --drain bound (row 27): read through `drain max-wait` after the
+# sweep lock, unless DRAIN_TIMEOUT overrides it; a broken read exits 70
+# before SIGUSR1.
+# ---------------------------------------------------------------------------
+
+def test_drain_waits_the_cli_bound_when_drain_timeout_is_unset(tmp_path):
+    copy = _planted_tree(tmp_path, *_delegating_leaf("print(2)"))
+    env = _env_without_drain_timeout(tmp_path)
+    env["DRAIN_POLL_INTERVAL"] = "0.2"
+    result = _run(copy, ["--drain"], env)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    (warning,) = [line for line in result.stderr.splitlines() if "Drain timed out" in line]
+    assert re.search(r"\b2s\b", warning), context
+    assert ["restart", UNIT] in _state(tmp_path)["systemctl_calls"], context
+
+
+def test_drain_announces_the_shared_bound_when_drain_timeout_is_unset(tmp_path):
+    env = _env_without_drain_timeout(tmp_path, journalctl_marker=DRAIN_MARKER)
+    result = _run(SCRIPT, ["--drain"], env)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    (announce,) = [line for line in result.stdout.splitlines() if line.startswith("Draining")]
+    assert f"{FM_DRAIN_MAX_WAIT_SECS}s" in announce, context
+
+
+def test_a_broken_drain_max_wait_exits_70_before_the_signal(tmp_path):
+    copy = _planted_tree(
+        tmp_path,
+        *_delegating_leaf("sys.stderr.write('planted drain max-wait failure\\n')\nsys.exit(1)"),
+    )
+    env = _env_without_drain_timeout(tmp_path, journalctl_marker=DRAIN_MARKER)
+    result = _run(copy, ["--drain"], env)
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 70, context
+    assert "drain max-wait" in result.stderr, context
+    assert _state(tmp_path)["systemctl_calls"] == [], context
+    assert not _lease_path(tmp_path).exists(), context
+    assert not _fm_held(tmp_path)
