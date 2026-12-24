@@ -1261,7 +1261,8 @@ class WorkflowStateMachine:
         return self._working_phase
 
     def _record_working_phase(self, state: WorkflowState) -> None:
-        if STATE_TO_STATUS[state] is TaskStatus.IN_PROGRESS:
+        # .get: force_set stages whatever a test hands it, a double included.
+        if STATE_TO_STATUS.get(state) is TaskStatus.IN_PROGRESS:
             self._working_phase = state
 
     def is_terminal(self) -> bool:
