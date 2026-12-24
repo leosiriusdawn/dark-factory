@@ -40,7 +40,7 @@ _PROBE_OWN_TIME_BUDGET_SECS = 60.0
 ROOT = '/home/leo/src/dark-factory'
 
 #: This worktree's src tree, which the layering probe's child must import.
-_SRC = Path(__file__).resolve().parents[1] / 'src'
+_SRC = Path(__file__).resolve().parent.parent / 'src'
 
 
 # ---------------------------------------------------------------------------
