@@ -802,6 +802,61 @@ class TestStackedOnLandedEntries:
         assert result.reason is ScheduleUnavailableReason.TIP_UNRESOLVED
 
 
+@dataclass(frozen=True)
+class _LandedByNewMerges:
+    """A red stacked tree's green leg S over root M, whose two members then landed through new merge commits."""
+
+    root: str
+    stacked: str
+    tip: str
+
+
+async def _red_stacked_tree_landed_by_new_merges(repo: SchedRepo, git, store) -> _LandedByNewMerges:
+    """F covered at S, which merges members B1 and B2 onto M off main; main then lands B1 and B2 by --no-ff
+    merges, so merge-base(S, tip) is a member's branch tip and M is the newest main commit below S."""
+    root = repo.head()
+    b1 = repo.branch_commit({'A/src/b1.py': 'B1 = 1\n'}, parent=root)
+    b2 = repo.branch_commit({'A/src/b2.py': 'B2 = 1\n'}, parent=root)
+    s1 = repo.branch_commit({'A/src/b1.py': 'B1 = 1\n'}, parent=root, merged=(b1,))
+    stacked = repo.branch_commit({'A/src/b2.py': 'B2 = 1\n'}, parent=s1, merged=(b2,))
+    await _credit(store, git, stacked, F)
+    repo.merge(b1)
+    return _LandedByNewMerges(root=root, stacked=stacked, tip=repo.merge(b2))
+
+
+async def _record_the_landing(store, git, scene: _LandedByNewMerges):
+    return await record_move(
+        store, git, scene.tip, members=2, run_key='kl', mode=Mode.LOG,
+        selection=_selection(scene.tip, {F: None, G: RunReason.VALUE}), now=NOW, config=BOUND8,
+        moved_from=scene.root,
+    )
+
+
+# esc-5317-4, breach event 1172293: after a red stacked tree's members landed through new merge commits, files
+# covered at its green leg were placed at merge-base(leg, tip), a member's tip off main, and read as no coverage.
+@pytest.mark.asyncio
+class TestARedStackedTreeWhoseMembersLandThroughNewMerges:
+    async def test_the_bound_check_at_the_landing_is_no_breach(self, repo, git, store):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+
+        check = await _record_the_landing(store, git, scene)
+
+        assert check.breaches == ()
+
+    async def test_a_plan_over_the_new_tip_counts_the_landing_as_one_move(self, repo, git, store):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+        await _record_the_landing(store, git, scene)
+
+        states = await _states(store, git, tree_for(_tip_above(repo), scene.tip), config=BOUND8)
+
+        assert states[F].uncovered_moves == 1
+
+    async def test_the_last_green_main_commit_is_the_root(self, repo, git, store):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+
+        assert last_green_main_commit(store, git, F, config=CONFIG) == scene.root
+
+
 @pytest.mark.asyncio
 class TestLastGreenMainCommit:
     async def test_no_store_and_no_row_are_none(self, repo, git, store):
