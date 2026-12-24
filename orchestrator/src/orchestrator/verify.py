@@ -2191,10 +2191,13 @@ def _render_output_section(
 # under breadth='full' a merge-role probe runs every registered module and a
 # task-role probe only the task-scoped set, so a verdict answers only its own role
 # (_signature_probe_cache picks the cache; PRD §10). _PROBE_CACHE is the merge
-# role's, and also holds the merge-only mu-fork's confirmed reds.
+# role's.
 _PROBE_CACHE: dict[tuple[str, str, str], tuple[float, bool]] = {}
 _TASK_PROBE_CACHE: dict[tuple[str, str, str], tuple[float, bool]] = {}
 _PROBE_CACHE_TTL: float = 300.0  # 5 minutes; main_sha changes on every hotfix merge
+# The merge-only mu-fork's confirmed reds, kept for _PROBE_CACHE_TTL. Key: (main_sha,
+# digest of the branch's failing ids); Value: (confirm time, the ids its re-run failed again).
+_MU_FORK_CONFIRMED_REDS: dict[tuple[str, str], tuple[float, frozenset[str]]] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -2767,12 +2770,13 @@ def clear_main_probe_caches() -> None:
     """Forget every process-wide main-probe verdict and per-main-SHA baseline.
 
     The single reset for :data:`_PROBE_CACHE`, :data:`_TASK_PROBE_CACHE`,
-    :data:`_BASELINE_FAILING_IDS_CACHE` and :data:`_BASELINE_SKIPPED_IDS_CACHE`;
-    a cache added beside them belongs here too, so every caller that resets one
-    resets all of them.
+    :data:`_MU_FORK_CONFIRMED_REDS`, :data:`_BASELINE_FAILING_IDS_CACHE` and
+    :data:`_BASELINE_SKIPPED_IDS_CACHE`; a cache added beside them belongs here
+    too, so every caller that resets one resets all of them.
     """
     _PROBE_CACHE.clear()
     _TASK_PROBE_CACHE.clear()
+    _MU_FORK_CONFIRMED_REDS.clear()
     _BASELINE_FAILING_IDS_CACHE.clear()
     _BASELINE_SKIPPED_IDS_CACHE.clear()
 
@@ -12138,9 +12142,17 @@ def _signature_probe_cache(role: CallerVerifyRole) -> dict[tuple[str, str, str],
     return _PROBE_CACHE if role == 'merge' else _TASK_PROBE_CACHE
 
 
-def _mu_fork_confirmed_red_key(main_sha: str, branch_ids: frozenset[str]) -> tuple[str, str, str]:
+def _mu_fork_confirmed_red_key(main_sha: str, branch_ids: frozenset[str]) -> tuple[str, str]:
     digest = hashlib.sha1('\n'.join(sorted(branch_ids)).encode()).hexdigest()
-    return main_sha, 'mu_fork_confirmed_red', digest
+    return main_sha, digest
+
+
+def _failed_twice_on_main(observation: FlakeSuppression) -> frozenset[str]:
+    """What main failed in a probe run and again in *observation*'s isolated re-run of it: only a
+    ``fails_in_isolation`` observation re-ran and reproduced anything."""
+    if observation.verdict is not FlakeVerdict.fails_in_isolation:
+        return frozenset()
+    return frozenset(observation.failed_again)
 
 
 async def _wholly_preexisting_after_flake_gate(
@@ -12173,10 +12185,13 @@ async def _wholly_preexisting_after_flake_gate(
     One-way ratchet: every other outcome keeps ``INHERITED`` — no
     recoverable node-id (checked before any worktree is made), a worktree that
     could not be made, ``unconfirmable``, or an isolated pass that examined
-    fewer tests than the junit report names. A confirmed red is cached per
-    (main SHA, id set) so sibling merges against a genuinely red main pay one
-    re-run; a pass or an unconfirmable answer is a statement about host load
-    and is never cached. A raising *flake_sink* is logged and changes nothing.
+    fewer tests than the junit report names. Only a ``fails_in_isolation``
+    answer names what main failed twice (``failed_twice_on_main``): the ids
+    its re-run reproduced. A confirmed red is cached with those ids per
+    (main SHA, id set) in ``_MU_FORK_CONFIRMED_REDS``, so sibling merges
+    against a genuinely red main pay one re-run and a hit names the same ids;
+    a pass or an unconfirmable answer is a statement about host load and is
+    never cached. A raising *flake_sink* is logged and changes nothing.
 
     The decision's path is BASELINE_HIT; the caller re-paths it from its own
     baseline lookup. ``flake_gate_secs`` is set once the re-run worktree was asked for.
@@ -12185,9 +12200,9 @@ async def _wholly_preexisting_after_flake_gate(
     if not failing_ids_not_passed_over(failing_result):
         return preexisting
     cache_key = _mu_fork_confirmed_red_key(main_sha, branch_ids)
-    cached = _PROBE_CACHE.get(cache_key)
+    cached = _MU_FORK_CONFIRMED_REDS.get(cache_key)
     if cached is not None and time.monotonic() - cached[0] < _PROBE_CACHE_TTL:
-        return preexisting
+        return replace(preexisting, failed_twice_on_main=cached[1])
     # Widened here, not by the caller: at breadth='full' the merge gate ran every
     # registered module, so a red id from a module the task never touched must still
     # map to its subproject.
@@ -12207,11 +12222,12 @@ async def _wholly_preexisting_after_flake_gate(
         return preexisting
     observation = answer.outcome
     if observation.verdict is FlakeVerdict.fails_in_isolation:
+        failed_twice = _failed_twice_on_main(observation)
         if answer.provisioned:
-            _PROBE_CACHE[cache_key] = (time.monotonic(), True)
+            _MU_FORK_CONFIRMED_REDS[cache_key] = (time.monotonic(), failed_twice)
         else:
             _log_unprovisioned_probe_not_cached('verify_failure_is_preexisting_on_main mu-fork flake gate', main_sha)
-        return preexisting
+        return replace(preexisting, failed_twice_on_main=failed_twice)
     if observation.verdict is not FlakeVerdict.passes_in_isolation:
         return preexisting
     examined = frozenset(observation.test_ids)
@@ -12315,9 +12331,12 @@ async def main_probe_verdict(
         ``PREEXISTING`` with *main_sha* iff the same (category, normalised cause_hint) signature
         reproduces on main — the break is preexisting.  The caller can reuse
         *main_sha* for fingerprint composition without a second ``get_main_sha`` call.
-        Its ``failing_on_main`` (task 15254) is the ids main's own signature probe printed
-        failing, the red's printed ids when the id diff found every one in main's baseline,
-        and empty on a signature cache hit or a lint/type unit probe.
+        Its ``failed_twice_on_main`` (tasks 15254, 15275) is what main failed in the probe's
+        run and again in its confirm gate's isolated re-run, repo-relative as that re-run
+        named each id: the 3597 re-run's failed-again ids on the signature path, the mu-fork
+        re-run's on the id-diff path, and the ids cached with a mu-fork confirmed red on a
+        hit. It is empty on a signature cache hit, a gate that could not re-run
+        (``unconfirmable``) and a lint/type unit probe.
 
         ``DROPPED`` when the probe cannot answer, for any of:
           - ``git_ops.get_main_sha()`` fails or returns empty.
@@ -12428,7 +12447,7 @@ def _verdict_of(outcome: '_GuardOutcome') -> MainProbeVerdict:
     if decision.inherited:
         if outcome.main_sha:
             return MainProbeVerdict(
-                MainProbeAnswer.PREEXISTING, outcome.main_sha, failing_on_main=decision.failing_on_main,
+                MainProbeAnswer.PREEXISTING, outcome.main_sha, failed_twice_on_main=decision.failed_twice_on_main,
             )
         return MainProbeVerdict(MainProbeAnswer.DROPPED)
     if decision.verdict is ProbeVerdict.FAILSAFE and not decision.path.is_skip:
@@ -12738,10 +12757,8 @@ async def _id_diff_decision(
             failing_result, branch_ids, config, module_configs,
             git_ops, main_sha, flake_sink, role=role,
         )
-        seen_failing = frozenset(failing_ids_not_passed_over(failing_result)) if gated.inherited else frozenset()
         return replace(
             gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs,
-            failing_on_main=seen_failing,
         )
     # Task 3226: a SKIP is not a PASS.  An attributable id (main
     # ran it green) blames the branch; a diff made up entirely of
@@ -12862,26 +12879,20 @@ async def _signature_probe_verdict(
             main_result = None
         probed = time.monotonic()
         if main_result is None:
-            verdict, reason, flake_gate_secs = ProbeVerdict.FAILSAFE, None, None
+            decision = ProbeDecision(ProbePath.LEGACY_PROBE, ProbeVerdict.FAILSAFE)
         else:
-            verdict, reason, flake_gate_secs = await _signature_verdict_on_main(
+            decision = await _signature_verdict_on_main(
                 failing_result, main_result, probe_tree, config, module_configs, main_sha,
                 _norm_hint, _cache_key, lambda inherited: _remember(inherited, probe_tree), role=role,
             )
         body_end = time.monotonic()
     times = StageTimes(ready - started, probed - ready, time.monotonic() - body_end)
-    seen_failing = (
-        frozenset(failing_ids_not_passed_over(main_result))
-        if verdict is ProbeVerdict.INHERITED and main_result is not None else frozenset()
-    )
-    return ProbeDecision(
-        ProbePath.LEGACY_PROBE, verdict, reason,
+    return replace(
+        decision,
         probe=_probe_run(
             times, [] if main_result is None else [main_result],
             _signature_probe_modules(config, module_configs, only_modules, role=role),
         ),
-        flake_gate_secs=flake_gate_secs,
-        failing_on_main=seen_failing,
     )
 
 
@@ -12928,35 +12939,41 @@ async def _signature_verdict_on_main(
     remember: Callable[[bool], None],
     *,
     role: CallerVerifyRole,
-) -> tuple[ProbeVerdict, ProbeReason, float | None]:
-    """The signature probe's verdict and reason once *main_result* answered, and the 3597 flake gate's wall time when it ran.
+) -> ProbeDecision:
+    """The signature probe's decision once *main_result* answered, on the legacy path without its probe run.
 
-    *norm_hint* is *failing_result*'s normalised cause hint; *cache_key* only
-    keys the downgrade repeat count.
+    It carries the 3597 flake gate's wall time when the gate ran, and on a
+    signature match the ids its isolated re-run failed again. *norm_hint* is
+    *failing_result*'s normalised cause hint; *cache_key* only keys the
+    downgrade repeat count.
     """
     if main_result.passed:
         # Main is clean — the break is task-own.
         remember(False)
-        return ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED, None
+        return ProbeDecision(ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.PROBE_PASSED)
 
     # Compare (category, normalised cause_hint).
     branch_sig = (failing_result.category or '', norm_hint)
     main_sig = (main_result.category or '', RetryLedger.normalize_cause_hint(main_result.cause_hint))
     if branch_sig != main_sig:
         remember(False)
-        return ProbeVerdict.TASK_OWN, ProbeReason.SIGNATURE_MISMATCH, None
+        return ProbeDecision(ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.SIGNATURE_MISMATCH)
 
     # CONFIRM GATE (task 3597): a signature match alone is not
     # trusted blindly — see _main_probe_failure_is_isolated_flake's
     # docstring for the full contract.
     gate_started = time.monotonic()
-    flake_ids = await _main_probe_failure_is_isolated_flake(
+    observation = await _main_probe_failure_is_isolated_flake(
         probe_tree.path, config, module_configs, main_result, role=role,
     )
     flake_gate_secs = time.monotonic() - gate_started
-    if flake_ids is None:
+    if observation.verdict is not FlakeVerdict.passes_in_isolation:
         remember(True)
-        return ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH, flake_gate_secs
+        return ProbeDecision(
+            ProbePath.LEGACY_PROBE, ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH,
+            flake_gate_secs=flake_gate_secs, failed_twice_on_main=_failed_twice_on_main(observation),
+        )
+    flake_ids = list(observation.test_ids)
     # Repeat-count observability (reviewer_comprehensive
     # finding 4, task 3597 amendment): the downgrade below is
     # deliberately not cached (see comment further down), so
@@ -12995,7 +13012,10 @@ async def _signature_verdict_on_main(
     # tip, so caching it would mis-attribute a LATER genuine
     # red main (same signature) to every sibling task that
     # hits this cache key within the TTL.
-    return ProbeVerdict.TASK_OWN, ProbeReason.FLAKE_DOWNGRADE_3597, flake_gate_secs
+    return ProbeDecision(
+        ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.FLAKE_DOWNGRADE_3597,
+        flake_gate_secs=flake_gate_secs,
+    )
 
 
 
@@ -15871,7 +15891,7 @@ async def _main_probe_failure_is_isolated_flake(
     main_result: VerifyResult,
     *,
     role: CallerVerifyRole,
-) -> list[str] | None:
+) -> FlakeSuppression:
     """THIN WRAPPER (confirm gate): did *main_result*'s named failures pass on
     isolated re-run?
 
@@ -15888,8 +15908,9 @@ async def _main_probe_failure_is_isolated_flake(
     :func:`confirm_isolated_rerun_verdict` with ``call_site='main_probe'`` —
     inside the ALREADY-OPEN *probe_worktree* pinned at main (INV-3, SAME-TREE:
     no second ``git worktree add``; the caller owns the worktree's lifecycle),
-    and maps the returned verdict onto this gate's ``list[str] | None``
-    contract. The main_probe entry in ``_CALL_SITE_POLICY`` carries this site's
+    and returns its observation UNCHANGED, as
+    :func:`confirm_merge_verify_flake_suppressible` does for the merge gate
+    (task 15275). The main_probe entry in ``_CALL_SITE_POLICY`` carries this site's
     calibration — the bounded ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` re-run engine,
     ``_MAIN_PROBE_CONFIRM_TIMEOUT_SECS`` (a constant SEPARATE from the merge
     gate's by design; the two are retuned on different signals), and no
@@ -15901,30 +15922,31 @@ async def _main_probe_failure_is_isolated_flake(
     in isolation", because there is one implementation left to drift from.
 
     Returns:
-        ``list[str]`` — on ``passes_in_isolation`` ONLY: every named failing
-        test on THIS main tip demonstrably PASSED on isolated re-run. The
-        caller MAY downgrade its verdict to ``(False, '')``, which is
+        The discriminator's ``FlakeSuppression``. Its verdict decides:
+
+        ``passes_in_isolation`` — every named failing test on THIS main tip
+        demonstrably PASSED on isolated re-run (``test_ids``). The caller MAY
+        downgrade its verdict to ``(False, '')``, which is
         ``verify_failure_is_preexisting_on_main``'s own documented fail-safe
         return.
 
-        ``None`` — EVERY other verdict, i.e. every fail-safe path; the caller
-        keeps today's ``(True, main_sha)`` verdict unchanged. Covers
-        ``fails_in_isolation`` (the re-run still failed or timed out) and every
-        flavour of ``unconfirmable``: a co-occurring lint/type break on main
+        EVERY other verdict is a fail-safe path; the caller keeps today's
+        ``(True, main_sha)`` verdict unchanged. ``fails_in_isolation``: the
+        re-run still failed or timed out, and ``failed_again`` names the
+        failures it reproduced. ``unconfirmable``, in every flavour, re-ran
+        nothing it could trust: a co-occurring lint/type break on main
         (``other_leg_failed``), no recoverable node-id in
         ``main_result.test_output`` (an opaque/lint/type-only failure), a
         node-id that maps to no discovered subproject (nor, with *module_configs*
         empty, to the root fallback), and an infra-sentinel re-run category
         (``INFRA_TRANSIENT_CATEGORIES`` — never trusted as confirmation) after
         ``_SWEEP_CONFIRM_MAX_ATTEMPTS`` attempts. Any unexpected exception
-        becomes ``fails_in_isolation`` inside the discriminator (INV-1: it
-        never raises) and lands here as ``None`` too.
+        becomes ``fails_in_isolation`` naming nothing inside the discriminator
+        (INV-1: it never raises).
 
     ONE-WAY RATCHET: this gate can only downgrade a verdict that an isolated
     re-run has POSITIVELY shown green. Every degraded path preserves today's
-    verdict, so nothing about a genuinely red main changes. The finer
-    ``unconfirmable`` distinction the discriminator now returns is deliberately
-    NOT surfaced here — widening this return type is task δ's work.
+    verdict, so nothing about a genuinely red main changes.
 
     *module_configs* SOURCE (reviewer_comprehensive finding 5): this is the
     CALLER's snapshot — discovered on the task branch's worktree by
@@ -15946,13 +15968,10 @@ async def _main_probe_failure_is_isolated_flake(
     tree — every one of those keeps today's verdict rather than producing a
     wrong downgrade.
     """
-    suppression = await confirm_isolated_rerun_verdict(
+    return await confirm_isolated_rerun_verdict(
         probe_worktree, config, module_configs, main_result,
         call_site=FlakeCallSite.main_probe, role=role,
     )
-    if suppression.verdict is FlakeVerdict.passes_in_isolation:
-        return list(suppression.test_ids)
-    return None
 
 
 def _merge_flake_suppressed_pass(

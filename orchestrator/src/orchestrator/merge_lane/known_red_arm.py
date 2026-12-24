@@ -589,12 +589,11 @@ async def arm_confirmed(
 async def arm_from_probe(
     book: KnownRedBook, checks: Iterable[FileCheck], verdict: MainProbeVerdict, fix_task_id: str | None,
 ) -> None:
-    """Arm those of *checks* the confirming *verdict* saw failing on main, owned by *fix_task_id* (PRD §6.6).
+    """Arm those of *checks* the confirming *verdict* says main failed twice, owned by *fix_task_id* (PRD §6.6).
 
-    Only a check one of whose printed spellings is in ``verdict.failing_on_main`` is armed, on
-    ``verdict.main_sha``; none is when none matches. Main's probe run is K1's first failure. Its second is the
-    3597 confirm gate's isolated re-run only when the gate could run one: an unconfirmable gate still leaves the
-    verdict PREEXISTING, so a check can be armed here on one main run.
+    K1's two failures are main's probe run and its isolated confirm re-run. A check is matched by its
+    repo-relative id only, as that re-run named it, so another module's test under the same relative id never
+    arms it. It is armed on ``verdict.main_sha``; none is when none matches.
     """
-    seen = [check for check in checks if check.covered.node_ids & verdict.failing_on_main]
-    await arm_confirmed(book, seen, verdict.main_sha, source=ArmSource.PROBE, fix_task_id=fix_task_id)
+    failed_twice = [check for check in checks if check.run_check.test_id in verdict.failed_twice_on_main]
+    await arm_confirmed(book, failed_twice, verdict.main_sha, source=ArmSource.PROBE, fix_task_id=fix_task_id)

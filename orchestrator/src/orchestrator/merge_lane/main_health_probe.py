@@ -66,8 +66,8 @@ livelock for every task whose verify runs against a red main."""
 AutoHeal = Callable[[MergeOutcome, MergeRequest], Awaitable[str | None]]
 
 #: Told ``(verdict, fix_task_id)`` of a confirmed, still-fresh break once the auto-heal returned: the
-#: PREEXISTING verdict, with what main was seen failing, and the task the auto-heal ensured, None when
-#: none was (tasks 12439, 15254).
+#: PREEXISTING verdict, with what main failed twice, and the task the auto-heal ensured, None when
+#: none was (tasks 12439, 15254, 15275).
 ConfirmedBreak = Callable[[MainProbeVerdict, str | None], Awaitable[None]]
 """The lane's response to a confirmed, still-fresh pre-existing break."""
 
