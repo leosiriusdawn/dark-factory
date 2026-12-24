@@ -15,7 +15,12 @@ import logging
 import pytest
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import (
+    contested_paths,
+    derive_modules,
+    sanitize_files_for_persist,
+)
+from orchestrator.pin_reservation import Blocker, BlockerKind
 from orchestrator.scheduler import Scheduler
 
 
@@ -263,3 +268,50 @@ class TestAlphaStripStillRejectsRealDirectories:
             f'{path!r} is a submodule mount point and must stay a DIRECTORY; '
             f'admitting it would make a whole vendored submodule declarable'
         )
+
+
+def _key(path: str, depth: int) -> str:
+    return derive_modules([path], depth)[0]
+
+
+class TestContestedPaths:
+    """Lock-key blockers fold back onto the file paths they contest (task 5733)."""
+
+    def test_each_contested_file_is_paired_with_its_holder_in_files_order(self):
+        files = ['a/x.py', 'b/y.py']
+        blockers = [
+            Blocker(_key('b/y.py', 12), 'o2', BlockerKind.HELD),
+            Blocker(_key('a/x.py', 12), 'o1', BlockerKind.HELD),
+        ]
+
+        assert contested_paths(files, blockers, 12) == (('a/x.py', 'o1'), ('b/y.py', 'o2'))
+
+    def test_every_file_under_one_coarse_contested_key_names_its_holder(self):
+        assert _key('pkg/x.py', 1) == _key('pkg/z.py', 1)
+        blockers = [Blocker(_key('pkg/x.py', 1), 'holder', BlockerKind.HELD)]
+
+        assert contested_paths(['pkg/x.py', 'pkg/z.py'], blockers, 1) == (
+            ('pkg/x.py', 'holder'),
+            ('pkg/z.py', 'holder'),
+        )
+
+    def test_the_lowest_blocker_on_a_key_is_the_recorded_holder(self):
+        key = _key('a/x.py', 12)
+        blockers = [
+            Blocker(key, '9', BlockerKind.HELD),
+            Blocker(key, '10', BlockerKind.HELD),
+        ]
+
+        assert contested_paths(['a/x.py'], blockers, 12) == (
+            ('a/x.py', sorted(blockers)[0].owner),
+        )
+
+    def test_an_uncontested_file_and_a_directory_entry_are_absent(self):
+        blockers = [Blocker(_key('a/x.py', 12), 'o1', BlockerKind.HELD)]
+
+        assert contested_paths(['a/x.py', 'c/free.py', 'src/pkg/'], blockers, 12) == (
+            ('a/x.py', 'o1'),
+        )
+
+    def test_no_blockers_contest_nothing(self):
+        assert contested_paths(['a/x.py', 'b/y.py'], [], 12) == ()
