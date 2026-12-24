@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from types import MappingProxyType
 
@@ -26,19 +27,25 @@ from shared.fleet_coordination import (
     PROTECTED_FILES,
     REDEPLOY_LEASE,
     SUPERVISION_STATE,
+    Acquired,
     FleetFile,
     Lease,
     LeaseReading,
     LeaseState,
+    Refused,
+    SweepLockNotHeld,
     Tier,
+    acquire,
     classify,
     deploy_clock,
     describe,
     fleet_home,
     lease_max_age_secs,
     read_leases,
+    release,
     report_line,
     resolve,
+    set_current_units,
     sweep_held,
     sweep_lock,
 )
@@ -220,10 +227,12 @@ class TestCliInProcess:
         assert named in capsys.readouterr().err
 
 
-def _run_cli(shared_src: Path, cwd: Path, environ: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _run_cli(
+    shared_src: Path, cwd: Path, environ: dict[str, str], argv: Sequence[str] = ('path', 'lease')
+) -> subprocess.CompletedProcess[str]:
     env = {**environ, 'PYTHONPATH': str(shared_src)}
     return run_on_own_time(
-        [sys.executable, '-m', 'shared.fleet_coordination', 'path', 'lease'],
+        [sys.executable, '-m', 'shared.fleet_coordination', *argv],
         budget=_CHILD_INTERPRETER_BUDGET_S,
         env=env,
         cwd=cwd,
@@ -525,3 +534,253 @@ class TestDescribeAndReportLine:
             line = report_line(Tier.FUSED_MEMORY, now=_NOW, environ=env, log=[].append)
         assert line.startswith('FLEET-LEASE: fused-memory live')
         assert describe(Lease(Tier.FUSED_MEMORY, 9, _NOW - 60, ('fused-memory.service',)), now=_NOW) in line
+
+
+_FM = Tier.FUSED_MEMORY
+
+
+def _body(env: dict[str, str]) -> dict[str, object]:
+    return json.loads(resolve(REDEPLOY_LEASE, env).read_text())
+
+
+def _bytes(env: dict[str, str]) -> bytes | None:
+    path = resolve(REDEPLOY_LEASE, env)
+    return path.read_bytes() if path.exists() else None
+
+
+class TestAcquire:
+    def test_without_the_sweep_lock_raises_naming_tier_and_lock(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        with pytest.raises(SweepLockNotHeld) as excinfo:
+            acquire(_OF, pid=11, now=_NOW, environ=env, log=[].append)
+        assert _OF.value in str(excinfo.value)
+        assert str(sweep_lock(_OF, env)) in str(excinfo.value)
+        assert _bytes(env) is None
+
+    def test_without_the_sweep_lock_leaves_an_existing_body_byte_identical(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _keyed(fused_memory=_entry(5, _NOW - 1)))
+        before = _bytes(env)
+        with pytest.raises(SweepLockNotHeld):
+            acquire(_OF, pid=11, now=_NOW, environ=env, log=[].append)
+        assert _bytes(env) == before
+
+    def test_both_tiers_record_side_by_side(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        log: list[str] = []
+        with hold_sweep_lock(_OF, env), hold_sweep_lock(_FM, env):
+            first = acquire(_OF, pid=11, units=('a.service',), now=_NOW, environ=env, log=log.append)
+            second = acquire(_FM, pid=22, now=_NOW + 1, environ=env, log=log.append)
+        assert first == Acquired(Lease(_OF, 11, _NOW, ('a.service',)), None)
+        assert second == Acquired(Lease(_FM, 22, _NOW + 1, ()), None)
+        assert _body(env) == _keyed(
+            orchestrator_fleet=_entry(11, _NOW, 'a.service'), fused_memory=_entry(22, _NOW + 1)
+        )
+        assert log == []
+
+    def test_an_entry_a_gone_holder_left_is_displaced_with_a_warning(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _keyed(orchestrator_fleet=_entry(99, _NOW - 50, 'x.service')))
+        log: list[str] = []
+        with hold_sweep_lock(_OF, env):
+            result = acquire(_OF, pid=11, now=_NOW, environ=env, log=log.append)
+        old = Lease(_OF, 99, _NOW - 50, ('x.service',))
+        assert result == Acquired(Lease(_OF, 11, _NOW, ()), old)
+        assert len(log) == 1
+        assert describe(old, now=_NOW) in log[0]
+
+    def test_a_corrupt_body_is_rewritten_with_a_warning_carrying_its_length(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, '{garbage!')
+        log: list[str] = []
+        with hold_sweep_lock(_OF, env):
+            result = acquire(_OF, pid=11, now=_NOW, environ=env, log=log.append)
+        assert result == Acquired(Lease(_OF, 11, _NOW, ()), None)
+        assert _body(env) == _keyed(orchestrator_fleet=_entry(11, _NOW))
+        assert any('9 bytes' in line for line in log)
+
+    def test_a_live_legacy_entry_refuses_the_orchestrator_fleet(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _legacy(os.getpid(), _NOW - 30, 'orchestrator-df.service'))
+        before = _bytes(env)
+        with hold_sweep_lock(_OF, env):
+            result = acquire(_OF, pid=11, now=_NOW, environ=env, log=[].append)
+        assert result == Refused(Lease(_OF, os.getpid(), _NOW - 30, ('orchestrator-df.service',)), 30.0)
+        assert _bytes(env) == before
+
+    def test_a_dead_legacy_entry_is_displaced_and_its_keys_dropped(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        dead = _reliably_dead_pid()
+        write_lease_body(env, _legacy(dead, _NOW - 30, 'orchestrator-df.service'))
+        with hold_sweep_lock(_OF, env):
+            result = acquire(_OF, pid=11, now=_NOW, environ=env, log=[].append)
+        assert result == Acquired(
+            Lease(_OF, 11, _NOW, ()), Lease(_OF, dead, _NOW - 30, ('orchestrator-df.service',))
+        )
+        assert _body(env) == _keyed(orchestrator_fleet=_entry(11, _NOW))
+
+    def test_fused_memory_never_displaces_a_live_legacy_orchestrator_entry(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _legacy(os.getpid(), _NOW - 30))
+        with hold_sweep_lock(_FM, env):
+            result = acquire(_FM, pid=22, now=_NOW, environ=env, log=[].append)
+        assert result == Acquired(Lease(_FM, 22, _NOW, ()), None)
+        reading = classify(_OF, now=_NOW, environ=env, log=[].append)
+        assert (reading.state, reading.held) == (LeaseState.LIVE, True)
+        assert reading.lease is not None and reading.lease.pid == os.getpid()
+
+
+class TestSetUnitsAndRelease:
+    def _acquired(self, tmp_path: Path) -> dict[str, str]:
+        env = _lease_env(tmp_path)
+        with hold_sweep_lock(_OF, env), hold_sweep_lock(_FM, env):
+            acquire(_OF, pid=11, units=('a.service',), now=_NOW, environ=env, log=[].append)
+            acquire(_FM, pid=22, now=_NOW, environ=env, log=[].append)
+        return env
+
+    def test_a_non_holder_changes_nothing(self, tmp_path: Path) -> None:
+        env = self._acquired(tmp_path)
+        before = _bytes(env)
+        assert set_current_units(_OF, pid=12, units=('b.service',), environ=env) is False
+        assert release(_OF, pid=12, environ=env) is False
+        assert _bytes(env) == before
+
+    def test_the_holder_replaces_its_units_and_keeps_started_ts(self, tmp_path: Path) -> None:
+        env = self._acquired(tmp_path)
+        assert set_current_units(_OF, pid=11, units=('b.service', 'c.service'), environ=env) is True
+        assert _body(env) == _keyed(
+            orchestrator_fleet=_entry(11, _NOW, 'b.service', 'c.service'), fused_memory=_entry(22, _NOW)
+        )
+
+    def test_release_removes_only_the_tier_and_the_last_removes_the_file(self, tmp_path: Path) -> None:
+        env = self._acquired(tmp_path)
+        assert release(_OF, pid=11, environ=env) is True
+        assert _body(env) == _keyed(fused_memory=_entry(22, _NOW))
+        assert release(_FM, pid=22, environ=env) is True
+        assert _bytes(env) is None
+
+    def test_release_with_no_entry_is_true_and_creates_nothing(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        assert release(_FM, pid=22, environ=env) is True
+        assert _bytes(env) is None
+
+    def test_writes_leave_no_temp_sibling(self, tmp_path: Path) -> None:
+        env = self._acquired(tmp_path)
+        set_current_units(_OF, pid=11, units=('z.service',), environ=env)
+        release(_FM, pid=22, environ=env)
+        lease = resolve(REDEPLOY_LEASE, env)
+        assert sorted(p.name for p in tmp_path.iterdir()) == sorted([
+            lease.name,
+            f'{lease.name}.lock',
+            sweep_lock(_OF, env).name,
+            sweep_lock(_FM, env).name,
+        ])
+
+    def test_the_holder_writes_while_its_sweep_lock_is_held(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        with hold_sweep_lock(_OF, env):
+            acquire(_OF, pid=11, now=_NOW, environ=env, log=[].append)
+            assert set_current_units(_OF, pid=11, units=('a.service',), environ=env) is True
+            assert release(_OF, pid=11, environ=env) is True
+        assert _bytes(env) is None
+
+
+class TestLeaseCli:
+    @pytest.fixture
+    def env(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
+        monkeypatch.setenv(REDEPLOY_LEASE.env_var, str(tmp_path / 'lease.json'))
+        monkeypatch.delenv('ORCH_FLEET_LEASE_MAX_AGE_SECS', raising=False)
+        monkeypatch.delenv('FM_LEASE_MAX_AGE_SECS', raising=False)
+        return _lease_env(tmp_path)
+
+    def test_acquire_under_the_lock_prints_the_recorded_entry(
+        self, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        with hold_sweep_lock(_OF, env):
+            status = fleet_coordination.main(
+                ['lease', 'acquire', '--tier', 'orchestrator-fleet', '--pid', '11', '--units', 'a.service']
+            )
+        assert status == 0
+        out = capsys.readouterr().out
+        assert out.count('\n') == 1
+        tiers = _body(env)['tiers']
+        assert isinstance(tiers, dict)
+        assert json.loads(out) == tiers['orchestrator-fleet']
+        assert json.loads(out)['current_units'] == ['a.service']
+
+    def test_acquire_without_the_lock_exits_2(
+        self, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert fleet_coordination.main(['lease', 'acquire', '--tier', 'fused-memory', '--pid', '11']) == 2
+        assert str(sweep_lock(_FM, env)) in capsys.readouterr().err
+        assert _bytes(env) is None
+
+    def test_acquire_over_a_live_legacy_entry_exits_75(
+        self, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        write_lease_body(env, _legacy(os.getpid(), _NOW - 30, 'orchestrator-df.service'))
+        before = _bytes(env)
+        with hold_sweep_lock(_OF, env):
+            status = fleet_coordination.main(['lease', 'acquire', '--tier', 'orchestrator-fleet', '--pid', '11'])
+        assert status == 75
+        err = capsys.readouterr().err
+        assert err.startswith(f'REFUSED: tier orchestrator-fleet, pid {os.getpid()}, units orchestrator-df.service, age ')
+        assert _bytes(env) == before
+
+    def test_set_units_is_0_for_the_holder_and_1_otherwise(self, env: dict[str, str]) -> None:
+        with hold_sweep_lock(_FM, env):
+            acquire(_FM, pid=22, now=_NOW, environ=env, log=[].append)
+        assert fleet_coordination.main(
+            ['lease', 'set-units', '--tier', 'fused-memory', '--pid', '22', 'fused-memory.service']
+        ) == 0
+        assert fleet_coordination.main(['lease', 'set-units', '--tier', 'fused-memory', '--pid', '22']) == 0
+        assert fleet_coordination.main(['lease', 'set-units', '--tier', 'fused-memory', '--pid', '23', 'x']) == 1
+
+    def test_release_is_0_when_released_or_absent_and_1_for_another_holder(self, env: dict[str, str]) -> None:
+        with hold_sweep_lock(_FM, env):
+            acquire(_FM, pid=22, now=_NOW, environ=env, log=[].append)
+        assert fleet_coordination.main(['lease', 'release', '--tier', 'fused-memory', '--pid', '23']) == 1
+        assert fleet_coordination.main(['lease', 'release', '--tier', 'fused-memory', '--pid', '22']) == 0
+        assert fleet_coordination.main(['lease', 'release', '--tier', 'fused-memory', '--pid', '22']) == 0
+
+    def test_max_age_prints_the_tier_bound(
+        self, env: dict[str, str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert fleet_coordination.main(['lease', 'max-age', '--tier', 'fused-memory']) == 0
+        assert capsys.readouterr().out == '3600\n'
+        monkeypatch.setenv('FM_LEASE_MAX_AGE_SECS', '77')
+        assert fleet_coordination.main(['lease', 'max-age', '--tier', 'fused-memory']) == 0
+        assert capsys.readouterr().out == '77\n'
+
+    def test_show_prints_one_line_per_tier_in_enum_order(
+        self, env: dict[str, str], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert fleet_coordination.main(['lease', 'show']) == 0
+        assert capsys.readouterr().out.splitlines() == [f'FLEET-LEASE: {t.value} none' for t in Tier]
+        assert fleet_coordination.main(['lease', 'show', '--tier', 'fused-memory']) == 0
+        assert capsys.readouterr().out.splitlines() == ['FLEET-LEASE: fused-memory none']
+
+    @pytest.mark.parametrize(
+        'argv',
+        [
+            ['lease', 'bogus'],
+            ['lease', 'acquire', '--pid', '1'],
+            ['lease', 'acquire', '--tier', 'fused-memory'],
+            ['lease', 'release', '--tier', 'fused-memory', '--pid', 'abc'],
+            ['lease', 'set-units', '--pid', '1'],
+            ['lease', 'max-age'],
+        ],
+    )
+    def test_usage_errors_exit_2(self, env: dict[str, str], argv: list[str]) -> None:
+        with pytest.raises(SystemExit) as excinfo:
+            fleet_coordination.main(argv)
+        assert excinfo.value.code == 2
+
+    def test_acquire_through_a_subprocess(self, env: dict[str, str], tmp_path: Path) -> None:
+        with hold_sweep_lock(_FM, env):
+            proc = _run_cli(
+                _SHARED_SRC, tmp_path, {**os.environ, **env},
+                ('lease', 'acquire', '--tier', 'fused-memory', '--pid', '4242'),
+            )
+        assert proc.returncode == 0, proc.stderr
+        assert json.loads(proc.stdout)['pid'] == 4242
