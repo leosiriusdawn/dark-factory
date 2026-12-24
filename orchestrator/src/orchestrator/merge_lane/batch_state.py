@@ -65,6 +65,7 @@ __all__ = [
     'check_from_wire',
     'read_change_row',
     'red_batch_route',
+    'scan_route',
     'scan_verdict_from_wire',
     'scan_verdict_to_wire',
 ]
@@ -210,6 +211,17 @@ def red_batch_route(
     if busy:
         return AloneReason.SCAN_BUSY
     return scan
+
+
+def scan_route(
+    own_members: int, passed: bool, facts: VerdictFacts | None, scan: ScanInput | None, *, scanning: bool,
+    busy: bool,
+) -> ScanInput | AloneReason | None:
+    """A dispatched entry's verdict: None when it settles nothing (a pass, or fewer than two own members),
+    else ``red_batch_route``'s scan or fallback reason."""
+    if passed or own_members < 2:
+        return None
+    return red_batch_route(facts, scan, scanning=scanning, busy=busy)
 
 
 # ---------------------------------------------------------------------------
@@ -968,9 +980,9 @@ class BatchState:
         """A dispatched entry's verdict over its own members (6.4's table); True when it began *scan*."""
         for member in members:
             self._tested[member.request_id] = member.tip
-        if passed or len(members) < 2:
+        route = scan_route(len(members), passed, facts, scan, scanning=scanning, busy=scan_busy)
+        if route is None:
             return False
-        route = red_batch_route(facts, scan, scanning=scanning, busy=scan_busy)
         if isinstance(route, ScanInput):
             self.begin_scan(route)
             return True

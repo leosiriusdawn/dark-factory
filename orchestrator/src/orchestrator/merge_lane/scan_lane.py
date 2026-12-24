@@ -26,7 +26,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Protocol
 
-from shared.merge_evidence import Check, Evidence
+from shared.merge_evidence import Check, Evidence, VerdictFacts
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -38,6 +38,7 @@ from orchestrator.merge_lane.batch_state import (
     BatchState,
     EntryVerdict,
     check_from_wire,
+    scan_route,
     scan_verdict_from_wire,
     scan_verdict_to_wire,
 )
@@ -56,6 +57,7 @@ from orchestrator.merge_lane.culprit_scan import (
 )
 from orchestrator.merge_lane.ports import ClockPort, EscalationPort
 from orchestrator.merge_lane.root_control import result_red_test_modules
+from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import EscalationRecord, MergeRequest
 from orchestrator.verify import VerifyResult
 
@@ -163,17 +165,26 @@ class CulpritScanRunner:
         await self.git_ops.reclaim_leaked(WorktreeKind.CULPRIT_SCAN)
 
 
+#: The observation id of a candidate built only to be asked about (``ScanQueue.would_scan``), never begun.
+_ASKED_OBSERVATION_ID = 'would-scan'
+
+
 def scan_candidate(verdict: EntryVerdict, observation_id: str) -> ScanInput | None:
     """The scan of *verdict*'s red under *observation_id*, or None when it cannot be scanned."""
-    facts = verdict.facts
-    if verdict.passed or verdict.tree is None or facts is None:
+    if verdict.passed:
+        return None
+    return _candidate(verdict.facts, verdict.tree, verdict.result, observation_id)
+
+
+def _candidate(
+    facts: VerdictFacts | None, tree: TestedTree | None, result: VerifyResult | None, observation_id: str,
+) -> ScanInput | None:
+    if tree is None or facts is None:
         return None
     if facts.evidence is not Evidence.RED or facts.failing is None:
         return None
     try:
-        return scan_input(
-            observation_id, verdict.tree, facts.failing, red_test_modules=result_red_test_modules(verdict.result),
-        )
+        return scan_input(observation_id, tree, facts.failing, red_test_modules=result_red_test_modules(result))
     except ScanInputViolation:
         return None
 
@@ -380,6 +391,17 @@ class ScanQueue:
     @property
     def busy(self) -> bool:
         return len(self.waiting) >= self._settings.scan_queue_max
+
+    def would_scan(
+        self, own_members: int, facts: VerdictFacts | None, tree: TestedTree | None, result: VerifyResult | None,
+    ) -> bool:
+        """Whether ``note_verdict`` would begin a scan of this red now: the rule the known-red arm defers to
+        (plans/rotating-merge-test-schedule-prd.md §6.7 'will not be scanned')."""
+        scanning = self.scanning
+        busy = self.busy
+        candidate = _candidate(facts, tree, result, _ASKED_OBSERVATION_ID) if scanning else None
+        route = scan_route(own_members, False, facts, candidate, scanning=scanning, busy=busy)
+        return isinstance(route, ScanInput)
 
     def snapshot(self) -> list[dict[str, Any]]:
         """The open scans in begin order, each with its request ids and whether it runs."""
