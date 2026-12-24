@@ -1576,3 +1576,16 @@ class EventType(StrEnum):
     # the task returns to pending with its branch and record (an uncounted
     # requeue).  Payload: {dependency: task_id, tip: sha}.
     early_start_returned = 'early_start_returned'
+    # A task whose own commits conflict when replayed onto main alone is
+    # offered only ordinary starts (plans/start-on-queued-work-prd.md 5.4),
+    # written by orchestrator/src/orchestrator/queued_work_main_conflicts.py.
+    # early_start_main_conflict — a replay_conflicts refusal was confirmed on
+    # main alone.  Payload: {tip: sha, record_base: sha | None, upstream: sha,
+    # main: sha, commit: sha, paths: [str], retry_at: float}; commit is the
+    # first own commit that conflicts, retry_at the epoch second the
+    # suppression lapses.
+    early_start_main_conflict = 'early_start_main_conflict'
+    # early_start_main_conflict_lifted — that suppression ended.  Payload:
+    # {reason: 'resolved' | 'branch_gone' | 'window_elapsed', tip: sha,
+    # main: sha}, the tip and main of the verdict lifted.
+    early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'

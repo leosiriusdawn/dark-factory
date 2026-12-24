@@ -304,6 +304,7 @@ class TestTheBoundedSchedule:
         rig = await _noted(tmp_path)
         await _main_writes(rig, 'a\n')
         rig.runner.failing = ('ls-tree',)
+        rig.runner.calls.clear()
 
         await rig.refresh(now=1000.0)
         await rig.refresh(now=1000.0 + POLL - 1)
