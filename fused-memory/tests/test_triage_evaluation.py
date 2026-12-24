@@ -111,6 +111,7 @@ SAMPLER = ControlSampler(seed=1580701)
 FINGERPRINT = AdjudicatorFingerprint(model=SWEEP_MODEL, prompt_sha256=SWEEP_PROMPT_SHA256)
 KEEP = ObservedAction.KEEP
 STANDALONE = ObservedAction.STANDALONE
+PREVIEW = ObservedAction.STANDALONE_WITH_PREVIEW
 
 #: A fast stand-in for the δ2 command, as ``test_triage_audit.py`` uses: the same reply shape and witness.
 FAKE_RENDERER_SOURCE = r"""
@@ -374,6 +375,35 @@ class TestCollectedOps:
             await control.close()
             audit.close()
             await store.close()
+
+    @pytest.mark.asyncio
+    async def test_a_treated_separation_is_audited_so_its_op_owes_no_reader_evidence(self, rig):
+        """The ε→ζ join ``triage_gates.py::_canary`` waits on: a treated op owing a reader waits, then STOPs."""
+        moved = await rig.store.transition(TransitionRequest(
+            epoch_id=rig.epoch.epoch_id, expected_version=rig.epoch.version, target=Phase.CANARY,
+            cause=TransitionCause.PROMOTED, at=T0 - timedelta(minutes=30),
+        ))
+        assert moved.applied and moved.state is not None, moved.refusal
+        canary = moved.state
+        names = [f'w-c{n}' for n in range(10_000)]
+        treated = [name for name in names if canary.bucket(name) < CANARY_BUCKETS][:2]
+        kept = [name for name in names if canary.bucket(name) >= CANARY_BUCKETS][:2]
+        trials = TrialBuilder(rig.store, canary)
+        await trials.trial(kept[0], minute=1, action=KEEP)
+        await trials.trial(kept[1], minute=1.5, action=KEEP)
+        await trials.trial(treated[0], minute=2, action=STANDALONE, treated=True)
+        await trials.trial(treated[1], minute=3, action=PREVIEW, treated=True)
+        rig.link_heal.run([swept(name) for name in kept])
+        await run_audit(rig.deps(), now=NOW, deadline=NOW + timedelta(hours=1))
+
+        inputs = await rig.inputs().collect(canary, NOW)
+
+        ops = by_key(inputs.ops)
+        for name in treated:
+            op = ops[name]
+            assert (op.arm, op.changed, op.parent_id, op.sweep) == (Arm.TREATED, True, 'mem-parent-1', None)
+            assert (op.matched, op.delivered) == (False, True)
+            assert op.missing_readers == () and op.pending_flags == frozenset(), name
 
 
 # ---------------------------------------------------------------------------
