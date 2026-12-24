@@ -2109,20 +2109,20 @@ class TestARaisingSinkChangesNothing:
 # but the guard is typed against the port, not against that implementation, and
 # it is the guard that pays.
 
-#: The natural way to produce one: a resolver that normalises dashes out before
-#: matching answers a 12-char token with the canonical dashed id.
-DASHLESS = 'bff815301a2b'
+#: A full id that does NOT start with BFF: answering BFF with it is the
+#: violation, whatever bug in a resolver produced it.
+NON_EXTENDING_FULL = 'cff81530-1a2b-4c3d-8e9f-0123456789ab'
 
 
 class TestAUniqueAnswerThatCannotBeAppliedIsNotApplied:
     CALL = {
-        'content': f'the {DASHLESS} record already answers this',
+        'content': f'the {BFF} record already answers this',
         'project_id': PROJECT,
         'agent_id': AGENT,
     }
 
     def harness(self) -> Harness:
-        return build_harness(answers={DASHLESS: unique(BFF_FULL)})
+        return build_harness(answers={BFF: unique(NON_EXTENDING_FULL)})
 
     async def test_the_call_still_reaches_the_tool(self) -> None:
         """Losing the call is the one outcome worse than not repairing it."""
@@ -2138,7 +2138,7 @@ class TestAUniqueAnswerThatCannotBeAppliedIsNotApplied:
 
     async def test_a_unique_answer_with_no_candidate_takes_the_same_exit(self) -> None:
         """The same class of violation, and no arm downstream has to index it."""
-        h = build_harness(answers={DASHLESS: guard.Resolution('unique', ())})
+        h = build_harness(answers={BFF: guard.Resolution('unique', ())})
         result = await h.call('add_memory', dict(self.CALL))
         assert h.recorder.args['content'] == self.CALL['content']
         assert repair_of(result) is None
@@ -2156,6 +2156,107 @@ class TestAUniqueAnswerThatCannotBeAppliedIsNotApplied:
         h = build_harness(answers={BFF: unique(BFF_FULL)})
         await h.call('add_memory', dict(TestB1UniqueExpansion.CALL))
         assert h.recorder.args['content'] == f'the {BFF_FULL} record already answers this'
+
+
+# ---------------------------------------------------------------------------
+# A token no canonical uuid can start with is never looked up.
+# ---------------------------------------------------------------------------
+#
+# Every id the resolver can return is a canonical 8-4-4-4-12 rendering, and a
+# C1 token is hyphen-free, so a run of 9-31 hex can never be a literal prefix
+# of an id the guard could apply: it is a provable `none`. These are the git
+# SHAs quoted in reify records whose lookups timed out under load and fired
+# esc-uuid-prefix-storm-8 and -10.
+
+SHA_10 = 'ec8d5eb6d9'
+SHA_11 = '31a51f11b9a'
+SHA_11_B = '7e8f404d82c'
+SHA_11_C = '13f39889b2d'
+STORM_SHAS = (SHA_11, SHA_11_B, SHA_11_C)
+
+#: A hyphen-free 12-char token a dash-normalising resolver would answer with
+#: the canonical dashed id.
+DASHLESS = 'bff815301a2b'
+
+
+def timed_out() -> guard.ResolverUnavailable:
+    return guard.ResolverUnavailable(OUTAGE, reason=guard.UnavailableReason.TIMED_OUT)
+
+
+class TestATokenNoCanonicalUuidCanStartWithIsNeverLookedUp:
+    MIXED_CALL = {
+        'content': f'landed in {SHA_10} and {SHA_11}; the {BFF} record already answers this',
+        'project_id': PROJECT,
+        'agent_id': AGENT,
+    }
+
+    async def test_only_the_eight_hex_prefix_is_resolved_and_expanded(self) -> None:
+        h = build_harness(answers={BFF: unique(BFF_FULL)})
+        result = await h.call('add_memory', dict(self.MIXED_CALL))
+        assert h.resolver.prefixes == [BFF]
+        assert h.recorder.args['content'] == (
+            f'landed in {SHA_10} and {SHA_11}; the {BFF_FULL} record already answers this'
+        )
+        assert repair_of(result) == {
+            'substitutions': [
+                {'field': 'content', 'path': ['content'], 'from': BFF, 'to': BFF_FULL, 'namespace': 'mem0'}
+            ]
+        }
+        assert h.facts == [detection_fact()]
+
+    async def test_a_call_citing_only_shas_is_inert(self) -> None:
+        h = build_harness()
+        call = {'content': f'landed in {SHA_10} and {SHA_11}', 'project_id': PROJECT, 'agent_id': AGENT}
+        result = await h.call('add_memory', dict(call))
+        assert h.resolver.calls == []
+        assert repair_of(result) is None
+        assert h.facts == []
+        assert h.recorder.args['content'] == call['content']
+
+    async def test_shas_whose_lookups_would_time_out_fire_no_storm(self) -> None:
+        """The esc-uuid-prefix-storm-8 and -10 shape: three records, each quoting its own SHA."""
+        h = build_harness(raises={sha: timed_out() for sha in STORM_SHAS}, time_provider=_Clock())
+        results = [
+            await h.call('add_memory', {'content': f'merged as {sha}', 'project_id': PROJECT, 'agent_id': AGENT})
+            for sha in STORM_SHAS
+        ]
+        assert h.escalations == []
+        assert [repair_of(result) for result in results] == [None] * len(STORM_SHAS)
+        assert h.facts == []
+        assert h.resolver.calls == []
+
+    async def test_a_sha_whose_lookup_would_time_out_no_longer_abandons_a_real_expansion(self) -> None:
+        h = build_harness(answers={BFF: unique(BFF_FULL)}, raises={SHA_10: timed_out()})
+        result = await h.call('add_memory', dict(self.MIXED_CALL))
+        assert BFF_FULL in h.recorder.args['content']
+        repair = repair_of(result) or {}
+        assert 'substitutions' in repair
+        assert 'resolver' not in repair
+
+    async def test_shas_do_not_count_toward_the_ceiling(self) -> None:
+        shas = [f'{0xAAAA000000 + index:010x}' for index in range(guard.MAX_DISTINCT_PREFIXES_PER_CALL)]
+        h = build_harness(answers={BFF: unique(BFF_FULL)})
+        result = await h.call('add_memory', prose([*shas, BFF]))
+        assert h.resolver.prefixes == [BFF]
+        assert BFF_FULL in h.recorder.args['content']
+        assert repair_of(result) == {
+            'substitutions': [
+                {'field': 'content', 'path': ['content'], 'from': BFF, 'to': BFF_FULL, 'namespace': 'mem0'}
+            ]
+        }
+
+    async def test_an_unscoped_call_citing_only_shas_carries_no_repair_block(self) -> None:
+        h = build_harness(project_for=lambda arguments: None)
+        result = await h.call('add_memory', {'content': f'landed in {SHA_10}', 'agent_id': AGENT})
+        assert repair_of(result) is None
+        assert h.resolver.calls == []
+
+    async def test_a_dash_normalising_resolver_is_never_asked_about_a_hyphen_free_12_char_token(self) -> None:
+        h = build_harness(answers={DASHLESS: unique(BFF_FULL)})
+        call = {'content': f'the {DASHLESS} record already answers this', 'project_id': PROJECT, 'agent_id': AGENT}
+        await h.call('add_memory', dict(call))
+        assert h.resolver.calls == []
+        assert h.recorder.args['content'] == call['content']
 
 
 # ---------------------------------------------------------------------------
