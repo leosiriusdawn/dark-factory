@@ -4925,6 +4925,54 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('status_write_error', 'repended', 'rendered_error'),
+        [
+            (None, True, None),
+            (
+                RuntimeError('backend unreachable'),
+                False,
+                'RuntimeError: backend unreachable',
+            ),
+        ],
+        ids=['healthy', 'dead_write'],
+    )
+    async def test_conflict_requeue_event_tells_the_arms_apart(
+        self,
+        scheduler: Scheduler,
+        status_write_error: RuntimeError | None,
+        repended: bool,
+        rendered_error: str | None,
+    ):
+        """Every acquire-failure requeue leaves one blast_radius_requeue row, whose ``repended`` names the arm."""
+        self._arrange_contention(scheduler)
+        if status_write_error is not None:
+            scheduler.set_task_status = AsyncMock(  # type: ignore[method-assign]
+                side_effect=status_write_error
+            )
+        needed = [normalize_lock(self.NEEDED, scheduler.config.lock_depth)]
+
+        await self._requeue(scheduler)
+
+        event_store = scheduler.event_store
+        assert event_store is not None
+        rows = [
+            e for e in event_store.events  # type: ignore[attr-defined]
+            if e[0] == str(EventType.blast_radius_requeue)
+            and e[1]['task_id'] == '936'
+        ]
+        assert len(rows) == 1, (
+            f'one blast_radius_requeue row per conflict requeue; got {rows}'
+        )
+        assert rows[0][1]['data'] == {
+            'modules': needed,
+            'requested': needed,
+            'persisted': True,
+            'repended': repended,
+            'repend_error': rendered_error,
+        }
+
+    @pytest.mark.asyncio
     async def test_status_write_precedes_lock_release(
         self, scheduler: Scheduler
     ):
