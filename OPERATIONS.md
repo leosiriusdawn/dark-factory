@@ -3362,6 +3362,13 @@ payload):
 - `early_start_returned`: a dependency it was built on dropped out, so it went
   back to `pending` with its branch and record.
 - `early_start_paused`: the self-pause below.
+- `early_start_main_conflict`: a `replay_conflicts` refusal was confirmed on
+  main alone (`commit` is the first own commit that conflicts, `paths` its
+  conflicted paths, `retry_at` the epoch second it lapses); see "Replay
+  conflicts on main" below. `recorded: false` means its ref could not be
+  written, so this restriction will not survive a restart.
+- `early_start_main_conflict_lifted`: that restriction ended; `reason` is
+  `resolved`, `branch_gone` or `window_elapsed`.
 
 **Reading the live state.**
 
@@ -3463,6 +3470,31 @@ times in a row is offered only ordinary starts until it next starts, and one
 the task's next start, when its requeue history is cleared, when it is done or
 cancelled, and at a restart. Logic:
 `orchestrator/src/orchestrator/queued_work_claim.py::StormEscapes`.
+
+**Replay conflicts on main** (PRD §5.4 and §5.5, task 14698). When a start
+is abandoned as `replay_conflicts`, the task's own commits are replayed onto
+main alone, in the object store. If they conflict there, no other set of
+holders can help, so the task is offered only ordinary starts: one
+`early_start_main_conflict` row, and the scheduler logs "Task <id> not
+started on queued work: main_replay_conflict" when it refuses one. Holder
+changes do not end this, and it survives a restart unless its row says
+`recorded: false`. At start-up the refs are read at the first pass with a
+sealed task; if that read fails, a WARNING "Could not load the main replay
+conflict ledger" is logged and it is retried at the next such pass. It is lifted, with an
+`early_start_main_conflict_lifted` row, when the conflict is gone (the
+branch, its stack-base record or main at the conflicted paths changed and the
+replay is now clean), when the branch is deleted, or
+`early_start.main_conflict_retry_secs` after the refusal that confirmed it
+(its default and tier: `uv run --project orchestrator orchestrator
+describe-config-key early_start.main_conflict_retry_secs`). The re-check runs
+at most once per `early_start.settle_poll_secs`, in a pass that has a sealed
+task. A probe that cannot answer, or a conflict only with the work the start
+was built on, changes nothing. The record is a ref,
+`refs/dark-factory/main-replay-conflict/task/<id>`, which
+`git for-each-ref refs/dark-factory/main-replay-conflict/` lists. To lift it
+by hand, delete that ref with `git update-ref -d` and restart the
+orchestrator, since the running scheduler also keeps it in memory. Logic:
+`orchestrator/src/orchestrator/queued_work_main_conflicts.py::MainConflicts`.
 
 **The wait report.** `scripts/start_wait_report.py` prints the wait from ready
 to first start, by priority and by declared-file class, plus the tasks still

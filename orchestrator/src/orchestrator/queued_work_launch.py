@@ -6,7 +6,9 @@ into a branch: it reads each built-on tip and checks it is settled, builds a
 base from main and those tips, tries the task's own commits on it, creates the
 worktree on the base at the workflow's one ``create_worktree`` call site, and
 reads back what the ledger recorded.  Any step that fails abandons the start
-with :class:`QueuedWorkStartAbandoned` before the first agent runs.
+with :class:`QueuedWorkStartAbandoned` before the first agent runs.  A
+``replay_conflicts`` refusal is first reported to the scheduler, which probes
+the task's own commits on main alone before the abandon (PRD 5.5).
 
 Ports are narrow protocols: this module never imports the harness, the
 workflow or the scheduler.
@@ -24,7 +26,6 @@ from pathlib import Path
 from typing import Any, NoReturn, Protocol, TypeVar
 
 from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark
-from shared.git_async import run_git
 from shared.git_worktree_list import parse_worktree_list
 from shared.task_metadata_wire import MetadataMode
 
@@ -43,6 +44,7 @@ from orchestrator.branch_stack import EdgeKind as BaseEdgeKind
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import StackRecordUnconfirmed
+from orchestrator.git_runner import spawn_git
 from orchestrator.lock_table import Edge
 from orchestrator.ref_ledger import GitRunner
 from orchestrator.stack_base_builder import (
@@ -87,6 +89,8 @@ class LaunchScheduler(Protocol):
     def note_queued_work_fault(self, task_id: str, reason: StrEnum) -> None: ...
 
     def note_uncounted_requeue(self, task_id: str) -> None: ...
+
+    async def note_replay_conflict(self, task_id: str) -> None: ...
 
 
 class LaunchGit(Protocol):
@@ -156,11 +160,6 @@ _REFUSAL_OF_BASE: Mapping[BaseRefusalReason, LaunchRefusal] = {
     BaseRefusalReason.EDGES_UNRECORDED: LaunchRefusal.LEDGER_FAILED,
 }
 
-_REFUSAL_OF_TRIAL: Mapping[RestackTrialOutcome, LaunchRefusal] = {
-    RestackTrialOutcome.CONFLICT: LaunchRefusal.REPLAY_CONFLICTS,
-    RestackTrialOutcome.UNKNOWN: LaunchRefusal.GIT_FAILED,
-}
-
 
 class BranchNotPutBack(RuntimeError):
     """A launch abandoned after its worktree was made could not move the branch back off the base."""
@@ -220,11 +219,6 @@ class QueuedWorkStart:
             'A failure in code you did not change may belong to that work: report it with '
             'escalate_blocker, and do not repair it.'
         )
-
-
-async def _run_git(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-    result = await run_git(cmd, cwd=cwd)
-    return result.returncode, result.stdout, result.stderr
 
 
 def _base_edge(edge: Edge, tip: str) -> BaseEdge:
@@ -320,7 +314,7 @@ class QueuedWorkLaunch:
             await self._put_branch_back(prepared.branch_tip or prepared.main)
             self._abandon(LaunchRefusal.LEDGER_FAILED, edges, str(exc))
         except RestackConflict as exc:
-            self._abandon(LaunchRefusal.REPLAY_CONFLICTS, edges, str(exc))
+            await self._abandon_replay_conflict(edges, str(exc))
         started = QueuedWorkStart(self._task_id, target.commit, prepared.main, edges)
         await self._confirm_recorded(started)
         await self._announce(started)
@@ -392,10 +386,10 @@ class QueuedWorkLaunch:
         trial = await self._git_ops.restack_trial(self._full_branch, target)
         if trial.outcome is not RestackTrialOutcome.CLEAN:
             conflicts = ', '.join(trial.conflicted_paths)
-            self._abandon(
-                _REFUSAL_OF_TRIAL[trial.outcome], edges,
-                trial.detail or f'{self._full_branch} conflicts with the base in {conflicts}',
-            )
+            detail = trial.detail or f'{self._full_branch} conflicts with the base in {conflicts}'
+            if trial.outcome is RestackTrialOutcome.CONFLICT:
+                await self._abandon_replay_conflict(edges, detail)
+            self._abandon(LaunchRefusal.GIT_FAILED, edges, detail)
         return branch_tip
 
     async def _put_branch_back(self, tip: str) -> None:
@@ -442,6 +436,11 @@ class QueuedWorkLaunch:
         if self._events is not None:
             self._events.emit(EventType.early_start_dispatched, task_id=self._task_id, data=started.event_data())
 
+    async def _abandon_replay_conflict(self, tips: tuple[BaseEdge, ...], detail: str) -> NoReturn:
+        """Let the scheduler probe the own commits on main alone, then abandon as replay_conflicts."""
+        await self._scheduler.note_replay_conflict(self._task_id)
+        self._abandon(LaunchRefusal.REPLAY_CONFLICTS, tips, detail)
+
     def _abandon(self, refusal: LaunchRefusal, tips: tuple[BaseEdge, ...], detail: str) -> NoReturn:
         """Tell the scheduler as the refusal's policy says, report it, and stop the start (PRD 5.5)."""
         policy = _POLICY[refusal]
@@ -475,7 +474,7 @@ def launch_for(
     git_ops: LaunchGit,
     event_store: LaunchEvents | None,
     config: OrchestratorConfig,
-    run: GitRunner = _run_git,
+    run: GitRunner = spawn_git,
     wall_clock: Callable[[], float] = time.time,
 ) -> QueuedWorkLaunch | None:
     """The launch of *assignment*'s start on queued work; None for an ordinary start.

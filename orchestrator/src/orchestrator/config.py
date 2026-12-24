@@ -1570,7 +1570,8 @@ class EarlyStartConfig(BaseModel):
         gt=0,
         description=(
             'Seconds after which a transient base refusal is retried and the settle asks '
-            'again (plans/start-on-queued-work-prd.md sections 5.5 and 5.6).'
+            'again, and how often the inputs of a task confirmed to conflict with main alone '
+            'are re-checked (plans/start-on-queued-work-prd.md sections 5.4, 5.5 and 5.6).'
         ),
     )
     refusal_streak_pause: int = Field(
@@ -1579,6 +1580,16 @@ class EarlyStartConfig(BaseModel):
         description=(
             'Starts on queued work in a row, across tasks, abandoned for a fault, after '
             'which the feature pauses itself with one escalation '
+            '(plans/start-on-queued-work-prd.md section 5.4).'
+        ),
+    )
+    main_conflict_retry_secs: float = Field(
+        default=86400,
+        gt=0,
+        description=(
+            'Seconds a task confirmed to conflict with main alone is offered only ordinary '
+            'starts after the refusal that confirmed it, unless its branch, its stack-base '
+            'record or main at the conflicted paths changes and the conflict is gone '
             '(plans/start-on-queued-work-prd.md section 5.4).'
         ),
     )

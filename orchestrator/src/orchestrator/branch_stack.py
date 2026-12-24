@@ -13,7 +13,10 @@ land can hand every member back on it.  A dependent started early on a
 predecessor's branch is re-stacked when that branch is rebuilt (task
 10473): :func:`restack_own_delta` moves the dependent's own delta onto the
 new tip and the record with it, and :func:`restack_trial` asks first whether
-that would conflict.
+that would conflict.  :func:`replay_in_object_store` answers the same question
+commit by commit, as the re-stack's rebase meets them, from the upstream
+:func:`own_work_upstream` computes (task 14698): a whole-tip merge can be
+clean where one own commit conflicts.
 
 The record is one git ref per stacked branch under
 :data:`STACK_BASE_REF_NAMESPACE`.  A ref is atomic, survives restarts, is
@@ -1018,6 +1021,116 @@ async def restack_trial(
         conflicted_paths=merged.conflicted_paths,
         detail=merged.detail,
     )
+
+
+async def own_work_upstream(
+    run: GitRunner, repo_root: Path, *, tip: str, main: str, record: StackBaseRead,
+) -> str:
+    """The commit after which *tip*'s own work starts, for a replay onto *main*.
+
+    No record, or a recorded base already on *main*, is *main*.  Otherwise it
+    is the :func:`foreign_commit_cut` of the recorded base, or *main* when the
+    branch carries none of the base's commits.  This is the cut rule of
+    ``orchestrator/src/orchestrator/git_ops.py::GitOps._restack_in``, which
+    keeps its own copy until it delegates here.
+
+    Raises :class:`GitReadError` for an UNREADABLE record, naming its detail,
+    and when any git read fails.
+    """
+    if record.state is StackRecordState.UNREADABLE:
+        raise GitReadError(('stack-base record',), f'unreadable: {record.detail}')
+    base = record.base
+    if base is None:
+        return main
+    rc, _, err = await run(['git', 'merge-base', '--is-ancestor', base, main], cwd=repo_root)
+    if rc == 0:
+        return main
+    if rc != 1:
+        raise GitReadError(('git', 'merge-base', '--is-ancestor', base, main), err)
+    cut = await foreign_commit_cut(run, repo_root, tip=tip, main_ref=main, base=base)
+    return cut or main
+
+
+@dataclass(frozen=True)
+class ObjectStoreReplay:
+    """A per-commit replay written to the object store.  CONFLICT names the
+    first commit that conflicts and its conflicted paths; ``detail`` says why
+    an UNKNOWN replay has no answer."""
+
+    outcome: TreeMergeOutcome
+    commit: str | None = None
+    conflicted_paths: tuple[str, ...] = ()
+    detail: str = ''
+
+    def __post_init__(self) -> None:
+        if self.outcome is TreeMergeOutcome.CONFLICT and (
+            self.commit is None or not self.conflicted_paths
+        ):
+            raise ValueError('a conflicting replay names its commit and at least one path')
+
+
+def _unknown_replay(detail: str) -> ObjectStoreReplay:
+    return ObjectStoreReplay(TreeMergeOutcome.UNKNOWN, detail=detail)
+
+
+async def replay_in_object_store(
+    run: GitRunner, repo_root: Path, *, onto: str, upstream: str, tip: str, max_commits: int,
+) -> ObjectStoreReplay:
+    """Would ``git rebase --onto <onto> <upstream>`` of *tip* stop on a conflict?
+
+    The commits are those the rebase picks: ``<upstream>...<tip>``, right side
+    only, merges dropped, and a commit *upstream* already carries a
+    patch-equivalent of skipped.  Each is merged onto the chain built so far
+    with its parent as the merge base, and chained by ``commit-tree``; a commit
+    that becomes empty is dropped, as the rebase drops it.  No ref, index or
+    worktree moves.  More than *max_commits* commits, a parentless commit, or
+    a failed git call is UNKNOWN.
+    """
+    try:
+        return await _replay_commits(
+            run, repo_root, onto=onto, upstream=upstream, tip=tip, max_commits=max_commits,
+        )
+    except GitReadError as exc:
+        return _unknown_replay(str(exc))
+
+
+async def _replay_commits(
+    run: GitRunner, repo_root: Path, *, onto: str, upstream: str, tip: str, max_commits: int,
+) -> ObjectStoreReplay:
+    picks = await git_lines(
+        run, repo_root, 'rev-list', '--reverse', '--topo-order', '--no-merges',
+        '--right-only', '--cherry-pick', '--parents', f'{upstream}...{tip}',
+    )
+    if len(picks) > max_commits:
+        return _unknown_replay(
+            f'{len(picks)} commits to replay is more than the cap of {max_commits}',
+        )
+    chain = onto
+    chain_tree = await _tree_of(run, repo_root, onto)
+    for pick in picks:
+        commit, *parents = pick.split()
+        if not parents:
+            return _unknown_replay(f'commit {commit} has no parent to replay it from')
+        merged = await merge_in_object_store(
+            run, repo_root, ours=chain, theirs=commit, merge_base=parents[0],
+        )
+        if merged.outcome is TreeMergeOutcome.CONFLICT:
+            return ObjectStoreReplay(
+                TreeMergeOutcome.CONFLICT, commit=commit,
+                conflicted_paths=merged.conflicted_paths,
+            )
+        if merged.outcome is TreeMergeOutcome.UNKNOWN or merged.tree is None:
+            return _unknown_replay(f'replaying {commit}: {merged.detail}')
+        if merged.tree != chain_tree:
+            chain = (await git_out(
+                run, repo_root, 'commit-tree', merged.tree, '-p', chain, '-m', 'replay probe',
+            )).strip()
+            chain_tree = merged.tree
+    return ObjectStoreReplay(TreeMergeOutcome.CLEAN)
+
+
+async def _tree_of(run: GitRunner, repo_root: Path, commit: str) -> str:
+    return (await git_out(run, repo_root, 'rev-parse', '--verify', f'{commit}^{{tree}}')).strip()
 
 
 async def conflicted_paths(run: GitRunner, worktree: Path) -> tuple[str, ...]:
