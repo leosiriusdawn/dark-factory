@@ -35,7 +35,12 @@ from _triage_writer_fixtures import (
 
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check, KeepReason
-from fused_memory.server.triage_writer import LiveKeep, build_triage_writer
+from fused_memory.server.triage_writer import (
+    CANCELLATION_ALLOWANCE_SECONDS,
+    LIVE_BUDGET_SECONDS,
+    LiveKeep,
+    build_triage_writer,
+)
 from fused_memory.services.triage_controls import ControlFault, Pulse
 from fused_memory.services.triage_evidence import (
     ArmRequest,
@@ -525,7 +530,7 @@ class TestTheLiveDecisionIsTheVerdict:
     ):
         async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
             async def slow_authorize() -> None:
-                rig.clock.advance(15.05)  # past the 15 s deadline, inside the cancellation allowance
+                rig.clock.advance(LIVE_BUDGET_SECONDS + CANCELLATION_ALLOWANCE_SECONDS / 2)
 
             rig.authority.on_authorize = slow_authorize
             ack = await rig.add()

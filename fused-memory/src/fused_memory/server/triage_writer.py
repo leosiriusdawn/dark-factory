@@ -68,6 +68,7 @@ from fused_memory.services.write_journal import IntentAuthorization, Mem0IntentN
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'CANCELLATION_ALLOWANCE_SECONDS',
     'LIVE_BUDGET_SECONDS',
     'LiveKeep',
     'LiveRequest',

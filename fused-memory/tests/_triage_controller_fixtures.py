@@ -138,16 +138,22 @@ async def worker_rig(
         await store.close()
 
 
-_PROMOTIONS: dict[Phase, tuple[tuple[Phase, datetime], ...]] = {
-    Phase.SHADOW: (),
-    Phase.CANARY: ((Phase.CANARY, T0 - timedelta(minutes=30)),),
-    Phase.FULL: ((Phase.CANARY, T0 - timedelta(minutes=30)), (Phase.FULL, T0 - timedelta(minutes=25))),
-}
+#: The promotions a fresh SHADOW epoch climbs, in order, each after shadow_store's SHADOW stamp.
+_LADDER: tuple[tuple[Phase, datetime], ...] = (
+    (Phase.CANARY, T0 - timedelta(minutes=30)),
+    (Phase.FULL, T0 - timedelta(minutes=25)),
+)
+_RIG_PHASES: tuple[Phase, ...] = (Phase.SHADOW, *(target for target, _at in _LADDER))
 
 
 async def _promoted(store: TriageStore, epoch: EpochState, phase: Phase) -> EpochState:
-    """Walk a fresh SHADOW *epoch* on to *phase*, each move after shadow_store's SHADOW stamp."""
-    for target, at in _PROMOTIONS[phase]:
+    """Walk a fresh SHADOW *epoch* up :data:`_LADDER` until it reaches *phase*."""
+    if phase not in _RIG_PHASES:
+        supported = ', '.join(rig_phase.name for rig_phase in _RIG_PHASES)
+        raise ValueError(f'worker_rig opens its epoch only in {supported}; got {phase.name}')
+    for target, at in _LADDER:
+        if epoch.phase is phase:
+            break
         moved = await store.transition(TransitionRequest(
             epoch_id=epoch.epoch_id, expected_version=epoch.version,
             target=target, cause=TransitionCause.PROMOTED, at=at,
