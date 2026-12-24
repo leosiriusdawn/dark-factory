@@ -20,6 +20,7 @@ Follows the mock-fixture style of ``test_workflow_merge_retry_pending.py``.
 
 from __future__ import annotations
 
+import copy
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,9 +29,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
 from shared.task_metadata import parse_metadata
 
 from orchestrator.config import OrchestratorConfig
+from orchestrator.module_charter import derive_modules
 from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -129,6 +132,23 @@ def _persisted_metadata(update_task: AsyncMock) -> dict:
     return kwargs.get('metadata') or args[1]
 
 
+async def _wire_backend_with_files_persisted_backend_only(
+    f: _Fixture, *, dispatch_files: list[str], persisted_files: list[str],
+) -> FakeMetadataBackend:
+    """Wire a merge-faithful backend, then model the scope reconcile persisting
+    *persisted_files* on the backend only, leaving the dispatch-time
+    ``files`` in memory."""
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    await backend.handle_blast_radius_expansion(
+        f.wf.task_id,
+        derive_modules(dispatch_files, backend.lock_depth),
+        derive_modules(persisted_files, backend.lock_depth),
+        persist_files=persisted_files,
+    )
+    return backend
+
+
 def _fake_run(*, head: str = 'HEAD-SHA', rc: int = 0):
     """Return an async stand-in for orchestrator.workflow._run (git rev-parse)."""
 
@@ -161,11 +181,13 @@ class TestStampHelper:
         # Parseable tz-aware ISO-8601.
         parsed = datetime.fromisoformat(stamp['entered_at'])
         assert parsed.tzinfo is not None
-        # (b) sibling metadata keys preserved (read-modify-write via
-        # _merge_fresh_metadata, not a clobber).
-        assert meta['retry_ledger'] == {'x': 1}
-        # (c) in-memory task metadata mirrors the persisted stamp.
+        # (b) the persisted payload is the stamp key alone, so it cannot
+        # clobber a sibling key under merge mode.
+        assert meta == {'merge_phase_liveness': stamp}
+        # (c) in-memory task metadata mirrors the persisted stamp and keeps
+        # its siblings.
         assert f.wf.task['metadata']['merge_phase_liveness'] == stamp
+        assert f.wf.task['metadata']['retry_ledger'] == {'x': 1}
         # (d) every key the stamp added is blessed, whatever the writer names
         # it (task 5281).
         added_keys = set(meta) - pre_stamp_keys
@@ -176,23 +198,90 @@ class TestStampHelper:
         ] == []
 
     @pytest.mark.asyncio
-    async def test_stamp_overlays_backend_sibling_keys(self):
-        # A backend-only sibling key (present in get_task but NOT in the
-        # in-memory copy) surviving into the persisted write proves the stamp
-        # goes through _merge_fresh_metadata's backend overlay, not a raw
-        # in-memory clobber — e.g. memory_hints re-attached by Stage-2
-        # reconciliation after self.task was loaded.
+    async def test_stamp_mirrors_backend_siblings_in_memory_and_keeps_them_on_the_backend(self):
+        # memory_hints re-attached by Stage-2 reconciliation after self.task
+        # was loaded lives on the backend only: the stamp refreshes the
+        # in-memory mirror with it and leaves it on the backend.
+        f = _make(metadata={'retry_ledger': {'x': 1}})
+        backend = FakeMetadataBackend({'memory_hints': ['h1']})
+        wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+
+        await f.wf._stamp_merge_phase_entered()
+
+        stamp = f.wf.task['metadata']['merge_phase_liveness']
+        assert stamp['entered_at']
+        assert f.wf.task['metadata'] == {
+            'retry_ledger': {'x': 1},
+            'memory_hints': ['h1'],
+            'merge_phase_liveness': stamp,
+        }
+        assert backend.blob == {
+            'retry_ledger': {'x': 1},
+            'memory_hints': ['h1'],
+            'merge_phase_liveness': stamp,
+        }
+
+    @pytest.mark.asyncio
+    async def test_stamp_with_unreadable_backend_leaves_backend_keys_intact(self):
+        # Production Scheduler.get_task returns None on any failure. The stamp
+        # must not then write the stale in-memory blob, which would revert the
+        # files the scope reconcile persisted on the backend only.
+        f = _make(metadata={'files': ['other/b.py'], 'retry_ledger': {'x': 1}})
+        backend = await _wire_backend_with_files_persisted_backend_only(
+            f, dispatch_files=['other/b.py'], persisted_files=['pkg/a.py'],
+        )
+        before = copy.deepcopy(backend.blob)
+        f.scheduler.get_task = AsyncMock(return_value=None)
+
+        returned = await f.wf._stamp_merge_phase_entered()
+
+        assert returned is None
+        assert set(backend.blob) == set(before) | {'merge_phase_liveness'}
+        assert {k: backend.blob[k] for k in before} == before
+        assert backend.blob['files'] == ['pkg/a.py']
+        assert backend.blob['merge_phase_liveness']['entered_at']
+
+    @pytest.mark.asyncio
+    async def test_unreadable_stamp_read_does_not_revert_files_into_the_scope_check(self):
+        # The merge-entry pair as _run_merge_phase runs it: the stamp's read
+        # fails, so the scope check does its own read. That read must see the
+        # backend-persisted files, not a revert the stamp just wrote.
+        f = _make(metadata={'files': ['other/b.py'], 'retry_ledger': {'x': 1}})
+        backend = await _wire_backend_with_files_persisted_backend_only(
+            f, dispatch_files=['other/b.py'], persisted_files=['pkg/a.py'],
+        )
+        f.wf.plan = {'files': ['pkg/a.py']}
+        reads = 0
+
+        async def _get_task(task_id: str) -> dict | None:
+            nonlocal reads
+            reads += 1
+            if reads == 1:
+                return None
+            return await backend.get_task(task_id)
+
+        f.scheduler.get_task = AsyncMock(side_effect=_get_task)
+        spy = MagicMock()
+        f.wf._escalate_scope_invariant_violation = spy  # type: ignore[method-assign]
+
+        returned = await f.wf._stamp_merge_phase_entered()
+        await f.wf._check_scope_invariant(backend_metadata=returned)
+
+        assert reads == 2
+        spy.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_stamp_returns_the_raw_backend_read(self):
+        # The return value feeds _check_scope_invariant's prefetch, so it is
+        # the backend blob as read: no stamp key, no in-memory keys.
         f = _make(
             metadata={'retry_ledger': {'x': 1}},
             backend_metadata={'memory_hints': ['h1']},
         )
 
-        await f.wf._stamp_merge_phase_entered()
+        returned = await f.wf._stamp_merge_phase_entered()
 
-        meta = _persisted_metadata(f.update_task)
-        assert meta['merge_phase_liveness']['entered_at']
-        assert meta['retry_ledger'] == {'x': 1}   # in-memory sibling kept
-        assert meta['memory_hints'] == ['h1']     # backend sibling overlaid
+        assert returned == {'memory_hints': ['h1']}
 
     @pytest.mark.asyncio
     async def test_stamp_survives_corrupt_non_dict_backend_metadata(self):
@@ -212,10 +301,11 @@ class TestStampHelper:
 
         meta = _persisted_metadata(f.update_task)
         assert meta['merge_phase_liveness']['entered_at']
-        # Fell back to in-memory metadata alone (the corrupt blob is ignored,
-        # not overlaid). The stamp write itself stays 'merge' mode, so the
-        # backend repairs the key it can and leaves the rest alone.
-        assert meta['retry_ledger'] == {'x': 1}
+        # The corrupt blob is ignored, not overlaid. The stamp write is the
+        # stamp key alone in 'merge' mode, so the backend repairs the key it
+        # can and leaves the rest alone.
+        assert meta == {'merge_phase_liveness': meta['merge_phase_liveness']}
+        assert f.wf.task['metadata']['retry_ledger'] == {'x': 1}
 
     @pytest.mark.asyncio
     async def test_stamp_is_best_effort_and_does_not_raise_on_persist_failure(self):
