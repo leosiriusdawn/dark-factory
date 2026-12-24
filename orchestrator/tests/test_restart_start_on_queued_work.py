@@ -40,6 +40,7 @@ from orchestrator.branch_stack import StackRecordState
 from orchestrator.event_store import EventType
 from orchestrator.queued_work_claim import QueuedWorkRefusal
 from orchestrator.queued_work_launch import first_enqueued_at
+from orchestrator.queued_work_main_conflicts import LedgerLoad, LedgerLoadState
 from orchestrator.recut_ruling import RECUT_EXECUTED_KEY, RECUT_RULING_KEY
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import RequeueLane
@@ -477,13 +478,14 @@ class TestAReplayConflictOnMainSurvivesARestart:
         await first.queue('S', ('f.py',), {S_FILE: 's\n'})
         run = await first.launch(pending('N', 'f.py'))
         assert run.report is not None and run.report.outcome == WorkflowOutcome.REQUEUED
-        assert len(_rows(first, EventType.early_start_main_conflict, 'N')) == 1
+        assert [row['recorded'] for row in _rows(first, EventType.early_start_main_conflict, 'N')] == [True]
         refused = len(_rows(first, EventType.early_start_base_refused, 'N'))
 
         second = await _restart(schedulers, tmp_path, monkeypatch, first)
         await second.queue('S', ('f.py',), {}, workflow=False)
 
         assert await second.claim(pending('N', 'f.py')) is None
+        assert second.scheduler.queued_work_main_conflict_ledger() == LedgerLoad(LedgerLoadState.LOADED)
         assert second.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
         assert len(_rows(second, EventType.early_start_base_refused, 'N')) == refused
 

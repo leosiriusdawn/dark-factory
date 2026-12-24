@@ -16,14 +16,23 @@ re-checks the verdict's inputs at most once per ``early_start.settle_poll_secs``
 and re-probes only when one moved.  A re-probe that is clean or finds no branch
 lifts it; one that still conflicts keeps the original window; an unknown keeps
 the suppression until the next check.  A lift is reported to ``on_lift``, so
-the scheduler forgets the refusals it remembered under the old inputs.
+the scheduler forgets the refusals it remembered under the old inputs.  A lift
+drops only the record of the verdict lifted: a verdict a concurrent refusal
+confirmed meanwhile keeps its record and its suppression.
+
+Each degradation of the durable store reaches its reader.  The
+``early_start_main_conflict`` event says whether its verdict was ``recorded``,
+since one kept in memory only is lost at a restart, and :attr:`MainConflicts.ledger_load`
+says how this start loaded the ledger: not yet, failed (retried at the next
+refresh), loaded with the branches whose record was unreadable, or no checkout.
 
 INV-15 (a), restored (plans/start-on-queued-work-prd.md 5.5): the verdicts are
 restored from the main-replay-conflict ledger
 (``main_replay_conflict.py::MainReplayConflictLedger``), loaded at the first
 refresh after a start, after the records of deleted branches are pruned.  A
 root that is not a git checkout (no ``.git``) holds no ledger and loads empty,
-without running git.
+without running git; that is logged once and read as
+:attr:`LedgerLoadState.NO_CHECKOUT`.
 
 INV-15 (c), dropped: each verdict's last-checked time is dropped at a restart,
 so every suppressed task is re-checked at the first refresh after it.  Owner:
@@ -76,6 +85,24 @@ class LiftReason(StrEnum):
     WINDOW_ELAPSED = 'window_elapsed'
 
 
+class LedgerLoadState(StrEnum):
+    NOT_YET = 'not_yet'
+    FAILED = 'failed'
+    LOADED = 'loaded'
+    NO_CHECKOUT = 'no_checkout'
+
+
+@dataclass(frozen=True)
+class LedgerLoad:
+    """How this start loaded the ledger.  *unreadable* names the branches whose
+    record restored nothing because it did not read as a verdict; *detail*
+    says why the last load FAILED."""
+
+    state: LedgerLoadState
+    unreadable: tuple[str, ...] = ()
+    detail: str = ''
+
+
 @dataclass(frozen=True)
 class _Entry:
     verdict: MainReplayConflict
@@ -99,7 +126,11 @@ class MainConflicts:
         self._ledger = MainReplayConflictLedger(repo_root, run)
         self._stack_bases = StackBaseLedger(repo_root, run)
         self._entries: dict[str, _Entry] = {}
-        self._loaded = False
+        self._load = LedgerLoad(LedgerLoadState.NOT_YET)
+
+    @property
+    def ledger_load(self) -> LedgerLoad:
+        return self._load
 
     def verdict(self, task_id: str) -> MainReplayConflict | None:
         """The verdict held for *task_id*, whether or not its window has lapsed."""
@@ -128,12 +159,13 @@ class MainConflicts:
                     'Task %s replay conflict is not confirmed on main alone: %s', task_id, probed,
                 )
                 return
-            await self._record(task_id, probed)
             self._entries[task_id] = _Entry(probed)
+            recorded = await self._record(task_id, probed)
             self._emit(EventType.early_start_main_conflict, task_id, {
                 'tip': probed.tip, 'record_base': probed.record_base,
                 'upstream': probed.upstream, 'main': probed.main, 'commit': probed.commit,
                 'paths': list(probed.paths), 'retry_at': probed.confirmed_at + retry_secs,
+                'recorded': recorded,
             })
         except Exception:
             logger.exception('Could not probe task %s on main alone', task_id)
@@ -145,8 +177,8 @@ class MainConflicts:
         """Lift, re-check or keep the suppression of each of *pending*.  *now* is
         the monotonic clock of the poll; *wall_now* the epoch clock of the
         window.  Never raises."""
-        if not self._loaded:
-            await self._load()
+        if self._load.state in (LedgerLoadState.NOT_YET, LedgerLoadState.FAILED):
+            self._load = await self._load_ledger()
         for task_id in sorted(set(pending) & set(self._entries)):
             try:
                 await self._refresh_one(
@@ -156,10 +188,13 @@ class MainConflicts:
             except Exception:
                 logger.exception('Could not refresh task %s conflict with main alone', task_id)
 
-    async def _load(self) -> None:
+    async def _load_ledger(self) -> LedgerLoad:
         if not (self._repo_root / '.git').exists():
-            self._loaded = True
-            return
+            logger.info(
+                '%s is not a git checkout, so no conflict with main alone is restored',
+                self._repo_root,
+            )
+            return LedgerLoad(LedgerLoadState.NO_CHECKOUT)
         try:
             await self._ledger.prune_orphans()
             read = await self._ledger.read_all()
@@ -168,11 +203,11 @@ class MainConflicts:
                 'Could not load the main replay conflict ledger; retrying at the next refresh: %s',
                 exc,
             )
-            return
+            return LedgerLoad(LedgerLoadState.FAILED, detail=str(exc))
         for branch, verdict in read.verdicts.items():
             if branch.startswith(self._branch_prefix):
                 self._entries.setdefault(branch.removeprefix(self._branch_prefix), _Entry(verdict))
-        self._loaded = True
+        return LedgerLoad(LedgerLoadState.LOADED, unreadable=read.unreadable)
 
     async def _refresh_one(
         self, task_id: str, *, now: float, wall_now: float, poll_secs: float, retry_secs: float,
@@ -211,16 +246,24 @@ class MainConflicts:
             max_commits=MAX_PROBED_COMMITS, now=confirmed_at,
         )
 
-    async def _record(self, task_id: str, verdict: MainReplayConflict) -> None:
-        if not await self._ledger.record(verdict):
+    async def _record(self, task_id: str, verdict: MainReplayConflict) -> bool:
+        recorded = await self._ledger.record(verdict)
+        if not recorded:
             logger.warning(
                 'Task %s conflict with main alone is kept in memory only, so a restart loses it',
                 task_id,
             )
+        return recorded
 
     async def _lift(self, task_id: str, verdict: MainReplayConflict, reason: LiftReason) -> None:
         self._entries.pop(task_id, None)
-        await self._ledger.forget(verdict.branch)
+        await self._ledger.forget(verdict)
+        if task_id in self._entries:
+            logger.info(
+                'Task %s was confirmed again to conflict with main alone while its %s lift ran',
+                task_id, reason.value,
+            )
+            return
         logger.info('Task %s no longer conflicts with main alone: %s', task_id, reason.value)
         self._emit(EventType.early_start_main_conflict_lifted, task_id, {
             'reason': reason.value, 'tip': verdict.tip, 'main': verdict.main,

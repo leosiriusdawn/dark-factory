@@ -11,6 +11,7 @@ poll.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,8 +30,12 @@ from _stacked_repo import (
 
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.main_replay_conflict import MainReplayConflict, MainReplayConflictLedger
-from orchestrator.queued_work_main_conflicts import MainConflicts
+from orchestrator.main_replay_conflict import (
+    MAIN_REPLAY_CONFLICT_REF_NAMESPACE,
+    MainReplayConflict,
+    MainReplayConflictLedger,
+)
+from orchestrator.queued_work_main_conflicts import LedgerLoad, LedgerLoadState, MainConflicts
 
 pytestmark = [pytest.mark.medium, pytest.mark.asyncio]
 
@@ -159,9 +164,23 @@ class TestNoteReplayConflict:
         assert rig.recorder.of(EventType.early_start_main_conflict) == [(rig.task_id, {
             'tip': verdict.tip, 'record_base': None, 'upstream': verdict.upstream,
             'main': verdict.main, 'commit': verdict.commit, 'paths': [F_FILE],
-            'retry_at': WALL + RETRY,
+            'retry_at': WALL + RETRY, 'recorded': True,
         })]
         assert rig.conflicts.verdict(rig.task_id) == verdict
+
+    async def test_a_verdict_whose_record_is_not_written_is_announced_as_not_recorded(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = await _rig(tmp_path)
+        rig.runner.failing = ('update-ref',)
+
+        await rig.note()
+
+        assert rig.suppressing() is not None
+        assert [data['recorded'] for _, data in rig.recorder.of(EventType.early_start_main_conflict)] == [
+            False,
+        ]
+        assert await rig.ledger_verdicts() == {}
 
     async def test_a_clean_replay_on_main_is_a_stack_only_conflict_and_changes_nothing(
         self, tmp_path: Path,
@@ -349,8 +368,10 @@ class TestRestart:
         restarted = rig.fresh()
 
         assert restarted.suppressing() is None
+        assert restarted.conflicts.ledger_load == LedgerLoad(LedgerLoadState.NOT_YET)
         await restarted.refresh(now=0.0)
         assert restarted.suppressing() == verdict
+        assert restarted.conflicts.ledger_load == LedgerLoad(LedgerLoadState.LOADED)
 
     async def test_the_first_refresh_prunes_the_record_of_a_branch_deleted_meanwhile(
         self, tmp_path: Path,
@@ -373,9 +394,57 @@ class TestRestart:
         await restarted.refresh(now=0.0)
 
         assert restarted.suppressing() is None
+        load = restarted.conflicts.ledger_load
+        assert load.state is LedgerLoadState.FAILED
+        assert 'for-each-ref' in load.detail
         restarted.runner.failing = None
         await restarted.refresh(now=1.0)
         assert restarted.suppressing() is not None
+        assert restarted.conflicts.ledger_load == LedgerLoad(LedgerLoadState.LOADED)
+
+    async def test_an_unreadable_record_restores_nothing_and_is_named_by_the_load(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = await _noted(tmp_path)
+        garbled = (await git(
+            rig.scene.root, 'commit-tree', f'{rig.scene.tip}^{{tree}}', '-m', 'not a verdict',
+        )).strip()
+        await git(
+            rig.scene.root, 'update-ref', f'{MAIN_REPLAY_CONFLICT_REF_NAMESPACE}{rig.scene.branch}',
+            garbled,
+        )
+
+        restarted = rig.fresh()
+        await restarted.refresh(now=0.0)
+
+        assert restarted.suppressing() is None
+        assert restarted.conflicts.ledger_load == LedgerLoad(
+            LedgerLoadState.LOADED, unreadable=(rig.scene.branch,),
+        )
+
+    async def test_a_root_that_is_no_checkout_loads_nothing_runs_no_git_and_says_so_once(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        root = tmp_path / 'plain'
+        root.mkdir()
+        runner, recorder = _Runner(), _Recorder()
+        conflicts = MainConflicts(
+            repo_root=root, branch_prefix='task/', main_ref='main', run=runner,
+            emit=recorder.emit, on_lift=recorder.on_lift,
+        )
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.queued_work_main_conflicts'):
+            await conflicts.refresh(('N',), now=0.0, wall_now=WALL, poll_secs=POLL, retry_secs=RETRY)
+            await conflicts.refresh(('N',), now=1.0, wall_now=WALL, poll_secs=POLL, retry_secs=RETRY)
+
+        assert conflicts.ledger_load == LedgerLoad(LedgerLoadState.NO_CHECKOUT)
+        assert runner.calls == []
+        assert [
+            record.getMessage() for record in caplog.records
+            if record.name == 'orchestrator.queued_work_main_conflicts'
+        ] == [
+            f'{root} is not a git checkout, so no conflict with main alone is restored',
+        ]
 
 
 class TestConcurrentNote:
@@ -397,3 +466,22 @@ class TestConcurrentNote:
         assert kept is not None and kept.confirmed_at == WALL + 120
         assert await rig.ledger_verdicts() == {rig.scene.branch: kept}
         assert rig.recorder.of(EventType.early_start_main_conflict_lifted) == []
+
+    async def test_a_verdict_confirmed_while_a_lift_deletes_its_record_keeps_its_own(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = await _noted(tmp_path)
+        await rig.refresh(now=0.0)
+        rig.runner.pause_at = 'update-ref'
+
+        lifting = asyncio.create_task(rig.refresh(now=1.0, wall_now=WALL + RETRY))
+        await rig.runner.entered.wait()
+        await rig.note(wall_now=WALL + RETRY)
+        rig.runner.release.set()
+        await lifting
+
+        kept = rig.suppressing(wall_now=WALL + RETRY)
+        assert kept is not None and kept.confirmed_at == WALL + RETRY
+        assert await rig.ledger_verdicts() == {rig.scene.branch: kept}
+        assert rig.recorder.of(EventType.early_start_main_conflict_lifted) == []
+        assert rig.recorder.lifted == []

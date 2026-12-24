@@ -339,11 +339,43 @@ class TestMainReplayConflictLedger:
     async def test_forget_removes_the_record(self, tmp_path: Path) -> None:
         scene = await _scene(tmp_path, build_conflicting_replay)
         ledger = _ledger(scene)
-        await ledger.record(await _verdict(scene))
+        verdict = await _verdict(scene)
+        await ledger.record(verdict)
 
-        await ledger.forget(scene.branch)
+        assert await ledger.forget(verdict) is True
 
         assert dict((await ledger.read_all()).verdicts) == {}
+
+    async def test_forget_keeps_a_newer_verdict_recorded_for_the_branch(self, tmp_path: Path) -> None:
+        scene = await _scene(tmp_path, build_conflicting_replay)
+        first = await _verdict(scene)
+        second = dataclasses.replace(first, confirmed_at=first.confirmed_at + 60)
+        ledger = _ledger(scene)
+        await ledger.record(first)
+        await ledger.record(second)
+
+        assert await ledger.forget(first) is True
+
+        assert dict((await ledger.read_all()).verdicts) == {scene.branch: second}
+
+    async def test_forget_of_an_absent_record_answers_true(self, tmp_path: Path) -> None:
+        scene = await _scene(tmp_path, build_conflicting_replay)
+
+        assert await _ledger(scene).forget(await _verdict(scene)) is True
+
+    async def test_a_failed_forget_logs_and_answers_false(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = await _scene(tmp_path, build_conflicting_replay)
+        verdict = await _verdict(scene)
+        await _ledger(scene).record(verdict)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.main_replay_conflict'):
+            forgotten = await _ledger(scene, _runner_failing('update-ref')).forget(verdict)
+
+        assert forgotten is False
+        assert scene.branch in caplog.text
+        assert dict((await _ledger(scene).read_all()).verdicts) == {scene.branch: verdict}
 
     async def test_prune_drops_a_deleted_branchs_record_and_keeps_the_others(
         self, tmp_path: Path,

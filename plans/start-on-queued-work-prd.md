@@ -599,7 +599,8 @@ replay of own commits in place of any whole-branch rebase while a record exists 
 `early_start_base_refused` (reason, tips), `early_start_waiting` (the attempts waited on), `early_start_settled`
 (per edge: outcome; `restacks`; `waited_secs`; `conflict_resolved`; `verify_rerun`), `early_start_returned` (the
 dependency), `early_start_paused` (the streak), `early_start_main_conflict` (the first own commit that conflicts on
-main alone, its paths, the tip, the record's base, the upstream, main, and when it lapses),
+main alone, its paths, the tip, the record's base, the upstream, main, when it lapses, and whether its ledger
+record was written, since one that was not is lost at a restart),
 `early_start_main_conflict_lifted` (the reason: `resolved`, `branch_gone` or `window_elapsed`); `lock_acquired`
 carries `built_on`.
 

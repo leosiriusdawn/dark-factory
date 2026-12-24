@@ -1581,9 +1581,11 @@ class EventType(StrEnum):
     # written by orchestrator/src/orchestrator/queued_work_main_conflicts.py.
     # early_start_main_conflict — a replay_conflicts refusal was confirmed on
     # main alone.  Payload: {tip: sha, record_base: sha | None, upstream: sha,
-    # main: sha, commit: sha, paths: [str], retry_at: float}; commit is the
-    # first own commit that conflicts, retry_at the epoch second the
-    # suppression lapses.
+    # main: sha, commit: sha, paths: [str], retry_at: float, recorded: bool};
+    # commit is the first own commit that conflicts, retry_at the epoch second
+    # the suppression lapses, and recorded whether its git-ref ledger record
+    # was written: one that was not is kept in memory only and lost at a
+    # restart.
     early_start_main_conflict = 'early_start_main_conflict'
     # early_start_main_conflict_lifted — that suppression ended.  Payload:
     # {reason: 'resolved' | 'branch_gone' | 'window_elapsed', tip: sha,

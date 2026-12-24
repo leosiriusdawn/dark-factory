@@ -56,7 +56,6 @@ from orchestrator.branch_stack import (
 from orchestrator.ref_ledger import (
     GitReadError,
     GitRunner,
-    delete_ref,
     git_out,
     prune_orphaned_records,
 )
@@ -305,27 +304,48 @@ class MainReplayConflictLedger:
         """Every record, in one listing.  A record that does not read as a
         verdict for its own branch is logged and reported unreadable.  Raises
         :class:`GitReadError` when the listing fails."""
-        listing = await git_out(
-            self.run, self.repo_root, 'for-each-ref',
-            '--format=%(refname)%00%(objecttype)%00%(contents:subject)',
-            MAIN_REPLAY_CONFLICT_REF_NAMESPACE,
-        )
         verdicts: dict[str, MainReplayConflict] = {}
         unreadable: list[str] = []
-        for row in filter(None, listing.splitlines()):
-            refname, _, rest = row.partition('\x00')
-            object_type, _, message = rest.partition('\x00')
-            branch = refname.removeprefix(MAIN_REPLAY_CONFLICT_REF_NAMESPACE)
+        for row in await self._rows(MAIN_REPLAY_CONFLICT_REF_NAMESPACE):
             try:
-                verdicts[branch] = _verdict_of(branch, object_type, message)
+                verdicts[row.branch] = row.verdict()
             except ValueError as exc:
-                logger.warning('The main replay conflict record %s is unreadable: %s', refname, exc)
-                unreadable.append(branch)
+                logger.warning(
+                    'The main replay conflict record %s is unreadable: %s', self.ref_for(row.branch), exc,
+                )
+                unreadable.append(row.branch)
         return LedgerRead(verdicts=verdicts, unreadable=tuple(unreadable))
 
-    async def forget(self, full_branch: str) -> bool:
-        """Drop *full_branch*'s record, if any; False when git failed.  Never raises."""
-        return await delete_ref(self.run, self.repo_root, self.ref_for(full_branch))
+    async def forget(self, verdict: MainReplayConflict) -> bool:
+        """Drop the record of *verdict*'s branch while it still holds *verdict*,
+        so a verdict recorded for the branch meanwhile survives.  True once the
+        ledger no longer holds *verdict*; False when git failed or the record
+        changed between the read and the delete, which is logged.  Never raises."""
+        ref = self.ref_for(verdict.branch)
+        try:
+            held = [row for row in await self._rows(ref) if row.branch == verdict.branch]
+            if not held or not held[0].holds(verdict):
+                return True
+            rc, _, err = await self.run(['git', 'update-ref', '-d', ref, held[0].commit], cwd=self.repo_root)
+        except (GitReadError, OSError) as exc:
+            rc, err = -1, str(exc)
+        if rc != 0:
+            logger.warning('Could not drop the main replay conflict record %s: %s', ref, err.strip())
+        return rc == 0
+
+    async def _rows(self, pattern: str) -> list[_LedgerRow]:
+        listing = await git_out(
+            self.run, self.repo_root, 'for-each-ref',
+            '--format=%(refname)%00%(objectname)%00%(objecttype)%00%(contents:subject)',
+            pattern,
+        )
+        rows: list[_LedgerRow] = []
+        for line in filter(None, listing.splitlines()):
+            refname, commit, object_type, message = line.split('\x00', 3)
+            rows.append(_LedgerRow(
+                refname.removeprefix(MAIN_REPLAY_CONFLICT_REF_NAMESPACE), commit, object_type, message,
+            ))
+        return rows
 
     async def prune_orphans(self) -> tuple[str, ...]:
         """Drop every record whose branch no longer exists; return those branches."""
@@ -334,10 +354,27 @@ class MainReplayConflictLedger:
         )
 
 
-def _verdict_of(branch: str, object_type: str, message: str) -> MainReplayConflict:
-    if object_type != 'commit':
-        raise ValueError(f'it names a {object_type}, not a commit')
-    verdict = MainReplayConflict.from_json(message)
-    if verdict.branch != branch:
-        raise ValueError(f'it holds the verdict of {verdict.branch}')
-    return verdict
+@dataclass(frozen=True)
+class _LedgerRow:
+    """One record as listed: its branch, the object its ref names, and that
+    object's type and message."""
+
+    branch: str
+    commit: str
+    object_type: str
+    message: str
+
+    def verdict(self) -> MainReplayConflict:
+        """The verdict the record holds; ValueError when it holds none for its own branch."""
+        if self.object_type != 'commit':
+            raise ValueError(f'it names a {self.object_type}, not a commit')
+        verdict = MainReplayConflict.from_json(self.message)
+        if verdict.branch != self.branch:
+            raise ValueError(f'it holds the verdict of {verdict.branch}')
+        return verdict
+
+    def holds(self, verdict: MainReplayConflict) -> bool:
+        try:
+            return self.verdict() == verdict
+        except ValueError:
+            return False

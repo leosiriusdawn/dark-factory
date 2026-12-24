@@ -3365,7 +3365,8 @@ payload):
 - `early_start_main_conflict`: a `replay_conflicts` refusal was confirmed on
   main alone (`commit` is the first own commit that conflicts, `paths` its
   conflicted paths, `retry_at` the epoch second it lapses); see "Replay
-  conflicts on main" below.
+  conflicts on main" below. `recorded: false` means its ref could not be
+  written, so this restriction will not survive a restart.
 - `early_start_main_conflict_lifted`: that restriction ended; `reason` is
   `resolved`, `branch_gone` or `window_elapsed`.
 
@@ -3476,7 +3477,10 @@ main alone, in the object store. If they conflict there, no other set of
 holders can help, so the task is offered only ordinary starts: one
 `early_start_main_conflict` row, and the scheduler logs "Task <id> not
 started on queued work: main_replay_conflict" when it refuses one. Holder
-changes do not end this, and it survives a restart. It is lifted, with an
+changes do not end this, and it survives a restart unless its row says
+`recorded: false`. At start-up the refs are read at the first pass with a
+sealed task; if that read fails, a WARNING "Could not load the main replay
+conflict ledger" is logged and it is retried at the next such pass. It is lifted, with an
 `early_start_main_conflict_lifted` row, when the conflict is gone (the
 branch, its stack-base record or main at the conflicted paths changed and the
 replay is now clean), when the branch is deleted, or

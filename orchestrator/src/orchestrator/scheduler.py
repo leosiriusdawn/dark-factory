@@ -192,7 +192,7 @@ from orchestrator.queued_work_claim import (
     plan_built_on,
 )
 from orchestrator.queued_work_later_start import LaterStartVerdict, UnknownStreaks
-from orchestrator.queued_work_main_conflicts import MainConflicts
+from orchestrator.queued_work_main_conflicts import LedgerLoad, MainConflicts
 from orchestrator.recovery_emission import (
     LeaveReason,
     RecoverySite,
@@ -8722,6 +8722,10 @@ class Scheduler:
     def queued_work_main_conflict(self, task_id: str) -> MainReplayConflict | None:
         """The verdict that *task_id*'s own commits conflict with main alone, if one is held. A READ."""
         return self._main_conflicts.verdict(task_id)
+
+    def queued_work_main_conflict_ledger(self) -> LedgerLoad:
+        """How this start restored the conflicts with main alone from their ledger. A READ."""
+        return self._main_conflicts.ledger_load
 
     def remember_start_refusal(
         self,
