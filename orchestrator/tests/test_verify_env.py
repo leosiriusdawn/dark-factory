@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 
 import pytest
+from shared.secret_env import is_secret_env_name
 
 from orchestrator import verify
 from orchestrator.verify import _target_subprocess_env
@@ -272,40 +273,76 @@ class TestOrchEnvScrub:
         assert env["FOO_ORCH"] == "1"
 
 
-class TestAccountPoolScrub:
-    """A target verify child inherits every credential except the Claude OAuth
-    account pool (``CLAUDE_OAUTH_TOKEN_*``), so a target test that prints its
-    environment cannot write the pool into a verify log (task 6828)."""
+@pytest.mark.security_invariant
+class TestSecretEnvScrub:
+    """A target verify child inherits no secret-named variable, so a target
+    tool that prints its environment (the sccache spawn error behind task
+    15250) cannot write a credential into a verify log.  Every secret here is
+    planted inside the test: the suite's autouse ``scrub_secret_env`` has
+    already removed the inherited ones."""
 
-    def test_pool_scrubbed_and_other_credentials_kept(self, monkeypatch):
+    PLANTED_SECRETS = {
+        "CLAUDE_OAUTH_TOKEN_A": "pool-a-probe",
+        "CLAUDE_CODE_OAUTH_TOKEN": "session-probe",
+        "OPENAI_API_KEY": "openai-probe",
+        "OPENAI_PLAN_PROXY_KEY": "plan-proxy-probe",
+        "HF_DOWNLOAD_TOKEN": "hf-probe",
+        "ANTHROPIC_AUTH_TOKEN": "endpoint-auth-probe",
+    }
+
+    def test_every_secret_name_scrubbed_and_ordinary_vars_kept(self, monkeypatch):
         fake_environ = {
-            "CLAUDE_OAUTH_TOKEN_A": "pool-a-probe",
-            "CLAUDE_OAUTH_TOKEN_H": "pool-h-probe",
-            "OPENAI_API_KEY": "openai-probe",
-            "CLAUDE_CODE_OAUTH_TOKEN": "session-probe",
+            **self.PLANTED_SECRETS,
             "HOME": "/home/leo",
             "PATH": "/usr/bin:/bin",
+            "OPENAI_PLAN_PROXY_URL": "http://127.0.0.1:8317/v1",
         }
         monkeypatch.setattr(verify.os, "environ", fake_environ)
 
         env = _target_subprocess_env(None)
 
-        assert [k for k in env if k.startswith("CLAUDE_OAUTH_TOKEN_")] == []
-        assert env["OPENAI_API_KEY"] == "openai-probe"
-        assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "session-probe"
+        assert [k for k in env if is_secret_env_name(k)] == []
+        for name in self.PLANTED_SECRETS:
+            assert name not in env, f"{name} leaked into target subprocess env"
         assert env["HOME"] == "/home/leo"
+        assert env["OPENAI_PLAN_PROXY_URL"] == "http://127.0.0.1:8317/v1"
+
+    def test_a_caller_overlay_still_wins_for_a_secret_named_var(self, monkeypatch):
+        fake_environ = {"FIXTURE_TOKEN": "ambient", "PATH": "/usr/bin:/bin"}
+        monkeypatch.setattr(verify.os, "environ", fake_environ)
+
+        assert "FIXTURE_TOKEN" not in _target_subprocess_env(None)
+        assert _target_subprocess_env({"FIXTURE_TOKEN": "overlay"})["FIXTURE_TOKEN"] == "overlay"
 
     @pytest.mark.asyncio
-    async def test_a_verify_leg_runs_without_the_pool(self, tmp_path, monkeypatch):
+    async def test_a_verify_leg_runs_without_any_credential(self, tmp_path, monkeypatch):
         monkeypatch.setenv("CLAUDE_OAUTH_TOKEN_B", "pool-b-probe")
         monkeypatch.setenv("OPENAI_API_KEY", "openai-probe")
+        monkeypatch.setenv("HF_DOWNLOAD_TOKEN", "hf-probe")
 
         rc, out, timed_out = await verify._run_cmd(
-            'printf "%s|%s" "${CLAUDE_OAUTH_TOKEN_B-absent}" "${OPENAI_API_KEY-absent}"',
+            'printf "%s|%s|%s" "${CLAUDE_OAUTH_TOKEN_B-absent}" "${OPENAI_API_KEY-absent}"'
+            ' "${HF_DOWNLOAD_TOKEN-absent}"',
             tmp_path,
             timeout=5.0,
         )
 
         assert rc == 0, out
         assert not timed_out
-        assert "absent|openai-probe" in out
+        assert "absent|absent|absent" in out
+
+    @pytest.mark.asyncio
+    async def test_a_verify_leg_that_prints_its_environment_writes_no_credential(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.setenv("OPENAI_API_KEY", "planted-openai-15250")
+        monkeypatch.setenv("ZAI_API_KEY", "planted-zai-15250")
+        monkeypatch.setenv("DF_ORDINARY_PROBE", "visible-ordinary-15250")
+
+        rc, out, timed_out = await verify._run_cmd("env", tmp_path, timeout=5.0)
+
+        assert rc == 0, out
+        assert not timed_out
+        assert "DF_ORDINARY_PROBE=visible-ordinary-15250" in out
+        assert "planted-openai-15250" not in out
+        assert "planted-zai-15250" not in out
