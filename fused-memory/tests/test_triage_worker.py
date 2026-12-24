@@ -8,6 +8,8 @@ only the per-pass deadline test waits on a real (short) deadline.
 
 from __future__ import annotations
 
+import contextlib
+import sqlite3
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -44,6 +46,7 @@ from fused_memory.services.triage_controls import ControlFault, require_text_fre
 from fused_memory.services.triage_evidence import (
     ArmRequest,
     GapReason,
+    Phase,
     TransitionCause,
     TriageLimits,
     WatermarkSource,
@@ -362,6 +365,47 @@ class TestStoreLoss:
 
             assert answered.beat_detail['pass_errors'] == {}
             assert not any(ControlFault.STORE_LOST in report.faults for report in [*reports, answered])
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:15174:esc-15174-1-deferred-suggestions')
+    async def test_a_refused_finish_of_a_treated_trial_is_store_lost_and_backs_nothing_off(self, tmp_path: Path):
+        async with worker_rig(tmp_path, phase=Phase.FULL) as rig:
+            ops = await rig.linked('l-1')
+            with contextlib.closing(sqlite3.connect(rig.store.db_path, isolation_level=None)) as raw:
+                raw.execute(
+                    "CREATE TRIGGER refuse_finish BEFORE UPDATE OF work ON trials "
+                    "WHEN OLD.work = 'pending' AND NEW.work = 'done' "
+                    "BEGIN SELECT RAISE(ABORT, 'refused'); END"
+                )
+            transport = CandidateTransport()
+
+            report = await _passes(rig, transport).run_tick(rig.clock())
+
+            await self._store_lost_with_nothing_backed_off(rig, report, transport, ops['l-1'])
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:15174:esc-15174-1-deferred-suggestions')
+    async def test_an_unreadable_epoch_history_is_store_lost_and_backs_nothing_off(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            ops = await rig.linked('r-1')
+            with contextlib.closing(sqlite3.connect(rig.store.db_path, isolation_level=None)) as raw:
+                # Only store.transitions(), the treated-trial predicate's read, uses this table.
+                raw.execute('ALTER TABLE transitions RENAME TO transitions_aside')
+            transport = CandidateTransport()
+
+            report = await _passes(rig, transport).run_tick(rig.clock())
+
+            await self._store_lost_with_nothing_backed_off(rig, report, transport, ops['r-1'])
+
+    @staticmethod
+    async def _store_lost_with_nothing_backed_off(
+        rig: WorkerRig, report: TickReport, transport: CandidateTransport, write_op_id: str,
+    ) -> None:
+        assert ControlFault.STORE_LOST in report.faults
+        assert report.beat_detail['pass_errors']['score'] == UnavailableReason.STORAGE.value
+        assert report.beat_detail['candidate'] == {'mode': 'score', 'failures': 0, 'reopen_at': None}
+        assert transport.sent == []
+        assert await _pending(rig.store, write_op_id)
 
 
 class TestStoreLossWatch:
