@@ -169,6 +169,15 @@ class _RecordingReconState:
         self.started.append({'run_id': run_id, 'stage': stage, 'project_id': project_id})
         raise RuntimeError('recorded')
 
+    def get_assembled_report(self, run_id: str, stage: str) -> dict | None:
+        raise AssertionError('the run stops at start_report')
+
+    def apply_citation_verification(self, run_id: str, results: list[dict]) -> dict:
+        raise AssertionError('the run stops at start_report')
+
+    def get_findings_for_run(self, run_id: str) -> list[dict]:
+        raise AssertionError('the run stops at start_report')
+
 
 def _deps(tmp_path) -> dict:
     deps = mock_stage_deps()
