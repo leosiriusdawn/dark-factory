@@ -30,6 +30,7 @@ from fused_memory.server.triage_candidate_lane import (
     Admission,
     CandidateLane,
     ScoreMode,
+    ScoreResult,
 )
 
 CONFIG = TriageRolloutConfig()
@@ -256,6 +257,58 @@ class TestBackoff:
 
         transport.release('lane-p2')
         assert isinstance(await _live(lane, 'lane-p2'), CandidateDecision)
+
+    async def _still_backing_off(
+        self, lane: CandidateLane, transport: GatedTransport, clock: SettableClock,
+    ) -> None:
+        assert await _live(lane, 'lane-c') is Admission.BACKING_OFF
+        async with lane.background_pass(clock()) as mode:
+            assert mode is ScoreMode.SHED
+        assert 'lane-c' not in transport.arrived
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:15174:36f1e3eb8b4a')
+    async def test_an_overlapping_shorter_throttle_keeps_the_longer_retry_after(self, clock: SettableClock):
+        transport = GatedTransport({'lane-a': throttled(300), 'lane-b': throttled(5)})
+        transport.release('lane-c')
+        lane = _lane(transport, clock)
+        start = clock()
+        longer = asyncio.create_task(_live(lane, 'lane-a'))
+        shorter = asyncio.create_task(_live(lane, 'lane-b'))
+        await transport.entered('lane-a')
+        await transport.entered('lane-b')
+
+        transport.release('lane-a')
+        assert isinstance(await longer, CandidateDecision)
+        transport.release('lane-b')
+        assert isinstance(await shorter, CandidateDecision)
+
+        for offset in (61, 299):
+            clock.now = start + timedelta(seconds=offset)
+            await self._still_backing_off(lane, transport, clock)
+        clock.now = start + timedelta(seconds=300)
+        assert isinstance(await _live(lane, 'lane-c'), CandidateDecision)
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('review:15174:36f1e3eb8b4a')
+    async def test_a_background_failure_folded_at_an_earlier_tick_keeps_a_live_retry_after(
+        self, clock: SettableClock,
+    ):
+        transport = GatedTransport({'lane-a': throttled(300)})
+        transport.release('lane-a', 'lane-c')
+        lane = _lane(transport, clock)
+        start = clock()
+        clock.now = start + timedelta(seconds=10)
+        assert isinstance(await _live(lane, 'lane-a'), CandidateDecision)
+
+        lane.record_pass(ScoreResult.FAILURE, start, retry_after_seconds=None)
+
+        for offset in (61, 309):
+            clock.now = start + timedelta(seconds=offset)
+            assert await _live(lane, 'lane-c') is Admission.BACKING_OFF, offset
+        assert 'lane-c' not in transport.arrived
+        clock.now = start + timedelta(seconds=310)
+        assert isinstance(await _live(lane, 'lane-c'), CandidateDecision)
 
     @pytest.mark.asyncio
     async def test_five_consecutive_failed_live_decisions_latch(self, clock: SettableClock):
