@@ -1797,7 +1797,7 @@ class TestSubmitToMergeQueueAttachesAsPeer:
         monkeypatch.setattr('orchestrator.workflow._run', fake_run)
 
         events = _RecordingEventStore()
-        wf.event_store = events  # type: ignore[assignment]
+        wf.event_store = cast(EventStore, events)
 
         submit_task = asyncio.create_task(
             wf._submit_to_merge_queue('B', merge_phase=True)
