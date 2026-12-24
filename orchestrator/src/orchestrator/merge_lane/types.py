@@ -2484,12 +2484,13 @@ class InflightEntry:
 
     @property
     def in_verify_frontier(self) -> bool:
-        """True while finalize has a verify or a gate re-verify to wait on.
+        """True while finalize still owes the entry a landing on a verdict.
 
-        An entry adopted on a vouch has no verify task, yet stays in the
-        frontier while its gate runs (task 6155).  A passthrough has neither.
+        That verdict is its own verify's, a gate re-verify's, or the vouch of a
+        containing verify that adopted it and cancelled its verify, leaving
+        verify_task None (tasks 6155, 13903).  A passthrough has none of these.
         """
-        return self.pending_task is not None
+        return self.pending_task is not None or self.lands_on_vouch
 
     @property
     def vacated(self) -> bool:

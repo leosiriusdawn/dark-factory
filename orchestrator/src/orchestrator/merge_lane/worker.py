@@ -7136,8 +7136,9 @@ class SpeculativeMergeWorker:
 
         Passthroughs (verify_task=None: conflict/already_merged/skip) are NOT
         frozen — they carry no merge_commit and are not part of the verify
-        frontier.  A head parked on its gate re-verify is, even one adopted
-        on a containing verify's vouch, whose verify_task is None (task 6155).
+        frontier.  A head parked on its gate re-verify is.  So is an entry
+        adopted on a containing verify's vouch, gated or not, until it lands,
+        though its verify_task is None (tasks 6155, 13903).
 
         Pure/synchronous — mirrors MergeIntake.pop_next_pickable.
 

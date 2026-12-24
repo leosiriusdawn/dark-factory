@@ -1,0 +1,24 @@
+{
+  "task_id": "13903",
+  "reason": "in_verify_frontier counts an entry adopted on a vouch, so the frozen prefix keeps it until it lands (defect followup:13878:5d9d9f8569ce190e)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 136,
+      "current": 137
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::InflightEntry::in_verify_frontier",
+      "baseline": 0,
+      "current": 1
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7089,
+      "current": 7090
+    }
+  ]
+}
