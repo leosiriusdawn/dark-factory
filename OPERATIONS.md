@@ -5897,9 +5897,8 @@ meanwhile. **Stage B**: the script classifies the heartbeat
   grace, until it finishes, goes `overdue`, or the per-unit cap
   `ORCH_DRAIN_VERIFY_MAX_WAIT_SECS` (counted from this unit's own request)
   expires, or the sweep-wide ceiling `ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`
-  (counted from sweep start) is spent. At the defaults the ceiling binds first:
-  it is the smaller of the two and starts earlier, so the per-unit cap matters
-  only when set lower. The ceiling trips once per sweep, with the line
+  (counted from sweep start) is spent, whichever comes first. The ceiling
+  trips once per sweep, with the line
   `sweep-wide drain verify-wait ceiling of …s spent after …s, at <unit>; this
   and later units are force-restarted at their first acknowledged poll`. From
   then on every unit still gets its drain request, so its lane halts while the
@@ -5914,6 +5913,20 @@ meanwhile. **Stage B**: the script classifies the heartbeat
   normal. A unit still on pre-5371 code never acknowledges, so it stays on
   this gate.
 - `stale` / `absent` — the unchanged unknown-grace handling.
+
+When `ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS` is unset, the sweep derives the
+ceiling at sweep start from the number of units it is restarting and the
+orchestrator-fleet lease max-age, and prints `sweep-wide drain verify-wait
+ceiling: <C>s, derived for <N> unit(s) under the <L>s orchestrator-fleet
+lease`. Adding an orchestrator unit therefore lowers the ceiling. A set value
+above the derived one still governs, but prints a `WARNING:` line naming the
+knob, its value and the derived value, because that sweep can outlast its
+lease. The arithmetic lives at the knob's assignment in
+`scripts/restart-all-orchestrators.sh`. Under `--drain`, any numeric drain knob
+(the script's `DRAIN_WHOLE_SECONDS_KNOBS` names them) that is set but is not a
+whole number of seconds refuses the sweep. The sweep
+exits 2 with an `ERROR:` line naming the knob, before anything is locked or
+written. Leading zeros, signs and fractions are refused too.
 
 The **first** sweep after this lands still runs against old-code units, so the
 first drained restart where the new behaviour applies is the second one.
