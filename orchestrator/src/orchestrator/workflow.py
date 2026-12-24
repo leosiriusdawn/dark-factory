@@ -8849,6 +8849,10 @@ class TaskWorkflow:
         through to the resubmit.  Persist failure escalates to a human
         immediately rather than logging and proceeding, for the same reason
         as the no-plan and infra-resume guards.
+
+        The counter write is a narrow single-key ``retry_ledger`` merge write,
+        so it cannot clobber a sibling key; :meth:`_stamp_optimistic_path`
+        (task 3579) gives the rationale.
         """
         metadata = self.task.get('metadata') or {}
 
@@ -8871,14 +8875,11 @@ class TaskWorkflow:
             self.config.max_consecutive_merge_thrash,
         )
 
-        # No backend overlay here (unlike no-plan/infra-resume) — preserves
-        # the existing plain-dict merge policy for this guard.
-        new_metadata = dict(metadata)
-        new_metadata['retry_ledger'] = verdict.ledger.model_dump()
-        self.task['metadata'] = new_metadata
+        ledger_dump = verdict.ledger.model_dump()
+        self.task['metadata'] = {**metadata, 'retry_ledger': ledger_dump}
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=new_metadata, metadata_mode='merge',
+                self.task_id, {'retry_ledger': ledger_dump}, metadata_mode='merge',
             )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(
