@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from _known_red_fakes import BookScene, ByShaRunner, GatedRunner, evidence, file_check, make_book
+from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 
 from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane.causing_landing import Candidate
@@ -311,7 +312,9 @@ async def test_scenario_31_a_a_search_interrupted_by_a_restart_runs_again_and_fi
     rig = await rig_of(tmp_path, gated)
     await rig.arm(T)
     interrupted = asyncio.create_task(rig.tracker.run_pass())
-    await asyncio.wait_for(gated.entered.wait(), timeout=30)
+    await wait_responsive(
+        gated.entered.wait(), timeout=MERGE_GATE_BARRIER_TIMEOUT, label='search reaches the gated control run'
+    )
     interrupted.cancel()
     with contextlib.suppress(asyncio.CancelledError):
         await interrupted
