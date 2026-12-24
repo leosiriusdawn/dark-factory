@@ -94,6 +94,7 @@ from fused_memory.config.schema import (
 from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.recon_state.task_filter import filter_task_tree
@@ -117,7 +118,6 @@ from fused_memory.reconciliation.consolidation_auto_executor import (
     REFUSED_CATEGORY,
     revert_auto_consolidation,
 )
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.reconciliation.consolidation_proposal import (
     PROPOSER_AGENT_ID,
     RECORD_KIND_CONSOLIDATION_PROPOSAL,

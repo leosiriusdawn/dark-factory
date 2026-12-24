@@ -63,11 +63,11 @@ from fused_memory.middleware.task_interceptor import (
     TicketStoreNotConfiguredError,
 )
 from fused_memory.models.scope import resolve_project_id
-from fused_memory.recon_state.event_buffer import EventBuffer
-from fused_memory.reconciliation.consolidation_gate import (
+from fused_memory.recon_state.consolidation_gate import (
     GATE_METADATA_KEY,
     build_consolidation_gate_task,
 )
+from fused_memory.recon_state.event_buffer import EventBuffer
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -14484,7 +14484,7 @@ _ORDER_TOPIC = 'gate-order-topic'
 
 
 def _order_gate_metadata():
-    from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
+    from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 
     return {
         'execution_class': 'operational',

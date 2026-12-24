@@ -49,7 +49,7 @@ from fused_memory.middleware.curator_types import CuratorDecision
 from fused_memory.middleware.operational_ask_registry import OperationalAskEntry
 from fused_memory.middleware.operational_routing_guard import OPERATIONAL_LLM_GATE_MARKER_KEY
 from fused_memory.middleware.task_curator import TaskCurator
-from fused_memory.reconciliation.consolidation_gate import build_consolidation_gate_task
+from fused_memory.recon_state.consolidation_gate import build_consolidation_gate_task
 from fused_memory.server.tools import create_mcp_server
 
 

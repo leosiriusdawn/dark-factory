@@ -19,14 +19,14 @@ from _fm_thread_cpu import median_thread_cpu_ms
 
 from fused_memory.recon_state import recon_self_model as m
 from fused_memory.recon_state import standing_decision_constants as sdc
-from fused_memory.recon_state.graphiti_degradation_probe import (
-    NEGATIVE_SET_VERDICT_TEMPLATE,
-    PROBE_LIMIT_LADDER,
-)
-from fused_memory.reconciliation.consolidation_gate import (
+from fused_memory.recon_state.consolidation_gate import (
     GATE_METADATA_KEY,
     render_consolidation_gate_section,
     render_end_state_brief,
+)
+from fused_memory.recon_state.graphiti_degradation_probe import (
+    NEGATIVE_SET_VERDICT_TEMPLATE,
+    PROBE_LIMIT_LADDER,
 )
 from fused_memory.reconciliation.flag_record_contract import STAGE1_FLAG_SUPPRESSION_KIND
 from fused_memory.reconciliation.prompts.stage1 import STAGE1_SYSTEM_PROMPT

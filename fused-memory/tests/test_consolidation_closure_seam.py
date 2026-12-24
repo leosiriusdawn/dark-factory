@@ -26,8 +26,8 @@ from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.models.scope import resolve_project_id
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.recon_state.event_buffer import EventBuffer
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 
 pytestmark = [pytest.mark.whole_tree_guard]
 

@@ -261,7 +261,7 @@ class TestImportLeafAndSingleHomes:
     def test_imports_with_the_gate_first(self):
         """The gate leaf first, then this one."""
         result = self._probe(
-            'import fused_memory.reconciliation.consolidation_gate as cg\n'
+            'import fused_memory.recon_state.consolidation_gate as cg\n'
             'import fused_memory.reconciliation.consolidation_auto as ca\n'
             'assert cg is not None and ca is not None\n',
         )
@@ -272,7 +272,7 @@ class TestImportLeafAndSingleHomes:
         executor will hold together, so both orders are production orders."""
         result = self._probe(
             'import fused_memory.reconciliation.consolidation_auto as ca\n'
-            'import fused_memory.reconciliation.consolidation_gate as cg\n'
+            'import fused_memory.recon_state.consolidation_gate as cg\n'
             'assert cg is not None and ca is not None\n',
         )
         assert result.returncode == 0, result.stderr

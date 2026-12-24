@@ -27,7 +27,7 @@ pytestmark = pytest.mark.medium
 
 
 def _consolidation_gate_metadata() -> dict:
-    from fused_memory.reconciliation.consolidation_gate import (
+    from fused_memory.recon_state.consolidation_gate import (
         build_consolidation_gate_task,
     )
 

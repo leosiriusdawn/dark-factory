@@ -37,9 +37,8 @@ from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
 from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
 from fused_memory.middleware.execution_class_guard import execution_class_error
-from fused_memory.reconciliation import consolidation_gate
-from fused_memory.reconciliation.cli_stage_runner import STAGE1_DISALLOWED, STAGE2_DISALLOWED
-from fused_memory.reconciliation.consolidation_gate import (
+from fused_memory.recon_state import consolidation_gate
+from fused_memory.recon_state.consolidation_gate import (
     GATE_METADATA_KEY,
     ClosureVerdict,
     build_consolidation_gate_task,
@@ -47,6 +46,7 @@ from fused_memory.reconciliation.consolidation_gate import (
     evaluate_closure,
     render_end_state_brief,
 )
+from fused_memory.reconciliation.cli_stage_runner import STAGE1_DISALLOWED, STAGE2_DISALLOWED
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
 )
@@ -1595,7 +1595,7 @@ class TestImportLeafAndSingleHomes:
         """The production order: the seam imports the leaf."""
         result = self._probe(
             'import fused_memory.middleware.task_interceptor as ti; '
-            'import fused_memory.reconciliation.consolidation_gate as cg; '
+            'import fused_memory.recon_state.consolidation_gate as cg; '
             'assert ti.GATE_METADATA_KEY is cg.GATE_METADATA_KEY'
         )
         assert result.returncode == 0, result.stderr
@@ -1608,7 +1608,7 @@ class TestImportLeafAndSingleHomes:
         other — the measured D4 failure only surfaced from one side.
         """
         result = self._probe(
-            'import fused_memory.reconciliation.consolidation_gate as cg; '
+            'import fused_memory.recon_state.consolidation_gate as cg; '
             'import fused_memory.middleware.task_interceptor as ti; '
             'assert ti.GATE_METADATA_KEY is cg.GATE_METADATA_KEY'
         )
@@ -1620,7 +1620,7 @@ class TestImportLeafAndSingleHomes:
         forbidden = ', '.join(repr(m) for m in self.FORBIDDEN)
         result = self._probe(
             'import sys; '
-            'import fused_memory.reconciliation.consolidation_gate  # noqa: F401\n'
+            'import fused_memory.recon_state.consolidation_gate  # noqa: F401\n'
             f'forbidden = [{forbidden}]\n'
             'present = [m for m in forbidden if m in sys.modules]\n'
             'assert not present, present\n'

@@ -53,6 +53,7 @@ from escalation.queue import EscalationQueue
 
 from fused_memory.config.schema import Mem0UpdateConfig
 from fused_memory.models.reconciliation import StageId, StageReport
+from fused_memory.recon_state.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_adjudicator import (
     INPUT_TEMPLATE,
@@ -86,7 +87,6 @@ from fused_memory.reconciliation.consolidation_auto_executor import (
     revert_auto_consolidation,
     run_auto_consolidation,
 )
-from fused_memory.reconciliation.consolidation_gate import GATE_METADATA_KEY
 from fused_memory.reconciliation.consolidation_proposal import (
     RECORD_KIND_CONSOLIDATION_PROPOSAL,
     ProposalOutcome,
