@@ -17,6 +17,7 @@ from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _free_space_fakes import ScriptedFreeSpace
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -116,7 +117,6 @@ from orchestrator.merge_lane.worker import (
     _check_plan_targets_in_tree,
     _check_post_merge_equivalence,
     _classify_branch_presence,
-    _ensure_verify_disk_space,
     _is_speculation_race,
     item_merge_wt,
 )
@@ -9010,7 +9010,9 @@ class TestSpeculativeMergeWorkerLedgerAwarePrune:
         orphan, _ = await git_ops._create_merge_worktree()
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue)
+        worker = SpeculativeMergeWorker(
+            git_ops, queue, verifier=_verifier_reading(ScriptedFreeSpace(2 * _GIB, 15 * _GIB)),
+        )
         worker_task = asyncio.create_task(worker.run())
 
         # Register keep_a / keep_b in the ledger; orphan is NOT registered.
@@ -9020,13 +9022,7 @@ class TestSpeculativeMergeWorkerLedgerAwarePrune:
         passing = _real_pass(summary='', timed_out=False)
         mock_verify = AsyncMock(return_value=passing)
 
-        with (
-            patch('orchestrator.merge_lane.worker.run_scoped_verification', mock_verify),
-            patch(
-                'orchestrator.merge_lane.worker.shutil.disk_usage',
-                side_effect=[_usage(2 * _GIB), _usage(15 * _GIB)],
-            ),
-        ):
+        with patch('orchestrator.merge_lane.worker.run_scoped_verification', mock_verify):
             req = _make_request('e2e-prune', 'e2e-prune', wt, config)
             await queue.put(req)
             outcome = await wait_responsive(req.result, label='e2e-prune: MergeOutcome')
@@ -9737,14 +9733,13 @@ class TestMergedBranchTipCarryThroughRebuild:
 _GIB = 1024**3
 
 
-def _usage(free_bytes: int):
-    """Fake ``shutil.disk_usage`` return value exposing only ``.free``."""
-    return MagicMock(free=free_bytes)
+def _verifier_reading(probe: ScriptedFreeSpace) -> ProductionVerifier:
+    return dataclasses.replace(PRODUCTION_VERIFIER, free_space_probe=probe)
 
 
 @pytest.mark.asyncio
 class TestEnsureVerifyDiskSpace:
-    """Unit tests for the _ensure_verify_disk_space pre-verify guard helper."""
+    """The pre-verify disk guard, driven through ``ProductionVerifier.ensure_disk_space`` with a scripted probe."""
 
     def _git_ops(self, pruned: list[str] | None = None) -> MagicMock:
         gops = MagicMock()
@@ -9757,41 +9752,41 @@ class TestEnsureVerifyDiskSpace:
         self, tmp_path: Path,
     ):
         gops = self._git_ops()
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            return_value=_usage(20 * _GIB),
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
-        assert reason is None
+        probe = ScriptedFreeSpace(20 * _GIB)
+        outcome = await _verifier_reading(probe).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
+        assert outcome.reason is None
         gops.prune_stale_merge_worktrees.assert_not_called()
+        assert probe.probed == [tmp_path]
 
     async def test_low_then_prune_frees_enough_returns_none(
         self, tmp_path: Path,
     ):
         gops = self._git_ops(pruned=['/x/_merge-a'])
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(2 * _GIB), _usage(15 * _GIB)],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
-        assert reason is None
+        outcome = await _verifier_reading(ScriptedFreeSpace(2 * _GIB, 15 * _GIB)).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
+        assert outcome.reason is None
         gops.prune_stale_merge_worktrees.assert_awaited_once()
+
+    async def test_the_probe_is_asked_about_the_merge_worktree_before_and_after_the_prune(
+        self, tmp_path: Path,
+    ):
+        gops = self._git_ops()
+        merge_wt = tmp_path / '_merge-active'
+        probe = ScriptedFreeSpace(2 * _GIB, 15 * _GIB)
+        await _verifier_reading(probe).ensure_disk_space(gops, merge_wt, 10 * _GIB, 't1')
+        assert probe.probed == [merge_wt, merge_wt]
 
     async def test_persistent_low_returns_transient_infra_reason(
         self, tmp_path: Path,
     ):
         gops = self._git_ops()
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(1 * _GIB), _usage(1 * _GIB)],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
+        outcome = await _verifier_reading(ScriptedFreeSpace(1 * _GIB, 1 * _GIB)).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
+        reason = outcome.reason
         assert reason is not None
         assert reason.startswith(f'{TRANSIENT_INFRA_REASON_PREFIX} (disk pressure): '), (
             f'expected the transient-infra reason naming disk pressure, got: {reason!r}'
@@ -9800,27 +9795,20 @@ class TestEnsureVerifyDiskSpace:
 
     async def test_oserror_on_first_stat_fails_open(self, tmp_path: Path):
         gops = self._git_ops()
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=OSError('stat failed'),
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
-        assert reason is None
+        outcome = await _verifier_reading(ScriptedFreeSpace(OSError('stat failed'))).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
+        assert outcome.reason is None
         gops.prune_stale_merge_worktrees.assert_not_called()
 
     async def test_oserror_on_post_prune_stat_fails_open(self, tmp_path: Path):
         gops = self._git_ops()
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(1 * _GIB), OSError('stat failed')],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, tmp_path, 10 * _GIB, 't1',
-            )
+        probe = ScriptedFreeSpace(1 * _GIB, OSError('stat failed'))
+        outcome = await _verifier_reading(probe).ensure_disk_space(
+            gops, tmp_path, 10 * _GIB, 't1',
+        )
         # Pruned once (free was low), but the re-check stat failed → fail open.
-        assert reason is None
+        assert outcome.reason is None
         gops.prune_stale_merge_worktrees.assert_awaited_once()
 
     async def test_keep_worktrees_unioned_with_merge_wt_forwarded_to_prune(
@@ -9832,14 +9820,10 @@ class TestEnsureVerifyDiskSpace:
         merge_wt = tmp_path / '_merge-active'
         l1 = tmp_path / '_merge-l1'
         l2 = tmp_path / '_merge-l2'
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(2 * _GIB), _usage(15 * _GIB)],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, merge_wt, 10 * _GIB, 't1', keep_worktrees={l1, l2},
-            )
-        assert reason is None
+        outcome = await _verifier_reading(ScriptedFreeSpace(2 * _GIB, 15 * _GIB)).ensure_disk_space(
+            gops, merge_wt, 10 * _GIB, 't1', keep_worktrees={l1, l2},
+        )
+        assert outcome.reason is None
         call_kwargs = gops.prune_stale_merge_worktrees.await_args.kwargs
         assert call_kwargs['keep'] == {merge_wt, l1, l2}
 
@@ -9849,14 +9833,10 @@ class TestEnsureVerifyDiskSpace:
         """Default keep_worktrees=None → keep-set == {merge_wt} (regression)."""
         gops = self._git_ops(pruned=[])
         merge_wt = tmp_path / '_merge-active'
-        with patch(
-            'orchestrator.merge_lane.worker.shutil.disk_usage',
-            side_effect=[_usage(2 * _GIB), _usage(15 * _GIB)],
-        ):
-            reason = await _ensure_verify_disk_space(
-                gops, merge_wt, 10 * _GIB, 't1',
-            )
-        assert reason is None
+        outcome = await _verifier_reading(ScriptedFreeSpace(2 * _GIB, 15 * _GIB)).ensure_disk_space(
+            gops, merge_wt, 10 * _GIB, 't1',
+        )
+        assert outcome.reason is None
         call_kwargs = gops.prune_stale_merge_worktrees.await_args.kwargs
         assert call_kwargs['keep'] == {merge_wt}
 
@@ -9872,16 +9852,14 @@ class TestPreVerifyDiskGuardWiring:
             git_ops, 'spec-disk-low', 'low.py', 'x = 1\n',
         )
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        worker = SpeculativeMergeWorker(git_ops, queue)
+        worker = SpeculativeMergeWorker(
+            git_ops, queue, verifier=_verifier_reading(ScriptedFreeSpace(1 * _GIB)),
+        )
         worker_task = asyncio.create_task(worker.run())
 
         mock_verify = _mock_verify_pass()
         with (
             patch('orchestrator.merge_lane.worker.run_scoped_verification', mock_verify),
-            patch(
-                'orchestrator.merge_lane.worker.shutil.disk_usage',
-                return_value=_usage(1 * _GIB),
-            ),
             patch.object(
                 git_ops, 'prune_stale_merge_worktrees',
                 AsyncMock(return_value=[]),
