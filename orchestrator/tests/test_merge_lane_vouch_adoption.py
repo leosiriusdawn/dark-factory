@@ -544,9 +544,14 @@ class TestAnAdoptedEntryStaysFrozenUntilItLands:
         c_slot = s.frontier.append(c)
 
         await _run_green_tip(s, c_slot)
+        assert _cancel_causes(s) == [('501', 'tip_adopted'), ('502', 'tip_adopted')]
 
         rids = tuple(item.request.request_id for item in (a, b, c))
         assert s.worker.frozen_prefix() == rids
+        drained = s.worker.snapshot()['restart_drain']['verifies_in_flight']
+        assert [(v['task_id'], v['kind'], v['host']) for v in drained[:2]] == [
+            ('501', 'verify', None), ('502', 'verify', None),
+        ], "an adopted entry's vouch lives only in memory, so a restart would kill it"
         assert s.worker.check_frozen_prefix_invariant(s.main_sha) == []
 
         at_landing: list[tuple[tuple[str, ...], list[str]]] = []
