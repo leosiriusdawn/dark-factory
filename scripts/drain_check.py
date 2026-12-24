@@ -175,7 +175,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help='Unit name, e.g. orchestrator-dark-factory.service',
     )
     parser.add_argument(
-        '--fleet-dir', type=Path, default=resolve_fleet_dir(),
+        '--fleet-dir', type=Path, default=None,
         help='Fleet-common heartbeat directory (default: resolve_fleet_dir(), '
              'honouring ORCH_FLEET_DIR)',
     )
@@ -198,7 +198,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    path = heartbeat_path(args.fleet_dir, args.unit)
+    path = heartbeat_path(args.fleet_dir or resolve_fleet_dir(), args.unit)
     heartbeat = _read_heartbeat(path)
     verdict = classify(
         heartbeat, args.now, args.fresh_window, args.drain_requested_ts,

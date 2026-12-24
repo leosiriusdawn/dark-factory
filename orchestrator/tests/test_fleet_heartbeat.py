@@ -36,15 +36,8 @@ from orchestrator.fleet_heartbeat import (
 # ---------------------------------------------------------------------------
 
 
-class TestDefaultFleetDir:
-    """The producer's default is C1's heartbeat dir (shared.fleet_coordination)."""
-
-    def test_producer_default_is_fleet_coordinations_heartbeat_dir(self):
-        assert resolve_fleet_dir({}) == resolve(HEARTBEAT_DIR, {})
-
-
 class TestResolveFleetDir:
-    """resolve_fleet_dir(env) — ORCH_FLEET_DIR override with a hardcoded default."""
+    """resolve_fleet_dir(env) — ORCH_FLEET_DIR override, else C1's HEARTBEAT_DIR default."""
 
     def test_returns_default_when_env_unset(self):
         """No ORCH_FLEET_DIR key in the mapping → C1's HEARTBEAT_DIR default."""

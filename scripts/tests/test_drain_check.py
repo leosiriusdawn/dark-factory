@@ -14,6 +14,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import drain_check
 import pytest
 from cli_subprocess_timeout import cli_timeout_from_env
 from drain_check import classify, heartbeat_path, resolve_fleet_dir
@@ -329,6 +330,28 @@ def test_cli_fleet_dir_defaults_via_resolve_fleet_dir(tmp_path):
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.stdout.strip() == "idle"
 
+
+def test_cli_with_an_explicit_fleet_dir_never_resolves_the_default(
+    tmp_path, monkeypatch, capsys,
+):
+    """The restart script always passes --fleet-dir and reads any drain_check
+    failure as 'absent', so a failing default probe must not run when the
+    directory is given."""
+    def _refuse(*_args, **_kwargs):
+        raise RuntimeError("the default fleet dir was resolved")
+
+    monkeypatch.setattr(drain_check, "resolve_fleet_dir", _refuse)
+    _write_raw_heartbeat(tmp_path, UNIT, merge_idle=False, ts_epoch=NOW)
+
+    rc = drain_check.main([
+        "--unit", UNIT,
+        "--fleet-dir", str(tmp_path),
+        "--fresh-window", str(FRESH_WINDOW),
+        "--now", str(NOW),
+    ])
+
+    assert rc == 0
+    assert capsys.readouterr().out.strip() == "busy"
 
 # ---------------------------------------------------------------------------
 # task 5371: classify under a drain request -- verifying / overdue / refused.
