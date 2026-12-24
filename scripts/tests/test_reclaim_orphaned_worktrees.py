@@ -669,6 +669,7 @@ def test_cli_check_is_dry_run(tmp_path):
     assert report["check"] is True
     assert report["reclaimed"] == 0
     assert report["park_committed"] == 0
+    assert report["pruned"] is False
     assert "would reclaim" in result.stderr
 
 
@@ -1148,6 +1149,7 @@ def test_cli_refuses_unverified_repo_target_and_skips_the_prune(tmp_path):
 
     report = json.loads(result.stdout)
     assert report["refused_target"] is True
+    assert report["pruned"] is False
     assert report["reclaimed"] == 0
     assert report["park_committed"] == 0
     assert report["scanned"] > 0
@@ -1218,6 +1220,7 @@ def test_cli_verified_run_reports_not_refused_and_still_prunes(tmp_path):
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     report = json.loads(result.stdout)
     assert report["refused_target"] is False
+    assert report["pruned"] is True
     assert report["reclaimed"] == 1
     assert not live.exists()
     assert young.exists()  # held back by the age floor, not by the guard
@@ -1240,7 +1243,55 @@ def test_cli_symlinked_repo_behaves_exactly_like_the_direct_path_run(tmp_path):
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     report = json.loads(result.stdout)
     assert report["refused_target"] is False
+    assert report["pruned"] is True
     assert report["reclaimed"] == 1
     assert not live.exists()
     assert young.exists()  # held back by the age floor, not by the guard
     assert "prunable" not in _git(repo, "worktree", "list", "--porcelain").stdout
+
+
+# ---------------------------------------------------------------------------
+# The final prune is confined to registrations under the parking root
+# ---------------------------------------------------------------------------
+
+def _porcelain_blocks(repo: Path) -> dict[Path, list[str]]:
+    """Each registration's porcelain lines, keyed by its resolved path."""
+    out = _git(repo, "worktree", "list", "--porcelain").stdout
+    blocks: dict[Path, list[str]] = {}
+    for block in out.split("\n\n"):
+        lines = block.splitlines()
+        if lines and lines[0].startswith("worktree "):
+            blocks[Path(lines[0][len("worktree ") :]).resolve()] = lines
+    return blocks
+
+
+def _is_prunable(lines: list[str]) -> bool:
+    return any(line.startswith("prunable") for line in lines)
+
+
+def test_cli_skips_the_prune_when_a_prunable_registration_lies_outside_the_parking_root(tmp_path):
+    """`git worktree prune` takes no path filter, so a prune run for the parking
+    root would also drop a FOREIGN stale registration: a warm lane whose mount
+    is down looks exactly like this (task 2099's wipe). The sweep still reclaims
+    its own parkings, but leaves every admin entry for a later night."""
+    repo, live, stale, young = _cli_repo_with_live_and_prunable_parkings(tmp_path)
+    foreign = _add_normal_worktree(repo, "lane-0")
+    shutil.rmtree(foreign)
+
+    result = _run_cli(
+        "--repo", str(repo), "--now", str(CLI_NOW), "--min-age-hours", "48"
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report = json.loads(result.stdout)
+    assert report["reclaimed"] == 1
+    assert not live.exists()
+    assert _branch_resolves(repo, f"task/2920-{TS_OLD}")
+    assert young.exists()
+
+    blocks = _porcelain_blocks(repo)
+    assert _is_prunable(blocks[foreign.resolve()])
+    assert _is_prunable(blocks[stale.resolve()])
+    assert report["pruned"] is False
+    assert LOG_PREFIX in result.stderr
+    assert str(foreign.resolve()) in result.stderr
