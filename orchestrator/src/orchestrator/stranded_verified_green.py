@@ -25,11 +25,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
+
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.artifacts import (
     TaskArtifacts,
@@ -52,6 +54,14 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+
+class MarkerWriter(Protocol):
+    """The ``update_task`` the dedup marker is stamped through; the merge mode is explicit."""
+
+    async def __call__(
+        self, task_id: str, metadata: dict[str, Any], /, *, metadata_mode: MetadataMode,
+    ) -> bool: ...
 
 __all__ = [
     'DURABLE_MERGE_FAILURE_STATUSES',
@@ -327,7 +337,7 @@ async def submit_verified_green_merge_request(
     route: MergeRoute,
     marker_key: str,
     done_callback: Callable[[asyncio.Future[MergeOutcome]], None],
-    update_task: Callable[[str, dict[str, Any]], Awaitable[Any]],
+    update_task: MarkerWriter,
     hold: IntakeHold | None = None,
     pipeline_depth: Callable[[], int] | None = None,
 ) -> MergeRequest:
@@ -387,6 +397,7 @@ async def submit_verified_green_merge_request(
                     'submitted_at': datetime.now(UTC).isoformat(),
                 },
             },
+            metadata_mode='merge',
         )
     except Exception:
         logger.warning(

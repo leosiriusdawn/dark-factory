@@ -33,6 +33,7 @@ from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.defects import PlanCheck
 from shared.locking import normalize_lock
+from shared.task_metadata_wire import MetadataMode
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
@@ -61,7 +62,6 @@ from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import (
     BlastRadiusResult,
     TaskAssignment,
-    _reject_contradictory_metadata_mode,
 )
 from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.verify import VerifyResult
@@ -236,7 +236,7 @@ class FakeScheduler:
         return latest, None
 
     async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = False,
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
     ) -> bool:
         self.update_task_calls.append((task_id, metadata))
         return True
@@ -328,16 +328,7 @@ class FakeMetadataBackend:
     Unlike ``FakeScheduler`` — whose ``update_task`` records call arguments and
     persists nothing — this fake keeps a real ``blob`` and models BOTH:
 
-    - fused-memory's #1827 ``metadata_mode`` contract, with the same precedence
-      ``scheduler.py::Scheduler.update_task`` resolves:
-      ``metadata_mode`` > ``append=True`` -> ``'additive'`` > ``'merge'``, with
-      the same ONE carve-out — ``metadata_mode='merge'`` alongside a truthy
-      ``append`` is **rejected** as a contradiction rather than silently
-      letting 'merge' win and shallow-clobber nested keys (task 3890); the other
-      combinations are honored, ``('replace', True)`` -> ``'replace'`` and
-      ``('additive', True)`` -> ``'additive'``.  That carve-out is not restated
-      here — ``update_task`` below calls production's own
-      ``scheduler.py::_reject_contradictory_metadata_mode``, so it cannot drift.
+    - fused-memory's #1827 ``metadata_mode`` contract.
       It models the same per-mode semantics
       ``sqlite_task_backend.py::_merge_metadata`` implements — ``'merge'``
       shallow last-write-wins (supplied keys overwrite wholesale, omitted keys
@@ -373,9 +364,7 @@ class FakeMetadataBackend:
     ``except Exception``, silently leaving the blob untouched.
 
     Opt-in: wire it into a test's existing ``MagicMock()`` scheduler with
-    ``wire_metadata_backend`` below.  ``FakeScheduler`` is deliberately NOT
-    changed — it has ~20 importers and ``test_workflow_dry_run_hook.py`` pins
-    that passing ``metadata_mode`` to it raises ``TypeError``.
+    ``wire_metadata_backend`` below.
     """
 
     def __init__(self, initial: dict | None = None, *, lock_depth: int = 2):
@@ -390,37 +379,17 @@ class FakeMetadataBackend:
     async def update_task(
         self,
         task_id: str,
-        metadata: str | dict | None = None,
+        metadata: str | dict,
         *,
-        append: bool = False,
-        metadata_mode: str | None = None,
+        metadata_mode: MetadataMode,
     ) -> bool:
-        # Call PRODUCTION's contradictory-pair guard (task 3890) rather than
-        # restating its condition here: a hand-copied mirror drifts the moment
-        # the production rule is narrowed or widened, leaving this fake silently
-        # over-permissive again — the very
-        # test-infrastructure-lies-about-production failure this whole guard
-        # exists to close.  Delegating makes the fake mirror production BY
-        # CONSTRUCTION.  Called BEFORE recording the call or touching self.blob:
-        # a refused write must leave backend state untouched and must not read
-        # back as "a write happened", matching the production guard, which
-        # refuses before anything reaches the wire.
-        _reject_contradictory_metadata_mode(metadata_mode, append)
         self.update_task_calls.append({
             'task_id': task_id,
             'metadata': metadata,
-            'append': append,
             'metadata_mode': metadata_mode,
         })
         payload = json.loads(metadata) if isinstance(metadata, str) else (metadata or {})
-        # Mirror Scheduler.update_task's precedence exactly — modulo the
-        # merge + truthy-append cell rejected by the shared guard above.
-        if metadata_mode is not None:
-            effective = metadata_mode
-        elif append:
-            effective = 'additive'
-        else:
-            effective = 'merge'
+        effective = metadata_mode
 
         if effective == 'merge':
             self.blob = {**self.blob, **payload}

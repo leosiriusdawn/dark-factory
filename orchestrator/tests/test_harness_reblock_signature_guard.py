@@ -183,7 +183,7 @@ def _make_fake_scheduler(
     async def fake_get_task(tid):
         return {'id': tid, 'status': status, 'metadata': dict(persisted_metadata)}
 
-    async def fake_update_task(tid, md, *, append=False, metadata_mode=None):
+    async def fake_update_task(tid, md, *, metadata_mode):
         if isinstance(md, dict):
             persisted_metadata.update(md)
         call_order.append('update_task')
@@ -635,14 +635,15 @@ class TestDedupAndHumanReset:
 
 
 def _make_clobber_fake_scheduler(harness, initial_metadata: dict):
-    """Wire harness.scheduler with a fake backend that distinguishes append semantics.
+    """Wire harness.scheduler with a fake backend that distinguishes the metadata modes.
 
     This backend simulates real database behaviour:
-      - update_task(tid, md, append=False)  → REPLACE whole metadata blob with md
-        (shallow replace — siblings are clobbered; this is the bad path that
-        step-11 must catch when append=True is absent).
-      - update_task(tid, md, append=True)   → RECURSIVE MERGE: only the keys in
-        md are merged into the existing blob; siblings survive.
+      - update_task(tid, md, metadata_mode='replace')  → REPLACE the whole
+        metadata blob with md (siblings are clobbered; the bad path).
+      - update_task(tid, md, metadata_mode='merge')    → SHALLOW MERGE: the keys
+        in md overwrite wholesale; siblings survive.
+      - update_task(tid, md, metadata_mode='additive') → RECURSIVE MERGE: md is
+        deep-merged into the existing blob; siblings survive.
       - set_task_status                     → AUDIT MERGE: merges in an extra
         'reopen_reason' key (like the real interceptor) and updates status,
         preserving all other existing keys.
@@ -678,20 +679,18 @@ def _make_clobber_fake_scheduler(harness, initial_metadata: dict):
     async def fake_get_status(tid):
         return task_state['status']
 
-    async def fake_update_task(tid, md, *, append=False, metadata_mode=None):
+    async def fake_update_task(tid, md, *, metadata_mode):
         """Simulates the #1827 metadata_mode contract.
 
         metadata_mode='merge': shallow last-write-wins, siblings preserved.
-        metadata_mode='additive' / append=True: recursive deep merge.
-        metadata_mode='replace' / default: whole-blob replace (clobber hazard).
+        metadata_mode='additive': recursive deep merge.
+        metadata_mode='replace': whole-blob replace (clobber hazard).
         """
-        # Resolve effective mode: metadata_mode > append True→additive > default
         if metadata_mode == 'merge':
             task_state['metadata'] = {**task_state['metadata'], **md}
-        elif metadata_mode == 'additive' or (metadata_mode is None and append):
+        elif metadata_mode == 'additive':
             task_state['metadata'] = _deep_merge(task_state['metadata'], md)
         else:
-            # replace: simulate the clobber hazard (metadata_mode='replace' or default)
             task_state['metadata'] = dict(md)
         call_order.append('update_task')
         return True
@@ -718,12 +717,10 @@ def _make_clobber_fake_scheduler(harness, initial_metadata: dict):
 class TestMetadataClobberBoundary:
     """C3.4: counter survives a full blocked→pending→in-progress→blocked cycle.
 
-    This test FAILS if _check_reblock_guard calls update_task WITHOUT append=True
-    because the fake backend then replaces the whole metadata blob with just
-    {'reblock_guard': {...}}, clobbering sibling keys ('files', 'memory_hints').
-
-    After step-12 adds append=True the recursive-merge path preserves siblings
-    and the test passes.
+    This test FAILS if _check_reblock_guard writes update_task with
+    metadata_mode='replace', because the fake backend then replaces the whole
+    metadata blob with just {'reblock_guard': {...}}, clobbering sibling keys
+    ('files', 'memory_hints'). The guard's 'merge' write preserves siblings.
     """
 
     async def test_counter_survives_full_cycle_and_siblings_preserved(
@@ -806,13 +803,13 @@ class TestMetadataClobberBoundary:
         # ── Critical: sibling metadata keys must survive the full cycle ───────
         meta = task_state['metadata']
         assert 'files' in meta, (
-            "Sibling key 'files' was clobbered — update_task must use append=True"
+            "Sibling key 'files' was clobbered — the reblock guard must write with metadata_mode='merge'"
         )
         assert meta['files'] == ['foo.py', 'bar.py'], (
             f"'files' value corrupted: {meta['files']!r}"
         )
         assert 'memory_hints' in meta, (
-            "Sibling key 'memory_hints' was clobbered — update_task must use append=True"
+            "Sibling key 'memory_hints' was clobbered — the reblock guard must write with metadata_mode='merge'"
         )
         assert meta['memory_hints'] == ['hint1', 'hint2'], (
             f"'memory_hints' value corrupted: {meta['memory_hints']!r}"
@@ -1041,9 +1038,8 @@ class TestReblockGuardWireMode:
     the whole reblock_guard key wholesale (new count wins) while preserving
     sibling metadata keys.
 
-    RED today: _check_reblock_guard calls update_task(append=True) →
-    after step-5, wrapper maps that to metadata_mode='additive', not 'merge'.
-    GREEN after step-7 impl (switch append=True → metadata_mode='merge').
+    Pins that _check_reblock_guard writes with metadata_mode='merge', not
+    'additive'.
     """
 
     async def test_reblock_guard_increment_forwards_merge_mode(

@@ -1301,7 +1301,7 @@ def _wire_stateful_task_store(harness: Harness, metadata: dict) -> dict:
     async def _get_task(_task_id):
         return {'id': 'task-1', 'metadata': dict(store['metadata'])}
 
-    async def _update_task(_task_id, metadata=None, *, metadata_mode=None, **_kw):
+    async def _update_task(_task_id, metadata=None, *, metadata_mode, **_kw):
         incoming = dict(metadata or {})
         if metadata_mode == 'replace':
             store['metadata'] = incoming

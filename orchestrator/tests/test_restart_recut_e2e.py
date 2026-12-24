@@ -224,7 +224,7 @@ async def _dispatch(
     gate = await enforce_recut_ruling(
         await store.get_task(TASK_ID) or {},
         ops=git_ops,
-        persist=functools.partial(store.update_task, TASK_ID),
+        persist=functools.partial(store.update_task, TASK_ID, metadata_mode='merge'),
         now=datetime.now(UTC),
     )
     assignment = TaskAssignment(

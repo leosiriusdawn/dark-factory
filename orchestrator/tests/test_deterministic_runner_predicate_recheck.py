@@ -20,6 +20,7 @@ from escalation.authority import L2_AUTO_CLOSE_DENY_CATEGORIES
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.milestone_rearm import scheduled_fire_at
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE, DeterministicRunner
 from orchestrator.event_store import EventStore, EventType
@@ -57,8 +58,7 @@ class _SchedulerDouble:
         return self.task
 
     async def update_task(
-        self, task_id: str, metadata: dict, *, metadata_mode: str | None = None,
-        append: bool = False,
+        self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
     ) -> bool:
         self.writes.append(('update_task', {'metadata': dict(metadata), 'mode': metadata_mode}))
         if self.update_ok:

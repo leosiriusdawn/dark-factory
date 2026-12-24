@@ -524,6 +524,7 @@ async def _reaffirm_latest_proposal(
     try:
         await scheduler.update_task(
             task_id, {'dry_run_proposals': [*proposals[:-1], reaffirmed]},
+            metadata_mode='merge',
         )
     except Exception as exc:
         logger.warning(
@@ -1094,7 +1095,7 @@ async def run_dry_run_unblock(
         await scheduler.update_task(
             task_id,
             {'dry_run_proposals': [entry]},
-            append=True,
+            metadata_mode='additive',
         )
     except Exception as exc:
         logger.error('dry_run_unblock: failed to persist proposal for task %s: %s', task_id, exc)
@@ -1127,7 +1128,7 @@ async def run_dry_run_unblock(
                 proposals = metadata.get('dry_run_proposals') or []
                 if len(proposals) > keep_last:
                     metadata['dry_run_proposals'] = proposals[-keep_last:]
-                    await scheduler.update_task(task_id, metadata)
+                    await scheduler.update_task(task_id, metadata, metadata_mode='merge')
     except Exception as exc:
         logger.warning(
             'dry_run_unblock: trim failed for task %s (best-effort, continuing): %s',
