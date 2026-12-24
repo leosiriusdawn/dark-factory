@@ -212,6 +212,15 @@ def _thawed_mapping(mapping: Mapping[str, object]) -> dict[str, object]:
     return {key: _thawed(item) for key, item in mapping.items()}
 
 
+@dataclass(frozen=True)
+class ReservedId:
+    """An id minted ahead of its filing by :meth:`EscalationFiler.reserve_id`, under *key*, in *queue_dir*."""
+
+    id: str
+    key: str
+    queue_dir: Path
+
+
 @dataclass(frozen=True, kw_only=True)
 class EscalationDraft:
     """What a filer says about one escalation; the filer computes id, level, claimant and status.
@@ -225,6 +234,9 @@ class EscalationDraft:
     view at every depth, so neither the caller's references nor the draft
     itself can change what a filing writes.  The record is rebuilt mutable
     (lists and dicts) at write time.
+
+    ``reserved_id`` is for a record whose content names its own id: the
+    filer writes that id instead of minting one.
 
     ``filed_via`` / ``resolved_via`` (S2 PRD ε, C6) are parsed to CallerChannel
     members.  The MCP tools pass the parsed channel of their request; an
@@ -265,6 +277,7 @@ class EscalationDraft:
     task_meta_gc_failure: TaskMetaGcFailureFacts | None = None
     note_to_file: bool = False
     id_namespace: str | None = None
+    reserved_id: ReservedId | None = None
     filing_site: FilingSite | None = None
     failure_signature: str | None = None
     original_severity: str | None = None
@@ -735,6 +748,12 @@ class EscalationFiler:
     def queue(self) -> EscalationQueue:
         return self._queue
 
+    async def reserve_id(self, subject: Subject, *, id_namespace: str | None = None) -> ReservedId:
+        """Mint the id a draft about *subject* (with *id_namespace*) will be written under, off the loop."""
+        key = id_namespace or subject.task_id
+        esc_id = await asyncio.to_thread(self._queue.make_id, key)
+        return ReservedId(id=esc_id, key=key, queue_dir=self._queue.queue_dir)
+
     async def file(self, draft: EscalationDraft, policy: FilingPolicy) -> FilingOutcome:
         """File *draft* from a coroutine; the blocking body runs on a worker thread."""
         return await self._file_decided(draft, policy, self._decide(draft, policy))
@@ -846,6 +865,7 @@ class EscalationFiler:
         else:
             level = policy.level
         self._refuse_at_filing_time(draft, policy, level)
+        self._refuse_foreign_reservation(draft)
         contained = None
         if level >= 1 or policy.eval_lane is EvalLaneScope.ALL_LEVELS:
             contained = eval_lane_provenance(task_id, draft.worktree)
@@ -884,6 +904,22 @@ class EscalationFiler:
         if isinstance(dedup, RootCause) and not canonical_root_cause(draft.root_cause):
             raise ValueError(
                 f'RootCause() for {task_id!r} needs a non-empty draft.root_cause; got {draft.root_cause!r}'
+            )
+
+    def _refuse_foreign_reservation(self, draft: EscalationDraft) -> None:
+        reserved = draft.reserved_id
+        if reserved is None:
+            return
+        key = draft.id_namespace or draft.subject.task_id
+        if reserved.key != key:
+            raise ValueError(
+                f'reserved id {reserved.id!r} was minted under key {reserved.key!r}, but the draft '
+                f'is keyed {key!r}; reserve it with the draft\'s id_namespace'
+            )
+        if reserved.queue_dir != self._queue.queue_dir:
+            raise ValueError(
+                f'reserved id {reserved.id!r} was minted in queue {reserved.queue_dir}, but this '
+                f'filer writes to {self._queue.queue_dir}'
             )
 
     async def _looked_up(self, draft: EscalationDraft, policy: FilingPolicy, decided: _Decided) -> _Decided:
@@ -961,7 +997,13 @@ class EscalationFiler:
         return self._observed(esc.id, decided.level)
 
     def _mint(self, draft: EscalationDraft) -> str:
-        return self._queue.make_id(draft.id_namespace or draft.subject.task_id)
+        """The record's id: the draft's reservation, unless it already names a record, else a fresh one."""
+        reserved = draft.reserved_id
+        if reserved is None:
+            return self._queue.make_id(draft.id_namespace or draft.subject.task_id)
+        if self._queue.get(reserved.id) is not None:
+            raise ValueError(f'reserved id {reserved.id!r} already names a record; refusing to overwrite it')
+        return reserved.id
 
     def _dedup(
         self, draft: EscalationDraft, dedup: Dedup, decided: _Decided,
