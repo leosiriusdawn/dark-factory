@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import functools
 import inspect
+import itertools
 import json
 import math
 import os
@@ -3084,7 +3085,7 @@ def _drain_observations(state):
 _WALL_CLOCK_HORIZON_SECS = 3600
 
 
-def _assert_each_unit_holds_only_its_own_request_at_its_restart(
+def _assert_each_units_request_lives_from_its_gate_entry_to_its_own_restart(
     tmp_path, *, spawn_latency_secs=None,
 ) -> int:
     """Returns how many interpreter starts the sweep made."""
@@ -3115,51 +3116,53 @@ def _assert_each_unit_holds_only_its_own_request_at_its_restart(
         },
     )
 
-    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
     state = _load_state(state_path)
     polls = read_drain_poll_trace(trace_path)
     sweep_pid = next(
         o["lease"]["pid"] for o in state["lease_observations"] if o["lease"] is not None
     )
-
-    def expected(unit, invocation_id):
-        return {
+    invocation = {UNIT_R: _INVOCATION_R, UNIT_S: _INVOCATION_S}
+    observations = _drain_observations(state)
+    restart_order = [unit for unit, _ in observations]
+    assert sorted(restart_order) == sorted([UNIT_R, UNIT_S]), context
+    for position, (unit, held) in enumerate(observations):
+        assert held.get(f"{unit}.drain.json") == {
             "unit": unit,
-            "invocation_id": invocation_id,
+            "invocation_id": invocation[unit],
             "sweep_pid": sweep_pid,
             "requested_ts": _REQUESTED_TS,
-        }
-
-    assert _drain_observations(state) == [
-        (UNIT_R, {f"{UNIT_R}.drain.json": expected(UNIT_R, _INVOCATION_R)}),
-        (UNIT_S, {f"{UNIT_S}.drain.json": expected(UNIT_S, _INVOCATION_S)}),
-    ], (
-        "each unit's request must be written when the sweep reaches it and "
-        "removed right after its own restart"
-    )
-    for _, held in _drain_observations(state):
+        }, f"{unit} must hold its own request at its own restart; held={held!r}. {context}"
         for body in held.values():
             assert [type(body[k]) for k in ("unit", "invocation_id", "sweep_pid", "requested_ts")] == [
                 str, str, int, int,
             ], body
+        for name in held:
+            owner = name.removesuffix(".drain.json")
+            assert owner == unit or owner in restart_order[position + 1:], (
+                f"at {unit}'s restart the sweep held {name}, a request of a unit already "
+                f"restarted: a request must be released right after its own restart. {context}"
+            )
     assert not list(fleet_dir.glob("*.drain.json")), "the sweep must leave no request behind"
-    assert polls == [("idle", UNIT_R), ("idle", UNIT_S)], (
+    assert sorted(polls) == sorted([("idle", UNIT_R), ("idle", UNIT_S)]), (
         f"each unit's gate must poll once and take the idle fast path; ledger={polls!r}"
     )
     return len(state["calls"]) + len(polls)
 
 
-def test_a_units_request_is_written_only_when_the_sweep_reaches_it(tmp_path):
+def test_each_units_request_lives_from_its_gate_entry_to_its_own_restart(tmp_path):
     """The request is the contract orchestrator.fleet_drain reads: exactly the
     keys unit/invocation_id/sweep_pid/requested_ts, as str/str/int/int, at
-    <fleet_dir>/<unit>.drain.json -- written when the sweep reaches that unit,
-    so at each restart the sweep holds that unit's request and no other
-    (task 7297: a unit later in the order keeps admitting merges meanwhile).
+    <fleet_dir>/<unit>.drain.json. It is written at that unit's gate entry and
+    released right after its own restart, so at each restart the sweep holds
+    that unit's request and, of the others, only requests of units whose own
+    restart is still to come (task 7314: every gate runs from sweep start).
 
     The units hold legacy (pre-5371) heartbeats, so the gate ignores the
     requests and only their presence is under test.
     """
-    _assert_each_unit_holds_only_its_own_request_at_its_restart(tmp_path)
+    _assert_each_units_request_lives_from_its_gate_entry_to_its_own_restart(tmp_path)
 
 
 # Delays every interpreter start so their sleeps alone outlast a whole-run bound the size of _SWEEP_STALL_TIMEOUT_SECS.
@@ -3173,7 +3176,7 @@ def test_the_request_sweep_completes_when_every_interpreter_start_is_starved(tmp
     """The offline-lane red of task 12612 (pass 20261203T122250-d41eba) made
     deterministic. The sweep is correct and keeps making progress, so it must
     complete however slow its interpreter starts are."""
-    starts = _assert_each_unit_holds_only_its_own_request_at_its_restart(
+    starts = _assert_each_units_request_lives_from_its_gate_entry_to_its_own_restart(
         tmp_path, spawn_latency_secs=_STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS,
     )
     assert starts * _STARVED_REQUEST_SWEEP_SPAWN_LATENCY_SECS > _SWEEP_STALL_TIMEOUT_SECS, (
@@ -3243,78 +3246,239 @@ def _drain_sweep_scene(tmp_path, heartbeats):
     return bin_dir, state_path, fleet_dir, trace_path, env
 
 
-def _assert_only_the_awaited_unit_is_halted(tmp_path, *, spawn_latency_secs=None) -> float:
-    """Returns how long the sweep itself ran, in seconds."""
-    awaited_polls = 3
+@contextlib.contextmanager
+def _release_awaited_unit_once_others_are_restarted(fleet_dir, state_path, awaited, others):
+    """Yield a list that receives the names of the drain requests on disk at
+    the moment the fake's ledger records a `restart` of every unit in *others*
+    and none of their requests is left; at that moment the watcher rewrites
+    *awaited*'s heartbeat to drained.
+
+    Keyed on ledgers (the fake's calls and the request files), never a clock:
+    the rewrite can only land once the later units really were restarted while
+    *awaited* was still being awaited. An exception on the watcher thread is
+    surfaced on exit, as in _rewrites_on_gate_polls.
+    """
+    seen = []
+    errors = []
+    stop = threading.Event()
+
+    def _watch():
+        try:
+            while not stop.is_set():
+                restarted = {call[-1] for call in _restart_calls(state_path)}
+                if set(others) <= restarted and not any(
+                    (Path(fleet_dir) / f"{unit}.drain.json").exists() for unit in others
+                ):
+                    seen.append(sorted(p.name for p in Path(fleet_dir).glob("*.drain.json")))
+                    _write_heartbeat(fleet_dir, awaited, **_hb_drain([]))
+                    return
+                stop.wait(_REWRITE_WATCH_INTERVAL_SECS)
+        except Exception as exc:  # collected, not raised -- see docstring
+            errors.append(exc)
+
+    watcher = threading.Thread(target=_watch, daemon=True)
+    watcher.start()
+    try:
+        yield seen
+    finally:
+        stop.set()
+        watcher.join(timeout=5)
+        if errors:
+            in_flight = sys.exc_info()[1]
+            if in_flight is not None:
+                in_flight.add_note(f"ALSO: the awaited unit's release raised: {errors!r}")
+            else:
+                raise AssertionError(f"the awaited unit's release raised: {errors!r}")
+
+
+class _AwaitedUnitSweep(NamedTuple):
+    result: subprocess.CompletedProcess
+    state: dict
+    polls: list
+    seen_at_release: list
+    sweep_secs: float
+
+
+def _sweep_awaiting_one_unit_among_four(tmp_path, *, spawn_latency_secs=None) -> _AwaitedUnitSweep:
+    """[UNIT_R, UNIT_S, UNIT_C, UNIT_SELF]: UNIT_R has a verify in flight that
+    ends only once UNIT_S and UNIT_C have been restarted and released; the
+    others are drained."""
     bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
             UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),
             UNIT_S: _hb_drain([]),
+            UNIT_C: _hb_drain([]),
             UNIT_SELF: _hb_drain([]),
         },
     )
+    env["ORCH_FLEET_LEASE"] = str(tmp_path / "lease.json")
     if spawn_latency_secs is not None:
         _install_spawn_latency(bin_dir, spawn_latency_secs)
 
-    with (
-        _drain_requests_seen_at_gate_poll(
-            fleet_dir, trace_path, ("verifying", UNIT_R),
-        ) as seen_while_awaiting,
-        _rewrites_on_gate_polls(
-            fleet_dir, UNIT_R, trace_path,
-            [_Rewrite(after="verifying", to=_hb_drain([]), polls=awaited_polls)],
-        ),
-    ):
+    with _release_awaited_unit_once_others_are_restarted(
+        fleet_dir, state_path, UNIT_R, [UNIT_S, UNIT_C],
+    ) as seen_at_release:
         started = time.monotonic()
         result = _run_sweep_while_progressing(
             bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
         )
         sweep_secs = time.monotonic() - started
-
-    polls = read_drain_poll_trace(trace_path)
-    context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
-    assert result.returncode == 0, context
-    assert polls == (
-        [("verifying", UNIT_R)] * (len(polls) - 3)
-        + [("idle", UNIT_R), ("idle", UNIT_S), ("idle", UNIT_SELF)]
-    ) and len(polls) - 3 >= awaited_polls, (
-        f"the sweep must await {UNIT_R}'s verify, then find the later units "
-        f"drained at their first poll. {context}"
-    )
-    assert seen_while_awaiting == [[f"{UNIT_R}.drain.json"]], (
-        f"while the sweep awaits {UNIT_R}, only {UNIT_R}'s request may exist; "
-        f"got {seen_while_awaiting!r}. {context}"
-    )
-    held_at_each_restart = [
-        (unit, sorted(held)) for unit, held in _drain_observations(_load_state(state_path))
-    ]
-    assert held_at_each_restart == [
-        (unit, [f"{unit}.drain.json"]) for unit in (UNIT_R, UNIT_S, UNIT_SELF)
-    ], f"each unit must hold exactly its own request at its restart. {context}"
     assert not list(fleet_dir.glob("*.drain.json")), (
-        f"the sweep must release every request it wrote. {context}"
+        f"the sweep must release every request it wrote. stdout={result.stdout!r}"
     )
-    return sweep_secs
+    return _AwaitedUnitSweep(
+        result, _load_state(state_path), read_drain_poll_trace(trace_path),
+        seen_at_release, sweep_secs,
+    )
 
 
-def test_a_later_units_admission_is_not_halted_while_an_earlier_units_verify_is_awaited(
-    tmp_path,
-):
-    """Task 7297, the 2026-10-20 incident: the sweep waited 8009 s on reify's
-    verify while dark-factory, later in the order, sat with its merge admission
-    halted the whole time. Now a unit's request -- what halts its admission --
-    exists only from the moment the sweep reaches it until its restart."""
-    _assert_only_the_awaited_unit_is_halted(tmp_path)
+def _assert_later_units_restart_while_an_earlier_units_verify_is_awaited(run: _AwaitedUnitSweep):
+    context = f"ledger={run.polls!r} stdout={run.result.stdout!r} stderr={run.result.stderr!r}"
+    assert run.result.returncode == 0, context
+    assert run.seen_at_release == [[f"{UNIT_R}.drain.json"]], (
+        f"once {UNIT_S} and {UNIT_C} are restarted and released, only {UNIT_R}'s request "
+        f"may exist: {UNIT_SELF}'s is written only after every other unit completed. "
+        f"got {run.seen_at_release!r}. {context}"
+    )
+    restart_order = [call[-1] for call in run.state["calls"] if call[1:2] == ["restart"]]
+    assert sorted(restart_order[:2]) == sorted([UNIT_S, UNIT_C]), context
+    assert restart_order[2:] == [UNIT_R, UNIT_SELF], (
+        f"{UNIT_S} and {UNIT_C} must restart while {UNIT_R}'s verify is awaited, and "
+        f"{UNIT_SELF} last. {context}"
+    )
+    for unit, held in _drain_observations(run.state):
+        assert f"{unit}.drain.json" in held, (
+            f"{unit} must hold its own request at its restart; held={sorted(held)!r}. {context}"
+        )
+        if unit != UNIT_SELF:
+            assert f"{UNIT_SELF}.drain.json" not in held, (
+                f"{UNIT_SELF}'s lane must not be halted while {unit} is restarted. {context}"
+            )
+    awaited = [verdict for verdict, unit in run.polls if unit == UNIT_R]
+    assert len(awaited) >= 2 and awaited == ["verifying"] * (len(awaited) - 1) + ["idle"], context
+    for unit in (UNIT_S, UNIT_C, UNIT_SELF):
+        assert [p for p in run.polls if p[1] == unit] == [("idle", unit)], context
+
+
+def test_later_units_restart_while_an_earlier_units_verify_is_awaited(tmp_path):
+    """Task 7314, the headline: the sweep no longer waits on one unit's verify
+    before it can restart the next. Every gate but dark-factory's runs from
+    sweep start, so units that drain are restarted while UNIT_R's verify is
+    still awaited, and UNIT_SELF is gated and restarted only after all of them
+    (task 7297's 2026-10-20 incident: dark-factory's lane halted for 2 h 13 m)."""
+    _assert_later_units_restart_while_an_earlier_units_verify_is_awaited(
+        _sweep_awaiting_one_unit_among_four(tmp_path),
+    )
+
+
+def test_the_lease_names_every_unit_in_flight(tmp_path):
+    """The lease's current_units is the set the watchdog's liveness probe
+    stands down for: every unit from its gate entry to the end of its restart,
+    in ordered_units order, shrinking as units complete, and dark-factory alone
+    in its own batch."""
+    run = _sweep_awaiting_one_unit_among_four(tmp_path)
+    context = f"stdout={run.result.stdout!r} stderr={run.result.stderr!r}"
+    assert run.result.returncode == 0, context
+    observations = [o for o in run.state["lease_observations"] if o["lease"] is not None]
+    values = [o["lease"]["current_units"] for o in observations]
+    nonempty = [v for v in values if v]
+    assert nonempty and nonempty[0] == [UNIT_R, UNIT_S, UNIT_C], (
+        f"the first batch's units must all be in flight from its start; walk={values!r}"
+    )
+    batch_one = [v for v in nonempty if UNIT_SELF not in v]
+    assert nonempty[:len(batch_one)] == batch_one, f"{UNIT_SELF} came before batch one ended; walk={values!r}"
+    for earlier, later in itertools.pairwise(batch_one):
+        assert set(later) <= set(earlier), f"batch one's set may only shrink; walk={values!r}"
+    assert values[-1] == [UNIT_SELF], f"walk={values!r}"
+    for obs in observations:
+        if obs["args"][:1] == ["restart"]:
+            assert obs["args"][1] in obs["lease"]["current_units"], (
+                f"{obs['args'][1]} must be named in flight at its restart; got {obs['lease']!r}"
+            )
+
+
+@pytest.mark.parametrize("drain", [False, True], ids=["plain", "drain"])
+def test_restarts_overlap_up_to_the_cap_and_never_past_it(tmp_path, drain):
+    """ORCH_RESTART_CONCURRENCY (default 2) restarts run at once, never more:
+    UNIT_R's and UNIT_S's restarts each hold until two are in flight, so a
+    sweep that restarts one at a time cannot reach two. dark-factory's restart
+    begins only after every other unit's has ended."""
+    units = [UNIT_R, UNIT_S, UNIT_C, UNIT_SELF]
+    bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
+        tmp_path, {unit: _hb_drain([]) for unit in units},
+    )
+    state = _load_state(state_path)
+    for unit in (UNIT_R, UNIT_S):
+        state["units"][unit].update(restart_barrier=2, restart_hold_secs=1)
+    state_path.write_text(json.dumps(state))
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, *(["--drain"] if drain else []), env=env,
+    )
+
+    state = _load_state(state_path)
+    events = _restart_events(state)
+    context = f"events={events!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _max_restarts_in_flight(state) == 2, context
+    self_begin = events.index(("begin", UNIT_SELF, 1))
+    assert all(
+        events.index(event) < self_begin
+        for event in events if event[0] == "end" and event[1] != UNIT_SELF
+    ), context
+
+
+def _serial_calls(units):
+    calls = [["--user", "list-units", "orchestrator-*.service", "--state=running", "--no-legend", "--plain"]]
+    for unit in units:
+        calls += [
+            ["--user", "show", "-p", _FIELDS, unit],
+            ["--user", "restart", unit],
+            ["--user", "show", "-p", _FIELDS, unit],
+        ]
+    return calls
+
+
+_FIELDS = "MainPID,ActiveState,ActiveEnterTimestamp,ActiveEnterTimestampMonotonic"
+
+
+@pytest.mark.parametrize("drain", [False, True], ids=["plain", "drain"])
+def test_a_cap_of_one_reproduces_the_serial_ledger_byte_for_byte(tmp_path, drain):
+    """ORCH_RESTART_CONCURRENCY=1 is today's serial sweep. On a plain sweep the
+    dispatcher alone decides the order, so the fake's whole ledger must be the
+    serial one; under --drain the gates' InvocationID reads interleave at sweep
+    start whatever the cap, so only one-at-a-time and dark-factory last are
+    pinned."""
+    units = [UNIT_R, UNIT_S, UNIT_C, UNIT_SELF]
+    bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
+        tmp_path, {unit: _hb_drain([]) for unit in units},
+    )
+    env["ORCH_RESTART_CONCURRENCY"] = "1"
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, *(["--drain"] if drain else []), env=env,
+    )
+
+    state = _load_state(state_path)
+    context = f"calls={state['calls']!r} stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _max_restarts_in_flight(state) == 1, context
+    if drain:
+        assert [call[-1] for call in _restart_calls(state_path)][-1] == UNIT_SELF, context
+    else:
+        assert state["calls"] == _serial_calls(units), context
 
 
 _STARVED_SPAWN_LATENCY_SECS = 0.75
 
 
 def test_the_awaited_verify_sweep_completes_when_every_interpreter_start_is_starved(tmp_path):
-    sweep_secs = _assert_only_the_awaited_unit_is_halted(
+    run = _sweep_awaiting_one_unit_among_four(
         tmp_path, spawn_latency_secs=_STARVED_SPAWN_LATENCY_SECS,
     )
+    _assert_later_units_restart_while_an_earlier_units_verify_is_awaited(run)
+    sweep_secs = run.sweep_secs
     assert sweep_secs > _SWEEP_STALL_TIMEOUT_SECS, (
         f"the starved sweep finished in {sweep_secs:.2f}s, inside the "
         f"{_SWEEP_STALL_TIMEOUT_SECS}s stall bound, so a whole-run bound of that size "
@@ -3356,8 +3520,13 @@ def _assert_a_repolling_sweep_is_reported_as_stalled(tmp_path, *, first_poll_lat
         f"{_PRE_POLL_OWN_TIME_BUDGET_SECS}s of its own time without reaching it, so this "
         "run never reached the repolling it pins"
     )
-    assert all(p == ("verifying", UNIT_R) for p in polls), polls
-    assert not [call for call in calls if call[:1] == ["restart"]], calls
+    assert [p for p in polls if p != ("verifying", UNIT_R)] == [("idle", UNIT_S)], (
+        f"{UNIT_S}'s gate runs beside {UNIT_R}'s and clears at its one poll; every other "
+        f"poll is {UNIT_R} re-polling verifying. ledger={polls!r}"
+    )
+    assert [call for call in calls if call[:1] == ["restart"]] == [["restart", UNIT_S]], (
+        f"only {UNIT_S} may be restarted while {UNIT_R}'s verify is awaited. calls={calls!r}"
+    )
 
 
 def test_a_sweep_that_only_repolls_the_same_verdict_is_reported_as_stalled(tmp_path):
@@ -3382,8 +3551,8 @@ def _assert_each_units_cap_counts_from_its_own_request(
         tmp_path,
         {
             UNIT_R: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
-            UNIT_S: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
-            UNIT_SELF: _hb_drain([]),
+            UNIT_S: _hb_drain([]),
+            UNIT_SELF: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
         },
     )
     _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
@@ -3400,20 +3569,19 @@ def _assert_each_units_cap_counts_from_its_own_request(
     polls = read_drain_poll_trace(trace_path)
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
-    for unit in (UNIT_R, UNIT_S):
+    for unit in (UNIT_R, UNIT_SELF):
         assert (
             f"force-restarting {unit}: drain verify-wait cap of {cap_secs}s exceeded"
             in result.stdout
         ), context
-    assert polls == (
-        [("verifying", UNIT_R)] * polls_per_cap
-        + [("verifying", UNIT_S)] * polls_per_cap
-        + [("idle", UNIT_SELF)]
-    ), (
+    assert polls.count(("verifying", UNIT_R)) == polls_per_cap, context
+    assert polls.count(("verifying", UNIT_SELF)) == polls_per_cap, (
         f"each unit must be polled once per {_DRAIN_POLL_INTERVAL_SECS}s virtual poll interval "
         f"of its own {cap_secs}s cap and once more when that cap is spent: fewer polls for "
-        f"{UNIT_S} mean its cap's clock was already running before its request. {context}"
+        f"{UNIT_SELF}, whose request is written only after {UNIT_R} finished, mean its cap's "
+        f"clock was already running before its request. {context}"
     )
+    assert polls.count(("idle", UNIT_S)) == 1 and len(polls) == 2 * polls_per_cap + 1, context
     assert _ceiling_trips(result.stdout) == [], (
         f"the per-unit cap, not the sweep-wide ceiling, must restart the units. {context}"
     )
@@ -3425,8 +3593,9 @@ def _assert_each_units_cap_counts_from_its_own_request(
 
 def test_each_units_verify_wait_cap_counts_from_its_own_request(tmp_path):
     """Two units whose verifies never end: each is force-restarted by the cap,
-    and the second gets the cap's full wait from ITS request rather than
-    whatever is left of a sweep-wide clock the first unit already used up.
+    and UNIT_SELF, whose request is written only once UNIT_R and UNIT_S are
+    done, gets the cap's full wait from ITS request rather than whatever is
+    left of a sweep-wide clock UNIT_R already used up.
     Runs on the script's virtual clock (shared.testing_script_virtual_clock), so each poll is one
     second of the cap."""
     _assert_each_units_cap_counts_from_its_own_request(tmp_path)
@@ -3691,8 +3860,8 @@ def test_a_legacy_heartbeat_under_drain_behaves_exactly_as_before(tmp_path):
 
 _CEILING_TRIP_LINE = re.compile(
     r"^sweep-wide drain verify-wait ceiling of (?P<ceiling>\d+)s spent after "
-    r"(?P<elapsed>\d+)s, at (?P<unit>\S+); this and later units are "
-    r"force-restarted at their first acknowledged poll$",
+    r"(?P<elapsed>\d+)s, at (?P<unit>\S+); (?P=unit) is restarted at its first "
+    r"acknowledged poll$",
     re.MULTILINE,
 )
 
@@ -3711,34 +3880,34 @@ def _put_sweep_on_virtual_clock(bin_dir, tmp_path, env) -> VirtualClock:
     return clock
 
 
+def _held_own_request_at_each_restart(state):
+    return all(f"{unit}.drain.json" in held for unit, held in _drain_observations(state))
+
+
 def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_rest(tmp_path):
     """Task 7297: one ceiling, counted from sweep start, bounds verify-awaiting
-    across the whole sweep so it ends inside the fleet lease. UNIT_R spends
-    most of it; the ceiling trips while UNIT_S is verifying -- long before
-    UNIT_S's own cap, and after fewer polls than a clock restarted at UNIT_S
-    would allow; UNIT_SELF still gets its request and is restarted at its first
-    acknowledged poll instead of awaited.
+    across the whole sweep so it ends inside the fleet lease. UNIT_R's verify
+    never ends, so the ceiling trips while UNIT_R is awaited, long before its
+    own cap; UNIT_SELF, gated only after every other unit, still gets its
+    request, announces the spent ceiling for itself and is restarted at its
+    first acknowledged poll instead of awaited.
 
-    Runs on the script's virtual clock (shared.testing_script_virtual_clock): the gate's
-    deadlines advance only through its own poll sleeps, and UNIT_R's drained
-    heartbeat lands inside the sleep that reaches its second, so each poll is
-    exactly one second of the ceiling. drain_check.py still classifies on the
-    wall clock, so the heartbeats' freshness window and their verifies' own
-    deadlines are put an hour out, where no run's wall-clock length can change
-    a verdict."""
+    Runs on the script's virtual clock (shared.testing_script_virtual_clock):
+    the gates' deadlines advance only through their poll sleeps, and only
+    UNIT_R's gate sleeps (UNIT_S is drained), so each of its polls is exactly
+    one second of the ceiling. drain_check.py still classifies on the wall
+    clock, so the heartbeats' freshness window and their verifies' own
+    deadlines are put an hour out."""
     ceiling_secs = 8
-    unit_r_polls = ceiling_secs * 5 // 8
     bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
-            unit: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)])
-            for unit in (UNIT_R, UNIT_S, UNIT_SELF)
+            UNIT_R: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
+            UNIT_S: _hb_drain([]),
+            UNIT_SELF: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
         },
     )
-    clock = _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
-    staged_dir = tmp_path / "staged"
-    _write_heartbeat(staged_dir, UNIT_R, **_hb_drain([]))
-    clock.replace_at(unit_r_polls, staged_dir / f"{UNIT_R}.json", fleet_dir / f"{UNIT_R}.json")
+    _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
     env["ORCH_DRAIN_VERIFY_MAX_WAIT_SECS"] = "600"
     env["ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS"] = str(ceiling_secs)
 
@@ -3750,32 +3919,26 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
     out = result.stdout
-    assert polls == (
-        [("verifying", UNIT_R)] * unit_r_polls
-        + [("idle", UNIT_R)]
-        + [("verifying", UNIT_S)] * (ceiling_secs - unit_r_polls + 1)
-        + [("verifying", UNIT_SELF)]
-    ), (
-        f"{UNIT_R} spent {unit_r_polls}s of the {ceiling_secs}s ceiling, so "
-        f"{UNIT_S} may be polled only for what is left of it: more polls mean "
-        f"the ceiling's clock restarted at {UNIT_S}. {context}"
+    assert polls.count(("verifying", UNIT_R)) == ceiling_secs + 1, (
+        f"{UNIT_R} must be polled once per second of the {ceiling_secs}s ceiling and once "
+        f"more when it is spent. {context}"
     )
+    assert polls.count(("idle", UNIT_S)) == 1, context
+    assert polls[-1] == ("verifying", UNIT_SELF) and polls.count(("verifying", UNIT_SELF)) == 1, context
+    assert len(polls) == ceiling_secs + 3, context
     assert _ceiling_trips(out) == [
-        {"ceiling": str(ceiling_secs), "elapsed": str(ceiling_secs), "unit": UNIT_S},
-    ], f"the ceiling must be announced exactly once, at {UNIT_S}, the poll it is spent. {context}"
-    assert f"force-restarting {UNIT_S}: sweep-wide drain verify-wait ceiling spent" in out, context
+        {"ceiling": str(ceiling_secs), "elapsed": str(ceiling_secs), "unit": UNIT_R},
+        {"ceiling": str(ceiling_secs), "elapsed": str(ceiling_secs), "unit": UNIT_SELF},
+    ], f"each unit that finds the ceiling spent announces it for itself. {context}"
+    assert f"force-restarting {UNIT_R}: sweep-wide drain verify-wait ceiling spent" in out, context
     assert f"force-restarting {UNIT_SELF}: sweep-wide drain verify-wait ceiling spent" in out, context
-    assert f"resuming restart of {UNIT_R}: drained" in out, context
     assert "drain verify-wait cap of" not in out, (
         f"no unit may reach its own per-unit cap. {context}"
     )
     assert f"awaiting in-flight merge verify on {UNIT_SELF}" not in out, context
-    held_at_each_restart = [
-        (unit, sorted(held)) for unit, held in _drain_observations(_load_state(state_path))
-    ]
-    assert held_at_each_restart == [
-        (unit, [f"{unit}.drain.json"]) for unit in (UNIT_R, UNIT_S, UNIT_SELF)
-    ], f"every unit, after the ceiling too, must hold its own request at its restart. {context}"
+    assert _held_own_request_at_each_restart(_load_state(state_path)), (
+        f"every unit, after the ceiling too, must hold its own request at its restart. {context}"
+    )
 
 
 def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
@@ -3790,8 +3953,8 @@ def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
         tmp_path,
         {
             UNIT_R: {"merge_idle": False, "drain": None, "verifies_in_flight": []},
-            UNIT_S: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
-            UNIT_SELF: _hb_drain([]),
+            UNIT_S: _hb_drain([]),
+            UNIT_SELF: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
         },
     )
     _put_sweep_on_virtual_clock(bin_dir, tmp_path, env)
@@ -3810,46 +3973,43 @@ def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     context = f"ledger={polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
     out = result.stdout
-    assert polls == (
-        [("busy", UNIT_R)] * (busy_grace_secs + 1) + [("verifying", UNIT_S), ("idle", UNIT_SELF)]
-    ), (
+    assert sorted(polls[:-1]) == sorted(
+        [("busy", UNIT_R)] * (busy_grace_secs + 1) + [("idle", UNIT_S)]
+    ) and polls[-1] == ("verifying", UNIT_SELF), (
         f"{UNIT_R} must be polled once per second of its {busy_grace_secs}s busy grace and "
         f"once more when it is spent: the {ceiling_secs}s ceiling expires inside that grace "
-        f"without cutting it short. {context}"
+        f"without cutting it short. {UNIT_S} clears at its one poll, and {UNIT_SELF} is "
+        f"polled once, last. {context}"
     )
     assert f"force-restarting {UNIT_R}: mid-merge grace of {busy_grace_secs}s exceeded" in out, context
     assert _ceiling_trips(out) == [
-        {"ceiling": str(ceiling_secs), "elapsed": str(busy_grace_secs), "unit": UNIT_S},
+        {"ceiling": str(ceiling_secs), "elapsed": str(busy_grace_secs), "unit": UNIT_SELF},
     ], (
-        f"the ceiling must be announced once, on {UNIT_S}'s entry, when {UNIT_R}'s "
+        f"the ceiling must be announced once, on {UNIT_SELF}'s entry, when {UNIT_R}'s "
         f"{busy_grace_secs}s busy grace has run out. {context}"
     )
     trip_at = out.index("sweep-wide drain verify-wait ceiling of")
     assert out.index(f"Restarting {UNIT_R}") < trip_at < out.index(
-        f"requested a merge-admission drain on {UNIT_S}"
+        f"requested a merge-admission drain on {UNIT_SELF}"
     ), context
-    assert f"force-restarting {UNIT_S}: sweep-wide drain verify-wait ceiling spent" in out, context
-    assert f"awaiting in-flight merge verify on {UNIT_S}" not in out, context
+    assert f"force-restarting {UNIT_SELF}: sweep-wide drain verify-wait ceiling spent" in out, context
+    assert f"awaiting in-flight merge verify on {UNIT_SELF}" not in out, context
     state = _load_state(state_path)
-    held_at_each_restart = [
-        (unit, sorted(held)) for unit, held in _drain_observations(state)
-    ]
-    assert held_at_each_restart == [
-        (unit, [f"{unit}.drain.json"]) for unit in (UNIT_R, UNIT_S, UNIT_SELF)
-    ], context
+    assert _held_own_request_at_each_restart(state), context
     return sweep_secs, len(state["calls"]) + len(polls)
 
 
 def test_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path):
     """The ceiling can expire while no verify is awaited: here during UNIT_R's
     busy defer (an unacknowledged request, whose busy grace the ceiling
-    does not cut). UNIT_S then announces it on entry, still gets its request,
-    and is force-restarted at its first acknowledged poll.
+    does not cut). UNIT_SELF, gated only after every other unit, then
+    announces it on entry, still gets its request, and is force-restarted at
+    its first acknowledged poll.
 
     Runs on the script's virtual clock (shared.testing_script_virtual_clock): the gate's
     deadlines advance only through its own poll sleeps, so each poll is exactly
     one second of the busy grace and of the ceiling. drain_check.py's wall-clock
-    inputs, heartbeat freshness and UNIT_S's verify deadline, are put an hour out."""
+    inputs, heartbeat freshness and UNIT_SELF's verify deadline, are put an hour out."""
     _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(tmp_path)
 
 
