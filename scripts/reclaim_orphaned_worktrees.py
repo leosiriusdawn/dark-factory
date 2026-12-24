@@ -40,7 +40,9 @@ onto its branch FIRST (a ``git status`` error is treated fail-safe as
 dirty->skip, mirroring ``GitOps._worktree_dirty``); (3) verify
 ``git rev-parse --verify refs/heads/<branch>`` resolves (content now provably
 safe on a ref INDEPENDENT of the worktree); (4) ``git worktree remove --force``;
-(5) ``git worktree prune`` after all removals. NEVER deletes branches; only ever
+(5) ``git worktree prune`` after all removals, skipped when a registration git
+marks ``prunable`` lies outside the parking root (the prune is repo-wide, so it
+would drop registrations this sweep does not own). NEVER deletes branches; only ever
 removes paths ``git worktree list`` reports as REGISTERED and under the parking
 root (a band guard mirroring ``GitOps._refuse_foreign_band``). Non-registered
 "skeleton" dirs are OUT of scope (too data-loss-risky to automate) — skipped +
@@ -233,10 +235,10 @@ def _run_git(args: list[str], cwd: Path) -> tuple[int, str, str]:
     ``TimeoutExpired`` is a ``SubprocessError``, NOT an ``OSError``, so it must
     be caught explicitly) is mapped to a non-zero ``(1, '', <message>)`` rather
     than propagated. That keeps EVERY git chokepoint fail-safe — including the
-    unguarded ``git worktree list`` in :func:`list_parked_worktrees` and the
-    ``git worktree prune`` in :func:`main` — so the never-raise / always-exit-0
-    posture holds even under routine git contention, without each caller needing
-    its own ``try/except``.
+    unguarded ``git worktree list`` in :func:`worktree_registrations` and the
+    ``git worktree prune`` in :func:`_prune_when_confined` — so the never-raise /
+    always-exit-0 posture holds even under routine git contention, without each
+    caller needing its own ``try/except``.
 
     It is also where AMBIENT GIT REDIRECTION is removed
     (:func:`scrubbed_git_env`). Every call in this module targets its
@@ -304,14 +306,87 @@ def _is_under(path: Path, root: Path) -> bool:
         return False
 
 
-def list_parked_worktrees(repo: Path, parking_root: Path) -> list[ParkedWorktree]:
-    """Scan ``git worktree list --porcelain`` for parkings under *parking_root*.
+def _resolved_or_given(path: Path) -> Path:
+    """*path* resolved, or *path* itself when resolving raises ``OSError``."""
+    try:
+        return path.resolve()
+    except OSError:
+        return path
 
-    Parses each porcelain record's ``worktree <path>`` and ``branch
-    refs/heads/<name>`` (``detached`` / ``bare`` records leave ``branch=None``),
-    keeps only those whose RESOLVED path is under *parking_root* (the band guard
-    — nothing outside the quarantine base is ever considered), and derives each
-    parking's ``parked_at`` from its dir basename via
+
+@dataclass(frozen=True)
+class WorktreeRegistration:
+    """One record of ``git worktree list --porcelain``.
+
+    ``path`` is resolved; ``branch`` is the checked-out local branch (``None``
+    when detached or bare); ``prunable`` is git's own verdict that
+    ``git worktree prune`` would drop this registration.
+    """
+
+    path: Path
+    branch: str | None
+    prunable: bool
+
+
+def _parse_registration(block: str) -> WorktreeRegistration | None:
+    path: Path | None = None
+    branch: str | None = None
+    prunable = False
+    for line in block.splitlines():
+        if line.startswith('worktree '):
+            path = Path(line[len('worktree ') :]).resolve()
+        elif line.startswith('branch '):
+            ref = line[len('branch ') :].strip()
+            head = 'refs/heads/'
+            branch = ref[len(head) :] if ref.startswith(head) else ref
+        elif line == 'prunable' or line.startswith('prunable '):
+            prunable = True
+    if path is None:
+        return None
+    return WorktreeRegistration(path=path, branch=branch, prunable=prunable)
+
+
+def worktree_registrations(
+    repo: Path, *, failure_consequence: str
+) -> list[WorktreeRegistration] | None:
+    """Every registration ``git worktree list --porcelain`` reports for *repo*.
+
+    Returns ``None`` when the listing fails, after one LOUD WARNING that ends
+    with the caller's *failure_consequence* (what it does instead). Never raises.
+    """
+    rc, out, err = _run_git(['worktree', 'list', '--porcelain'], cwd=Path(repo))
+    if rc != 0:
+        logger.warning(
+            '%s `git worktree list` failed in %s (rc=%s): %s — %s',
+            _LOG_PREFIX,
+            repo,
+            rc,
+            err.strip(),
+            failure_consequence,
+        )
+        return None
+    parsed = (_parse_registration(block) for block in out.split('\n\n'))
+    return [registration for registration in parsed if registration is not None]
+
+
+def foreign_prunable_paths(
+    registrations: list[WorktreeRegistration], parking_root: Path
+) -> list[Path]:
+    """Paths of the *prunable* registrations NOT under *parking_root* (pure)."""
+    root_resolved = _resolved_or_given(Path(parking_root))
+    return [
+        registration.path
+        for registration in registrations
+        if registration.prunable and not _is_under(registration.path, root_resolved)
+    ]
+
+
+def list_parked_worktrees(repo: Path, parking_root: Path) -> list[ParkedWorktree]:
+    """Scan :func:`worktree_registrations` for parkings under *parking_root*.
+
+    Keeps only registrations whose RESOLVED path is under *parking_root* (the
+    band guard — nothing outside the quarantine base is ever considered), and
+    derives each parking's ``parked_at`` from its dir basename via
     :func:`parse_parking_dir_name`.
 
     A parking whose basename lacks a valid trailing stamp is SKIPPED with a LOUD
@@ -319,38 +394,17 @@ def list_parked_worktrees(repo: Path, parking_root: Path) -> list[ParkedWorktree
     ``git worktree list`` (or absent parking root — no worktrees under it) yields
     ``[]`` LOUDLY rather than raising.
     """
-    repo = Path(repo)
-    parking_root = Path(parking_root)
-
-    rc, out, err = _run_git(['worktree', 'list', '--porcelain'], cwd=repo)
-    if rc != 0:
-        logger.warning(
-            '%s `git worktree list` failed in %s (rc=%s): %s — treating as no '
-            'parkings',
-            _LOG_PREFIX,
-            repo,
-            rc,
-            err.strip(),
-        )
+    registrations = worktree_registrations(
+        Path(repo), failure_consequence='treating as no parkings'
+    )
+    if registrations is None:
         return []
 
-    try:
-        root_resolved = parking_root.resolve()
-    except OSError:
-        root_resolved = parking_root
-
+    root_resolved = _resolved_or_given(Path(parking_root))
     records: list[ParkedWorktree] = []
-    for block in out.split('\n\n'):
-        path: Path | None = None
-        branch: str | None = None
-        for line in block.splitlines():
-            if line.startswith('worktree '):
-                path = Path(line[len('worktree ') :]).resolve()
-            elif line.startswith('branch '):
-                ref = line[len('branch ') :].strip()
-                head = 'refs/heads/'
-                branch = ref[len(head) :] if ref.startswith(head) else ref
-        if path is None or not _is_under(path, root_resolved):
+    for registration in registrations:
+        path = registration.path
+        if not _is_under(path, root_resolved):
             continue
         parked_at = parse_parking_dir_name(path.name)
         if parked_at is None:
@@ -361,8 +415,51 @@ def list_parked_worktrees(repo: Path, parking_root: Path) -> list[ParkedWorktree
                 path,
             )
             continue
-        records.append(ParkedWorktree(path=path, branch=branch, parked_at=parked_at))
+        records.append(
+            ParkedWorktree(path=path, branch=registration.branch, parked_at=parked_at)
+        )
     return records
+
+
+def _prune_when_confined(repo: Path, parking_root: Path) -> bool:
+    """Run ``git worktree prune`` in *repo* only if it can drop nothing foreign.
+
+    The prune is repo-wide, so it runs only when every registration git marks
+    ``prunable`` lies under *parking_root*. A foreign one, or a failed listing,
+    skips it with one LOUD WARNING. Returns whether the prune ran and exited 0.
+    The caller owns the target-verify gate. Never raises.
+    """
+    registrations = worktree_registrations(
+        repo,
+        failure_consequence='cannot list registrations; skipping the prune, fail-closed',
+    )
+    if registrations is None:
+        return False
+
+    foreign = foreign_prunable_paths(registrations, parking_root)
+    if foreign:
+        logger.warning(
+            '%s skipping the final `git worktree prune` in %s — prunable '
+            'registration(s) outside %s: %s; a repo-wide prune would drop '
+            'registrations this sweep does not own',
+            _LOG_PREFIX,
+            repo,
+            parking_root,
+            ', '.join(str(path) for path in foreign),
+        )
+        return False
+
+    rc, _out, err = _run_git(['worktree', 'prune'], cwd=repo)
+    if rc != 0:
+        logger.warning(
+            '%s `git worktree prune` failed in %s (rc=%s): %s',
+            _LOG_PREFIX,
+            repo,
+            rc,
+            err.strip(),
+        )
+        return False
+    return True
 
 
 def is_worktree_dirty(path: Path) -> bool:
@@ -710,6 +807,7 @@ def build_report(
     scanned: list[ParkedWorktree],
     decision: ReclaimDecision,
     outcome: ReclaimOutcome,
+    pruned: bool,
 ) -> dict:
     """Assemble the machine-readable JSON report (pure — no I/O).
 
@@ -733,6 +831,9 @@ def build_report(
     target", and the always-0 exit code carries no signal at all. A refused
     sweep is a MISSED nightly the next run retries — never a wedged timer, and
     never a sweep of a repository the caller did not name.
+
+    ``pruned`` says whether the final ``git worktree prune`` ran and succeeded:
+    false under ``--check``, a refusal, or :func:`_prune_when_confined`'s skip.
     """
     return {
         'root': str(root),
@@ -750,6 +851,7 @@ def build_report(
         'failed': len(outcome.failed),
         'failed_paths': [str(p) for p in outcome.failed],
         'refused_target': outcome.refused,
+        'pruned': pruned,
     }
 
 
@@ -761,10 +863,11 @@ def main(argv: list[str] | None = None) -> int:
     process always exits 0 so a nightly timer does not alarm on a routine
     per-worktree hiccup. ``--check`` never removes/commits. A ``git worktree
     prune`` runs after real (non-check) removals to clear any stale admin
-    entries — gated on ``repo`` being the VERIFIED root of the repository git
-    resolves for it, reusing the verdict :func:`reclaim_worktrees` already
-    recorded on ``outcome.refused`` so the report and the prune can never
-    disagree about one decision.
+    entries, through :func:`_prune_when_confined` so it never drops a
+    registration outside the parking root — gated on ``repo`` being the
+    VERIFIED root of the repository git resolves for it, reusing the verdict
+    :func:`reclaim_worktrees` already recorded on ``outcome.refused`` so the
+    report and the prune can never disagree about one decision.
 
     When that verify fails, nothing is swept, committed or pruned and the report
     carries ``refused_target: true`` — the machine-readable channel a
@@ -797,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
     reclaim_records = [record for record, _reason in decision.reclaim]
     outcome = reclaim_worktrees(repo, reclaim_records, dry_run=args.check)
 
+    pruned = False
     if not args.check:
         # Conditioned on BOTH not-a-dry-run and a VERIFIED target: prune is the
         # third destructive phase, so a `--repo` that git resolves to some other
@@ -817,8 +921,9 @@ def main(argv: list[str] | None = None) -> int:
         # The OTHER two gates remain INDEPENDENT in-function probes
         # (:func:`reclaim_worktrees`, :func:`park_commit`): both are callable
         # directly — the tests already call them that way — so each must carry
-        # its own guard rather than trust a caller. The prune is inline here and
-        # has no other caller, so there is no third caller to protect.
+        # its own guard rather than trust a caller. The prune's only caller is
+        # this one (:func:`_prune_when_confined` is private), so there is no
+        # third caller to protect.
         if outcome.refused:
             logger.warning(
                 '%s REFUSING the final `git worktree prune` — repo %s is not '
@@ -827,15 +932,7 @@ def main(argv: list[str] | None = None) -> int:
                 repo,
             )
         else:
-            rc, _out, err = _run_git(['worktree', 'prune'], cwd=repo)
-            if rc != 0:
-                logger.warning(
-                    '%s `git worktree prune` failed in %s (rc=%s): %s',
-                    _LOG_PREFIX,
-                    repo,
-                    rc,
-                    err.strip(),
-                )
+            pruned = _prune_when_confined(repo, parking_root)
 
     report = build_report(
         root=parking_root,
@@ -845,6 +942,7 @@ def main(argv: list[str] | None = None) -> int:
         scanned=scanned,
         decision=decision,
         outcome=outcome,
+        pruned=pruned,
     )
     print(json.dumps(report))
 
