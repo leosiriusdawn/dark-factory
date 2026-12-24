@@ -6727,11 +6727,7 @@ class SpeculativeMergeWorker:
                 quarantine_divergent=self._host_quarantine.quarantine_divergent,
                 halt_hook=lambda reason: self.operator_halt(reason),
                 dry_run_handles=lambda: self._dry_run_handles,
-                main_health_probe=lambda: MainHealthProbeHandles(
-                    background_tasks=self._background_tasks,
-                    auto_heal=self._auto_heal_main_health_deferred,
-                    probe_turns=self._main_probe_turns,
-                ),
+                main_health_probe=self._main_health_probe_handles,
                 known_red=lambda: self._known_red,
             ),
             custody=DispatchCustody(
@@ -14113,14 +14109,18 @@ class SpeculativeMergeWorker:
         self._lineage_shadow.on_verdict(verdict)
         return self._scan_queue.note_verdict(verdict)
 
+    def _main_health_probe_handles(self) -> MainHealthProbeHandles:
+        """What a deferred main-health probe needs from the worker, read as it stands now."""
+        return MainHealthProbeHandles(
+            background_tasks=self._background_tasks,
+            auto_heal=self._auto_heal_main_health_deferred,
+            probe_turns=self._main_probe_turns,
+        )
+
     def _spawn_scan_probe(self, probe: ScanProbe) -> None:
         """The deferred main-health probe for a scanned batch's owner whose root failed."""
         spawn_main_health_probe(
-            MainHealthProbeHandles(
-                background_tasks=self._background_tasks,
-                auto_heal=self._auto_heal_main_health_deferred,
-                probe_turns=self._main_probe_turns,
-            ),
+            self._main_health_probe_handles(),
             self._git_ops, probe.owner, probe.result,
             escalation_queue=self._escalation_queue, event_store=self._event_store,
             origin_is_local=probe.origin_is_local,
