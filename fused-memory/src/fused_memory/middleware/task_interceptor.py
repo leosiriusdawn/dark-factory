@@ -126,7 +126,6 @@ from fused_memory.middleware.cancel_children_gate import (
     parse_cancel_request,
     stamped_dispositions,
 )
-from fused_memory.middleware.candidate_key import normalize_title
 from fused_memory.middleware.combine_defects import combine_defect_events
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
@@ -301,6 +300,7 @@ from fused_memory.reconciliation.consolidation_gate import (
 from fused_memory.reconciliation.stale_gate_citation_guard import (
     stale_gate_citation_error,
 )
+from fused_memory.utils.candidate_key import normalize_title
 from fused_memory.utils.data_dir import dark_factory_data_dir
 
 if TYPE_CHECKING:
@@ -315,7 +315,6 @@ if TYPE_CHECKING:
     from fused_memory.recon_state.backlog_policy import BacklogPolicy
     from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
     from fused_memory.recon_state.event_queue import EventQueue
-    from fused_memory.reconciliation.targeted import TargetedReconciler
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
@@ -332,6 +331,21 @@ _T = TypeVar('_T')
 # dict). The gate decision itself is
 # ``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``.
 _GATE_MARKER_KEYS = ('execution_class', 'operational_mode', 'task_kind', 'always_escalates')
+
+class TaskTransitionReconciler(Protocol):
+    """What the interceptor calls on a trigger transition; implemented by reconciliation/targeted.py::TargetedReconciler."""
+
+    async def reconcile_task(
+        self,
+        *,
+        task_id: str,
+        transition: str,
+        project_id: str,
+        task_before: dict,
+        project_root: str,
+        cancel_cause: CancelDispositionEntryVariant | None = None,
+    ) -> dict: ...
+
 
 class JournalledRefusal(Protocol):
     """A gate refusal the interceptor journals as a failed status write and returns as its wire dict."""
@@ -803,7 +817,7 @@ class TaskInterceptor:
     def __init__(
         self,
         taskmaster: TaskStore | None,
-        targeted_reconciler: 'TargetedReconciler | None',
+        targeted_reconciler: TaskTransitionReconciler | None,
         event_buffer: EventBuffer,
         config: 'FusedMemoryConfig | None' = None,
         escalator: 'CuratorEscalator | None' = None,

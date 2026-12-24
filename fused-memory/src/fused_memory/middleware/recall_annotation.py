@@ -22,6 +22,7 @@ from fused_memory.models.memory import MemoryResult
 from fused_memory.utils.canonical_labels import Referent, parse_node_name, scan_content
 from fused_memory.utils.clip_disclosure import fit_at_word
 from fused_memory.utils.referent_resolution import Relation
+from fused_memory.utils.relation_reading import Reading
 from fused_memory.utils.validation import canonicalize_project_id
 
 __all__ = [
@@ -30,7 +31,6 @@ __all__ = [
     'Binding',
     'BoundTask',
     'FactsUnavailable',
-    'Reading',
     'ResultLink',
     'TaskBindings',
     'bind_tasks',
@@ -45,17 +45,6 @@ MAX_RESULTS_SCANNED = 100
 class Binding(StrEnum):
     STRUCTURAL = 'structural'
     MENTIONED = 'mentioned'
-
-
-class Reading(StrEnum):
-    """What a declared relation means now, given the task's live status."""
-
-    BLOCKER_CLEARED = 'blocker cleared'
-    BLOCKER_WITHDRAWN = 'blocker withdrawn'
-    BLOCKER_OPEN = 'blocker open'
-    FIX_LANDED = 'fix landed'
-    FIX_ABANDONED = 'fix abandoned'
-    FIX_NOT_LANDED = 'fix not landed'
 
 
 #: Relation -> (reading when done, when cancelled, at any other status).

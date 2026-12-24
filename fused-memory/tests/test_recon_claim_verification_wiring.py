@@ -178,8 +178,8 @@ class TestMaybeFlagUnverifiedClaims:
             CandidateTask,
             CuratorDecision,
         )
-        from fused_memory.middleware.recon_claim_verification_guard import AttributedClaim
         from fused_memory.middleware.task_curator import TaskCurator
+        from fused_memory.recon_state.recon_claim_verification_guard import AttributedClaim
 
         config = _make_config(recon_claim_verification_enabled=True)
         curator = TaskCurator(config=config, taskmaster=None, cwd=tmp_path)

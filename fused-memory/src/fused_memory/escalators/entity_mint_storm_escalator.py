@@ -20,7 +20,7 @@ That is the silent-degradation shape the no-silent-fail-soft invariant rules
 out, so the burst has to reach a human by itself.
 
 WHY A NEW MODULE RATHER THAN A REUSE OF
-:class:`fused_memory.middleware.mem0_update_storm_escalator.Mem0UpdateStormEscalator`.
+:class:`fused_memory.escalators.mem0_update_storm_escalator.Mem0UpdateStormEscalator`.
 That class hardcodes ``_CATEGORY = 'mem0_in_place_update_storm'`` and a detail
 body written entirely about in-place content amendment — the record id that
 does not churn, the ``operation='update_memory'`` journal rows to diff, the
@@ -33,8 +33,8 @@ the shape — the module docstring conventions, the defensive import, the
 unbounded-window dedupe fold — not the copy.
 
 WHY THE MODULE-FUNCTION SHAPE, matching
-:mod:`fused_memory.middleware.referent_repair_storm_escalator` and
-:mod:`fused_memory.middleware.candidate_key_escalation` rather than the older
+:mod:`fused_memory.escalators.referent_repair_storm_escalator` and
+:mod:`fused_memory.escalators.candidate_key_escalation` rather than the older
 class shape. This holds no state: ``project_root`` arrives as an explicit
 argument, resolved by the CALLER from ``MemoryService._known_projects``, so
 there is no queue cache to own and no ``set_known_projects`` lifecycle to keep

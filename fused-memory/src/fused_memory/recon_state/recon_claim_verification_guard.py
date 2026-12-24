@@ -30,7 +30,7 @@ live-state re-check performed fresh on every call.
 
 Usage::
 
-    from fused_memory.middleware.recon_claim_verification_guard import (
+    from fused_memory.recon_state.recon_claim_verification_guard import (
         make_source_and_history_probe,
         unverified_claims_in_text,
     )

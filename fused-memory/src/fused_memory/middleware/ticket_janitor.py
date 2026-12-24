@@ -47,7 +47,7 @@ Routing parallels :mod:`curator_escalator`:
   ``escalated_at`` stamped — accepted loss-of-signal in exchange for no spam.
 
 The curation backlog is the exception: it files through
-:func:`~fused_memory.middleware._folded_escalation.file_folded_escalation`,
+:func:`~fused_memory.escalators.folded_escalation.file_folded_escalation`,
 whose fold into the pending record under its anchor survives restarts, and it
 does not wait for a live orchestrator. After the record is resolved, the
 cooldown spaces a refile.
@@ -83,7 +83,7 @@ from typing import TYPE_CHECKING, Final, assert_never
 
 from shared.project_layout import escalation_queue_dir
 
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.middleware.curation_deferral import (
     BacklogKind,
     DeferReason,

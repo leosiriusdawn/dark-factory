@@ -241,7 +241,7 @@ consolidation failing mid-run on its own success count. Metadata-only calls
 (the retain-and-tag stamps) do not count toward it.
 
 So: when a `content_amend_storm` escalation appears mid-sitting
-(`fused-memory/src/fused_memory/middleware/mem0_update_storm_escalator.py`),
+(`fused-memory/src/fused_memory/escalators/mem0_update_storm_escalator.py`),
 acknowledge it in your closing report and resolve it as expected-by-design —
 do not halt the sitting, and do not misread it as evidence of a runaway.
 

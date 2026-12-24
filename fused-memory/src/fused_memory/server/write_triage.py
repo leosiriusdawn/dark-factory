@@ -60,13 +60,13 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from shared.storm_counter import StormCounter
 
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.memory_metadata import (
     PARENT_ID_KEY,
     child_parent_id,
     is_orchestrator_completion_record,
     normalize_supersedes,
 )
-from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.models.enums import MEM0_PRIMARY
 from fused_memory.models.memory import AddMemoryResponse, Mem0WriteState
 from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
@@ -1470,7 +1470,7 @@ def _record_fail_open(
 # resulting ids form one greppable ``esc-write-triage-fail-open-N`` series and
 # the dedup check has something to key on. It must be shared with nobody: a
 # filer deduping against an anchor somebody else keeps open never files again
-# — see the ``middleware/_folded_escalation`` module docstring.
+# — see the ``escalators/folded_escalation`` module docstring.
 _ANCHOR_TASK_ID: str = 'write-triage-fail-open'
 _AGENT_ROLE: str = 'fused-memory/write-triage'
 _CATEGORY: str = 'write_triage_fail_open_storm'
