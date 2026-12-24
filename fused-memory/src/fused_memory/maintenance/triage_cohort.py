@@ -9,7 +9,8 @@ durable add that the caller did not steer (PRD §1). Membership follows from
 its fields:
 
 * L, the writes with a baseline child link: ``parent_id`` is set. For a
-  treated separation it is the parent the baseline would have linked. A link
+  treated separation it is the parent the baseline would have linked
+  (``maintenance/triage_audit.py::withheld_link``). A link
   to a parent other than the one the write's pair froze (an unhashed link)
   stays in L with a MISSING sweep rating, so it never enters M.
 * M, the decisive links: L with a WRONG or USEFUL earliest exact sweep rating.
@@ -42,6 +43,7 @@ from fused_memory.maintenance.triage_audit import (
     OpAudit,
     OpFlag,
     baseline_link,
+    withheld_link,
 )
 from fused_memory.maintenance.triage_readers import Clutter, Question, ReaderId
 from fused_memory.maintenance.triage_sweep_evidence import SweepRating
@@ -758,9 +760,10 @@ def cohort_ops(
     MISSING, and so is an unhashed link. A verdict is pending only on a hashed
     link whose candidate work is still pending, so an unhashed link is never
     owed one; a link whose work ended without a verdict is priced
-    baseline-only, the candidate never having run. A treated separation's
-    delivery is derived from its receipt (:func:`_delivered`); the duplicate
-    checks are left unknown for the caller to supply.
+    baseline-only, the candidate never having run. A treated separation takes
+    its parent from its withheld link, with no sweep rating, and its delivery
+    is derived from its receipt (:func:`_delivered`); the duplicate checks are
+    left unknown for the caller to supply.
 
     *prior* maps an op id to the op this function returned at the caller's
     previous evaluation, which the caller persisted unchanged; the caller never
@@ -805,8 +808,11 @@ def cohort_ops(
         elif record.linked_parent_id is not None:
             # An unhashed link: in L, never in M; the pair was dropped, so the candidate was not due.
             parent_id, sweep = record.linked_parent_id, SweepRating.MISSING
+        elif (withheld := withheld_link(trial)) is not None:
+            # A treated separation: PRD §5 imputes no sweep label for an absent link.
+            parent_id, sweep = withheld.parent_id, None
         else:
-            parent_id, sweep = (record.parent_id if separated else None), None
+            parent_id, sweep = None, None
         audit = audits.get(record.key)
         readers = reader_answers(audit) if audit is not None else {}
         flags = audit.flags if audit is not None else frozenset()
