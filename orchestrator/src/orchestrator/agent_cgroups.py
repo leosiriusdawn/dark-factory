@@ -6,15 +6,36 @@ is docs/cgroup-slice-topology.md §Agent cgroups.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
+import re
+import secrets
+import threading
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
-from shared.cgroup_slice import DAEMON_SUBGROUP, project_slice_name
+from shared.cgroup_placement import (
+    AttemptResources,
+    CgroupCapture,
+    CgroupPlacement,
+    SpawnPlacement,
+    read_attempt_resources,
+)
+from shared.cgroup_slice import AGENT_CHILD_PREFIX, DAEMON_SUBGROUP, project_slice_name
+from shared.cgroup_stats import parse_keyed_counters
+
+if TYPE_CHECKING:
+    from orchestrator.config import OrchestratorConfig
+
+logger = logging.getLogger(__name__)
 
 CGROUP_FS = Path('/sys/fs/cgroup')
 
 _CONTROLLERS = 'cgroup.controllers'
+_EVENTS = 'cgroup.events'
 _SUBTREE_CONTROL = 'cgroup.subtree_control'
 _SERVICE_PREFIX = 'orchestrator-'
 _SERVICE_SUFFIX = '.service'
@@ -98,3 +119,199 @@ def _enable_memory(subtree_control: Path) -> None:
         raise _Refused(
             f'writing {_ENABLE_MEMORY} to {subtree_control} failed: {type(exc).__name__}: {exc}'
         ) from exc
+
+
+class AgentCgroupUnavailable(Exception):
+    """An attempt could not be given its own cgroup; the shared runner records it as unavailable."""
+
+
+_NAME_PART_LIMIT = 64
+_OUTSIDE_NAME_ALPHABET = re.compile('[^a-z0-9]+')
+
+
+def _name_part(raw: str) -> str:
+    return _OUTSIDE_NAME_ALPHABET.sub('-', raw.lower()).strip('-')[:_NAME_PART_LIMIT].rstrip('-')
+
+
+def agent_child_name(task_id: str, role: str, attempt: int, short_id: str) -> str:
+    """``agent-<task>-<role>-<attempt>-<id>``, each part in [a-z0-9-], an empty part left out."""
+    parts = (_name_part(str(part)) for part in (task_id, role, attempt, short_id))
+    return AGENT_CHILD_PREFIX + '-'.join(part for part in parts if part)
+
+
+@dataclass(frozen=True)
+class SweepOutcome:
+    removed: int
+    lingering: int
+    failed: int
+
+
+class _LiveChildren:
+    """Children between their creation and the end of their reading: the sweep never touches them."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._paths: set[Path] = set()
+
+    def admit(self, child: Path) -> None:
+        with self._lock:
+            self._paths.add(child)
+
+    def release(self, child: Path) -> None:
+        with self._lock:
+            self._paths.discard(child)
+
+    def not_live(self, children: Iterable[Path]) -> list[Path]:
+        with self._lock:
+            return [child for child in children if child not in self._paths]
+
+
+def _kernel_reports_empty(child: Path) -> bool:
+    """True only when the child's ``cgroup.events`` reads ``populated 0``; unreadable is not empty."""
+    try:
+        events = parse_keyed_counters((child / _EVENTS).read_text())
+    except (OSError, ValueError):
+        return False
+    return events.get('populated') == 0
+
+
+def _removed(remove_child: Callable[[Path], None], child: Path) -> bool:
+    try:
+        remove_child(child)
+    except OSError as exc:
+        logger.warning('agent cgroups: could not remove %s, left for the sweep: %s', child, exc)
+        return False
+    return True
+
+
+class AgentChildPlacement:
+    """One invoke call's placement: each spawn gets its own ``agent-*`` child of the service."""
+
+    def __init__(
+        self,
+        service_dir: Path,
+        live: _LiveChildren,
+        remove_child: Callable[[Path], None],
+        *,
+        task_id: str,
+        role: str,
+    ) -> None:
+        self._service_dir = service_dir
+        self._live = live
+        self._remove_child = remove_child
+        self._task_id = task_id
+        self._role = role
+        self._attempt = 0
+
+    def before_spawn(self) -> SpawnPlacement:
+        self._attempt += 1
+        name = agent_child_name(self._task_id, self._role, self._attempt, secrets.token_hex(4))
+        child = self._service_dir / name
+        self._live.admit(child)
+        try:
+            child.mkdir()
+        except OSError as exc:
+            self._live.release(child)
+            raise AgentCgroupUnavailable(
+                f'cannot make agent cgroup {child}: {type(exc).__name__}: {exc}'
+            ) from exc
+        return SpawnPlacement(cgroup_dir=child)
+
+    def after_attempt(self, placed: SpawnPlacement) -> AttemptResources:
+        child = placed.cgroup_dir
+        try:
+            empty = _kernel_reports_empty(child)
+            capture = CgroupCapture.EXIT if empty else CgroupCapture.LINGERING
+            reading = read_attempt_resources(child, capture=capture)
+            if empty:
+                _removed(self._remove_child, child)
+            return reading
+        finally:
+            self._live.release(child)
+
+
+class _RefusedPlacement:
+    """The placement of a service whose split was refused: every spawn reports the refusal."""
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    def before_spawn(self) -> SpawnPlacement:
+        raise AgentCgroupUnavailable(f'agent cgroup split refused at startup: {self._reason}')
+
+    def after_attempt(self, placed: SpawnPlacement) -> AttemptResources:
+        raise AgentCgroupUnavailable(f'a refused split placed no attempt, yet {placed.cgroup_dir} was read')
+
+
+class AgentCgroups:
+    """Splits the daemon's service at startup, places each agent spawn, and sweeps the empty children."""
+
+    def __init__(
+        self,
+        config: OrchestratorConfig,
+        *,
+        cgroup_root: Path = CGROUP_FS,
+        remove_child: Callable[[Path], None] = os.rmdir,
+    ) -> None:
+        self._config = config
+        self._cgroup_root = cgroup_root
+        self._remove_child = remove_child
+        self._split: SplitService | SplitRefusal | None = None
+        self._live = _LiveChildren()
+
+    def prepare(self, project_id: str, own_cgroup_path: str) -> SplitService | SplitRefusal:
+        """Split the service, then sweep it; synchronous, never raises."""
+        split = prepare_service_split(project_id, own_cgroup_path, cgroup_root=self._cgroup_root)
+        self._split = split
+        if isinstance(split, SplitRefusal):
+            logger.warning(
+                'agent cgroups: service not split, agents stay in %s: %s', own_cgroup_path, split.reason
+            )
+            return split
+        logger.info('agent cgroups: enabled +memory for the children of %s', split.service_dir)
+        self.sweep()
+        return split
+
+    def placement_for(self, *, task_id: str, role: str) -> CgroupPlacement | None:
+        """The placement for one invoke call, or None when no placement is attempted."""
+        split = self._split
+        if split is None or not self._placing():
+            return None
+        if isinstance(split, SplitRefusal):
+            return _RefusedPlacement(split.reason)
+        return AgentChildPlacement(
+            split.service_dir, self._live, self._remove_child, task_id=task_id, role=role
+        )
+
+    def _placing(self) -> bool:
+        return self._config.agent_cgroups.enabled and not self._config.cpu_governance.exec_path
+
+    def sweep(self) -> SweepOutcome | None:
+        """Remove every agent child the kernel reports empty and no attempt still holds; never kills."""
+        split = self._split
+        if not isinstance(split, SplitService):
+            return None
+        removed = lingering = failed = 0
+        for child in self._live.not_live(self._agent_children(split.service_dir)):
+            if not _kernel_reports_empty(child):
+                lingering += 1
+            elif _removed(self._remove_child, child):
+                removed += 1
+            else:
+                failed += 1
+        outcome = SweepOutcome(removed=removed, lingering=lingering, failed=failed)
+        if removed or lingering or failed:
+            logger.info('agent cgroups: swept %s: %s', split.service_dir, outcome)
+        return outcome
+
+    async def sweep_pass(self) -> None:
+        await asyncio.to_thread(self.sweep)
+
+    @staticmethod
+    def _agent_children(service_dir: Path) -> list[Path]:
+        try:
+            entries = list(service_dir.iterdir())
+        except OSError as exc:
+            logger.warning('agent cgroups: cannot list %s for the sweep: %s', service_dir, exc)
+            return []
+        return [entry for entry in entries if entry.name.startswith(AGENT_CHILD_PREFIX) and entry.is_dir()]
