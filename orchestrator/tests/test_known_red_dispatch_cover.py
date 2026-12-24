@@ -324,6 +324,17 @@ class TestThePassTail:
 
         assert await on.verify(FakeVerifier(VerifyScript(result=_narrow_pass()))) is None
 
+    async def test_scenario_43_in_mode_log_a_narrow_pass_over_a_red_the_book_owns_is_withheld(
+        self, scenes: SceneFactory,
+    ) -> None:
+        log = await scenes(KnownRedMode.LOG)
+        seed_main_baseline(await log.git_ops.get_main_sha(), frozenset({f'{MODULE}/{T_ID}'}))
+
+        outcome = await log.verify(FakeVerifier(VerifyScript(result=_narrow_pass())))
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert outcome.reason.startswith(TRIVIAL_PASS_MAIN_RED_REASON_PREFIX), outcome.reason
+
     async def test_scenario_43_a_narrow_pass_over_a_red_the_book_does_not_own_is_withheld(self, on: _Scene) -> None:
         unowned = f'{MODULE}/{U_ID}'
         seed_main_baseline(await on.git_ops.get_main_sha(), frozenset({f'{MODULE}/{T_ID}', unowned}))

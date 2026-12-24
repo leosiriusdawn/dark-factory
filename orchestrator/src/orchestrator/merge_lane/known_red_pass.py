@@ -45,9 +45,12 @@ def wire_cover(cover: Cover) -> WireCover:
     return WireCover(root_sha=cover.root_sha, checks=tuple(check.covered for check in cover.checks))
 
 
-def unowned_ids(handles: KnownRedHandles | None, ids: frozenset[str]) -> frozenset[str]:
-    """*ids* less the checks the book holds open: a red with an owner does not withhold a partial pass."""
-    if handles is None:
+def unowned_ids(handles: KnownRedHandles | None, ids: frozenset[str], *, mode: KnownRedMode) -> frozenset[str]:
+    """*ids* less the checks the book holds open: in mode on, a red with an owner does not withhold a partial pass.
+
+    Outside mode on nothing clears at a landing, so an open entry exempts nothing.
+    """
+    if handles is None or mode is not KnownRedMode.ON:
         return ids
     owned = {spelled for entry in handles.book.open() for spelled in spellings(entry.check.covered)}
     return ids - owned

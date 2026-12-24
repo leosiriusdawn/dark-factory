@@ -16,6 +16,7 @@ from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
 from orchestrator.known_red_wire import WireCover
+from orchestrator.merge_known_red_config import KnownRedMode
 from orchestrator.merge_lane.known_red import ArmSource
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles, LogControls
 from orchestrator.merge_lane.known_red_pass import clear_at_landing, unowned_ids, verdict_of
@@ -59,7 +60,15 @@ def _flake_suppressed_pass_still_naming_t() -> VerifyResult:
 async def test_scenario_43_a_junit_spelled_baseline_id_of_an_owned_red_does_not_withhold(tmp_path: Path) -> None:
     _book_scene, handles = await _armed(tmp_path)
 
-    assert unowned_ids(handles, frozenset({T_JUNIT, U_JUNIT})) == {U_JUNIT}
+    assert unowned_ids(handles, frozenset({T_JUNIT, U_JUNIT}), mode=KnownRedMode.ON) == {U_JUNIT}
+
+
+@pytest.mark.asyncio
+async def test_scenario_43_outside_mode_on_an_owned_red_still_withholds(tmp_path: Path) -> None:
+    _book_scene, handles = await _armed(tmp_path)
+
+    for mode in (KnownRedMode.LOG, KnownRedMode.OFF):
+        assert unowned_ids(handles, frozenset({T_JUNIT, U_JUNIT}), mode=mode) == {T_JUNIT, U_JUNIT}
 
 
 @pytest.mark.asyncio

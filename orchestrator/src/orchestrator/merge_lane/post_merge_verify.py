@@ -1134,6 +1134,7 @@ class _PostMergeVerify:
             _pass_main_sha = ''
         _known_red_ids = unowned_ids(
             self.known_red, known_failing_ids_on_main(_pass_main_sha) if _pass_main_sha else frozenset(),
+            mode=self.req.config.merge_known_red.mode,
         )
         if not _known_red_ids:
             return None
