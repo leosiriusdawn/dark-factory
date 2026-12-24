@@ -23,6 +23,13 @@ class CoveredCheck:
     test_id: str
     file: str
 
+    @property
+    def node_ids(self) -> frozenset[str]:
+        """The printed spellings a pytest run reports this check under: module-relative, and repo-relative for a module."""
+        if self.module is None:
+            return frozenset({self.test_id})
+        return frozenset({self.test_id, f'{self.module}/{self.test_id}'})
+
     def to_dict(self) -> dict[str, Any]:
         return {'module': self.module, 'test_id': self.test_id, 'file': self.file}
 
@@ -35,6 +42,12 @@ class CoveredCheck:
 def covered_from_wire(items: Iterable[CoveredCheck | Mapping[str, Any]]) -> tuple[CoveredCheck, ...]:
     """*items* as CoveredChecks; the generic result codec hands them back as plain dicts."""
     return tuple(item if isinstance(item, CoveredCheck) else CoveredCheck.from_dict(item) for item in items)
+
+
+def not_passed_over(node_ids: Iterable[str], passed_over: Iterable[CoveredCheck]) -> list[str]:
+    """*node_ids* in order, without any id that is a printed spelling of a check in *passed_over*."""
+    spelled = frozenset().union(*(check.node_ids for check in passed_over))
+    return [node_id for node_id in node_ids if node_id not in spelled]
 
 
 @dataclass(frozen=True)

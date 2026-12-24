@@ -122,7 +122,7 @@ from orchestrator.isolated_rerun_reach import (
     isolation_scope,
     require_pytest_rerun_call_sites,
 )
-from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire
+from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire, not_passed_over
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -15291,6 +15291,9 @@ async def confirm_isolated_rerun_verdict(
     """THE isolated-rerun discriminator: did *failing_result*'s named failures
     pass when re-run alone (PRD §8.1)?
 
+    The named failures exclude the checks *failing_result* passed over as
+    known reds (``over_known_red``, task 12439).
+
     ONE implementation of "passes in isolation", shared by every gate that
     needs the question answered, so the gates cannot drift into different
     answers (INV-5). Per-site calibration lives in ``_CALL_SITE_POLICY``; the
@@ -15480,7 +15483,9 @@ async def confirm_isolated_rerun_verdict(
                 reason='other_leg_failed',
             )
 
-        node_ids = _extract_failing_test_ids(failing_result.test_output)
+        node_ids = not_passed_over(
+            _extract_failing_test_ids(failing_result.test_output), failing_result.over_known_red,
+        )
         failing_output = _FailingOutput(failing_result.test_output)
         # PRECONDITION, merge_gate only: a leg that reached no test verdict, or
         # a worker death, means the named failures are not the only unmeasured
