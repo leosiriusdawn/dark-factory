@@ -30,7 +30,7 @@ from orchestrator.offline_lane_confirm import (
     Unconfirmable,
     UnconfirmableReason,
 )
-from orchestrator.offline_lane_episode_state import CommandRecord
+from orchestrator.offline_lane_episode_state import CommandRecord, Episode
 from orchestrator.offline_lane_records import Phase, ProbeKind, ProbeResult, RunRecord
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 
@@ -108,8 +108,8 @@ async def rig_of(
     return Rig(scene, present, lane, hook)
 
 
-def with_green(green: str | None = GREEN, **episodes: Any) -> LaneRecords:
-    record = replace(CommandRecord.empty(AUDIT_COMMAND), last_green_head=green, episodes=dict(episodes))
+def with_green(green: str | None = GREEN, episodes: Mapping[str, Episode] | None = None) -> LaneRecords:
+    record = replace(CommandRecord.empty(AUDIT_COMMAND), last_green_head=green, episodes=dict(episodes or {}))
     return LaneRecords({AUDIT_COMMAND: record})
 
 
@@ -217,7 +217,7 @@ async def test_a_node_whose_test_id_names_only_its_file_arms_as_not_collecting(t
 
 
 async def test_last_green_is_the_live_episodes_when_the_lane_record_has_one(tmp_path):
-    lane = with_green(**{NODE: _episode(NODE, last_green_head=EPISODE_GREEN)})
+    lane = with_green(episodes={NODE: _episode(NODE, last_green_head=EPISODE_GREEN)})
     rig = await rig_of(tmp_path, lane=lane)
 
     await rig.call(confirmed(NODE, U_NODE))
@@ -227,7 +227,7 @@ async def test_last_green_is_the_live_episodes_when_the_lane_record_has_one(tmp_
 
 
 async def test_an_ended_episode_leaves_last_green_to_the_lane_record(tmp_path):
-    lane = with_green(**{NODE: _episode(NODE, last_green_head=EPISODE_GREEN, ended_at=T0)})
+    lane = with_green(episodes={NODE: _episode(NODE, last_green_head=EPISODE_GREEN, ended_at=T0)})
     rig = await rig_of(tmp_path, lane=lane)
 
     await rig.call(confirmed(NODE))

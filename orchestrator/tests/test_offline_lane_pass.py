@@ -31,7 +31,7 @@ from shared.project_layout import escalation_queue_dir
 
 from orchestrator.build_canon import PRIMITIVE, LegLauncher
 from orchestrator.config import LaneCommand, OrchestratorConfig
-from orchestrator.merge_known_red_config import MergeKnownRedConfig
+from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
 from orchestrator.merge_lane.known_red import ArmSource
 from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook, audit_book_owners
 from orchestrator.offline_lane_confirm import (
@@ -780,7 +780,7 @@ async def test_scenario_24_the_lane_files_no_second_task_for_a_red_the_book_owns
     repo = SchedRepo.init(tmp_path / 'repo', {'alpha/tests/test_a.py': 'def t1():\n    assert False\n'})
     head = repo.head()
     scene = await make_book(tmp_path, mode='on', search=False)
-    config = OrchestratorConfig(project_root=repo.root, merge_known_red=MergeKnownRedConfig(mode='on', search=False))
+    config = OrchestratorConfig(project_root=repo.root, merge_known_red=MergeKnownRedConfig(mode=KnownRedMode.ON, search=False))
     hooks = lane_pass_outcome_hooks(config, EscalationQueue(tmp_path / 'escalations'), book=scene.book)
     lane = Pass(repo.root)
     client = FakeLedgerClient(lane.log)
