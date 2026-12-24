@@ -23,6 +23,7 @@ import shared.fleet_coordination as fleet_coordination
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
+    FM_DRAIN_MAX_WAIT_SECS,
     FM_ON_MERGE_CLOCK,
     FM_ON_MERGE_MIN_INTERVAL_SECS,
     HEARTBEAT_DIR,
@@ -82,6 +83,9 @@ class TestTable:
 
     def test_fm_on_merge_min_interval_is_four_hours(self) -> None:
         assert FM_ON_MERGE_MIN_INTERVAL_SECS == 14400
+
+    def test_fm_drain_max_wait_is_two_hours(self) -> None:
+        assert FM_DRAIN_MAX_WAIT_SECS == 7200
 
     def test_watch_closure_is_a_read_only_row_per_tier(self) -> None:
         assert isinstance(WATCH_CLOSURE, MappingProxyType)
@@ -162,7 +166,16 @@ _LEASE_AGE_ENV = {
 
 class TestLeaseMaxAge:
     def test_defaults(self) -> None:
-        assert LEASE_MAX_AGE_SECS == {Tier.ORCHESTRATOR_FLEET: 14400, Tier.FUSED_MEMORY: 3600}
+        assert LEASE_MAX_AGE_SECS == {Tier.ORCHESTRATOR_FLEET: 14400, Tier.FUSED_MEMORY: 7800}
+
+    def test_the_fm_lease_outlives_the_longest_drain_restart(self) -> None:
+        escalation_submit_bound = 60
+        fused_memory_stop_timeout = 90
+        health_wait = 30
+        longest_drain_restart = (
+            FM_DRAIN_MAX_WAIT_SECS + escalation_submit_bound + fused_memory_stop_timeout + health_wait
+        )
+        assert LEASE_MAX_AGE_SECS[Tier.FUSED_MEMORY] >= longest_drain_restart
 
     @pytest.mark.parametrize('tier', list(Tier))
     def test_no_override_gives_the_default(self, tier: Tier) -> None:
@@ -277,6 +290,26 @@ class TestCliSubprocess:
         proc = _run_cli(_SHARED_SRC, tmp_path, environ)
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout == f'{resolve(REDEPLOY_LEASE, {REDEPLOY_LEASE.env_var: override})}\n'
+
+
+class TestDrainCli:
+    def test_max_wait_prints_the_drain_bound(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert fleet_coordination.main(['drain', 'max-wait']) == 0
+        assert capsys.readouterr().out == f'{FM_DRAIN_MAX_WAIT_SECS}\n'
+
+    @pytest.mark.parametrize(
+        'argv',
+        [['drain'], ['drain', 'bogus'], ['drain', 'max-wait', '--tier', 'fused-memory']],
+    )
+    def test_usage_errors_exit_2(self, argv: list[str]) -> None:
+        with pytest.raises(SystemExit) as excinfo:
+            fleet_coordination.main(argv)
+        assert excinfo.value.code == 2
+
+    def test_max_wait_through_a_subprocess(self, tmp_path: Path) -> None:
+        proc = _run_cli(_SHARED_SRC, tmp_path, dict(os.environ), ('drain', 'max-wait'))
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout == f'{FM_DRAIN_MAX_WAIT_SECS}\n'
 
 
 def test_cli_from_a_linked_worktree_answers_the_main_checkout(tmp_path: Path) -> None:
@@ -767,7 +800,7 @@ class TestLeaseCli:
         self, env: dict[str, str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
     ) -> None:
         assert fleet_coordination.main(['lease', 'max-age', '--tier', 'fused-memory']) == 0
-        assert capsys.readouterr().out == '3600\n'
+        assert capsys.readouterr().out == f'{LEASE_MAX_AGE_SECS[Tier.FUSED_MEMORY]}\n'
         monkeypatch.setenv('FM_LEASE_MAX_AGE_SECS', '77')
         assert fleet_coordination.main(['lease', 'max-age', '--tier', 'fused-memory']) == 0
         assert capsys.readouterr().out == '77\n'
