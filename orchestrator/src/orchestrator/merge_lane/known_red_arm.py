@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -504,18 +504,35 @@ async def _release(
     first_red = next(
         (entry.first_red_sha for entry in handles.book.open() if entry.check == armed[0]), root,
     )
-    listed = covered_checks_field(check.covered for check in armed)
-    await _emit(ports, EventType.merge_main_red_release, red.task_id, {
-        'request_id': red.request_id,
-        'task_id': red.task_id,
+    await _emit(ports, EventType.merge_main_red_release, red.task_id, main_red_release_data(
+        request_id=red.request_id, task_id=red.task_id, checks=armed, first_red_sha=first_red, root_sha=root,
+        source=ArmSource.ROOT_CONTROL, release_count=count,
+    ))
+    return Release(MainRedRelease(checks=armed, first_red_sha=first_red))
+
+
+def main_red_release_data(
+    *,
+    request_id: str | None,
+    task_id: str | None,
+    checks: Sequence[FileCheck],
+    first_red_sha: str,
+    root_sha: str,
+    source: ArmSource,
+    release_count: int,
+) -> dict[str, Any]:
+    """The ``merge_main_red_release`` row of one release past *checks*, whichever path released it."""
+    listed = covered_checks_field(check.covered for check in checks)
+    return {
+        'request_id': request_id,
+        'task_id': task_id,
         'checks': listed['checks'],
         'checks_overflow': listed['overflow'],
-        'first_red_sha': first_red,
-        'root_sha': root,
-        'source': ArmSource.ROOT_CONTROL.value,
-        'release_count': count,
-    })
-    return Release(MainRedRelease(checks=armed, first_red_sha=first_red))
+        'first_red_sha': first_red_sha,
+        'root_sha': root_sha,
+        'source': source.value,
+        'release_count': release_count,
+    }
 
 
 def _release_cap_l1(red: RedAtRoot, count: int, settings: MergeKnownRedConfig) -> SentinelL1:

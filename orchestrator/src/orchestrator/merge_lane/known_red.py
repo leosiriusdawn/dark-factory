@@ -460,6 +460,11 @@ class KnownRedBook:
     def _episode_rows(self, episode_id: str) -> list[BookRow]:
         return [row for row in self._open_rows() if row.entry.episode_id == episode_id]
 
+    @property
+    def settings(self) -> MergeKnownRedConfig:
+        """The live ``merge_known_red`` settings, read at each call."""
+        return self._settings()
+
     def open(self) -> tuple[KnownRed, ...]:
         """Every open entry, in arming order."""
         return tuple(row.entry for row in self._open_rows())
