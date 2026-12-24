@@ -1018,6 +1018,28 @@ class TestScorePending:
             assert evidence is not None and evidence.verdict is None, name
 
     @pytest.mark.asyncio
+    async def test_a_trial_decided_live_is_finished_without_a_verdict_or_a_call(
+        self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
+        reader: ParentReader, clock: SettableClock,
+    ):
+        store, _ = live
+        ops = await self._settled_pairs(settling, journal, reader, ['u-1', 'u-2'])
+        transport = CandidateTransport()
+
+        summary = await settling.score_pending(
+            _lane(transport, clock), limit=50, decided_live=lambda record: True,
+        )
+
+        assert transport.sent == []
+        assert summary.live_unrecorded == 2
+        assert sum(summary.counts.values()) == 0
+        for op in ops.values():
+            evidence = await store.trial_evidence(op)
+            assert evidence is not None
+            assert evidence.verdict is None
+            assert evidence.record.work is WorkState.DONE
+
+    @pytest.mark.asyncio
     async def test_a_throttle_stops_the_pass_with_its_retry_after(
         self, settling: TriageObserver, live: tuple[TriageStore, EpochState], journal: WriteJournal,
         reader: ParentReader, clock: SettableClock,

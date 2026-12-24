@@ -35,7 +35,7 @@ from _triage_writer_fixtures import (
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server.triage_candidate import Check, KeepReason
 from fused_memory.server.triage_writer import LiveKeep
-from fused_memory.services.triage_evidence import Phase
+from fused_memory.services.triage_evidence import Phase, TrialEvidence, TrialState, WorkState
 from fused_memory.services.write_journal import Mem0IntentStatus
 
 pytestmark = pytest.mark.medium
@@ -372,3 +372,54 @@ class TestTheBaselineIsKept:
             [intent] = await rig.intents(await _last_op(rig))
             assert intent.parent_id == PARENT_ID
             assert _kept(rig, LiveKeep.INTENT_NOT_DURABLE) == 1
+
+
+#: Past the observer's settle grace, so a tick settles and audits what the writes journaled.
+_PAST_GRACE = timedelta(minutes=11)
+
+
+async def _ticked_evidence(rig, op: str) -> TrialEvidence:
+    """*op*'s trial after one controller tick past the settle grace."""
+    rig.controller_clock.advance(_PAST_GRACE)
+    await rig.controller.run_tick()
+    evidence = await rig.controller.store.trial_evidence(op)
+    assert evidence is not None
+    return evidence
+
+
+class TestTreatedTrialsAreNeverRescored:
+    @pytest.mark.asyncio
+    async def test_a_full_trial_with_no_live_report_ends_without_a_verdict(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service, wire_writer=False) as rig:
+            await rig.add()
+            op = await _last_op(rig)
+
+            evidence = await _ticked_evidence(rig, op)
+
+            assert rig.transport.calls == []
+            assert evidence.record.state is TrialState.SETTLED
+            assert evidence.record.work is WorkState.DONE
+            assert evidence.verdict is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('treated', [False, True])
+    async def test_a_canary_scores_only_its_control_arm(
+        self, tmp_path, mock_config, build_memory_service, treated: bool,
+    ):
+        async with writer_rig(
+            tmp_path, mock_config, build_memory_service, phase=Phase.CANARY, wire_writer=False,
+        ) as rig:
+            await rig.add(content_in_arm(rig.epoch, treated=treated))
+            op = await _last_op(rig)
+
+            evidence = await _ticked_evidence(rig, op)
+
+            assert evidence.record.state is TrialState.SETTLED
+            if treated:
+                assert rig.transport.calls == []
+                assert evidence.verdict is None
+            else:
+                assert rig.transport.calls
+                assert evidence.verdict is not None

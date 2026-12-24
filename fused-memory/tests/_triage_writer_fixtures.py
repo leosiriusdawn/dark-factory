@@ -270,6 +270,8 @@ class WriterRig:
     clock: SteppedClock
     epoch: EpochState
     server: Any
+    #: The controller's wall clock: move it past the settle grace before a tick.
+    controller_clock: SettableClock
 
     async def add(self, content: str = CHILD_TEXT, **arguments: Any) -> dict:
         ack = await self.server._tool_manager.call_tool('add_memory', {
@@ -391,9 +393,10 @@ async def writer_rig(
     epoch = await _arm(tmp_path, config, service, phase)
     transport = CheckTransport() if transport is None else transport
     clock = SteppedClock()
+    controller_clock = SettableClock(datetime.now(UTC))
     controller = await TriageController.from_config(
         config, data_dir=tmp_path / 'data', memory_service=service, journal=journal,
-        operator_root=tmp_path / 'operator', clock=SettableClock(datetime.now(UTC)),
+        operator_root=tmp_path / 'operator', clock=controller_clock,
         inputs=ParkedInputs(), model_call=transport,
     )
     assert controller is not None
@@ -411,7 +414,7 @@ async def writer_rig(
         with patch('openai.AsyncOpenAI', return_value=amends_client()):
             yield WriterRig(
                 tmp_path, config, mem0, service, journal, controller, authority, writer, transport, clock, epoch,
-                server,
+                server, controller_clock,
             )
     finally:
         await controller.aclose()
