@@ -9808,8 +9808,30 @@ class Scheduler:
             logger.info(f'Task {task_id} expanded to modules: {needed}')
             return BlastRadiusResult(applied=True)
 
-        # Can't acquire — reset task.  Read what refused it now, before any
-        # await lets the lock table move.
+        return await self._requeue_after_refused_acquire(
+            task_id,
+            needed=needed,
+            needed_modules=sorted(needed_set),
+            additional=additional,
+            files_to_persist=files_to_persist,
+        )
+
+    async def _requeue_after_refused_acquire(
+        self,
+        task_id: str,
+        *,
+        needed: list[str],
+        needed_modules: list[str],
+        additional: list[str],
+        files_to_persist: list[str],
+    ) -> BlastRadiusResult:
+        """Step 3 of :meth:`handle_blast_radius_expansion`: the lock table refused *additional*, so requeue *task_id*.
+
+        Persists metadata.files and the module cache, attempts the pending
+        write, releases every lock, records one ``blast_radius_requeue`` row,
+        and says how the requeue counts.
+        """
+        # Read what refused it now, before any await lets the lock table move.
         sealed_only = self._refused_only_by_sealed(task_id, additional)
         logger.warning(
             f'Task {task_id} needs modules {needed} but locks unavailable. Requeuing.'
@@ -9823,7 +9845,7 @@ class Scheduler:
         # Merge policy: {**fresh_md, 'files': honest} — Stage-2 sibling keys survive.
         recorded = await self._persist_files_metadata(task_id, files_to_persist)
         # Cache expanded modules in memory so _get_modules uses them on retry
-        self._write_module_cache(task_id, sorted(needed_set), source_files=recorded)
+        self._write_module_cache(task_id, needed_modules, source_files=recorded)
         repend_error: RuntimeError | None = None
         try:
             await self.set_task_status(task_id, TaskStatus.PENDING)
@@ -9850,7 +9872,7 @@ class Scheduler:
                 EventType.blast_radius_requeue,
                 task_id=task_id,
                 data={
-                    'modules': sorted(needed_set),
+                    'modules': needed_modules,
                     'requested': additional,
                     'persisted': recorded is not None,
                     'repended': repend_error is None,
