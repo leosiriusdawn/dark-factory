@@ -3,12 +3,12 @@ orchestrator fleet-redeploy PRD).
 
 Every orchestrator unit writes a tiny JSON heartbeat to a fleet-common
 directory, keyed by its own ``ORCH_UNIT``, from the harness's merge-heartbeat
-background service (task 5344).  This
-module owns the on-disk contract (directory resolution, payload shape, and
-the atomic writer) so producer (``Harness._write_merge_heartbeat``, this
-task) and future readers — γ (the drain gate) and ε (``--report``'s
-merge-idle column) — agree on a single definition with no duplicated
-parsing logic.
+background service (task 5344).  The directory itself is
+``shared.fleet_coordination.HEARTBEAT_DIR`` (C1).  This module owns the
+on-disk contract (payload shape and the atomic writer) so producer
+(``Harness._write_merge_heartbeat``, this task) and future readers — γ (the
+drain gate) and ε (``--report``'s merge-idle column) — agree on a single
+definition with no duplicated parsing logic.
 
 Kept dependency-free of ``Harness``: every function here is a pure/static
 helper, independently unit-testable without constructing a Harness.
@@ -24,20 +24,8 @@ from pathlib import Path
 from typing import Any
 
 from shared import safe_io
-from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
 from orchestrator.agents.related_notes import renderer_witness
-
-
-def resolve_fleet_dir(env: Mapping[str, str] | None = None) -> Path:
-    """Resolve the fleet-common heartbeat directory.
-
-    The default is shared.fleet_coordination's HEARTBEAT_DIR under
-    fleet_home(); a non-empty ``ORCH_FLEET_DIR`` in *env* (``os.environ``
-    when None) overrides it.
-    """
-    return resolve(HEARTBEAT_DIR, os.environ if env is None else env)
-
 
 _BENCH_FIELDS = ('quarantine_class', 'kind', 'reason', 'unavailable_since')
 

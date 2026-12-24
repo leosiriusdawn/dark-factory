@@ -85,6 +85,7 @@ from _watched_module_removals import removals_since
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
+    HEARTBEAT_DIR,
     LeaseReading,
     Tier,
     classify,
@@ -2667,28 +2668,20 @@ def _safe_age(read: Callable[[], float | None], label: str) -> str:
 def _classify_unit_heartbeat(unit: str, now: float) -> str:
     """Classify *unit*'s merge-idle heartbeat for report()'s MERGE-IDLE column.
 
-    Reuses scripts/drain_check.py's classify()/_read_heartbeat()/
-    heartbeat_path()/resolve_fleet_dir() (task 2397, γ) via a lazy import, so
-    this column predicts restart-all-orchestrators.sh's drain gate exactly
-    rather than risking a reimplementation drifting from it. report() (doctor
-    mode) is the ONLY caller — the liveness/staleness timer path (main() /
-    staleness_pass()) never imports drain_check at all.
+    Classifies _unit_heartbeat's reading with scripts/drain_check.py's
+    classify() (task 2397, γ) via a lazy import, so this column predicts
+    restart-all-orchestrators.sh's drain gate exactly rather than risking a
+    reimplementation drifting from it. report() (doctor mode) is the ONLY
+    caller — the liveness/staleness timer path (main() / staleness_pass())
+    never imports drain_check at all.
 
-    Fail-soft: any exception (drain_check missing/unimportable, an unreadable
-    fleet dir, or anything else) is swallowed and degrades this single column
-    to 'unknown' rather than breaking report() as a whole.
-
-    Inserts this module's own directory onto sys.path (guarded — a no-op if
-    already present, e.g. via tests/scripts/conftest.py under test) so
-    ``import drain_check`` resolves regardless of how this script was
-    invoked.
+    Fail-soft: any exception (drain_check missing/unimportable, an
+    unresolvable fleet dir, or anything else) is swallowed and degrades this
+    single column to 'unknown' rather than breaking report() as a whole.
     """
     try:
         drain_check = _import_drain_check()
-        heartbeat = drain_check._read_heartbeat(
-            drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
-        )
-        return drain_check.classify(heartbeat, now, DRAIN_FRESH_WINDOW_SECS)
+        return drain_check.classify(_unit_heartbeat(unit), now, DRAIN_FRESH_WINDOW_SECS)
     except Exception as exc:
         logger.warning(
             f"_classify_unit_heartbeat({unit!r}): swallowed {exc!r}; returning 'unknown'"
@@ -2736,7 +2729,7 @@ def _unit_heartbeat(unit: str) -> dict | None:
     """
     drain_check = _import_drain_check()
     return drain_check._read_heartbeat(
-        drain_check.heartbeat_path(drain_check.resolve_fleet_dir(), unit)
+        drain_check.heartbeat_path(resolve(HEARTBEAT_DIR), unit)
     )
 
 
