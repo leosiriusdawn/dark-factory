@@ -15,7 +15,7 @@ import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 from shared.cgroup_placement import (
     AttemptResources,
@@ -119,6 +119,16 @@ def _enable_memory(subtree_control: Path) -> None:
         raise _Refused(
             f'writing {_ENABLE_MEMORY} to {subtree_control} failed: {type(exc).__name__}: {exc}'
         ) from exc
+
+
+class PlacementKwargs(TypedDict, total=False):
+    """``placement=`` only when there is one, so a spawn seam's fixed-signature fakes stay valid."""
+
+    placement: CgroupPlacement
+
+
+def placement_kwargs(placement: CgroupPlacement | None) -> PlacementKwargs:
+    return {} if placement is None else {'placement': placement}
 
 
 class AgentCgroupUnavailable(Exception):

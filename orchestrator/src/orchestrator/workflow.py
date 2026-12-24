@@ -97,6 +97,7 @@ from shared.usage_gate import SessionBudgetExhausted as _SessionBudgetExhausted
 from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
 from orchestrator import premise_correction
+from orchestrator.agent_cgroups import placement_kwargs
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext, caller_agent_id
@@ -922,6 +923,7 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
     from shared.usage_gate import UsageGate
 
+    from orchestrator.agent_cgroups import AgentCgroups
     from orchestrator.merge_lane.worker import InFlightMergeRegistry, SoloVerifyResult
     from orchestrator.scheduler import SchedulerFacade
 
@@ -1799,6 +1801,7 @@ class TaskWorkflow:
         stack_target: StackTarget | None = None,
         shadow_coordinator: ShadowPhaseSink | None = None,
         queued_work_launch: QueuedWorkLaunch | None = None,
+        agent_cgroups: AgentCgroups | None = None,
     ):
         if queued_work_launch is not None and stack_target is not None:
             raise ValueError('a start on queued work makes its own stack target; pass one or the other')
@@ -1843,6 +1846,8 @@ class TaskWorkflow:
         self.queued_work_launch = queued_work_launch
         # Task 5388: hears every machine move (_enter_phase); None hears nothing.
         self.shadow_coordinator = shadow_coordinator
+        # Task 10462: places each agent spawn in its own cgroup; None places none.
+        self.agent_cgroups = agent_cgroups
 
         self.machine = WorkflowStateMachine(WorkflowState.PLAN)
         self._phase_cost_at_entry: float = 0.0
@@ -17535,6 +17540,10 @@ class TaskWorkflow:
         )
 
         started_at = datetime.now(UTC).isoformat()
+        placement = (
+            None if self.agent_cgroups is None
+            else self.agent_cgroups.placement_for(task_id=str(self.task_id), role=role.name)
+        )
         cancelled = False
         try:
             async with self.git_ops.lane_in_use(cwd):
@@ -17615,6 +17624,7 @@ class TaskWorkflow:
                         lookup=self._task_priority,
                         own_priority=self.assignment.task.get('priority'),
                     ),
+                    **placement_kwargs(placement),
                 )
         except asyncio.CancelledError:
             # A clean SIGTERM shutdown surfaces as CancelledError from THIS
@@ -17898,6 +17908,7 @@ class TaskWorkflow:
                     sysprompt_sha=result.sysprompt_sha,
                     started_at=started_at,
                     completed_at=completed_at,
+                    resources=result.cgroup_resources,
                 )
             except Exception:
                 logger.warning('Failed to save invocation cost', exc_info=True)
@@ -22631,6 +22642,7 @@ def build_workflow(
     stack_target: StackTarget | None = None,
     shadow_coordinator: ShadowPhaseSink | None = None,
     queued_work_launch: QueuedWorkLaunch | None = None,
+    agent_cgroups: AgentCgroups | None = None,
 ) -> TaskWorkflow:
     """Single construction point for :class:`TaskWorkflow` (PRD C2 / Invariant P2).
 
@@ -22673,4 +22685,5 @@ def build_workflow(
         stack_target=stack_target,
         shadow_coordinator=shadow_coordinator,
         queued_work_launch=queued_work_launch,
+        agent_cgroups=agent_cgroups,
     )

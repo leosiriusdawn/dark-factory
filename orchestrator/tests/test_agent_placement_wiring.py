@@ -55,10 +55,9 @@ class PlacementSource:
     cgroups: AgentCgroups
     service_dir: Path
 
-    def placed_child(self, placement: object) -> Path:
+    def placed_child(self, placement: CgroupPlacement | None) -> Path:
         """Spawn once through *placement* and return the child it made under the service."""
         assert placement is not None, 'expected a placement'
-        assert isinstance(placement, CgroupPlacement)
         child = placement.before_spawn().cgroup_dir
         assert child.parent == self.service_dir
         assert child.is_dir()
@@ -232,7 +231,7 @@ class TestTaskWorkflowInvoke:
         ):
             await workflow._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
         cost_store.save_invocation.assert_awaited_once()
-        return dispatch.call_args.kwargs, cost_store.save_invocation.call_args.kwargs
+        return dict(dispatch.call_args.kwargs), dict(cost_store.save_invocation.call_args.kwargs)
 
     async def test_the_spawn_gets_a_placement_and_the_row_gets_its_reading(self, tmp_path):
         source = placement_source(tmp_path)
@@ -270,13 +269,14 @@ async def _run_review(agent_cgroups: AgentCgroups, cost_store: MagicMock) -> Non
     rig = make_review_checkpoint()
     with review_scratch_root('review-placement-') as project_root:
         rig.config.project_root = project_root
-        rig.config.review.reports_dir = Path('reports')
+        rig.config.review.reports_dir = 'reports'
         checkpoint = ReviewCheckpoint(rig.config, rig.mcp, None, agent_cgroups=agent_cgroups)
         checkpoint.event_store = _RecordingEventStore()  # type: ignore[assignment]
         checkpoint.cost_store = cost_store  # type: ignore[assignment]
         await checkpoint.run_focused()
 
 
+@pytest.mark.medium
 @pytest.mark.asyncio
 class TestReviewCheckpoint:
     _RESULT = AgentResult(
@@ -314,7 +314,7 @@ class TestSteward:
                 prompt='p', cwd=steward.worktree, mcp_config={'mcpServers': {}},
                 per_invocation_budget=3.0, escalation=_make_escalation(),
             )
-        return dispatch.call_args.kwargs
+        return dict(dispatch.call_args.kwargs)
 
     async def test_the_steward_spawn_gets_a_placement(self, make_steward, tmp_path):
         source = placement_source(tmp_path)
@@ -339,7 +339,7 @@ class TestWatcherRotation:
             return_value=_make_result(session_id='sess-w'),
         ) as dispatch:
             await harness._run_watcher_rotation()
-        return dispatch.call_args.kwargs
+        return dict(dispatch.call_args.kwargs)
 
     async def test_the_rotation_spawn_gets_a_placement(self, tmp_path):
         source = placement_source(tmp_path)

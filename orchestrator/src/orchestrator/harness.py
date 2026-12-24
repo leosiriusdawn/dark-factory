@@ -112,7 +112,7 @@ from orchestrator import (
 )
 from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
-from orchestrator.agent_cgroups import AgentCgroups
+from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -2213,7 +2213,7 @@ class Harness:
 
         # Review checkpoints
         self.review_checkpoint: ReviewCheckpoint | None = (
-            ReviewCheckpoint(config, self.mcp, self.usage_gate)
+            ReviewCheckpoint(config, self.mcp, self.usage_gate, agent_cgroups=self.agent_cgroups)
             if config.review.enabled else None
         )
         # Starts the review checkpoint a merge landing makes due, one at a time.
@@ -11518,6 +11518,7 @@ class Harness:
                         event_store=self.event_store,
                         cost_store=self.cost_store,
                         shadow=self._shadow_coordinator,
+                        agent_cgroups=self.agent_cgroups,
                     )
                 steward_factory = _make_steward
 
@@ -11628,6 +11629,7 @@ class Harness:
                     assignment, scheduler=self.scheduler, git_ops=self.git_ops,
                     event_store=self.event_store, config=self.config,
                 ),
+                agent_cgroups=self.agent_cgroups,
             )
             self._slot_workflow_registry()[assignment.task_id] = workflow
 
@@ -16955,6 +16957,7 @@ class Harness:
             bash_max_timeout_ms,
             timeout_secs,
         )
+        placement = self.agent_cgroups.placement_for(task_id='', role='escalation-watcher-auto')
 
         return await invoke_with_cap_retry(
             self.usage_gate,
@@ -17000,6 +17003,7 @@ class Harness:
                 'escalation-watcher-auto', base_dir=orchestrator_data_dir(cfg.project_root),
             ),
             session_id=str(uuid.uuid4()),
+            **placement_kwargs(placement),
         )
 
     def _watcher_has_actionable_l1(
