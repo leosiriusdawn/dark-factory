@@ -5,7 +5,8 @@ book's observer, but the book calls an observer under its lock, so the callbacks
 which move. Everything else happens in :meth:`KnownRedLeakTracker.run_pass`, the 'known-red-search' background
 pass: it reads the book and the schedule store afresh each time, so a restart loses nothing but a clear's move.
 One pass searches at most one episode, so searches run one at a time; the pass reads the book's open entries and
-pending searches together.
+pending searches together. A pass that fails raises to the BackgroundService running it, which bounds its logging
+and backs off.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from orchestrator.merge_lane.causing_landing import (
     landing_candidates,
 )
 from orchestrator.merge_lane.known_red import (
+    ArmSource,
     ClearReason,
     KnownRed,
     KnownRedBook,
@@ -39,6 +41,7 @@ from orchestrator.merge_lane.known_red_arm import ControlRunner
 from orchestrator.merge_lane.known_red_brief import search_note
 from orchestrator.merge_lane.root_control import FileCheck, run_control
 from orchestrator.merge_test_schedule.leaks import (
+    DetectedBy,
     LeakClass,
     LeakRow,
     LeakTransition,
@@ -137,6 +140,11 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def _detected_by(source: ArmSource) -> DetectedBy:
+    """The leak row's spelling of the arm source; raises ValueError for a source the leak vocabulary lacks."""
+    return DetectedBy(source.value)
+
+
 def _move_seq(search: LandingSearch, seqs: Mapping[str, int]) -> int | None:
     """The cause's move: the first recorded move at or after the cause, else the move of first_red_sha."""
     shas = [candidate.sha for candidate in search.candidates]
@@ -182,18 +190,13 @@ class KnownRedLeakTracker:
         book = self._book()
         if book is None:
             return
-        try:
-            groups = {_key(group): group for group in group_by_episode_file(book.open())}
-            pending = book.searches_pending()
-            await self._close_cleared(groups)
-            await self._reconcile(groups)
-            settings = self._settings()
-            if settings.mode is KnownRedMode.ON and settings.search and pending:
-                await self._search_episode(book, pending[0], groups, settings)
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning('known-red leaks: the pass failed; the next one retries', exc_info=True)
+        groups = {_key(group): group for group in group_by_episode_file(book.open())}
+        pending = book.searches_pending()
+        await self._close_cleared(groups)
+        await self._reconcile(groups)
+        settings = self._settings()
+        if settings.mode is KnownRedMode.ON and settings.search and pending:
+            await self._search_episode(book, pending[0], groups, settings)
 
     async def _emit(self, transition: LeakTransition, row: LeakRow) -> None:
         if self._event_store is not None:
@@ -235,7 +238,7 @@ class KnownRedLeakTracker:
         seqs = await move_seqs(self._store, [first.first_red_sha])
         row = LeakRow(
             episode_id=first.episode_id, file=first.check.file, leak_class=LeakClass.PENDING, cause_sha=None,
-            cause_task_id=None, detected_by=first.armed_by.value, move_seq=seqs.get(first.first_red_sha),
+            cause_task_id=None, detected_by=_detected_by(first.armed_by), move_seq=seqs.get(first.first_red_sha),
             members_exposed=None, first_red_sha=first.first_red_sha, last_green_sha=first.last_green_sha,
             opened_at=self._clock(),
         )
@@ -258,9 +261,9 @@ class KnownRedLeakTracker:
             return
         causes = {search.cause.sha if search.cause is not None else None for search, _ in findings}
         cause_sha = next(iter(causes)) if len(causes) == 1 else None
-        if cause_sha is not None and await self._joined(book, episode_id, cause_sha, groups):
-            return
         await book.note_search_done(episode_id, brief_note=search_note(findings), cause_hint=cause_sha)
+        if cause_sha is not None:
+            await self._join(book, episode_id, cause_sha, groups)
 
     async def _search_file(
         self, group: Sequence[KnownRed], settings: MergeKnownRedConfig,
@@ -288,14 +291,17 @@ class KnownRedLeakTracker:
             cause_sha=None if cause is None else cause.sha, cause_task_id=None if cause is None else cause.task_id,
             move_seq=_move_seq(search, seqs), last_green_sha=search.last_green_sha, classified_at=self._clock(),
         )
-        row = (await self._rows()).get((search.episode_id, search.file)) if classified else None
-        if row is not None:
-            await self._emit(LeakTransition.CLASSIFIED, row)
+        if classified is not None:
+            await self._emit(LeakTransition.CLASSIFIED, classified)
 
-    async def _joined(
+    async def _join(
         self, book: KnownRedBook, episode_id: str, cause_sha: str, groups: Mapping[_Key, Sequence[KnownRed]],
-    ) -> bool:
-        """Join *episode_id* into another open episode whose search named the same landing; the kept note stands."""
+    ) -> None:
+        """Join the searched *episode_id* into another open episode whose search named the same landing.
+
+        Both notes stay in the book, so the one fix task carries both; each leak row the join moves is announced
+        again, classified, under the kept episode's id.
+        """
         open_episodes = {key[0] for key in groups} - {episode_id}
         rows = await self._rows()
         other = next(
@@ -304,6 +310,6 @@ class KnownRedLeakTracker:
             None,
         )
         if other is None or not await book.join_episodes(other, episode_id):
-            return False
-        await rekey_leak_episode(self._store, episode_id, other)
-        return True
+            return
+        for row in await rekey_leak_episode(self._store, episode_id, other):
+            await self._emit(LeakTransition.CLASSIFIED, row)

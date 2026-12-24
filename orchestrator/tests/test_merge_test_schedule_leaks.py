@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import pytest
 
 from orchestrator.merge_test_schedule.leaks import (
+    DetectedBy,
     LeakClass,
     LeakRow,
     LeakTransition,
@@ -25,7 +26,7 @@ EVENT_KEYS = {
 def _row(**fields) -> LeakRow:
     base = dict(
         episode_id='e1', file=F, leak_class=LeakClass.PENDING, cause_sha=None, cause_task_id=None,
-        detected_by='ROOT_CONTROL', move_seq=None, members_exposed=None,
+        detected_by=DetectedBy.ROOT_CONTROL, move_seq=None, members_exposed=None,
     )
     return LeakRow(**{**base, **fields})
 
@@ -62,9 +63,16 @@ class TestLeakEventData:
         assert data['last_green_sha'] is None
         assert data['first_red_sha'] is None
 
-    @pytest.mark.parametrize('detected_by', ['ROOT_CONTROL', 'SCAN', 'PROBE', 'AUDIT'])
-    def test_detected_by_is_carried_from_the_row(self, detected_by):
-        assert leak_event_data(LeakTransition.OPENED, _row(detected_by=detected_by))['detected_by'] == detected_by
+    @pytest.mark.parametrize('detected_by', list(DetectedBy))
+    def test_detected_by_is_carried_from_the_row_as_a_plain_str(self, detected_by):
+        data = leak_event_data(LeakTransition.OPENED, _row(detected_by=detected_by))
+
+        assert data['detected_by'] == detected_by.name
+        assert type(data['detected_by']) is str
+
+    def test_the_detectors_are_exactly_the_four_arm_sources_each_spelled_as_its_name(self):
+        assert [source.name for source in DetectedBy] == ['ROOT_CONTROL', 'SCAN', 'PROBE', 'AUDIT']
+        assert all(source.value == source.name for source in DetectedBy)
 
     def test_a_classified_row_carries_its_class_name_as_a_plain_str_and_its_facts(self):
         row = _row(

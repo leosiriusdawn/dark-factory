@@ -27,7 +27,7 @@ from orchestrator.merge_lane.known_red_arm import ControlRunner
 from orchestrator.merge_lane.known_red_brief import compose_brief
 from orchestrator.merge_lane.known_red_leaks import KnownRedLeakTracker, bind_search
 from orchestrator.merge_lane.root_control import FileCheck
-from orchestrator.merge_test_schedule.leaks import LeakClass, LeakRow
+from orchestrator.merge_test_schedule.leaks import DetectedBy, LeakClass, LeakRow
 from orchestrator.merge_test_schedule.model import Mode
 from orchestrator.merge_test_schedule.state import (
     ScheduleStore,
@@ -116,10 +116,11 @@ class Rig:
         self.scene.listener = self.new_tracker(runner, event_store)
         await self.scene.reopen()
 
-    async def arm(self, *checks: FileCheck, sha: str = R, last_green: str | None = L):
+    async def arm(
+        self, *checks: FileCheck, sha: str = R, last_green: str | None = L, source: ArmSource = ArmSource.ROOT_CONTROL,
+    ):
         return await self.scene.book.arm(
-            checks, first_red_sha=sha, source=ArmSource.ROOT_CONTROL, evidence=evidence(checks, sha),
-            last_green_sha=last_green,
+            checks, first_red_sha=sha, source=source, evidence=evidence(checks, sha), last_green_sha=last_green,
         )
 
     async def leaks(self) -> dict[tuple[str, str], LeakRow]:
@@ -172,7 +173,7 @@ async def test_arming_opens_one_pending_row_per_episode_file(tmp_path):
     assert set(leaks) == {(t.episode_id, F), (t.episode_id, G)}
     assert t.episode_id == w.episode_id
     assert all(row.leak_class is LeakClass.PENDING for row in leaks.values())
-    assert all((row.detected_by, row.first_red_sha) == ('ROOT_CONTROL', R) for row in leaks.values())
+    assert all((row.detected_by, row.first_red_sha) == (DetectedBy.ROOT_CONTROL, R) for row in leaks.values())
     opened = rig.events('opened')
     assert len(opened) == 2
     assert all(set(data) == EVENT_KEYS for data in opened)
@@ -181,6 +182,16 @@ async def test_arming_opens_one_pending_row_per_episode_file(tmp_path):
 
     assert len(rig.events()) == 2
     assert await rig.leaks() == leaks
+
+
+@pytest.mark.parametrize('source', list(ArmSource))
+async def test_each_arm_source_is_spelled_as_the_row_s_detected_by(tmp_path, source):
+    rig = await rig_of(tmp_path, search=False)
+    (t,) = await rig.arm(T, source=source)
+
+    await rig.tracker.run_pass()
+
+    assert (await rig.leaks())[(t.episode_id, F)].detected_by is DetectedBy[source.name]
 
 
 async def test_scenario_29_nothing_armed_writes_no_leak_row(tmp_path):
@@ -211,7 +222,8 @@ async def test_scenario_36_the_causing_landing_is_named_and_both_entries_share_o
     assert {(row.leak_class, row.cause_sha, row.cause_task_id) for row in leaks.values()} == {
         (LeakClass.SCHEDULE, CAUSE, '103'),
     }
-    assert len(rig.events('classified')) == 2
+    classified = [(data['episode_id'], data['file']) for data in rig.events('classified')]
+    assert classified == [(t.episode_id, F), (w.episode_id, G), (t.episode_id, G)]
     assert len({entry.episode_id for entry in rig.scene.book.open()}) == 1
     assert {episode for episode, _ in leaks} == {t.episode_id}
 
@@ -220,6 +232,7 @@ async def test_scenario_36_the_causing_landing_is_named_and_both_entries_share_o
     (brk,) = rig.scene.filer.breaks
     assert brk.cause_hint == CAUSE
     assert CAUSE in brk.reason and 'task 103' in brk.reason
+    assert f'{F}: leak class SCHEDULE' in brk.reason and f'{G}: leak class SCHEDULE' in brk.reason
 
 
 async def test_scenario_36_an_already_filed_episode_shares_its_fix_task_through_the_cause_hint(tmp_path):
@@ -424,10 +437,11 @@ async def test_an_episode_armed_during_a_pass_is_searched_by_a_later_pass_not_ma
     await rig.scene.book.note_moved('f' * 40, reported_files={F}, still_failing=())
     gated_pass = asyncio.create_task(rig.tracker.run_pass())
     try:
-        await wait_responsive(
+        assert await wait_responsive(
             asyncio.to_thread(gate.entered.wait, MERGE_GATE_BARRIER_TIMEOUT),
             timeout=MERGE_GATE_BARRIER_TIMEOUT, label='the pass emits the closed row',
-        )
+        ), 'the pass never emitted the closed row, so it was never held mid-pass'
+        assert not gated_pass.done()
         before = calls_of(runner)
         (w,) = await rig.arm(W)
     finally:
@@ -442,3 +456,23 @@ async def test_an_episode_armed_during_a_pass_is_searched_by_a_later_pass_not_ma
     assert calls_of(runner) > before
     assert rig.scene.book.searches_pending() == ()
     assert (await rig.leaks())[(w.episode_id, G)].leak_class is not LeakClass.PENDING
+
+
+class FailingPort(Port):
+    """A candidates port whose every read fails, as a broken repository read does."""
+
+    async def __call__(
+        self, store: ScheduleStore, *, last_green_sha: str, first_red_sha: str, file: str,
+    ) -> tuple[Candidate, ...] | None:
+        raise RuntimeError('the candidates read failed')
+
+
+async def test_a_failing_pass_raises_to_the_service_that_runs_it_and_its_episode_stays_pending(tmp_path):
+    rig = await rig_of(tmp_path, ByShaRunner(red_from(3, T)), FailingPort())
+    (t,) = await rig.arm(T)
+
+    with pytest.raises(RuntimeError, match='the candidates read failed'):
+        await rig.tracker.run_pass()
+
+    assert rig.scene.book.searches_pending() == (t.episode_id,)
+    assert (await rig.leaks())[(t.episode_id, F)].leak_class is LeakClass.PENDING

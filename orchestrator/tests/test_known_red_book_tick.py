@@ -304,6 +304,26 @@ class TestFiling:
         assert brk.reason == 'composed brief'
         assert composed == [((T.test_id,), 'n')]
 
+    async def test_a_joined_episode_files_once_with_each_episode_s_note(self, tmp_path):
+        notes: list[str | None] = []
+
+        def composer(entries, note):
+            notes.append(note)
+            return 'composed brief'
+
+        scene = await make_book(tmp_path, composer=composer)
+        (kept,) = await _arm(scene, [T])
+        (absorbed,) = await _arm(scene, [V])
+        await scene.book.note_search_done(kept.episode_id, brief_note='kept note', cause_hint=CAUSE)
+        await scene.book.note_search_done(absorbed.episode_id, brief_note='absorbed note', cause_hint=CAUSE)
+        assert await scene.book.join_episodes(kept.episode_id, absorbed.episode_id) is True
+
+        await scene.book.tick(scene.clock.advance(seconds=1))
+
+        (brk,) = scene.filer.breaks
+        assert brk.cause_hint == CAUSE
+        assert notes == ['kept note\n\nabsorbed note']
+
     async def test_with_the_search_off_the_arm_itself_files(self, tmp_path):
         scene = await make_book(tmp_path, search=False)
 

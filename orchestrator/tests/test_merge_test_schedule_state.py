@@ -20,7 +20,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict, ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.leaks import LeakClass, LeakRow
+from orchestrator.merge_test_schedule.leaks import DetectedBy, LeakClass, LeakRow
 from orchestrator.merge_test_schedule.model import (
     PRICED_CLASSES,
     FileClass,
@@ -1231,7 +1231,7 @@ _OLD_LEAK_SCHEMA = (
 def _pending(episode_id='e1', file=F, *, first_red_sha: str | None = 'b' * 40, opened_at=NOW) -> LeakRow:
     return LeakRow(
         episode_id=episode_id, file=file, leak_class=LeakClass.PENDING, cause_sha=None, cause_task_id=None,
-        detected_by='ROOT_CONTROL', move_seq=None, members_exposed=None, first_red_sha=first_red_sha,
+        detected_by=DetectedBy.ROOT_CONTROL, move_seq=None, members_exposed=None, first_red_sha=first_red_sha,
         opened_at=opened_at,
     )
 
@@ -1259,7 +1259,7 @@ class TestLeakRows:
         row = _pending()
 
         assert await open_leak(store, row) is True
-        assert await open_leak(store, dataclasses.replace(row, detected_by='SCAN')) is False
+        assert await open_leak(store, dataclasses.replace(row, detected_by=DetectedBy.SCAN)) is False
 
         assert await read_leaks(store) == (row,)
 
@@ -1276,8 +1276,8 @@ class TestLeakRows:
         await open_leak(store, _pending())
         later = NOW + timedelta(minutes=5)
 
-        assert await _classify(store, classified_at=later) is True
-        assert await _classify(store, leak_class=LeakClass.UNSETTLED, cause_sha=None, move_seq=None) is False
+        classified = await _classify(store, classified_at=later)
+        assert await _classify(store, leak_class=LeakClass.UNSETTLED, cause_sha=None, move_seq=None) is None
 
         leaks = await read_leaks(store)
         assert isinstance(leaks, tuple)
@@ -1287,9 +1287,10 @@ class TestLeakRows:
             _pending(), leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='101', move_seq=3,
             last_green_sha='a' * 40, classified_at=later,
         )
+        assert classified == leak
 
     async def test_classify_of_no_row_is_false(self, store):
-        assert await _classify(store) is False
+        assert await _classify(store) is None
 
     async def test_close_counts_the_lane_members_landed_after_the_cause_up_to_the_clearing_move(
         self, repo, git, store,
@@ -1366,12 +1367,25 @@ class TestLeakRows:
         await close_leak(store, 'e2', G, moved_sha=None, closed_at=NOW)
         await open_leak(store, _pending('e1', G))
 
-        assert await rekey_leak_episode(store, 'e2', 'e1') == 1
+        moved = await rekey_leak_episode(store, 'e2', 'e1')
 
         leaks = await read_leaks(store)
         assert isinstance(leaks, tuple)
         assert sorted((leak.episode_id, leak.file, leak.is_open) for leak in leaks) == [
             ('e1', F, True), ('e1', G, True), ('e2', G, False),
+        ]
+        assert moved == (_pending('e1', F),)
+
+    async def test_rekey_leaves_a_file_the_kept_episode_holds_with_the_absorbed_episode(self, store):
+        await open_leak(store, _pending('e2', G))
+        await open_leak(store, _pending('e1', G))
+
+        assert await rekey_leak_episode(store, 'e2', 'e1') == ()
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        assert sorted((leak.episode_id, leak.file, leak.is_open) for leak in leaks) == [
+            ('e1', G, True), ('e2', G, True),
         ]
 
     async def test_an_old_schema_store_keeps_its_row_and_takes_a_second_file_of_the_episode(self, store):
@@ -1383,7 +1397,7 @@ class TestLeakRows:
         conn.close()
         old = LeakRow(
             episode_id='e1', file=F, leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='101',
-            detected_by='PROBE', move_seq=4, members_exposed=2,
+            detected_by=DetectedBy.PROBE, move_seq=4, members_exposed=2,
         )
 
         assert await read_leaks(store) == (old,)
@@ -1395,6 +1409,17 @@ class TestLeakRows:
         await open_leak(store, _pending())
         with sqlite3.connect(store.path) as conn:
             conn.execute("UPDATE leak SET leak_class = 'MAIN'")
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+
+    async def test_a_stored_detector_that_is_no_arm_source_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE leak SET detected_by = 'scene'")
         conn.close()
 
         result = await read_leaks(store)

@@ -30,7 +30,7 @@ from orchestrator.flake_ledger import (
     read_occurrences,
 )
 from orchestrator.merge_test_schedule.git_reads import ScheduleGit
-from orchestrator.merge_test_schedule.leaks import LeakClass, LeakRow
+from orchestrator.merge_test_schedule.leaks import DetectedBy, LeakClass, LeakRow
 from orchestrator.merge_test_schedule.ledger_ids import LedgerIdIndex
 from orchestrator.merge_test_schedule.model import (
     FileClass,
@@ -1129,8 +1129,8 @@ def _leak_from(row: Sequence[Any]) -> LeakRow:
     ) = row
     return LeakRow(
         episode_id=episode_id, file=file, leak_class=LeakClass(leak_class), cause_sha=cause_sha,
-        cause_task_id=cause_task_id, detected_by=detected_by, move_seq=move_seq, members_exposed=members_exposed,
-        first_red_sha=first_red_sha, last_green_sha=last_green_sha, opened_at=_leak_time(opened_at),
+        cause_task_id=cause_task_id, detected_by=None if detected_by is None else DetectedBy(detected_by),
+        move_seq=move_seq, members_exposed=members_exposed, first_red_sha=first_red_sha, last_green_sha=last_green_sha, opened_at=_leak_time(opened_at),
         classified_at=_leak_time(classified_at), closed_at=_leak_time(closed_at),
     )
 
@@ -1151,9 +1151,10 @@ def _open_leak_sync(store: ScheduleStore, row: LeakRow) -> bool:
         cursor = conn.execute(
             f'INSERT OR IGNORE INTO leak ({", ".join(_LEAK_COLUMNS)}) VALUES ({", ".join("?" * len(_LEAK_COLUMNS))})',
             (
-                row.episode_id, row.file, row.leak_class.value, row.cause_sha, row.cause_task_id, row.detected_by,
-                row.move_seq, row.members_exposed, row.first_red_sha, row.last_green_sha, _iso(row.opened_at),
-                _iso(row.classified_at), _iso(row.closed_at),
+                row.episode_id, row.file, row.leak_class.value, row.cause_sha, row.cause_task_id,
+                None if row.detected_by is None else row.detected_by.value, row.move_seq, row.members_exposed,
+                row.first_red_sha, row.last_green_sha, _iso(row.opened_at), _iso(row.classified_at),
+                _iso(row.closed_at),
             ),
         )
     return cursor.rowcount == 1
@@ -1162,6 +1163,10 @@ def _open_leak_sync(store: ScheduleStore, row: LeakRow) -> bool:
 async def open_leak(store: ScheduleStore, row: LeakRow) -> bool:
     """Write *row*; False, writing nothing, when its episode and file already have a row."""
     return await asyncio.to_thread(_open_leak_sync, store, row)
+
+
+_OPEN_LEAK = 'WHERE episode_id = ? AND file = ? AND closed_at IS NULL'
+_EPISODE_OPEN = 'WHERE episode_id = ? AND closed_at IS NULL'
 
 
 def _classify_leak_sync(
@@ -1174,17 +1179,21 @@ def _classify_leak_sync(
     move_seq: int | None,
     last_green_sha: str | None,
     classified_at: datetime,
-) -> bool:
+) -> LeakRow | None:
     with _writing(store) as conn:
+        conn.execute('BEGIN IMMEDIATE')
         cursor = conn.execute(
             'UPDATE leak SET leak_class = ?, cause_sha = ?, cause_task_id = ?, move_seq = ?, last_green_sha = ?, '
-            'classified_at = ? WHERE episode_id = ? AND file = ? AND leak_class = ? AND closed_at IS NULL',
+            f'classified_at = ? {_OPEN_LEAK} AND leak_class = ?',
             (
                 leak_class.value, cause_sha, cause_task_id, move_seq, last_green_sha, classified_at.isoformat(),
                 episode_id, file, LeakClass.PENDING.value,
             ),
         )
-    return cursor.rowcount == 1
+        if cursor.rowcount != 1:
+            return None
+        (classified,) = _leak_rows(conn, _OPEN_LEAK, (episode_id, file))
+    return classified
 
 
 async def classify_leak(
@@ -1198,8 +1207,9 @@ async def classify_leak(
     move_seq: int | None,
     last_green_sha: str | None,
     classified_at: datetime,
-) -> bool:
-    """Class an open PENDING row with its search's findings; False, writing nothing, for any other row."""
+) -> LeakRow | None:
+    """Class an open PENDING row with its search's findings, returning it classed; None, writing nothing, for any
+    other row."""
     require_aware('classify_leak classified_at', classified_at)
     return await asyncio.to_thread(
         _classify_leak_sync, store, episode_id, file, leak_class, cause_sha, cause_task_id, move_seq,
@@ -1218,9 +1228,6 @@ def _members_exposed(conn: sqlite3.Connection, move_seq: int | None, moved_sha: 
         'SELECT COALESCE(SUM(members), 0) FROM main_move WHERE run_key IS NOT NULL AND seq > ? AND seq <= ?',
         (move_seq, clear[0]),
     ).fetchone()[0]
-
-
-_OPEN_LEAK = 'WHERE episode_id = ? AND file = ? AND closed_at IS NULL'
 
 
 def _close_leak_sync(
@@ -1250,16 +1257,17 @@ async def close_leak(
     return await asyncio.to_thread(_close_leak_sync, store, episode_id, file, moved_sha, closed_at)
 
 
-def _rekey_leak_episode_sync(store: ScheduleStore, absorbed: str, kept: str) -> int:
+def _rekey_leak_episode_sync(store: ScheduleStore, absorbed: str, kept: str) -> tuple[LeakRow, ...]:
     with _writing(store) as conn:
-        cursor = conn.execute(
-            'UPDATE OR IGNORE leak SET episode_id = ? WHERE episode_id = ? AND closed_at IS NULL', (kept, absorbed),
-        )
-    return cursor.rowcount
+        conn.execute('BEGIN IMMEDIATE')
+        held = {row.file for row in _leak_rows(conn, _EPISODE_OPEN, (absorbed,))}
+        conn.execute(f'UPDATE OR IGNORE leak SET episode_id = ? {_EPISODE_OPEN}', (kept, absorbed))
+        moved = held - {row.file for row in _leak_rows(conn, _EPISODE_OPEN, (absorbed,))}
+        return tuple(row for row in _leak_rows(conn, _EPISODE_OPEN, (kept,)) if row.file in moved)
 
 
-async def rekey_leak_episode(store: ScheduleStore, absorbed: str, kept: str) -> int:
-    """Move *absorbed*'s open rows into *kept*, as the book joined the episodes; returns how many moved.
+async def rekey_leak_episode(store: ScheduleStore, absorbed: str, kept: str) -> tuple[LeakRow, ...]:
+    """Move *absorbed*'s open rows into *kept*, as the book joined the episodes; returns the rows moved.
 
     A row whose file *kept* already holds stays where it is.
     """

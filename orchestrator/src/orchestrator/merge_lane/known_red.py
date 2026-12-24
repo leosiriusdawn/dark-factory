@@ -752,7 +752,10 @@ class KnownRedBook:
                 await self._update(row, changes, updated)
 
     async def join_episodes(self, keep: str, absorbed: str) -> bool:
-        """Move *absorbed*'s entries into *keep*; False when either is absent or already has a fix task."""
+        """Move *absorbed*'s entries into *keep*; False when either is absent or already has a fix task.
+
+        Each entry keeps its own search note, and the fix task's brief carries every distinct note of the episode.
+        """
         async with self._lock:
             return await self._join_episodes(keep, absorbed)
 
@@ -841,7 +844,10 @@ class KnownRedBook:
             return None
         entries = [row.entry for row in rows]
         cause_hint = next((row.cause_hint for row in rows if row.cause_hint), episode_id)
-        brk = MainBreak(category=FIX_CATEGORY, cause_hint=cause_hint, reason=self._composer(entries, rows[0].brief_note))
+        notes = dict.fromkeys(row.brief_note for row in rows if row.brief_note)
+        brk = MainBreak(
+            category=FIX_CATEGORY, cause_hint=cause_hint, reason=self._composer(entries, '\n\n'.join(notes) or None),
+        )
         owner = await self._filer.ensure(brk, project_root=self._project_root)
         return owner.task_id
 

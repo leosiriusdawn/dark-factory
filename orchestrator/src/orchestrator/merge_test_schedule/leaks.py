@@ -25,6 +25,15 @@ class LeakClass(StrEnum):
     UNSETTLED = 'UNSETTLED'
 
 
+class DetectedBy(StrEnum):
+    """What proved the episode's red on main; the known-red book's arm sources, spelled as it spells them."""
+
+    ROOT_CONTROL = 'ROOT_CONTROL'
+    SCAN = 'SCAN'
+    PROBE = 'PROBE'
+    AUDIT = 'AUDIT'
+
+
 class LeakTransition(StrEnum):
     OPENED = 'opened'
     CLASSIFIED = 'classified'
@@ -40,7 +49,7 @@ class LeakRow:
     leak_class: LeakClass
     cause_sha: str | None
     cause_task_id: str | None
-    detected_by: str | None
+    detected_by: DetectedBy | None
     move_seq: int | None
     members_exposed: int | None
     first_red_sha: str | None = None
@@ -60,7 +69,12 @@ class LeakRow:
 
 
 def leak_event_data(transition: LeakTransition, row: LeakRow) -> dict[str, Any]:
-    """The merge_schedule_leak event's data: the same ten keys at every transition, None for what is unknown."""
+    """The merge_schedule_leak event's data: the same ten keys at every transition, None for what is unknown.
+
+    A join of two episodes moves the absorbed episode's open rows to the kept episode's id. Each moved row is
+    announced again under the kept id as 'classified', so the absorbed id's own events of that file end without a
+    close.
+    """
     return {
         'transition': str(transition),
         'episode_id': row.episode_id,
@@ -68,7 +82,7 @@ def leak_event_data(transition: LeakTransition, row: LeakRow) -> dict[str, Any]:
         'leak_class': str(row.leak_class),
         'cause_sha': row.cause_sha,
         'cause_task_id': row.cause_task_id,
-        'detected_by': row.detected_by,
+        'detected_by': None if row.detected_by is None else str(row.detected_by),
         'members_exposed': row.members_exposed,
         'last_green_sha': row.last_green_sha,
         'first_red_sha': row.first_red_sha,

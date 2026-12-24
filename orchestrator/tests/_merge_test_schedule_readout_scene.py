@@ -37,7 +37,7 @@ from orchestrator.flake_ledger import (
 )
 from orchestrator.guard_state import guard_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.leaks import LeakClass, LeakRow
+from orchestrator.merge_test_schedule.leaks import DetectedBy, LeakClass, LeakRow
 from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
@@ -283,14 +283,14 @@ class ReadoutScene:
         """One leak row of *file*, opened and then classed through state.py's leak writers."""
         pending = LeakRow(
             episode_id=episode_id, file=file, leak_class=LeakClass.PENDING, cause_sha=None, cause_task_id=None,
-            detected_by='ROOT_CONTROL', move_seq=None, members_exposed=None, opened_at=RECENT,
+            detected_by=DetectedBy.ROOT_CONTROL, move_seq=None, members_exposed=None, opened_at=RECENT,
         )
         assert asyncio.run(open_leak(self.store, pending))
         classified = classify_leak(
             self.store, episode_id, file, leak_class=LeakClass(leak_class), cause_sha=None,
             cause_task_id=cause_task_id, move_seq=move_seq, last_green_sha=None, classified_at=RECENT,
         )
-        assert asyncio.run(classified)
+        assert asyncio.run(classified) is not None
 
     def outcome_run(
         self,
