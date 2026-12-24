@@ -31,7 +31,8 @@ set -euo pipefail
 #
 # Exit codes: 0 = every selected unit verified fresh, or nothing to restart;
 # 1 = an unknown argument, a failed verify or an unreadable monotonic clock;
-# 2 = --only or --lease-wait usage error; 70 = the fleet_coordination CLI
+# 2 = --only or --lease-wait usage error, or a --drain knob that is not a
+# whole number of seconds; 70 = the fleet_coordination CLI
 # failed while resolving the fleet paths (nothing was written or locked);
 # 75 = another orchestrator-fleet sweep holds the sweep lock, or a live
 # pre-S24-gamma lease names a running sweep.
@@ -247,6 +248,16 @@ DRAIN_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_VERIFY_MAX_WAIT_SECS:-11400}"
 # code, a refused request, or an unwritable request) waits out its busy grace
 # instead of two polls, up to ~660s more each.
 DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS:-10300}"
+# Every knob above that a --drain sweep reads arithmetically or passes on as a
+# count of seconds; drain_knobs_valid refuses the sweep if any is malformed.
+readonly DRAIN_WHOLE_SECONDS_KNOBS=(
+    ORCH_RESTART_FORCE_FIRE_AFTER_SECS
+    ORCH_DRAIN_FRESH_WINDOW_SECS
+    ORCH_DRAIN_POLL_INTERVAL_SECS
+    ORCH_DRAIN_UNKNOWN_GRACE_SECS
+    ORCH_DRAIN_VERIFY_MAX_WAIT_SECS
+    ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS
+)
 # Sweep state written by drain_request_write and read by drain_check_verdict:
 # the requested_ts this sweep wrote for each unit (cleared for a unit that
 # refuses it).
@@ -260,11 +271,34 @@ DRAIN_SWEEP_CEILING_ANNOUNCED=0
 # docstring, task 3852).
 _DRAIN_VERDICT=""
 
-# The lease and CLI helpers are defined HERE, above the argument parser, while
-# every other function is defined below it: the path resolution right after
-# parsing needs fleet_cli, and the EXIT trap armed after it needs
-# lease_release. scripts/tests/test_restart_all_orchestrators.py pins the order
-# parse -> resolve -> trap -> flock -> lease acquire -> enumerate.
+# The lease, CLI and knob helpers are defined HERE, above the argument parser,
+# while every other function is defined below it: the path resolution right
+# after parsing needs fleet_cli, the EXIT trap armed after it needs
+# lease_release, and the knob check under that trap needs drain_knobs_valid.
+# scripts/tests/test_restart_all_orchestrators.py pins the order
+# parse -> resolve -> trap -> knob check -> flock -> lease acquire -> enumerate.
+
+is_whole_seconds() {
+    # A decimal count of seconds: no sign, no fraction, and no leading zero,
+    # which bash arithmetic would read as octal.
+    [[ "$1" =~ ^(0|[1-9][0-9]*)$ ]]
+}
+
+drain_knobs_valid() {
+    # Reports every DRAIN_WHOLE_SECONDS_KNOBS entry set to a value that is not
+    # a whole number of seconds, then returns 1 if there was any. Empty means
+    # the default, as in the ${VAR:-default} assignments. It returns rather
+    # than exits: the caller decides, under the EXIT trap.
+    local knob value valid=0
+    for knob in "${DRAIN_WHOLE_SECONDS_KNOBS[@]}"; do
+        value="${!knob:-}"
+        if [[ -n "$value" ]] && ! is_whole_seconds "$value"; then
+            echo "ERROR: ${knob}='${value}' is not a whole number of seconds; refusing the --drain sweep" >&2
+            valid=1
+        fi
+    done
+    return "$valid"
+}
 
 # Return channel for fleet_cli -- set as module globals, never captured
 # through `local x="$(...)"`, which would hide the status (drain_await_fresh's
@@ -394,7 +428,7 @@ while [[ $# -gt 0 ]]; do
             fi
             ;;
         --lease-wait)
-            if [[ $# -ge 2 && "$2" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            if [[ $# -ge 2 ]] && is_whole_seconds "$2"; then
                 LEASE_WAIT_SECS="$2"
                 shift 2
             else
@@ -432,9 +466,14 @@ fi
 # trapped so a signalled sweep runs the EXIT trap at all. SIGKILL strands the
 # entry, but the kernel drops the lock with the last descriptor, so the next
 # sweep proceeds and displaces it.
+# The drain-knob refusal sits under the traps and before the lock: nothing is
+# locked or written yet, so the trap's release is a no-op there.
 trap release_sweep_state EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+if [[ $DRAIN_ENABLED -eq 1 ]] && ! drain_knobs_valid; then
+    exit 2
+fi
 mkdir -p "$(dirname "$SWEEP_LOCK")"
 exec 9>"$SWEEP_LOCK"
 if ! flock -w "$LEASE_WAIT_SECS" 9; then
@@ -460,7 +499,7 @@ monotonic_secs() {
     local reading=""
     read -r reading _ < "$MONOTONIC_CLOCK_FILE" || true
     reading="${reading%%.*}"
-    if [[ ! "$reading" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    if ! is_whole_seconds "$reading"; then
         echo "ERROR: cannot read a seconds count from monotonic clock ${MONOTONIC_CLOCK_FILE}" >&2
         return 1
     fi
