@@ -7,7 +7,7 @@ connection-open, it skips building the partial UNIQUE index and calls
 :func:`emit_residual_candidate_key_escalation` so an operator sees the
 residuals surfaced as an escalation, not just a log line.
 
-Filing goes through :mod:`fused_memory.middleware._folded_escalation`:
+Filing goes through :mod:`fused_memory.escalators.folded_escalation`:
 
 * Without the optional ``escalation`` workspace package it is a logged no-op,
   so the migration's fail-safe guarantee is never at risk.
@@ -27,14 +27,14 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 
 logger = logging.getLogger(__name__)
 
 # Anchor task_id, so the resulting escalation IDs (e.g.
 # ``esc-candidate-key-migration-1``) are easily greppable and distinct from the
 # path-guard's ``task-path-guard`` series. Must be unique across filers — see
-# the ``middleware/_folded_escalation`` module docstring.
+# the ``escalators/folded_escalation`` module docstring.
 _ANCHOR_TASK_ID: str = 'candidate-key-migration'
 
 _AGENT_ROLE: str = 'fused-memory/candidate-key-migration'

@@ -29,8 +29,8 @@ fails on a collision.
 
 NOT THE HOME FOR the ``submit_or_dedupe`` content-fingerprint family:
 :mod:`fused_memory.middleware.scope_violation_escalator`,
-:mod:`fused_memory.middleware.mem0_update_storm_escalator` and
-:mod:`fused_memory.middleware.entity_mint_storm_escalator`.  They dedupe on
+:mod:`fused_memory.escalators.mem0_update_storm_escalator` and
+:mod:`fused_memory.escalators.entity_mint_storm_escalator`.  They dedupe on
 ``compute_content_fingerprint`` + ``DedupeConfig`` over a cached per-project
 queue, and ``ScopeViolationEscalator._submit`` is already that family's one
 home.  Routing them through here would replace content-fingerprint dedupe with

@@ -1,7 +1,7 @@
 """The write-triage rollout's operator alerts: escalation route, delivery, back-off and reminder (PRD write-triage-shadow §5, leaf η).
 
 One escalation per incident, filed through
-``middleware/_folded_escalation.py::file_folded_escalation``, the route
+``escalators/folded_escalation.py::file_folded_escalation``, the route
 ``server/write_triage.py::emit_triage_fail_open_storm_escalation`` takes, under
 an anchor derived from the alert's outbox key (:func:`alert_anchor`). The durable
 dedup key is the control store's outbox key
@@ -44,12 +44,12 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from fused_memory.config.triage_rollout import TriageRolloutConfig
-from fused_memory.maintenance.triage_audit_ledger import AUDIT_LEDGER_FILENAME
-from fused_memory.middleware._folded_escalation import (
+from fused_memory.escalators.folded_escalation import (
     file_folded_escalation,
     pending_folded_escalations,
     resolve_folded_escalations,
 )
+from fused_memory.maintenance.triage_audit_ledger import AUDIT_LEDGER_FILENAME
 from fused_memory.services.triage_control_store import (
     CONTROL_FILENAME,
     TriageControlStore,

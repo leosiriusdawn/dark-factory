@@ -26,7 +26,7 @@ house pattern for exactly this job:
 
 WHY A CLASS, not the module-function shape of the newer siblings
 :func:`fused_memory.server.markup_tripwire.emit_markup_storm_escalation` and
-:func:`fused_memory.middleware.candidate_key_escalation.emit_residual_candidate_key_escalation`:
+:func:`fused_memory.escalators.candidate_key_escalation.emit_residual_candidate_key_escalation`:
 both of those dedupe by scanning for an already-OPEN escalation for the project,
 which folds every storm in a project into one entry and so cannot attribute a
 burst to the offending ``agent_id``. Attribution is the whole point here — the
@@ -89,7 +89,7 @@ except ImportError:  # pragma: no cover — exercised only in minimal envs
 logger = logging.getLogger(__name__)
 
 
-# Not a ``middleware/_folded_escalation`` filer — see that module's docstring.
+# Not an ``escalators/folded_escalation`` filer — see that module's docstring.
 
 # Anchor task_id used by ``EscalationQueue.make_id`` so the resulting escalation
 # ids (e.g. ``esc-mem0-update-storm-3``) are greppable and distinct from the

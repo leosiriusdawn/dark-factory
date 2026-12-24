@@ -28,8 +28,8 @@ from _triage_controller_fixtures import held_write_lock
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.triage_audit import TriageAuditConfig
+from fused_memory.escalators import folded_escalation
 from fused_memory.maintenance.triage_rollout_status import STATUS_VERSION
-from fused_memory.middleware import _folded_escalation
 from fused_memory.server.triage_alerts import CONTROL_STORE_ANCHOR, fault_alert_key, stop_alert_key
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST
 from fused_memory.server.triage_freeze import current_freeze
@@ -60,7 +60,7 @@ REPLAY_WINDOW = timedelta(hours=1)
 EXIT_OK, EXIT_REFUSED, EXIT_UNREADABLE = 0, 1, 3
 
 _needs_escalation = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
+    not folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
 )
 
 

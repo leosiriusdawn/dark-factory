@@ -13,7 +13,7 @@ import pytest_asyncio
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.config.triage_rollout import TriageRolloutConfig
-from fused_memory.middleware import _folded_escalation
+from fused_memory.escalators import folded_escalation
 from fused_memory.server.triage_alerts import (
     AGENT_ROLE,
     ANCHOR_PREFIX,
@@ -36,7 +36,7 @@ OP_ID = 'op-secret-0042'
 NOTE_TEXT = 'zebra-quill alert note body'
 
 _needs_escalation = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
+    not folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
 )
 
 

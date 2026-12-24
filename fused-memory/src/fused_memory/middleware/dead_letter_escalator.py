@@ -37,7 +37,7 @@ be the ability to switch off the alarm that existed only by accident for three
 and a half months.
 
 WHY THE MODULE-FUNCTION SHAPE, matching
-:mod:`fused_memory.middleware.entity_mint_storm_escalator` rather than the
+:mod:`fused_memory.escalators.entity_mint_storm_escalator` rather than the
 older ``Mem0UpdateStormEscalator`` class. This holds no state: ``project_root``
 arrives as an explicit argument, resolved by the CALLER from
 ``MemoryService._known_projects``, so there is no queue cache to own and no

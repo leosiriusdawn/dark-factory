@@ -30,7 +30,7 @@ so explicitly, because an operator who assumes writes are parked will
 mis-triage the urgency in both directions.
 
 WHY THE MODULE-FUNCTION SHAPE.  fused-memory has two live escalator shapes.
-:mod:`fused_memory.middleware.mem0_update_storm_escalator` is a CLASS holding
+:mod:`fused_memory.escalators.mem0_update_storm_escalator` is a CLASS holding
 per-agent counters, because its operator question is "which agent is looping"
 and folding two agents' storms together would destroy the attribution that
 makes it actionable.  Here attribution is per-PROJECT: the streak is keyed by
@@ -38,7 +38,7 @@ makes it actionable.  Here attribution is per-PROJECT: the streak is keyed by
 ``data/escalations``, and a project's storm has exactly one cause at a time.
 Folding every breach in a project into one entry is therefore not a loss of
 fidelity, it is the correct grain — so this copies the newer module-function
-shape of :mod:`fused_memory.middleware.candidate_key_escalation` instead.
+shape of :mod:`fused_memory.escalators.candidate_key_escalation` instead.
 
 NEVER RAISES, for that module's stated reason and one more: it is called from
 the live memory-write path (via ``asyncio.to_thread`` off
@@ -46,7 +46,7 @@ the live memory-write path (via ``asyncio.to_thread`` off
 already-committed episode's reconcile chain because the COMPLAINT ABOUT the
 write failed.  The repairs it is complaining about have already landed by the
 time this runs; escalation is purely additive.  Filing goes through
-:mod:`fused_memory.middleware._folded_escalation`, which keeps that contract.
+:mod:`fused_memory.escalators.folded_escalation`, which keeps that contract.
 """
 
 from __future__ import annotations
@@ -56,14 +56,14 @@ import logging
 from collections.abc import Sequence
 from typing import Any
 
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 
 logger = logging.getLogger(__name__)
 
 #: Anchor task_id, so the resulting ids (``esc-referent-repair-storm-1``, ...)
 #: are greppable and distinct from the other fused-memory series, and so the
 #: fold has a stable per-project key for "is this alarm already open".  Must be
-#: unique across filers — see the ``middleware/_folded_escalation`` module
+#: unique across filers — see the ``escalators/folded_escalation`` module
 #: docstring.
 _ANCHOR_TASK_ID: str = 'referent-repair-storm'
 

@@ -37,7 +37,7 @@ from shared.project_layout import escalation_queue_dir
 from shared.testing_fake_clock import FakeClock
 from shared.write_queue_statuses import WriteQueueStatus
 
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.scope import configured_primary_root
 from fused_memory.services.billing_exhaustion_alarm import ANCHOR_TASK_ID

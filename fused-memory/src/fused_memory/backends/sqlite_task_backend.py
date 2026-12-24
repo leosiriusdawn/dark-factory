@@ -142,10 +142,10 @@ from fused_memory.backends.task_rows_sql import (
 )
 from fused_memory.backends.task_text_markup_gate import refuse_leaked_task_text
 from fused_memory.config.schema import TaskmasterConfig, TaskStatusConfig
-from fused_memory.middleware.candidate_key import compute_candidate_key
-from fused_memory.middleware.candidate_key_escalation import (
+from fused_memory.escalators.candidate_key_escalation import (
     emit_residual_candidate_key_escalation,
 )
+from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.models.scope import resolve_project_id
 from fused_memory.utils.stage_trace import mark_stage
 

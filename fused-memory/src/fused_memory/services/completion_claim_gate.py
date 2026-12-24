@@ -71,7 +71,7 @@ from typing import Any, Literal
 
 from shared.project_id import fold_project_token
 
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.middleware.recon_claim_verification_guard import (
     _GIT_PROBE_TIMEOUT_SECS,
     _resolve_git_toplevel,
@@ -1166,7 +1166,7 @@ def make_registry_commit_probe(
 # Operator-facing escalation
 # --------------------------------------------------------------------------- #
 #
-# Filed through ``middleware/_folded_escalation`` into the project's own queue.
+# Filed through ``escalators/folded_escalation`` into the project's own queue.
 # The recon_report filer is NOT usable here: it silently DROPS findings when no
 # Stage-2 run is active, and an episode arrives at arbitrary times, so a gate
 # that filed through it would go quiet exactly when nothing else is watching.
