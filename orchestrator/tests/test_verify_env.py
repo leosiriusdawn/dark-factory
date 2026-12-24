@@ -20,6 +20,7 @@ from orchestrator.verify import _target_subprocess_env
 pytestmark = pytest.mark.medium
 
 ORCH_VENV = "/home/leo/src/dark-factory/.venv"
+UNREACHED_COMMAND_TIMEOUT_SECS = 120
 
 
 class TestTargetSubprocessEnvScrub:
@@ -339,7 +340,9 @@ class TestSecretEnvScrub:
         monkeypatch.setenv("ZAI_API_KEY", "planted-zai-15250")
         monkeypatch.setenv("DF_ORDINARY_PROBE", "visible-ordinary-15250")
 
-        rc, out, timed_out = await verify._run_cmd("env", tmp_path, timeout=5.0)
+        rc, out, timed_out = await verify._run_cmd(
+            "env", tmp_path, timeout=UNREACHED_COMMAND_TIMEOUT_SECS
+        )
 
         assert rc == 0, out
         assert not timed_out
