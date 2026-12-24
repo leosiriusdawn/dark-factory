@@ -5637,8 +5637,11 @@ workflows. On this host the watchdog's staleness tier is also 72h, through
 the drop-in `orchestrator-watchdog.service.d/72h-restart-cadence.conf`
 (the committed unit still says 24h). When landed code must go live sooner,
 file an explicit deploy task (`task_kind='deterministic'`, `before_done`
-`scripts/restart-all-orchestrators.sh --drain`, as tasks 2776/5049/7175 do)
-rather than waiting for the window. Where the text below gives the
+`scripts/restart-all-orchestrators.sh --drain --lease-wait 14400`, as tasks
+2776/5049/7175 do without the wait) rather than waiting for the window.
+`--lease-wait` makes a deliberate deploy wait for a sweep that is already
+running instead of failing with 75; it is capped at the tier's lease max-age,
+`python3 -m shared.fleet_coordination lease max-age --tier orchestrator-fleet`. Where the text below gives the
 orchestrator fleet's window as 8h, read 72h; fused-memory's own window is
 still 8h.
 
@@ -5646,7 +5649,8 @@ When landed code or a setting needs only one orchestrator live, for example
 a setting switched on in one project's config, the deploy task passes
 `--drain --only orchestrator-<project>.service` instead (tasks 13006–13009
 do). That unit gets the same merge drain and fresh-start verification, and
-the run takes the fleet lease, but it does NOT stamp the fleet-deploy clock,
+the run takes the orchestrator-fleet sweep lock (pass `--lease-wait SECS` here
+too), but it does NOT stamp the fleet-deploy clock,
 so the other orchestrators still redeploy on the 72h cadence. A UNIT that is
 not a running orchestrator unit exits 2 and restarts nothing.
 
@@ -5839,33 +5843,37 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   expires, so the backstop no longer wins the boundary race purely on poll
   cadence.
 - Task **4755** landed the other half — an **in-flight lease**, the state the
-  clock structurally cannot carry. `scripts/restart-all-orchestrators.sh`
-  writes `data/orchestrator/fleet_redeploy_lease.json` at sweep start,
-  advances its `current_unit` as it works, and removes it on every catchable
-  exit path (success, verify failure, no-units, a trapped SIGTERM/SIGINT).
-  Three readers honor it: the staleness backstop and the merge-landed
-  coordinator both stand down while it is held, and the liveness probe skips
-  its restart for `current_unit` **only** — so a genuinely wedged *other* unit
-  is still revived immediately. A lease counts as held only while its recorded
-  pid is alive **and** it is younger than
-  `orchestrator_restart_lease_max_age_secs` (14400s since task 5371), so a SIGKILLed sweep —
-  the one exit no trap can catch — costs at most one delayed window rather
-  than wedging the fleet.
+  clock structurally cannot carry — and S24 gamma (task 9754) put it under a
+  kernel lock. The lease is one file keyed by tier,
+  `data/orchestrator/fleet_redeploy_lease.json` (`ORCH_FLEET_LEASE`). Each
+  restart script — `restart-all-orchestrators.sh` for `orchestrator-fleet`,
+  `restart-fused-memory.sh` for `fused-memory` — holds an exclusive flock on
+  its tier's sweep lock (`python3 -m shared.fleet_coordination path sweep-lock
+  --tier T`) for its whole life, and the kernel frees it on any exit, SIGKILL
+  included. A second sweep of the same tier exits **75** (`EX_TEMPFAIL`) before
+  any drain request, naming the holder's pid, units and age; the other tier is
+  never refused. A broken lease CLI exits **70** (`EX_SOFTWARE`) having
+  written nothing. Readers judge "in flight" by the same lock: the staleness
+  backstops and the merge-landed coordinators of each tier stand down while
+  their tier's lock is held, and the liveness probe skips only the units in
+  the holder's `current_units`, so a genuinely wedged *other* unit is still
+  revived immediately. Past the tier's max-age
+  (`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`: 14400 s
+  orchestrator-fleet, 3600 s fused-memory) a held sweep reads `overrun` and
+  stays in flight; the hourly page for it arrives with the S24 engine tasks.
+  A `--drain` sweep is kept inside the max-age by the sweep-wide verify-wait
+  ceiling, `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
+  So "one deploy per 8h" is now the normal case rather than merely the intent,
+  but read the clock file's timestamp and the two `FLEET-LEASE:` lines (one per
+  tier, from `--report`) rather than assuming it.
 
-  **Still not guaranteed.** The lease max-age is fixed, and a `--drain` sweep
-  is kept inside it by the sweep-wide verify-wait ceiling, whose default is
-  derived to fit under it in one place:
-  `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
-  One residual remains: a unit that never acknowledges its drain request while
-  merge-busy (pre-5371 code, a refused request, or an unwritable request)
-  waits out its busy grace after the ceiling, and enough of them overrun the
-  lease. A sweep that overruns it loses its lease mid-sweep and degrades to
-  exactly the pre-4755 collision. And the
-  **fused-memory tier has no lease at all** — `fused_memory_staleness_pass`
-  can still collide with its own in-flight `restart-fused-memory.sh`, because
-  fm's clock is likewise stamped only on completion. So "one deploy per 8h" is
-  now the normal case rather than merely the intent, but read the clock file's
-  timestamp and the `FLEET-LEASE:` line rather than assuming it.
+  **Transition (one deploy cycle, decision 3).** A sweep started on pre-gamma
+  code writes the legacy single-tier body; post-gamma readers honour it by pid
+  and age, and a post-gamma `lease acquire` refuses it with 75. Conversely,
+  DF's long-running coordinator on pre-gamma code reads the keyed body as no
+  lease and can fire into a live sweep: the new script then refuses with 75,
+  and the coordinator's on-failure escalation files one "fire-time failure"
+  page. The residual lasts at most one 72 h window.
 
 ### Reading a drain
 
@@ -5875,7 +5883,10 @@ on 2026-10-20 dark-factory, restarted last, sat with its lane halted for
 2 h 13 m while the sweep awaited reify). **Stage A**: the script writes
 `data/fleet/<unit>.drain.json`. The unit's 15 s merge-heartbeat service
 honours the request only for its own systemd `INVOCATION_ID`, a live sweep
-pid, and an age within `orchestrator_restart_lease_max_age_secs`; it then
+pid, and an age within the orchestrator-fleet lease max-age
+(`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`, printed by
+`python3 -m shared.fleet_coordination lease max-age --tier orchestrator-fleet`,
+overridden by `ORCH_FLEET_LEASE_MAX_AGE_SECS`); it then
 halts merge *admission* (no new merges or verify dispatches) without aborting
 in-flight verifies. Every unit later in the order keeps admitting merges
 meanwhile. **Stage B**: the script classifies the heartbeat
@@ -5937,7 +5948,7 @@ its own wait.
 **A stranded halt is bounded, not impossible.** The request is re-evaluated
 on every heartbeat pass and honoured only while the `sweep_pid` recorded IN
 the request file is alive and the request is younger than
-`orchestrator_restart_lease_max_age_secs` (4 h). Once the sweep dies, the next
+orchestrator-fleet lease max-age (4 h; see above). Once the sweep dies, the next
 pass lifts the halt within about 15 s — unless the dead sweep's pid has been
 reused by another process, which reads as alive and keeps the halt until the
 age bound. If `restart_drain.admission_halted` stays true (equally,
@@ -6047,15 +6058,15 @@ listener, so the socket cannot rebind until the process exits, and a combined
 (its stop hook stops the socket too), then
 `systemctl --user start <x>.socket <service>` — what `scripts/setup-host.sh`
 section 4 does for fused-memory. The port is closed for that stop, so
-connected sessions may drop once. Before restarting fused-memory by hand,
-check `systemctl --user is-active fm-staleness-redeploy.service`: the
-fused-memory tier has no restart lease, so a staleness redeploy in flight
-restarts it again underneath you (seen 2026-09-29).
+connected sessions may drop once. Every fused-memory restart through
+`scripts/restart-fused-memory.sh` holds the fused-memory sweep lock, so a
+second one, by hand or the staleness redeploy, exits 75 unless it passes
+`--lease-wait SECS`.
 
 For fused-memory, `scripts/restart-fused-memory.sh --rebind-socket` is the
 procedure: it installs the committed `scripts/fused-memory.socket.template`
-and runs that stop then start. It refuses with exit 3 while
-`fm-staleness-redeploy.service` is active, exits 1 if `/health` never
+and runs that stop then start. It exits 75 during any fused-memory sweep,
+before the gate, the socket install or any restart, exits 1 if `/health` never
 answers, and otherwise exits with `scripts/check_network_exposure.py`'s
 status. The script's header gives the exact sequence and how the mode
 composes with `--now` and `--drain`.
