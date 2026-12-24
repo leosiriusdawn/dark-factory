@@ -185,6 +185,7 @@ class _SchedulerShapedRecorder:
         self.writes.append((task_id, metadata, metadata_mode))
 
 
+@pytest.mark.asyncio
 async def test_the_scheduler_update_task_shape_is_a_task_metadata_writer() -> None:
     recorder = _SchedulerShapedRecorder()
     writer: TaskMetadataWriter = recorder.update_task
