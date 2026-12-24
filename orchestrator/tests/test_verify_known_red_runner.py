@@ -136,7 +136,7 @@ class TestLocalRunner:
         assert flake_gate.judged == []
         assert result.flake_suppression is None
 
-    async def test_a_red_on_a_known_red_and_another_test_keeps_the_other_for_the_flake_gate(self, tmp_path, flake_gate):
+    async def test_a_red_on_a_known_red_and_another_test_reruns_only_the_other(self, tmp_path):
         unscoped = _Unscoped()
 
         result = await _runner(tmp_path, _red(T_ID, V_ID), unscoped, COVER).run_merge_verify('c' * 40, _spec(tmp_path))
@@ -144,7 +144,8 @@ class TestLocalRunner:
         assert not result.passed
         assert result.failing_test_ids == [V_ID]
         assert result.over_known_red == (T,)
-        assert [judged.failing_test_ids for judged in flake_gate.judged] == [[V_ID]]
+        assert result.flake_suppression is not None
+        assert result.flake_suppression.test_ids == (V_ID,)
         assert unscoped.calls == 0
 
     async def test_scenario_45_a_worker_death_red_is_returned_unchanged(self, tmp_path, flake_gate):

@@ -11,6 +11,7 @@ from orchestrator.known_red_wire import (
     WireCover,
     covered_checks_field,
     covered_from_wire,
+    not_passed_over,
 )
 from orchestrator.remote_gate import wire_classes
 from orchestrator.verify import VerifyResult
@@ -60,3 +61,20 @@ def test_the_covered_checks_field_is_bounded_with_an_overflow_count():
     assert field['checks'][0] == {'file': 'tests/test_0.py', 'test_id': 'tests/test_0.py::test_x'}
     assert field['overflow'] == 3
     assert covered_checks_field((), cap=20) == {'checks': [], 'overflow': 0}
+
+
+def test_not_passed_over_drops_both_printed_spellings_of_each_check():
+    ids = ['tests/test_t.py::test_t', 'tests/test_v.py::test_v', 'orchestrator/tests/test_t.py::test_t', 'z::z']
+
+    assert not_passed_over(ids, (T,)) == ['tests/test_v.py::test_v', 'z::z']
+
+
+def test_not_passed_over_without_checks_returns_the_input_as_a_list():
+    ids = ('tests/test_v.py::test_v', 'tests/test_t.py::test_t')
+
+    assert not_passed_over(ids, ()) == list(ids)
+
+
+def test_a_root_module_check_has_only_its_own_id_as_a_spelling():
+    assert ROOT_T.node_ids == frozenset({ROOT_T.test_id})
+    assert T.node_ids == frozenset({T.test_id, f'orchestrator/{T.test_id}'})
