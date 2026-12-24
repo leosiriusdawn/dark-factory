@@ -27,6 +27,9 @@ from shared.prd_attribution_core import (
     parse_link,
 )
 
+# The layering probe spawns one interpreter (docs/test-cost-classes.md).
+pytestmark = pytest.mark.medium
+
 ROOT = '/home/leo/src/dark-factory'
 
 
