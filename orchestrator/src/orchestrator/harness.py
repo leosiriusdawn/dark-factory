@@ -1481,6 +1481,11 @@ def build_train_callback_factory(
             await scheduler.update_task(
                 mid, metadata={MERGE_RETRY_PENDING_KEY: stamp}, metadata_mode='merge',
             )
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp did not land (%s); '
+                'the re-dispatch runs the full pipeline', train_id, mid, exc,
+            )
         except Exception:
             logger.warning(
                 'train %s: member %s — merge_retry_pending stamp failed; the '
@@ -19412,9 +19417,39 @@ class Harness:
                 'Task %s: reblock guard count %d not persisted — withholding the '
                 'flip: %s', task_id, new_count, exc,
             )
+            self._file_reblock_guard_unpersisted_l2(task_id, new_count, exc)
             return False
 
         return True
+
+    def _file_reblock_guard_unpersisted_l2(
+        self, task_id: str, new_count: int, failure: MetadataWriteFailed,
+    ) -> None:
+        """File a born-at-L2 escalation when a withheld flip's counter did not land.
+
+        The escalation that triggered the cascade unblock is already resolved,
+        so without this record the task would stay blocked with nothing in its
+        escalation history saying why.  One pending L2 per task; the no-op,
+        dedup and fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
+        """
+        self._file_deduped_born_at_l2(
+            BornAtL2Alarm(
+                root_cause=f'reblock-guard-unpersisted:{task_id}',
+                task_id=task_id,
+                role='harness-reblock-guard',
+                category=EscalationCategory.INFRA_ISSUE,
+                suggested_action='repend_after_reblock_guard_write',
+                created_reason='reblock-guard-persist-not-landed',
+            ),
+            summary=f'blocked→pending flip withheld: reblock guard count {new_count} did not land',
+            detail=(
+                f'Task {task_id} was due to flip blocked→pending after its escalation '
+                f'resolved, but the reblock_guard counter write (count {new_count}) '
+                f'did not land: {failure}\n\n'
+                f'The flip is withheld because the guard persists before it proceeds. '
+                f'Once the task store accepts writes, re-pend the task by hand.'
+            ),
+        )
 
     def _file_reblock_guard_l2(self, task_id: str, prev_count: int, sig: str) -> None:
         """File a born-at-L2 human escalation when the re-block guard threshold is hit.

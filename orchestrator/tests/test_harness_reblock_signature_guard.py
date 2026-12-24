@@ -259,6 +259,8 @@ async def test_a_refused_counter_persist_withholds_the_flip(harness: Harness, ca
     harness.scheduler.update_task = AsyncMock(
         side_effect=MetadataWriteFailed.refused('42', {'error': 'refused', 'error_type': 'X'}),
     )
+    queue = _make_mock_queue()
+    harness._escalation_queue = queue
     esc = _make_l1_esc(task_id='42', cascade_parent_id='esc-100-1')
 
     with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
@@ -270,6 +272,10 @@ async def test_a_refused_counter_persist_withholds_the_flip(harness: Harness, ca
         r.levelno == logging.WARNING and '42' in r.getMessage() and 'reblock' in r.getMessage()
         for r in caplog.records
     ), caplog.records
+    [filed] = queue._submitted
+    assert (filed.task_id, filed.level, filed.agent_role) == ('42', 2, 'harness-reblock-guard')
+    assert 'did not land' in filed.summary
+    assert 'refused' in filed.detail
 
 
 # ---------------------------------------------------------------------------
