@@ -200,9 +200,7 @@ class _KeptSolo:
 class TestMembersWaitInScan:
     """Row 26: while a scan runs its members are hidden from every pick, and the merger wakes when it ends."""
 
-    async def test_nothing_is_verified_picked_coalesced_or_reserved_until_the_scan_ends(
-        self, tmp_path: Path,
-    ) -> None:
+    async def test_nothing_is_verified_picked_or_reserved_until_the_scan_ends(self, tmp_path: Path) -> None:
         """While the scan is held, A, X and Y arrive. A's waiter has cancelled
         it, so the merger drops it at dequeue and runs a coalescing pass with
         X and Y waiting beside the members; the pass may ask about X and Y,
