@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import os
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
@@ -32,6 +31,7 @@ from _batch_state_scene import (
     task_request,
     tree_tips,
 )
+from _foreign_main_commit import FOREIGN_PATH, move_main_by_a_foreign_commit
 from _merge_lane_fakes import RestartScene, TreeKeyedVerifier, passes, times_out
 
 from orchestrator.event_store import EventType
@@ -68,28 +68,6 @@ def _alone_of(run: Running, reqs: dict[str, MergeRequest], *names: str) -> dict[
 def _calls_of(verifier: TreeKeyedVerifier, task_id: str) -> list[object]:
     """What ``observe`` read during each verify *task_id* owned."""
     return [observed for owner, _files, observed in verifier.calls if owner == task_id]
-
-
-async def _git(repo: Path, *argv: str, env: dict[str, str] | None = None, stdin: bytes | None = None) -> str:
-    proc = await asyncio.create_subprocess_exec(
-        'git', *argv, cwd=repo, env=env, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await proc.communicate(stdin)
-    assert proc.returncode == 0, (argv, err.decode())
-    return out.decode().strip()
-
-
-async def _move_main_by_a_foreign_commit(repo: Path, tmp_path: Path) -> None:
-    """A direct commit onto main made with plumbing only, so no checkout or index of the lane is touched."""
-    env = {**os.environ, 'GIT_INDEX_FILE': str(tmp_path / 'foreign.index')}
-    old = await _git(repo, 'rev-parse', 'refs/heads/main')
-    await _git(repo, 'read-tree', old, env=env)
-    blob = await _git(repo, 'hash-object', '-w', '--stdin', stdin=b'landed elsewhere\n')
-    await _git(repo, 'update-index', '--add', '--cacheinfo', f'100644,{blob},FOREIGN.txt', env=env)
-    tree = await _git(repo, 'write-tree', env=env)
-    new = await _git(repo, 'commit-tree', tree, '-p', old, '-m', 'Foreign landing')
-    await _git(repo, 'update-ref', 'refs/heads/main', new, old)
 
 
 _TRIVIAL = dataclasses.replace(passes('trivially passed').result, trivial=True)
@@ -215,25 +193,31 @@ class TestARedSetMemberRebasedAtTheGate:
         def verdict(files: frozenset[str]) -> VerifyResult:
             if files >= members:
                 return red_with('B3')(files)
-            if {'B2.txt', 'FOREIGN.txt'} <= files:
+            if {'B2.txt', FOREIGN_PATH} <= files:
                 return red_with('B2')(files)
             return passes().result
 
         scene = deep_scene(tmp_path)
         reqs = await _requests(scene, *_BATCH)
         verifier = HoldingTreeVerifier(
-            verdict, hold=lambda files: 'B2.txt' in files and 'S.txt' not in files and 'FOREIGN.txt' not in files,
+            verdict, hold=lambda files: 'B2.txt' in files and 'S.txt' not in files and FOREIGN_PATH not in files,
         )
         async with running(scene, verifier) as run:
             run.put(*reqs.values())
             await run.run.reaches(verifier.entered, label="B2's alone verify under way")
             b2_alone = run.lane.batch_state.alone_reason(reqs['B2'].request_id)
-            await _move_main_by_a_foreign_commit(scene.git_ops.project_root, tmp_path)
+            await move_main_by_a_foreign_commit(scene.git_ops.project_root, tmp_path)
             verifier.release.set()
             statuses = await _statuses(run, reqs)
 
         assert b2_alone is not None and b2_alone.red_set is not None
         assert statuses['B2'] == 'blocked'
+        gate_reasons = [
+            row['data']['reason'] for row in scene.events('reader').fetch_events_after(
+                [EventType.merge_reverify_gate], 0, 1_000,
+            ) if row['task_id'] == 'B2'
+        ]
+        assert gate_reasons == ['disjoint_untrusted']
         rebased = [row for row in _alone_rows(scene) if row['reason'] == 'rebased_head']
         assert rebased == []
         (blocked,) = [row for row in batch_rows(scene, 'blocked') if row['request_id'] == reqs['B2'].request_id]
