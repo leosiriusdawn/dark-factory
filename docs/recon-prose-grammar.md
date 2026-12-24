@@ -4,7 +4,7 @@
 
 This doc is the single home for the design rationale of the recon prose
 grammar's clause boundaries. The grammar itself lives in
-`fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py`:
+`fused-memory/src/fused_memory/recon_state/recon_prose_grammar.py`:
 temporal, batch-plan and proposed-resolution framing, the task-reference
 grammar, clause boundaries, and live-task-status framing. The code keeps contracts and points here as
 `docs/recon-prose-grammar.md §"<heading>"`. Edit the rationale in this doc,
@@ -32,7 +32,7 @@ The guard is RIGHT-SIDE ONLY, deliberately. A left-side lookbehind
 (`(?<!\w)\.`) or a whitespace-on-both-sides rule would also stop splitting
 `'done. Task'`, and that split is the precision guarantee separating
 clause-scoped readers from
-`fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py::is_mixed_temporal_framing`
+`fused-memory/src/fused_memory/recon_state/recon_prose_grammar.py::is_mixed_temporal_framing`
 — it is what keeps `'Task 100 is done. Task 200 is still pending.'` from
 firing. No capture group, either: `re.split` on a capturing pattern
 interleaves the separators into the clause list, and a clause loop would
@@ -44,7 +44,7 @@ Three residuals, accepted:
   tags more of them: one sentence coordinating two tasks with different
   statuses names both. That moves a clause-scoped reader off the
   fail-open-on-under-firing default of
-  `fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py`
+  `fused-memory/src/fused_memory/recon_state/recon_prose_grammar.py`
   toward over-firing.
 
   What bounds that over-fire is the CONSUMER SET, not any property of the
@@ -60,7 +60,7 @@ Three residuals, accepted:
 
   A consumer on a destructive or corpus-tagging path may import this only
   when its attribution does not scale with clause length; otherwise it takes
-  `fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py::STRICT_CLAUSE_BOUNDARY_RE`
+  `fused-memory/src/fused_memory/recon_state/recon_prose_grammar.py::STRICT_CLAUSE_BOUNDARY_RE`
   — the original alphabet, exported once so the divergence needs neither a
   second copy of the pattern nor a second copy of the argument.
   (The task 3403 review had found `services/completion_claim_gate` importing
@@ -82,14 +82,14 @@ the consumers that must NOT track `WIDE_CLAUSE_BOUNDARY_RE`'s widening. This is
 the canonical home of that divergence rationale — importers carry a one-line
 pointer here plus their own path-specific consequence, and nothing else.
 (Hoisted next to
-`fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py::STRICT_CLAUSE_BOUNDARY_RE`
+`fused-memory/src/fused_memory/recon_state/recon_prose_grammar.py::STRICT_CLAUSE_BOUNDARY_RE`
 by the task 3403 review, which found the same ~20-line argument written out
 twice, next to two byte-identical copies of this pattern: free to drift apart,
 and needing every future fix applied twice.)
 
 WHY A SECOND CONSTANT RATHER THAN JUST `WIDE_CLAUSE_BOUNDARY_RE`:
 
-`fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py::WIDE_CLAUSE_BOUNDARY_RE`
+`fused-memory/src/fused_memory/recon_state/recon_prose_grammar.py::WIDE_CLAUSE_BOUNDARY_RE`
 scopes a task-ref association read by the completion-claim gate, which binds
 one nearest ref per marker, and by a report-only audit script. A LONGER clause
 there adds candidate refs or a reviewer's glance and nothing else, so trading

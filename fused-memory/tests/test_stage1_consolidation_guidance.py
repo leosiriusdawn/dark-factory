@@ -16,7 +16,7 @@ agent whose only runtime artifact is its system prompt, and
 stage told to use a tool it does not hold cannot tell why it is missing.
 
 Division of labour with task 3112 (``## Consolidation Gate``, rendered from
-``fused_memory.reconciliation.consolidation_gate``): 3112 owns the TARGET END
+``fused_memory.recon_state.consolidation_gate``): 3112 owns the TARGET END
 STATE; Stage 1's proposal section owns how a cluster is put forward. The end
 state is cross-referenced, never restated (INV-5).
 """

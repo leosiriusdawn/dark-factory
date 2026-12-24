@@ -3505,7 +3505,7 @@ class TaskInterceptor:
         with this project's ``project_id``), so a foreign path in its prose is
         quoted memory content.  Any declared deliverable leaves attribution to
         :meth:`_local_attesting_signals`.  See
-        ``reconciliation/consolidation_gate.py::declared_gate_topic`` and
+        ``recon_state/consolidation_gate.py::declared_gate_topic`` and
         outcome (3) of :mod:`fused_memory.middleware.path_scope_guard`.
 
         "Declares" means ``metadata.files`` carries a value at all, malformed

@@ -1835,7 +1835,7 @@ def create_mcp_server(
     # come from shared.task_statuses (PRD task-status-authority C1/C2,
     # finding 6.4) — the single source of truth:
     #   ACTIVE_TASK_STATUSES  — shared.ACTIVE: non-terminal in-flight statuses
-    #                           (re-exported by fused_memory.reconciliation.task_filter)
+    #                           (re-exported by fused_memory.recon_state.task_filter)
     #   TERMINAL_STATUSES     — shared.TERMINAL: terminal statuses requiring
     #                           reopen_reason to exit (imported directly)
     # Do NOT hardcode this as a literal; use the union so a future status added
@@ -4468,7 +4468,7 @@ def create_mcp_server(
                 # which keeps the submitted text visible, carried in the
                 # canonical's grouped document while marking it as contesting.
                 # There is no gate, no escalation and no operator surface --
-                # reconciliation/consolidation_gate.py keys on a DIFFERENT
+                # recon_state/consolidation_gate.py keys on a DIFFERENT
                 # metadata key (x_recon_consolidation_gate) and never reads
                 # this one. The canonical it contradicts is left exactly as it
                 # was, and nothing is scheduled to settle the disagreement.

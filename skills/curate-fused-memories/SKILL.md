@@ -16,7 +16,7 @@ The moving parts, and where the truth lives:
 
 - **Scope**: the open consolidation gates — every task carrying the metadata key
   `x_recon_consolidation_gate`
-  (`fused-memory/src/fused_memory/reconciliation/consolidation_gate.py::GATE_METADATA_KEY`;
+  (`fused-memory/src/fused_memory/recon_state/consolidation_gate.py::GATE_METADATA_KEY`;
   the auto-refusal kind also carries `human_curator_gate`,
   `shared/src/shared/task_metadata.py::HUMAN_CURATOR_GATE_KEY`) — plus any
   curator-gated task the user names for this sitting. Phase 0a enumerates them.
@@ -368,7 +368,7 @@ every enumeration a gate carries:
 `x_recon_consolidation_gate.provenance.observed_members`,
 `x_recon_consolidation_gate.member_list_hint.ids`, the top-level hand-rolled
 keys in
-`fused-memory/src/fused_memory/reconciliation/consolidation_gate.py::HANDROLLED_MEMBER_KEYS`,
+`fused-memory/src/fused_memory/recon_state/consolidation_gate.py::HANDROLLED_MEMBER_KEYS`,
 and the member ids its description names. Read every member's LIVE
 `metadata.topic` with `get_memory_by_id`. A member already carrying its gate's
 own topic needs no ruling. For every other member, whether one gate lists it or

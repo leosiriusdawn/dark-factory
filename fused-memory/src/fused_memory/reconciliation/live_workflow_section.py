@@ -411,7 +411,7 @@ async def build_live_workflow_snapshot(
     of degradation this task was filed to make visible.
 
     FAN-OUT CAP.  Only the first
-    :data:`~fused_memory.reconciliation.task_filter.MAX_ACTIVE_TASKS_RENDERED`
+    :data:`~fused_memory.recon_state.task_filter.MAX_ACTIVE_TASKS_RENDERED`
     tasks are probed; an overflow is clipped and reported at WARNING
     (``reconciliation.live_workflow_render_capped``, naming total/rendered/
     omitted — no silent truncation, mirroring the

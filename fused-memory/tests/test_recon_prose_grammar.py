@@ -1,4 +1,4 @@
-"""Tests for reconciliation/recon_prose_grammar.py — the recon prose grammar."""
+"""Tests for recon_state/recon_prose_grammar.py — the recon prose grammar."""
 
 from __future__ import annotations
 

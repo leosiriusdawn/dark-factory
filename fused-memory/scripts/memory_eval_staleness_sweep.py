@@ -899,7 +899,7 @@ def combine_surfacing(observations: list[SurfacingObservation]) -> SurfacingObse
 # Family (3) — entries asserting LIVE task state for a terminal task
 #
 # Every predicate this family needs already has a single home in
-# fused_memory.reconciliation.recon_prose_grammar. Nothing here re-derives one:
+# fused_memory.recon_state.recon_prose_grammar. Nothing here re-derives one:
 # TASK_REF_RE decides what a task reference is, and
 # frames_live_task_status_as_current_fact decides what counts as asserting
 # live state. See referenced_task_ids/terminal_staleness for why that matters

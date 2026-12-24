@@ -4,7 +4,7 @@ The migration spans TWO stores
 ------------------------------
 Most of the work patches Mem0 record metadata.  But
 ``metadata.x_recon_consolidation_gate.topic`` is a Tier-C block on **task**
-metadata — read by ``reconciliation/consolidation_gate.py`` and enforced on
+metadata — read by ``recon_state/consolidation_gate.py`` and enforced on
 the ``done`` transition by ``middleware/task_interceptor.py`` — a genuinely
 different store, reached through the MCP server rather than a backend call.
 

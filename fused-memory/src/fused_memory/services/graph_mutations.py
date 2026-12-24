@@ -1369,7 +1369,7 @@ class GraphMutations:
         Enumerates ACTIVE standing rows via ``list_entity_standing_decisions``
         (state=active) and filters to those whose ``entity_uuid`` is one of the
         two merged uuids, flipping each through the single-source
-        :func:`~fused_memory.reconciliation.standing_decision_writer.expire_entity_standing_decision`
+        :func:`~fused_memory.recon_state.standing_decision_writer.expire_entity_standing_decision`
         primitive with ``reason='merge'``. List+filter is used (NOT
         ``get_active_entity_standing_decision``, which raises on >1 active
         grounds for one entity) so this stays robust to the future

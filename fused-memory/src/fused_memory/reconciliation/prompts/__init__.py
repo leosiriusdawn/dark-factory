@@ -281,7 +281,7 @@ def render_entity_standing_decision_write_section() -> str:
     ``DISALLOW_RECON_REPORT_LEDGER_WRITES``, and naming a tool a stage cannot call
     surfaces as a silently missing tool rather than a refusal it could act on.
 
-    Interpolates :data:`~fused_memory.reconciliation.standing_decision_writer.ARM2_MIN_DISTINCT_RUNS`
+    Interpolates :data:`~fused_memory.recon_state.standing_decision_writer.ARM2_MIN_DISTINCT_RUNS`
     into the arm-2 sentence, so the threshold the writer actually enforces reaches the
     agent as a number it can plan toward rather than as a hint it must provoke a
     rejection to read.  Everything else it states is a tool-contract fact with no

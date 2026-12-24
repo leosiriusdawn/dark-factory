@@ -40,7 +40,7 @@ from shared.task_statuses import (
 _LEGACY_TERMINAL = frozenset({'done', 'cancelled'})
 
 # orchestrator/src/orchestrator/task_status.py:24-33 ACTIVE_TASK_STATUSES
-# fused-memory/src/fused_memory/reconciliation/task_filter.py:217-230 ACTIVE_TASK_STATUSES
+# fused-memory/src/fused_memory/recon_state/task_filter.py::ACTIVE_TASK_STATUSES
 _LEGACY_ACTIVE = frozenset(
     {'pending', 'in-progress', 'blocked', 'deferred', 'review', 'merge-deferred'}
 )

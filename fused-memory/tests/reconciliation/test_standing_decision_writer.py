@@ -1,4 +1,4 @@
-"""Tests for fused_memory.reconciliation.standing_decision_writer (task 2895 β).
+"""Tests for fused_memory.recon_state.standing_decision_writer (task 2895 β).
 
 Covers the two-armed evidence gate (``evaluate_evidence_gate``), the
 evidence-ref resolver, and the ``write_entity_standing_decision`` helper that

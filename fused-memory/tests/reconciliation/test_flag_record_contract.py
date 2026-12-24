@@ -1,6 +1,6 @@
 """Unit tests for the Stage-1 flag-family write-boundary contract (task 4863, #3919).
 
-Drives only the public names of ``fused_memory.reconciliation.flag_record_contract``.
+Drives only the public names of ``fused_memory.recon_state.flag_record_contract``.
 """
 
 from __future__ import annotations
