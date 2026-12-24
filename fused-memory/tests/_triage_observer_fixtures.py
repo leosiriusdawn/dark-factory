@@ -26,6 +26,7 @@ from fused_memory.server import triage_prompts
 from fused_memory.server.triage_candidate import (
     CANDIDATE_POLICY,
     CallerControl,
+    CandidateRequest,
     Check,
     TargetRecord,
 )
@@ -135,6 +136,16 @@ class ParentReader:
 
 def parent_record(memory_id: str, text: str = PARENT_TEXT, parent_id: str | None = None) -> TargetRecord:
     return TargetRecord(memory_id=memory_id, text=text, parent_id=parent_id)
+
+
+def live_request(marker: str) -> CandidateRequest:
+    """An ordinary amendment of a re-read live parent, whose child text carries *marker* for a transport."""
+    parent = f'mem-parent-{marker}'
+    return CandidateRequest(
+        decision=attach_decision(parent),
+        child_text=f'{CHILD_TEXT} {marker}',
+        target=parent_record(parent, text=f'{PARENT_TEXT} {marker}'),
+    )
 
 
 def stored_decision() -> BandDecision:
