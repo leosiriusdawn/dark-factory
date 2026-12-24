@@ -134,7 +134,11 @@ class EventType(StrEnum):
     # on both arms.  data: {modules: the needed lock set, requested: the
     # additional modules the refused acquire asked for, persisted: whether the
     # metadata.files write landed, repended: whether the pending write landed,
-    # repend_error: 'Type: message' or null}.  repended=false is the
+    # repend_error: 'Type: message' or null, contested: {path: holder} for each
+    # persisted file whose lock key the refusal named (a holder, a sealed
+    # attempt or a parked owner), spelled by
+    # orchestrator/src/orchestrator/module_charter.py::contested_paths, as on
+    # scope_drift (task 5733)}.  repended=false is the
     # store-unavailable arm: the locks are released and the row is left
     # in-progress for the stranded sweep (docs/task-escalation-state-spec.md §8 E6).
     blast_radius_requeue = 'blast_radius_requeue'

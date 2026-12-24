@@ -159,7 +159,11 @@ from orchestrator.main_health_fix_owner import is_main_health_fix
 from orchestrator.main_replay_conflict import MainReplayConflict
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import (
+    contested_paths,
+    derive_modules,
+    sanitize_files_for_persist,
+)
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
 from orchestrator.passed_over import PassedOverCounter
 from orchestrator.pause_holds import ActiveHolds, PauseHold
@@ -9726,7 +9730,8 @@ class Scheduler:
         files_to_persist = persist_files if persist_files is not None else needed
 
         released: list[str] = []
-        if not additional or self.lock_table.try_acquire_additional(task_id, additional):
+        widen = self.lock_table.acquire_additional(task_id, additional)
+        if widen.granted:
             if additional:
                 # A WIDEN/SHIFT really does take new module locks here, so it
                 # emits a lock_acquired for them like any other acquire.  Without
@@ -9761,7 +9766,7 @@ class Scheduler:
             # Persist metadata.files on EVERY successful refinement (widen,
             # narrow, or shift) — hoisted OUT of `if stale:` so a pure widen
             # persists too (task 2868).  A pure widen advances the lock table
-            # (try_acquire_additional above), plan.files (caller side), and
+            # (acquire_additional above), plan.files (caller side), and
             # _module_cache (below) to the widened set; without this persist it
             # would leave metadata.files a durable strict-subset, and on restart
             # the scheduler would re-derive self.modules from the under-declared
@@ -9814,6 +9819,7 @@ class Scheduler:
             needed_modules=sorted(needed_set),
             additional=additional,
             files_to_persist=files_to_persist,
+            blockers=widen.blockers,
         )
 
     async def _requeue_after_refused_acquire(
@@ -9824,15 +9830,18 @@ class Scheduler:
         needed_modules: list[str],
         additional: list[str],
         files_to_persist: list[str],
+        blockers: tuple[Blocker, ...],
     ) -> BlastRadiusResult:
         """Step 3 of :meth:`handle_blast_radius_expansion`: the lock table refused *additional*, so requeue *task_id*.
 
         Persists metadata.files and the module cache, attempts the pending
-        write, releases every lock, records one ``blast_radius_requeue`` row,
-        and says how the requeue counts.
+        write, releases every lock, records one ``blast_radius_requeue`` row
+        naming each persisted file the refusal contests, with its holder, and
+        says how the requeue counts.
         """
-        # Read what refused it now, before any await lets the lock table move.
-        sealed_only = self._refused_only_by_sealed(task_id, additional)
+        # *blockers* come from the refusing call itself, so no later read of
+        # the lock table can disagree with the decision they explain.
+        sealed_only = self._refused_only_by_sealed(blockers)
         logger.warning(
             f'Task {task_id} needs modules {needed} but locks unavailable. Requeuing.'
         )
@@ -9880,6 +9889,10 @@ class Scheduler:
                         None if repend_error is None
                         else f'{type(repend_error).__name__}: {repend_error}'
                     ),
+                    'contested': dict(contested_paths(
+                        files_to_persist, blockers, self.config.lock_depth,
+                        task_id=task_id,
+                    )),
                 },
             )
         if repend_error is not None:
@@ -9889,9 +9902,9 @@ class Scheduler:
             return BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
         return BlastRadiusResult(applied=False)
 
-    def _refused_only_by_sealed(self, task_id: str, modules: list[str]) -> bool:
-        """Whether every blocker of *task_id* on *modules* is a sealed attempt, and there is one."""
-        blockers = self.lock_table.blockers(task_id, modules)
+    @staticmethod
+    def _refused_only_by_sealed(blockers: tuple[Blocker, ...]) -> bool:
+        """Whether every one of *blockers* is a sealed attempt, and there is one."""
         return bool(blockers) and all(blocker.kind is BlockerKind.SEALED for blocker in blockers)
 
     def note_uncounted_requeue(self, task_id: str) -> None:
