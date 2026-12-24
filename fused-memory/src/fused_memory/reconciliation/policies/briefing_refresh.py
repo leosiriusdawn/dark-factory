@@ -16,7 +16,7 @@ from fused_memory.backends.task_backend_errors import (
     LeakedEnvelopeMarkupError,
 )
 from fused_memory.models.scope import ProjectRoot, ProjectScope
-from fused_memory.reconciliation.task_filter import FilteredTaskTree, available_tree
+from fused_memory.recon_state.task_filter import FilteredTaskTree, available_tree
 
 if TYPE_CHECKING:
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol

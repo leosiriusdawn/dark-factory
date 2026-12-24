@@ -28,6 +28,17 @@ from fused_memory.models.scope import ProjectRoot, ProjectScope
 from fused_memory.recon_state.recon_pool_map import (
     STAGE2_CYCLE_SUMMARY_RECON_POOL as _STAGE2_CYCLE_SUMMARY_RECON_POOL,
 )
+from fused_memory.recon_state.task_filter import (
+    FilteredTaskTree,
+    filter_task_tree,
+    format_task_list,
+    id_key,
+    render_active_section,
+    render_retained_done_tasks,
+    select_done_since_boundary,
+    status_rank,
+    tree_unavailable_notice,
+)
 from fused_memory.reconciliation.blocked_gate_audit_section import (
     render_blocked_gate_audit_section,
 )
@@ -83,17 +94,6 @@ from fused_memory.reconciliation.standing_decision_growth_sweep import (
 from fused_memory.reconciliation.summary_pool import (
     trailing_incomplete_agent_run_ids,
     write_cycle_summary,
-)
-from fused_memory.reconciliation.task_filter import (
-    FilteredTaskTree,
-    filter_task_tree,
-    format_task_list,
-    id_key,
-    render_active_section,
-    render_retained_done_tasks,
-    select_done_since_boundary,
-    status_rank,
-    tree_unavailable_notice,
 )
 from fused_memory.reconciliation.tree_read_instant import resolve_tree_read_instant
 from fused_memory.utils.async_utils import gather_collect

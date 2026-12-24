@@ -43,6 +43,7 @@ from fused_memory.recon_state.recon_prose_grammar import (
     is_batch_plan_framing,
     is_proposed_resolution_framing,
 )
+from fused_memory.recon_state.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.reconciliation.cancel_backstop import CancelBackstop
 from fused_memory.reconciliation.reconciler_escalation import (
     INSTALLED_ESCALATION_QUEUE_FACTORY,
@@ -53,7 +54,6 @@ from fused_memory.reconciliation.reconciler_escalation import (
 from fused_memory.reconciliation.stages.task_knowledge_sync import (
     retire_flag_markers_for_terminal_task,
 )
-from fused_memory.reconciliation.task_filter import ACTIVE_TASK_STATUSES
 from fused_memory.reconciliation.verify import CodebaseVerifier
 from fused_memory.reconciliation.write_outcome import write_error_code
 from fused_memory.services.memory_service import MemoryService

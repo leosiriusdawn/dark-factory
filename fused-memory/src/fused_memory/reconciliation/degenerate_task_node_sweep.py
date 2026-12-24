@@ -55,7 +55,7 @@ from fused_memory.backends.graphiti_client import (
     NodeNotFoundError,
 )
 from fused_memory.backends.identity_lock import IdentityLockBusy
-from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.recon_state.task_filter import FilteredTaskTree
 
 try:
     from escalation.dedupe import file_or_fold_l1

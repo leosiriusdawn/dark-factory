@@ -12,8 +12,8 @@ from datetime import UTC, datetime
 from shared.gate_declaration import gate_declaration
 from shared.timestamps import parse_timestamp_or_warn
 
+from fused_memory.recon_state.task_filter import id_key
 from fused_memory.reconciliation.capped_task_list import render_capped_task_list
-from fused_memory.reconciliation.task_filter import id_key
 
 BLOCKED_GATE_AUDIT_HEADER = '### Blocked Gate-Task Review Audit'
 

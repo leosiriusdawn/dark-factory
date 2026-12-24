@@ -21,7 +21,7 @@ from shared.timestamps import parse_timestamp_or_warn
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.models.reconciliation import FindingSeverity
 from fused_memory.models.scope import ProjectRoot
-from fused_memory.reconciliation.task_filter import (
+from fused_memory.recon_state.task_filter import (
     ACTIVE_TASK_TREE_HEADER,
     ACTIVE_TASK_TREE_TITLE,
     MAX_ACTIVE_TASKS_RENDERED,
