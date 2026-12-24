@@ -1035,6 +1035,7 @@ class Sentinel(StrEnum):
     TRANSCRIPT_ARCHIVAL_STORM = '__transcript_archival_storm__'
     VERIFY_CROSS_CHECK = '__verify_cross_check__'
     WARM_BASE_HARD_DOWN = '__warm_base_hard_down__'
+    WARM_BASE_PIN_FAILED = '__warm_base_pin_failed__'
     WARM_COLD_SHADOW = '__warm_cold_shadow__'
     WARM_COLD_SHADOW_UNPARSEABLE = '__warm_cold_shadow_unparseable__'
     WARM_LANE_STRUCTURAL_EXHAUSTION = '__warm_lane_structural_exhaustion__'

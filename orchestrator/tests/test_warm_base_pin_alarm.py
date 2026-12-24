@@ -21,7 +21,7 @@ from orchestrator.warm_base_promote import (
     promote_if_due,
 )
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 
 _FAILED = PromoteDecision(PromoteReason.PIN_FAILED, None)
 _PINNED = PromoteDecision(PromoteReason.WITHIN_LAG, None)
