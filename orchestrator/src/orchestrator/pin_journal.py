@@ -116,6 +116,7 @@ class PinJournalProjector:
         out.extend(cohort.to_event() for cohort in batch.cohorts)
         if out:
             events.emit_idempotent(out)
+        self._checkpoint_due = False
         if batch.entries or batch.cohorts:
             journal.mark_synced(
                 project_root,
@@ -123,7 +124,6 @@ class PinJournalProjector:
                 cohorts=batch.cohorts,
                 synced_at=now,
             )
-        self._checkpoint_due = False
         if self._last_prune is None or now - self._last_prune >= self._prune_interval:
             journal.prune(project_root, before=now - self._retention)
             self._last_prune = now

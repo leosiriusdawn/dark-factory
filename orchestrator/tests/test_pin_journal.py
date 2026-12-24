@@ -156,12 +156,14 @@ class TestProjection:
         assert len(rig.transitions()) == 2
 
         _sql(rig.store.db_path, 'DROP TRIGGER no_sync')
+        rig.clock.advance(timedelta(minutes=1))
         await rig.tick()
 
         assert rig.projector.consecutive_failures == 0
         ids = Counter(e['data']['mutation_id'] for e in rig.pin_events())
         assert set(ids.values()) == {1}
         assert len(rig.transitions()) == 2
+        assert len(rig.of_type('pin_journal_checkpoint')) == 1
         assert rig.store.journal.sync_state(_PROJECT).synced_seq == 2
 
     async def test_each_tick_projects_at_most_the_batch_limit(self, rig: _Rig) -> None:
