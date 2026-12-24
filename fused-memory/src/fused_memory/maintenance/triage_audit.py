@@ -13,6 +13,11 @@ end:
   froze, with both write-time text hashes;
 * a *changed* op is a baseline link the candidate would have separated
   (STANDALONE or STANDALONE_WITH_PREVIEW); a *retained* link is one it kept;
+* a *treated separation*, a separating verdict whose durable write stored a
+  standalone, is a changed op through its *withheld link*
+  (:func:`withheld_link`). It is rendered and controlled like any change, but
+  it is never a baseline link: the sweep is never asked about it and no sweep
+  label is imputed (PRD §5 Canary);
 * *controls* are retained links chosen deterministically (:class:`ControlSampler`,
   the seeded control sampling of PRD §4): each changed op, in settle order,
   takes the unchosen retained link settled at or before it with the lowest
@@ -129,6 +134,7 @@ from fused_memory.maintenance.triage_sweep_evidence import (
 )
 from fused_memory.server.grouped_read import DEFAULT_AMENDMENT_TEXT_CHARS
 from fused_memory.services.triage_evidence import (
+    SEPARATIONS,
     EpochState,
     EvaluatedCursor,
     EvaluatedTrial,
@@ -165,6 +171,7 @@ __all__ = [
     'run_audit',
     'select_controls',
     'survey_epoch',
+    'withheld_link',
 ]
 
 logger = logging.getLogger(__name__)
@@ -178,7 +185,6 @@ SWEEP_FAMILY: Final = ModelFamily.ANTHROPIC
 #: Wall bound on each of the snapshot's store and ledger reads.
 READ_TIMEOUT_SECONDS: Final = 60.0
 
-_SEPARATIONS: Final = frozenset({ObservedAction.STANDALONE, ObservedAction.STANDALONE_WITH_PREVIEW})
 #: The questions every member is asked on its original pair.
 _PAIR_QUESTIONS: Final[tuple[Question, ...]] = (Question.MEMBERSHIP, Question.HARM)
 
@@ -298,6 +304,29 @@ def baseline_link(trial: EvaluatedTrial) -> BaselineLink | None:
     )
 
 
+def withheld_link(trial: EvaluatedTrial) -> BaselineLink | None:
+    """The link a treated separation's baseline decision made and the live writer withheld; else ``None``.
+
+    The same rule by which ``services/triage_store.py::_evaluable`` keeps its
+    pair: a separating verdict with a standalone receipt. Never examined by the
+    sweep.
+    """
+    record = trial.evidence.record
+    if (
+        _action(trial) not in SEPARATIONS or record.linked_parent_id is not None
+        or record.stored_id is None or record.parent_id is None
+        or record.parent_sha256 is None or record.child_sha256 is None
+    ):
+        return None
+    return BaselineLink(
+        project_id=record.project_id,
+        child_id=record.stored_id,
+        parent_id=record.parent_id,
+        child_sha256=record.child_sha256,
+        parent_sha256=record.parent_sha256,
+    )
+
+
 def _unhashed(trial: EvaluatedTrial) -> bool:
     record = trial.evidence.record
     return record.linked_parent_id is not None and baseline_link(trial) is None
@@ -335,6 +364,8 @@ class Membership:
     retained: tuple[EvaluatedTrial, ...]
     controls: tuple[EvaluatedTrial, ...]
     baseline_links: tuple[BaselineLink, ...]
+    #: Treated separations: changed members whose link was never written, so never sweep-examined.
+    withheld_links: tuple[BaselineLink, ...]
     projects: frozenset[str]
     #: Baseline links whose evaluation is still pending: any could be a separation.
     unevaluated: int
@@ -359,7 +390,7 @@ class Membership:
         )
 
     def role(self, trial: EvaluatedTrial) -> MemberRole:
-        return MemberRole.CHANGED if _action(trial) in _SEPARATIONS else MemberRole.CONTROL
+        return MemberRole.CHANGED if _action(trial) in SEPARATIONS else MemberRole.CONTROL
 
     def items(self) -> tuple[AuditItem, ...]:
         """Every question about every member, in item-id order.
@@ -385,6 +416,7 @@ class Membership:
             'retained': len(self.retained),
             'controls': len(self.controls),
             'baseline_links': len(self.baseline_links),
+            'withheld_links': len(self.withheld_links),
             'unevaluated': self.unevaluated,
             'verdict_lost': self.verdict_lost,
             'evidence_lost': self.evidence_lost,
@@ -460,17 +492,21 @@ async def collect_membership(
         trials.extend(rows)
         after = rows[-1].cursor
     links: dict[BaselineLink, None] = {}
+    withheld: list[BaselineLink] = []
     linked: list[EvaluatedTrial] = []
     changed: list[EvaluatedTrial] = []
     retained: list[EvaluatedTrial] = []
     for trial in trials:
         link = baseline_link(trial)
         if link is None:
+            if (treated := withheld_link(trial)) is not None:
+                withheld.append(treated)
+                changed.append(trial)
             continue
         links[link] = None
         linked.append(trial)
         action = _action(trial)
-        if action in _SEPARATIONS:
+        if action in SEPARATIONS:
             changed.append(trial)
         elif action is ObservedAction.KEEP:
             retained.append(trial)
@@ -487,6 +523,7 @@ async def collect_membership(
         retained=tuple(retained),
         controls=choice.controls,
         baseline_links=tuple(links),
+        withheld_links=tuple(withheld),
         projects=frozenset(trial.evidence.record.project_id for trial in trials),
         unevaluated=sum(1 for trial in linked if _awaiting_verdict(trial)),
         verdict_lost=sum(
