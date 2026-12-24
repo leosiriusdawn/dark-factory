@@ -1967,6 +1967,17 @@ def _extract_cause_hint(output: str) -> str:
     return meaningful[0].strip()[:200]
 
 
+def _failed_line_node_id(line: str) -> str | None:
+    match = _FAILED_LINE_NODEID_RE.match(line)
+    return None if match is None else strip_xdist_group_suffix(match.group(1))
+
+
+def cause_hint_without(test_output: str, node_ids: Collection[str]) -> str:
+    """The cause hint of *test_output* with the FAILED lines of *node_ids* left out, every other line kept."""
+    kept = [line for line in test_output.splitlines() if _failed_line_node_id(line) not in node_ids]
+    return _extract_cause_hint('\n'.join(kept))
+
+
 # ---------------------------------------------------------------------------
 # Failure-anchored excerpting (PART 1, task 2549) — VerifyResult.failure_report
 # used to slice a fixed test_output[-3000:] tail for its "## Test Failures"

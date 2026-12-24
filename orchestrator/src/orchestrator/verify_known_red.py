@@ -131,7 +131,17 @@ def subtract_known_red(result: verify.VerifyResult, cover: WireCover | None) -> 
     if not covered:
         return result
     remaining = without_checks(result, covered)
-    return dataclasses.replace(remaining, passed=not remaining.failing_test_ids, over_known_red=covered)
+    passed = not remaining.failing_test_ids
+    return dataclasses.replace(
+        remaining, passed=passed, cause_hint=_hint_without(result, covered, passed=passed), over_known_red=covered,
+    )
+
+
+def _hint_without(result: verify.VerifyResult, covered: tuple[CoveredCheck, ...], *, passed: bool) -> str:
+    """*result*'s cause hint naming only the failures it still counts; '' once it passes."""
+    if passed:
+        return ''
+    return verify.cause_hint_without(result.test_output, frozenset().union(*(spellings(check) for check in covered)))
 
 
 def _ran_every_test(unit: VerifyUnit) -> bool:
