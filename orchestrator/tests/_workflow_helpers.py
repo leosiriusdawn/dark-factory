@@ -33,7 +33,7 @@ from shared.cli_invoke import PromptBuilder
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.defects import PlanCheck
 from shared.locking import normalize_lock
-from shared.task_metadata_wire import MetadataMode
+from shared.task_metadata_wire import MetadataMode, write_modes
 from shared.task_submit import SubmitFailed, SubmitOutcome
 from shared.testing import make_gate_mock
 from shared.testing_parking_gate import make_parking_gate_mock
@@ -328,15 +328,16 @@ class FakeMetadataBackend:
     Unlike ``FakeScheduler`` — whose ``update_task`` records call arguments and
     persists nothing — this fake keeps a real ``blob`` and models BOTH:
 
-    - fused-memory's #1827 ``metadata_mode`` contract.
-      It models the same per-mode semantics
+    - fused-memory's #1827 ``metadata_mode`` contract.  The mode is resolved by
+      ``shared/src/shared/task_metadata_wire.py::write_modes``, the one resolver
+      the backend (``SqliteTaskBackend.update_task``) also calls, so an
+      unrecognised mode raises the same ``WriteModeError`` before anything is
+      recorded or mutated.  It then applies the per-mode semantics
       ``sqlite_task_backend.py::_merge_metadata`` implements — ``'merge'``
       shallow last-write-wins (supplied keys overwrite wholesale, omitted keys
       preserved), ``'replace'`` whole-blob overwrite, ``'additive'`` recursive
       list union+dedup / dict-recursive / scalar OLD-wins (see
-      ``_merge_values_additive`` above).  An unrecognised mode raises rather
-      than silently degrading to ``'merge'`` — the backend validates against
-      ``_METADATA_MODES`` too.
+      ``_merge_values_additive`` above).
     - the scheduler-side ``metadata.files`` persist that
       ``scheduler.py::Scheduler.handle_blast_radius_expansion(persist_files=...)``
       performs via ``scheduler.py::Scheduler._persist_files_metadata``, whose
@@ -383,24 +384,25 @@ class FakeMetadataBackend:
         *,
         metadata_mode: MetadataMode,
     ) -> bool:
+        mode, _ = write_modes(
+            metadata_present=True, metadata_mode=metadata_mode, text_present=False,
+        )
+        assert mode is not None  # write_modes resolves a mode whenever metadata is sent
         self.update_task_calls.append({
             'task_id': task_id,
             'metadata': metadata,
             'metadata_mode': metadata_mode,
         })
         payload = json.loads(metadata) if isinstance(metadata, str) else (metadata or {})
-        effective = metadata_mode
-
-        if effective == 'merge':
-            self.blob = {**self.blob, **payload}
-        elif effective == 'replace':
-            self.blob = dict(payload)
-        elif effective == 'additive':
-            merged = _merge_values_additive(self.blob, payload)
-            assert isinstance(merged, dict)
-            self.blob = merged
-        else:
-            raise ValueError(f'unsupported metadata_mode: {effective!r}')
+        match mode:
+            case 'merge':
+                self.blob = {**self.blob, **payload}
+            case 'replace':
+                self.blob = dict(payload)
+            case 'additive':
+                merged = _merge_values_additive(self.blob, payload)
+                assert isinstance(merged, dict)
+                self.blob = merged
         return True
 
     async def handle_blast_radius_expansion(
