@@ -1259,7 +1259,8 @@ class TestTheReadoutOverALaneThatScansAndSizes:
         head, tail = no_rows_line.split('\0')
         for title, lines in out.items():
             assert lines, title
-            assert not [line for line in lines if line.startswith(head) and line.endswith(tail)], (title, lines)
+            no_rows = [line for line in lines if line.startswith(head) and line.endswith(tail)]
+            assert bool(no_rows) is (title in _KNOWN_RED_SECTIONS), (title, lines)
 
         (scan,) = scan_rows(scene)
         scanned = {(s['check']['kind'], s['check']['module']) for tree in scan['trees'] for s in tree['statuses']}
@@ -1273,6 +1274,15 @@ class TestTheReadoutOverALaneThatScansAndSizes:
         plans = [row for row in event_rows(scene, EventType.merge_observation) if row['rule_plan'] is not None]
         assert out['rates'][-1] == f'  from {len(plans)} plans'
         assert 'cleared' in {row['kind'] for row in batch_rows(scene, 'landed')}
+
+
+#: The readout's known-red sections (task 12442): this scene runs no known-red book, so each prints no rows.
+_KNOWN_RED_SECTIONS = frozenset({
+    'verifies that passed over a known red',
+    'known-red releases, by source and by release count',
+    'leaks by class',
+    'landed requests named as a causing landing',
+})
 
 
 def _run_readout(db: Path, capsys: pytest.CaptureFixture[str]) -> str:

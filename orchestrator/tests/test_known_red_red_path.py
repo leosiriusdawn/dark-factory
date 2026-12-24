@@ -103,7 +103,6 @@ class _Scene:
         self.book_scene = book
         self.tasks: set[asyncio.Task[Any]] = set()
         self.runner = ByCheckRunner()
-        self.scanning = False
         #: The dry runs and main probes the reds spawned, each cancelled before it ran any git.
         self.dry_run_tasks: list[asyncio.Task[Any]] = []
         self.probe_tasks: list[asyncio.Task[Any]] = []
@@ -113,9 +112,7 @@ class _Scene:
         return self.book_scene.db
 
     def handles(self) -> KnownRedHandles:
-        return KnownRedHandles(
-            self.book_scene.book, LogControls(self.tasks, run=self.runner), scanning=lambda: self.scanning,
-        )
+        return KnownRedHandles(self.book_scene.book, LogControls(self.tasks, run=self.runner))
 
     def context(self, *checks: FileCheck, with_book: bool = True, **overrides: Any) -> RedVerifyContext:
         fields: dict[str, Any] = {
@@ -305,7 +302,6 @@ class TestTodaysPath:
     async def test_a_red_that_will_be_scanned_gets_no_control(self, scenes) -> None:
         scene = await scenes()
         scene.runner.failing = frozenset({T.test_id})
-        scene.scanning = True
 
         outcome = await scene.red(T, own_members=2, will_be_scanned=True)
 

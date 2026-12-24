@@ -5247,7 +5247,10 @@ class SpeculativeMergeWorker:
         # The known-red book (task 12435): its detached controls run in the worker's background set.
         self._known_red: KnownRedHandles | None = known_red_handles(
             known_red_book, self._background_tasks, run=root_control_run,
-            prefetch=known_red_prefetch, scanning=lambda: self._scan_queue.scanning,
+            prefetch=known_red_prefetch,
+            would_scan=lambda own_members, facts, tree, result: self._scan_queue.would_scan(
+                own_members, facts, tree, result,
+            ),
         )
         self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(
@@ -5300,6 +5303,7 @@ class SpeculativeMergeWorker:
             wake=lambda: self._resume_signal.set(),
             spawn_probe=self._spawn_scan_probe,
             background_tasks=self._background_tasks,
+            known_red_book=lambda: None if self._known_red is None else self._known_red.book,
         )
         self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
