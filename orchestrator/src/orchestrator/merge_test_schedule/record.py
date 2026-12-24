@@ -389,8 +389,8 @@ async def _planned(
     cursor: int | None,
     now: datetime,
 ) -> ScheduledDispatch:
-    store = dispatch.store
-    assert store is not None
+    store, git = dispatch.store, dispatch.git
+    assert store is not None and git is not None
     schedule = config.merge_test_schedule
     mode_state = await read_mode_state(store)
     if isinstance(mode_state, ScheduleUnavailable):
@@ -409,7 +409,7 @@ async def _planned(
     since = now - timedelta(days=schedule.older_red_days)
     flake_rows = await asyncio.to_thread(recent_red_rows, project_root, since)
     snapshot = await read_snapshot(
-        store, _git_of(config), flake_rows, dispatch.tree.tree, dispatch.tree.in_flight_below, module_configs,
+        store, git, flake_rows, dispatch.tree.tree, dispatch.tree.in_flight_below, module_configs,
         frozenset(), False, now, config=schedule, cursor=at,
     )
     if isinstance(snapshot, ScheduleUnavailable):

@@ -682,17 +682,24 @@ async def read_snapshot(
     )
 
 
+def _line_of_main(git: ScheduleGit, history_cap: int) -> _MainLine | None:
+    """Main's first-parent line from its current head, with no recorded moves; None when git cannot list it."""
+    head = git.main_head()
+    if head is None:
+        return None
+    listing = git.first_parent(head, history_cap)
+    return None if listing is None else _main_line((), listing)
+
+
 def _held_newer(git: ScheduleGit, held: Mapping[str, str], tip_commit: str, history_cap: int) -> frozenset[str]:
     """The paths whose held covered commit is placed strictly newer on main than *tip_commit*; none if unplaced."""
     if not held:
         return frozenset()
-    head = git.main_head()
-    listing = None if head is None else git.first_parent(head, history_cap)
-    if listing is None:
+    line = _line_of_main(git, history_cap)
+    if line is None:
         return frozenset()
-    line = _main_line((), listing)
     tip = line.position(git, tip_commit)
-    if tip is None:
+    if tip is None or tip == 0:
         return frozenset()
     placed = {commit: line.position(git, commit) for commit in set(held.values())}
     return frozenset(path for path, commit in held.items() if _placed_above(placed[commit], tip))
@@ -1060,12 +1067,13 @@ def last_green_main_commit(
     except sqlite3.Error as exc:
         logger.warning('merge test schedule: no last green commit for %s; %s: %s', path, store.path, exc)
         return None
-    head = None if row is None else git.main_head()
-    listing = None if row is None or head is None else git.first_parent(head, history_cap)
-    if row is None or listing is None:
+    if row is None:
         return None
-    position = _main_line((), listing).position(git, row[0])
-    return None if position is None else listing[position]
+    line = _line_of_main(git, history_cap)
+    if line is None:
+        return None
+    position = line.position(git, row[0])
+    return None if position is None else line.listing[position]
 
 
 def left_out_at(store: ScheduleStore, moved_tip: str, path: str) -> bool | None:

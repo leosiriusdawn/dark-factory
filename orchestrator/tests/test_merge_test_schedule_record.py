@@ -24,9 +24,7 @@ from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import (
     FileClass,
     Mode,
-    Prices,
     RunReason,
-    ScheduleParams,
 )
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
@@ -83,13 +81,11 @@ from orchestrator.verify_evidence import (
 )
 
 NOW = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
-PARAMS = ScheduleParams(
-    Prices(leak_full_runs=25, delay_full_runs_per_request=0.05, false_red_full_runs=0.05),
-    bound_main_moves=8,
-    recent_red_days=7,
-    older_red_days=28,
+_SCHEDULE = MergeTestScheduleConfig(
+    leak_price_full_runs=25, delay_price_full_runs_per_request=0.05, false_red_price_full_runs=0.05,
+    bound_main_moves=8, recent_red_days=7, older_red_days=28,
 )
-_SCHEDULE = MergeTestScheduleConfig()
+PARAMS = _SCHEDULE.schedule_params()
 A1, A2 = 'a/tests/test_1.py', 'a/tests/test_2.py'
 B3, B4 = 'b/tests/test_3.py', 'b/tests/test_4.py'
 ENUMERATION = (A1, A2, B3, B4)
