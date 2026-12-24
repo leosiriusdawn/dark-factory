@@ -238,7 +238,7 @@ class TestAssertSyntheticUnits:
         )
 
 
-def test_df_pytest_isolation_stays_stdlib_and_pytest_only() -> None:
+def test_df_pytest_isolation_imports_only_stdlib_pytest_and_shared_leaves() -> None:
     """The import constraint the module docstring states, pinned.
 
     Every subproject conftest imports ``df_pytest_isolation`` and must be able

@@ -169,6 +169,13 @@ class TestTheProtectedTableIsFleetCoordinations:
     def test_the_redirect_only_set_is_the_redirect_only_files(self) -> None:
         assert {f.relpath for f in PROTECTED_FILES if f.redirect_only} == REDIRECT_ONLY_RELPATHS
 
+    def test_every_protected_file_has_a_distinct_basename(self) -> None:
+        """The suite-wide redirect names each tmp file by its relpath's basename,
+        so two protected files sharing one would share one redirected file."""
+        basenames = [Path(f.relpath).name for f in PROTECTED_FILES]
+
+        assert len(set(basenames)) == len(basenames), basenames
+
     @pytest.mark.parametrize('state_file', list(SUPERVISION_STATE.values()), ids=list(SUPERVISION_STATE))
     def test_a_supervision_state_file_is_never_change_detected(
         self, tmp_path: Path, state_file,

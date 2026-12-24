@@ -320,7 +320,7 @@ anywhere.  escalation/tests/conftest.py imports this module BEFORE it installs
 its ``shared`` stub, so the leaf loads through the real package there and the
 stub stands down.  Any third-party import a leaf grew would still break
 collection, which
-``tests/scripts/test_fleet_dir_isolation.py::test_df_pytest_isolation_stays_stdlib_and_pytest_only``
+``tests/scripts/test_fleet_dir_isolation.py::test_df_pytest_isolation_imports_only_stdlib_pytest_and_shared_leaves``
 catches.
 
 The other first-party import is ``df_test_environment``, a root sibling under
@@ -594,10 +594,14 @@ PROTECTED_DEPLOY_CLOCK_ENV_VARS: dict[str, str] = {f.relpath: f.env_var for f in
 #
 # ACCEPTED RESIDUAL, named rather than left to be discovered: a spawner that
 # HARDCODES one of these paths instead of reading its env var is no longer
-# detected. Nothing in the repo does that; what keeps it true is that every
-# reader resolves them through shared.fleet_coordination.resolve(), plus the
+# detected. Today what keeps that harmless is the suite-wide redirect plus the
 # per-test monkeypatch.setenv('ORCH_FLEET_LEASE', ...) discipline the existing
-# lease tests follow. The behaviour above is pinned by
+# lease tests follow: some readers still build these paths themselves (the
+# harness joins its project root to its own relpaths, the restart script keeps
+# literal defaults, the dashboard watchdog derives its state path from its
+# REPO_DIR). Every reader resolving them through
+# shared.fleet_coordination.resolve(), enforced by S24 omega's guard, makes it
+# structural once S24 gamma and delta land. The behaviour above is pinned by
 # tests/scripts/test_deploy_clock_isolation.py::TestALeaseOnlyChangeIsNeverReported
 # and ::TestTheProtectedTableIsFleetCoordinations.
 REDIRECT_ONLY_RELPATHS: frozenset[str] = frozenset(

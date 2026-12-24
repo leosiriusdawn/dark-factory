@@ -25,6 +25,7 @@ from collections.abc import Callable
 
 import _watchdog_crash_loop as crash_loop
 import pytest
+import shared.fleet_coordination as fleet_coordination
 from fake_uv import argv_flag, recorded_argvs, write_fake_uv
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
@@ -34,7 +35,6 @@ from shared.fleet_coordination import (
     REDEPLOY_LEASE,
     FleetFile,
     Tier,
-    lease_max_age_secs,
     resolve,
 )
 from shared.testing_script_virtual_clock import install_virtual_clock
@@ -2497,21 +2497,30 @@ _FLEET_PATH_ENV_VARS = (
 
 
 def test_watchdog_fleet_paths_and_lease_age_come_from_fleet_coordination(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
 ) -> None:
     """The watchdog's fleet paths and lease bound are C1's, resolved with no override.
 
     Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1.
-    Compared through resolve(<file>, {}), never against REPO_DIR: on a
-    `git clone --local` gate fleet_home() is the clone while REPO_DIR is not.
+    C1's home and lease bound are moved to values no other source could
+    produce: on this host the live fleet_home() equals the watchdog's REPO_DIR
+    and the old int-env parse also gives 14400, so comparing against the live
+    C1 answers would pass a watchdog that never adopted C1.
     """
     for var in _FLEET_PATH_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
+    home = tmp_path / "fleet-home"
+    monkeypatch.setattr(fleet_coordination, "fleet_home", lambda: home)
+    monkeypatch.setattr(
+        fleet_coordination,
+        "LEASE_MAX_AGE_SECS",
+        types.MappingProxyType({Tier.ORCHESTRATOR_FLEET: 12345, Tier.FUSED_MEMORY: 678}),
+    )
     wdog = _load_watchdog()
-    assert str(resolve(FLEET_DEPLOY_CLOCK, {})) == wdog.FLEET_DEPLOY_CLOCK_PATH
-    assert str(resolve(REDEPLOY_LEASE, {})) == wdog.FLEET_LEASE_PATH
-    assert str(resolve(FM_DEPLOY_CLOCK, {})) == wdog.FM_DEPLOY_CLOCK_PATH
-    assert lease_max_age_secs(Tier.ORCHESTRATOR_FLEET, {}) == wdog.FLEET_LEASE_MAX_AGE_SECS
+    assert str(home / FLEET_DEPLOY_CLOCK.relpath) == wdog.FLEET_DEPLOY_CLOCK_PATH
+    assert str(home / REDEPLOY_LEASE.relpath) == wdog.FLEET_LEASE_PATH
+    assert str(home / FM_DEPLOY_CLOCK.relpath) == wdog.FM_DEPLOY_CLOCK_PATH
+    assert wdog.FLEET_LEASE_MAX_AGE_SECS == 12345
 
 
 @pytest.mark.parametrize(
