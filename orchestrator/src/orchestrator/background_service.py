@@ -48,6 +48,14 @@ class BackoffPolicy:
         return self.delay_secs
 
 
+class FailureStreakPort(Protocol):
+    """Where a BackgroundService reports a persistent failure streak and the first healthy pass after one."""
+
+    def on_streak(self, name: str, consecutive: int, exc: Exception) -> None: ...
+
+    def on_recovered(self, name: str) -> None: ...
+
+
 @dataclass
 class BackgroundService:
     """A named, periodic, sleep-first background loop with a bounded stop.
@@ -58,6 +66,11 @@ class BackgroundService:
     ``_warm_lane_gc_loop`` — see harness.py). ``start()``/``stop()`` are
     idempotent; ``stop_timeout_secs`` is read by ``LifecycleRegistry.stop_all``
     to bound how long a wedging service may delay shutdown (LR-2).
+
+    A failure streak is reported to ``failure_streak`` at the last logged
+    failure, the moment the loop would otherwise go silent, and its end is
+    reported at the next successful pass. Recovery is owed from start, since a
+    predecessor process may have reported a streak nobody closed.
     """
 
     name: str
@@ -66,8 +79,22 @@ class BackgroundService:
     backoff: BackoffPolicy
     stop_timeout_secs: float
     max_failure_logs: int
+    failure_streak: FailureStreakPort | None = None
     _task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _consecutive_failures: int = field(default=0, init=False, repr=False)
+    _recovery_owed: bool = field(default=True, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.max_failure_logs < 1:
+            raise ValueError(
+                f'{self.name}: max_failure_logs must be >= 1 (the failure streak is'
+                f' reported at that failure); got {self.max_failure_logs!r}'
+            )
+
+    @property
+    def consecutive_failures(self) -> int:
+        """How many passes in a row have failed; 0 after a successful pass."""
+        return self._consecutive_failures
 
     def start(self) -> None:
         """Start the loop task, deduping against an already-live task."""
@@ -88,24 +115,48 @@ class BackgroundService:
         ``self.backoff`` so a pass that fails immediately can never
         tight-spin. A successful pass resets the consecutive-failure counter
         so a later failure streak logs again.
+
+        The last logged failure reports the streak through ``failure_streak``,
+        and the next successful pass reports its recovery. A port that raises
+        is logged and swallowed: it neither ends the loop nor counts as a
+        failed pass.
         """
         while True:
             try:
                 await asyncio.sleep(self.interval_secs)
                 await self.pass_fn()
-                self._consecutive_failures = 0
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if self._consecutive_failures < self.max_failure_logs:
-                    logger.error(
-                        '%s pass failed: %s: %s',
-                        self.name,
-                        type(exc).__name__,
-                        exc,
-                    )
-                self._consecutive_failures += 1
+                self._note_failure(exc)
                 await asyncio.sleep(self.backoff.delay_for(self._consecutive_failures))
+            else:
+                self._note_success()
+
+    def _note_failure(self, exc: Exception) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures > self.max_failure_logs:
+            return
+        logger.error('%s pass failed: %s: %s', self.name, type(exc).__name__, exc)
+        if self._consecutive_failures == self.max_failure_logs:
+            self._recovery_owed = True
+            self._report(lambda port: port.on_streak(self.name, self._consecutive_failures, exc))
+
+    def _note_success(self) -> None:
+        self._consecutive_failures = 0
+        if self._recovery_owed:
+            self._recovery_owed = False
+            self._report(lambda port: port.on_recovered(self.name))
+
+    def _report(self, call: Callable[[FailureStreakPort], None]) -> None:
+        if self.failure_streak is None:
+            return
+        try:
+            call(self.failure_streak)
+        except Exception as exc:
+            logger.error(
+                '%s failure-streak report failed: %s: %s', self.name, type(exc).__name__, exc
+            )
 
     async def stop(self) -> None:
         """Cancel the loop task, suppress CancelledError, and clear the slot.
