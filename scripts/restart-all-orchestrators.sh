@@ -31,8 +31,9 @@ set -euo pipefail
 #
 # Exit codes: 0 = every selected unit verified fresh, or nothing to restart;
 # 1 = an unknown argument, a failed verify or an unreadable monotonic clock;
-# 2 = --only or --lease-wait usage error, or a --drain knob that is not a
-# whole number of seconds; 70 = the fleet_coordination CLI
+# 2 = --only or --lease-wait usage error, an ORCH_RESTART_CONCURRENCY that is
+# not a positive whole number, or a --drain knob that is not a whole number of
+# seconds; 70 = the fleet_coordination CLI
 # failed while resolving the fleet paths (nothing was written or locked);
 # 75 = another orchestrator-fleet sweep holds the sweep lock, or a live
 # pre-S24-gamma lease names a running sweep.
@@ -123,6 +124,12 @@ set -euo pipefail
 # SIGKILLed sweep cannot leave a merge lane halted.
 #
 # Env knobs (all optional, ${VAR:-default} style):
+#   ORCH_RESTART_CONCURRENCY              the most restart jobs in flight at
+#                                         once, on every sweep (default: 2:
+#                                         each restart runs crash recovery,
+#                                         warm-lane prewarm and a first
+#                                         scheduler tick, so cold starts are
+#                                         not stacked)
 #   ORCH_FLEET_DIR, ORCH_FLEET_DEPLOY_CLOCK, ORCH_FLEET_LEASE
 #                                         the fleet heartbeat dir, the deploy
 #                                         clock and the lease (whose sibling
@@ -201,6 +208,7 @@ VERIFY_TIMEOUT="${RESTART_VERIFY_TIMEOUT:-30}"
 # could starve a legitimately slow-draining unit restarted late in the run of
 # its full grace, reintroducing the exact false-FAILED escalation this fixes.
 VERIFY_GRACE="${RESTART_VERIFY_GRACE_SECS:-120}"
+RESTART_CONCURRENCY="${ORCH_RESTART_CONCURRENCY:-2}"
 SELF_UNIT="${SELF_UNIT:-orchestrator-dark-factory.service}"
 MONOTONIC_CLOCK_FILE="${ORCH_RESTART_MONOTONIC_CLOCK:-/proc/uptime}"
 
@@ -286,7 +294,8 @@ _DRAIN_VERDICT=""
 # The lease, CLI and knob helpers are defined HERE, above the argument parser,
 # while every other function is defined below it: the path resolution right
 # after parsing needs fleet_cli, the EXIT trap armed after it needs
-# lease_release, and the knob check under that trap needs drain_knobs_valid.
+# lease_release, and the knob checks under that trap need
+# restart_concurrency_valid and drain_knobs_valid.
 # scripts/tests/test_restart_all_orchestrators.py pins the order
 # parse -> resolve -> trap -> knob check -> flock -> lease acquire -> enumerate.
 
@@ -310,6 +319,15 @@ drain_knobs_valid() {
         fi
     done
     return "$valid"
+}
+
+restart_concurrency_valid() {
+    # A positive decimal count: no sign, fraction, whitespace or leading zero.
+    # Returns rather than exits, like drain_knobs_valid.
+    if [[ ! "$RESTART_CONCURRENCY" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: ORCH_RESTART_CONCURRENCY='${RESTART_CONCURRENCY}' is not a positive whole number; refusing the sweep" >&2
+        return 1
+    fi
 }
 
 # Return channel for fleet_cli -- set as module globals, never captured
@@ -478,11 +496,14 @@ fi
 # trapped so a signalled sweep runs the EXIT trap at all. SIGKILL strands the
 # entry, but the kernel drops the lock with the last descriptor, so the next
 # sweep proceeds and displaces it.
-# The drain-knob refusal sits under the traps and before the lock: nothing is
+# The knob refusals sit under the traps and before the lock: nothing is
 # locked or written yet, so the trap's release is a no-op there.
 trap release_sweep_state EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+if ! restart_concurrency_valid; then
+    exit 2
+fi
 if [[ $DRAIN_ENABLED -eq 1 ]] && ! drain_knobs_valid; then
     exit 2
 fi
