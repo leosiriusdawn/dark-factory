@@ -8,22 +8,19 @@ clock is a SettableClock the test moves.
 from __future__ import annotations
 
 import asyncio
-import collections
-import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from _triage_controller_fixtures import refused
 from _triage_observer_fixtures import (
-    CandidateTransport,
+    GatedTransport,
     SettableClock,
     live_request,
     throttled,
 )
 
 from fused_memory.config.triage_rollout import TriageRolloutConfig
-from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.server.triage_candidate import (
     CallFault,
     CandidateAction,
@@ -39,48 +36,7 @@ from fused_memory.server.triage_candidate_lane import (
 )
 
 CONFIG = TriageRolloutConfig()
-_MARKER = re.compile(r'lane-[a-z0-9]+')
 BUDGET = 15.0
-
-
-class GatedTransport:
-    """Each trial's calls wait on that trial's own gate; answers pass unless *scripts* says otherwise."""
-
-    def __init__(self, scripts: dict[str, BaseException] | None = None) -> None:
-        self._answers = CandidateTransport(scripts, yields=0)
-        self._gates: dict[str, asyncio.Event] = collections.defaultdict(asyncio.Event)
-        self._arrivals: dict[str, asyncio.Event] = collections.defaultdict(asyncio.Event)
-        self._active: collections.Counter[str] = collections.Counter()
-        self.peak = 0
-        self.arrived: list[str] = []
-        self.cancelled: set[str] = set()
-
-    def script(self, marker: str, answer: BaseException) -> None:
-        self._answers.scripts[marker] = answer
-
-    def release(self, *markers: str) -> None:
-        for marker in markers:
-            self._gates[marker].set()
-
-    async def entered(self, marker: str) -> None:
-        await self._arrivals[marker].wait()
-
-    async def __call__(self, **request: Any) -> ResponsesReply:
-        found = _MARKER.search(request['user_content'])
-        assert found is not None, 'every lane test request carries a lane- marker'
-        marker = found.group(0)
-        self.arrived.append(marker)
-        self._arrivals[marker].set()
-        self._active[marker] += 1
-        self.peak = max(self.peak, len(+self._active))
-        try:
-            await self._gates[marker].wait()
-        except asyncio.CancelledError:
-            self.cancelled.add(marker)
-            raise
-        finally:
-            self._active[marker] -= 1
-        return await self._answers(**request)
 
 
 async def _settle() -> None:
