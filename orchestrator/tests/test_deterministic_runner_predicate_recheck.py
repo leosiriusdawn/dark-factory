@@ -24,7 +24,7 @@ from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE, DeterministicRunner
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.scheduler import TaskAssignment, TerminalExitRejection
+from orchestrator.scheduler import SetTaskStatusRejected, TaskAssignment, TerminalExitRejection
 from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
@@ -411,8 +411,8 @@ class TestRearmWriteFailures:
         ).isoformat()
 
     @pytest.mark.parametrize(('status_error', 'named'), [
-        (TerminalExitRejection(TASK_ID, old_status='cancelled', target_status='pending', raw='{}'),
-         'terminal_exit_rejected'),
+        (SetTaskStatusRejected(TASK_ID, 'invalid_transition', '{}', target_status='pending'),
+         'invalid_transition'),
         (RuntimeError('connection severed'), 'RuntimeError'),
     ])
     async def test_a_lost_status_write_is_warned_once_then_its_consequence_is_logged(
@@ -442,6 +442,32 @@ class TestRearmWriteFailures:
             i for i, (_, m) in enumerate(messages) if 'milestone.at is already advanced' in m
         ]
         assert len(consequence) == 1 and consequence[0] > warned[0], messages
+
+    async def test_a_status_write_refused_for_a_terminal_row_is_not_warned(
+        self, queue, event_store, caplog,
+    ):
+        lost_race = TerminalExitRejection(
+            TASK_ID, old_status='cancelled', target_status='pending', raw='{}',
+        )
+        scheduler = _scheduler(_declared_task(), event_store, status_error=lost_race)
+
+        with caplog.at_level(logging.INFO):
+            outcome = await _run(
+                scheduler, queue, _ScriptRunner(75, NOT_YET), **_rearm_kwargs(_Clock()),
+            )
+
+        assert outcome == WorkflowOutcome.REQUEUED
+        messages = [(r.levelno, r.getMessage()) for r in caplog.records]
+        assert not [
+            m for level, m in messages
+            if level == logging.WARNING and TASK_ID in m and 'pending' in m
+        ], messages
+        refused = [
+            m for level, m in messages
+            if level == logging.INFO and 'terminal_exit_rejected' in m
+            and 'DeterministicRunner._rearm_predicate' in m
+        ]
+        assert len(refused) == 1, messages
 
     async def test_a_refused_metadata_write_escalates_instead_of_re_dispatching(
         self, queue, event_store,

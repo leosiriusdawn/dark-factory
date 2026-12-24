@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import logging
 from pathlib import Path
+from typing import Any
 
 import pytest
 from escalation.categories import EscalationCategory
@@ -23,7 +24,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_statuses import TaskStatus
 
-from orchestrator.scheduler import TerminalExitRejection
+from orchestrator.scheduler import DoneGateRejection, TerminalExitRejection
 from orchestrator.status_write import (
     Failed,
     FileAndBlockOutcome,
@@ -57,11 +58,15 @@ class _FakeStore:
             self.row['status'] = status
 
 
-def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+def _messages_at(caplog: pytest.LogCaptureFixture, level: int) -> list[str]:
     return [
         r.getMessage() for r in caplog.records
-        if r.levelno == logging.WARNING and r.name == 'orchestrator.status_write'
+        if r.levelno == level and r.name == 'orchestrator.status_write'
     ]
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return _messages_at(caplog, logging.WARNING)
 
 
 class TestWriteStatus:
@@ -85,21 +90,39 @@ class TestWriteStatus:
         assert store.status_calls == [(('42', 'done'), {'done_provenance': provenance})]
 
     @pytest.mark.asyncio
-    async def test_a_terminal_exit_refusal_is_rejected_and_warned(
+    async def test_a_refusal_for_a_terminal_row_is_rejected_and_logged_at_info(
         self, caplog: pytest.LogCaptureFixture,
     ) -> None:
         refusal = TerminalExitRejection('42', old_status='cancelled', target_status='blocked', raw='{}')
         store = _FakeStore({'id': '42', 'status': 'cancelled'}, raises=refusal)
 
-        with caplog.at_level(logging.WARNING, logger='orchestrator.status_write'):
+        with caplog.at_level(logging.INFO, logger='orchestrator.status_write'):
             outcome = await write_status(store, '42', TaskStatus.BLOCKED, site=_SITE)
 
         assert isinstance(outcome, Rejected)
         assert outcome.error is refusal
         assert outcome.error.row_already_terminal is True
+        assert _warnings(caplog) == []
+        infos = _messages_at(caplog, logging.INFO)
+        assert len(infos) == 1
+        for fragment in ('42', 'blocked', 'terminal_exit_rejected', _SITE):
+            assert fragment in infos[0]
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_for_a_live_row_is_rejected_and_warned(
+        self, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        refusal = DoneGateRejection('42', ['missing.py'], raw='{}')
+        store = _FakeStore({'id': '42', 'status': 'pending'}, raises=refusal)
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.status_write'):
+            outcome = await write_status(store, '42', TaskStatus.DONE, site=_SITE)
+
+        assert isinstance(outcome, Rejected)
+        assert outcome.error is refusal
         warnings = _warnings(caplog)
         assert len(warnings) == 1
-        for fragment in ('42', 'blocked', 'terminal_exit_rejected', _SITE):
+        for fragment in ('42', 'done', 'done_gate_missing_files', _SITE):
             assert fragment in warnings[0]
 
     @pytest.mark.asyncio
@@ -156,6 +179,13 @@ class _RaisingQueue(EscalationQueue):
         raise OSError(f'no space left writing {escalation.id}')
 
 
+class _ResolveRaisingQueue(EscalationQueue):
+    """A queue that files, but whose every resolve raises, as a full disk would."""
+
+    def resolve(self, *args: Any, **kwargs: Any) -> Escalation | None:
+        raise OSError('no space left resolving')
+
+
 @pytest.fixture
 def queue(tmp_path: Path) -> EscalationQueue:
     return EscalationQueue(tmp_path / 'esc')
@@ -205,12 +235,10 @@ class TestFileAndBlock:
         assert store.status_calls == []
         esc_id = _filed_id(outcome)
         assert _read(queue, esc_id).status == 'pending'
-        infos = [
-            r.getMessage() for r in caplog.records
-            if r.levelno == logging.INFO and r.name == 'orchestrator.status_write'
-        ]
+        infos = _messages_at(caplog, logging.INFO)
         assert len(infos) == 1
-        for fragment in ('42', 'deferred', 'pending', esc_id):
+        assert 'status is deferred, expected pending' in infos[0]
+        for fragment in ('42', esc_id):
             assert fragment in infos[0]
 
     @pytest.mark.asyncio
@@ -235,7 +263,7 @@ class TestFileAndBlock:
         refusal = TerminalExitRejection('42', old_status='cancelled', target_status='blocked', raw='{}')
         store = _FakeStore({'id': '42', 'status': 'pending'}, raises=refusal)
 
-        with caplog.at_level(logging.WARNING, logger='orchestrator.status_write'):
+        with caplog.at_level(logging.INFO, logger='orchestrator.status_write'):
             outcome = await _file_and_block(queue, store)
 
         assert isinstance(outcome.block, Rejected)
@@ -243,7 +271,27 @@ class TestFileAndBlock:
         record = _read(queue, _filed_id(outcome))
         assert record.status == 'resolved'
         assert record.resolution_class == 'benign'
-        assert any('terminal_exit_rejected' in m for m in _warnings(caplog))
+        assert _warnings(caplog) == []
+        assert any('terminal_exit_rejected' in m for m in _messages_at(caplog, logging.INFO))
+
+    @pytest.mark.asyncio
+    async def test_a_resolve_that_raises_is_logged_and_the_filing_stays_open(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        queue = _ResolveRaisingQueue(tmp_path / 'esc')
+        store = _FakeStore({'id': '42', 'status': 'cancelled'})
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.status_write'):
+            outcome = await _file_and_block(queue, store)
+
+        assert outcome.block is None
+        assert store.status_calls == []
+        esc_id = _filed_id(outcome)
+        assert _read(queue, esc_id).status == 'pending'
+        errors = _messages_at(caplog, logging.ERROR)
+        assert len(errors) == 1
+        for fragment in (esc_id, '42', _SITE):
+            assert fragment in errors[0]
 
     @pytest.mark.asyncio
     async def test_before_block_runs_after_the_filing_and_before_the_reread(

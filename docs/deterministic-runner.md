@@ -601,8 +601,10 @@ terminal-exit gate still guards a terminal row.
 `write_status` makes each status write return a value instead of raising:
 `Written`, `Rejected` (a typed `SetTaskStatusRejected`) or `Failed` (any
 other `Exception`; `BaseException` is never caught). A refusal or failure is
-logged once, at WARNING, naming the task, the target status, the error code
-or exception type, and the site. Other writes match on that outcome too:
+logged once, naming the task, the target status, the error code or exception
+type, and the site. The line is at WARNING, except for a refusal reporting
+the row already terminal: that write lost a race, every caller treats it as
+benign, and it is logged at INFO. Other writes match on that outcome too:
 
 - The done write (`_write_done`): a refusal for an already-terminal row is
   DONE, and any other refusal blocks the task behind one escalation

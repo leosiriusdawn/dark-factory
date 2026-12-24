@@ -18,10 +18,9 @@ from escalation.filing import (
     FilingPolicy,
     written_id,
 )
-from shared.task_statuses import TaskStatus
+from shared.task_statuses import TERMINAL, TaskStatus
 
 from orchestrator.scheduler import SetTaskStatusRejected
-from orchestrator.task_status import TERMINAL_STATUSES
 
 logger = logging.getLogger(__name__)
 
@@ -62,14 +61,19 @@ async def write_status(
     store: StatusStore, task_id: str, status: TaskStatus, *, site: str,
     done_provenance: dict | None = None,
 ) -> StatusWriteOutcome:
-    """Write *status* for *task_id*; every refusal or error comes back as a value, logged at WARNING."""
+    """Write *status* for *task_id*; every refusal or error comes back as a value, logged.
+
+    A refusal reporting the row already terminal lost a race and is logged at
+    INFO; every other refusal or error is logged at WARNING.
+    """
     try:
         if done_provenance is None:
             await store.set_task_status(task_id, status)
         else:
             await store.set_task_status(task_id, status, done_provenance=done_provenance)
     except SetTaskStatusRejected as error:
-        logger.warning(
+        logger.log(
+            logging.INFO if error.row_already_terminal else logging.WARNING,
             'status write refused: task %s -> %s (%s) at %s: %s',
             task_id, status, error.error_code, site, error,
         )
@@ -107,10 +111,10 @@ async def file_and_block(
     observed = row.get('status') if isinstance(row, dict) else None
     if observed is not None and observed != expected_status:
         logger.info(
-            'not blocking task %s at %s: status is %r, expected %r; filing %s',
+            'not blocking task %s at %s: status is %s, expected %s; filing %s',
             task_id, site, observed, expected_status, written_id(filing),
         )
-        if observed in TERMINAL_STATUSES:
+        if observed in TERMINAL:
             await _resolve_moot(filer, filing, task_id, observed, site)
         return FileAndBlockOutcome(filing=filing, block=None)
     block = await write_status(store, task_id, TaskStatus.BLOCKED, site=site)
