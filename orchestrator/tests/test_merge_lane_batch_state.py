@@ -960,3 +960,87 @@ class TestLapse:
 
         assert _answers(second) == _answers(first)
         assert second.pending_convictions() == {}
+
+
+# ---------------------------------------------------------------------------
+# Part D: a release the scan names uncounted (rotating-schedule PRD 6.12 row 2, task 12442)
+# ---------------------------------------------------------------------------
+
+
+def _release_a(state: BatchState, observation_id: str, *, uncounted: Collection[str]) -> None:
+    state.begin_scan(_scan(observation_id, ('a', 'ta'), ('b', 'tb')))
+    state.apply_scan(
+        observation_id, _verdict({'a': MemberVerdict.RELEASED, 'b': MemberVerdict.CLEARED}), {}, uncounted=uncounted,
+    )
+
+
+class TestUncountedReleases:
+
+    def test_two_uncounted_releases_leave_the_member_new_and_not_alone(self, scene: Scene) -> None:
+        scene.state.clear('a', 'ta')
+
+        _release_a(scene.state, 'obs1', uncounted={'a'})
+        _release_a(scene.state, 'obs2', uncounted={'a'})
+
+        assert scene.state.alone_reason('a') is None
+        assert scene.state.kind('a', 'ta') is Kind.NEW
+        assert not scene.state.in_scan('a')
+
+    def test_an_uncounted_and_a_counted_release_leave_the_member_not_alone(self, scene: Scene) -> None:
+        _release_a(scene.state, 'obs1', uncounted={'a'})
+        _release_a(scene.state, 'obs2', uncounted=())
+
+        assert scene.state.alone_reason('a') is None
+
+    def test_two_counted_releases_still_send_the_member_alone(self, scene: Scene) -> None:
+        _release_a(scene.state, 'obs1', uncounted=())
+        _release_a(scene.state, 'obs2', uncounted=())
+
+        assert scene.state.alone_reason('a') == Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
+
+    def test_the_scan_applied_row_lists_the_uncounted_releases(self, scene: Scene) -> None:
+        _release_a(scene.state, 'obs1', uncounted={'a'})
+
+        assert scene.rows()[-1]['uncounted_releases'] == ['a']
+
+    @pytest.mark.parametrize('checkpoint_every', [2, 1000], ids=['checkpointed', 'tail_only'])
+    def test_a_rebuild_answers_as_the_live_state(self, tmp_path: Path, checkpoint_every: int) -> None:
+        live = _state(EventStore(tmp_path / 'events.db', 'run-a'), RecordingEscalations(),
+                      checkpoint_every=checkpoint_every)
+        live.clear('a', 'ta')
+        _release_a(live, 'obs1', uncounted={'a'})
+        _release_a(live, 'obs2', uncounted=())
+
+        rebuilt = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        rebuilt.rebuild(set(_IDS))
+
+        assert rebuilt.alone_reason('a') is None
+        assert _answers(rebuilt) == _answers(live)
+        _release_a(rebuilt, 'obs3', uncounted=())
+        assert rebuilt.alone_reason('a') == Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
+
+    def test_a_row_written_before_the_key_existed_counts_its_release(self, tmp_path: Path) -> None:
+        live = EventStore(tmp_path / 'live.db', 'run-a')
+        _release_a(_state(live, RecordingEscalations()), 'obs1', uncounted={'a'})
+        _release_a(_state(live, RecordingEscalations()), 'obs2', uncounted={'a'})
+        planted = EventStore(tmp_path / 'events.db', 'run-a')
+        for row in live.fetch_events_after([EventType.merge_batch_state], 0, 1000):
+            older = {key: value for key, value in row['data'].items() if key != 'uncounted_releases'}
+            planted.emit(EventType.merge_batch_state, data=older)
+
+        rebuilt = _state(EventStore(tmp_path / 'events.db', 'run-b'), RecordingEscalations())
+        report = rebuilt.rebuild({'a', 'b'})
+
+        assert (report.ok, report.rows_skipped) == (True, 0)
+        assert rebuilt.alone_reason('a') == Alone(reason=AloneReason.RELEASED_TWICE, red_set=None)
+
+    @pytest.mark.parametrize('stray', ['c', 'b', 'nobody'], ids=['culprit', 'cleared', 'not_a_member'])
+    def test_an_uncounted_id_the_scan_did_not_release_is_refused(self, scene: Scene, stray: str) -> None:
+        scene.state.begin_scan(_scan('obs1', ('a', 'ta'), ('b', 'tb'), ('c', 'tc')))
+        verdict = _verdict({'a': MemberVerdict.RELEASED, 'b': MemberVerdict.CLEARED, 'c': MemberVerdict.CULPRIT})
+
+        with pytest.raises(BatchStateViolation, match=stray) as raised:
+            scene.state.apply_scan('obs1', verdict, {'c': _EVIDENCE}, uncounted={'a', stray})
+
+        assert raised.value.invariant == 'scan_applied'
+        assert scene.state.in_scan('a')
