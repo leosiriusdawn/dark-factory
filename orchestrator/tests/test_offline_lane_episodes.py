@@ -23,6 +23,7 @@ from _lane_episode_fakes import (
     HEAD1,
     HEAD2,
     HEAD3,
+    HEALTHY_PSI,
     T0,
     A,
     B,
@@ -41,7 +42,11 @@ from orchestrator.offline_lane_episode_state import (
     EpisodeStore,
     unconfirmable_node,
 )
-from orchestrator.offline_lane_episodes import TICK_FAILURES_BEFORE_ESCALATION, TickResult
+from orchestrator.offline_lane_episodes import (
+    TICK_FAILURES_BEFORE_ESCALATION,
+    LaneEngine,
+    TickResult,
+)
 from orchestrator.offline_lane_escalations import (
     STUCK_FILING_CATEGORY,
     TICK_FAILURE_CATEGORY,
@@ -940,6 +945,30 @@ async def test_r13_an_open_lane_task_covering_the_test_is_adopted_and_nothing_is
     assert '850' in episode.prior_task_ids
     assert lane.client.tasks['850']['status'] == status
     assert 'commit_planning' not in lane.log
+
+
+@pytest.mark.asyncio
+async def test_r13_a_test_another_owner_holds_is_adopted_from_it_and_nothing_is_filed(tmp_path):
+    lane = Lane(tmp_path)
+    asked: list[str] = []
+
+    def book_owners(command: str) -> dict[str, str]:
+        asked.append(command)
+        return {A: '9100'} if command == COMMAND else {}
+
+    lane.engine = LaneEngine(
+        lane.config, lane.ancestry, task_client=lane.client, escalation_queue=lane.queue, now=lane.clock,
+        read_psi=lambda: HEALTHY_PSI, book_owners=book_owners,
+    )
+    await lane.red()
+
+    effect = await lane.spaced_red()
+
+    assert effect.tasks_filed == ()
+    assert lane.client.submitted == []
+    assert 'commit_planning' not in lane.log
+    assert lane.episode().covering_task_id == '9100'
+    assert COMMAND in asked
 
 
 @pytest.mark.parametrize(

@@ -12,8 +12,10 @@ from pathlib import Path
 
 import pytest
 from _canon_stub import canon_calls, write_canon_stub
+from _known_red_fakes import make_book
 from _lane_episode_fakes import (
     COMMAND,
+    HEAD0,
     HEAD1,
     LANE_COMMAND,
     A,
@@ -22,12 +24,16 @@ from _lane_episode_fakes import (
     FakeLedgerClient,
     _run,
 )
+from _merge_test_schedule_fixtures import SchedRepo
 from escalation.queue import EscalationQueue
 from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 from shared.project_layout import escalation_queue_dir
 
 from orchestrator.build_canon import PRIMITIVE, LegLauncher
 from orchestrator.config import LaneCommand, OrchestratorConfig
+from orchestrator.merge_known_red_config import MergeKnownRedConfig
+from orchestrator.merge_lane.known_red import ArmSource
+from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook, audit_book_owners
 from orchestrator.offline_lane_confirm import (
     Confirmed,
     ConfirmMode,
@@ -38,7 +44,7 @@ from orchestrator.offline_lane_confirm import (
     outcome_to_json,
 )
 from orchestrator.offline_lane_confirm import confirm as lane_confirm
-from orchestrator.offline_lane_episode_state import PassEffect, PassObservation
+from orchestrator.offline_lane_episode_state import EpisodeStore, PassEffect, PassObservation
 from orchestrator.offline_lane_episodes import LaneEngine
 from orchestrator.offline_lane_filing import EvidenceNote
 from orchestrator.offline_lane_pass import (
@@ -65,7 +71,7 @@ from orchestrator.offline_lane_records import (
 from orchestrator.offline_lane_runs import ConfirmRunner, OutputFormat, ProbeSeam, run_probe
 from orchestrator.verify_cache import keys, registry
 from orchestrator.verify_cache.audit_hook import AUDIT_ESCALATION_SENTINEL, VerifyCacheAuditHook
-from orchestrator.verify_cache.audit_nodes import PytestNode
+from orchestrator.verify_cache.audit_nodes import PytestNode, parse_node
 from orchestrator.verify_cache.audit_run import AUDIT_COMMAND
 from orchestrator.verify_evidence import UnitTier
 
@@ -198,11 +204,12 @@ class Pass:
         engine: PassObserver | None = None,
         probe_runner: ProbeSeam = run_probe,
         stopping: Callable[[], bool] = never_stopping,
+        head: str = HEAD1,
     ) -> bool:
         return await run_pass(
             target,
             worktree=self.tmp_path,
-            head=HEAD1,
+            head=head,
             detect=detect,
             confirm=confirm or FakeConfirm(self.store, self.log),
             store=self.store,
@@ -540,6 +547,24 @@ def test_production_registers_the_verify_cache_audit_hook(tmp_path):
     assert not registry.registry_db_path(tmp_path).exists()
 
 
+def test_with_no_book_the_production_hooks_are_the_verify_cache_audit_hook_alone(tmp_path):
+    (hook,) = lane_pass_outcome_hooks(OrchestratorConfig(project_root=tmp_path), None, book=None)
+
+    assert isinstance(hook, VerifyCacheAuditHook)
+
+
+@pytest.mark.asyncio
+async def test_with_a_book_the_known_red_audit_hook_follows_the_verify_cache_audit_hook(tmp_path):
+    scene = await make_book(tmp_path, mode='on')
+
+    verify_cache_hook, known_red_hook = lane_pass_outcome_hooks(
+        OrchestratorConfig(project_root=tmp_path), None, book=scene.book,
+    )
+
+    assert isinstance(verify_cache_hook, VerifyCacheAuditHook)
+    assert isinstance(known_red_hook, KnownRedAuditHook)
+
+
 AUDIT_LEG = LaneLeg.generic(LaneCommand(
     name=AUDIT_COMMAND, command='orchestrator verify-cache audit-run --config cfg.yaml', fix_task_priority='high',
 ))
@@ -719,3 +744,69 @@ async def test_a_red_pass_hands_its_confirm_a_runner_through_the_resolved_launch
 
     assert resolved == [tmp_path]
     assert canon_calls(tmp_path) == [['exec', '--', 'sh', '-c', 'exit 0']]
+
+
+@pytest.mark.asyncio
+async def test_open_question_8_the_hooks_see_one_head_and_the_episode_records_it(tmp_path):
+    """The detect and the confirm a hook is shown both ran on the pass head; the episode keeps it as its first red."""
+    lane = Pass(tmp_path)
+    engine = LaneEngine(
+        OrchestratorConfig(project_root=tmp_path), FakeAncestry(),
+        task_client=FakeLedgerClient(lane.log), escalation_queue=None, now=lane.clock,
+    )
+    hook = RecordingHook(lane.log, notes=())
+    await lane.run(_detect(lane.store, command=AUDIT_COMMAND), target=AUDIT_LEG, engine=engine, head=HEAD0)
+    lane.clock.advance(minutes=30)
+
+    await lane.run(
+        _audit_detect(lane.store), target=AUDIT_LEG, confirm=_audit_confirm(lane.store), hooks=(hook,), engine=engine,
+    )
+
+    ((command, head, outcome, run_records),) = hook.calls
+    assert (command, head) == (AUDIT_COMMAND, HEAD1)
+    assert sorted((record.phase, record.head) for record in run_records) == [
+        (Phase.CONFIRM, HEAD1), (Phase.DETECT, HEAD1),
+    ]
+    assert isinstance(outcome, Confirmed)
+    assert outcome.reproduced == (ALPHA_NODE,)
+    assert parse_node(ALPHA_NODE) == PytestNode('alpha', 'tests/test_a.py::t1')
+    episode = EpisodeStore(tmp_path, clock=lane.clock).load(AUDIT_COMMAND).episodes[ALPHA_NODE]
+    assert (episode.first_red_head, episode.last_green_head) == (HEAD1, HEAD0)
+
+
+@pytest.mark.medium
+@pytest.mark.asyncio
+async def test_scenario_24_the_lane_files_no_second_task_for_a_red_the_book_owns(tmp_path):
+    repo = SchedRepo.init(tmp_path / 'repo', {'alpha/tests/test_a.py': 'def t1():\n    assert False\n'})
+    head = repo.head()
+    scene = await make_book(tmp_path, mode='on', search=False)
+    config = OrchestratorConfig(project_root=repo.root, merge_known_red=MergeKnownRedConfig(mode='on', search=False))
+    hooks = lane_pass_outcome_hooks(config, EscalationQueue(tmp_path / 'escalations'), book=scene.book)
+    lane = Pass(repo.root)
+    client = FakeLedgerClient(lane.log)
+    engine = LaneEngine(
+        config, FakeAncestry(), task_client=client, escalation_queue=None, now=lane.clock,
+        book_owners=audit_book_owners(scene.book),
+    )
+
+    async def one_pass() -> None:
+        await lane.run(
+            _audit_detect(lane.store), target=AUDIT_LEG, confirm=_audit_confirm(lane.store), hooks=hooks,
+            engine=engine, head=head,
+        )
+
+    await one_pass()
+
+    (entry,) = scene.book.open()
+    assert (entry.check.file, entry.check.test_id) == ('alpha/tests/test_a.py', 'tests/test_a.py::t1')
+    assert (entry.first_red_sha, entry.armed_by) == (head, ArmSource.AUDIT)
+    (brk,) = scene.filer.breaks
+    assert entry.fix_task_id == '1001'
+
+    lane.clock.advance(minutes=30)
+    await one_pass()
+
+    assert client.submitted == []
+    assert scene.filer.breaks == [brk]
+    episode = EpisodeStore(repo.root, clock=lane.clock).load(AUDIT_COMMAND).episodes[ALPHA_NODE]
+    assert episode.covering_task_id == '1001'
