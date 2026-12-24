@@ -363,6 +363,7 @@ from orchestrator.merge_lane.types import (
     lease_activity,
     own_verify_passed,
     package_default_lane_timing,
+    rests_on_base,
 )
 from orchestrator.merge_lane.verify_base_detector import (
     alarm_verify_base_divergence,
@@ -7277,10 +7278,11 @@ class SpeculativeMergeWorker:
         CAS-rebase path still handles it — only a genuinely orphaned base breaks
         the chain.
 
-        Only a :class:`RealMergeItem` carries a verified tree to adopt; a
-        :class:`DecidedItem` / passthrough returns None.  Pure / synchronous.
+        An item that does not rest on its base (:func:`rests_on_base`) returns
+        None; a conflict decided on a speculative base is judged by that base
+        like a real merge (task 7250).  Pure / synchronous.
         """
-        if not isinstance(item, RealMergeItem):
+        if not rests_on_base(item):
             return None
         base = item.base_sha.strip() if item.base_sha else ''
         if not base:

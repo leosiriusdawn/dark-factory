@@ -1529,6 +1529,17 @@ def item_merge_wt(item: SpeculativeItem) -> Path | None:
             assert_never(item)
 
 
+def rests_on_base(item: SpeculativeItem) -> bool:
+    """True when *item*'s outcome holds only for the tree its ``base_sha`` roots, so INV-3 judges it by that base (task 7250)."""
+    match item:
+        case RealMergeItem():
+            return True
+        case DecidedItem():
+            return item.speculative and item.immediate_outcome.status == 'conflict'
+        case _:
+            assert_never(item)
+
+
 def carry_cas_retries(replacement: SpeculativeItem, *, prior: SpeculativeItem) -> SpeculativeItem:
     """A re-merge of *prior*'s request keeps the CAS retries that request already spent.
 
