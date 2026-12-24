@@ -193,6 +193,13 @@ class TestCliInProcess:
         assert fleet_coordination.main(argv) == 0
         assert capsys.readouterr().out == f'{resolve(file)}\n'
 
+    @pytest.mark.parametrize('tier', list(Tier))
+    def test_path_sweep_lock_prints_the_tiers_lock(
+        self, tier: Tier, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert fleet_coordination.main(['path', 'sweep-lock', '--tier', tier.value]) == 0
+        assert capsys.readouterr().out == f'{sweep_lock(tier)}\n'
+
     @pytest.mark.parametrize(
         ('argv', 'named'),
         [
@@ -204,13 +211,6 @@ class TestCliInProcess:
             (['path', 'heartbeat-dir', '--tier', 'fused-memory'], '--tier'),
         ],
     )
-    @pytest.mark.parametrize('tier', list(Tier))
-    def test_path_sweep_lock_prints_the_tiers_lock(
-        self, tier: Tier, capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        assert fleet_coordination.main(['path', 'sweep-lock', '--tier', tier.value]) == 0
-        assert capsys.readouterr().out == f'{sweep_lock(tier)}\n'
-
     def test_a_usage_error_exits_2_naming_the_argument(
         self, argv: list[str], named: str, capsys: pytest.CaptureFixture[str]
     ) -> None:
@@ -389,7 +389,7 @@ class TestReadLeases:
         [
             '{not json',
             '[1, 2]',
-            json.dumps(_keyed(orchestrator_fleet=_entry('11', 100.0))),  # type: ignore[arg-type]
+            json.dumps(_keyed(orchestrator_fleet={'pid': '11', 'started_ts': 100.0, 'current_units': []})),
         ],
         ids=['corrupt', 'non-object', 'non-int-pid'],
     )
