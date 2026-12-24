@@ -213,12 +213,10 @@ REPO_DIR="$(dirname "$SCRIPT_DIR")"
 #
 # Test isolation is achieved by SETTING ORCH_FLEET_DIR
 # (df_pytest_isolation._df_fleet_dir_redirect redirects the whole pytest
-# session), never by changing this default. Pinned across all four mirrors --
-# this line, drain_check.DEFAULT_FLEET_DIR,
-# orchestrator.fleet_heartbeat.DEFAULT_FLEET_DIR and
-# df_pytest_isolation.LIVE_FLEET_DIR -- by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_dir_default_matches_across_tiers
-# (task 3799). Read that test before changing this value.
+# session), never by changing this default. An interim copy of
+# shared/src/shared/fleet_coordination.py::HEARTBEAT_DIR, pinned to it by
+# tests/scripts/test_orchestrator_watchdog.py::test_interim_copies_match_fleet_coordination
+# until S24 gamma replaces it.
 FLEET_DIR="${ORCH_FLEET_DIR:-/home/leo/src/dark-factory/data/fleet}"
 # Shared fleet-deploy clock (task 2396, fleet-redeploy β): this script is the
 # SOLE on-disk writer, stamped by a full sweep only, after it verifies fresh.
@@ -237,11 +235,10 @@ CLOCK_FILE="${ORCH_FLEET_DEPLOY_CLOCK:-$REPO_DIR/data/orchestrator/last_redeploy
 # deliberately NOT absolute like FLEET_DIR: see the FLEET_DIR comment for why
 # those two differ (data/fleet/ is a machine-global cross-project rendezvous;
 # both of these are dark-factory repo artifacts, for which per-checkout is the
-# correct scope). Mirrors orchestrator.service_restart FLEET_LEASE_RELPATH.
-# Pinned across all four mirrors -- this line, that constant,
-# scripts/orchestrator-watchdog.py's FLEET_LEASE_PATH and
-# df_pytest_isolation.FLEET_LEASE_RELPATH -- by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_lease_path_matches_across_tiers.
+# correct scope). An interim copy of
+# shared/src/shared/fleet_coordination.py::REDEPLOY_LEASE, pinned to it by
+# tests/scripts/test_orchestrator_watchdog.py::test_interim_copies_match_fleet_coordination
+# until S24 gamma replaces it.
 # Test isolation is achieved by SETTING ORCH_FLEET_LEASE, never by changing
 # this default.
 LEASE_FILE="${ORCH_FLEET_LEASE:-$REPO_DIR/data/orchestrator/fleet_redeploy_lease.json}"

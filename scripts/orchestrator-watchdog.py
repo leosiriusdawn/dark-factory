@@ -61,6 +61,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from types import ModuleType
 
+import _checkout as _checkout
+
 # Flat siblings in scripts/, found because a directly executed script puts its
 # own directory at sys.path[0]; never run this file via `python -m` or `-I`.
 from _triage_watchdog import print_triage_status, triage_watchdog_pass
@@ -81,6 +83,14 @@ from _watchdog_state import (
     within_min_interval,
 )
 from _watched_module_removals import removals_since
+from shared.fleet_coordination import (
+    FLEET_DEPLOY_CLOCK,
+    FM_DEPLOY_CLOCK,
+    REDEPLOY_LEASE,
+    Tier,
+    lease_max_age_secs,
+    resolve,
+)
 
 # (port, systemd unit name) pairs to watch.  Port values match each
 # orchestrator's configured escalation.port (guarded by the drift test in
@@ -244,15 +254,10 @@ except (KeyError, ValueError):
 # Path to the shared fleet-deploy clock file: the SAME file
 # restart-all-orchestrators.sh stamps (atomically, only on its verified-fresh
 # exit-0 path) and the orchestrator's own StaleServiceRestartCoordinator
-# reads/seeds from (state_path, task 2371/2396). Mirrors
-# orchestrator.service_restart.FLEET_DEPLOY_CLOCK_RELPATH — neither this
-# stdlib script nor that constant can import each other, so the literal path
-# is duplicated here and guarded by a drift/consistency test. Env-overridable
-# so tests can point every tier at a tmp file without touching real data/.
-FLEET_DEPLOY_CLOCK_PATH = os.environ.get(
-    "ORCH_FLEET_DEPLOY_CLOCK",
-    os.path.join(REPO_DIR, "data", "orchestrator", "last_redeploy_orchestrator.json"),
-)
+# reads/seeds from (state_path, task 2371/2396). Resolved through
+# shared/src/shared/fleet_coordination.py (C1), whose ORCH_FLEET_DEPLOY_CLOCK
+# override lets tests point every tier at a tmp file.
+FLEET_DEPLOY_CLOCK_PATH = str(resolve(FLEET_DEPLOY_CLOCK))
 
 # Path to the IN-FLIGHT LEASE (task 4755), sibling of the clock above and
 # deliberately NOT the same file: the clock says "a sweep FINISHED and
@@ -261,20 +266,9 @@ FLEET_DEPLOY_CLOCK_PATH = os.environ.get(
 # only on its verified-fresh exit-0 path (I2), so for the whole ~80-minute
 # duration of a --drain sweep every other tier sees a clock that is 8h stale
 # and concludes nothing is happening. Written by that script at sweep start,
-# removed on every catchable exit path.
-#
-# Mirrors orchestrator.service_restart.FLEET_LEASE_RELPATH. FOUR copies of this
-# literal exist — that module, this file, restart-all-orchestrators.sh
-# (LEASE_FILE) and df_pytest_isolation.py — because none of those four can
-# import any of the others (this script is stdlib-only; df_pytest_isolation is
-# stdlib+pytest only; the third is bash). They are pinned equal by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_lease_path_matches_across_tiers.
-# Env-overridable so tests can point every tier at a tmp file without touching
-# real data/.
-FLEET_LEASE_PATH = os.environ.get(
-    "ORCH_FLEET_LEASE",
-    os.path.join(REPO_DIR, "data", "orchestrator", "fleet_redeploy_lease.json"),
-)
+# removed on every catchable exit path. Resolved through
+# shared/src/shared/fleet_coordination.py (C1).
+FLEET_LEASE_PATH = str(resolve(REDEPLOY_LEASE))
 
 # How long a lease may go unrefreshed before every reader treats it as expired,
 # whatever its pid says. FIXED: a --drain sweep is fitted under it by the
@@ -287,15 +281,10 @@ FLEET_LEASE_PATH = os.environ.get(
 # mid-sweep and degrades to exactly the pre-4755 collision; that is bounded and
 # deliberate, never a new failure.
 #
-# Mirrors OrchestratorConfig.orchestrator_restart_lease_max_age_secs (this
-# stdlib script cannot import it), pinned by
-# tests/scripts/test_orchestrator_watchdog.py::test_fleet_lease_max_age_matches_config_default.
-# Uses the module's env-with-default try/except idiom: a typo'd env var must
-# not crash the oneshot watchdog.
-try:
-    FLEET_LEASE_MAX_AGE_SECS = int(os.environ["ORCH_FLEET_LEASE_MAX_AGE_SECS"])
-except (KeyError, ValueError):
-    FLEET_LEASE_MAX_AGE_SECS = 14400
+# Resolved through shared/src/shared/fleet_coordination.py (C1), which ignores a
+# malformed or non-positive ORCH_FLEET_LEASE_MAX_AGE_SECS with a WARNING rather
+# than crash the oneshot watchdog.
+FLEET_LEASE_MAX_AGE_SECS = lease_max_age_secs(Tier.ORCHESTRATOR_FLEET)
 
 # staleness_pass() is a stateless oneshot: every ~60s timer tick
 # (orchestrator-watchdog.timer's OnUnitActiveSec=60) is a FRESH process (see
@@ -362,12 +351,9 @@ FM_WATCHED_PATHS = ["fused-memory/src/", "shared/src/", "escalation/src/", "orch
 # restart-all-orchestrators.sh (which stamps the fleet clock itself),
 # restart-fused-memory.sh does NOT write this file — the watchdog does, via the
 # `--stamp-fm-deploy-clock` subcommand chained after a verified restart (see
-# _delegate_fm_restart / _stamp_fm_deploy_clock below). Env-overridable so tests
-# can point it at a tmp file without touching real data/.
-FM_DEPLOY_CLOCK_PATH = os.environ.get(
-    "FM_DEPLOY_CLOCK",
-    os.path.join(REPO_DIR, "data", "fused-memory", "last_redeploy_fused_memory.json"),
-)
+# _delegate_fm_restart / _stamp_fm_deploy_clock below). Resolved through
+# shared/src/shared/fleet_coordination.py (C1).
+FM_DEPLOY_CLOCK_PATH = str(resolve(FM_DEPLOY_CLOCK))
 
 # Minimum wall-clock seconds between successive fm redeploys — fm's own
 # independent cap with its own 8h default, mirroring ORCH_RESTART_MIN_INTERVAL_SECS's
