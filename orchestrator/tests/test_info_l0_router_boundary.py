@@ -44,6 +44,7 @@ from escalation.disposition import ReviewerDisposition
 from escalation.models import Escalation
 from escalation.pins import classify_pins
 from escalation.queue import EscalationQueue
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.escalation_router import (
     AGGREGATE_CATEGORY,
@@ -514,10 +515,12 @@ class _FilesAtMergeEntry(FakeScheduler):
         self.snapshots: dict[str, bytes] = {}
         self.branch_head: str | None = None
 
-    async def update_task(self, task_id: str, metadata: str | dict, *, append: bool = False) -> bool:
+    async def update_task(
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
+    ) -> bool:
         if not self.filed and isinstance(metadata, dict) and 'merge_phase_liveness' in metadata:
             self.filed = self._file_records()
-        return await super().update_task(task_id, metadata, append=append)
+        return await super().update_task(task_id, metadata, metadata_mode=metadata_mode)
 
 
 def _merge_entry_run(

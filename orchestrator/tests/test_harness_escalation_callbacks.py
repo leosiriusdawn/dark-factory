@@ -210,6 +210,8 @@ class TestTheHarnessActsOnTheEventAlone:
             ruling_on_record(stored_l2.id, stored_l2.resolved_at, now=datetime.now(UTC)),
         )
         for member in members:
-            harness.scheduler.update_task.assert_any_await(member.task_id, patch)
+            harness.scheduler.update_task.assert_any_await(
+                member.task_id, patch, metadata_mode='merge',
+            )
             harness.scheduler.set_task_status.assert_any_await(member.task_id, 'pending')
         assert reads == []

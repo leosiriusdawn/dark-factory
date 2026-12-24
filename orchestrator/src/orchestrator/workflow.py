@@ -2623,8 +2623,9 @@ class TaskWorkflow:
           1. Fetch line ranges for self + each candidate.
           2. Select a mutually-stackable subset via select_train_members (greedy, capped).
           3. Assign metadata.train={id, order, members} to every selected member via
-             scheduler.update_task(append=True) — backend recursive-merge touches only
-             the train key, preserving all other metadata keys without a race.
+             scheduler.update_task(metadata_mode='additive') — backend recursive-merge
+             touches only the train key, preserving all other metadata keys without a
+             race.
           4. Set self.task['metadata']['train'] in-memory so self._train flips truthy
              for the immediate merge-decision routing.
           5. Emit EventType.train_formed.
@@ -2647,7 +2648,7 @@ class TaskWorkflow:
 
         # TOCTOU NOTE: Between _train_candidates() and the update_task writes
         # below, another anchor's former (running concurrently for a different
-        # task) may assign trains to the same candidates.  The append=True
+        # task) may assign trains to the same candidates.  The 'additive'
         # recursive merge is last-write-wins on the 'train' key, so a member
         # could end up carrying a train id whose members list disagrees with
         # its own.  Full closure via a compare-and-set or serialised-formation
@@ -2719,7 +2720,7 @@ class TaskWorkflow:
                 'members': list(all_members),
             }
             await self.scheduler.update_task(
-                member_id, {'train': train_meta}, append=True,
+                member_id, {'train': train_meta}, metadata_mode='additive',
             )
 
         # Set self's metadata in-memory so self._train flips truthy immediately
@@ -2965,8 +2966,8 @@ class TaskWorkflow:
         Sibling keys such as ``memory_hints`` and ``_causation_id`` (added by
         Stage-2 reconciliation after the workflow loaded ``self.task``) are
         preserved via the ``_merge_fresh_metadata`` read-modify-write; a
-        pre-fix bare ``{'files': files}`` write clobbered them under the
-        default ``append=False``.
+        pre-fix bare ``{'files': files}`` write clobbered them under a
+        whole-blob replace.
 
         Directory-shaped entries from the merge diff (extension-less files like
         ``Dockerfile``, or non-allowlisted dotfiles like ``.gitignore``) are
@@ -3036,7 +3037,7 @@ class TaskWorkflow:
         """
         chosen = (merged.get('files') or []) if files is None else files
         merged['files'] = sanitize_files_for_persist(chosen)
-        if not await self.scheduler.update_task(self.task_id, merged):
+        if not await self.scheduler.update_task(self.task_id, merged, metadata_mode='merge'):
             return None
         self.task['metadata'] = merged
         return merged['files']
@@ -3344,16 +3345,18 @@ class TaskWorkflow:
     async def _write_branch_base_sha(self, sha: str, *, overwrite: bool) -> None:
         """Write ``metadata.branch_base_sha``; a failure is logged and never raised.
 
-        ``overwrite=False`` writes with ``append=True`` (fused-memory's
-        'additive' mode, scalar OLD-wins), so it only seeds an absent base:
-        that is how a branch carrying work keeps the base its work sits on.
-        ``overwrite=True`` uses the default 'merge' mode, which replaces it.
+        ``overwrite=False`` writes with fused-memory's 'additive' mode (scalar
+        OLD-wins), so it only seeds an absent base: that is how a branch
+        carrying work keeps the base its work sits on. ``overwrite=True``
+        writes with 'merge', which replaces it.
         Without a recorded base the already-landed checks fall back to the
         citation guard alone.
         """
         try:
             written = await self.scheduler.update_task(
-                self.task_id, {'branch_base_sha': sha}, append=not overwrite,
+                self.task_id,
+                {'branch_base_sha': sha},
+                metadata_mode='merge' if overwrite else 'additive',
             )
         except Exception:
             logger.warning(
@@ -4828,7 +4831,7 @@ class TaskWorkflow:
         consumed = record.consumed().to_metadata()
         try:
             written = await self.scheduler.update_task(
-                self.task_id, {MERGE_REJOIN_METADATA_KEY: consumed},
+                self.task_id, {MERGE_REJOIN_METADATA_KEY: consumed}, metadata_mode='merge',
             )
         except Exception:
             logger.warning(
@@ -7406,10 +7409,10 @@ class TaskWorkflow:
 
     async def _mirror_plan_text_fp(self, fp: str, authored_at: object) -> None:
         mirror = {'plan_text_fp': fp, 'plan_authored_at': authored_at}
-        # Best-effort: plan.json is authoritative. update_task's default is a
-        # shallow merge, so this two-key payload clobbers no sibling key.
+        # Best-effort: plan.json is authoritative. This is a 'merge' write, so
+        # this two-key payload clobbers no sibling key.
         try:
-            if not await self.scheduler.update_task(self.task_id, mirror):
+            if not await self.scheduler.update_task(self.task_id, mirror, metadata_mode='merge'):
                 logger.warning('Task %s: plan_text_fp mirror write refused', self.task_id)
         except Exception as exc:
             logger.warning('Task %s: plan_text_fp mirror write failed: %s', self.task_id, exc)
@@ -7982,7 +7985,7 @@ class TaskWorkflow:
             await self.scheduler.update_task(
                 self.task_id,
                 {'optimistic_path': kind},
-                metadata_mode='merge',  # type: ignore[reportCallIssue]
+                metadata_mode='merge',
             )
         except Exception as exc:  # best-effort
             logger.warning(
@@ -8039,7 +8042,7 @@ class TaskWorkflow:
                 await self.scheduler.update_task(
                     self.task_id,
                     {'routing': new_state.model_dump()},
-                    metadata_mode='merge',  # type: ignore[reportCallIssue]
+                    metadata_mode='merge',
                 )
             except Exception:
                 logger.warning(
@@ -8454,7 +8457,9 @@ class TaskWorkflow:
         new_metadata['retry_ledger'] = verdict.ledger.model_dump()
         self.task['metadata'] = new_metadata
         try:
-            await self.scheduler.update_task(self.task_id, metadata=new_metadata)
+            await self.scheduler.update_task(
+                self.task_id, metadata=new_metadata, metadata_mode='merge',
+            )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(
                 'Task %s: failed to persist no-plan cycle counter; '
@@ -8669,7 +8674,7 @@ class TaskWorkflow:
         self.task['metadata'] = new_metadata
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=new_metadata,
+                self.task_id, metadata=new_metadata, metadata_mode='merge',
             )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(
@@ -8821,7 +8826,7 @@ class TaskWorkflow:
         self.task['metadata'] = new_metadata
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=new_metadata,
+                self.task_id, metadata=new_metadata, metadata_mode='merge',
             )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(
@@ -8946,7 +8951,7 @@ class TaskWorkflow:
         self.task['metadata'] = fresh
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=fresh,
+                self.task_id, metadata=fresh, metadata_mode='merge',
             )
         except Exception as exc:  # best-effort, log and proceed
             logger.warning(
@@ -9009,7 +9014,7 @@ class TaskWorkflow:
         )
         self.task['metadata'] = fresh
         try:
-            await self.scheduler.update_task(self.task_id, metadata=fresh)
+            await self.scheduler.update_task(self.task_id, metadata=fresh, metadata_mode='merge')
         except Exception as exc:  # durability best-effort, never fatal
             logger.warning(
                 'Task %s: failed to persist merge_retry_pending stamp '
@@ -9098,13 +9103,7 @@ class TaskWorkflow:
             fresh.pop(MERGE_RETRY_PENDING_KEY, None)
             ok = await self.scheduler.update_task(
                 self.task_id, metadata=fresh,
-                # SchedulerFacade's Protocol (scheduler.py:681) predates
-                # metadata_mode and only declares `append`; the concrete
-                # Scheduler.update_task (scheduler.py:3757) and the harness
-                # sibling clear already pass it. Same ignore + rationale as the
-                # task-2533 sites above (workflow.py:4464, :10598); widening the
-                # Protocol is outside task 3024's scope — see escalate_info.
-                metadata_mode='replace',  # type: ignore[reportCallIssue]
+                metadata_mode='replace',
             )
         except Exception as exc:  # best-effort, never fatal
             logger.warning(
@@ -9180,7 +9179,7 @@ class TaskWorkflow:
         }
         self.task['metadata'] = fresh
         try:
-            await self.scheduler.update_task(self.task_id, metadata=fresh)
+            await self.scheduler.update_task(self.task_id, metadata=fresh, metadata_mode='merge')
         except Exception as exc:  # durability best-effort, never fatal
             logger.warning(
                 'Task %s: failed to persist merge_phase_liveness stamp '
@@ -9271,7 +9270,7 @@ class TaskWorkflow:
             await self.scheduler.update_task(
                 self.task_id,
                 metadata=fresh,
-                metadata_mode='replace',  # type: ignore[reportCallIssue]
+                metadata_mode='replace',
             )
         except Exception as exc:  # best-effort, never fatal
             logger.warning(
@@ -17954,12 +17953,7 @@ class TaskWorkflow:
                 await self.scheduler.update_task(
                     self.task_id,
                     {'routing': new_state.model_dump()},
-                    # SchedulerFacade's Protocol (scheduler.py) predates
-                    # metadata_mode and only declares `append`; the concrete
-                    # Scheduler.update_task (and the harness reblock_guard
-                    # call site) already support it. Out of task 2533's scope
-                    # to widen the Protocol itself — see escalate_info.
-                    metadata_mode='merge',  # type: ignore[reportCallIssue]
+                    metadata_mode='merge',
                 )
             except Exception:
                 logger.warning(
@@ -20262,13 +20256,15 @@ class TaskWorkflow:
             # the fire-and-forget _spawn_dry_run_unblock below appends its
             # own later-timestamped proposal — so a fresh investigation's
             # proposal.timestamp always lands after last_blocked_at.
-            # Default metadata_mode ('merge') preserves sibling keys
+            # A 'merge' write preserves sibling keys
             # (incl. dry_run_proposals). Never raises — mirrors the
             # existing best-effort dry_run proposal-list trim in
             # dry_run_unblock.py.
             try:
                 await self.scheduler.update_task(
-                    self.task_id, {'last_blocked_at': datetime.now(UTC).isoformat()},
+                    self.task_id,
+                    {'last_blocked_at': datetime.now(UTC).isoformat()},
+                    metadata_mode='merge',
                 )
             except Exception as exc:
                 logger.warning(
@@ -21169,7 +21165,7 @@ class TaskWorkflow:
         notes = [u.note() for u in unfiled]
         try:
             await self.scheduler.update_task(
-                self.task_id, {NOT_FILED_METADATA_KEY: notes}, append=True,
+                self.task_id, {NOT_FILED_METADATA_KEY: notes}, metadata_mode='additive',
             )
         except Exception as exc:  # best-effort
             logger.warning(

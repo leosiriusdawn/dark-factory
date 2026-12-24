@@ -26,6 +26,7 @@ from typing import Any, NoReturn, Protocol, TypeVar
 from shared.early_start_mark import EARLY_START_METADATA_KEY, early_start_mark
 from shared.git_async import run_git
 from shared.git_worktree_list import parse_worktree_list
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.attempt_register import AttemptId, AttemptState, AttemptView
 from orchestrator.branch_stack import (
@@ -72,7 +73,9 @@ class LaunchScheduler(Protocol):
 
     async def get_task(self, task_id: str) -> dict | None: ...
 
-    async def update_task(self, task_id: str, metadata: str | dict) -> bool: ...
+    async def update_task(
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
+    ) -> bool: ...
 
     def note_queued_work_launched(self) -> None: ...
 
@@ -426,7 +429,9 @@ class QueuedWorkLaunch:
     async def _announce(self, started: QueuedWorkStart) -> None:
         try:
             written = await self._scheduler.update_task(
-                self._task_id, {EARLY_START_METADATA_KEY: early_start_mark()},
+                self._task_id,
+                {EARLY_START_METADATA_KEY: early_start_mark()},
+                metadata_mode='merge',
             )
         except Exception:
             logger.exception('Task %s: writing the early-start mark failed', self._task_id)

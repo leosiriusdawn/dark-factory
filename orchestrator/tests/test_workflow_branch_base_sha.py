@@ -7,8 +7,8 @@ Two dispatch paths are exercised:
       the base commit is obtained via `git rev-parse HEAD`.
 
 A branch with commits of its own, and an eval worktree, only SEED the base
-(append=True, OLD-wins). A branch with no commits of its own (its ref's tip is
-reachable from main) has the base re-stamped to its tip (append=False, an
+(metadata_mode='additive', OLD-wins). A branch with no commits of its own (its ref's tip is
+reachable from main) has the base re-stamped to its tip (metadata_mode='merge', an
 overwrite) at dispatch and after every successful rebase (task 7332), so
 branch_is_degenerate keeps recognising it after the orchestrator moved it.
 """
@@ -101,7 +101,7 @@ async def test_setup_worktree_restamps_a_branch_without_own_commits(tmp_path: Pa
     await _setup(wf)
 
     cast(AsyncMock, wf.scheduler.update_task).assert_awaited_once_with(
-        '101', {'branch_base_sha': base_sha}, append=False
+        '101', {'branch_base_sha': base_sha}, metadata_mode='merge'
     )
 
 
@@ -122,7 +122,7 @@ async def test_setup_worktree_external_worktree_only_seeds_its_head(tmp_path: Pa
 
     cast(AsyncMock, wf.git_ops.branch_tip_if_no_commits_beyond).assert_not_awaited()
     cast(AsyncMock, wf.scheduler.update_task).assert_awaited_once_with(
-        '101', {'branch_base_sha': base_sha}, append=True
+        '101', {'branch_base_sha': base_sha}, metadata_mode='additive'
     )
 
 
@@ -182,7 +182,7 @@ async def test_setup_worktree_update_task_soft_fail_logs_and_continues(
     assert '101' in msg, f'task_id not in warning: {msg!r}'
     assert 'branch_base_sha' in msg, f"'branch_base_sha' not in warning: {msg!r}"
     cast(AsyncMock, wf.scheduler.update_task).assert_awaited_once_with(
-        '101', {'branch_base_sha': base_sha}, append=False
+        '101', {'branch_base_sha': base_sha}, metadata_mode='merge'
     )
 
 
@@ -283,7 +283,7 @@ class TestDispatchRestamp:
         await _dispatch(wf, reused)
 
         cast(AsyncMock, wf.scheduler.update_task).assert_awaited_once_with(
-            '101', {'branch_base_sha': later_main}, append=False,
+            '101', {'branch_base_sha': later_main}, metadata_mode='merge',
         )
 
     async def test_a_base_already_at_the_tip_is_not_rewritten(
@@ -308,7 +308,7 @@ class TestDispatchRestamp:
         await _dispatch(wf, reused)
 
         cast(AsyncMock, wf.scheduler.update_task).assert_awaited_once_with(
-            '101', {'branch_base_sha': reused.base_commit}, append=True,
+            '101', {'branch_base_sha': reused.base_commit}, metadata_mode='additive',
         )
 
     async def test_a_fallback_base_at_head_never_overwrites_a_branch_with_work(
@@ -323,7 +323,7 @@ class TestDispatchRestamp:
         await _dispatch(wf, WorktreeInfo(path=info.path, base_commit=head))
 
         cast(AsyncMock, wf.scheduler.update_task).assert_awaited_once_with(
-            '101', {'branch_base_sha': head}, append=True,
+            '101', {'branch_base_sha': head}, metadata_mode='additive',
         )
 
 
@@ -341,7 +341,7 @@ class TestRestampAfterRebase:
         assert await _restamp(wf) is True
 
         cast(AsyncMock, wf.scheduler.update_task).assert_awaited_once_with(
-            '101', {'branch_base_sha': later_main}, append=False,
+            '101', {'branch_base_sha': later_main}, metadata_mode='merge',
         )
 
     async def test_a_branch_with_commits_of_its_own_keeps_its_base(

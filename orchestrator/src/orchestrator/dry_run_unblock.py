@@ -6,7 +6,7 @@ under the OS sandbox: writable only <worktree>/.task, plan.json included, and
 /tmp), then persists a proposal entry to
 metadata.dry_run_proposals[] via scheduler.update_task(metadata_mode='additive')
 (list-union — preserves prior entries) and trims the list to keep_last entries
-via a separate update_task(default merge — overwrites dry_run_proposals wholesale
+via a separate update_task(metadata_mode='merge' — overwrites dry_run_proposals wholesale
 while preserving sibling keys like memory_hints/files).
 A re-block whose branch content (a rebase-stable ``git patch-id``) and reason
 match the latest entry skips the investigation and only re-stamps that entry.
@@ -518,12 +518,13 @@ async def _reaffirm_latest_proposal(
 
     ``_mark_blocked`` has just stamped ``last_blocked_at``, and the briefing
     hides an entry stamped before it. ``investigated_at``, the age b3_gate
-    reads, is left alone. The default merge mode overwrites only this key.
+    reads, is left alone. The 'merge' write overwrites only this key.
     """
     reaffirmed = {**proposals[-1], 'timestamp': _now_iso()}
     try:
         await scheduler.update_task(
             task_id, {'dry_run_proposals': [*proposals[:-1], reaffirmed]},
+            metadata_mode='merge',
         )
     except Exception as exc:
         logger.warning(
@@ -1094,14 +1095,14 @@ async def run_dry_run_unblock(
         await scheduler.update_task(
             task_id,
             {'dry_run_proposals': [entry]},
-            append=True,
+            metadata_mode='additive',
         )
     except Exception as exc:
         logger.error('dry_run_unblock: failed to persist proposal for task %s: %s', task_id, exc)
 
     # Best-effort keep-last-N trim: read the full metadata blob, slice
     # dry_run_proposals to the most recent keep_last entries, and rewrite the
-    # whole blob via the default merge mode (shallow last-write-wins).  Merge
+    # whole blob via a 'merge' write (shallow last-write-wins).  Merge
     # overwrites the dry_run_proposals list wholesale (achieving the trim) while
     # preserving sibling keys like memory_hints/files — strictly safer than
     # replace (which would delete-by-omission any sibling written concurrently).
@@ -1127,7 +1128,7 @@ async def run_dry_run_unblock(
                 proposals = metadata.get('dry_run_proposals') or []
                 if len(proposals) > keep_last:
                     metadata['dry_run_proposals'] = proposals[-keep_last:]
-                    await scheduler.update_task(task_id, metadata)
+                    await scheduler.update_task(task_id, metadata, metadata_mode='merge')
     except Exception as exc:
         logger.warning(
             'dry_run_unblock: trim failed for task %s (best-effort, continuing): %s',

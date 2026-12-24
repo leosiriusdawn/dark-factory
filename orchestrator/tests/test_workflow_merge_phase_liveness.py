@@ -357,7 +357,7 @@ class TestClearHelper:
             }
             return snapshot
 
-        async def _update_task(_task_id, metadata=None, metadata_mode=None, **_kw):
+        async def _update_task(_task_id, metadata=None, *, metadata_mode, **_kw):
             assert metadata_mode == 'replace'
             backend_blob.clear()
             backend_blob.update(metadata or {})   # whole-blob overwrite

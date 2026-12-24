@@ -1467,7 +1467,7 @@ def build_train_callback_factory(
                 recorded_at=datetime.now(UTC),
             )
             landed = await scheduler.update_task(
-                mid, metadata={MERGE_RETRY_PENDING_KEY: stamp},
+                mid, metadata={MERGE_RETRY_PENDING_KEY: stamp}, metadata_mode='merge',
             )
         except Exception:
             logger.warning(
@@ -4009,7 +4009,7 @@ class Harness:
                 continue  # already tagged
             if new_ids and tid not in new_ids:
                 continue  # existed before parse_prd
-            await self.scheduler.update_task(tid, {'prd': resolved_prd})
+            await self.scheduler.update_task(tid, {'prd': resolved_prd}, metadata_mode='merge')
             tagged += 1
 
         if tagged:
@@ -10167,7 +10167,10 @@ class Harness:
             return verdict
         ruling = recut_ruling.built_on_dependency_ruling(task_id, verdict.edge.task, now=datetime.now(UTC))
         failure = await recut_ruling.issue_ruling(
-            ruling, persist=functools.partial(self.scheduler.update_task, task_id),
+            ruling,
+            persist=functools.partial(
+                self.scheduler.update_task, task_id, metadata_mode='merge',
+            ),
         )
         if failure is not None:
             return queued_work_later_start.Requeue(
@@ -10192,7 +10195,9 @@ class Harness:
             result = await recut_ruling.enforce_recut_ruling(
                 assignment.task,
                 ops=self.git_ops,
-                persist=functools.partial(self.scheduler.update_task, task_id),
+                persist=functools.partial(
+                    self.scheduler.update_task, task_id, metadata_mode='merge',
+                ),
                 now=datetime.now(UTC),
             )
         except Exception as exc:
@@ -19151,7 +19156,10 @@ class Harness:
     ) -> bool:
         """Persist a restart's re-cut ruling; False (and an L1 filed) if it did not land."""
         failure = await recut_ruling.issue_ruling(
-            ruling, persist=functools.partial(self.scheduler.update_task, task_id),
+            ruling,
+            persist=functools.partial(
+                self.scheduler.update_task, task_id, metadata_mode='merge',
+            ),
         )
         if failure is None:
             logger.info('RECUT ISSUED: task %s ruling %s', task_id, ruling.ruling_id)
@@ -19185,7 +19193,11 @@ class Harness:
             )
             return
         failure = await recut_ruling.reassert_ruling(
-            task, ruling, persist=functools.partial(self.scheduler.update_task, task_id),
+            task,
+            ruling,
+            persist=functools.partial(
+                self.scheduler.update_task, task_id, metadata_mode='merge',
+            ),
         )
         if failure is None:
             return
@@ -19279,7 +19291,7 @@ class Harness:
           - Withhold iff same-sig AND prev_count >= _REBLOCK_GUARD_THRESHOLD
             (check BEFORE incrementing — so 3 same-sig flips proceed and the
             4th is withheld; this matches the "4th flip withheld" contract).
-          - Otherwise: increment/reset, persist via update_task(append=True)
+          - Otherwise: increment/reset, persist via update_task(metadata_mode='merge')
             BEFORE the flip (crash-safe: over-count never under-count — C5),
             then return True.
         """

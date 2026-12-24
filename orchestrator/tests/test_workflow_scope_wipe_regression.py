@@ -23,6 +23,7 @@ from _orch_helpers import pydantic_spec
 from _workflow_helpers import FakeScheduler
 from escalation.classify import SCOPE_DIVERGENCE_SUGGESTED_ACTION
 from escalation.queue import EscalationQueue
+from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
@@ -41,7 +42,7 @@ _PLAN_FILES = [
 
 class _RaisingScheduler(FakeScheduler):
     async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = False,
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
     ) -> bool:
         raise RuntimeError('fused-memory down')
 
@@ -50,7 +51,7 @@ class _RefusingScheduler(FakeScheduler):
     """The production failure shape: ``update_task`` answers False, never raises."""
 
     async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = False,
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
     ) -> bool:
         return False
 

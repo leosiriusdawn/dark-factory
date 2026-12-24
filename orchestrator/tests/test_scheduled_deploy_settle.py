@@ -17,6 +17,7 @@ import pytest
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.deploy_state import DeployPhase
+from shared.task_metadata_wire import MetadataMode
 from shared.task_read import TaskAbsent, TaskFound, TaskRead, TaskReadFailed
 
 from orchestrator.scheduled_deploy_settle import (
@@ -200,7 +201,9 @@ class _Store:
         task = self.tasks.get(task_id)
         return TaskAbsent() if task is None else TaskFound(task)
 
-    async def update_task(self, task_id: str, metadata: dict, *, metadata_mode: str) -> bool:
+    async def update_task(
+        self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
+    ) -> bool:
         self.updates.append((task_id, metadata, metadata_mode))
         if self.update_ok:
             self.tasks[task_id]['metadata'].update(metadata)
