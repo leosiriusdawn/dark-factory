@@ -26002,6 +26002,13 @@ entries:
     manifested_phase: unknown
     note: Orchestrated worktree session (cwd .worktrees/5817) hit two 'no such file or directory' failures on test paths, and every other signal counter is zero, so the failures carry no other diagnostic signal.
     evidence_quote: '(record 95) [no such file or directory] ...: cannot access ''orchestrator/tests/merge_lane_ratchet_authorized_raises.json'': No such file or directory'
+  - date: '2026-12-21'
+    project: dark_factory
+    session: a6ee3f74-eebb-4d76-a577-825dc6a4a141
+    origin_phase: verify
+    manifested_phase: verify
+    note: Orchestrated worktree task repeatedly hits 'no such file or directory' on the /tmp ratchet log, which is never created. The not-found signal carries no other diagnostic, so the agent keeps re-tailing the same missing path across records 139 through 1149.
+    evidence_quote: 'tail: cannot open ''/tmp/9941-step8-ratchet.log'' for reading: No such file or directory'
   last_seen_runs:
   - census-dark_factory-20261017
   - census-dark_factory-20261024
@@ -32801,6 +32808,13 @@ entries:
     manifested_phase: unknown
     note: The not_found signal fired on 'does not exist' phrasing that appears in quoted source and docstring text, not on a failed command. The digest records no command-not-found failure, so the signal is driven by quoted text.
     evidence_quote: (record 59) [does not exist] 180-    """A read-only connection in one read transaction; None when the store does not exist yet."""
+  - date: '2026-12-21'
+    project: dark_factory
+    session: d318c94e-bc90-4f01-945c-806bce46189f
+    origin_phase: recon
+    manifested_phase: ops
+    note: The not_found signal fired on a recon report's prose describing a file's absence, not on a failed command. The detector is counting quoted report text as a tool failure.
+    evidence_quote: '[does not exist] ...d/tests/js/_jsx_harness.mjs. That is NOT on main. Measured 2026-09-08: the file does not exist'
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
