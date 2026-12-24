@@ -363,6 +363,11 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
 
     Given *until_first_poll_in*, a gate's poll ledger, only the starts made
     while that ledger is still empty are delayed: those before the first poll.
+
+    The fleet_coordination lease CLI (`python3 -m shared.fleet_coordination`)
+    is never delayed. The sweep makes five such starts before its first
+    systemctl call, and none of them is progress the stall probe can see, so
+    starving them would report a correct sweep as stalled before it began.
     """
     real = shutil.which("python3")
     if real is None:
@@ -374,7 +379,11 @@ def _install_spawn_latency(bin_dir, secs, *, until_first_poll_in=None):
     if until_first_poll_in is not None:
         delay = f"[ -s {shlex.quote(str(until_first_poll_in))} ] || {delay}"
     shim = bin_dir / "python3"
-    shim.write_text(f'#!/bin/sh\n{delay}\nexec {shlex.quote(real)} "$@"\n')
+    shim.write_text(
+        '#!/bin/sh\n'
+        f'[ "$1 $2" = "-m shared.fleet_coordination" ] || {{ {delay}; }}\n'
+        f'exec {shlex.quote(real)} "$@"\n'
+    )
     shim.chmod(0o755)
 
 

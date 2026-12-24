@@ -30,7 +30,6 @@ from fake_uv import argv_flag, recorded_argvs, write_fake_uv
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
-    HEARTBEAT_DIR,
     LEASE_MAX_AGE_SECS,
     REDEPLOY_LEASE,
     FleetFile,
@@ -2553,12 +2552,11 @@ def test_a_non_positive_lease_max_age_override_is_ignored(
 def test_interim_copies_match_fleet_coordination() -> None:
     """The copies S24 gamma has not yet replaced still name C1's files and bound.
 
-    orchestrator.service_restart's two relpaths and lease max-age default, and
-    restart-all-orchestrators.sh's CLOCK_FILE, LEASE_FILE and FLEET_DIR
-    defaults, are pinned here to shared/src/shared/fleet_coordination.py.
-    S24 gamma deletes this test together with the copies it pins. The bash
-    defaults are compared by relpath and env-var name, so the pin holds on a
-    `git clone --local` gate where fleet_home() is the clone.
+    orchestrator.service_restart's two relpaths and lease max-age default are
+    pinned here to shared/src/shared/fleet_coordination.py. S24 gamma deletes
+    this test together with the copies it pins. restart-all-orchestrators.sh
+    no longer carries copies: it resolves every fleet path through the
+    fleet_coordination CLI.
     """
     from orchestrator import service_restart
 
@@ -2568,19 +2566,6 @@ def test_interim_copies_match_fleet_coordination() -> None:
         LEASE_MAX_AGE_SECS[Tier.ORCHESTRATOR_FLEET]
         == service_restart.DEFAULT_FLEET_LEASE_MAX_AGE_SECS
     )
-
-    script_src = (REPO_ROOT / "scripts" / "restart-all-orchestrators.sh").read_text()
-    for name, fleet_file in (("CLOCK_FILE", FLEET_DEPLOY_CLOCK), ("LEASE_FILE", REDEPLOY_LEASE)):
-        match = re.search(rf'^{name}="\$\{{(\w+):-\$REPO_DIR/([^}}]+)\}}"', script_src, re.M)
-        assert match is not None, f"restart-all-orchestrators.sh {name} default pattern not found"
-        assert match.groups() == (fleet_file.env_var, fleet_file.relpath)
-
-    match = re.search(r'^FLEET_DIR="\$\{(\w+):-([^}]+)\}"', script_src, re.M)
-    assert match is not None, "restart-all-orchestrators.sh FLEET_DIR default pattern not found"
-    env_var, default = match.groups()
-    assert env_var == HEARTBEAT_DIR.env_var
-    relpath_parts = pathlib.PurePosixPath(HEARTBEAT_DIR.relpath).parts
-    assert pathlib.PurePosixPath(default).parts[-len(relpath_parts):] == relpath_parts
 
 
 def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
@@ -5119,6 +5104,7 @@ _BOUNDARY_FAKE_SYSTEMCTL_SRC = '''#!/usr/bin/env python3
 """Fake multi-unit `systemctl` for ε's --drain boundary scenarios."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -5145,6 +5131,20 @@ def _save(state):
         raise
 
 
+def _sweep_lock_held(lease_path):
+    """Whether the orchestrator-fleet sweep lock is held right now.
+
+    `flock -n` opens the lock file afresh, so it conflicts with the sweep's own
+    fd 9 even though this fake inherited that descriptor: exit 1 means held.
+    """
+    if not lease_path:
+        return None
+    lock = f"{lease_path}.orchestrator-fleet.sweep.lock"
+    if not os.path.exists(lock):
+        return False
+    return subprocess.run(["flock", "-n", lock, "true"]).returncode == 1
+
+
 def _observe_lease(args):
     """Snapshot the in-flight fleet-redeploy lease as of THIS call (task 4755).
 
@@ -5158,12 +5158,23 @@ def _observe_lease(args):
     test because the pid is only guaranteed to still be running while the
     sweep that recorded it is mid-flight.
     """
-    obs = {"args": args, "observed_at": time.time(), "lease": None, "pid_cmdline": None}
+    lease_path = os.environ.get("ORCH_FLEET_LEASE", "")
+    obs = {
+        "args": args,
+        "observed_at": time.time(),
+        "lease": None,
+        "lease_body": None,
+        "pid_cmdline": None,
+        "sweep_lock_held": _sweep_lock_held(lease_path),
+    }
     try:
-        with open(os.environ.get("ORCH_FLEET_LEASE", "")) as f:
-            obs["lease"] = json.load(f)
+        with open(lease_path) as f:
+            obs["lease_body"] = json.load(f)
     except (OSError, ValueError):
         return obs
+    body = obs["lease_body"]
+    tiers = body.get("tiers") if isinstance(body, dict) else None
+    obs["lease"] = tiers.get("orchestrator-fleet") if isinstance(tiers, dict) else None
     pid = obs["lease"].get("pid") if isinstance(obs["lease"], dict) else None
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:

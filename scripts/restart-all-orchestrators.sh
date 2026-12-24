@@ -27,15 +27,25 @@ set -euo pipefail
 # unit, every other orchestrator still gets restarted before the caller dies.
 #
 # Usage:
-#   restart-all-orchestrators.sh [--drain] [--only UNIT]
+#   restart-all-orchestrators.sh [--drain] [--only UNIT] [--lease-wait SECS]
 #
 # Exit codes: 0 = every selected unit verified fresh, or nothing to restart;
 # 1 = an unknown argument, a failed verify or an unreadable monotonic clock;
-# 2 = --only usage error.
+# 2 = --only or --lease-wait usage error; 70 = the fleet_coordination CLI
+# failed while resolving the fleet paths (nothing was written or locked);
+# 75 = another orchestrator-fleet sweep holds the sweep lock, or a live
+# pre-S24-gamma lease names a running sweep.
+#
+# ONE SWEEP PER TIER: the sweep holds a kernel flock on the orchestrator-fleet
+# sweep lock (shared/src/shared/fleet_coordination.py::sweep_lock) from before
+# it records its lease entry until it exits, SIGKILL included. A second sweep
+# waits up to --lease-wait SECS for it (default 5, capped at the tier's lease
+# max-age) and is otherwise refused with 75, printing the holder's line. A
+# deliberate deploy that must follow a running sweep passes a longer wait.
 #
 # --only UNIT restricts the sweep to that one running unit; how it is gated
-# (--drain), restarted and verified is unchanged. It still takes the in-flight
-# lease, so it never overlaps a fleet sweep, but does not stamp the
+# (--drain), restarted and verified is unchanged. It still takes the sweep
+# lock, so it never overlaps a fleet sweep, but does not stamp the
 # fleet-deploy clock, which means the whole fleet redeployed. A UNIT that is
 # not a running orchestrator-*.service, or a malformed --only, exits 2 having
 # restarted nothing.
@@ -91,13 +101,13 @@ set -euo pipefail
 #     request reads busy, so each unit's first poll usually defers once.
 # SWEEP-WIDE CEILING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS, counted from
 # sweep start, bounds verify-awaiting across the whole sweep so that it ends
-# inside the fleet lease; its derivation is at its assignment below. Once it is
+# inside the fleet lease max-age; its derivation is at its assignment below. Once it is
 # spent, the unit being awaited is restarted at once, and every later unit
 # still gets its drain request but is restarted at its first acknowledged
 # poll: idle as usual, verifying at once instead of awaited (busy keeps its
 # own bound). At the defaults the ceiling binds before the per-unit cap, which
-# matters only when set lower. A killed verify is the accepted price; a lapsed
-# lease, which lets a second sweep start, is not.
+# matters only when set lower. A killed verify is the accepted price; an
+# overrun lease only reads OVERRUN and never lets a second sweep start.
 # What the halt protects is per unit by construction: no new merge starts on a
 # unit between its request and its restart. drain_check.py classifies one
 # unit's OWN verifies, wherever they run, and a restart kills only that unit's
@@ -111,8 +121,12 @@ set -euo pipefail
 # SIGKILLed sweep cannot leave a merge lane halted.
 #
 # Env knobs (all optional, ${VAR:-default} style):
-#   ORCH_FLEET_DIR                       fleet-common heartbeat dir
-#                                         (default: /home/leo/src/dark-factory/data/fleet)
+#   ORCH_FLEET_DIR, ORCH_FLEET_DEPLOY_CLOCK, ORCH_FLEET_LEASE
+#                                         the fleet heartbeat dir, the deploy
+#                                         clock and the lease (whose sibling
+#                                         is the sweep lock); their defaults
+#                                         live in
+#                                         shared/src/shared/fleet_coordination.py
 #   ORCH_RESTART_FORCE_FIRE_AFTER_SECS    busy-grace before a forced restart
 #                                         (default: 600 = 10m, permanent for
 #                                         the legacy merge-idle gate -- see the
@@ -124,14 +138,9 @@ set -euo pipefail
 #                                         heartbeat (default: 30)
 #   ORCH_DRAIN_UNKNOWN_GRACE_SECS         grace for a stale/absent heartbeat
 #                                         before proceeding anyway (default: 120)
-#   ORCH_FLEET_LEASE                      in-flight sweep lease this script
-#                                         writes and removes (default:
-#                                         $REPO_DIR/data/orchestrator/fleet_redeploy_lease.json)
-#   ORCH_FLEET_LEASE_MAX_AGE_SECS         listed for completeness: read by the
-#                                         lease's READERS, never by this
-#                                         script, which holds its lease for as
-#                                         long as the sweep takes
-#                                         (default: 14400 = 4h)
+#   ORCH_FLEET_LEASE_MAX_AGE_SECS         the age past which readers report
+#                                         this sweep OVERRUN, and the cap on
+#                                         --lease-wait (default: 14400 = 4h)
 #   ORCH_DRAIN_POLL_TRACE_FILE            append one <verdict>\t<unit> line per
 #                                         drain poll to this file (default:
 #                                         unset = off; no other behaviour
@@ -194,57 +203,8 @@ MONOTONIC_CLOCK_FILE="${ORCH_RESTART_MONOTONIC_CLOCK:-/proc/uptime}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
-# Fleet-common heartbeat directory (read-only here: the sole use is the
-# drain_check.py --fleet-dir gate below, under --drain).
-#
-# Its default is an ABSOLUTE path while the CLOCK_FILE default six lines down
-# is $REPO_DIR-relative. That asymmetry is DELIBERATE, not an oversight, and
-# "fixing" it to match its neighbour would be a fail-SOFT in the drain gate:
-#   - data/fleet/ is a MACHINE-GLOBAL, CROSS-PROJECT rendezvous directory
-#     (task 2395's Open-Q2, decided at decompose) -- measured 2026-08-07 and
-#     again 2026-08-09 holding live heartbeats for SEVEN different projects'
-#     orchestrators. It sits under dark-factory/data/ only because dark-factory
-#     is the fleet HOST, not because it is a dark-factory repo artifact. Made
-#     $REPO_DIR-relative, every .worktrees/<id> checkout would resolve to its
-#     own EMPTY data/fleet, read ZERO heartbeats, and silently conclude the
-#     fleet is absent.
-#   - the deploy CLOCK, by contrast, IS a dark-factory repo artifact, for which
-#     per-checkout is the correct scope. Hence the two differ.
-#
-# Test isolation is achieved by SETTING ORCH_FLEET_DIR
-# (df_pytest_isolation._df_fleet_dir_redirect redirects the whole pytest
-# session), never by changing this default. An interim copy of
-# shared/src/shared/fleet_coordination.py::HEARTBEAT_DIR, pinned to it by
-# tests/scripts/test_orchestrator_watchdog.py::test_interim_copies_match_fleet_coordination
-# until S24 gamma replaces it.
-FLEET_DIR="${ORCH_FLEET_DIR:-/home/leo/src/dark-factory/data/fleet}"
-# Shared fleet-deploy clock (task 2396, fleet-redeploy β): this script is the
-# SOLE on-disk writer, stamped by a full sweep only, after it verifies fresh.
-# Mirrors the coordinator's {ts, iso} state_path schema (service_restart.py
-# FLEET_DEPLOY_CLOCK_RELPATH / _persist_last_fire_wall) so both the
-# coordinator and scripts/orchestrator-watchdog.py read what this writes.
-CLOCK_FILE="${ORCH_FLEET_DEPLOY_CLOCK:-$REPO_DIR/data/orchestrator/last_redeploy_orchestrator.json}"
-# In-flight sweep lease (task 4755): the clock says when a sweep last
-# FINISHED, which says nothing while one is still running. This says a sweep
-# is running RIGHT NOW, and is the only coordination state the three readers
-# -- the watchdog's staleness backstop, the merge-landed coordinator, and the
-# watchdog's liveness probe -- have during a sweep. This script is its SOLE
-# writer, as it is the clock's.
-#
-# $REPO_DIR-relative for exactly the same reason CLOCK_FILE above is, and
-# deliberately NOT absolute like FLEET_DIR: see the FLEET_DIR comment for why
-# those two differ (data/fleet/ is a machine-global cross-project rendezvous;
-# both of these are dark-factory repo artifacts, for which per-checkout is the
-# correct scope). An interim copy of
-# shared/src/shared/fleet_coordination.py::REDEPLOY_LEASE, pinned to it by
-# tests/scripts/test_orchestrator_watchdog.py::test_interim_copies_match_fleet_coordination
-# until S24 gamma replaces it.
-# Test isolation is achieved by SETTING ORCH_FLEET_LEASE, never by changing
-# this default.
-LEASE_FILE="${ORCH_FLEET_LEASE:-$REPO_DIR/data/orchestrator/fleet_redeploy_lease.json}"
-# Stamped once by lease_acquire and preserved by every later rewrite, so the
-# readers' age bound measures the SWEEP, not its most recent unit transition.
-LEASE_STARTED_TS=""
+# --lease-wait's default; capped at the tier's lease max-age once it is known.
+LEASE_WAIT_SECS=5
 # Busy grace of the LEGACY merge-idle gate: 600s = 10m is the settled, permanent
 # value (it was 4500 = 75m until 2026-08-26). Since task 5371 it governs only
 # pre-5371 units and units whose drain request is refused or unwritable, which
@@ -257,7 +217,7 @@ LEASE_STARTED_TS=""
 # lease (task 4755) are live. The value is load-bearing for the
 # DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS derivation below, which counts this 600s:
 # raising it requires re-deriving that ceiling in the same commit, or a sweep
-# can overrun the 14400s fleet lease.
+# can outlast the 14400s fleet lease max-age.
 # TRADE-OFF: a genuinely mid-merge legacy-gate unit gets 10m before it is
 # force-restarted. I9 keeps that crash-safe (recover_pending_merges), but a
 # long verify can lose more work.
@@ -267,9 +227,12 @@ DRAIN_POLL_INTERVAL_SECS="${ORCH_DRAIN_POLL_INTERVAL_SECS:-30}"
 DRAIN_UNKNOWN_GRACE_SECS="${ORCH_DRAIN_UNKNOWN_GRACE_SECS:-120}"
 DRAIN_POLL_TRACE_FILE="${ORCH_DRAIN_POLL_TRACE_FILE:-}"
 DRAIN_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_VERIFY_MAX_WAIT_SECS:-11400}"
-# The fleet lease max-age (ORCH_FLEET_LEASE_MAX_AGE_SECS, 14400; its readers'
-# copies are pinned together) is FIXED, and this default is derived to fit
-# under it -- the one home of that arithmetic. Past the ceiling a sweep can still spend, at worst:
+# The fleet lease max-age
+# (shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS, 14400) is
+# FIXED, and this default is derived to fit under it -- the one home of that
+# arithmetic. A sweep that outlasts it only reads OVERRUN; the sweep lock, not
+# the age, keeps a second sweep out. Past the ceiling a sweep can still spend,
+# at worst:
 #   - on the unit in progress when it elapses, 1080s: one that never
 #     acknowledges spends a 120s opening stale grace, its 600s busy grace and a
 #     final 120s stale re-probe, then a restart of TimeoutStopSec 90 +
@@ -297,64 +260,42 @@ DRAIN_SWEEP_CEILING_ANNOUNCED=0
 # docstring, task 3852).
 _DRAIN_VERDICT=""
 
-# The lease functions are defined HERE, above the argument parser, while every
-# other function in this script is defined below it. That is forced by the two
-# ordering constraints they sit between: the EXIT trap must be armed before any
-# exit is reachable (so it has to be installable this early), and the lease must
-# be acquired only AFTER parsing (so a rejected argument never writes one).
-# tests/scripts/test_restart_all_orchestrators.py and
-# scripts/tests/test_restart_all_orchestrators.py pin both halves.
+# The lease and CLI helpers are defined HERE, above the argument parser, while
+# every other function is defined below it: the path resolution right after
+# parsing needs fleet_cli, and the EXIT trap armed after it needs
+# lease_release. scripts/tests/test_restart_all_orchestrators.py pins the order
+# parse -> resolve -> trap -> flock -> lease acquire -> enumerate.
 
-lease_set_current_unit() {
-    # $1 = the unit being restarted right now, "" before the loop begins.
-    #
-    # Also THE writer -- lease_acquire below is this plus the started_ts stamp,
-    # rather than a second copy of the printf. Atomic mktemp-sibling + `mv -f`
-    # exactly like stamp_fleet_deploy_clock, so a reader polling this file
-    # always sees either the whole previous body or the whole new one.
-    #
-    # Deliberately NOT carrying the clock's `source`/`pytest_session`
-    # provenance keys. Those exist so deploy_clock_change_report can DOWNGRADE
-    # a benign production redeploy observed during a test run; a lease has no
-    # benign-external-write case at all, so any write to the real lease path
-    # during a test run must stay FALSIFIED and fail the run.
-    local lease_dir tmp_file
-    lease_dir="$(dirname "$LEASE_FILE")"
-    mkdir -p "$lease_dir"
-    tmp_file="$(mktemp "$lease_dir/.fleet_redeploy_lease.XXXXXX")"
-    printf '{"pid": %s, "started_ts": %s, "current_unit": "%s"}\n' \
-        "$$" "$LEASE_STARTED_TS" "$1" > "$tmp_file"
-    mv -f "$tmp_file" "$LEASE_FILE"
+# Return channel for fleet_cli -- set as module globals, never captured
+# through `local x="$(...)"`, which would hide the status (drain_await_fresh's
+# convention).
+_FLEET_CLI_OUT=""
+_FLEET_CLI_STATUS=0
+
+fleet_coordination() {
+    PYTHONPATH="$REPO_DIR/shared/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m shared.fleet_coordination "$@"
 }
 
-lease_acquire() {
-    LEASE_STARTED_TS="$(date +%s)"
-    lease_set_current_unit ""
+fleet_cli() {
+    # $1 = the statuses the verb may return, |-separated; the rest = CLI argv.
+    # Any other status is a broken CLI (an ImportError after a bad merge, say):
+    # its stderr has already passed through, and the sweep ends with 70.
+    local accepted="$1"
+    shift
+    _FLEET_CLI_STATUS=0
+    _FLEET_CLI_OUT="$(fleet_coordination "$@")" || _FLEET_CLI_STATUS=$?
+    if [[ "|${accepted}|" != *"|${_FLEET_CLI_STATUS}|"* ]]; then
+        echo "ERROR: fleet_coordination CLI ${1:-} ${2:-} exited ${_FLEET_CLI_STATUS}" >&2
+        exit 70
+    fi
 }
 
 lease_release() {
-    # Removes the lease ONLY if it is still the one this process wrote.
-    #
-    # The pid check is not defensiveness: the fixed transient-unit-name guard
-    # stops the staleness backstop running two sweeps at once, but the
-    # merge-landed coordinator uses a DIFFERENT transient unit name and is not
-    # covered by it -- which is the overlap task 4755 exists to close. Under an
-    # unconditional `rm -f`, the shorter of two overlapping sweeps would delete
-    # the longer one's lease on its way out, re-arming all three readers while
-    # units are still being restarted.
-    #
-    # Matched against the format this script itself writes, and kept to
-    # coreutils: the one python3 call in this file (drain_check_verdict) is
-    # reached only under --drain, so a python3 dependency on a path that EVERY
-    # invocation takes would be new.
-    if grep -q "\"pid\": $$," "$LEASE_FILE" 2>/dev/null; then
-        rm -f "$LEASE_FILE"
-    elif [[ -e "$LEASE_FILE" ]]; then
-        echo "leaving the in-flight fleet-redeploy lease in place: it belongs to another sweep, not to pid $$" >&2
-    fi
-    # Never let this trap decide the script's exit status: `set -e` is in force
-    # inside an EXIT trap too, so a non-zero last command here would replace the
-    # status the sweep actually earned.
+    # The CLI removes the entry only while it still names this pid (L5), so a
+    # refused sweep or one whose entry was displaced leaves the holder's alone.
+    # `|| true`: this runs in the EXIT trap, where neither a refusal nor a
+    # broken CLI may replace the status the sweep earned.
+    fleet_coordination lease release --tier orchestrator-fleet --pid "$$" || true
     return 0
 }
 
@@ -365,7 +306,7 @@ drain_request_path() {
 
 drain_request_write() {
     # $1 = unit name.  Writes the unit's drain request atomically (mktemp
-    # sibling + `mv -f`, like lease_set_current_unit) and records its
+    # sibling + `mv -f`, like stamp_fleet_deploy_clock) and records its
     # requested_ts in DRAIN_REQUESTED_TS.
     #
     # The body is the contract orchestrator.fleet_drain reads: exactly the keys
@@ -427,12 +368,13 @@ drain_requests_release_all() {
 }
 
 release_sweep_state() {
-    # The EXIT trap.  Requests first, so no halt outlives the lease that says
-    # a sweep is running.
+    # The EXIT trap.  Requests first, so no halt outlives the lease entry that
+    # says a sweep is running.
     drain_requests_release_all
     lease_release
 }
 
+USAGE="usage: restart-all-orchestrators.sh [--drain] [--only UNIT] [--lease-wait SECS]"
 DRAIN_ENABLED=0
 ONLY_UNIT=""
 while [[ $# -gt 0 ]]; do
@@ -447,7 +389,17 @@ while [[ $# -gt 0 ]]; do
                 shift 2
             else
                 echo "ERROR: --only takes exactly one UNIT, once" >&2
-                echo "usage: restart-all-orchestrators.sh [--drain] [--only UNIT]" >&2
+                echo "$USAGE" >&2
+                exit 2
+            fi
+            ;;
+        --lease-wait)
+            if [[ $# -ge 2 && "$2" =~ ^(0|[1-9][0-9]*)$ ]]; then
+                LEASE_WAIT_SECS="$2"
+                shift 2
+            else
+                echo "ERROR: --lease-wait takes a non-negative integer SECS" >&2
+                echo "$USAGE" >&2
                 exit 2
             fi
             ;;
@@ -458,24 +410,45 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-# Arm FIRST, acquire second: an exit between the two is harmless because
-# `rm -f` is idempotent, whereas the reverse order strands a lease on any
-# failure inside lease_acquire. Both must precede the first line that can call
-# a function, so that an `exit` inside a function body -- drain_gate's
-# _drain_validate_verdict abort, say -- cannot escape the release.
-#
-# The TERM and INT traps exist so a signalled sweep ROUTES THROUGH the EXIT
-# trap: an untrapped SIGTERM kills the shell without running one, which is how
-# an operator stopping a sweep would otherwise strand a lease for the readers'
-# whole max-age bound. SIGKILL is uncatchable by construction and DOES strand
-# it -- that is precisely why the readers bound the lease's age and never trust
-# its presence alone.
+# Fleet state is machine-global (S24 decision 5): every path, and the bound
+# on --lease-wait, comes from the one module that owns them, before anything
+# is written or locked.
+fleet_cli 0 path heartbeat-dir
+FLEET_DIR="$_FLEET_CLI_OUT"
+fleet_cli 0 path deploy-clock --tier orchestrator-fleet
+CLOCK_FILE="$_FLEET_CLI_OUT"
+fleet_cli 0 path sweep-lock --tier orchestrator-fleet
+SWEEP_LOCK="$_FLEET_CLI_OUT"
+fleet_cli 0 lease max-age --tier orchestrator-fleet
+LEASE_MAX_AGE="$_FLEET_CLI_OUT"
+if [[ $LEASE_WAIT_SECS -gt $LEASE_MAX_AGE ]]; then
+    echo "capping --lease-wait ${LEASE_WAIT_SECS} at the orchestrator-fleet lease max-age, ${LEASE_MAX_AGE}s" >&2
+    LEASE_WAIT_SECS="$LEASE_MAX_AGE"
+fi
+
+# Trap, then lock, then entry. The traps come first so every later exit, the
+# refusals included, routes through the release; a refused run's release
+# leaves the holder's entry alone (it is not this pid's). TERM and INT are
+# trapped so a signalled sweep runs the EXIT trap at all. SIGKILL strands the
+# entry, but the kernel drops the lock with the last descriptor, so the next
+# sweep proceeds and displaces it.
 trap release_sweep_state EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+mkdir -p "$(dirname "$SWEEP_LOCK")"
+exec 9>"$SWEEP_LOCK"
+if ! flock -w "$LEASE_WAIT_SECS" 9; then
+    echo "REFUSED: another orchestrator-fleet sweep holds ${SWEEP_LOCK}" >&2
+    fleet_cli 0 lease show --tier orchestrator-fleet
+    echo "$_FLEET_CLI_OUT" >&2
+    exit 75
+fi
 # Unconditional, not only under --drain: a non-drain sweep, or an --only run,
 # is still a fleet restart that the other tiers must not stack on top of.
-lease_acquire
+fleet_cli "0|75" lease acquire --tier orchestrator-fleet --pid "$$"
+if [[ $_FLEET_CLI_STATUS -eq 75 ]]; then
+    exit 75
+fi
 
 monotonic_secs() {
     # MONOTONIC_CLOCK_FILE's first field, truncated to whole seconds. A last
@@ -926,8 +899,12 @@ failures=()
 for unit in "${ordered_units[@]}"; do
     # Before the gate, not after it: a unit deferred for its whole busy grace
     # is still the unit this sweep is working on, and the liveness probe scopes
-    # its stand-down on exactly this field.
-    lease_set_current_unit "$unit"
+    # its stand-down on exactly this field. Losing the entry (status 1) costs
+    # only that scoping: the sweep lock, not the entry, is the exclusion.
+    fleet_cli "0|1" lease set-units --tier orchestrator-fleet --pid "$$" "$unit"
+    if [[ $_FLEET_CLI_STATUS -eq 1 ]]; then
+        echo "WARNING: the orchestrator-fleet lease entry no longer names pid $$; continuing under the sweep lock" >&2
+    fi
     if [[ $DRAIN_ENABLED -eq 1 ]]; then
         drain_gate "$unit"
     fi
@@ -954,7 +931,7 @@ fi
 
 # Clock first, lease second -- automatic, but easy to misread as unordered.
 # The stamp runs here, `exit 0` below fires the EXIT trap, and only then is the
-# lease released. Inverting it would open a window in which no sweep is
+# lease entry released. Inverting it would open a window in which no sweep is
 # declared in flight and no completion has been recorded yet, which is exactly
 # the gap the two files close between them. I2 is untouched: this remains the
 # only call site, so a failed or partial verify still never stamps.
