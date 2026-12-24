@@ -14,6 +14,7 @@ from shared.secret_env import (
     redact_secret_env_values,
     secret_env_values,
     without_account_pool,
+    without_secret_env,
 )
 
 pytestmark = pytest.mark.security_invariant
@@ -216,6 +217,45 @@ class TestWithoutAccountPool:
         without_account_pool(environ)
         assert environ == snapshot
 
+
+
+class TestWithoutSecretEnv:
+    def test_drops_every_secret_name(self):
+        ordinary = {name: f'ordinary-{name.lower()}' for name in ORDINARY_NAMES}
+        environ = {**{name: f'secret-{name.lower()}' for name in SECRET_NAMES}, **ordinary}
+        child = without_secret_env(environ)
+        assert [k for k in child if is_secret_env_name(k)] == []
+        assert set(SECRET_NAMES).isdisjoint(child)
+        assert child == ordinary
+
+    def test_keeps_python_env_selection_and_endpoint_url(self):
+        environ = {
+            'VIRTUAL_ENV': '/srv/orch/.venv',
+            'UV_PROJECT_ENVIRONMENT': '/srv/orch/.venv',
+            'PATH': '/srv/orch/.venv/bin:/usr/bin:/bin',
+            'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8317',
+            'OPENAI_PLAN_PROXY_URL': 'http://127.0.0.1:8317/v1',
+        }
+        assert without_secret_env({**environ, 'OPENAI_API_KEY': 'openai-' + 'o' * 40}) == environ
+
+    @pytest.mark.parametrize(
+        'name', ('KEYRING_BACKEND', 'TOKENIZERS_PARALLELISM', 'MY_KEY_FILE', 'TOKEN_URL', 'API_KEYS')
+    )
+    def test_lookalike_names_survive(self, name):
+        environ = {**ORDINARY_ENV, name: 'lookalike-' + 'l' * 40}
+        assert without_secret_env(environ) == environ
+
+    def test_returns_a_new_dict(self):
+        environ = dict(ORDINARY_ENV)
+        child = without_secret_env(environ)
+        assert isinstance(child, dict)
+        assert child is not environ
+
+    def test_leaves_the_input_unmutated(self):
+        environ = _environ_with_secrets()
+        snapshot = dict(environ)
+        without_secret_env(environ)
+        assert environ == snapshot
 
 class TestSecretEnvValues:
     def test_maps_every_secret_name_with_a_value(self):
