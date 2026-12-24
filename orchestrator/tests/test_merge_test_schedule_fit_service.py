@@ -257,6 +257,7 @@ async def test_the_background_service_wraps_one_pass(tmp_path):
 
     service = model_fit_background_service(
         lambda: config, lambda: events, backoff=BackoffPolicy(), stop_timeout_secs=5.0, max_failure_logs=3,
+        failure_streak=None,
     )
 
     assert isinstance(service, BackgroundService)

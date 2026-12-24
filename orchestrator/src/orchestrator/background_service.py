@@ -79,7 +79,7 @@ class BackgroundService:
     backoff: BackoffPolicy
     stop_timeout_secs: float
     max_failure_logs: int
-    failure_streak: FailureStreakPort | None = None
+    failure_streak: FailureStreakPort | None
     _task: asyncio.Task | None = field(default=None, init=False, repr=False)
     _consecutive_failures: int = field(default=0, init=False, repr=False)
     _recovery_owed: bool = field(default=True, init=False, repr=False)

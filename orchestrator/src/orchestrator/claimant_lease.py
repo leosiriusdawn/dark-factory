@@ -166,6 +166,7 @@ class ClaimantLease:
             backoff=BackoffPolicy(),
             stop_timeout_secs=_STOP_TIMEOUT_SECS,
             max_failure_logs=_MAX_FAILURE_LOGS,
+            failure_streak=None,
         )
 
     def start(self) -> None:

@@ -149,6 +149,7 @@ from orchestrator.background_service import (
     LifecycleService,
     ManagedService,
 )
+from orchestrator.background_service_alarm import BackgroundServiceAlarm
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
 from orchestrator.build_cache_observer import (
     BuildCacheObserver,
@@ -816,7 +817,8 @@ worker thread, unawaited."""
 # property — see background_service.py).  Three of the seven sweeps
 # (orphan-l0-reaper, terminal-status-watcher, stranded-reconcile) previously
 # logged via unbounded logger.exception on every failure; this is the new,
-# uniform cap all seven share.
+# uniform cap all seven share.  It is also the failure-streak report
+# threshold: the last logged failure files the service's L1 (task 15100).
 _BG_LOOP_MAX_FAILURE_LOGS: int = 5
 
 # agent_role values eligible for Source-B re-validation (deterministic-recon-sweep,
@@ -2788,6 +2790,7 @@ class Harness:
             return
         registry = LifecycleRegistry()
         sweep_backoff = BackoffPolicy(_BG_LOOP_FAILURE_BACKOFF_SECS)
+        failure_streak = self._background_failure_streak()
 
         monitor = LoopStallMonitor()
         registry.register(ManagedService(
@@ -2829,6 +2832,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         if self.config.stale_l0_surface_enabled:
             registry.register(BackgroundService(
@@ -2838,6 +2842,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         if self.config.terminal_status_watcher_enabled:
             registry.register(BackgroundService(
@@ -2847,6 +2852,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         registry.register(ManagedService(
             name='watcher-supervisor',
@@ -2862,6 +2868,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         registry.register(BackgroundService(
             name='rejoin-wait',
@@ -2870,6 +2877,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         if self.config.main_tip_sweep_enabled:
             registry.register(BackgroundService(
@@ -2879,6 +2887,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         if self.config.no_landings_breaker_enabled:
             registry.register(BackgroundService(
@@ -2888,6 +2897,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         if self._deterministic_recon_sweep_runs():
             registry.register(BackgroundService(
@@ -2897,6 +2907,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
             registry.register(BackgroundService(
                 name='scheduled-deploy-settle',
@@ -2905,6 +2916,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         if self.config.warm_lane_gc_enabled:
             registry.register(BackgroundService(
@@ -2914,6 +2926,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         if self.config.ptodo_liveness_sweep_enabled:
             registry.register(BackgroundService(
@@ -2923,6 +2936,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                failure_streak=failure_streak,
             ))
         registry.register(BackgroundService(
             name='deferred-suggestion-recovery',
@@ -2931,6 +2945,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         if self.config.task_meta_gc.enabled:
             registry.register(self._task_meta_gc_service(sweep_backoff))
@@ -2941,6 +2956,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         registry.register(BackgroundService(
             name='merge-heartbeat',
@@ -2949,6 +2965,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         registry.register(BackgroundService(
             name='verify-admission-watch',
@@ -2957,6 +2974,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         ledger_client = SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root)
         registry.register(BackgroundService(
@@ -2966,6 +2984,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         registry.register(BackgroundService(
             name='flake-debt-resolution',
@@ -2976,6 +2995,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         registry.register(BackgroundService(
             name='flake-ledger-health',
@@ -2986,12 +3006,14 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         registry.register(self._progress_age_service(sweep_backoff))
         registry.register(self._idle_workflow_reaper_service(sweep_backoff))
         registry.register(model_fit_background_service(
             lambda: self.config, lambda: self.event_store, backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         registry.register(BackgroundService(
             name='known-red-tick',
@@ -3000,6 +3022,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         registry.register(BackgroundService(
             name='known-red-search',
@@ -3008,6 +3031,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         registry.register(BackgroundService(
             name='shadow-settle',
@@ -3016,6 +3040,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=failure_streak,
         ))
         self._lifecycle = registry
 
@@ -3040,6 +3065,7 @@ class Harness:
             backoff=backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=self._background_failure_streak(),
         )
 
     async def _run_deferred_suggestion_recovery_pass(self) -> None:
@@ -3112,6 +3138,7 @@ class Harness:
             backoff=backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=self._background_failure_streak(),
         )
 
     def _idle_workflow_reaper_service(
@@ -3140,6 +3167,7 @@ class Harness:
             backoff=backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            failure_streak=self._background_failure_streak(),
         )
 
     async def _run_flake_debt_drain_pass(
@@ -16165,6 +16193,18 @@ class Harness:
         """The phase of *task_id*'s built workflow, or None while its slot has built none."""
         workflow = self._slot_workflow_registry().get(task_id)
         return workflow.state if workflow is not None else None
+
+    def _background_failure_streak(self) -> BackgroundServiceAlarm:
+        """The one alarm every harness BackgroundService reports its failure streak to, lazily created when absent.
+
+        Its queue is read when it reports, because ``_start_escalation_server``
+        creates the queue after the lifecycle registry is built.
+        """
+        alarm = getattr(self, '_background_service_alarm_instance', None)
+        if alarm is None:
+            alarm = BackgroundServiceAlarm(queue=lambda: getattr(self, '_escalation_queue', None))
+            self._background_service_alarm_instance = alarm
+        return alarm
 
     def _claimant_lease(self) -> ClaimantLease:
         """This process's claimant lease, lazily created when absent (``_cancel_causes``'s idiom)."""

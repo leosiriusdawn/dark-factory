@@ -95,6 +95,7 @@ def _make_service(pass_fn, **overrides):
         'backoff': BackoffPolicy(60.0),
         'stop_timeout_secs': 1.0,
         'max_failure_logs': 3,
+        'failure_streak': None,
     }
     kwargs.update(overrides)
     return BackgroundService(**kwargs)
