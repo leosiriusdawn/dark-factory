@@ -7,8 +7,8 @@ stated once, on ``TaskWorkflow._stamp_merge_phase_entered``.
 This module unit-tests the workflow producer side:
 
 * ``_stamp_merge_phase_entered`` / ``_clear_merge_phase_entered`` —
-  best-effort metadata stamp/clear helpers (mirroring
-  ``_stamp_merge_retry_pending`` / ``_clear_merge_retry_pending``).
+  best-effort metadata stamp/clear helpers (the clear mirroring
+  ``_clear_merge_retry_pending``).
 * the ``_run_merge_phase`` entry ordering — the stamp is written after
   ``_enter_phase(MERGE)`` and BEFORE ``_check_scope_invariant`` (so it always
   precedes the scope-invariant escalation filing and the gating bail).
@@ -287,15 +287,15 @@ class TestStampHelper:
 
     @pytest.mark.asyncio
     async def test_stamp_survives_corrupt_non_dict_backend_metadata(self):
-        # The stamp's read-modify-write goes through _merge_fresh_metadata ->
-        # _read_fresh_backend_metadata, whose documented contract is
-        # {} = read OK / dict = the blob / None = could not read. A CORRUPT
-        # persisted blob (non-dict) must map to "could not read", not be
-        # returned raw — `{**in_memory, **'corrupt'}` raises
-        # `TypeError: 'str' object is not a mapping` from a code path with no
-        # try/except around it, on the merge critical path. Not hypothetical:
-        # the whole point of the stamp is to be readable after a crash, i.e.
-        # exactly when a partial write may have left a bad blob.
+        # The stamp reads the backend through _read_fresh_backend_metadata,
+        # whose documented contract is {} = read OK / dict = the blob /
+        # None = could not read. A CORRUPT persisted blob (non-dict) maps to
+        # "could not read", so the in-memory overlay
+        # `{**in_memory, **(backend or {})}` cannot raise. Returned raw, it
+        # would raise `TypeError: 'str' object is not a mapping` from a code
+        # path with no try/except around it, on the merge critical path. Not
+        # hypothetical: the whole point of the stamp is to be readable after
+        # a crash, i.e. exactly when a partial write may have left a bad blob.
         f = _make(metadata={'retry_ledger': {'x': 1}})
         f.scheduler.get_task = AsyncMock(return_value={'metadata': 'corrupt'})
 

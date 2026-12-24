@@ -420,7 +420,7 @@ def test_build_repair_payload_provenance_key_uses_the_x_namespace():
 # NOT CEREMONY. A live workflow keeps writing its task's metadata: its scope
 # reconcile persists files, and read-modify-write counters and stamps, and
 # replace-mode clears built from a re-read across an await (for example
-# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._clear_merge_phase_entered),
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._clear_merge_retry_pending),
 # land throughout its run. A repair applied underneath a live workflow
 # therefore races those writes and can be undone.
 # ---------------------------------------------------------------------------
