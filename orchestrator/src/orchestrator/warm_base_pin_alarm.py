@@ -18,13 +18,13 @@ from escalation.categories import EscalationCategory
 from escalation.filing import (
     EscalationDraft,
     EscalationFiler,
+    FilingOutcome,
     FilingPolicy,
-    Refreshed,
     SentinelSubject,
-    written_id,
 )
 from escalation.models import Sentinel
 
+from orchestrator import warm_base_promote
 from orchestrator.streaks import StreakCounter
 from orchestrator.warm_base_promote import MERGE_VERIFY_BUILT_AT_REF, PromoteDecision, PromoteReason
 
@@ -38,9 +38,10 @@ _AGENT_ROLE: Final = 'orchestrator-warm-base-promote'
 #: One pending level-1 alarm, refreshed in place on every later failure.
 _POLICY = FilingPolicy.refresh_open(level=1)
 _SUGGESTED_ACTION: Final = (
-    'Look for a stale merge-verify-built-at.lock under the git dir\'s '
-    'refs/dark-factory/warm-base/; a crashed git leaves it behind. Remove it once no '
-    'git process holds it, then resolve this escalation.'
+    f"Look for a stale '{MERGE_VERIFY_BUILT_AT_REF}.lock' in the project's git dir: "
+    f'`git rev-parse --git-path {MERGE_VERIFY_BUILT_AT_REF}.lock`, run in the project root, '
+    'prints its path. A crashed git leaves it behind. Remove it once no git process holds it, '
+    'then resolve this escalation.'
 )
 
 
@@ -53,21 +54,21 @@ class WarmBasePinAlarm:
         self._filer = None if escalation_queue is None else EscalationFiler(escalation_queue)
         self._failures: StreakCounter[None] = StreakCounter()
 
-    async def observe(self, decision: PromoteDecision | None, built_commit: str | None) -> bool:
-        """Count *decision*; True only when this call filed or refreshed the L1."""
+    async def observe(self, decision: PromoteDecision | None, built_commit: str | None) -> FilingOutcome | None:
+        """Count *decision*; the outcome of the L1 filing this call made, or None when it made none."""
         if decision is None:
-            return False
+            return None
         if decision.reason is not PromoteReason.PIN_FAILED:
             self._failures.clear(None)
-            return False
+            return None
         count = self._failures.bump(None)
         if count < self.CONSECUTIVE_FAILURES_TO_ESCALATE:
-            return False
+            return None
         return await self._escalate(count, built_commit)
 
-    async def _escalate(self, consecutive: int, built_commit: str | None) -> bool:
+    async def _escalate(self, consecutive: int, built_commit: str | None) -> FilingOutcome | None:
         if self._filer is None:
-            return False
+            return None
         try:
             outcome = await self._filer.file(_draft(consecutive, built_commit), _POLICY)
         except Exception:
@@ -75,19 +76,9 @@ class WarmBasePinAlarm:
                 'warm-base pin failed %d consecutive times: filing its L1 escalation failed',
                 consecutive, exc_info=True,
             )
-            return False
-        escalation_id = outcome.id if isinstance(outcome, Refreshed) else written_id(outcome)
-        if escalation_id is None:
-            logger.warning(
-                'warm-base pin failed %d consecutive times: filing its L1 returned %r, which kept no record',
-                consecutive, outcome,
-            )
-            return False
-        logger.warning(
-            'warm-base pin failed %d consecutive times: escalation %s (%s)',
-            consecutive, escalation_id, type(outcome).__name__,
-        )
-        return True
+            return None
+        logger.warning('warm-base pin failed %d consecutive times: escalation %r', consecutive, outcome)
+        return outcome
 
 
 def _draft(consecutive: int, built_commit: str | None) -> EscalationDraft:
@@ -117,8 +108,8 @@ def _detail(consecutive: int, built_commit: str | None) -> str:
         f'latest offered build: {built_commit}',
         'effect: every failed pin skips the promote, so warm lanes get colder; '
         'nothing stale is promoted',
-        "git's reason: the orchestrator log's WARNING 'git update-ref ... failed', "
-        'logged by orchestrator/src/orchestrator/warm_base_promote.py::_update_ref',
+        f"git's reason: each failed pin logs git's rc and stderr as a WARNING on the "
+        f'{warm_base_promote.logger.name} logger',
         'this record is refreshed in place on each later failure; a resolved record '
         'is refiled while pins keep failing',
     ))
