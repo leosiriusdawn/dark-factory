@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, Generic, NamedTuple, TypeVar
 from uuid import uuid4
 
 from shared.config_dir import TaskConfigDir
@@ -24,6 +24,7 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
+from fused_memory.recon_state.run_archive import recon_archive_root
 from fused_memory.reconciliation.citation_verifier import (
     STAGE_STAT_PREFIX,
     make_memory_resolver,
@@ -32,16 +33,22 @@ from fused_memory.reconciliation.citation_verifier import (
 )
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE_REPORT_SCHEMA,
-    recon_archive_root,
     recon_config_base_dir,
     recon_transcript_archive_key,
     run_stage_via_cli,
+)
+from fused_memory.reconciliation.run_context import (
+    PayloadResult,
+    ReconReportSink,
+    RunContext,
+    StageCollaborators,
+    StageInputs,
+    require_stage_inputs,
 )
 from fused_memory.utils.validation import require_project_id, require_run_id
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue  # type: ignore[import-untyped]
-    from shared.cost_store import CostStore
 
     from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
     from fused_memory.models.scope import ProjectScope
@@ -49,6 +56,8 @@ if TYPE_CHECKING:
     from fused_memory.services.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)
+
+InputsT = TypeVar('InputsT', bound=StageInputs)
 
 
 class RequiredSection(NamedTuple):
@@ -63,7 +72,7 @@ class RequiredSection(NamedTuple):
     renderer: str  # name of the stage method that renders it, dispatched via getattr
 
 
-class BaseStage:
+class BaseStage(Generic[InputsT]):
     """Base class for reconciliation pipeline stages.
 
     Each stage runs as a Claude CLI subprocess with access to fused-memory
@@ -74,41 +83,53 @@ class BaseStage:
     # stage is handed the reconciliation escalation server (task 14138).
     CONNECTS_ESCALATION_SERVER: bool = False
 
-    def __init__(
-        self,
-        stage_id: StageId,
-        memory_service: MemoryService,
-        taskmaster: TaskBackendProtocol | None,
-        journal: ReconciliationJournal,
-        config: ReconciliationConfig,
-        usage_gate=None,
-        *,
-        scope: ProjectScope,
-        known_projects: dict[str, str] | None = None,
-        recon_report_port: int = 8003,
-        recon_report_state=None,
-        cost_store: CostStore | None = None,
-    ):
+    def __init__(self, stage_id: StageId, collaborators: StageCollaborators, inputs: InputsT, *, scope: ProjectScope):
+        require_stage_inputs(stage_id, inputs)
         self.stage_id = stage_id
-        self.memory = memory_service
-        self.taskmaster = taskmaster
-        self.journal = journal
-        self.config = config
         self.scope = scope
-        # Cross-project routing: dict[project_id, project_root] of every
-        # project the harness knows about (including this one).  Stages 2 and
-        # 3 surface this to the LLM through
-        # reconciliation/known_projects_section.py::render_known_projects_section
-        # so it can re-route a finding to the correct project_root when the
-        # scope demands.  Empty until the harness sets it per cycle.
-        self.known_projects: dict[str, str] = known_projects or {}
-        self._usage_gate = usage_gate
-        self._cost_store = cost_store
-        self._escalation_url: str | None = None
-        self._escalation_queue: EscalationQueue | None = None
-        # PRD γ: recon_report channel threading
-        self._recon_report_port: int = recon_report_port
-        self._recon_report_state = recon_report_state
+        self._collaborators = collaborators
+        self._inputs = inputs
+
+    @property
+    def collaborators(self) -> StageCollaborators:
+        """Everything this stage talks to, handed over at construction (C2)."""
+        return self._collaborators
+
+    @property
+    def inputs(self) -> InputsT:
+        """This run's inputs for this stage, handed over at construction (C2)."""
+        return self._inputs
+
+    @property
+    def memory(self) -> MemoryService:
+        return self._collaborators.memory
+
+    @property
+    def taskmaster(self) -> TaskBackendProtocol | None:
+        return self._collaborators.tasks
+
+    @property
+    def journal(self) -> ReconciliationJournal:
+        return self._collaborators.journal
+
+    @property
+    def config(self) -> ReconciliationConfig:
+        return self._collaborators.config
+
+    @property
+    def known_projects(self) -> Mapping[str, str]:
+        """Every project the harness knows about, this one included: project_id -> project_root.
+
+        Stages 2 and 3 surface it to the agent through
+        reconciliation/known_projects_section.py::render_known_projects_section
+        so a finding can be re-routed to the right project_root.
+        """
+        return self._collaborators.known_projects
+
+    @property
+    def escalation_queue(self) -> EscalationQueue | None:
+        endpoint = self._collaborators.escalation
+        return None if endpoint is None else endpoint.queue
 
     @property
     def project_id(self) -> str:
@@ -145,21 +166,47 @@ class BaseStage:
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-    ) -> str:
-        """Override in subclass — build structured initial context."""
+        run: RunContext,
+    ) -> PayloadResult[Any]:
+        """Override in subclass — build structured initial context for *run*."""
         raise NotImplementedError
+
+    async def after_report(
+        self,
+        report: StageReport,
+        payload: PayloadResult[Any],
+        run: RunContext,
+        *,
+        events: Sequence[ReconciliationEvent],
+        prior_reports: Sequence[StageReport],
+    ) -> None:
+        """Override in subclass — post-process the agent's *report*; *payload* is what this run assembled."""
 
     async def run(
         self,
         events: list[ReconciliationEvent],
         watermark: Watermark,
         prior_reports: list[StageReport],
-        run_id: str,
-        model: str | None = None,
+        run: RunContext,
     ) -> StageReport:
-        """Execute this stage via Claude CLI with MCP tools."""
+        """Execute this stage via Claude CLI with MCP tools, under *run*'s context."""
+        self._check_run_inputs(watermark, run)
+        payload = await self.assemble_payload(events, watermark, prior_reports, run)
+        report = await self._run_agent(payload.text, run.run_id, run.model)
+        report.stats.update(payload.stats)
+        await self.after_report(report, payload, run, events=events, prior_reports=prior_reports)
+        return report
+
+    def _check_run_inputs(self, watermark: Watermark, run: RunContext) -> None:
+        """Refuse a run this stage must not start: no work happens before this passes.
+
+        A subclass ``run()`` that does work before delegating to
+        :meth:`run` (TaskKnowledgeSync's briefing refresh) calls this first,
+        so a wrong context or watermark is refused before that work too.
+        """
         require_project_id(self.project_id)
-        require_run_id(run_id)
+        require_run_id(run.run_id)
+        self._require_own_context(run)
 
         # Validate watermark.project_id consistency (skip if watermark has no project_id)
         # Defensive strip: model_construct() bypasses the Pydantic field_validator that
@@ -178,8 +225,8 @@ class BaseStage:
                 self.project_id,
             )
 
-        payload = await self.assemble_payload(events, watermark, prior_reports)
-
+    async def _run_agent(self, payload: str, run_id: str, model: str | None) -> StageReport:
+        """Run the stage's agent on *payload* and build its report; both exits return here."""
         # Inject reconciliation context so CLI agents include causation_id in writes
         recon_context = (
             f'\n\n## Reconciliation Context\n'
@@ -200,10 +247,10 @@ class BaseStage:
         # The CLI agent will call recon_report.add_finding / cite_* / complete via MCP;
         # the harness then reads back the assembled report after the CLI returns.
         #
-        # _active_rrs is a run-local alias for self._recon_report_state so that a
+        # _active_rrs is a run-local alias for the recon-report state so that a
         # start_report failure can degrade to None for this run only, without
         # mutating the shared state object (which must survive across runs).
-        _active_rrs = self._recon_report_state
+        _active_rrs: ReconReportSink | None = self._collaborators.recon_report.state
         start_report_failed = False
         if _active_rrs is not None:
             try:
@@ -288,14 +335,14 @@ class BaseStage:
                 disallowed_tools=disallowed,
                 config=self.config,
                 mcp_config=mcp_config,
-                usage_gate=self._usage_gate,
+                usage_gate=self._collaborators.usage_gate,
                 model=model,
                 cwd=Path(self.config.explore_codebase_root),
                 output_schema=effective_output_schema,
                 session_id=session_id,
                 config_dir=config_dir,
                 ledger=InvocationLedger.or_none(
-                    self._cost_store, LedgerRole.for_stage(self.stage_id), run_id, self.project_id,
+                    self._collaborators.cost_store, LedgerRole.for_stage(self.stage_id), run_id, self.project_id,
                 ),
             )
         finally:
@@ -344,12 +391,12 @@ class BaseStage:
         # silently backed by an id that never existed (or whose queued
         # add_memory write later failed).
         #
-        # Why the BASE class and not each stage's run() override: task 2978 put
+        # Why the BASE class and not each stage's after_report: task 2978 put
         # this in MemoryConsolidator.run() alone, and Stages 2 and 3 silently
         # inherited ZERO protection — a per-stage override is exactly the
-        # failure mode task 2979 fixes. Every stage calls super().run() first,
-        # so this is the one placement a new stage cannot skip by forgetting to
-        # add it. Do not move it back into a subclass.
+        # failure mode task 2979 fixes. Every stage's agent turn runs here,
+        # before its after_report, so this is the one placement a new stage
+        # cannot skip by forgetting to add it. Do not move it into a subclass.
         #
         # Placing it HERE — on the shared items_flagged assembly, immediately
         # before the StageReport is built — also converges BOTH citation paths:
@@ -495,6 +542,19 @@ class BaseStage:
 
         return stage_report
 
+    def _require_own_context(self, run: RunContext) -> None:
+        """Refuse a context minted for another stage or project: a stage runs only under its own."""
+        if run.stage is not self.stage_id:
+            raise ValueError(
+                f'a stage runs only under its own context: stage {self.stage_id.value!r} '
+                f'was handed a context for stage {run.stage.value!r}'
+            )
+        if run.scope.project_id != self.project_id:
+            raise ValueError(
+                f'a stage runs only under its own context: stage project {self.project_id!r} '
+                f'was handed a context for project {run.scope.project_id!r}'
+            )
+
     def _archive_stage_transcripts(self, config_dir: TaskConfigDir, run_id: str) -> None:
         """Producer half of recon transcript archival (task 3972).
 
@@ -534,8 +594,8 @@ class BaseStage:
 
         Always includes recon's core servers (:func:`recon_core_mcp_servers`)
         and the in-process recon-report HTTP server on
-        ``self._recon_report_port``.  The escalation HTTP server is added
-        only if an escalation URL is configured and the stage's class sets
+        the collaborators' recon-report port.  The escalation HTTP server is added
+        only if the escalation endpoint has a url and the stage's class sets
         ``CONNECTS_ESCALATION_SERVER``; its entry carries the stage's
         project as the ``X-Escalation-Project`` header, which scopes the
         reconciliation escalation server's uuid-prefix guard.
@@ -548,14 +608,15 @@ class BaseStage:
             # See STAGE3_DISALLOWED comment in cli_stage_runner.py for rationale.
             'recon-report': {
                 'type': 'http',
-                'url': f'http://127.0.0.1:{self._recon_report_port}/mcp/',  # mcp-url-sweep: allow MCP config entry for the Claude CLI's own client, which follows redirects natively
+                'url': f'http://127.0.0.1:{self._collaborators.recon_report.port}/mcp/',  # mcp-url-sweep: allow MCP config entry for the Claude CLI's own client, which follows redirects natively
             },
         }
 
-        if self._escalation_url and self.CONNECTS_ESCALATION_SERVER:
+        escalation = self._collaborators.escalation
+        if escalation is not None and escalation.url and self.CONNECTS_ESCALATION_SERVER:
             servers['escalation'] = {
                 'type': 'http',
-                'url': self._escalation_url,
+                'url': escalation.url,
                 'headers': escalation_project_headers(self.project_id),
             }
 

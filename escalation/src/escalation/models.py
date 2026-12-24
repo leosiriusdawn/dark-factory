@@ -1035,6 +1035,7 @@ class Sentinel(StrEnum):
     TRANSCRIPT_ARCHIVAL_STORM = '__transcript_archival_storm__'
     VERIFY_CROSS_CHECK = '__verify_cross_check__'
     WARM_BASE_HARD_DOWN = '__warm_base_hard_down__'
+    WARM_BASE_PIN_FAILED = '__warm_base_pin_failed__'
     WARM_COLD_SHADOW = '__warm_cold_shadow__'
     WARM_COLD_SHADOW_UNPARSEABLE = '__warm_cold_shadow_unparseable__'
     WARM_LANE_STRUCTURAL_EXHAUSTION = '__warm_lane_structural_exhaustion__'
@@ -1111,12 +1112,15 @@ class Sentinel(StrEnum):
     TRANSCRIPT_SECRET_SWEEP_SHORTFALL = 'transcript-secret-sweep-shortfall'
     UUID_PREFIX_STORM = 'uuid-prefix-storm'
     VERIFY_CACHE_KILL_SWITCH = 'verify-cache-kill-switch'
+    VERDICT_TOOLS_MARKUP_RESIDUE = 'verdict-tools-markup-residue'
+    VERDICT_TOOLS_MARKUP_STORM = 'verdict-tools-markup-storm'
     WRITE_CLASSIFIER_FALLBACK_STORM = 'write-classifier-fallback-storm'
     WRITE_JOURNAL_INSERT_RATE_CEILING = 'write-journal-insert-rate-ceiling'
     WRITE_JOURNAL_SIZE_CEILING = 'write-journal-size-ceiling'
     WRITE_TRIAGE_FAIL_OPEN = 'write-triage-fail-open'
     # Hyphenated / colon prefixes: the id is the value followed by a qualifier.
     CURATION_BACKLOG = 'curation-backlog-'
+    FLAKE_REGRESSED_AFTER_RESOLUTION = 'flake-regressed-after-resolution:'
     GRAPH = 'graph:'
     INV12_FINDING = 'inv12-finding:'
     LANE_LIFECYCLE = 'lane-lifecycle-'
@@ -1152,6 +1156,7 @@ PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
     Sentinel.VERIFY_WORKTREE_CONTENTION,
     Sentinel.ZERO_PROGRESS_REQUEUE,
     Sentinel.CURATION_BACKLOG,
+    Sentinel.FLAKE_REGRESSED_AFTER_RESOLUTION,
     Sentinel.GRAPH,
     Sentinel.INV12_FINDING,
     Sentinel.LANE_LIFECYCLE,
@@ -1270,6 +1275,10 @@ class Escalation:
     # Set only at resolve time by EscalationQueue.resolve, and only with
     # resolution_action='restart': the next dispatch re-cuts the task fresh off main.
     recut: bool = False
+    # Set only at resolve time by EscalationQueue.resolve, and only with
+    # resolution_action='restart': the next dispatch archives a plan confirmed
+    # before the ruling and plans fresh, keeping the branch (task 7708).
+    replan: bool = False
     # Benign/actionable classification stamp (escalation-lifecycle-dashboard-prd.md
     # Seam 1).  Written ONLY at a terminal-write chokepoint — queue.resolve() or
     # queue.submit_resolved() — never author-supplied at filing time.  None means
@@ -1493,10 +1502,11 @@ class Escalation:
     cancel_children: list[dict] | None = None
     children: dict[str, dict] | None = None
     superseded_by: list[int] | None = None
-    # The executor's policy-class claim (task 8422). Sole writer:
-    # queue.claim_policy_class. The fields survive resolution, so a closed
-    # record still names the class it was closed under. Zero migration via the
-    # from_dict filter.
+    # The executor's policy-class claim (task 8422). Two writers:
+    # queue.claim_policy_class sets the fields and queue.release_policy_class
+    # (task 8477) clears them. A release touches only a pending record, so the
+    # fields survive resolution, and a closed record still names the class it
+    # was closed under. Zero migration via the from_dict filter.
     policy_class: str | None = None
     claimed_at: str | None = None
     claimed_by: str | None = None
@@ -1718,6 +1728,13 @@ def recut_action_conflict(resolution_action: str | None, recut: bool) -> str | N
     if not recut or resolution_action == 'restart':
         return None
     return f"recut=True applies only to action='restart'; got action={resolution_action!r}"
+
+
+def replan_action_conflict(resolution_action: str | None, replan: bool) -> str | None:
+    """Why *replan* cannot qualify *resolution_action*, else None."""
+    if not replan or resolution_action == 'restart':
+        return None
+    return f"replan=True applies only to action='restart'; got action={resolution_action!r}"
 
 
 # The wire code of every refusal of a duplicate_of (S2 PRD C5).

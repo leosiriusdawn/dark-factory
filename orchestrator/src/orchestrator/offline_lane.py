@@ -64,6 +64,7 @@ from typing import IO, TYPE_CHECKING
 from orchestrator import offline_lane_confirm, offline_lane_runs
 from orchestrator.build_canon import LegLauncher, resolve_leg_launcher_reaping_stamped
 from orchestrator.offline_lane_episodes import LaneEngine, LaneTaskClient
+from orchestrator.offline_lane_filing import BookOwners, no_book_owners
 from orchestrator.offline_lane_pass import (
     ConfirmSeam,
     DetectSeam,
@@ -128,6 +129,8 @@ class OfflineLaneWorker:
         task_client, escalation_queue: The engine's filing and escalation
             seams; without them it files and raises nothing, and logs so.
         pass_outcome_hooks: The section 5.7 hooks each red pass asks.
+        book_owners: For a command and the nodes about to be filed for, the ones the known-red book owns,
+            each to its fix task; the engine adopts that task rather than filing one.  Defaults to none.
         now: The clock the run records and the engine share.
         stopping: True while the lane's host is stopping; a sub-run a signal
             ended then leaves its pass with no effect.  Defaults to never.
@@ -151,6 +154,7 @@ class OfflineLaneWorker:
         task_client: LaneTaskClient | None = None,
         escalation_queue: EscalationQueue | None = None,
         pass_outcome_hooks: Sequence[PassOutcomeHook] = (),
+        book_owners: BookOwners = no_book_owners,
         now: Callable[[], datetime] | None = None,
         stopping: Callable[[], bool] = never_stopping,
         provision: offline_lane_runs.Provisioner = offline_lane_runs.provision_worktree,
@@ -176,8 +180,9 @@ class OfflineLaneWorker:
         self._confirm: ConfirmSeam = confirm or offline_lane_confirm.confirm
         self._engine = LaneEngine(
             config, git_ops, task_client=task_client, escalation_queue=escalation_queue, now=self._now,
+            book_owners=book_owners,
         )
-        self._hooks = tuple(pass_outcome_hooks)
+        self.pass_outcome_hooks = tuple(pass_outcome_hooks)
 
         # Coalescing state — flipped by on_post_merge (and the poll
         # backstop), cleared at the START of _run_once (clear-before-snapshot).
@@ -365,7 +370,7 @@ class OfflineLaneWorker:
                 confirm=self._confirm,
                 store=self.records,
                 engine=self._engine,
-                hooks=self._hooks,
+                hooks=self.pass_outcome_hooks,
                 run_bound=self._run_timeout_secs,
                 stopping=self.stopping,
                 meter=self._pressure_meter,

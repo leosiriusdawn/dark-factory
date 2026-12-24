@@ -64,6 +64,8 @@
 # entries left, and test_task_runtime.py dropped from 3 to 1.  Every test
 # that drives a PerPortMcpHandler latency knob past a probe deadline runs on
 # virtual_clock_test, so the handler's mark hides no real-clock wait.
+# Task 9884 deleted dashboard/tests/test_charts_axis_labels.py (its one site was the
+# node subprocess timeout) and with it that entry.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
@@ -435,8 +437,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/_payload_budget_history.py': 1,
     'dashboard/tests/_payload_fleet.py': 1,
     'dashboard/tests/_prd_lanes_tree.py': 1,
-    'dashboard/tests/test_boundary_js.py': 1,
-    'dashboard/tests/test_charts_axis_labels.py': 1,
     'dashboard/tests/test_datum_access_paths.py': 1,
     'dashboard/tests/test_fixture_isolation.py': 1,
     'dashboard/tests/test_mcp_fanout_ambiguous_failure.py': 1,

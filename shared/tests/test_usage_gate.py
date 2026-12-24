@@ -83,6 +83,7 @@ def make_gate(
     cost_store=None,
     wait_for_reset: bool = False,
     session_budget_usd: float | None = None,
+    scratch_root: Path | None = None,
 ) -> UsageGate:
     """Create a UsageGate with the given account names and auto-generated env vars.
 
@@ -103,7 +104,7 @@ def make_gate(
     )
 
     with patch.dict(os.environ, env_vars):
-        gate = UsageGate(config, cost_store=cost_store)
+        gate = UsageGate(config, cost_store=cost_store, scratch_root=scratch_root)
 
     return gate
 
@@ -775,115 +776,93 @@ class TestProbeConfigDirLeakSweep:
         once.assert_called_once()
         assert once.call_args.args[0] == PROBE_DIR_PREFIX
 
-    def test_the_module_level_sweep_name_is_still_the_interception_point(self):
-        """`shared.usage_gate.sweep_stale_pid_dirs` must stay what actually runs.
+    def test_gate_construction_sweeps_stale_probe_dirs(self, private_tempdir):
+        ghost = plant(private_tempdir, f'{PROBE_DIR_PREFIX}ghost-{find_dead_pid()}')
 
-        The ANTI-REGRESSION guard for the whole hoist, written BEFORE the rewire
-        so the guarantee is pinned rather than asserted after the fact. If the
-        helper ever resolves the sweep out of `shared.config_dir`'s own globals
-        instead — whether by a def-time default parameter, which cannot be
-        intercepted at all, or by calling that module's global by name, which
-        merely moves the single interception point there — then
-        df_pytest_isolation.py::confine_usage_gate_sweep and the ~dozen sibling
-        `patch('shared.usage_gate.sweep_stale_pid_dirs', ...)` sites in this
-        class silently stop intercepting, and this suite starts scandir-ing and
-        deleting the developer's real /tmp.
-        """
-        calls: list[str] = []
+        make_gate(['work'])
 
-        def _recording_sweep(prefix: str, **kwargs) -> int:
-            calls.append(prefix)
-            return 0
+        assert not ghost.exists()
 
-        with patch('shared.usage_gate.sweep_stale_pid_dirs', _recording_sweep):
-            make_gate(['work'])
-
-        assert calls == [PROBE_DIR_PREFIX], (
-            'the sweep patched onto shared.usage_gate was not what ran — every '
-            'patch site in this module has stopped intercepting, and the suite '
-            'is now deleting real /tmp dirs'
-        )
-
-    def test_gate_construction_sweeps_stale_probe_dirs(self):
-        with patch('shared.usage_gate.sweep_stale_pid_dirs', return_value=0) as sweep:
-            make_gate(['work'])
-
-        sweep.assert_called_once()
-
-    def test_sweep_prefix_covers_both_leaked_dir_shapes(self):
+    def test_sweep_prefix_covers_both_leaked_dir_shapes(self, private_tempdir):
         """The prefix must be the shared stem of both naming shapes.
 
-        Built from CONFIG_DIR_PREFIX rather than hard-coded, so it cannot
-        drift from the construction template.
+        Both shapes a gate has created are reclaimed: the per-account dir, and
+        the no-accounts alias dir gates built before task 9857, which a
+        SIGKILLed one may have left behind.
         """
-        with patch('shared.usage_gate.sweep_stale_pid_dirs', return_value=0) as sweep:
-            make_gate(['work'])
+        dead = find_dead_pid()
+        per_account = plant(private_tempdir, f'{PROBE_DIR_PREFIX}ghost-{dead}')
+        alias = plant(private_tempdir, f'{PROBE_DIR_PREFIX}{dead}')
 
-        prefix = sweep.call_args.args[0]
-        assert prefix == PROBE_DIR_PREFIX
-        # Both shapes a gate has created start with it: the per-account dir,
-        # and the no-accounts alias dir gates built before task 9857, which a
-        # SIGKILLed one may have left behind.
-        pid = os.getpid()
-        assert f'{CONFIG_DIR_PREFIX}usage-gate-probe-work-{pid}'.startswith(prefix)
-        assert f'{CONFIG_DIR_PREFIX}usage-gate-probe-{pid}'.startswith(prefix)
+        make_gate(['work'])
 
-    def test_sweep_runs_at_most_once_per_process(self):
+        assert not per_account.exists()
+        assert not alias.exists()
+
+    def test_sweep_runs_at_most_once_per_process(self, private_tempdir):
         """A make_gate-heavy run or an evals loop must not re-scan /tmp.
 
         The pathological /tmp this bounds has a 40 MB directory inode, so a
         per-gate readdir would be a real startup cost.
         """
-        with patch('shared.usage_gate.sweep_stale_pid_dirs', return_value=0) as sweep:
-            make_gate(['work'])
-            make_gate(['personal'])
-            make_gate(['work', 'personal'])
+        make_gate(['work'])
+        late = plant(private_tempdir, f'{PROBE_DIR_PREFIX}ghost-{find_dead_pid()}')
 
-        sweep.assert_called_once()
+        make_gate(['personal'])
+        make_gate(['work', 'personal'])
 
-    def test_sweep_failure_cannot_break_gate_construction(self, caplog):
-        """Tmp hygiene must never be able to fail orchestrator startup."""
-        with caplog.at_level(logging.WARNING, logger='shared.usage_gate'), \
-                patch('shared.usage_gate.sweep_stale_pid_dirs', side_effect=OSError('boom')):
-            gate = make_gate(['work'])
+        assert late.exists()
 
-        assert gate.account_names == ('work',)
-        assert _probe_dir('work').is_dir()
-        assert any(r.levelno >= logging.WARNING for r in caplog.records)
+    def test_an_unforeseen_sweep_failure_cannot_break_gate_construction(self, caplog):
+        """Tmp hygiene must never be able to fail orchestrator startup.
 
-    def test_non_oserror_sweep_failure_cannot_break_gate_construction(self, caplog):
-        """The realistic escapee is NOT an OSError.
-
-        sweep_stale_pid_dirs already contains OSError internally, so anything
-        that actually reaches UsageGate's guard is an unforeseen failure — a
-        future bug, a pathological tree, a mocked side effect in a sibling
-        suite. Letting one escape would fail orchestrator and recon-harness
-        startup, which is strictly worse than a leaked /tmp dir.
+        The real sweep contains every OSError itself, so the only failure that can
+        reach the gate's guard is an unforeseen one, injected here as a fault at
+        the sweep's one public call-time name.
         """
         with caplog.at_level(logging.WARNING, logger='shared.usage_gate'), \
-                patch('shared.usage_gate.sweep_stale_pid_dirs',
-                      side_effect=RuntimeError('unforeseen')):
+                patch('shared.config_dir.sweep_stale_pid_dirs',
+                      side_effect=RuntimeError('unforeseen')) as sweep:
             gate = make_gate(['work'])
+            make_gate(['personal'])
 
         assert gate.account_names == ('work',)
         assert _probe_dir('work').is_dir()
-        assert any(r.levelno >= logging.WARNING for r in caplog.records)
+        assert any(
+            r.levelno >= logging.WARNING and r.name == 'shared.usage_gate'
+            for r in caplog.records
+        )
+        assert sweep.call_count == 1, 'a raising sweep must not re-run on every subsequent gate'
 
-    def test_guard_is_set_even_when_the_sweep_raises(self):
-        """A raising sweep must not re-run on every subsequent gate."""
-        with patch('shared.usage_gate.sweep_stale_pid_dirs',
-                   side_effect=OSError('boom')) as sweep:
-            make_gate(['work'])
-            make_gate(['personal'])
+    def test_b15_the_scratch_root_is_honoured(self, tmp_path, private_tempdir):
+        """B15: a gate keeps and sweeps its probe dirs under the root it is given.
 
-        sweep.assert_called_once()
+        Under this suite, private_tempdir is the tempdir a gate with no
+        scratch_root would use, so its ghost surviving shows the given root
+        replaced the default rather than adding to it.
+        """
+        scratch = tmp_path / 'scratch'
+        scratch.mkdir()
+        default_ghost = plant(private_tempdir, f'{PROBE_DIR_PREFIX}ghost-{find_dead_pid()}')
+        scratch_ghost = plant(scratch, f'{PROBE_DIR_PREFIX}ghost-{find_dead_pid()}')
+
+        gate = make_gate(['work', 'personal'], scratch_root=scratch)
+
+        for name in gate.account_names:
+            assert _probe_dir(name, base=scratch).is_dir()
+            assert not _probe_dir(name).exists()
+        assert not scratch_ghost.exists()
+        assert default_ghost.exists()
+
+        assert Path(tempfile.gettempdir()) == private_tempdir
+        make_gate(['other'])
+        assert _probe_dir('other', base=private_tempdir).is_dir()
 
     # -- clean-exit half: the construction site opts into atexit teardown --
 
     def test_every_per_account_probe_dir_opts_into_atexit_cleanup(self):
         """The per-account dict comprehension must pass cleanup_at_exit."""
-        with patch('shared.usage_gate.sweep_stale_pid_dirs', return_value=0), \
-                patch('shared.usage_gate.TaskConfigDir') as ctor:
+        with patch('shared.usage_gate.TaskConfigDir') as ctor:
             make_gate(['work', 'personal'])
 
         assert ctor.call_count == 2
@@ -899,8 +878,7 @@ class TestProbeConfigDirLeakSweep:
         """
         config = UsageCapConfig(accounts=[])
 
-        with patch('shared.usage_gate.sweep_stale_pid_dirs', return_value=0), \
-                patch('shared.usage_gate._read_oauth_token', return_value=None), \
+        with patch('shared.usage_gate._read_oauth_token', return_value=None), \
                 patch('shared.usage_gate.TaskConfigDir') as ctor:
             gate = UsageGate(config)
 
@@ -914,35 +892,28 @@ class TestProbeConfigDirLeakSweep:
         TestProbeConfigDirIsolation::test_config_dir_name_contains_account_name_and_pid
         against a real, unpatched gate.
         """
-        with patch('shared.usage_gate.sweep_stale_pid_dirs', return_value=0):
-            gate = make_gate(['work', 'personal'])
+        gate = make_gate(['work', 'personal'])
 
         for name in gate.account_names:
             assert _probe_dir(name).is_dir()
 
     # -- end to end: the plateau cannot rebuild --
 
-    def test_gate_construction_reclaims_real_ghost_dirs(
-        self, tmp_path, caplog, real_probe_dir_sweep,
-    ):
-        """The whole fix, exercised against a real (redirected) tmp dir.
+    def test_gate_construction_reclaims_real_ghost_dirs(self, private_tempdir, caplog):
+        """The whole fix, exercised against a real dir: the suite-wide private tempdir.
 
-        Requests `real_probe_dir_sweep` to opt out of the suite-wide
-        confinement, df_pytest_isolation.py::arm_usage_gate_sweep_confinement.
-        Patching shared.config_dir.tempfile.gettempdir then
-        redirects BOTH TaskConfigDir and the sweep's default base to tmp_path,
-        so this never touches the real /tmp.
+        df_pytest_isolation.py::private_tempdir re-points the tempdir that BOTH
+        TaskConfigDir and the sweep default to, so this never touches the real /tmp.
         """
         dead = find_dead_pid()
         ghosts = [
-            plant(tmp_path, f'{PROBE_DIR_PREFIX}ghost-{dead}'),
-            plant(tmp_path, f'{PROBE_DIR_PREFIX}{dead}'),
+            plant(private_tempdir, f'{PROBE_DIR_PREFIX}ghost-{dead}'),
+            plant(private_tempdir, f'{PROBE_DIR_PREFIX}{dead}'),
         ]
-        live_sibling = plant(tmp_path, f'{PROBE_DIR_PREFIX}alive-{os.getpid()}')
-        unrelated = plant(tmp_path, f'{CONFIG_DIR_PREFIX}3086')
+        live_sibling = plant(private_tempdir, f'{PROBE_DIR_PREFIX}alive-{os.getpid()}')
+        unrelated = plant(private_tempdir, f'{CONFIG_DIR_PREFIX}3086')
 
-        with caplog.at_level(logging.INFO, logger='shared.usage_gate'), \
-                patch('shared.config_dir.tempfile.gettempdir', return_value=str(tmp_path)):
+        with caplog.at_level(logging.INFO, logger='shared.usage_gate'):
             gate = make_gate(['work', 'personal'])
 
         # Dead-PID leftovers reclaimed.
@@ -954,7 +925,7 @@ class TestProbeConfigDirLeakSweep:
         assert unrelated.exists()
         # This process's own fresh dirs are never sweep candidates.
         for name in gate.account_names:
-            assert _probe_dir(name, base=tmp_path).is_dir()
+            assert _probe_dir(name, base=private_tempdir).is_dir()
 
         # Operator-visible: the drain must show up in fleet logs rather than
         # being silent housekeeping.

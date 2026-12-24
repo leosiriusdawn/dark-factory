@@ -21,10 +21,10 @@ from shared.declared_files import declared_files
 
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curator_types import stored_task_files
 from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 TITLE = 'Fix the parser'
 

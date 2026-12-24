@@ -25,6 +25,7 @@ from escalation.server import create_server
 worker_mod = pytest.importorskip('orchestrator.merge_lane.worker')
 config_mod = pytest.importorskip('orchestrator.config')
 assignment_mod = pytest.importorskip('orchestrator.merge_lane.lane_assignment')
+task_write_mod = pytest.importorskip('orchestrator.task_write')
 
 pytestmark = pytest.mark.asyncio
 
@@ -64,11 +65,16 @@ def _train(tmp_path: Path, train_id: str, member_task_ids: list[str]) -> Any:
 
 
 def _scheduler(written: dict[str, bool] | None = None) -> types.SimpleNamespace:
-    """A scheduler whose ``update_task`` answers True, or *written*[task_id]."""
+    """A scheduler whose ``update_task`` lands every write but those *written* maps to False, which it refuses."""
     answers = written or {}
-    return types.SimpleNamespace(update_task=AsyncMock(
-        side_effect=lambda tid, metadata, **_: answers.get(tid, True),
-    ))
+
+    async def _update_task(tid: str, metadata: dict, **_: Any) -> None:
+        if not answers.get(tid, True):
+            raise task_write_mod.MetadataWriteFailed.refused(
+                tid, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+            )
+
+    return types.SimpleNamespace(update_task=AsyncMock(side_effect=_update_task))
 
 
 def _server(tmp_path: Path, queued: list[Any], *, scheduler: Any = None):

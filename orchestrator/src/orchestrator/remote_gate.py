@@ -212,9 +212,11 @@ def wire_classes() -> tuple[type, ...]:
     from orchestrator.build_cache_facts import BuildCacheFacts
     from orchestrator.flake_ledger import FailureEvidence, FlakeSuppression
     from orchestrator.host_disk import HostDiskReading
+    from orchestrator.known_red_wire import CoveredCheck, WireCover
     from orchestrator.leg_outcomes import LegOutcomes
     from orchestrator.leg_timings import LegCaseTimings
     from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
+    from orchestrator.narrow_gate_wire import NarrowGateWire
     from orchestrator.task_verify_spec import TaskVerifySpec
     from orchestrator.verify import VerifyResult
     from orchestrator.verify_admission_record import AdmissionLeg
@@ -223,9 +225,11 @@ def wire_classes() -> tuple[type, ...]:
     from orchestrator.verify_cache.recorder import CacheReport, ReportedUnit
     from orchestrator.verify_cache.registry import Candidate
     from orchestrator.verify_cache.remote_view import ShippedView
+    from orchestrator.verify_cmd import VerifyCmd
     from orchestrator.verify_command_resources import CommandResources
     from orchestrator.verify_evidence import PerTestHit, PerTestTally, UnitFailure, VerifyUnit
     from orchestrator.verify_outcome_store import NodeExecution
+    from orchestrator.verify_plan import PlannedRun, ScreenNote, VerifyPlan
     from orchestrator.verify_runner import MergeVerifySpec, UnscopedTypecheckSpec
     from orchestrator.verify_spec_shared import VerifyCommand
 
@@ -259,6 +263,13 @@ def wire_classes() -> tuple[type, ...]:
         BuildCacheFacts,
         CommandResources,
         HostDiskReading,
+        NarrowGateWire,
+        VerifyPlan,
+        PlannedRun,
+        ScreenNote,
+        VerifyCmd,
+        CoveredCheck,
+        WireCover,
     )
 
 

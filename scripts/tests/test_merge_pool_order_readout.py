@@ -148,6 +148,18 @@ def test_a_reserved_waiting_entry_is_not_a_candidate(row_id: int) -> None:
     assert result.with_others_waiting == 0
 
 
+def test_an_in_scan_waiting_entry_is_not_a_candidate() -> None:
+    data = ranked(784070)
+    entry = next(entry for entry in data['waiting'] if entry['reserved'] is True)
+    entry['reserved'] = False
+    entry['in_scan'] = True
+
+    result = readout.replay([data])
+
+    assert result.positions == ((0, 1),)
+    assert result.with_others_waiting == 0
+
+
 def test_an_empty_waiting_set_is_position_zero() -> None:
     assert readout.replay([ranked(962479)]).positions == ((0, 1),)
 

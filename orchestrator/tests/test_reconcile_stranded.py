@@ -2626,6 +2626,7 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     # Track ordering: _reconcile_stranded_in_progress
     async def _fake_reconcile(
         *, mid_run: bool = False, failures: EntryFailures | None = None,
+        on_abort: Callable[[], None] | None = None,
     ) -> int:
         call_order.append('reconcile')
         return 0

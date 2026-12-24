@@ -503,9 +503,13 @@ read-only) before manually restarting anything. Full model, `--report`
 column reference, and the soak signal to watch:
 **`OPERATIONS.md` §"Fleet redeploy & watchdog"**.
 
-Restart sweeps hold a lease, with known residuals: read `--report`'s
-`FLEET-LEASE:` line rather than assuming. `--drain` mechanics:
-`OPERATIONS.md` §"Reading a drain".
+Each tier's restart sweep holds a kernel lock for its whole run, so a second
+sweep of the same tier exits 75 (a deliberate deploy passes `--lease-wait
+SECS`) and a broken lease CLI exits 70; `--report` prints one `FLEET-LEASE:`
+line per tier, so read those rather than assuming. A `--drain` sweep gates
+every unit concurrently and restarts at most `ORCH_RESTART_CONCURRENCY`
+(default 2) at a time, dark-factory last; mechanics in `OPERATIONS.md`
+§"Reading a drain".
 
 ## Working in the main checkout
 

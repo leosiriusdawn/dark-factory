@@ -483,7 +483,7 @@ _REWRITE = RewrittenTask(
     title='Harden the retry path',
     description='Fold the retry follow-ups into one task.',
     details='- retry timeout\n- retry budget',
-    files_to_modify=[_FILE],
+    files=[_FILE],
     priority='low',
 )
 

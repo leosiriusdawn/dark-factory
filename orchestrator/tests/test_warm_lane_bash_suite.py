@@ -238,12 +238,14 @@ ASSERT_FLOORS = {
 #: ``test_helpers.sh::test_summary``'s pass/fail protocol line, verbatim.
 _RESULTS_RE = re.compile(r'^Results: (\d+) passed, (\d+) failed$', re.MULTILINE)
 
-#: Kept strictly BELOW the ``timeout(960)`` marker so a hung bash test fails as
-#: one clean pytest failure with its stdout/stderr captured, instead of
-#: pytest-timeout's thread method ``os._exit()``ing the whole xdist worker
-#: (``--max-worker-restart=0`` is set, so that death is unrecoverable).  The 60s
-#: gap is what the post-kill recovery ``communicate(timeout=30)`` below spends,
-#: doubled; it is the reason the pair moves together and never independently.
+#: Kept strictly BELOW the ``timeout(960, func_only=True)`` marker so a hung bash
+#: test fails as one clean pytest failure with its stdout/stderr captured.  The
+#: marker's alarm covers only the test function, so the kill path's
+#: ``pytest.fail`` is reported as one failed item however long pytest takes to
+#: format it (proof: test_warm_lane_bash_timeout_scope.py).  The 60s gap is what
+#: the kill plus the post-kill recovery ``communicate(timeout=30)`` below spend,
+#: doubled, so both finish inside the function's budget; it is the reason the
+#: pair moves together and never independently.
 #:
 #: 300 → 900 on 2026-07-30 (task 3075 debug leg), because 300 was calibrated
 #: against a measurement that no longer holds.  It dated from when
@@ -299,11 +301,14 @@ _HOSTILE_ENV_KEYS = ('GIT_DIR', 'GIT_WORK_TREE')
 #: read from the ambient environment.
 _HOSTILE_ENV_PREFIXES = ('REIFY_',)
 
-# ``timeout(960)``: pytest-timeout ranks a marker above both the ini ``timeout =
-# 60`` and the ``--timeout=300`` every configured invocation passes on the CLI,
-# so a bare local ``pytest tests/warm-lane`` cannot silently get 60s.  It must
-# stay strictly ABOVE ``SUBPROC_TIMEOUT`` — see that constant for why the pair
-# moved 360/300 → 960/900 together, and why moving either alone is a bug.
+# ``timeout(960, func_only=True)``: pytest-timeout ranks a marker above both the
+# ini ``timeout`` and the CLI ``--timeout``, so a bare local
+# ``pytest tests/warm-lane`` cannot silently inherit the much smaller default
+# (orchestrator/pyproject.toml).  ``func_only`` confines the alarm to the test
+# function, so it cannot fire while pytest formats the kill path's failure
+# (test_warm_lane_bash_timeout_scope.py).  It must stay strictly ABOVE
+# ``SUBPROC_TIMEOUT`` — see that constant for why the pair moved 360/300 →
+# 960/900 together, and why moving either alone is a bug.
 # ``xdist_group``: reify classifies all of these as ``pool`` (serialised), and
 # ``lib_live_refs.sh`` walks ``/proc`` for live consumers, where a concurrently
 # running sibling's cwd could perturb a liveness probe.  ``--dist loadgroup`` is
@@ -313,11 +318,13 @@ PYTEST_TIMEOUT = 960
 
 # The ordering the two constants' comments assert, made checkable instead of
 # merely stated.  Raising ``SUBPROC_TIMEOUT`` to or past the marker is the exact
-# footgun the marker exists to prevent — pytest-timeout would fire FIRST and
-# ``os._exit()`` the whole xdist worker under ``--max-worker-restart=0``, losing
-# every remaining item in this serialised group instead of failing one test with
-# its output captured.  A module-level assert, not a test: it must fire at
-# COLLECTION, before a mis-set pair can kill a worker, and it adds no pytest item
+# footgun the marker exists to prevent — pytest-timeout would fire FIRST, while
+# the suite is still being awaited (or, within 30s of the marker, during the
+# post-kill recovery).  That fails the item with a bare timeout instead of the
+# suite's captured output, and an alarm before the ``killpg`` leaves the bash
+# process group running past the item, possibly still holding a lane flock.
+# A module-level assert, not a test: it must fire at
+# COLLECTION, before a mis-set pair can run, and it adds no pytest item
 # (the README's "12 pytest items … measured 47s" figure stays a true statement
 # about the same set).  The 30s margin is the post-kill recovery
 # ``communicate(timeout=30)`` in ``_run_bash_suite``, which must fit inside the
@@ -330,7 +337,7 @@ assert SUBPROC_TIMEOUT + 30 < PYTEST_TIMEOUT, (
 
 pytestmark = [
     pytest.mark.warm_lane_bash,
-    pytest.mark.timeout(PYTEST_TIMEOUT),
+    pytest.mark.timeout(PYTEST_TIMEOUT, func_only=True),
     pytest.mark.xdist_group('warm_lane_bash'),
 ]
 
@@ -562,8 +569,8 @@ def _run_bash_suite(name: str) -> tuple[int, str, str]:
             # ``Popen.communicate``'s ``TimeoutExpired`` carries no output (only
             # ``subprocess.run`` repopulates it), so the resumed call is what
             # recovers the captured tail.  Bounded: a pipe held open by a
-            # survivor must not turn this into the >960s pytest-timeout worker
-            # kill that SUBPROC_TIMEOUT exists to stay clear of.
+            # survivor must not run this into the 960s pytest-timeout that
+            # SUBPROC_TIMEOUT exists to stay clear of.
             try:
                 stdout, stderr = proc.communicate(timeout=30)
             except subprocess.TimeoutExpired:  # pragma: no cover

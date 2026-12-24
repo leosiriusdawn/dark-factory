@@ -28,6 +28,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.escalation_moot import MootClass, moot_class
 from orchestrator.module_charter import derive_modules
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow
 
 _LOCK_DEPTH = 2
@@ -37,22 +38,6 @@ _PLAN_FILES = [
     'src/a/x.py', 'src/a/y.py', 'src/b/z.py', 'src/b/w.py',
     'tests/c/test_x.py', 'tests/c/test_z.py',
 ]
-
-
-class _RaisingScheduler(FakeScheduler):
-    async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = False,
-    ) -> bool:
-        raise RuntimeError('fused-memory down')
-
-
-class _RefusingScheduler(FakeScheduler):
-    """The production failure shape: ``update_task`` answers False, never raises."""
-
-    async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = False,
-    ) -> bool:
-        return False
 
 
 def _modules(files: list[str]) -> list[str]:
@@ -193,16 +178,20 @@ async def test_wiped_record_no_longer_trips_merge_entry_tripwire(tmp_path: Path)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('scheduler_cls', [_RaisingScheduler, _RefusingScheduler])
+@pytest.mark.parametrize('failure', [
+    MetadataWriteFailed.unreachable(_TASK_ID, ConnectionError('fused-memory down')),
+    MetadataWriteFailed.refused(
+        _TASK_ID, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+    ),
+], ids=['unreachable', 'refused'])
 async def test_heal_write_failure_is_fail_open(
-    tmp_path: Path, scheduler_cls: type[FakeScheduler],
+    tmp_path: Path, failure: MetadataWriteFailed,
 ):
     """A repair must never fail a plan; the MERGE-entry tripwire stays the backstop."""
     held = _modules(_PLAN_FILES)
-    wf, _ = _make(
-        tmp_path, metadata={'files': []}, modules=held,
-        scheduler=scheduler_cls(),
-    )
+    scheduler = FakeScheduler()
+    scheduler.update_task_refusal = failure
+    wf, _ = _make(tmp_path, metadata={'files': []}, modules=held, scheduler=scheduler)
 
     result = await wf._reconcile_plan_scope(list(_PLAN_FILES))
 

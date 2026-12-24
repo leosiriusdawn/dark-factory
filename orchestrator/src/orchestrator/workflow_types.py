@@ -127,12 +127,18 @@ class TerminalReport:
     report was built (BLOCKED for a ``_mark_blocked`` exit; the still-current
     working phase for a REQUEUED exit that never transitions) — this is the
     field SM-2's ``report.phase == machine.state`` invariant is checked
-    against. ``blocked_from_phase`` is a DISTINCT field: the PRE-block
-    WORKING phase (e.g. ``VERIFY``/``REVIEW``) snapshotted immediately before
-    ``_mark_blocked`` calls ``_enter_phase(BLOCKED)``. It defaults to
-    ``None`` (clean DONE/CANCELLED exits, and every pre-existing
-    construction site) and is what the harness maps ``TaskReport.block_phase``
-    from, so the optimistic-path auto-eval phase gate
+    against. ``blocked_from_phase`` is a DISTINCT field: the WORKING phase
+    the exit left. For BLOCKED that is the pre-block phase (e.g.
+    ``VERIFY``/``REVIEW``) snapshotted immediately before ``_mark_blocked``
+    calls ``_enter_phase(BLOCKED)``; for REQUEUED it is the current phase;
+    for a hard or soft cancel caught by ``TaskWorkflow.run``'s
+    ``WorkflowCancelled`` catch it is the machine's
+    ``WorkflowStateMachine.working_phase``, so a cancel that lands after
+    ``BLOCKED`` or ``DONE`` was entered (e.g. in ``_mark_blocked``'s steward
+    wait) still names the phase the work stopped in. It is ``None`` on a clean DONE
+    exit, including a soft cancel that observed a done row. It is what the
+    harness maps ``TaskReport.block_phase`` from, so the optimistic-path
+    auto-eval phase gate
     (``config.auto_eval_phases``) keeps matching plan/execute/verify/review
     blocks instead of seeing the terminal ``'blocked'`` state (REVIEW-CYCLE-1
     fix — see that design decision).
@@ -1236,10 +1242,28 @@ class WorkflowStateMachine:
 
     def __init__(self, initial: WorkflowState = WorkflowState.PLAN) -> None:
         self._state = initial
+        self._working_phase: WorkflowState | None = None
+        self._record_working_phase(initial)
 
     @property
     def state(self) -> WorkflowState:
         return self._state
+
+    @property
+    def working_phase(self) -> WorkflowState | None:
+        """The last working phase (one projecting to ``IN_PROGRESS``) the
+        machine was in, or ``None`` if it never was in one.
+
+        It stays put when the machine moves on to ``BLOCKED``, ``ESCALATED``,
+        ``DONE`` or ``CANCELLED``, so an exit can still name the phase its
+        work stopped in.
+        """
+        return self._working_phase
+
+    def _record_working_phase(self, state: WorkflowState) -> None:
+        # .get: force_set stages whatever a test hands it, a double included.
+        if STATE_TO_STATUS.get(state) is TaskStatus.IN_PROGRESS:
+            self._working_phase = state
 
     def is_terminal(self) -> bool:
         """Is the current state absorbing (``DONE`` or ``CANCELLED``)?"""
@@ -1262,6 +1286,7 @@ class WorkflowStateMachine:
                 f'(projected status {frm_status.value} -> {to_status.value})',
             )
         self._state = to
+        self._record_working_phase(to)
 
     def force_set(self, to: WorkflowState) -> None:
         """Set the state directly, bypassing legality validation.
@@ -1272,6 +1297,7 @@ class WorkflowStateMachine:
         transition.
         """
         self._state = to
+        self._record_working_phase(to)
 
 
 @dataclass

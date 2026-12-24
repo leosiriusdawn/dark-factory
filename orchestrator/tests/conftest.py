@@ -50,8 +50,8 @@ from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
 from df_pytest_scratch_temp import arm_scratch_temp_root
@@ -114,6 +114,7 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
+    BuildCanonConfig,
     EscalationConfig,
     FusedMemoryConfig,
     GitConfig,
@@ -712,9 +713,7 @@ def pytest_configure(config: pytest.Config) -> None:
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
-    from shared import usage_gate
-
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
     config.pluginmanager.import_plugin('_orch_suite_fixtures')
     config.pluginmanager.import_plugin('_spawn_seam_guard')
     config.addinivalue_line(
@@ -1172,6 +1171,10 @@ def make_steward(tmp_path: Path):
       - ``stamp_stock_routing_config(config)`` — real ``routing.*`` containers, so
         anything NOT patching the invoke seam reaches the real ``resolve_route``
         (which does membership/dict ops a bare ``MagicMock`` cannot satisfy)
+      - ``build_canon`` = ``BuildCanonConfig()``, the real default container
+        (unassigned, its ``shim_dir`` would be a truthy ``MagicMock`` reaching
+        ``build_canon.py::agent_path``); a test sets a shim through
+        ``config_overrides={'build_canon': BuildCanonConfig(shim_dir=...)}``
 
     Collaborator defaults: the mock queue's ``queue_dir`` is derived from the
     fixture-owned worktree (``<worktree.parent>/<worktree.name>-escalations``,
@@ -1248,6 +1251,7 @@ def make_steward(tmp_path: Path):
         # the real resolve_route, which does membership/dict ops a bare MagicMock
         # child cannot satisfy.  Stock values => byte-equivalent role_default routes.
         stamp_stock_routing_config(config)
+        config.build_canon = BuildCanonConfig()
         for k, v in (config_overrides or {}).items():
             setattr(config, k, v)
 

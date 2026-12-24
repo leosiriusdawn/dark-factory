@@ -35,6 +35,7 @@ from fused_memory.config.qualified_task_ref import QualifiedTaskRef
 from fused_memory.config.request_attempts import RequestAttemptsConfig
 from fused_memory.config.retired_keys import drop_retired_keys
 from fused_memory.config.triage_audit import TriageAuditConfig
+from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.pack_bounds import PACK_MAX_ITEMS, PACK_MAX_UNION_KEYS
 
@@ -3100,27 +3101,6 @@ class CuratorConfig(BaseModel):
         ),
     )
 
-    # Recon claim-verification backstop (task 2438): when True, specific
-    # code-level tokens a Stage 2 candidate attributes to a completed
-    # task/commit/ACTION (a metadata key, a stamp like foo=true, a named
-    # identifier) are verified against the live source tree + git history
-    # before the candidate is filed. Unlike recon_code_fix_premise_registry_path
-    # above, an unverified token is never dropped — it is only logged as an
-    # advisory recon_claim_verification.unverified WARNING for human review.
-    # False (default) disables the guard, keeping every existing caller
-    # byte-identical.
-    recon_claim_verification_enabled: bool = Field(
-        default=False,
-        description=(
-            "When True, the recon claim-verification backstop runs on filed "
-            "candidates: code-level tokens attributed to a completed "
-            "task/commit/ACTION are verified against the live tree + git "
-            "history, and unverified tokens are logged as "
-            "recon_claim_verification.unverified WARNINGs for human review. "
-            "False disables the guard."
-        ),
-    )
-
     # Operational-ask registry: path (absolute, or relative to the TaskCurator's
     # cwd, which the server sets to taskmaster.project_root; the process cwd
     # only when a curator is built without one) of a YAML registry of recurring
@@ -4650,6 +4630,8 @@ class FusedMemoryConfig(BaseSettings):
     write_triage: WriteTriageConfig = Field(default_factory=WriteTriageConfig)
     # Restart-only, read afresh by each audit run (config/triage_audit.py).
     triage_audit: TriageAuditConfig = Field(default_factory=TriageAuditConfig)
+    # Restart-only but for one green-tier leaf (config/triage_rollout.py).
+    triage_rollout: TriageRolloutConfig = Field(default_factory=TriageRolloutConfig)
     # Top-level, NOT inside write_triage: calibrate_write_triage.py's pooled
     # writer owns that block's span, so a nested key would be re-emitted among
     # the hand-set knobs or dropped by a reify --write-config.

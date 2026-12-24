@@ -55,8 +55,8 @@ No binding failed. Decisions the decomposition had to take without a human:
 
 | Capability | Evidence | Verdict | Check |
 |---|---|---|---|
-| `sessions-by-t3-thread/` index | producer γ in the shape of `session_registry.py::write_claude_session_pointer` (present); name absent on main | PASS | grep `sessions-by-t3-thread` in `orchestrator/src/orchestrator/` |
-| `Display.t3_environment_id` populated | stamped by β's launch from the unauthenticated descriptor on the production path; field by γ | PASS | grep `t3_environment_id` in `session_registry.py` |
+| `sessions-by-t3-thread/` index | producer γ in the shape of `session_registry.py::write_claude_session_pointer` (present); name absent on main | PASS | grep `^T3_THREAD_POINTERS_DIRNAME = 'sessions-by-t3-thread'` in `shared/src/shared/session/records.py` |
+| `Display.t3_environment_id` populated | stamped by β's launch from the unauthenticated descriptor on the production path; field by γ | PASS | grep the `t3_environment_id: str` field in `shared/src/shared/session/records.py` |
 | hook binds via the thread pointer under adopt-or-fork | `T3CODE_THREAD_ID` set per launch and resume (`PortScanner.ts::AGENT_THREAD_ENV`, `ClaudeAdapterV2.ts`); `session_hooks.py::_pointer_resolution` rules present; B6/B7 | PASS | manual |
 
 ### δ (8125) — host-qualified liveness

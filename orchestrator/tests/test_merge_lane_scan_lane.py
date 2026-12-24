@@ -36,7 +36,13 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 from orchestrator.merge_lane.batch_rule import Kind, Rates
-from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, MemberTip
+from orchestrator.merge_lane.batch_state import (
+    Alone,
+    AloneReason,
+    BatchState,
+    EntryVerdict,
+    MemberTip,
+)
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
     MemberVerdict,
@@ -52,7 +58,6 @@ from orchestrator.merge_lane.scan_lane import (
     UNSETTLED_STREAK,
     AbandonReason,
     CulpritScanRunner,
-    EntryVerdict,
     ScanEnd,
     ScanProbe,
     ScanQueue,

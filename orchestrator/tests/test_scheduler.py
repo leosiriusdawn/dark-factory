@@ -16,9 +16,11 @@ from _paging_statuses_session import PagingStatusesSession, numbered_statuses
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from _tool_reply_fixtures import json_text_result, structured_result
 from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
-from shared.mcp_envelope import resolver_failed
+from shared.mcp_envelope import EnvelopeShape, resolver_failed
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import HoldRecord
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
@@ -53,6 +55,7 @@ from orchestrator.scheduler import (
 )
 from orchestrator.streaks import StreakCounter
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
+from orchestrator.task_write import MetadataWriteFailed
 
 
 @pytest.fixture
@@ -1581,7 +1584,7 @@ class TestLockKeysFollowDeclaredFiles:
         scheduler = self._scheduler_on_clock(schedulers, clock)
         row = self._row('936', ['crates/a/src/lib.rs'])
 
-        async def record_metadata(task_id: str, metadata: dict) -> bool:
+        async def record_metadata(task_id: str, metadata: dict, *, metadata_mode: str) -> bool:
             row['metadata'] = dict(metadata)
             return True
 
@@ -1603,7 +1606,9 @@ class TestLockKeysFollowDeclaredFiles:
         clock = [1000.0]
         scheduler = self._scheduler_on_clock(schedulers, clock)
         row = self._row('936', ['crates/a/src/lib.rs'])
-        scheduler.update_task = AsyncMock(return_value=False)
+        scheduler.update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
+        )
         await self._requeue_onto_a_held_file(scheduler, row, clock)
         assert row['metadata'] == {'files': ['crates/a/src/lib.rs']}
 
@@ -1636,11 +1641,11 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
-        await scheduler.update_task('1', {'files': ['backend']})
+        await scheduler.update_task('1', {'files': ['backend']}, metadata_mode='merge')
 
         assert len(captured_args) == 1
         arguments = captured_args[0]['arguments']
@@ -1660,11 +1665,11 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
-        await scheduler.update_task('1', '{"modules": ["backend"]}')
+        await scheduler.update_task('1', '{"modules": ["backend"]}', metadata_mode='merge')
 
         assert len(captured_args) == 1
         arguments = captured_args[0]['arguments']
@@ -1683,11 +1688,11 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
-        await scheduler.update_task('42', {'prd': '/abs/path/to/feature.prd'})
+        await scheduler.update_task('42', {'prd': '/abs/path/to/feature.prd'}, metadata_mode='merge')
 
         assert len(captured_args) == 1
         arguments = captured_args[0]['arguments']
@@ -1699,66 +1704,6 @@ class TestUpdateTaskMetadataSerialization:
         assert parsed == {'prd': '/abs/path/to/feature.prd'}
 
     @pytest.mark.asyncio
-    async def test_update_task_append_true_forwards_additive_mode(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """update_task(append=True) must forward metadata_mode='additive', not 'append'.
-
-        append=True is the legacy additive-mode shorthand.  The wrapper resolves it
-        to metadata_mode='additive' and forwards that on the wire; it must NOT
-        forward 'append' (which the #1827 backend still accepts as a shim but which
-        the wrapper no longer relies on).
-        """
-        captured_args: list[dict] = []
-
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            captured_args.append(payload)
-            return {}
-
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        await scheduler.update_task('1', {'branch_base_sha': 'a' * 40}, append=True)
-
-        assert len(captured_args) == 1
-        arguments = captured_args[0]['arguments']
-        assert arguments.get('metadata_mode') == 'additive', (
-            f"Expected metadata_mode='additive' in MCP arguments, got: {arguments}"
-        )
-        assert 'append' not in arguments, (
-            f"'append' key must not be forwarded on the wire; got: {arguments}"
-        )
-
-    @pytest.mark.asyncio
-    async def test_update_task_default_forwards_merge_mode(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """Default update_task call must forward metadata_mode='merge' (the #4271 fix).
-
-        No-append callers (prd-tagger, module-tagger, auto-eval back-link, …) rely
-        on merge — shallow last-write-wins that preserves sibling keys — NOT
-        full-replacement.  This test locks in the new default-merge contract and
-        ensures 'append' is absent from the wire call.
-        """
-        captured_args: list[dict] = []
-
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            captured_args.append(payload)
-            return {}
-
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        await scheduler.update_task('1', {'files': ['backend']})
-
-        assert len(captured_args) == 1
-        arguments = captured_args[0]['arguments']
-        assert arguments.get('metadata_mode') == 'merge', (
-            f"Default call must forward metadata_mode='merge'; got: {arguments}"
-        )
-        assert 'append' not in arguments, (
-            f"'append' key must not appear in the wire call; got: {arguments}"
-        )
-
-    @pytest.mark.asyncio
     async def test_update_task_explicit_replace_mode(
         self, scheduler: Scheduler, monkeypatch
     ):
@@ -1767,7 +1712,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1789,7 +1734,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1802,114 +1747,16 @@ class TestUpdateTaskMetadataSerialization:
         )
         assert 'append' not in arguments
 
-    # NOTE: test_update_task_metadata_mode_wins_over_append used to live here.
-    # It asserted that metadata_mode='merge' + append=True forwards
-    # metadata_mode='merge' — i.e. it certified that the caller's additive
-    # intent was silently dropped on the wire (the nested-metadata clobber this
-    # task fixes).  That pair now RAISES; see
-    # test_update_task_merge_plus_append_true_raises immediately below.  The
-    # legitimate half of what it covered — that an explicit metadata_mode beats
-    # append — is re-established by the ('replace', True) and ('additive', True)
-    # non-regression cells further down, which pin the precedence rule on the
-    # cells where precedence is actually meaningful.
-
     @pytest.mark.asyncio
-    async def test_update_task_merge_plus_append_true_raises(
+    async def test_update_task_explicit_merge_forwards_merge(
         self, scheduler: Scheduler, monkeypatch
     ):
-        """metadata_mode='merge' alongside append=True is a CONTRADICTION, and is REJECTED.
-
-        ``append=True`` means exactly one thing — 'additive', the recursive
-        union merge — while ``'merge'`` is shallow last-write-wins, so the pair
-        asks for two incompatible resolutions of the same write.  It used to
-        resolve silently to 'merge' and forward that on the wire, shallow-
-        clobbering nested metadata: a task's whole ``memory_hints`` key
-        (authored ``entities``/``queries`` and all) overwritten wholesale by the
-        incoming stub.
-
-        The guard must REFUSE the write, not merely complain about it — hence
-        the ``captured_args == []`` assertion.  A warn-and-proceed would destroy
-        the additive intent just as thoroughly, only with a log line about it.
-        """
+        """update_task(metadata_mode='merge') forwards metadata_mode='merge'."""
         captured_args: list[dict] = []
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
-
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        with pytest.raises(ValueError) as excinfo:
-            await scheduler.update_task(
-                '1', {'files': ['backend']}, append=True, metadata_mode='merge'
-            )
-
-        msg = str(excinfo.value)
-        assert 'additive' in msg, (
-            f"message must point the caller at the 'additive' escape hatch; got: {msg!r}"
-        )
-        # The unsafe write must NOT have reached the wire.  This is the
-        # load-bearing difference between raising and logging a WARNING.
-        assert captured_args == [], (
-            f'A rejected update_task must not reach the wire; got: {captured_args}'
-        )
-        # NB: as with the sibling backend guard, deliberately do NOT assert on
-        # the incident number or the full prose — the load-bearing contract is
-        # that the caller is told about the actionable 'additive' resolution.
-
-    @pytest.mark.asyncio
-    async def test_update_task_merge_plus_truthy_non_bool_append_raises(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """A TRUTHY non-bool append is rejected alongside 'merge' too, not just ``True``.
-
-        The guard and the mode resolver it protects must agree on what counts
-        as additive intent.  The resolver reads ``'additive' if append`` —
-        plain truthiness — so an identity check (``append is True``) would let
-        ``append=1`` (a dict-splat, or a flag round-tripped through JSON) slip
-        past the guard while STILL reading as additive intent to the resolver,
-        which would then resolve to 'merge' and forward the exact shallow
-        clobber this rejection exists to prevent.  ``append`` is annotated
-        ``bool``, so this is a narrow hole rather than a live caller, but the
-        identity check bought nothing over truthiness: falsy ``append`` is
-        untouched either way, so the one-cell narrowness is preserved.
-        """
-        captured_args: list[dict] = []
-
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            captured_args.append(payload)
-            return {}
-
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        with pytest.raises(ValueError) as excinfo:
-            await scheduler.update_task(
-                '1',
-                {'files': ['backend']},
-                append=1,  # type: ignore[arg-type]  # truthy non-bool, on purpose
-                metadata_mode='merge',
-            )
-
-        assert 'additive' in str(excinfo.value)
-        assert captured_args == [], (
-            f'A rejected update_task must not reach the wire; got: {captured_args}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_update_task_explicit_merge_without_append_forwards_merge(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """An explicit metadata_mode='merge' with append omitted is honored.
-
-        Non-regression cell pinning the guard's narrowness: it rejects only a
-        TRUTHY ``append``, so the default-safe explicit-merge path (the #4271
-        contract) — where ``append`` defaults to falsy — is untouched.
-        """
-        captured_args: list[dict] = []
-
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1922,319 +1769,139 @@ class TestUpdateTaskMetadataSerialization:
         )
         assert 'append' not in arguments
 
-    @pytest.mark.asyncio
-    async def test_update_task_replace_plus_append_true_forwards_replace(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """('replace', append=True) stays honored — explicit metadata_mode wins.
 
-        Non-regression cell: ``'replace'`` is the sanctioned destructive
-        co-signal, and the contradictory-pair guard is exactly one cell wide,
-        so this combination must keep resolving to 'replace'.
-        """
-        captured_args: list[dict] = []
+class _UpdateTaskSession:
+    """An MCP session whose ``call_tool`` answers *reply*, or raises *error*."""
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            captured_args.append(payload)
-            return {}
+    def __init__(self, reply: dict | None = None, error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self._reply = reply
+        self._error = error
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        await scheduler.update_task(
-            '1', {'files': ['backend']}, append=True, metadata_mode='replace'
-        )
-
-        assert len(captured_args) == 1
-        arguments = captured_args[0]['arguments']
-        assert arguments.get('metadata_mode') == 'replace', (
-            f"Explicit metadata_mode='replace' must win over append=True; got: {arguments}"
-        )
-        assert 'append' not in arguments
-
-    @pytest.mark.asyncio
-    async def test_update_task_additive_plus_append_true_forwards_additive(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """('additive', append=True) stays honored — the two signals agree.
-
-        Non-regression cell: this pair is not a contradiction at all (both mean
-        the recursive union merge), so the guard must not sweep it up.
-        """
-        captured_args: list[dict] = []
-
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            captured_args.append(payload)
-            return {}
-
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        await scheduler.update_task(
-            '1', {'files': ['backend']}, append=True, metadata_mode='additive'
-        )
-
-        assert len(captured_args) == 1
-        arguments = captured_args[0]['arguments']
-        assert arguments.get('metadata_mode') == 'additive', (
-            'append=True alongside metadata_mode=\'additive\' must forward '
-            f"'additive'; got: {arguments}"
-        )
-        assert 'append' not in arguments
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float = 15.0) -> dict:
+        self.calls.append((name, arguments))
+        if self._error is not None:
+            raise self._error
+        assert self._reply is not None
+        return self._reply
 
 
-class TestFakeMetadataBackendMirrorsUpdateTaskRejection:
-    """The shared workflow test double must mirror Scheduler.update_task's rejection.
+def _wire(payload: dict, *, structured: bool = True) -> dict:
+    result = structured_result(payload) if structured else json_text_result(payload)
+    return {'jsonrpc': '2.0', 'id': 1, 'result': result}
 
-    ``FakeMetadataBackend`` (tests/_workflow_helpers.py) advertises — in both
-    its class docstring and an inline comment — that it models
-    ``Scheduler.update_task``'s precedence exactly.  Left unfixed after the
-    contradictory-pair guard landed, that claim would be false for the
-    merge+append=True cell: the fake would still resolve it to 'merge' and
-    shallow-overwrite its blob, letting a future workflow test "prove" backend
-    state that production now refuses to produce.  These tests sit beside the
-    production contract in ``TestUpdateTaskMetadataSerialization`` above so the
-    two cannot drift apart again.
 
-    The fake no longer restates the condition — it calls production's own
-    ``_reject_contradictory_metadata_mode`` — so the drift is closed BY
-    CONSTRUCTION rather than by these tests happening to cover today's single
-    cell.  ``test_fake_metadata_backend_delegates_to_production_guard`` pins
-    that delegation; the behavioural tests below then confirm the fake calls it
-    at the right moment (before recording or mutating) and that its narrowness
-    carries through.
+class TestUpdateTaskRaisesOnAFailedWrite:
+    """Scheduler.update_task returns None when the write landed and raises MetadataWriteFailed otherwise.
+
+    A refusal arrives as a structured reply (in ``structuredContent`` or only in
+    a text block), an ``isError`` envelope, or a transport raise; each one is a
+    raise carrying its cause, so no caller can read a refused write as landed.
     """
 
-    def test_fake_metadata_backend_delegates_to_production_guard(self):
-        """The fake's guard IS the production guard — not a hand-copied mirror.
-
-        Load-bearing: a copied condition drifts silently the moment production's
-        rule is narrowed or widened (say, to reject another contradictory pair),
-        leaving the double over-permissive again — the exact
-        test-infrastructure-lies-about-production failure class this guard
-        exists to close.  Binding the same function object means a future change
-        lands in both callers at once.
-        """
-        import _workflow_helpers
-
-        from orchestrator.scheduler import _reject_contradictory_metadata_mode
-
-        assert (
-            _workflow_helpers._reject_contradictory_metadata_mode
-            is _reject_contradictory_metadata_mode
-        ), (
-            'FakeMetadataBackend must call production\'s '
-            '_reject_contradictory_metadata_mode, not a local restatement of it'
-        )
-
-    @pytest.mark.asyncio
-    async def test_fake_metadata_backend_merge_plus_append_true_raises(self):
-        """The fake rejects the contradictory pair, and refuses the write outright."""
-        from _workflow_helpers import FakeMetadataBackend
-
-        initial = {'memory_hints': {'entities': ['Scheduler'], 'queries': ['locking']}}
-        backend = FakeMetadataBackend(initial)
-
-        with pytest.raises(ValueError) as excinfo:
-            await backend.update_task(
-                '1', {'memory_hints': {'entities': ['stub']}},
-                append=True, metadata_mode='merge',
-            )
-
-        assert 'additive' in str(excinfo.value), (
-            "message must point the caller at the 'additive' escape hatch; "
-            f'got: {str(excinfo.value)!r}'
-        )
-        # A refused write must leave backend STATE untouched — the fake must not
-        # half-apply before refusing.  This is the fake's analogue of the
-        # production test's `captured_args == []`.
-        assert backend.blob == initial, (
-            f'A rejected update_task must not mutate the blob; got: {backend.blob}'
-        )
-        assert backend.update_task_calls == [], (
-            'A rejected update_task must not be recorded as a write; '
-            f'got: {backend.update_task_calls}'
-        )
-
-    @pytest.mark.asyncio
-    async def test_fake_metadata_backend_additive_plus_append_true_still_merges(self):
-        """('additive', append=True) still performs the additive union on the fake.
-
-        Non-regression cell pinning that the fake's guard is exactly as narrow
-        as the scheduler's — this pair is not a contradiction, both signals mean
-        the same recursive-union merge.
-        """
-        from _workflow_helpers import FakeMetadataBackend
-
-        backend = FakeMetadataBackend(
-            {'memory_hints': {'entities': ['Scheduler'], 'queries': ['locking']}}
-        )
-
-        result = await backend.update_task(
-            '1', {'memory_hints': {'entities': ['ModuleLockTable']}},
-            append=True, metadata_mode='additive',
-        )
-
-        assert result is True
-        # Recursive union: the incoming entity is added, the untouched
-        # sibling 'queries' key survives.
-        assert backend.blob == {
-            'memory_hints': {
-                'entities': ['Scheduler', 'ModuleLockTable'],
-                'queries': ['locking'],
-            }
-        }, f'Expected an additive union; got: {backend.blob}'
-
-
-class TestUpdateTaskStructuredRejection:
-    """update_task must return False when the wire response carries a structured rejection.
-
-    The production HTTP/mcp_call path returns
-      ``{'result': {'structuredContent': {'error_type': ..., 'error': ...}, 'content': [...]}}``.
-    The old hand-rolled check read ``error_type`` off ``content`` (= ``result['result']``),
-    but the field lives one level deeper under ``structuredContent``, so it was always
-    ``None`` and a LockCharterViolation rejection was silently reported as success.
-    The fix delegates to ``parse_rejection(result)`` which correctly
-    unwraps both the ``structuredContent`` and the text-block fallback.
-    """
-
-    @pytest.fixture
-    def scheduler(self) -> Scheduler:
-        config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config)
+    @staticmethod
+    def _scheduler(session: _UpdateTaskSession) -> Scheduler:
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1), mcp_session=session)
         scheduler.finish_startup()
         return scheduler
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_false_on_structured_rejection_wire_envelope(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """LockCharterViolation in structuredContent must cause update_task to return False.
-
-        Exercises the exact wire shape returned by the production HTTP path:
-        ``dispatch_tool`` returns ``{'result': {'structuredContent': {...}, 'content': [...]}}``.
-        The old ``content.get('error_type')`` was always ``None`` here (nesting bug);
-        the fix passes the full ``result`` envelope to ``parse_rejection``.
-        """
-        import json
-
-        rejection_payload = {
+    @pytest.mark.parametrize(('payload', 'structured'), [
+        ({
             'error': "metadata.files contains directory-shaped entries: ['orchestrator/']",
             'error_type': 'LockCharterViolation',
             'directory_paths': ['orchestrator/'],
-        }
-        wire_envelope = {
-            'result': {
-                'structuredContent': rejection_payload,
-                'content': [{'type': 'text', 'text': json.dumps(rejection_payload)}],
-            }
-        }
+        }, True),
+        ({'error': 'invalid metadata', 'error_type': 'ValidationError'}, False),
+        ({
+            'error': 'done_provenance_via_update_task',
+            'error_type': 'DoneProvenanceWriteAuthorityError',
+        }, True),
+    ], ids=['lock-charter-structured', 'text-block-only', 'done-provenance'])
+    async def test_a_structured_rejection_raises_carrying_the_reply(self, payload, structured):
+        scheduler = self._scheduler(_UpdateTaskSession(_wire(payload, structured=structured)))
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['orchestrator/']}, metadata_mode='merge')
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        ok = await scheduler.update_task('1', {'files': ['orchestrator/']})
-        assert ok is False, (
-            'update_task must return False on a LockCharterViolation structured rejection'
-        )
-
-    @pytest.mark.asyncio
-    async def test_update_task_returns_false_on_text_block_only_rejection(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """Rejection in a text content block (no structuredContent) must return False.
-
-        Exercises the ``parse_rejection`` text-block fallback — the helper
-        parses the JSON text block when ``structuredContent`` is absent.
-        """
-        import json
-
-        rejection_payload = {'error': 'invalid metadata', 'error_type': 'ValidationError'}
-        wire_envelope = {
-            'result': {
-                'content': [{'type': 'text', 'text': json.dumps(rejection_payload)}],
-            }
-        }
-
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
-
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        ok = await scheduler.update_task('1', {'files': ['backend/']})
-        assert ok is False, (
-            'update_task must return False on a text-block-only rejection envelope'
-        )
+        assert raised.value.task_id == '1'
+        assert raised.value.error_type == payload['error_type']
+        assert raised.value.rejection == payload
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_true_on_success_wire_envelope(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """Success envelope must not be mis-classified as a rejection (regression guard).
+    async def test_an_is_error_envelope_raises_as_unreadable(self):
+        body = {
+            'jsonrpc': '2.0', 'id': 1,
+            'result': {'isError': True, 'content': [{'type': 'text', 'text': 'Error: backend refused'}]},
+        }
+        scheduler = self._scheduler(_UpdateTaskSession(body))
 
-        Uses the *actual* ``update_task`` success structuredContent shape produced by
-        ``sqlite_task_backend.update_task`` — ``{'id', 'message', 'updated', 'updated_task'}``.
-        This is more than a proxy: it pins that no field in the real production envelope
-        (``updated``, ``updated_task``, etc.) is accidentally treated as a rejection signal
-        by ``parse_rejection``.
-        """
-        import json
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['x.py']}, metadata_mode='merge')
 
-        # Real structuredContent shape from sqlite_task_backend.update_task (line ~928):
-        # {'id': task_id, 'message': 'Task <id> updated', 'updated': True, 'updated_task': ...}
-        # No 'error' / 'error_type' keys — parse_rejection must return None.
-        success_payload = {
+        assert raised.value.envelope is not None
+        assert raised.value.envelope.shape is EnvelopeShape.IS_ERROR
+        assert 'backend refused' in raised.value.reason
+
+    @pytest.mark.asyncio
+    async def test_a_transport_raise_is_a_transport_failure(self):
+        down = ConnectionError('fused-memory is down')
+        scheduler = self._scheduler(_UpdateTaskSession(error=down))
+
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['x.py']}, metadata_mode='merge')
+
+        assert raised.value.transport is down
+
+    @pytest.mark.asyncio
+    async def test_a_landed_write_returns_none(self):
+        success = {
             'id': '1',
             'message': 'Task 1 updated',
             'updated': True,
             'updated_task': {
-                'id': '1',
-                'title': 'test task',
-                'status': 'in-progress',
-                'dependencies': [],
-                'metadata': {'files': ['backend/src/main.py']},
+                'id': '1', 'title': 'test task', 'status': 'in-progress',
+                'dependencies': [], 'metadata': {'files': ['backend/src/main.py']},
             },
         }
-        wire_envelope = {
-            'result': {
-                'structuredContent': success_payload,
-                'content': [{'type': 'text', 'text': json.dumps(success_payload)}],
-            }
-        }
+        session = _UpdateTaskSession(_wire(success))
+        scheduler = self._scheduler(session)
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        result = await scheduler.update_task(
+            '1', {'files': ['backend/src/main.py']}, metadata_mode='merge',
+        )
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
+        assert result is None
+        [(name, _arguments)] = session.calls
+        assert name == 'update_task'
 
-        ok = await scheduler.update_task('1', {'files': ['backend/src/main.py']})
-        assert ok is True, 'update_task must return True on a success envelope'
+
+class TestLandingScopedResetSurvivesARefusal:
+    """mark_done's landing-scoped metadata reset is best-effort: a refusal is logged, never raised."""
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_false_and_logs_on_is_error_envelope(
-        self, scheduler: Scheduler, monkeypatch, caplog
-    ):
-        """A tool that reports its own failure through isError must not read as success."""
-        wire_envelope = {
-            'result': {
-                'isError': True,
-                'content': [{'type': 'text', 'text': 'Error: backend refused'}],
-            }
-        }
+    async def test_a_refused_reset_warns_naming_the_task_and_keys(self, caplog, monkeypatch):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler.finish_startup()
+        monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock())
+        monkeypatch.setattr(scheduler, 'get_task', AsyncMock(
+            return_value={'id': '42', 'metadata': {MERGE_CARRIER_HOLD_KEY: True}},
+        ))
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
+            side_effect=MetadataWriteFailed.refused('42', {'error': 'no', 'error_type': 'X'}),
+        ))
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            await scheduler.mark_done('42', kind='merged', sha='abc123')
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        with caplog.at_level(logging.ERROR, logger='orchestrator.scheduler'):
-            ok = await scheduler.update_task('1', {'files': ['x.py']})
-
-        assert ok is False
-        assert any(
-            r.levelno == logging.ERROR and 'backend refused' in r.getMessage()
-            for r in caplog.records
-        )
+        [warned] = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
+            and '42' in r.getMessage()
+            and MERGE_CARRIER_HOLD_KEY in r.getMessage()
+        ]
+        assert 'X: no' in warned.getMessage()
+        assert warned.exc_info is None, 'a refusal is routine, not a crash: no traceback'
 
 
 class TestRequeueCooldown:
@@ -4866,8 +4533,8 @@ class TestBlastRadiusRefinement:
         }, f'set_to_plan event payload mismatch; got {ev[1]["data"]}'
 
     @pytest.mark.asyncio
-    async def test_persist_failure_marks_event_not_persisted(self, scheduler: Scheduler):
-        """When update_task returns False, handle_blast_radius_expansion must still
+    async def test_persist_failure_marks_event_not_persisted(self, scheduler: Scheduler, monkeypatch):
+        """When update_task refuses the write, handle_blast_radius_expansion must still
         return True (in-memory narrowing applied) and emit set_to_plan with persisted=False.
         """
         lt = scheduler.lock_table
@@ -4875,7 +4542,9 @@ class TestBlastRadiusRefinement:
         scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
             return_value={'id': '936', 'metadata': {}}
         )
-        scheduler.update_task = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
+            side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
+        ))
 
         ok = await scheduler.handle_blast_radius_expansion(
             '936',
@@ -4896,7 +4565,7 @@ class TestBlastRadiusRefinement:
         ]
         assert len(set_to_plan_events) == 1
         assert set_to_plan_events[0][1]['data']['persisted'] is False, (
-            'persisted must be False when update_task returns False'
+            'persisted must be False when update_task refuses the write'
         )
 
     @pytest.mark.asyncio
@@ -5530,7 +5199,7 @@ class TestSchedulerMcpSessionDI:
 
     @pytest.mark.asyncio
     async def test_update_task_routes_through_stub(self):
-        """update_task returns True (non-error envelope) via the stub without calling mcp_call."""
+        """update_task returns None (a landed write) via the stub without calling mcp_call."""
         stub = _StubMcpSession()
         cfg = OrchestratorConfig()
         sched = Scheduler(cfg, mcp_session=stub)
@@ -5538,9 +5207,9 @@ class TestSchedulerMcpSessionDI:
         no_http = AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected'))
 
         with patch('orchestrator.scheduler.mcp_call', new=no_http):
-            ok = await sched.update_task('77', {'modules': ['foo']})
+            result = await sched.update_task('77', {'modules': ['foo']}, metadata_mode='merge')
 
-        assert ok is True
+        assert result is None
         no_http.assert_not_called()
 
     @pytest.mark.asyncio

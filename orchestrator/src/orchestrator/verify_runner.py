@@ -64,7 +64,7 @@ from typing import (
 from escalation.models import Escalation
 from shared.git_async import run_git
 
-from orchestrator import flake_ledger, verify, verify_outcome_store
+from orchestrator import flake_ledger, verify, verify_known_red, verify_outcome_store
 from orchestrator.attempt_summary import AttemptSummary, attempt_summaries_from_wire
 from orchestrator.build_cache_facts import build_cache_from_wire
 from orchestrator.build_cache_observer import VerifyOrigin, observe_verify
@@ -97,13 +97,16 @@ from orchestrator.env_probe_seam import (
 )
 from orchestrator.event_store import EventType
 from orchestrator.host_disk import HostDiskReading, parse_host_disk_reply
+from orchestrator.known_red_wire import WireCover
 from orchestrator.leg_outcomes import leg_outcomes_from_wire, record_remote_leg_outcomes
 from orchestrator.leg_timings import LegCaseTimings, case_timings_from_wire, case_timings_of
 from orchestrator.merge_test_schedule import wire as schedule_wire
 from orchestrator.merge_test_schedule.record import ScheduledDispatch, schedule_block
 from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
 from orchestrator.merge_verify_facts import MergeVerifyDispatchFacts, RunnerReason
+from orchestrator.narrow_gate_evidence import remote_verdict_miss, worktree_miss
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.remote_gate import (
     ENSURE_CLIENT_TIMEOUT_SECS,
     REAP_STAMP,
@@ -462,6 +465,13 @@ class MergeVerifySpec:
     verify_cache        : the dispatcher's registry view (A5), merge-deciding like
                           the task-2822 profile; set only by
                           RemoteRunner.run_merge_verify. None runs every unit.
+    narrow_gate         : the narrow decision a remote runs instead of the full
+                          gate (task 14033; narrow_gate_wire.py,
+                          docs/narrow-merge-gate.md); set only by
+                          merge_lane/post_merge_verify.py. None leaves the key out.
+    known_red           : the known-red cover a runner passes a red over (task 12439;
+                          known_red_wire.py, PRD §6.7); set only by
+                          merge_lane/post_merge_verify.py. None leaves the key out.
 
     Note
     ----
@@ -500,9 +510,13 @@ class MergeVerifySpec:
     # (plans/rotating-merge-test-schedule-prd.md §6.4). None leaves the key out of
     # the JSON, so a spec without one is byte-identical to a pre-12427 spec.
     test_selection: WireSelection | None = None
+    narrow_gate: NarrowGateWire | None = None
+    known_red: WireCover | None = None
 
     def to_dict(self) -> dict:
         selection = {} if self.test_selection is None else {'test_selection': self.test_selection.to_dict()}
+        narrow = {} if self.narrow_gate is None else {'narrow_gate': self.narrow_gate.to_dict()}
+        cover = {} if self.known_red is None else {'known_red': self.known_red.to_dict()}
         return {
             "verify_commands": [vc.to_dict() for vc in self.verify_commands],
             "unscoped_typecheck": self.unscoped_typecheck.to_dict(),
@@ -526,6 +540,8 @@ class MergeVerifySpec:
             ),
             "verify_cache": self.verify_cache.to_wire() if self.verify_cache is not None else None,
             **selection,
+            **narrow,
+            **cover,
         }
 
     @classmethod
@@ -537,6 +553,8 @@ class MergeVerifySpec:
         _globs = d.get("merge_config_only_full_gate_globs")
         _view = d.get("verify_cache")
         _selection = d.get("test_selection")
+        _narrow = d.get("narrow_gate")
+        _cover = d.get("known_red")
         return cls(
             verify_commands=tuple(VerifyCommand.from_dict(vc) for vc in d["verify_commands"]),
             unscoped_typecheck=UnscopedTypecheckSpec.from_dict(d["unscoped_typecheck"]),
@@ -557,6 +575,8 @@ class MergeVerifySpec:
             verify_cache=ShippedView.from_wire(_view) if _view is not None else None,
             # Back-compat: a pre-12427 dispatcher sends no selection.
             test_selection=WireSelection.from_dict(_selection) if _selection is not None else None,
+            narrow_gate=NarrowGateWire.from_dict(_narrow) if _narrow is not None else None,
+            known_red=WireCover.from_dict(_cover) if _cover is not None else None,
         )
 
 
@@ -821,6 +841,9 @@ async def run_merge_verify_on_worktree(
     # invariant or reconstruct module_configs from spec.unscoped_typecheck instead.
     module_configs = [_module_config_from_command(vc, spec) for vc in spec.verify_commands]
     task_files = tuple(spec.task_files) if spec.task_files is not None else None
+    # Task 14033: a narrow spec's registry is the wire's, which supplies the modules its plan runs.
+    narrow = spec.narrow_gate
+    registry = module_configs if narrow is None else [_module_config_from_command(vc, spec) for vc in narrow.modules]
 
     # Fix (a), task 2822 — the merge-deciding profile rides the spec, so the
     # host's own --config can no longer narrow it; task 6127 — nor skip the
@@ -830,11 +853,13 @@ async def run_merge_verify_on_worktree(
         config,
         verify_env=spec.verify_env,
         global_verify_command=spec.global_verify_command,
-        module_configs=module_configs,
+        module_configs=registry,
         field_overrides=_spec_field_overrides(spec, config),
         git_field_overrides=_spec_git_field_overrides(spec),
         verify_cold_preprovision_command=spec.verify_cold_preprovision_command,
     )
+    if narrow is not None and (miss := await worktree_miss(merge_wt, merge_sha, narrow.plan)) is not None:
+        return _narrow_evidence_absent(miss)
 
     runner = LocalRunner(
         merge_wt,
@@ -848,6 +873,8 @@ async def run_merge_verify_on_worktree(
         # dispatcher shipped, and reports its units for the dispatcher to record (A5).
         verify_cache=await CacheAccess.on_runner(spec.verify_cache),
         test_selection=spec.test_selection,
+        narrow_gate=None if narrow is None else narrow.decision(),
+        known_red=spec.known_red,
     )
     result = with_cache_report(await runner.run_merge_verify(merge_sha, spec))
     # The reports live in merge_wt, which the CLI reaps after this returns.
@@ -855,6 +882,26 @@ async def run_merge_verify_on_worktree(
         result,
         case_timings=await asyncio.to_thread(case_timings_of, result.junit_reports),
         leg_outcomes=await asyncio.to_thread(leg_outcomes_of, result.junit_reports, worktree=merge_wt),
+    )
+
+
+def _merge_spec_commands(spec: MergeVerifySpec) -> tuple[VerifyCommand | None, ...]:
+    """The commands a remote merge verify of *spec* can run, which its cache view and the
+    dispatcher's never-cache refusal describe: a narrow spec's wire modules first (the remote
+    installs them as its registry, task 14033), then the spec's own, one per prefix."""
+    narrow = () if spec.narrow_gate is None else spec.narrow_gate.modules
+    by_prefix: dict[str, VerifyCommand] = {}
+    for command in (*narrow, *spec.verify_commands):
+        by_prefix.setdefault(command.prefix, command)
+    return (*by_prefix.values(), spec.global_verify_command)
+
+
+def _narrow_evidence_absent(miss: str) -> VerifyResult:
+    """The verdict of a narrow spec whose checkout lacks the plan's evidence: nothing ran, and it
+    carries no narrow gate, so the dispatcher's plan-identity check refuses it (task 14033)."""
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='',
+        summary=f'Failures: narrow gate evidence absent on {verify.this_verify_host()}: {miss}',
     )
 
 
@@ -1036,6 +1083,7 @@ class LocalRunner:
         dispatch_reason: str | None = None,
         test_selection: WireSelection | None = None,
         archive_subdir: str | None = None,
+        known_red: WireCover | None = None,
     ) -> None:
         """Initialise LocalRunner.
 
@@ -1078,6 +1126,9 @@ class LocalRunner:
 
         *test_selection* is the merge test schedule's selection (task 12427): when set, the verdict carries
         this worktree's ``schedule_report`` on it. Nothing is excluded here; None is byte-identical.
+
+        *known_red* is the known-red cover (task 12439): a red passes over the failing checks it lists
+        (verify_known_red.py::subtract_known_red) before the flake gate. None is byte-identical.
         """
         self._merge_wt = merge_wt
         self._config = config
@@ -1094,6 +1145,7 @@ class LocalRunner:
         self._dispatch_reason = dispatch_reason
         self._test_selection = test_selection
         self._archive_subdir = archive_subdir
+        self._known_red = known_red
 
     async def health(self) -> bool:
         return True
@@ -1162,6 +1214,9 @@ class LocalRunner:
         # Task 10240: `_run_scoped` ran in this process, so this machine ran it.  The
         # merge gate's discriminator refuses a re-run on any other host.
         scoped = verify.on_this_host(scoped)
+        if not scoped.passed:
+            # Task 12439: a red only on known reds passes over them, so it skips the flake gate.
+            scoped = verify_known_red.subtract_known_red(scoped, self._known_red)
         if not scoped.passed:
             # PRD task α: single flake-retry gate. Re-run the named failing tests
             # isolated + serial in THIS merge worktree; if they all pass, the red
@@ -1235,6 +1290,7 @@ class LocalRunner:
                 # The scoped commands did run, so their C4 records stand (task 10459).
                 command_resources=scoped.command_resources,
                 ran_on_host=scoped.ran_on_host,
+                over_known_red=scoped.over_known_red,
             )
         checked_tree = getattr(gate, 'checked_tree', None)
         if isinstance(checked_tree, str):
@@ -1284,6 +1340,21 @@ class SshHealthProbe:
 # Linux MAX_ARG_STRLEN less its NUL: the remote shell is handed the whole verify
 # command as one -c argument, so a shipped cache view is trimmed to fit it (task 9123).
 _MAX_REMOTE_COMMAND_BYTES = 131_072 - 1
+
+# What the one remote argument needs beside the shell-quoted merge spec: the gate
+# wrapper, the verify's own arguments and a cache view trimmed to no candidates.
+_REMOTE_COMMAND_HEADROOM_BYTES = 4_096
+
+
+def merge_spec_fits_one_remote_argument(spec: MergeVerifySpec) -> bool:
+    """Whether *spec*, shell-quoted as RemoteRunner ships it, leaves the remote verify command
+    room within _MAX_REMOTE_COMMAND_BYTES for its wrapper and a minimal cache view.
+
+    Only the shipped view is trimmed to fit; a spec carrying a large narrow plan is not, and
+    an oversized command fails at ssh spawn with E2BIG (task 14033).
+    """
+    quoted = shlex.quote(spec_to_json(dataclasses.replace(spec, verify_cache=None)))
+    return len(quoted.encode()) + _REMOTE_COMMAND_HEADROOM_BYTES <= _MAX_REMOTE_COMMAND_BYTES
 
 # Env probes only: the dispatch sites keep _SSH_BASE_OPTS, because the
 # verify-merge ssh child must own its connection for the heartbeat protocol.
@@ -2318,7 +2389,10 @@ class RemoteRunner:
         Raises RunnerUnavailable when the host produced no usable verdict.  A
         ``no_verdict`` first archives, given both *task_id* and *archive_root*,
         its stderr, streams and summary exactly as a red does, plus an
-        ``attempt-1.remote-<name>.no-verdict-<utc_ts>.json`` record.
+        ``attempt-1.remote-<name>.no-verdict-<utc_ts>.json`` record.  A spec
+        carrying ``narrow_gate`` also raises ``no_verdict``, before settlement,
+        for a verdict ``narrow_gate_evidence.py::remote_verdict_miss`` refuses
+        (task 14033).
         Returns any other verdict unchanged — even passed=False or
         timed_out=True (PRD §A Invariant 5) — but for its archive_log_paths
         and the verify-result cache:
@@ -2330,7 +2404,7 @@ class RemoteRunner:
             _RemoteArchiveTarget(archive_root, task_id, _MERGE_ARCHIVE_ATTEMPT_ID, 'merge', archive_subdir)
             if archive_root is not None and task_id is not None else None
         )
-        commands = (*spec.verify_commands, spec.global_verify_command)
+        commands = _merge_spec_commands(spec)
         view = await self._shipped_view(
             verify_cache, 'merge', commands,
             lambda shipped: self._verify_command(
@@ -2353,6 +2427,10 @@ class RemoteRunner:
                 _merge_pass_summary_payload(self.name, spec, result, merge_sha, outcome.duration_ms),
             )
             result = dataclasses.replace(result, archive_log_paths=[str(path) for path in archived])
+        if spec.narrow_gate is not None and (miss := remote_verdict_miss(spec.narrow_gate, result)) is not None:
+            raise RunnerUnavailable(
+                f'{self.name!r} returned no verdict on the narrow plan it was sent: {miss}', kind='no_verdict',
+            )
         return await self._settled(verify_cache, view, 'merge', commands, result, landing_sha=merge_sha)
 
     async def run_task_verify(
@@ -3645,6 +3723,7 @@ class VerifyRunnerPool:
                     # a full green gate.
                     **retry_scope_event_fields(spec.verify_env),
                     **verify_event_fields(verdict),
+                    **verify_known_red.known_red_event_fields(verdict),
                     **(
                         {} if schedule is None
                         else {'schedule': schedule_block(schedule, verdict, runner_is_local=actual_runner.is_local)}

@@ -88,6 +88,16 @@ def worktree(tmp_path: Path, main_repo: Path) -> Path:
 
 
 @pytest.fixture
+def eval_worktree(tmp_path: Path, main_repo: Path) -> Path:
+    """A REAL linked worktree off `main_repo` laid out as an eval cell's:
+    `<repo>-eval-worktrees/<fixture>/run-<id>`, as
+    evals/snapshots.py::create_eval_worktree places it."""
+    wt = tmp_path / 'main-repo-eval-worktrees' / 'df_task_1' / 'run-1'
+    _git(['worktree', 'add', '-b', 'eval/run-1', str(wt), 'main'], main_repo)
+    return wt
+
+
+@pytest.fixture
 def tmp_home(tmp_path: Path) -> Path:
     home = tmp_path / 'home'
     home.mkdir()
@@ -260,6 +270,40 @@ class TestComputeWriteSetHappyPath:
         assert not ws.uv_cache.exists()
         assert not ws.tree_sitter_cache.exists()
         assert not ws.markup_guard_journal.exists()
+
+
+class TestAnEvalWorktreesJournalGrant:
+    """An eval cell's markup journal lives under its eval worktree root
+    (shared/src/shared/project_layout.py::worktree_store_root, task 15046), so
+    its grant does too, and nothing under the production checkout's data/ is
+    writable to it."""
+
+    def test_the_grant_is_the_eval_worktree_roots_journal_dir(
+        self, tmp_path: Path, eval_worktree: Path, tmp_home: Path,
+    ):
+        ws = compute_write_set(eval_worktree, task_id='1', home=tmp_home)
+        assert ws.markup_guard_journal == (
+            markup_guard_journal_dir(tmp_path / 'main-repo-eval-worktrees').resolve()
+        )
+
+    def test_nothing_under_the_production_checkouts_data_is_granted(
+        self, eval_worktree: Path, main_repo: Path, tmp_home: Path,
+    ):
+        ws = compute_write_set(eval_worktree, task_id='1', home=tmp_home)
+        production_data = (main_repo / 'data').resolve()
+        assert [
+            p for p in ws.writable_paths() if p.resolve().is_relative_to(production_data)
+        ] == []
+
+    def test_the_grant_and_the_writer_derive_the_same_eval_worktree_root(
+        self, eval_worktree: Path, tmp_home: Path,
+    ):
+        ws = compute_write_set(eval_worktree, task_id='1', home=tmp_home)
+        writer_root = markup_sink.resolve_project_root(eval_worktree)
+        assert writer_root is not None
+        assert ws.markup_guard_journal == (
+            markup_journal.journal_path(writer_root, 'plan-tools').parent.resolve()
+        )
 
 
 # ---------------------------------------------------------------------------

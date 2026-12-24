@@ -1421,7 +1421,7 @@ class TestMem0BackendSemanticReadTimeouts:
     method's OWN consequence — ``search``'s ``{}`` reading as a genuinely
     empty store, ``get_all``'s two consumers starved of the exception they
     already handle (``MemoryConsolidator.assemble_payload``'s
-    ``_fetch_degraded_sources``, pinned by
+    ``stage1_fetch_degraded`` payload stat, pinned by
     ``tests/reconciliation/test_stage1.py::TestConsolidatorFetchDegradedSources
     ::test_mem0_fetch_failure_tracks_degraded_source``; and
     ``MemoryService.replay_from_store``'s false "0 queued"), and ``get``'s

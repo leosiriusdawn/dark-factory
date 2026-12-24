@@ -1,7 +1,7 @@
 [Unit]
 Description=Reify Orchestrator (supervised)
 Documentation=file:///home/leo/src/dark-factory/plans/afk-C1-systemd.md
-After=network.target fused-memory.service reify-jobserver.service pytest-jobserver.service orchestrator-reify.socket
+After=network.target fused-memory.service reify-jobserver.service orchestrator-reify.socket
 # Wants=, not Requires=: a hard Requires= turns a single fused-memory first-start
 # failure (boot race) into a PERMANENT cancel of our start job — systemd never
 # retries a dependency-failed job. Wants= still orders us after fused-memory but

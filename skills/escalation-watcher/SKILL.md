@@ -39,6 +39,13 @@ spawn: read `result.md`, don't explore"); on the t3 lane the spawn script's back
 the result file or an archived thread, never on a process exit. Running in the foreground instead
 is a self-operation, decided without asking (see "Self-operations need no permission").
 
+**Identity.** The project's `.mcp.json` sends `X-Escalation-Identity: ${ESCALATION_IDENTITY:-interactive}`,
+so start the session with `ESCALATION_IDENTITY=escalation-watcher` in its own environment, e.g.
+`ESCALATION_IDENTITY=escalation-watcher claude "/escalation-watcher"` from a plain terminal. A T3
+thread, a daemon-owned terminal emulator or an already-running tmux server starts it with an
+environment of its own instead, and then it sends `interactive`: the same human authority, with your
+`resolved_by` argument kept as `resolver_detail`.
+
 ## Claiming the Watcher Lease (single-owner-per-role)
 
 **Before entering the Main Loop for the first time**, claim the `watcher-<project>` lease (Attention
@@ -243,7 +250,7 @@ stop (attended, or AFK since `<time>`); the pending L2 count; the session's sitt
 **Sections**, in this order. The shape follows the hand-carried 2026-09-22 handover
 (`plans/l2-watcher-handover-2026-09-22.md`); that file is untracked, so the shape is complete here.
 
-1. **Pins: never close.** Declared pins and veto-pin companions, each with what it protects.
+1. **Pins: never close.** Declared pins and declared DO-NOT-CLOSE companions, each with what it protects.
 2. **Under a Leo HOLD**, each with the HOLD's date and what would release it.
 3. **In flight.** Spawned `/unblock` and `/spawn` sessions by slug, terminals Leo has open on an
    item, background sub-agents still running at stop, and merge requests in flight.
@@ -1829,12 +1836,15 @@ pending L2 (also runnable across all queues via `scripts/member-chain-sweep.py`,
 - For a dark-factory item, `get_task_escalation_history(task_id=<subject task>,
   project_root=<root>)` lists every record ever filed on the subject task, archived rulings
   included — it answers for this server's queue only.
-- If the member's status is terminal, **read its `resolution` TEXT — status alone is useless**
-  (both shapes below show `dismissed`):
-  - substantive ruling text ⇒ this L2 is ANSWERED. Recover the ruling verbatim from the record
-    the member's `cascade_parent_id` names rather than re-deriving it.
-  - `"DUPLICATE of esc-X (survivor, stays open)"` ⇒ the **opposite**: a dedup pass deliberately
+- If the member's status is terminal, **read `duplicate_of` on the member and on the L2 its
+  `cascade_parent_id` names — status alone is useless** (every shape below shows `dismissed`, and
+  resolution prose is never the signal):
+  - either record carries `duplicate_of` ⇒ the **opposite** of a ruling: a dedup pass deliberately
     kept THIS record live; the question may be genuinely open.
+  - neither does ⇒ the member's `resolution` holds the substantive ruling, and this L2 is ANSWERED.
+    Recover the ruling verbatim from the record the member's `cascade_parent_id` names rather than
+    re-deriving it.
+  - the cascade parent cannot be read ⇒ unknown: treat the member as not ruled.
 
 When the probe fires, the item's ask changes from "human must decide" to **"human must ratify and
 propagate"** — a much cheaper request. Present it that way, with the recovered ruling attached.
@@ -1846,9 +1856,10 @@ orphaned by a terminated session.
 its own.** A record can be a deliberately-preserved PIN whose value is its *existence*, not its
 question: esc-3105-3 scores 15/15 ruled members on this probe and must NOT be closed (it is the
 last hold on task 3105 / task 3546's mu-gate specimen; its sibling 3371 was destroyed by a bulk
-close cascade on 2026-08-08; companion esc-3105-5 carries the DO-NOT-CLOSE flag as
-`root_cause = veto-pin-do-not-close:3105`). From the member chain alone, a pin and an answered
-question are indistinguishable. The machine-readable marker now exists (task 4377): a record whose
+close cascade on 2026-08-08; companion esc-3105-5 historically carried the DO-NOT-CLOSE flag as a
+`root_cause` key). That key convention is retired: a pin, a DO-NOT-CLOSE companion included, is now
+declared only with `declare_pin` on the record that must stay open, and no `root_cause` value marks
+one. From the member chain alone, a pin and an answered question are indistinguishable. The machine-readable marker now exists (task 4377): a record whose
 **`pin_declared_by`** is non-empty has been declared load-bearing, and `resolve_issue` refuses
 every non-`park` action on it — and on any L2 whose cascade would close it — with
 `{'code': 'declared_pin_refused', 'declared_pins': [...]}`. It rides every compact row, so read it
@@ -1861,8 +1872,9 @@ companions before proposing any disposition remains the protection. This session
 `declare_pin` (who may declare is stated once, in `skills/escalation-watcher-auto/SKILL.md`
 "Declared pins"), but this check is REPORT-ONLY and declaring is a human ratification: when the
 probe finds a likely pin that carries no `pin_declared_by`, report it as a *candidate pin* naming
-what appears to rely on it, for the human to ratify and declare. esc-3105-3 itself is still in that
-state.
+what appears to rely on it, for the human to ratify. Once the human ratifies, this session runs
+`declare_pin(escalation_id=<the record>, declared_by=[<what relies on it>], reason=<why>)`.
+esc-3105-3 itself is still in that state.
 
 **Carve-out: mechanically actioning a ruling Leo has ALREADY made.** You do not need Leo's
 permission a second time to do the bookkeeping on a decision he has already made and that has
@@ -1871,8 +1883,10 @@ terminated without closing the record, closing it is **mechanical, not a new dec
 yourself and report afterwards. This is safe only because the checklist below demands positive
 documentary evidence of a *specific human ruling*, which a pin by construction never has: the
 report-only default exists because a pin and an answered question are indistinguishable FROM THE
-MEMBER CHAIN ALONE, and nothing here takes the member chain as its authority. esc-3105-3 /
-esc-3105-5 fails at item 5 and keeps working exactly as it does today.
+MEMBER CHAIN ALONE, and nothing here takes the member chain as its authority. A record shaped
+like esc-3105-3 fails at item 5 only through `pins_recovery` or a declared DO-NOT-CLOSE
+companion (a `pin_declared_by` on another pending record of its task). One that carries neither
+is held open by items 1 and 2 alone, which a pin by construction never passes.
 
 **All six gates must hold. Any miss ⇒ report-only, unchanged.**
 
@@ -1890,9 +1904,9 @@ esc-3105-5 fails at item 5 and keeps working exactly as it does today.
    enumerable via the `ListAgents` tool; a session that ran out of context, was closed, or whose
    work landed hours ago with the record still open is terminated for this purpose. If it may still
    be running, leave the record and note it.
-5. **The record is NOT a pin.** `pin_declared_by` is empty, `pins_recovery` is empty, `root_cause`
-   is not a `veto-pin-do-not-close:*` key, and no DO-NOT-CLOSE companion record exists for the same
-   task. **This is the protection that must not be weakened** — if any of the four is unclear, treat
+5. **The record is NOT a pin.** `pin_declared_by` is empty, `pins_recovery` is empty, and no other
+   pending record on the same task carries a non-empty `pin_declared_by` (a DO-NOT-CLOSE companion).
+   **This is the protection that must not be weakened** — if any of the three is unclear, treat
    the record as a pin and stop. (A non-empty `pin_declared_by` is refused by `resolve_issue`
    regardless; `acknowledge_declared_pins` is never the answer on this path.)
 6. **The sideways check has been run** — `get_pending_escalations(task_id=...)` for the subject
@@ -1916,9 +1930,9 @@ exist. Leo ruled it option C on 2026-09-01 via the "The Identity Seam" briefing 
 now opens `RETARGETED 2026-09-01 — option C of esc-3881-3, ruled by Leo via "The Identity Seam"
 briefing`, its scope was rewritten to the safe-A shape, and deps were wired to 3669/3672/4932/4985
 — but that session ran out of context before closing the record, so the L2 sat pending with its
-question already answered. `pin_declared_by` empty, `pins_recovery` empty, `root_cause` the substantive
-`design-concern:3881:…` key rather than a veto-pin key, no DO-NOT-CLOSE companion, sole member
-`esc-3881-2` cascade-closing cleanly: all six hold, so the watcher closes it and reports.
+question already answered. `pin_declared_by` empty, `pins_recovery` empty, no DO-NOT-CLOSE
+companion, sole member `esc-3881-2` cascade-closing cleanly: all six hold, so the watcher closes it
+and reports.
 
 **Expect orphans; they are not anomalies.** That same sitting's docs commit (`3057ffedfd`) recorded
 the esc-3673-1 / esc-3375-1 half of the ruling and never mentioned 3881 at all — which is exactly
@@ -1934,7 +1948,11 @@ annotation" above).
 done by hand): before designating any survivor, run this check on the shared members. Never keep
 an already-answered record open as the survivor — close it against the recovered ruling, recording
 where the ruling lives. The 08-19 pass did the opposite on three clusters and manufactured three
-of the five instances above.
+of the five instances above. Once the survivor is designated, dismiss each duplicate with
+`resolve_issue(escalation_id=<duplicate>, action='close_only', duplicate_of='<survivor id>',
+resolution_class=..., ruled_by_human=...)`. Never record the survivor only in `resolution` prose:
+the sitting gates and `scripts/member-chain-sweep.py` read only the field. The field's contract is
+on `escalation/src/escalation/models.py::Escalation`.
 
 ### Sitting preparer (`prepare-sitting` mode)
 
@@ -2024,7 +2042,7 @@ of `scripts/sitting/preparation.py::to_json_payload`, where `item` is the `key` 
 #### Gate facts are yours to supply
 
 The script measures only what the stores state outright: the pin markers, the DO-NOT-CLOSE
-companions, and the member chain. Carve-out gates 1-4 (`ruling`, `names_this_record`, `executed`,
+companions, and the member chain's `duplicate_of` facts. Carve-out gates 1-4 (`ruling`, `names_this_record`, `executed`,
 `session_terminated`) and `pins_recovery` arrive as the preparation's `gate_facts`. Take
 `pins_recovery` from the `get_pending_escalations` compact row, where the server annotates it at read
 time; it is not on disk. Each fact is `{held, evidence, source_kind}`, and `ruling` holds only from a
@@ -2547,7 +2565,7 @@ hold**:
    checked it itself against the diff, plan, code or test output. Never take it from the record's
    own text.
 4. **Nothing waits on it.** The subject task is not blocked on this record, and the record is not
-   a pin: `pin_declared_by` is empty and `root_cause` is not `veto-pin-do-not-close:*`.
+   a pin: `pin_declared_by` is empty.
 5. **Accept is enough.** After checking, the answer is "accept as done" with no follow-up work.
 6. **It overrides nothing of the human's.** Accepting does not:
    - contradict an existing ruling;
@@ -2927,7 +2945,7 @@ its values may be passed to `resolve_issue`.
 | `action` | Record disposition | Live workflow | Task status effect | Intent |
 |---|---|---|---|---|
 | `resume` (default) | `resolved` | resumes; resolution text injected (L0 live path) | `blocked` → `pending` (any task-attached level ≥ 1, incl. memberless born-at-L2) | "Here's the answer — continue." |
-| `restart` | `resolved` | killed (soft-cancel → grace → hard) | → `pending` (from `in-progress` or `blocked`) | "This run is off-course — re-run it." A plain restart REUSES the branch, worktree and plan; a recent finalized plan can skip the architect entirely, which is how 5027, 3310 and 4513 no-op'd. To re-plan on current main, pass `recut=True` (C1 notes). |
+| `restart` | `resolved` | killed (soft-cancel → grace → hard) | → `pending` (from `in-progress` or `blocked`) | "This run is off-course — re-run it." A plain restart REUSES the branch and worktree; a plan confirmed before this resolution is revalidated by the architect with the ruling (Lever B declines; before task 7708 a recent finalized plan skipped the architect entirely, which is how 5027, 3310 and 4513 no-op'd). To plan fresh keeping the branch, pass `replan=True`; to re-plan on current main, pass `recut=True` (C1 notes). |
 | `park` | kept open at L2 | killed | → `blocked` (from any non-terminal status) | "Stop; human decides later; held blocked under an open L2." **Never on an `info` record:** info never pins, so the sweep re-pends the task within a tick. Defer the task instead (AFK shift 1). `resolve_issue` refuses it with code `park_on_info` and changes nothing; the response's `hint` and `task_id` give the deferral to use instead. An info park that is accepted means that orchestrator's escalation server predates task 6578: defer the task anyway. |
 | `abandon` | `dismissed` | killed | → `cancelled` | "Never run again." |
 | `close_only` | `dismissed` | untouched | none | "Record is noise/duplicate — change nothing." |
@@ -2939,6 +2957,7 @@ its values may be passed to `resolve_issue`.
 - **Records under a sentinel** (`task_id` starting `__`). The families whose filer sets `target_task_id` are `__progress_stall__<id>` (task 14098), `__zero_progress_requeue__<id>`, `__recovery_veto_streak__<id>` and `__queued_work_requeue_storm__:<id>` (task 14496). `restart` and `abandon` on these act on the record's `target_task_id`. A record of the last three families filed before task 14496 has no `target_task_id`, so it meets the `ruling_names_no_task` refusal below, and its `close_only` guidance applies. Two refusals change nothing (`escalation/src/escalation/ruling_target.py::sentinel_ruling_refusal`). `park_on_sentinel_subject` refuses any `park`, because a sentinel record never holds its task: defer the task its `records` name instead. `ruling_names_no_task` refuses a `restart` or `abandon` when a record it acts on has no `target_task_id`: close it with `close_only`, then rule on the task's own record or use `release_workflow`. Judged over the L2's pending members when it has any, else over the record itself.
 - Legacy in-process callers with `resolution_action=None`: `dismiss=True` maps to `close_only`; `dismiss=False` maps to `resume`.
 - **`recut=True` (restart only, task 5516)**: the next dispatch parks the branch as `task/<id>-<stamp>`, quarantines the worktree and `.task-meta` (nothing is deleted), cuts fresh from current main and plans with the architect. The archived record carries `recut: true`, and the task's `metadata.recut_executed` names where everything went. With any other action, `resolve_issue` refuses `recut=True` with code `recut_requires_restart`. A `RESTART_RECUT_UNRECORDED` `infra_issue` L1 means the ruling did not persist. Its detail says which case applies: either the task is held `blocked`, or the ruling was dropped after the re-pend and the next dispatch may reuse the stale plan. In both cases, once the task store is healthy, resolve that L1 with `action='restart', recut=True`. Mechanics: `escalation/src/escalation/server.py::resolve_issue` and `orchestrator/src/orchestrator/recut_ruling.py`.
+- **`replan=True` (restart only, task 7708)**: the next dispatch archives, never deletes, a plan confirmed before the ruling into the task's `superseded-plans/` and plans fresh with the architect, which sees the old plan as reference only. The branch and worktree are kept, so committed work can be pre-satisfied. Use it when a ruling changes the task's approach but committed branch work may still be reusable; prefer `recut=True` when the branch itself is in question. The archived record carries `replan: true`. With any other action, `resolve_issue` refuses `replan=True` with code `replan_requires_restart`. Mechanics: `orchestrator/src/orchestrator/superseded_plan.py`.
 
 **Where the `resolution` text actually goes.** It reaches the working agent **only** in the L0
 steward-resolved path, where a workflow is still live and waiting (`_wait_for_resolution` →
@@ -2955,7 +2974,7 @@ steward-resolved path, where a workflow is still live and waiting (`_wait_for_re
   flip accepts any task-attached `level >= 1`. The resolution text is recorded for audit only and
   does not reach the agent (no live workflow); write durable guidance into fused-memory / task
   metadata instead. To re-run use `action='restart'` (→ `pending`, reusing branch and plan; add
-`recut=True` to re-plan fresh on current main); to park for
+`replan=True` to plan fresh keeping the branch, or `recut=True` to re-plan fresh on current main); to park for
   later use `action='park'` (→ `blocked`, held under an open L2); to abandon permanently use `action='abandon'`
   (→ `cancelled`); to close the record without touching the task use `action='close_only'`.
 

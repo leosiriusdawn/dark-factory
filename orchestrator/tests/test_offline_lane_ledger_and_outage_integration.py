@@ -14,6 +14,7 @@ This module adds tests only: no production module changes with it.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import signal
 from datetime import UTC, datetime, timedelta
@@ -755,7 +756,8 @@ async def test_scenario_36_a_level_2_holding_another_member_is_amended_not_resol
 ):
     lane = await in_outage(tmp_path, monkeypatch)
     [l1] = lane.pending(OUTAGE_CATEGORY)
-    other = file_unlanded_red(
+    other = await asyncio.to_thread(
+        file_unlanded_red,
         lane.queue, UnlandedRed(PROBED_COMMAND.name, '9001', 'pending', (A,), lane.clock(), ()),
     )
     l2 = await promote_to_level_2(lane.queue, PROBED_SENTINEL, l1.id)

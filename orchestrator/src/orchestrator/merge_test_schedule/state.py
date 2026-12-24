@@ -30,6 +30,7 @@ from orchestrator.flake_ledger import (
     read_occurrences,
 )
 from orchestrator.merge_test_schedule.git_reads import ScheduleGit
+from orchestrator.merge_test_schedule.leaks import DetectedBy, LeakClass, LeakRow
 from orchestrator.merge_test_schedule.ledger_ids import LedgerIdIndex
 from orchestrator.merge_test_schedule.model import (
     FileClass,
@@ -63,7 +64,24 @@ logger = logging.getLogger(__name__)
 
 _HELPER_KINDS = frozenset({FileKind.CONFTEST, FileKind.TEST_DATA})
 
-_SCHEMA = """
+_LEAK_TABLE = """(
+    episode_id TEXT NOT NULL,
+    file TEXT NOT NULL,
+    leak_class TEXT NOT NULL,
+    cause_sha TEXT,
+    cause_task_id TEXT,
+    detected_by TEXT,
+    move_seq INTEGER,
+    members_exposed INTEGER,
+    first_red_sha TEXT,
+    last_green_sha TEXT,
+    opened_at TEXT,
+    classified_at TEXT,
+    closed_at TEXT,
+    PRIMARY KEY (episode_id, file)
+)"""
+
+_SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS file_coverage (
     path TEXT PRIMARY KEY,
     covered_commit TEXT NOT NULL,
@@ -103,16 +121,7 @@ CREATE TABLE IF NOT EXISTS would_leak (
     task_ids TEXT,
     PRIMARY KEY (run_key, file)
 );
-CREATE TABLE IF NOT EXISTS leak (
-    episode_id TEXT PRIMARY KEY,
-    file TEXT,
-    leak_class TEXT,
-    cause_sha TEXT,
-    cause_task_id TEXT,
-    detected_by TEXT,
-    move_seq INTEGER,
-    members_exposed INTEGER
-);
+CREATE TABLE IF NOT EXISTS leak {_LEAK_TABLE};
 CREATE TABLE IF NOT EXISTS mode_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     tripped_at TEXT,
@@ -126,6 +135,13 @@ CREATE TABLE IF NOT EXISTS guard_flag (
 """
 
 _WOULD_LEAK_ADDED_COLUMNS = (('observed_at', 'TEXT'), ('request_ids', 'TEXT'), ('task_ids', 'TEXT'))
+
+_LEAK_COLUMNS = (
+    'episode_id', 'file', 'leak_class', 'cause_sha', 'cause_task_id', 'detected_by', 'move_seq', 'members_exposed',
+    'first_red_sha', 'last_green_sha', 'opened_at', 'classified_at', 'closed_at',
+)
+_LEAK_KEY = ('episode_id', 'file')
+_LEAK_COLUMNS_BEFORE_THE_KEY_CHANGE = _LEAK_COLUMNS[:8]
 
 _INSERT_MOVE = (
     'INSERT OR IGNORE INTO main_move '
@@ -213,11 +229,42 @@ def _columns(conn: sqlite3.Connection, table: str) -> frozenset[str]:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Additive only: give a store made by an earlier schema the columns it lacks, keeping its rows."""
+    """Give a store made by an earlier schema what it lacks, keeping its rows."""
     present = _columns(conn, 'would_leak')
     for name, kind in _WOULD_LEAK_ADDED_COLUMNS:
         if name not in present:
             conn.execute(f'ALTER TABLE would_leak ADD COLUMN {name} {kind}')
+    _migrate_leak(conn)
+
+
+def _leak_key(conn: sqlite3.Connection) -> tuple[str, ...]:
+    """The leak table's primary-key columns in key order."""
+    keyed = sorted((row[5], row[1]) for row in conn.execute('PRAGMA table_info(leak)') if row[5])
+    return tuple(name for _, name in keyed)
+
+
+def _migrate_leak(conn: sqlite3.Connection) -> None:
+    """Rebuild a leak table keyed by episode_id alone to the (episode_id, file) key, in one write transaction.
+
+    A row the new key or its NOT NULL columns cannot hold is dropped with a WARNING.
+    """
+    if _leak_key(conn) == _LEAK_KEY:
+        return
+    carried = ', '.join(_LEAK_COLUMNS_BEFORE_THE_KEY_CHANGE)
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        if _leak_key(conn) != _LEAK_KEY:
+            conn.execute(f'CREATE TABLE leak_rebuilt {_LEAK_TABLE}')
+            kept = conn.execute(f'INSERT OR IGNORE INTO leak_rebuilt ({carried}) SELECT {carried} FROM leak').rowcount
+            held = conn.execute('SELECT COUNT(*) FROM leak').fetchone()[0]
+            conn.execute('DROP TABLE leak')
+            conn.execute('ALTER TABLE leak_rebuilt RENAME TO leak')
+            if kept != held:
+                logger.warning('merge test schedule: the leak key change dropped %d of %d rows', held - kept, held)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
 
 
 def _unavailable(reason: ScheduleUnavailableReason, detail: str) -> ScheduleUnavailable:
@@ -279,13 +326,49 @@ def _read_row(store: ScheduleStore, sql: str, args: tuple[str, ...] = ()) -> tup
 
 @dataclass(frozen=True)
 class _History:
-    """The tree's tip, its root's first-parent listing (index 0 is the root) and what the tree changes."""
+    """The tree's tip, the first-parent listing moves are placed on (index 0 is main_base) and what the tree changes.
+
+    ``tree_diff`` runs from the root, a superset of what the tree changes above main_base.
+    """
 
     tip: str
-    root: str
+    main_base: str
+    """The tree's newest commit main already holds: its last landed built-on member, else its root (PRD §6.3)."""
+    landed_members: int
+    """How many of the tree's members main already holds: those up to and including main_base's."""
     listing: tuple[str, ...]
     entries: Mapping[str, str]
     tree_diff: frozenset[str]
+
+
+@dataclass(frozen=True)
+class _MainBase:
+    commit: str
+    landed_members: int
+
+
+def _main_base(git: ScheduleGit, tree: TestedTree, root: str, history_cap: int) -> _MainBase | ScheduleUnavailable:
+    """The tree's newest built-on member whose merge commit is on main's first-parent line, else *root*.
+
+    A stacked tree keeps the root of the bottom of its stack, so the entries it was built on that have landed
+    since sit above that root. A tree with no built-on member reads no git; one whose main git cannot list is
+    unavailable rather than counted on the root, which would leave those landed entries' moves out.
+    """
+    if all(member.own for member in tree.members):
+        return _MainBase(commit=root, landed_members=0)
+    head = git.main_head()
+    main_line = None if head is None else git.first_parent(head, history_cap)
+    if main_line is None:
+        return _unavailable(
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not list main to find which built-on members of {tree.verified_commit} have landed',
+        )
+    on_main = frozenset(main_line)
+    landed = max(
+        (position + 1 for position, member in enumerate(tree.members) if not member.own and member.merge_commit in on_main),
+        default=0,
+    )
+    return _MainBase(commit=tree.members[landed - 1].merge_commit if landed else root, landed_members=landed)
 
 
 def _read_history(git: ScheduleGit, tree: TestedTree, history_cap: int) -> _History | ScheduleUnavailable:
@@ -298,14 +381,21 @@ def _read_history(git: ScheduleGit, tree: TestedTree, history_cap: int) -> _Hist
             ScheduleUnavailableReason.TIP_UNRESOLVED,
             f'verified commit {tree.verified_commit} or root {tree.root_commit} does not resolve',
         )
-    listing = git.first_parent(root, history_cap)
+    base = _main_base(git, tree, root, history_cap)
+    if isinstance(base, ScheduleUnavailable):
+        return base
+    listing = git.first_parent(base.commit, history_cap)
     entries = git.tree_entries(tip)
     tree_diff = git.changed_paths(root, tip)
     if listing is None or entries is None or tree_diff is None:
         return _unavailable(
-            ScheduleUnavailableReason.TIP_UNRESOLVED, f'git could not list the history of {root} or the tree of {tip}',
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not list the history of {base.commit} or the tree of {tip}',
         )
-    return _History(tip=tip, root=root, listing=listing, entries=entries, tree_diff=tree_diff)
+    return _History(
+        tip=tip, main_base=base.commit, landed_members=base.landed_members, listing=listing, entries=entries,
+        tree_diff=tree_diff,
+    )
 
 
 def _read_store(
@@ -373,11 +463,11 @@ class _MainLine:
     placed: tuple[tuple[int, _MoveRow], ...]
     newest_recorded: int
 
-    def position(self, git: ScheduleGit, root: str, commit: str) -> int | None:
-        """Where a commit's coverage sits: its merge-base with the root, on the listing."""
+    def position(self, git: ScheduleGit, newest: str, commit: str) -> int | None:
+        """Where a commit's coverage sits: its merge-base with *newest*, the listing's index 0, on the listing."""
         if commit in self.index_of:
             return self.index_of[commit]
-        base = git.merge_base(commit, root)
+        base = git.merge_base(commit, newest)
         return None if base is None else self.index_of.get(base)
 
     def rows_above(self, position: int) -> tuple[_MoveRow, ...]:
@@ -399,7 +489,7 @@ def _top_segment_diff(git: ScheduleGit, line: _MainLine, history: _History) -> f
     """What the advances above the newest recorded move changed; empty when no recorded move is listed."""
     if line.newest_recorded in (0, len(history.listing)):
         return frozenset()
-    return git.changed_paths(history.listing[line.newest_recorded], history.root)
+    return git.changed_paths(history.listing[line.newest_recorded], history.main_base)
 
 
 @dataclass(frozen=True)
@@ -420,7 +510,7 @@ def _covered_at(
     changed_since = git.changed_paths(commit, history.tip)
     if changed_since is None:
         logger.warning('merge test schedule: files covered at %s count as changed; git could not diff it', commit)
-    position = line.position(git, history.root, commit)
+    position = line.position(git, history.main_base, commit)
     if position is None:
         return _CoveredAt(uncovered_members=None, uncovered_moves=None, changed_since=changed_since)
     rows = line.rows_above(position)
@@ -517,9 +607,10 @@ def _read_snapshot_sync(
     top_diff = _top_segment_diff(git, line, history)
     if top_diff is None:
         return _unavailable(
-            ScheduleUnavailableReason.TIP_UNRESOLVED, f'git could not diff the advances above the newest move to {history.root}',
+            ScheduleUnavailableReason.TIP_UNRESOLVED,
+            f'git could not diff the advances above the newest move to {history.main_base}',
         )
-    new_members = len(tree.members)
+    new_members = len(tree.members) - history.landed_members
     covered = {
         commit: _covered_at(git, commit, history, line, new_members, in_flight_below)
         for commit in sorted({view.coverage[path] for path in enumeration if path in view.coverage})
@@ -1027,30 +1118,180 @@ async def read_model_fits(store: ScheduleStore, fit_ids: Iterable[int]) -> Mappi
     return await asyncio.to_thread(_read_model_fits_sync, store, frozenset(fit_ids))
 
 
-@dataclass(frozen=True)
-class LeakRow:
-    """One row of the leak table (§6.3); leaf B4 is its producer."""
+def _leak_time(text: str | None) -> datetime | None:
+    return None if text is None else datetime.fromisoformat(text)
 
-    episode_id: str
-    file: str | None
-    leak_class: str | None
-    cause_sha: str | None
-    cause_task_id: str | None
-    detected_by: str | None
-    move_seq: int | None
-    members_exposed: int | None
+
+def _leak_from(row: Sequence[Any]) -> LeakRow:
+    (
+        episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, members_exposed,
+        first_red_sha, last_green_sha, opened_at, classified_at, closed_at,
+    ) = row
+    return LeakRow(
+        episode_id=episode_id, file=file, leak_class=LeakClass(leak_class), cause_sha=cause_sha,
+        cause_task_id=cause_task_id, detected_by=None if detected_by is None else DetectedBy(detected_by),
+        move_seq=move_seq, members_exposed=members_exposed, first_red_sha=first_red_sha, last_green_sha=last_green_sha, opened_at=_leak_time(opened_at),
+        classified_at=_leak_time(classified_at), closed_at=_leak_time(closed_at),
+    )
+
+
+def _leak_rows(conn: sqlite3.Connection, where: str = '', args: tuple[Any, ...] = ()) -> list[LeakRow]:
+    """Leak rows in write order; a column a store made before the key change lacks reads as None."""
+    present = _columns(conn, 'leak')
+    selected = ', '.join(name if name in present else 'NULL' for name in _LEAK_COLUMNS)
+    return [_leak_from(row) for row in conn.execute(f'SELECT {selected} FROM leak {where} ORDER BY rowid', args)]
+
+
+def _iso(moment: datetime | None) -> str | None:
+    return None if moment is None else moment.isoformat()
+
+
+def _open_leak_sync(store: ScheduleStore, row: LeakRow) -> bool:
+    with _writing(store) as conn:
+        cursor = conn.execute(
+            f'INSERT OR IGNORE INTO leak ({", ".join(_LEAK_COLUMNS)}) VALUES ({", ".join("?" * len(_LEAK_COLUMNS))})',
+            (
+                row.episode_id, row.file, row.leak_class.value, row.cause_sha, row.cause_task_id,
+                None if row.detected_by is None else row.detected_by.value, row.move_seq, row.members_exposed,
+                row.first_red_sha, row.last_green_sha, _iso(row.opened_at), _iso(row.classified_at),
+                _iso(row.closed_at),
+            ),
+        )
+    return cursor.rowcount == 1
+
+
+async def open_leak(store: ScheduleStore, row: LeakRow) -> bool:
+    """Write *row*; False, writing nothing, when its episode and file already have a row."""
+    return await asyncio.to_thread(_open_leak_sync, store, row)
+
+
+_OPEN_LEAK = 'WHERE episode_id = ? AND file = ? AND closed_at IS NULL'
+_EPISODE_OPEN = 'WHERE episode_id = ? AND closed_at IS NULL'
+
+
+def _classify_leak_sync(
+    store: ScheduleStore,
+    episode_id: str,
+    file: str,
+    leak_class: LeakClass,
+    cause_sha: str | None,
+    cause_task_id: str | None,
+    move_seq: int | None,
+    last_green_sha: str | None,
+    classified_at: datetime,
+) -> LeakRow | None:
+    with _writing(store) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        cursor = conn.execute(
+            'UPDATE leak SET leak_class = ?, cause_sha = ?, cause_task_id = ?, move_seq = ?, last_green_sha = ?, '
+            f'classified_at = ? {_OPEN_LEAK} AND leak_class = ?',
+            (
+                leak_class.value, cause_sha, cause_task_id, move_seq, last_green_sha, classified_at.isoformat(),
+                episode_id, file, LeakClass.PENDING.value,
+            ),
+        )
+        if cursor.rowcount != 1:
+            return None
+        (classified,) = _leak_rows(conn, _OPEN_LEAK, (episode_id, file))
+    return classified
+
+
+async def classify_leak(
+    store: ScheduleStore,
+    episode_id: str,
+    file: str,
+    *,
+    leak_class: LeakClass,
+    cause_sha: str | None,
+    cause_task_id: str | None,
+    move_seq: int | None,
+    last_green_sha: str | None,
+    classified_at: datetime,
+) -> LeakRow | None:
+    """Class an open PENDING row with its search's findings, returning it classed; None, writing nothing, for any
+    other row."""
+    require_aware('classify_leak classified_at', classified_at)
+    return await asyncio.to_thread(
+        _classify_leak_sync, store, episode_id, file, leak_class, cause_sha, cause_task_id, move_seq,
+        last_green_sha, classified_at,
+    )
+
+
+def _members_exposed(conn: sqlite3.Connection, move_seq: int | None, moved_sha: str | None) -> int | None:
+    """The lane's members landed after the cause's move up to and including the clearing move's."""
+    clear = None if moved_sha is None else conn.execute(
+        'SELECT seq FROM main_move WHERE tip_commit = ?', (moved_sha,),
+    ).fetchone()
+    if move_seq is None or clear is None:
+        return None
+    return conn.execute(
+        'SELECT COALESCE(SUM(members), 0) FROM main_move WHERE run_key IS NOT NULL AND seq > ? AND seq <= ?',
+        (move_seq, clear[0]),
+    ).fetchone()[0]
+
+
+def _close_leak_sync(
+    store: ScheduleStore, episode_id: str, file: str, moved_sha: str | None, closed_at: datetime,
+) -> LeakRow | None:
+    with _writing(store) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        found = _leak_rows(conn, _OPEN_LEAK, (episode_id, file))
+        if not found:
+            return None
+        exposed = _members_exposed(conn, found[0].move_seq, moved_sha)
+        conn.execute(
+            f'UPDATE leak SET members_exposed = ?, closed_at = ? {_OPEN_LEAK}',
+            (exposed, closed_at.isoformat(), episode_id, file),
+        )
+    return dataclasses.replace(found[0], members_exposed=exposed, closed_at=closed_at)
+
+
+async def close_leak(
+    store: ScheduleStore, episode_id: str, file: str, *, moved_sha: str | None, closed_at: datetime,
+) -> LeakRow | None:
+    """Close the open row at main's clearing move *moved_sha*, returning it closed; None when no row is open.
+
+    members_exposed is None when the cause's move or the clearing move is not a recorded move.
+    """
+    require_aware('close_leak closed_at', closed_at)
+    return await asyncio.to_thread(_close_leak_sync, store, episode_id, file, moved_sha, closed_at)
+
+
+def _rekey_leak_episode_sync(store: ScheduleStore, absorbed: str, kept: str) -> tuple[LeakRow, ...]:
+    with _writing(store) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        held = {row.file for row in _leak_rows(conn, _EPISODE_OPEN, (absorbed,))}
+        conn.execute(f'UPDATE OR IGNORE leak SET episode_id = ? {_EPISODE_OPEN}', (kept, absorbed))
+        moved = held - {row.file for row in _leak_rows(conn, _EPISODE_OPEN, (absorbed,))}
+        return tuple(row for row in _leak_rows(conn, _EPISODE_OPEN, (kept,)) if row.file in moved)
+
+
+async def rekey_leak_episode(store: ScheduleStore, absorbed: str, kept: str) -> tuple[LeakRow, ...]:
+    """Move *absorbed*'s open rows into *kept*, as the book joined the episodes; returns the rows moved.
+
+    A row whose file *kept* already holds stays where it is.
+    """
+    return await asyncio.to_thread(_rekey_leak_episode_sync, store, absorbed, kept)
+
+
+def _move_seqs_sync(store: ScheduleStore, commits: tuple[str, ...]) -> dict[str, int]:
+    with _reading(store) as conn:
+        if conn is None:
+            return {}
+        return dict(conn.execute(f'SELECT tip_commit, seq FROM main_move WHERE tip_commit {_AMONG}', _among(commits)))
+
+
+async def move_seqs(store: ScheduleStore, commits: Iterable[str]) -> dict[str, int]:
+    """The seq of each of *commits* that is a recorded move's tip; a missing store reads as none."""
+    return await asyncio.to_thread(_move_seqs_sync, store, tuple(commits))
 
 
 def _read_leaks_sync(store: ScheduleStore) -> tuple[LeakRow, ...] | ScheduleUnavailable:
     try:
         with _reading(store) as conn:
-            rows = [] if conn is None else conn.execute(
-                'SELECT episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
-                'members_exposed FROM leak ORDER BY rowid'
-            ).fetchall()
-    except sqlite3.Error as exc:
-        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: leak: {exc}')
-    return tuple(LeakRow(*row) for row in rows)
+            return () if conn is None else tuple(_leak_rows(conn))
+    except (sqlite3.Error, ValueError) as exc:
+        return _unavailable(ScheduleUnavailableReason.STATE_UNREADABLE, f'{store.path}: leak: {exc!r}')
 
 
 async def read_leaks(store: ScheduleStore) -> tuple[LeakRow, ...] | ScheduleUnavailable:

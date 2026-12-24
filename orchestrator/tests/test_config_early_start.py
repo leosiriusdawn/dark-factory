@@ -1,6 +1,6 @@
 """The ``early_start`` config group (``plans/start-on-queued-work-prd.md`` section 7, "Configuration").
 
-Six hot-reloadable leaves whose defaults live in the config model only, not
+Seven hot-reloadable leaves whose defaults live in the config model only, not
 in ``defaults.yaml``.  Every test runs on the code defaults, so the operational
 yaml cannot leak into what is asserted.
 """
@@ -30,6 +30,7 @@ LEAVES = {
     'requeue_streak_alert',
     'settle_poll_secs',
     'refusal_streak_pause',
+    'main_conflict_retry_secs',
 }
 
 
@@ -42,6 +43,7 @@ def test_the_code_default():
         requeue_streak_alert=3,
         settle_poll_secs=300,
         refusal_streak_pause=5,
+        main_conflict_retry_secs=86400,
     )
 
 
@@ -94,6 +96,19 @@ def test_the_refusal_streak_pause_reloads():
     assert live.early_start.refusal_streak_pause == 2
 
 
+def test_the_main_conflict_window_reloads():
+    live = OrchestratorConfig()
+    fresh = OrchestratorConfig(early_start=EarlyStartConfig(main_conflict_retry_secs=3600))
+
+    assert diff_config(live, fresh).restart_required == {}
+    report = apply_reload(live, fresh)
+
+    assert report['applied'] == {
+        'early_start.main_conflict_retry_secs': {'old': 86400, 'new': 3600},
+    }
+    assert live.early_start.main_conflict_retry_secs == 3600
+
+
 @pytest.mark.parametrize(
     'leaf',
     [
@@ -102,6 +117,7 @@ def test_the_refusal_streak_pause_reloads():
         'requeue_streak_alert',
         'settle_poll_secs',
         'refusal_streak_pause',
+        'main_conflict_retry_secs',
     ],
 )
 def test_a_zero_is_refused(leaf):

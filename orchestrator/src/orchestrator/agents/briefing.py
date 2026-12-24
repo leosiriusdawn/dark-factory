@@ -72,6 +72,7 @@ from orchestrator.implementer_brief_variant import ImplementerBriefVariant, is_o
 from orchestrator.plan_descope import DESCOPE_DISPOSITIONS, DoneStepIntegrityVerdict
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.scope_drift import ScopeDriftReport
+from orchestrator.superseded_plan import SupersededPlan, render_superseded_plan_section
 
 logger = logging.getLogger(__name__)
 
@@ -542,8 +543,8 @@ def _format_followup_items(raw: object) -> str:
     return _FOLLOWUP_ITEMS_BLOCK.render(raw, parse_item, _numbered_followup_items)
 
 
-def _caller_agent_id(task_id: str | None, role: str) -> str:
-    """The agent-id a dispatch is known by, in its prompt and in the journal.
+def caller_agent_id(task_id: str | None, role: str) -> str:
+    """The agent-id a dispatch is known by: in its prompt, in the journal, to the escalation server.
 
     One home for the format (INV-5): :meth:`BriefingAssembler._agent_identity`
     renders the prompt's ``## Agent Identity`` block from this, and every
@@ -556,7 +557,7 @@ def _caller_agent_id(task_id: str | None, role: str) -> str:
 
 def _caller(scope: BriefingScope, role: str) -> Caller:
     """Who a dispatch about *scope* by *role* asks the task store as."""
-    return Caller(_caller_agent_id(scope.task_id, role), scope.task_id)
+    return Caller(caller_agent_id(scope.task_id, role), scope.task_id)
 
 
 def _plan_scope(
@@ -714,7 +715,7 @@ class BriefingAssembler:
         )
 
     def _agent_identity(self, task_id: str | None, role: str) -> str:
-        agent_id = _caller_agent_id(task_id, role)
+        agent_id = caller_agent_id(task_id, role)
         return (
             f'## Agent Identity\n\n'
             f'- **agent_id:** `{agent_id}`\n'
@@ -747,6 +748,7 @@ class BriefingAssembler:
         committed_work: list[dict] | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        superseded_plan: SupersededPlan | None = None,
     ) -> str:
         """Build prompt for the architect agent.
 
@@ -773,6 +775,7 @@ class BriefingAssembler:
                 the common path.
             rulings: rendered by ``orchestrator/escalation_rulings.py`` for the PLAN audience.
             retired_reviews: the lock-scoped view, ``orchestrator/workflow.py::TaskWorkflow._retired_reviews_since``.
+            superseded_plan: the plan a replan ruling retired, rendered by ``orchestrator/superseded_plan.py`` as reference only.
         """
         preamble = await self._task_preamble(
             task, 'architect', context, include_files=False,
@@ -787,7 +790,7 @@ class BriefingAssembler:
         return f"""\
 {preamble}
 
-{prior_proposal_section}{committed_section}
+{render_superseded_plan_section(superseded_plan)}{prior_proposal_section}{committed_section}
 {_retired_review_section(retired_reviews)}{render_rulings_section(rulings, RulingAudience.PLAN)}# Action
 
 Build the plan using the plan-tools MCP tools, as your role instructions direct, and follow their rules.

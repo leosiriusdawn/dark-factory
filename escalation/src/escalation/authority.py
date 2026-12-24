@@ -77,7 +77,8 @@ Whether a class may act on a
 given queue is a per-queue :class:`ClassSwitch` held outside this module.
 Two more identified callers read it: ``EXECUTOR_IDENTITY`` (levels {0,1,2},
 every act gated by :func:`executor_refusal`) and ``COORDINATOR_IDENTITY``
-(full levels, denied only by :func:`coordinator_denied`).
+(full levels, denied only by :func:`coordinator_denied`: a fresh executor claim
+on a class live on that queue).
 
 Task 12940 adds ``RESIDUE_CLOSE_FORBIDDEN`` and :func:`residue_close_blockers`: the
 auto-watcher and executor may not archive a pending record carrying ``cancel_children``,
@@ -125,7 +126,7 @@ logger = logging.getLogger(__name__)
 EXECUTOR_IDENTITY = 'orchestrator-escalation-executor'
 
 # The human sitting: full levels, denied only on a record carrying a fresh
-# executor claim (coordinator_denied below).
+# executor claim on a class live on that queue (coordinator_denied below).
 COORDINATOR_IDENTITY = 'interactive:coordinator'
 
 # Identity -> the set of escalation levels that identity may resolve/park.
@@ -232,7 +233,10 @@ AUTHORITY_BEARING: frozenset[tuple[str, str | None]] = frozenset(
     {('resolve_issue', str(action)) for action in RESOLVE_ACTIONS}
     | {
         (tool, None)
-        for tool in ('promote_to_l2', 'stamp_triage', 'amend_escalation', 'claim_policy_class', 'declare_pin')
+        for tool in (
+            'promote_to_l2', 'stamp_triage', 'amend_escalation', 'claim_policy_class',
+            'release_policy_class', 'declare_pin',
+        )
     }
 )
 
@@ -986,6 +990,11 @@ def _claim_is_fresh(record: Escalation, now: datetime) -> bool:
     return timedelta(0) <= age < CLAIM_TTL
 
 
+def _switch_of(row: PolicyRow, state: Mapping[str, ClassSwitch]) -> ClassSwitch:
+    """*row*'s switch on a queue whose class states are *state*; a class absent from it is at its initial state."""
+    return state.get(row.policy_class, row.initial_state)
+
+
 def _denied(record: Escalation) -> PolicyRefusal | None:
     if record.category in L2_AUTO_CLOSE_DENY_CATEGORIES:
         return PolicyRefusal(
@@ -1057,7 +1066,7 @@ def executor_refusal(
             f'{row.policy_class!r} does not allow {action!r}; '
             f'it allows {sorted(map(str, row.actions))}',
         )
-    switch = state.get(row.policy_class, row.initial_state)
+    switch = _switch_of(row, state)
     if switch != ClassSwitch.LIVE:
         return PolicyRefusal(
             RefusalCode.CLASS_NOT_LIVE, f'{row.policy_class!r} is {switch}, not live',
@@ -1109,7 +1118,7 @@ def claim_refusal(
     row = _row_or_refusal(record, policy_class, queue_kind)
     if isinstance(row, PolicyRefusal):
         return row
-    if state.get(row.policy_class, row.initial_state) == ClassSwitch.OFF:
+    if _switch_of(row, state) == ClassSwitch.OFF:
         return PolicyRefusal(RefusalCode.CLASS_OFF, f'{row.policy_class!r} is off on this queue')
     if _claim_is_fresh(record, now):
         return PolicyRefusal(
@@ -1124,9 +1133,32 @@ def claim_refusal(
     return None
 
 
-def coordinator_denied(record: Escalation, now: datetime) -> bool:
-    """True iff *record* carries a fresh executor claim the coordinator must not race."""
-    return _claim_is_fresh(record, now)
+def coordinator_denied(record: Escalation, state: Mapping[str, ClassSwitch], *, now: datetime) -> bool:
+    """True iff *record* carries a fresh executor claim on a class *state* holds live.
+
+    A claim on a shadow or off class leaves the coordinator free: the executor
+    cannot close under it, and ``shadow_ruling.agreement_report`` scores the human
+    close (``plans/decision-stream-prd.md`` §5.1).
+    """
+    if not _claim_is_fresh(record, now) or record.policy_class is None:
+        return False
+    row = policy_row(record.policy_class)
+    return row is not None and _switch_of(row, state) == ClassSwitch.LIVE
+
+
+def release_refusal(record: Escalation, *, now: datetime) -> PolicyRefusal | None:
+    """Why the executor may not release the claim on *record*, or ``None``.
+
+    Only a fresh executor claim is releasable. An expired claim is already void
+    for both gates, so there is nothing to release.
+    """
+    if _claim_is_fresh(record, now):
+        return None
+    return PolicyRefusal(
+        RefusalCode.NO_FRESH_CLAIM,
+        f'no executor claim younger than {CLAIM_TTL} to release: '
+        f'claimed_by={record.claimed_by!r}, claimed_at={record.claimed_at!r}',
+    )
 
 
 # The only moves a class switch may make (PRD §5.1): off -> shadow -> live ->

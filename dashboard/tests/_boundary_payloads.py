@@ -473,14 +473,44 @@ def _burndown_family(client: TestClient, workdir: Path) -> dict[str, Any]:
     return bodies
 
 
+MERGE_VERIFY_ACTIVITY: tuple[tuple[timedelta, str, str, dict[str, Any]], ...] = (
+    (timedelta(hours=30), '2', 'merge_verify', {
+        'runner': 'local', 'passed': True, 'duration_ms': 900000, 'chain_items': 1,
+    }),
+    (timedelta(hours=4), '3', 'verdict_voided', {
+        'dead_link': 'd' * 40, 'reason': 'chain_dead', 'point': 'dispatch',
+        'item_commit': 'c' * 40, 'killer': {'site': 'cascade_remerge', 'task_id': '1'},
+    }),
+    (timedelta(hours=3), '2', 'merge_verify_cancelled', {
+        'cause': 'cascade', 'elapsed_ms': 120000, 'fraction': 0.2, 'host': 'verify-a',
+        'batch_size': 2,
+    }),
+    (timedelta(hours=2), '1', 'merge_verify', {
+        'runner': 'verify-a', 'passed': False, 'duration_ms': 600000,
+        'runner_reason': 'prefer_remote_free', 'base_relation': 'stacked',
+        'chain_items': 2, 'chain_task_ids': ['1', '3'],
+    }),
+)
+"""(age before T0, task id, event type, data) of each verify-activity row the merge history holds,
+oldest first: the producer appends rows in time order, and the list reads newest by id."""
+
+
 def _write_merge_history(root: Path) -> None:
     """*root*'s runs.db, holding :data:`MERGE_ATTEMPTS` as task ids 1, 2, ...
 
     Each done attempt also lands: a ``merge_finalized`` done event at the same
-    instant, under the sha ``sha-<task id>``.
+    instant, under the sha ``sha-<task id>``. The Recent verifies list reads
+    :data:`MERGE_VERIFY_ACTIVITY`: a deep α ``merge_verify`` 2h before T0
+    whose members are recorded, a pre-α one 30h before (outside 24h), one
+    ``merge_verify_cancelled`` at 3h and one ``verdict_voided`` at 4h.
     """
     attempts = list(enumerate(MERGE_ATTEMPTS, start=1))
     write_project_runs_db(root, [
+        *(
+            {'timestamp': (T0 - age).isoformat(), 'run_id': 'run-verify',
+             'task_id': task_id, 'event_type': event_type, 'phase': 'merge', 'data': data}
+            for age, task_id, event_type, data in MERGE_VERIFY_ACTIVITY
+        ),
         *(
             {'timestamp': (T0 - attempt.age).isoformat(), 'run_id': f'run-{task_id}',
              'task_id': str(task_id), 'event_type': 'merge_attempt', 'phase': 'merge',

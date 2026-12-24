@@ -148,7 +148,7 @@ async def test_the_denylist_refuses_the_watchers_stale_close_before_the_store_is
 
 
 @pytest.mark.parametrize('store', ['done'], indirect=True)
-async def test_the_executors_stale_close_closes_when_the_store_reads_the_task_done(served):
+async def test_the_executors_stale_close_closes_when_the_store_reads_the_task_done(served, store):
     base_url, queue = served
     record = _seed_l2(queue)
     _claim_for_the_executor(queue, record.id)
@@ -157,6 +157,8 @@ async def test_the_executors_stale_close_closes_when_the_store_reads_the_task_do
 
     assert 'error' not in result, result
     _assert_dismissed_close_only(queue, record.id)
+    # One read: the identity gate's re-check under the record's lock replays it (task 8477).
+    assert store.asked == [_SUBJECT]
 
 
 @pytest.mark.parametrize(

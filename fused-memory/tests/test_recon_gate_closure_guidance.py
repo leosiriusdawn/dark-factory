@@ -30,11 +30,12 @@ across 16 recorded instances.
 from __future__ import annotations
 
 from pathlib import Path
-from unittest.mock import AsyncMock
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import yaml
-from reconciliation.stage_builders import build_stage, set_stage_inputs
+from reconciliation.stage_builders import build_stage
 
 from fused_memory.config.schema import ReconciliationConfig
 from fused_memory.models.scope import ProjectId, ProjectRoot, ProjectScope
@@ -60,7 +61,7 @@ pytestmark = [pytest.mark.whole_tree_guard]
 _ORCHESTRATOR_CONFIG_FILENAME = 'dark-factory-orchestrator.yaml'
 
 
-def _make_task_knowledge_sync(recon_report_port: int = 8003) -> TaskKnowledgeSync:
+def _make_task_knowledge_sync(recon_report_port: int = 8003, **endpoint: Any) -> TaskKnowledgeSync:
     """Build a TaskKnowledgeSync, the one stage connecting the escalation server, with mocked deps.
 
     Replicates the ~12-line constructor from
@@ -81,6 +82,7 @@ def _make_task_knowledge_sync(recon_report_port: int = 8003) -> TaskKnowledgeSyn
         config=config,
         scope=ProjectScope(ProjectId('test_project'), ProjectRoot('/tmp/test')),
         recon_report_port=recon_report_port,
+        **endpoint,
     )
 
 
@@ -251,19 +253,15 @@ class TestReconStageEscalationServerIdentity:
 
     def test_stage_escalation_server_is_the_reconciliation_queue(self):
         """_build_mcp_config wires `escalation` to the recon escalation URL only."""
-        stage = _make_task_knowledge_sync()
         cfg = ReconciliationConfig()
-
-        # Exactly how harness._start_escalation_server builds it (harness.py:2034).
-        set_stage_inputs(
-            stage,
-            escalation_url=f'http://{cfg.escalation_host}:{cfg.escalation_port}/mcp',
-        )
+        # Exactly how harness._start_escalation_server builds the url.
+        escalation_url = f'http://{cfg.escalation_host}:{cfg.escalation_port}/mcp'
+        stage = _make_task_knowledge_sync(escalation_url=escalation_url, escalation_queue=MagicMock())
 
         servers = stage._build_mcp_config()['mcpServers']
 
         assert 'escalation' in servers, 'the stage must register its escalation server'
-        assert servers['escalation']['url'] == stage._escalation_url
+        assert servers['escalation']['url'] == escalation_url
         assert str(cfg.escalation_port) in servers['escalation']['url'], (
             'the stage escalation server must carry the RECONCILIATION port '
             f'({cfg.escalation_port}), not the orchestrator port.'

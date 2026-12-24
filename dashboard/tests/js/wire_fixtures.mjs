@@ -54,6 +54,23 @@ export function tasksSnapshotEntry(rows, census) {
   };
 }
 
+// The body /api/v2/dashboard/tasks?terminal=<project> answers
+// (api/tasks.py): the project's terminal window, a lower_bound Datum of `rows`
+// under `key`, plus served_at. `key` is the client's
+// DF_DATA_LOADER.ON_DEMAND_KEYS.terminal.key(project). No boundary payload
+// exists for this route; the envelope and rows come from wireDatum and
+// taskRow, which boundary_wire_fixtures.test.mjs already checks.
+export function terminalWindowBody(key, rows) {
+  return { [key]: wireDatum(rows, { state: 'lower_bound', reason: 'newest 200 terminal rows' }), served_at: WIRE_AS_OF };
+}
+
+// The body /api/v2/dashboard/task/<project>/T-<id> answers
+// (api/task_prose.py::_response_for): data/tasks.py::TaskProse.to_wire() under
+// `key`, the client's DF_DATA_LOADER.ON_DEMAND_KEYS.taskProse.key(uid).
+export function taskProseBody(key, { description, details }) {
+  return { [key]: { description, details } };
+}
+
 // The endpoint data.js polls for `key`, as the key its receipt is filed under,
 // and the spec that endpoint's row declares for `key`. `loader` is data.js's
 // `window.DF_DATA_LOADER`, whose endpoint table is the one source of both.
@@ -90,10 +107,11 @@ function sampleLabels(count, stepMinutes = 60) {
 //   - the `latest` and `forecast` Datums;
 //   - the parity verdict's fields. Only the aggregate block names the
 //     breaching `projects`; leave them out for a per-project block.
-export function burndownBlock(vocab, sampleCount, { alarm, cap, peak, breachCount, projects }) {
+// `series(memberIndex, sampleIndex)` gives each column's values (default: the constant memberIndex + 1).
+export function burndownBlock(vocab, sampleCount, { alarm, cap, peak, breachCount, projects }, { series = memberIndex => memberIndex + 1 } = {}) {
   const labels = sampleLabels(sampleCount);
   const columns = Object.fromEntries(
-    Object.values(vocab.SERIES_KEYS).map((key, i) => [key, labels.map(() => i + 1)]),
+    Object.values(vocab.SERIES_KEYS).map((key, i) => [key, labels.map((_, j) => series(i, j))]),
   );
   const counts = Object.fromEntries(Object.entries(columns).map(([key, values]) => [key, values.at(-1)]));
   return {
@@ -115,12 +133,14 @@ export function burndownBlock(vocab, sampleCount, { alarm, cap, peak, breachCoun
 // `sampleCount` labels are the union's newest ones: one span over its tail.
 // `held` is the follow-up held count, served only as latest.value.counts.held
 // (null: no holder minted); the aggregate block carries none.
-export function burndownProjectBlock(vocab, sampleCount, unionSampleCount, verdict, { held = null } = {}) {
-  const { labels, latest, ...block } = burndownBlock(vocab, sampleCount, verdict);
+// `series` passes through to burndownBlock; `completedPerDay` ({labels, values}) is served as completed_per_day only when given.
+export function burndownProjectBlock(vocab, sampleCount, unionSampleCount, verdict, { held = null, series, completedPerDay } = {}) {
+  const { labels, latest, ...block } = burndownBlock(vocab, sampleCount, verdict, series === undefined ? {} : { series });
   return {
     ...block,
     latest: { ...latest, value: { ...latest.value, counts: { ...latest.value.counts, held } } },
     label_spans: [[unionSampleCount - labels.length, unionSampleCount]],
+    ...(completedPerDay === undefined ? {} : { completed_per_day: completedPerDay }),
   };
 }
 
@@ -136,29 +156,42 @@ export function openEscalationItem({ id, taskId, level = 1, ageSecs = 3600, brea
 }
 
 // The ESCALATION_ANALYTICS payload, one per_project entry per
-// `{project, openItems, origin?, workflow?, samples?}`, carrying
-// `regimeMarkers` ({date, label, tasks}, as
+// `{project, openItems, origin?, workflow?, samples?, lifespan?, terminal?,
+// views?}`, carrying `regimeMarkers` ({date, label, tasks}, as
 // data/escalation_analytics.py::load_regime_markers serves them). Origin and
 // workflow blocks default to empty and lifespan samples to none, so those
-// panels render their empty states; no escalation is terminal.
-export function escalationAnalytics(projects, { regimeMarkers = [] } = {}) {
-  return {
-    generated_at: WIRE_AS_OF,
-    parse_failures: 0,
+// panels render their empty states; no escalation is terminal. `lifespan` is
+// merged over the lifespan block's defaults (e.g. percentiles_by_level, or the
+// render-when-present triage_segments). `views` (per project and top level)
+// are the corpus views, data/escalation_corpus.py::views_over, emitted only
+// when given.
+export function escalationAnalytics(projects, {
+  regimeMarkers = [], views, parseFailures = 0, generatedAt = WIRE_AS_OF,
+} = {}) {
+  const body = {
+    generated_at: generatedAt,
+    parse_failures: parseFailures,
     regime_markers: regimeMarkers,
-    per_project: projects.map(({ project, openItems = [], origin = {}, workflow = {}, samples = [] }) => ({
-      project,
-      origin,
-      lifespan: {
-        percentiles_by_level: {},
-        l1_to_l2_promotion: { count: 0, p50_secs: null, p90_secs: null },
-        samples,
-        open_items: openItems,
-      },
-      workflow,
-      terminal: 0,
-    })),
+    per_project: projects.map(({
+      project, openItems = [], origin = {}, workflow = {}, samples = [], lifespan = {}, terminal = 0, views: projectViews,
+    }) => {
+      const entry = {
+        project,
+        origin,
+        lifespan: {
+          percentiles_by_level: {},
+          l1_to_l2_promotion: { count: 0, p50_secs: null, p90_secs: null },
+          samples,
+          open_items: openItems,
+          ...lifespan,
+        },
+        workflow,
+        terminal,
+      };
+      return projectViews === undefined ? entry : { ...entry, views: projectViews };
+    }),
   };
+  return views === undefined ? body : { ...body, views };
 }
 
 // One ESCALATIONS row, as data/redux_api.py::shape_escalations serves it:
@@ -167,11 +200,24 @@ export function escalationAnalytics(projects, { regimeMarkers = [] } = {}) {
 // `project_root`. `deliveredCheckOwner` is emitted only when given, so leaving
 // it out is real absence (a record written before task 7514), not an
 // undefined-valued key; pass null for a record that has the key but no owner.
+// The other optional record fields (timestamp, agentRole, worktree,
+// workflowState, suggestedAction, resolution) are emitted only when given too.
 export function escalationRow({
   id, taskId, level = 2, status = 'pending', severity = 'critical', category = 'dependency_capability',
   summary, dedupeCount = 0, project, deliveredCheckOwner, task,
+  timestamp, agentRole, worktree, workflowState, suggestedAction, resolution,
 }) {
-  const row = {
+  const optional = {
+    timestamp,
+    agent_role: agentRole,
+    worktree,
+    workflow_state: workflowState,
+    suggested_action: suggestedAction,
+    resolution,
+    delivered_check_owner: deliveredCheckOwner,
+  };
+  const given = Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== undefined));
+  return {
     id,
     task_id: taskId,
     level,
@@ -182,17 +228,18 @@ export function escalationRow({
     dedupe_count: dedupeCount,
     project,
     task: task ?? wireDatum({ id: Number(taskId), title: `task ${taskId}`, status: 'blocked' }),
+    ...given,
   };
-  return deliveredCheckOwner === undefined ? row : { ...row, delivered_check_owner: deliveredCheckOwner };
 }
 
 const ESCALATION_LEVELS = [0, 1, 2];
 const ESCALATION_STATUSES = ['pending', 'resolved', 'dismissed'];
 
-// data/escalations.py::_bucket's counts over `rows`.
-function escalationSummary(rows) {
+// data/escalations.py::_bucket's counts over `rows`, beside the number of
+// unreadable queue files skipped.
+function escalationSummary(rows, skippedCount) {
   const tally = (keys, field) => Object.fromEntries(keys.map(key => [key, rows.filter(row => row[field] === key).length]));
-  return { by_level: tally(ESCALATION_LEVELS, 'level'), by_status: tally(ESCALATION_STATUSES, 'status'), skipped_count: 0 };
+  return { by_level: tally(ESCALATION_LEVELS, 'level'), by_status: tally(ESCALATION_STATUSES, 'status'), skipped_count: skippedCount };
 }
 
 // The corpus views over `rows` with nothing archived: every pending row is
@@ -203,25 +250,28 @@ function escalationViews(rows) {
 }
 
 // The ESCALATIONS payload, as data/redux_api.py::shape_escalations serves it:
-// one orchestrator subsection per `{project, rows}`, none with skipped files,
-// and every count and view computed from the rows. Those counts re-derive the
-// server's; boundary_wire_fixtures.test.mjs checks them against a served body
-// only for one pending row, so rows the server counts differently (archived,
+// one orchestrator subsection per `{project, rows, skipped?, views?}`, and
+// every count and view computed from the rows unless `views` overrides them.
+// `skipped` lists the queue's unreadable files ({path, error}), counted by
+// summary.skipped_count. Those counts re-derive the server's;
+// boundary_wire_fixtures.test.mjs checks them against a served body only for
+// one pending row, so rows the server counts differently (archived,
 // non-pending) are not covered.
-export function escalationsPayload(subsections) {
+export function escalationsPayload(subsections, { views } = {}) {
   const allRows = subsections.flatMap(({ rows }) => rows);
+  const allSkipped = subsections.reduce((n, { skipped = [] }) => n + skipped.length, 0);
   return {
-    subsections: subsections.map(({ project, rows }) => ({
+    subsections: subsections.map(({ project, rows, skipped = [], views: subsectionViews }) => ({
       id: project,
       label: project,
       kind: 'orchestrator',
       escalations: rows,
-      skipped: [],
-      summary: escalationSummary(rows),
-      views: escalationViews(rows),
+      skipped,
+      summary: escalationSummary(rows, skipped.length),
+      views: subsectionViews ?? escalationViews(rows),
     })),
-    summary: escalationSummary(allRows),
-    views: escalationViews(allRows),
+    summary: escalationSummary(allRows, allSkipped),
+    views: views ?? escalationViews(allRows),
   };
 }
 
@@ -273,7 +323,7 @@ export const OUTCOME_FAMILY_DEFAULT = 'terminal_success';
 export function mergeQueueBlock({
   bucketMinutes = null, buckets = 3, trailingMinutes = 1440, rates = null, meanPerDay = 1, outcomes = {},
   outcomeFamilies = {}, unread = false, noRunsDb = false, active = [], recent = [], metrics = {}, chains = null,
-  verifyingNow = undefined, trainEvents = [],
+  verifyingNow = undefined, trainEvents = [], verifies = null,
 } = {}) {
   const labels = sampleLabels(buckets, bucketMinutes ?? 60);
   const rateLabels = rates ? sampleLabels(rates.length, bucketMinutes ?? 60) : labels;
@@ -314,8 +364,57 @@ export function mergeQueueBlock({
     train_events: trainEvents,
     train_throughput: wireDatum({}),
     chains: unread ? unreadWireDatum(unreadReason) : wireDatum(chains ?? noDeepChains()),
+    verifies: unread ? unreadWireDatum(unreadReason) : wireDatum(verifies ?? recentVerifiesValue()),
     metrics,
     ...(verifyingNow === undefined ? {} : { verifying_now: verifyingNow }),
+  };
+}
+
+// ── verifies: the Recent verifies list ──
+// Each builder emits exactly the keys
+// dashboard/src/dashboard/data/merge_verifies.py::verifies_wire emits.
+
+// One served merge_verify row; `members_reading` a merge_verifies.py::MembersReading value.
+export function mergeVerifyRow({
+  taskId = '1', timestamp = WIRE_AS_OF, runner = 'verify-a', passed = true, durationMs = 600000,
+  runnerReason = 'prefer_remote_free', baseRelation = 'main', chainItems = 1, deep = false,
+  members = ['1'], membersReading = 'recorded', chainId = null,
+} = {}) {
+  return {
+    task_id: taskId, timestamp, runner, passed, duration_ms: durationMs,
+    runner_reason: runnerReason, base_relation: baseRelation, chain_items: chainItems, deep,
+    members, members_reading: membersReading, chain_id: chainId,
+  };
+}
+
+// One served merge_verify_cancelled row.
+export function verifyCancelRow({
+  taskId = '1', timestamp = WIRE_AS_OF, cause = 'cascade', elapsedMs = 120000, fraction = 0.2,
+  host = 'verify-a',
+} = {}) {
+  return { task_id: taskId, timestamp, cause, elapsed_ms: elapsedMs, fraction, host };
+}
+
+// One served verdict_voided row.
+export function verdictVoidRow({
+  taskId = '1', timestamp = WIRE_AS_OF, itemCommit = 'c'.repeat(40), killerSite = 'head_failed',
+  verifyElapsedMs = null, chainId = null,
+} = {}) {
+  return {
+    task_id: taskId, timestamp, item_commit: itemCommit, killer_site: killerSite,
+    verify_elapsed_ms: verifyElapsedMs, chain_id: chainId,
+  };
+}
+
+// The served verifies value; each total defaults to its row count.
+export function recentVerifiesValue({
+  rows = [], total = rows.length, cancelled = [], cancelledTotal = cancelled.length,
+  voided = [], voidedTotal = voided.length,
+} = {}) {
+  return {
+    rows, total,
+    cancelled: { rows: cancelled, total: cancelledTotal },
+    voided: { rows: voided, total: voidedTotal },
   };
 }
 
@@ -609,19 +708,60 @@ export function memoryEvalCard(evalId, metrics, runStamps = MEMORY_EVAL_RUN_STAM
   };
 }
 
+// One per-eval limits provenance block, as data/memory_evals.py::_read_limits
+// emits it: each of _LIMITS_PROVENANCE_KEYS read off the artifact (here the
+// committed e1-retrieval-health exemplar's values, stamped at the latest run
+// of MEMORY_EVAL_RUN_STAMPS), plus stale_for_latest_run.
+export function memoryEvalLimits(overrides = {}) {
+  return {
+    alpha: 0.002777777777777778,
+    false_alarm_budget: 1.0,
+    runs_per_quarter: 90,
+    min_samples: 10,
+    baseline_window: 3,
+    baseline_run_stamps: ['20260701T031500Z', '20260702T031500Z', '20260703T031500Z'],
+    grandfather_set_hash: 'f8c46981970a2cc2265806d08e9705ecceb66889e30476dcba0921a45a05dec5',
+    run_stamp: MEMORY_EVAL_RUN_STAMPS.at(-1),
+    generator: 'shared.memory_eval_limits',
+    stale_for_latest_run: false,
+    ...overrides,
+  };
+}
+
+// One artifact issue, as data/memory_evals.py::_issue records it: its kind,
+// the eval and path it locates, and its detail.
+export function memoryEvalIssue(overrides = {}) {
+  return {
+    kind: 'missing_limits',
+    eval_id: 'e1-retrieval-health',
+    path: '/memory-evals/e1-retrieval-health/limits-current.json',
+    detail: 'e1-retrieval-health has metrics runs but no limits artifact',
+    ...overrides,
+  };
+}
+
+// One unmatched_escalations entry, as
+// data/memory_evals.py::_unmatched_projection emits it: the escalation's
+// projection plus the reason no metric row links it.
+export function memoryEvalUnmatched(id, reason) {
+  return { ...memoryEvalEscalation(id), reason };
+}
+
 // The MEMORY_EVALS payload, as data/redux_api.py::shape_memory_evals serves it,
-// with no artifact issues. Each card carries the run-scoped storm_escape, as
+// with no artifact issues unless `issues` lists some (issue_count counts
+// them). Each card carries the run-scoped storm_escape, as
 // data/memory_evals.py::_build_payload hands every card the top-level block.
 export function memoryEvalsPayload({
   evals, storm_escape = null, unmatched_escalations = [], escalation_queue = 'reconciliation',
+  root_present = true, issues = [], generated_at = WIRE_AS_OF,
 }) {
   return {
-    generated_at: WIRE_AS_OF,
-    root_present: true,
+    generated_at,
+    root_present,
     storm_escape,
     evals: evals.map(card => ({ ...card, storm_escape })),
-    issues: [],
-    issue_count: 0,
+    issues,
+    issue_count: issues.length,
     unmatched_escalations,
     escalation_queue,
   };

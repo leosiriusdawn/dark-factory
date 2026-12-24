@@ -176,6 +176,24 @@ POOL_UNAVAILABLE_ERRORS: Final = (
     PoolFrozen,
 )
 
+# The cap patience, with park_on_frozen_pool=False, of the curator's call
+# (task_curator.py::TaskCurator._invoke_curator) and the pack judge's call
+# (pack_judge.py::judge_pack). The reasons to narrow the 14-day default are not
+# the cap:
+# - The curator's call runs on a per-project SERIAL ticket worker
+#   (task_interceptor.py::TaskInterceptor._curator_worker), and the pack judge's on
+#   the pack sweep's tick, which walks every known project serially
+#   (pack_sweep.py::PackSweep.tick). Holding either call for days would hold every
+#   later ticket or project behind it.
+# - A pool error is deferred, not dropped: the curator parks the ticket
+#   awaiting_curation and ticket_janitor requeues it under CurationRetryPolicy with
+#   no terminal bound; the pack sweep records nothing and re-judges on its next
+#   tick. That durable park is these callers' cap wait.
+# - park_on_frozen_pool=False: only an unconverted PoolFrozen lets
+#   pool_defer_reason tell an all-auth-failed pool (ACCOUNTS_AUTH_FAILED, which no
+#   reset clears) from a capped one.
+CURATION_CAP_WAIT_SANITY_SECS: Final = 120.0
+
 
 def pool_defer_reason(exc: AllAccountsCappedException | PoolFrozen) -> DeferReason:
     if (

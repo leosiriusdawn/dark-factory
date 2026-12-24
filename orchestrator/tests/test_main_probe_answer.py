@@ -45,3 +45,20 @@ def test_as_pair_keeps_the_bool_sha_contract(verdict: MainProbeVerdict, pair: tu
 )
 def test_only_a_dropped_probe_is_unanswered(verdict: MainProbeVerdict, answered: bool) -> None:
     assert verdict.answered is answered
+
+
+class TestFailingOnMain:
+    """Main's seen-failing ids ride only a PREEXISTING answer (task 15254)."""
+
+    def test_a_preexisting_verdict_keeps_the_ids(self) -> None:
+        verdict = MainProbeVerdict(MainProbeAnswer.PREEXISTING, 'abc', failing_on_main=frozenset({'t::x'}))
+
+        assert verdict.failing_on_main == frozenset({'t::x'})
+
+    def test_the_ids_default_to_none(self) -> None:
+        assert MainProbeVerdict(MainProbeAnswer.PREEXISTING, 'abc').failing_on_main == frozenset()
+
+    @pytest.mark.parametrize('answer', [MainProbeAnswer.NOT_MAIN, MainProbeAnswer.DROPPED])
+    def test_ids_on_any_other_answer_are_refused(self, answer: MainProbeAnswer) -> None:
+        with pytest.raises(ValueError, match=rf'only when it is preexisting.*{answer.value}.*t::x'):
+            MainProbeVerdict(answer, failing_on_main=frozenset({'t::x'}))

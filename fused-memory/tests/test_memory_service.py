@@ -37,12 +37,11 @@ from shared.project_layout import escalation_queue_dir
 
 from fused_memory.backends.falkor_server_settings import FalkorServerSettings
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware import dead_letter_escalator
-from fused_memory.middleware import mem0_update_storm_escalator as storm_mod
+from fused_memory.escalators import mem0_update_storm_escalator as storm_mod
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import render_add_memory_message
 from fused_memory.models.scope import Scope, resolve_project_id_for_root
-from fused_memory.services import memory_metadata_policy, memory_service
+from fused_memory.services import dead_letter_escalator, memory_metadata_policy, memory_service
 from fused_memory.services.memory_reads import StoreInventory
 from fused_memory.services.memory_service import MemoryService
 from fused_memory.services.plan_route import PlanRouteSnapshot, PlanRouteStateName

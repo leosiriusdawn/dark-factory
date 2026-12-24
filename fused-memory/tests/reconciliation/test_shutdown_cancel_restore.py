@@ -113,7 +113,7 @@ async def test_backlog_chunk_failure_escalates_even_when_a_cancel_lands_during_i
     cancel cannot suppress it, and the restore still lands."""
     await _push_events(harness, 1)
 
-    async def stage_1_raises(self, events, watermark, prior_reports, run_id, model=None):
+    async def stage_1_raises(self, events, watermark, prior_reports, run):
         if self.stage_id is StageId.memory_consolidator:
             raise RuntimeError('chunk exploded')
         now = datetime.now(UTC)

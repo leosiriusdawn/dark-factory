@@ -33,6 +33,10 @@ from shared.testing_elision import ends_in_elided
 from orchestrator.mcp.verdict_tools import _envelope
 from orchestrator.workflow import WorkflowOutcome
 
+# _resolve_and_resubmit reads the worktree HEAD before and after its rebase
+# (the task-10465 merger skip), which spawns git: medium, not small.
+pytestmark = pytest.mark.medium
+
 
 def _invoke_with_verdict(
     f, *, blocked: bool | None, reason: str = '', output: str = '', success: bool = True,

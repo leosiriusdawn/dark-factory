@@ -17,8 +17,10 @@ Asserts:
 
 from __future__ import annotations
 
+import json
 import logging
 import shlex
+import time
 from pathlib import Path
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -26,13 +28,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import yaml
 from escalation.queue import EscalationQueue
+from shared.fleet_coordination import Tier
+from shared.testing_fleet_lease import hold_sweep_lock
 
 from orchestrator.harness import Harness
-from orchestrator.service_restart import (
-    FLEET_DEPLOY_CLOCK_RELPATH,
-    FLEET_LEASE_RELPATH,
-    StaleServiceRestartCoordinator,
-)
+from orchestrator.service_restart import StaleServiceRestartCoordinator
 
 # Repo root + committed dark-factory orchestrator config, for the
 # stamp_clock_on_fire/orchestrator_restart_script drift guard below. Mirrors
@@ -41,6 +41,7 @@ from orchestrator.service_restart import (
 # scope, so the guard lives here instead).
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"
+
 
 # ---------------------------------------------------------------------------
 # Fixture
@@ -87,11 +88,6 @@ def harness(tmp_path: Path, mock_orch_config):
     # this (as merge_phase_grace_secs) — the fused-memory/dashboard builders
     # keep the 0.0 default (no hold, byte-identical behaviour).
     mock_orch_config.orchestrator_restart_merge_phase_grace_secs = 600.0
-    # In-flight fleet-redeploy lease max-age (task 4755). Mirrors the real
-    # Config default (2h). Only the orchestrator's own coordinator receives a
-    # lease_path at all — the fused-memory/dashboard builders pass neither, so
-    # their gate stays disabled and their behaviour byte-identical.
-    mock_orch_config.orchestrator_restart_lease_max_age_secs = 7200.0
 
     with patch('orchestrator.harness.McpLifecycle'), \
          patch('orchestrator.harness.Scheduler'), \
@@ -810,23 +806,6 @@ class TestBuildOrchestratorRestartCoordinator:
 
         assert coord._force_fire_after_secs == 4500.0
 
-    def test_state_path_under_data_orchestrator(self, harness: Harness):
-        """The rate-cap state file lives beside the merge-queue journal.
-
-        Restart-safety of the cap depends on a persisted last-fire timestamp;
-        it must be anchored under <project_root>/data/orchestrator/ (durable),
-        NOT inside a worktree or a scratch dir.
-        """
-        coord = harness._build_orchestrator_restart_coordinator()
-
-        expected = (
-            Path(harness.config.project_root)
-            / 'data'
-            / 'orchestrator'
-            / 'last_redeploy_orchestrator.json'
-        )
-        assert coord._state_path == expected
-
     def test_fused_memory_coordinator_has_no_rate_cap(self, harness: Harness):
         """fused-memory keeps the 0.0 default → its behaviour is unchanged."""
         coord = harness._build_service_restart_coordinator()
@@ -888,73 +867,95 @@ class TestBuildOrchestratorRestartCoordinator:
 
         assert coord._stamp_clock_on_fire is True
 
-    def test_state_path_value_preserved_via_fleet_deploy_clock_relpath(self, harness: Harness):
-        """The state_path VALUE survives the FLEET_DEPLOY_CLOCK_RELPATH refactor.
 
-        test_state_path_under_data_orchestrator (above) already pins the
-        literal path; this guards that the same value is produced once
-        harness.py builds it from the single-source-of-truth constant
-        (FLEET_DEPLOY_CLOCK_RELPATH) instead of an inline literal.
-        """
-        coord = harness._build_orchestrator_restart_coordinator()
-
-        expected = Path(harness.config.project_root) / FLEET_DEPLOY_CLOCK_RELPATH
-        assert coord._state_path == expected
-
-    # -- in-flight fleet-redeploy lease (task 4755) ------------------------
+    # -- the machine-global clock and the in-flight sweep gate (S24 C1/C2) --
     #
-    # The lease is the ONE gate on this coordinator that reads disk at gate
-    # time, which is why the wiring is pinned rather than left to the
-    # builder: _load_last_fire_wall runs once at construction, so without a
-    # lease_path nothing a sweep writes during this process's lifetime is
-    # observable at all, and the coordinator redeploys the fleet on top of
-    # its own in-flight sweep (measured 2026-08-24/25).
+    # Both are driven through the REAL builders on the force-fire path, with
+    # the coordinator's monotonic clock and executor swapped as the other
+    # builder tests here do. C1/C2 read their env overrides at call time.
 
-    def test_lease_path_value_preserved_via_fleet_lease_relpath(self, harness: Harness):
-        """lease_path is project_root / FLEET_LEASE_RELPATH, from the constant.
+    @pytest.mark.asyncio
+    async def test_orchestrator_clock_is_the_machine_global_fleet_deploy_clock(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ):
+        """Decision 5: a clock stamped at resolve(FLEET_DEPLOY_CLOCK), wherever
+        ORCH_FLEET_DEPLOY_CLOCK points, seeds the min-interval and holds a fire."""
+        clock = tmp_path / 'elsewhere' / 'fleet_deploy_clock.json'
+        clock.parent.mkdir()
+        clock.write_text(json.dumps({'ts': time.time(), 'iso': 'just now'}))
+        monkeypatch.setenv('ORCH_FLEET_DEPLOY_CLOCK', str(clock))
+        monkeypatch.setenv('ORCH_FLEET_LEASE', str(tmp_path / 'lease.json'))
+        harness.config.orchestrator_restart_on_merge_enabled = True
 
-        Same shape as the state_path pin above, and for the same reason: the
-        literal exists in four places that cannot import each other, so the
-        builder must derive this one from the shared constant rather than
-        spelling it again.
-        """
-        coord = harness._build_orchestrator_restart_coordinator()
+        fired, executor = await _force_fire(harness._build_orchestrator_restart_coordinator(), _ORCH_DIFF)
 
-        expected = Path(harness.config.project_root) / FLEET_LEASE_RELPATH
-        assert coord._lease_path == expected
+        assert fired is False
+        executor.assert_not_awaited()
 
-    def test_lease_max_age_matches_config(self, harness: Harness):
-        """The max-age bound comes from config, not from the class default.
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('builder', 'diff', 'own_tier'),
+        [
+            ('_build_orchestrator_restart_coordinator', '_ORCH_DIFF', Tier.ORCHESTRATOR_FLEET),
+            ('_build_service_restart_coordinator', '_FM_DIFF', Tier.FUSED_MEMORY),
+        ],
+        ids=['orchestrator', 'fused-memory'],
+    )
+    async def test_each_builder_defers_only_to_its_own_tiers_sweep_lock(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+        builder: str, diff: str, own_tier: Tier,
+    ):
+        """Row 11: the coordinator defers while its own tier's lock is held,
+        and fires while only the other tier's is."""
+        env = {'ORCH_FLEET_LEASE': str(tmp_path / 'lease.json')}
+        monkeypatch.setenv('ORCH_FLEET_LEASE', env['ORCH_FLEET_LEASE'])
+        monkeypatch.setenv('ORCH_FLEET_DEPLOY_CLOCK', str(tmp_path / 'no-clock.json'))
+        harness.config.orchestrator_restart_on_merge_enabled = True
+        other_tier = next(t for t in Tier if t is not own_tier)
 
-        The bound is DERIVED from the drain busy-grace, so an operator who
-        changes that grace needs one knob to change here too; a coordinator
-        silently holding the code default would ignore them.
-        """
-        coord = harness._build_orchestrator_restart_coordinator()
+        with hold_sweep_lock(own_tier, env):
+            held, held_executor = await _force_fire(getattr(harness, builder)(), globals()[diff])
+        with hold_sweep_lock(other_tier, env):
+            free, free_executor = await _force_fire(getattr(harness, builder)(), globals()[diff])
 
-        assert coord._lease_max_age_secs == (
-            harness.config.orchestrator_restart_lease_max_age_secs
-        )
+        assert held is False
+        held_executor.assert_not_awaited()
+        assert free is True
+        free_executor.assert_awaited_once()
 
-    def test_fused_memory_coordinator_has_no_lease_path(self, harness: Harness):
-        """fused-memory is untouched: no lease_path => no gate.
+    @pytest.mark.asyncio
+    async def test_dashboard_coordinator_fires_while_both_locks_are_held(
+        self, harness: Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ):
+        """dashboard has no sweep tier: no lock ever gates it."""
+        env = {'ORCH_FLEET_LEASE': str(tmp_path / 'lease.json')}
+        monkeypatch.setenv('ORCH_FLEET_LEASE', env['ORCH_FLEET_LEASE'])
 
-        Its sweeps are driven by scripts/restart-fused-memory.sh, a
-        deliberately separate fleet with its own clock and its own transient
-        unit name, and this task's lease is written only by
-        restart-all-orchestrators.sh. Gating it on the ORCHESTRATOR fleet's
-        lease would be a cross-fleet coupling the two-independent-clocks
-        design forbids.
-        """
-        coord = harness._build_service_restart_coordinator()
+        with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env), hold_sweep_lock(Tier.FUSED_MEMORY, env):
+            fired, executor = await _force_fire(
+                harness._build_dashboard_restart_coordinator(), 'dashboard/src/app.py',
+            )
 
-        assert coord._lease_path is None
+        assert fired is True
+        executor.assert_awaited_once()
 
-    def test_dashboard_coordinator_has_no_lease_path(self, harness: Harness):
-        """dashboard is untouched: no lease_path => no gate."""
-        coord = harness._build_dashboard_restart_coordinator()
 
-        assert coord._lease_path is None
+_ORCH_DIFF = 'orchestrator/src/orchestrator/harness.py'
+_FM_DIFF = 'fused-memory/src/fused_memory/server/tools.py'
+
+
+async def _force_fire(coord: StaleServiceRestartCoordinator, changed_file: str):
+    """Arm *coord* with one watched merge, then call it far past every
+    debounce and force-fire bound with agents busy; return (fired, executor)."""
+    current_time = [0.0]
+    executor = AsyncMock()
+    coord._clock = lambda: current_time[0]
+    coord._restart_executor = executor
+    await coord.note_merge('t', 'base', 'head', prefetched_diff=[changed_file])
+    assert coord.is_pending is True
+    current_time[0] = 1_000_000.0
+    return await coord.maybe_restart(agents_idle=False), executor
+
 
 
 # ---------------------------------------------------------------------------

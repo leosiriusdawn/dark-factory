@@ -210,6 +210,7 @@ class TestApplyAcrossTwoPorts:
 
     def test_each_answer_is_applied_on_its_own_queue(self, sitting):
         s = sitting
+        policy_state.set_class_state(s.alpha.queue_dir, 'landing_provenance', ClassSwitch.LIVE)
         _rewrite(s.alpha, 'esc-100-1', policy_class='landing_provenance', claimed_by=EXECUTOR_IDENTITY,
                  claimed_at=(s.now - timedelta(hours=7)).isoformat())
         alpha_n, beta_n = s.number(s.alpha.queue_dir, 'esc-100-1'), s.number(s.beta.queue_dir, 'esc-200-1')
@@ -623,12 +624,13 @@ class TestPreflightRefusals:
         assert _snapshot(s) == before
         assert fused.calls == []
 
-    def test_a_fresh_executor_claim_is_refused_and_nothing_is_written(self, sitting):
+    def test_a_fresh_live_class_claim_is_refused_and_nothing_is_written(self, sitting):
         s = sitting
         alpha_n, answers, actions = self._batch(s)
         claimed_at = (s.now - timedelta(minutes=10)).isoformat()
         _rewrite(s.alpha, 'esc-100-1', policy_class='landing_provenance', claimed_by=EXECUTOR_IDENTITY,
                  claimed_at=claimed_at)
+        policy_state.set_class_state(s.alpha.queue_dir, 'landing_provenance', ClassSwitch.LIVE)
         before = _snapshot(s)
         fused = _fused()
 
@@ -642,6 +644,17 @@ class TestPreflightRefusals:
         }
         assert _snapshot(s) == before
         assert fused.calls == []
+
+    def test_a_fresh_shadow_class_claim_is_applied(self, sitting):
+        s = sitting
+        _alpha_n, answers, actions = self._batch(s)
+        _rewrite(s.alpha, 'esc-100-1', policy_class='landing_provenance', claimed_by=EXECUTOR_IDENTITY,
+                 claimed_at=(s.now - timedelta(minutes=10)).isoformat())
+
+        report = s.apply(answers, actions)
+
+        assert report.exit_code == 0, report.json_rows()
+        assert _record(s.alpha, 'esc-100-1').resolved_by == COORDINATOR_IDENTITY
 
     def test_a_queue_no_server_serves_is_refused(self, sitting, make_tasks_db):
         s = sitting
@@ -679,6 +692,7 @@ class TestServerSideRefusal:
         s = sitting
         alpha_n, beta_n = s.number(s.alpha.queue_dir, 'esc-100-1'), s.number(s.beta.queue_dir, 'esc-200-1')
         alpha_queue = normalize_escalations_dir(s.alpha.queue_dir)
+        policy_state.set_class_state(s.alpha.queue_dir, 'landing_provenance', ClassSwitch.LIVE)
 
         @contextlib.contextmanager
         def racing(port: QueuePort):
@@ -702,6 +716,7 @@ class TestServerSideRefusal:
         s = sitting
         alpha_n = s.number(s.alpha.queue_dir, 'esc-100-1')
         alpha_queue = normalize_escalations_dir(s.alpha.queue_dir)
+        policy_state.set_class_state(s.alpha.queue_dir, 'landing_provenance', ClassSwitch.LIVE)
 
         @contextlib.contextmanager
         def racing(port: QueuePort):

@@ -437,6 +437,15 @@ class EventType(StrEnum):
     # 'duplicate_submission' / 'live_original_redrain'
     # (merge_lane/intake_buffers.py).
     merge_deduplicated = 'merge_deduplicated'
+    # A request enqueued while a DIFFERENT request holds its branch's in-flight
+    # slot, so two live requests now exist for one branch (task 10116).
+    # Emitted by orchestrator/src/orchestrator/merge_lane/intake.py::register_and_enqueue_merge_request.
+    # data: {branch, request_id, snapshot_tip, holder_request_id, holder_task_id,
+    # holder_source, holder_snapshot_tip}; a tip is null when unknown.
+    # holder_source is the registry's acquire label: 'recovery' for a
+    # journal-recovered slot, 'mcp' for both MCP-door and workflow-dispatched
+    # slots; tell same-task holders apart via holder_task_id.
+    merge_twin_enqueued = 'merge_twin_enqueued'
     # Periodic queue-depth heartbeat: emitted while items wait in the pipeline.
     # Queue-scoped (task_id=None). Payload: {depth, oldest_age_secs, head_of_line,
     # verify_in_progress}.  Closes the journalctl blind spot during long queue waits.
@@ -514,6 +523,12 @@ class EventType(StrEnum):
     # in task 7302's ConflictEvidence spelling; counterpart_task_ids is [] because
     # the conflict is against main itself.
     dispatch_base_conflict = 'dispatch_base_conflict'
+    # A merger run skipped because the pre-merger rebase onto main already moved
+    # the branch past the lane's conflict (task 10465).  Sole emit site:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._resolve_and_resubmit,
+    # once per skipped run; skips never chain.  task_id-keyed.  data:
+    #   {branch, pre_rebase_head, rebased_head}
+    merger_skipped_after_rebase = 'merger_skipped_after_rebase'
     # PRD merge-worktree-lifecycle-integrity §4 C4 (task 2930/η): the serial-lane
     # TRIPWIRE — a second concurrent LOCAL merge verify was dispatched while the
     # _MERGE_AHEAD_BOUND-derived per-host in-flight bound is 1.  DETECTION ONLY:
@@ -586,6 +601,13 @@ class EventType(StrEnum):
     # known_red_arm.py's control cap writes no row and is counted in the known_red block's
     # controls.skipped_at_cap.
     control_run = 'control_run'
+    # Task 12440 (plans/rotating-merge-test-schedule-prd.md §6.3, §6.11): one row per leak-row transition
+    # (opened, classified, closed) of one known-red episode's file, written by
+    # orchestrator/src/orchestrator/merge_lane/known_red_leaks.py; data built by
+    # orchestrator/src/orchestrator/merge_test_schedule/leaks.py::leak_event_data ({transition, episode_id,
+    # file, leak_class, cause_sha, cause_task_id, detected_by, members_exposed, last_green_sha,
+    # first_red_sha}); task_id is null.
+    merge_schedule_leak = 'merge_schedule_leak'
     # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
     # difference between today's base rules and the lineage judge, at a closed site (base_choice,
     # launch, detector, death, cascade), plus not_judged and failed findings. Produced by
@@ -656,7 +678,9 @@ class EventType(StrEnum):
     # its phase's threshold (task 3171, orchestrator/src/orchestrator/progress_age.py).
     # One row per L1 filed, keyed on the REAL task_id, phase = the slot's phase.
     # data: {age_secs, threshold_secs, measured_from, slot_started_at,
-    #        last_event_type, last_event_role, last_event_at}
+    #        last_event_type, last_event_role, last_event_at,
+    #        reserve_account, reserve_release_at}; the two reserve keys name the
+    #        allowance-reserve wait the task is still in, None when it is in none.
     workflow_progress_stalled = 'workflow_progress_stalled'
 
     # Warm-lane session resume (task γ, plans/warm-lane-session-resume-prd.md).
@@ -1048,6 +1072,14 @@ class EventType(StrEnum):
     #   task's current text; the Lever-B skip is declined and the architect told.
     #   data: {drift, plan_text_fp, task_text_fp, plan_session_id}
     plan_text_drift = 'plan_text_drift'
+    # Task 7708 — a replan ruling resolved after the plan's confirmation moved plan.json into
+    #   the superseded-plans archive; the architect plans fresh, keeping the branch.
+    #   data: {escalation_id, archived_as, plan_session_id}
+    plan_superseded = 'plan_superseded'
+    # Task 7708 — a confirmed crash-recovered plan was not adopted, because rulings were
+    #   resolved after its confirmation; _plan() takes it instead.
+    #   data: {escalation_ids}
+    recovered_plan_demoted = 'recovered_plan_demoted'
     # Task 4032 — a revalidated plan dropped a done step without a descope record or newly
     #   shared a done commit, and one remedy architect pass did not fix it; the prior plan is
     #   restored and the task takes the no-plan hold.
@@ -1544,3 +1576,18 @@ class EventType(StrEnum):
     # the task returns to pending with its branch and record (an uncounted
     # requeue).  Payload: {dependency: task_id, tip: sha}.
     early_start_returned = 'early_start_returned'
+    # A task whose own commits conflict when replayed onto main alone is
+    # offered only ordinary starts (plans/start-on-queued-work-prd.md 5.4),
+    # written by orchestrator/src/orchestrator/queued_work_main_conflicts.py.
+    # early_start_main_conflict — a replay_conflicts refusal was confirmed on
+    # main alone.  Payload: {tip: sha, record_base: sha | None, upstream: sha,
+    # main: sha, commit: sha, paths: [str], retry_at: float, recorded: bool};
+    # commit is the first own commit that conflicts, retry_at the epoch second
+    # the suppression lapses, and recorded whether its git-ref ledger record
+    # was written: one that was not is kept in memory only and lost at a
+    # restart.
+    early_start_main_conflict = 'early_start_main_conflict'
+    # early_start_main_conflict_lifted — that suppression ended.  Payload:
+    # {reason: 'resolved' | 'branch_gone' | 'window_elapsed', tip: sha,
+    # main: sha}, the tip and main of the verdict lifted.
+    early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'

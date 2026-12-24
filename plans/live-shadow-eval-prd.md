@@ -1142,6 +1142,62 @@ are asked the same question, so a family's bias toward its own kind shows as a g
       `mcp_unregistered` error can arise, since registration succeeded in both runs.
     The route is proved at both loads. `architect-glm-5.4-zcode` stays registered and enabled
     in no project: enabling it is Leo's separate decision.
+
+    **Amended 2026-12-23 (gate 14742): the codex gpt-6.3-astra architect route leaves a
+    confirmed plan.** A scratch worktree at main 7c33ac8af6, which carries task 7003's merge
+    d440bb48d4 (codex's home rows in the cell's landlock write set), ran `orchestrator eval
+    --task orchestrator/src/orchestrator/evals/tasks/df_task_12.json --config-name
+    architect-codex-gpt6.3-astra` once, at load 169 at the start and 245 at the end. It ran on
+    the ChatGPT login: `~/.codex/auth.json` read `auth_mode` chatgpt, and no API key was set.
+    Evidence: `~/.cache/df-gate-14742-2026-12-23/`.
+    - codex 0.177.4 started under the cell's landlock. plan-tools ran as its MCP child, and
+      its writes of plan.json went through. GPT-6.3-astra called the tools from codex's code
+      mode: `create_plan`, 2 `add_design_decision`, 3 `add_reuse_item`, `add_plan_step`
+      twice and `confirm_plan`, which answered finalized with 2 steps and 2 files.
+    - The result `df_task_12__architect-codex-gpt6.3-astra__668a73ee.json` records rc 0,
+      plan_steps 2, terminal_kind planned, invocation_errors null and plan_quality 0.98 (the
+      Claude judge ran on the first uncapped account), with 1 turn and 556 s.
+    - The model had no working shell. For a role that cannot write,
+      `orchestrator/src/orchestrator/agents/invoke.py::_codex_sandbox_mode` asks for codex's
+      `-s read-only` sandbox, which needs bwrap. Under landlock, bwrap cannot write
+      `/proc/self/uid_map` ("setting up uid map: Permission denied", reproduced with
+      `shared/src/shared/sandbox/landlock_exec.py` alone). codex exec has no approver, so every
+      escalation was refused except `curl`, which a prefix rule in the user's `~/.codex/rules`
+      allows. The model read the source through `curl file://`. Task 15129 fixes the nested
+      sandbox, so the arm is not measured with that handicap.
+    The route is proved. `architect-codex-gpt6.3-astra` stays registered and enabled in no
+    project: enabling it is Leo's separate decision.
+
+    **Amended 2026-12-23 (task 15129): the nested-sandbox handicap is removed.** Under an OS
+    sandbox a read-only codex child now runs codex's bypass in a cell with no tree grant, so
+    the cell's landlock enforces read-only and the model has a working shell
+    (`plans/os-sandbox-codex-home-writer-audit.md` §Read-only roles in a cell). The operator's
+    `~/.codex/rules` still reach the cell: allow rules are moot under the bypass, and forbid or
+    prompt rules remain a residual beside the `config.toml` one above. The live re-measure is
+    operator gate 15150. No config changes.
+
+    **Amended 2026-12-23 (gate 15150): the codex architect cell has a working shell and stays
+    read-only.** A scratch worktree at main ddd14c0a65, which carries task 15129's merge
+    313b099665, ran the gate 14742 command once, at load 121 at the start and 146 at the end,
+    on the ChatGPT login (`auth_mode` chatgpt, no API key, no `CODEX_HOME`). Evidence:
+    `~/.cache/df-gate-15129-2026-12-23/`.
+    - codex ran its bypass inside the cell, with no `-s read-only`, and the cell's write set
+      carried no worktree-root grant. 28 of the model's 29 shell commands exited 0, among them
+      `git status`, `git grep` and two runs of the worktree's Python; the one failure was a
+      read of a missing file. No bwrap error appears in the rollout. The model reproduced the
+      defect live (dash rc 127, bash rc 0) instead of reading source through `curl`.
+    - No file under the cell's worktree outside `.task/` changed: inotify watches on every
+      directory of the worktree saw no write event from before codex started until the
+      harness's cleanup. The model attempted no worktree write, so 15129's real-landlock tests
+      in `orchestrator/tests/test_invoke_codex_sandbox.py` remain the proof that one is denied
+      (rerun at the gate, 4 passed).
+    - The result `df_task_12__architect-codex-gpt6.3-astra__9e42f3f0.json` records rc 0,
+      plan_steps 2, terminal_kind planned, invocation_errors null and plan_quality 0.97, with
+      1 turn and 544 s (gate 14742, without a shell: 0.98).
+    A first attempt never started codex: a systemd user unit's PATH lacks the npm prefix codex
+    is installed under, so landlock_exec found no `codex` (exit 127). The eval excluded the cell
+    as `launch_failed` rather than scoring it. `architect-codex-gpt6.3-astra` stays registered
+    and enabled in no project: enabling it is Leo's separate decision.
 13. **No production config change** is applied by anything in this PRD (as every eval
     PRD in this lineage).
 14. **(Leo) The one-step implementer harness variant is an eval axis, with a control.**

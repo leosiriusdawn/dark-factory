@@ -84,7 +84,7 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from mcp.server.fastmcp import FastMCP
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
-from reconciliation.stage_builders import build_stage, run_stage, set_stage_inputs
+from reconciliation.stage_builders import build_stage, finish_stage, rebuild_stage
 
 from fused_memory.config.schema import (
     ConsolidationAutoConfig,
@@ -93,7 +93,7 @@ from fused_memory.config.schema import (
 )
 from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.middleware.task_interceptor import TaskInterceptor
-from fused_memory.models.reconciliation import StageId, StageReport, Watermark
+from fused_memory.models.reconciliation import StageId, StageReport
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.recon_ledger import ReconLedgerRecord, ReconLedgerStore
 from fused_memory.reconciliation.consolidation_adjudicator import Decision
@@ -129,7 +129,6 @@ from fused_memory.reconciliation.consolidation_proposal import (
     refusal_streak,
 )
 from fused_memory.reconciliation.stages import memory_consolidator as memory_consolidator_module
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stages.task_knowledge_sync import TaskKnowledgeSync
@@ -232,36 +231,24 @@ class World:
         included), is called with this world's adjudicator and the clock *now*
         (None: the executor's own).
         """
-        set_stage_inputs(
-            self.stage,
-            filtered_task_tree=filter_task_tree({'tasks': list(active_tasks)}),
-        )
+        stage = rebuild_stage(self.stage, filtered_task_tree=filter_task_tree({'tasks': list(active_tasks)}))
         emissions: list[dict[str, Any]] = []
 
-        async def llm_turn(*_args: Any, **_kwargs: Any) -> StageReport:
-            for emission in emit:
-                emissions.append(await self._propose(run_id, emission))
-            now = datetime.now(UTC)
-            return StageReport(
-                stage=StageId.memory_consolidator, started_at=now, completed_at=now, stats={},
-            )
+        # The LLM turn: the agent's proposals, then its (empty) report.
+        for emission in emit:
+            emissions.append(await self._propose(run_id, emission))
+        turn_ended = datetime.now(UTC)
+        agent_report = StageReport(
+            stage=StageId.memory_consolidator, started_at=turn_ended, completed_at=turn_ended, stats={},
+        )
 
         executor = functools.partial(
             memory_consolidator_module.run_auto_consolidation,
             adjudicator=self.adjudicator,
             now=now,
         )
-        with (
-            patch.object(BaseStage, 'run', new=llm_turn),
-            patch.object(memory_consolidator_module, 'run_auto_consolidation', new=executor),
-        ):
-            report = await run_stage(
-                self.stage,
-                events=[],
-                watermark=Watermark(project_id=self.project_id),
-                prior_reports=[],
-                run_id=run_id,
-            )
+        with patch.object(memory_consolidator_module, 'run_auto_consolidation', new=executor):
+            report = await finish_stage(stage, agent_report, run_id=run_id)
         return CycleResult(report=report, emissions=tuple(emissions))
 
     async def _propose(self, run_id: str, emission: Emission) -> dict[str, Any]:

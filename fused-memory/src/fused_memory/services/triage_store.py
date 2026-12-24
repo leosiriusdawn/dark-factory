@@ -31,6 +31,7 @@ from typing import NamedTuple
 import aiosqlite
 from shared.async_sqlite_base import (
     AtomicConnection,
+    CheckpointResult,
     apply_full_durability_pragmas,
     connect_daemon,
 )
@@ -38,6 +39,7 @@ from shared.async_sqlite_base import (
 from fused_memory.services.triage_evidence import (
     BARE_COUNT_GAPS,
     JOURNAL_AUDIT_GAPS,
+    SEPARATIONS,
     TRIAL_PHASES,
     UNENROLLED_GAPS,
     ArmRequest,
@@ -85,12 +87,13 @@ from fused_memory.utils.private_file import (
 )
 
 STORE_FILENAME = 'write_triage.db'
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: The most rows any one list read materialises.
 MAX_PAGE = 256
 
-#: The v3 schema (v1 plus the shadow's evidence, task 14596, as v2; v2 plus erased_pairs, task 14801), one
+#: The v4 schema (v1 plus the shadow's evidence, task 14596, as v2; v2 plus erased_pairs, task 14801, as v3;
+#: v3 plus trials.related_earlier_id, task 15174), one
 #: statement each, so creating it runs inside one transaction.
 _DDL: tuple[str, ...] = (
     # A consumed release never re-arms: kept apart from everything purge or erase touches.
@@ -161,6 +164,7 @@ _DDL: tuple[str, ...] = (
         parent_sha256 TEXT,
         child_sha256 TEXT,
         linked_parent_id TEXT,
+        related_earlier_id TEXT,
         PRIMARY KEY (write_key, lifetime)
     )""",
     'CREATE INDEX trials_by_work ON trials (work, priority, offered_at)',
@@ -236,7 +240,7 @@ _LATEST_EPOCH = f'SELECT {_EPOCH_COLUMNS} FROM epochs ORDER BY seq DESC LIMIT 1'
 _TRIAL_COLUMN_NAMES = (
     'write_key', 'lifetime', 'epoch_id', 'phase_version', 'write_op_id', 'project_id', 'bucket',
     'priority', 'state', 'work', 'offered_at', 'settled_at', 'stored_id', 'parent_id',
-    'parent_sha256', 'child_sha256', 'linked_parent_id',
+    'parent_sha256', 'child_sha256', 'linked_parent_id', 'related_earlier_id',
 )
 _TRIAL_COLUMNS = ', '.join(_TRIAL_COLUMN_NAMES)
 _INSERT_TRIAL = (
@@ -274,6 +278,11 @@ class UnavailableReason(StrEnum):
     BUSY = 'busy'
     TIMEOUT = 'timeout'
     STORAGE = 'storage'
+
+    @property
+    def transient(self) -> bool:
+        """May answer on a retry, because another writer holds the lock or the op deadline ran out."""
+        return self in (UnavailableReason.BUSY, UnavailableReason.TIMEOUT)
 
 
 class TriageStoreUnavailable(RuntimeError):
@@ -351,6 +360,7 @@ def _trial_record(row: aiosqlite.Row) -> TrialRecord:
         parent_sha256=row['parent_sha256'],
         child_sha256=row['child_sha256'],
         linked_parent_id=row['linked_parent_id'],
+        related_earlier_id=row['related_earlier_id'],
     )
 
 
@@ -362,7 +372,7 @@ def _trial_values(trial: TrialRecord) -> tuple:
         trial.work.value, _stamp(trial.offered_at),
         None if trial.settled_at is None else _stamp(trial.settled_at),
         trial.stored_id, trial.parent_id, trial.parent_sha256, trial.child_sha256,
-        trial.linked_parent_id,
+        trial.linked_parent_id, trial.related_earlier_id,
     )
 
 
@@ -600,12 +610,13 @@ async def _settle_pair(
 ) -> tuple[WorkState, bool]:
     """Keep *trial*'s pair only while it can still be evaluated; returns its work and whether an erasure dropped text.
 
-    The pair is kept, its child id bound, only when *ending* is SETTLED, the
-    durable write links to the pair's own parent (a fallback stored standalone
-    has nothing to compare), the evaluation is still pending and no stored id
-    was erased. Any other ending deletes it and ends pending work, counting a
-    SOURCE_ERASED gap when an erasure is what stopped a settled trial's
-    evaluation.
+    The pair is kept, its child id bound, only when *ending* is SETTLED, no
+    stored id was erased, and either the durable write links to the pair's own
+    parent while the evaluation is still pending or already has a verdict (a
+    live verdict recorded before settle), or a recorded separating verdict
+    came with a standalone receipt (a treated separation). Any other ending
+    deletes it and ends pending work, counting a SOURCE_ERASED gap when an
+    erasure is what stopped a settled trial's evaluation.
     """
     stored_ids = receipt.stored_ids
     key = _key_values(trial.key)
@@ -613,11 +624,7 @@ async def _settle_pair(
         unit, 'SELECT 1 FROM trial_pairs WHERE write_key = ? AND lifetime = ?', key,
     ) is not None
     erased = has_pair and await _erased(unit, stored_ids)
-    links_pair = receipt.linked_parent_id is not None and receipt.linked_parent_id == trial.parent_id
-    if (
-        has_pair and ending.state is TrialState.SETTLED and links_pair
-        and trial.work is WorkState.PENDING and not erased
-    ):
+    if has_pair and ending.state is TrialState.SETTLED and not erased and await _evaluable(unit, trial, receipt):
         await unit.execute(
             'UPDATE trial_pairs SET child_id = ? WHERE write_key = ? AND lifetime = ?',
             (ending.stored_id, *key),
@@ -632,6 +639,21 @@ async def _settle_pair(
     if ending.state is TrialState.SETTLED and erased:
         await _count_gap(unit, trial.epoch_id, GapReason.SOURCE_ERASED)
     return WorkState.DONE, erased
+
+
+async def _evaluable(unit: aiosqlite.Connection, trial: TrialRecord, receipt: Receipt) -> bool:
+    """Whether a settled *trial*'s pair can still be evaluated against what *receipt* stored."""
+    links_pair = receipt.linked_parent_id is not None and receipt.linked_parent_id == trial.parent_id
+    if trial.work is WorkState.PENDING:
+        return links_pair
+    row = await _first(
+        unit, 'SELECT verdict_json FROM trial_verdicts WHERE write_key = ? AND lifetime = ?',
+        _key_values(trial.key),
+    )
+    if row is None:
+        return False
+    separates = ShadowVerdict.from_json(row[0]).action in SEPARATIONS
+    return links_pair or (separates and receipt.linked_parent_id is None)
 
 
 class _Refused(Exception):
@@ -895,6 +917,9 @@ class TriageStore:
             if access is not None:
                 await access.close()
 
+    async def checkpoint(self) -> CheckpointResult:
+        return await AtomicConnection.checkpoint_or_unavailable(self._access)
+
     async def current_epoch(self) -> EpochState | None:
         """The latest epoch, live or stopped; None before the first arm."""
         async with self._read('current_epoch') as access:
@@ -1128,9 +1153,11 @@ class TriageStore:
     async def settle(self, receipt: Receipt) -> SettleResult:
         """Settle the trial bound to *receipt.write_op_id* from the journal's account, once.
 
-        The pair text stays only for a SETTLED trial whose evaluation is still
-        pending and whose stored id was never erased; any other ending deletes
-        it in the same unit.
+        The pair text stays only for a SETTLED trial whose stored id was never
+        erased and whose evaluation is still pending, or already holds a live
+        verdict recorded before settle that the stored write can still be
+        judged against (``_settle_pair``); any other ending deletes it in the
+        same unit.
 
         When a receipt id was erased, the WAL is truncated after the unit
         commits, and that truncation can itself raise
@@ -1156,22 +1183,22 @@ class TriageStore:
             ending = _receipt_ending(receipt)
             work, erased = await _settle_pair(unit, trial, ending, receipt)
             settled_stamp = _stamp(receipt.at)
+            stored = ending.state is TrialState.SETTLED
             settled = dataclasses.replace(
                 trial,
                 state=ending.state,
                 work=work,
                 settled_at=_instant(settled_stamp),
                 stored_id=ending.stored_id,
-                linked_parent_id=(
-                    receipt.linked_parent_id if ending.state is TrialState.SETTLED else None
-                ),
+                linked_parent_id=receipt.linked_parent_id if stored else None,
+                related_earlier_id=receipt.related_earlier_id if stored else None,
             )
             await unit.execute(
                 'UPDATE trials SET state = ?, work = ?, settled_at = ?, stored_id = ?,'
-                ' linked_parent_id = ? WHERE write_key = ? AND lifetime = ?',
+                ' linked_parent_id = ?, related_earlier_id = ? WHERE write_key = ? AND lifetime = ?',
                 (
                     settled.state.value, settled.work.value, settled_stamp, settled.stored_id,
-                    settled.linked_parent_id, *_key_values(trial.key),
+                    settled.linked_parent_id, settled.related_earlier_id, *_key_values(trial.key),
                 ),
             )
         if erased:

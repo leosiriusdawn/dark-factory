@@ -754,7 +754,6 @@ _WALL_CLOCK_DEADLINE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_dependency_direction_check.py': 2,
     'fused-memory/tests/test_e2e_durable_queue.py': 2,
     'fused-memory/tests/test_journaling_integration.py': 2,
-    'fused-memory/tests/test_recon_claim_verification_wiring.py': 2,
     'fused-memory/tests/test_mem0_collection_provisioning.py': 2,
     'fused-memory/tests/test_event_loop_lag.py': 1,
     'fused-memory/tests/test_event_queue.py': 1,

@@ -223,7 +223,7 @@ def combine_into(target_id: str) -> CuratorDecision:
             title=COMBINED_TITLE,
             description=NEW,
             details='Merged with the duplicate submission.',
-            files_to_modify=['a.py'],
+            files=['a.py'],
             priority='medium',
         ),
         justification='duplicate of the planned task',

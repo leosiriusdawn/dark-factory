@@ -1,7 +1,8 @@
 """Queries over runs.db's events table (contract C5).
 
-Two row constructors share one clause builder, so the window, task, cursor and
-limit rules have one home:
+Two row constructors share one statement builder, ``_events_query``, which
+holds the limit rule and builds its WHERE clause through the one clause
+builder, ``_where_clause``, home of the window, type, task and cursor rules:
 
 - :func:`events_of_types` reads rows of the given :class:`EventType` members;
 - :func:`events_of_any_type` reads every row whatever its stored type,
@@ -10,6 +11,11 @@ limit rules have one home:
 :func:`decode_event_row` is the one row decoder both use; a query module that
 composes over :func:`events_of_types` (shared/src/shared/runs_read/merge_lane.py)
 decodes its rows through it too.
+
+One constructor returns rows and aggregates together:
+
+- :func:`newest_events_per_type` is the newest rows of each type plus each
+  type's window total, in one statement, over the same clause builder.
 
 Three aggregate constructors answer the task-activity reads:
 
@@ -54,6 +60,7 @@ from shared.runs_read.query import (
 
 _EVENT_TYPE_VALUES = frozenset(member.value for member in EventType)
 _COLUMNS = "id, timestamp, run_id, task_id, event_type, phase, data, duration_ms"
+_JOINED_COLUMNS = ", ".join(f"e.{column}" for column in _COLUMNS.split(", "))
 
 
 class MalformedEventRow(ValueError):
@@ -148,23 +155,18 @@ def _require_member(constructor: str, member: object) -> EventType:
     return member
 
 
-def _events_query(
+def _where_clause(
     type_values: Sequence[str] | None,
     *,
     since: datetime | None,
     until: datetime | None,
-    task_ids: Collection[str] | None,
-    after_id: int | None,
-    newest_first: bool,
-    limit: int | None,
-) -> RunsQuery[list[EventRow]]:
-    """The one clause builder: *type_values* None means every stored type."""
+    task_ids: Collection[str] | None = None,
+    after_id: int | None = None,
+) -> tuple[str, list[object]]:
+    """The window, type, task and cursor rules as a WHERE clause ('' when none) and its params."""
     require_aware("since", since)
     require_aware("until", until)
     task_param = None if task_ids is None else task_ids_param(task_ids)
-    if limit is not None and limit < 1:
-        raise ValueError(f"limit must be at least 1, got {limit!r}")
-
     clauses: list[str] = []
     params: list[object] = []
     if type_values is not None:
@@ -182,9 +184,26 @@ def _events_query(
     if after_id is not None:
         clauses.append("id > ?")
         params.append(after_id)
-    sql = f"SELECT {_COLUMNS} FROM events"
-    if clauses:
-        sql += f" WHERE {' AND '.join(clauses)}"
+    return (f" WHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+
+def _events_query(
+    type_values: Sequence[str] | None,
+    *,
+    since: datetime | None,
+    until: datetime | None,
+    task_ids: Collection[str] | None,
+    after_id: int | None,
+    newest_first: bool,
+    limit: int | None,
+) -> RunsQuery[list[EventRow]]:
+    """The row statement over :func:`_where_clause`: *type_values* None means every stored type."""
+    if limit is not None and limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit!r}")
+    where, params = _where_clause(
+        type_values, since=since, until=until, task_ids=task_ids, after_id=after_id,
+    )
+    sql = f"SELECT {_COLUMNS} FROM events{where}"
     sql += f" ORDER BY id{' DESC' if newest_first else ''}"
     if limit is not None:
         sql += " LIMIT ?"
@@ -208,11 +227,7 @@ def events_of_types(
     *after_id* keeps only rows with a higher id (a cursor); *newest_first*
     orders by id descending; *limit* caps the count.
     """
-    chosen = list(types)
-    if not chosen:
-        raise ValueError("events_of_types needs at least one EventType")
-    for member in chosen:
-        _require_member("events_of_types", member)
+    chosen = _requested_types("events_of_types", types)
     return _events_query(
         [member.value for member in chosen],
         since=since, until=until, task_ids=task_ids, after_id=after_id,
@@ -239,6 +254,69 @@ def events_of_any_type(
         since=since, until=until, task_ids=task_ids, after_id=after_id,
         newest_first=newest_first, limit=limit,
     )
+
+
+@dataclass(frozen=True)
+class NewestEvents:
+    """The newest rows of each requested type, in id order, and each type's window total.
+
+    *totals* maps every requested type to its count over the whole window, 0
+    for a type with no row there, so ``rows`` of a type never outnumber its total.
+    """
+
+    rows: tuple[EventRow, ...]
+    totals: Mapping[EventType, int]
+
+
+def _requested_types(constructor: str, types: Collection[EventType]) -> list[EventType]:
+    chosen = list(types)
+    if not chosen:
+        raise ValueError(f"{constructor} needs at least one EventType")
+    for member in chosen:
+        _require_member(constructor, member)
+    return chosen
+
+
+def newest_events_per_type(
+    types: Collection[EventType],
+    *,
+    per_type: int,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> RunsQuery[NewestEvents]:
+    """The newest *per_type* rows of each of *types*, ``since <= timestamp < until``.
+
+    One statement, so the rows and the totals read one snapshot. The counting
+    pass touches only ``(id, event_type)``; payloads are fetched for the
+    listed rows alone. The window and type rules are :func:`events_of_types`'s.
+    """
+    chosen = _requested_types("newest_events_per_type", types)
+    if per_type < 1:
+        raise ValueError(f"per_type must be at least 1, got {per_type!r}")
+    where, params = _where_clause(
+        [member.value for member in chosen], since=since, until=until,
+    )
+    sql = (
+        "WITH ranked AS ("
+        "SELECT id, event_type, "
+        "ROW_NUMBER() OVER (PARTITION BY event_type ORDER BY id DESC) AS rn, "
+        "COUNT(*) OVER (PARTITION BY event_type) AS type_total "
+        f"FROM events{where}) "
+        f"SELECT {_JOINED_COLUMNS}, ranked.type_total AS type_total "
+        "FROM ranked JOIN events AS e ON e.id = ranked.id "
+        "WHERE ranked.rn <= ? ORDER BY e.id"
+    )
+
+    def decode(rows: Sequence[sqlite3.Row]) -> NewestEvents:
+        totals = dict.fromkeys(chosen, 0)
+        for row in rows:
+            totals[EventType(row["event_type"])] = row["type_total"]
+        return NewestEvents(
+            rows=tuple(decode_event_row(row) for row in rows),
+            totals=MappingProxyType(totals),
+        )
+
+    return RunsQuery(sql=sql, params=(*params, per_type), decode=decode)
 
 
 def _decode_latest(rows: Sequence[sqlite3.Row]) -> Mapping[str, datetime]:

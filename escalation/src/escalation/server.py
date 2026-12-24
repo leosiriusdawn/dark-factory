@@ -105,8 +105,11 @@ from escalation.ladder_gates import (
     PromoteCaller,
     PromoteGateInput,
     Refusal,
+    RefusedUnderLock,
     ResolveGateInput,
     first_refusal,
+    identity_policy,
+    rejudged,
 )
 from escalation.level_forbidden_audit import LevelForbiddenAudit
 from escalation.merge_lane_resolution import (
@@ -148,12 +151,14 @@ from escalation.models import (
     parse_evidence,
     parse_filable_level,
     recut_action_conflict,
+    replan_action_conflict,
 )
 from escalation.note_to_file import note_to_file_refusal
 from escalation.pins import classify_pins
 from escalation.policy_gate import (
     cascade_candidates,
     perform_claim,
+    perform_release,
     queue_kind_of,
     read_class_states,
     with_identity_warning,
@@ -173,7 +178,7 @@ from escalation.ruling_target import (
 from escalation.server_instructions import ESCALATION_SERVER_INSTRUCTIONS
 from escalation.sha_citations import resolve_cited_shas
 from escalation.store_identity import StoreIdentity
-from escalation.task_status import blocking_task_status
+from escalation.task_status import RecordedReads, TaskStatusLookup, blocking_task_status
 from escalation.tool_description_block import AppendToEveryToolDescription
 
 if TYPE_CHECKING:
@@ -699,7 +704,7 @@ def _stamp_grant_delivery(
 
 
 def _resolve_argument_error(
-    *, action: str, resolution_class: str | None, recut: bool, terminate: Any,
+    *, action: str, resolution_class: str | None, recut: bool, replan: bool, terminate: Any,
 ) -> dict[str, Any] | None:
     """The refusal of ``resolve_issue`` arguments that are wrong before any read or gate, or None.
 
@@ -723,6 +728,8 @@ def _resolve_argument_error(
         }
     if (conflict := recut_action_conflict(action, recut)) is not None:
         return {'error': conflict, 'code': 'recut_requires_restart'}
+    if (conflict := replan_action_conflict(action, replan)) is not None:
+        return {'error': conflict, 'code': 'replan_requires_restart'}
     return None
 
 
@@ -1137,21 +1144,16 @@ _MARKUP_STORM_ALARM = GuardStormAlarm(
 # record carrying 'info' would be internally incoherent to every reader of the
 # consumer-per-level contract.
 #
-# THE SIBLING GUARDS FILE THE SAME RECORD CLASS AT 'blocking'
-# (``orchestrator.mcp.markup_sink.file_residue``), and that is ONE rule
-# resolving two ways, not two sites disagreeing.  The rule is the sentinel-role
-# gate ``escalation/models.py::is_harness_sentinel_role`` — which this repo applies
-# wherever a born-at-L2 severity is minted: ``escalation/filing.py::EscalationFiler`` downgrades
-# critical/urgent to 'blocking' for any non-sentinel role, and ``submit.py``
-# rejects a non-sentinel ``--agent-role`` outright.  This guard runs INSIDE the
-# escalation server and files as ``harness-markup-guard``, a sentinel; the
-# orchestrator-side guards file as ``plan-tools-markup-guard`` /
-# ``verdict-tools-markup-guard``, which are not, so 'blocking' is the only
-# severity those records may legally carry.  This site's record passes the
-# filing door, so the rule is enforced here, not merely honoured; the
-# orchestrator-side sites still write their records directly and honour it by
-# construction — which is why the answer is written down at both, and why
-# neither may be "made to match" the other by changing the severity alone.
+# EVERY MARKUP GUARD FILES THIS RECORD CLASS THE SAME WAY: a born-at-L2
+# severity under a harness sentinel role, through the filing door.  The door's
+# rule (``escalation/filing.py::EscalationFiler``, gated on
+# ``escalation/models.py::is_harness_sentinel_role``) stamps level 2 only for
+# that pair and downgrades critical/urgent to 'blocking' for any other role, so
+# the role and the severity are one decision.  This guard files as
+# ``harness-markup-guard``; the orchestrator-side guards
+# (``orchestrator.mcp.markup_sink.file_residue``) file as
+# ``harness-plan-tools-markup-guard`` / ``harness-verdict-tools-markup-guard``.
+# One rule, resolving one way at every site.
 #
 # The severity is NOT the flood control, and must not be mistaken for it: an
 # actively running leak files one undeduped level=2 record per refused call, and
@@ -1187,6 +1189,7 @@ _ESCALATION_SERVER_TOOL_NAMES: frozenset[str] = frozenset({
     'merge_request',
     'merge_status',
     'promote_to_l2',
+    'release_policy_class',
     'resolve_escalation_shas',
     'resolve_issue',
     'stamp_triage',
@@ -2450,12 +2453,14 @@ def create_server(
         children: dict[str, Any] | None,
         superseded_by: list[int] | None,
         duplicate_of: str | None,
+        task_status: TaskStatusLookup,
     ) -> ResolveGateInput | dict[str, Any]:
         """Parse and read everything the resolve gates judge, or the parse refusal that stops first.
 
         An in-process call (``tool.fn()``, stdio) is IN_PROCESS: no HTTP request is
         active, so with no injected headers it is unrestricted.
         ``rec`` is a read-only gating snapshot; every write re-reads under the per-id lock.
+        *task_status* is the call's task-store read (``RecordedReads.read``).
         """
         caller = _caller_or_refusal()
         if not isinstance(caller, CallerIdentity):
@@ -2522,6 +2527,27 @@ def create_server(
         )
         return _attach_related_pending(payload, esc)
 
+    def _identity_guard(ctx: ResolveGateInput, reads: RecordedReads) -> Callable[[Escalation], None]:
+        """The guard ``queue.resolve`` calls under the record's lock: ``identity_policy`` judged again.
+
+        It judges the record as re-read under the lock, its members read again (``queue.get``
+        takes no lock), with freshly read class switches and a fresh clock, and replays the
+        snapshot's task-store reads rather than reading again
+        (``task_status.py::RecordedReads``): a member folded in after the snapshot names a
+        task never read, so a corroborated row refuses it ``corroboration_unavailable``.
+        A refusal raises RefusedUnderLock.
+        """
+        def guard(fresh: Escalation) -> None:
+            refusal = identity_policy(rejudged(
+                ctx, fresh, members=tuple(queue.get(member_id) for member_id in fresh.members),
+                class_states=read_class_states(queue.queue_dir),
+                now=datetime.now(UTC), task_status=reads.replay,
+            ))
+            if refusal is not None:
+                raise RefusedUnderLock(refusal)
+
+        return guard
+
     def _archive_issue(
         ctx: ResolveGateInput,
         effect: TaskEffect,
@@ -2533,8 +2559,13 @@ def create_server(
         granted_files: list[str] | None,
         escalate_model: bool,
         recut: bool,
+        replan: bool,
+        reads: RecordedReads,
     ) -> dict[str, Any]:
-        """Resolve or dismiss the record through ``queue.resolve``, after the abandon pre-flight."""
+        """Resolve or dismiss the record through ``queue.resolve``, after the abandon pre-flight.
+
+        ``identity_policy`` is judged again under the record's lock (:func:`_identity_guard`).
+        """
         rec = ctx.rec
         if ctx.action == ABANDON_ACTION and rec.status == 'pending':
             # The head archives before its members cascade, so this is the last point
@@ -2552,11 +2583,19 @@ def create_server(
                 granted_files=granted_files,
                 resolution_action=ctx.action,
                 recut=recut,
+                replan=replan,
                 outcome=resolve_outcome,
                 ruled_by_human=ctx.ruled_by_human,
                 children=ctx.dispositions.children_json(),
                 superseded_by=ctx.dispositions.superseded_by_json(),
                 duplicate_of=ctx.duplicate_of,
+                guard=_identity_guard(ctx, reads),
+            )
+        except RefusedUnderLock as exc:
+            # The wire answer is a snapshot refusal's; the log subject marks the race.
+            return _refused(
+                'resolve_issue', exc.refusal, identity=ctx.identity, escalation_id=escalation_id,
+                subject=f'{escalation_id} (under lock)',
             )
         except (ResolutionClassRequired, DuplicateOfRefused) as exc:
             # DuplicateOfRefused here is the gate's survivor read gone stale (say, a
@@ -2589,6 +2628,7 @@ def create_server(
         acknowledge_declared_pins: list[str] | None = None,
         escalate_model: bool = False,
         recut: bool = False,
+        replan: bool = False,
         terminate: Any = None,
         ruled_by_human: bool | None = None,
         project_root: str | None = None,
@@ -2611,9 +2651,13 @@ def create_server(
         +--------------+------------+----------------------------+------------------------+
         | restart      | resolved   | workflow killed, task re-  | reset to pending       |
         |              |            | pended; branch, worktree   |                        |
-        |              |            | and plan are REUSED, and a |                        |
-        |              |            | recent plan may skip the   |                        |
-        |              |            | architect (Lever B); pass  |                        |
+        |              |            | REUSED; a plan confirmed   |                        |
+        |              |            | before this resolution is  |                        |
+        |              |            | revalidated by the         |                        |
+        |              |            | architect with the ruling  |                        |
+        |              |            | (Lever B declines); pass   |                        |
+        |              |            | replan=True to plan fresh  |                        |
+        |              |            | keeping the branch, or     |                        |
         |              |            | recut=True to re-cut       |                        |
         +--------------+------------+----------------------------+------------------------+
         | park         | kept OPEN  | workflow killed; task      | → blocked (held under  |
@@ -2645,24 +2689,42 @@ def create_server(
         plan or branch itself is in question; a plain restart keeps committed
         branch work.  The archived record carries ``recut``.
 
-        **Policy-table identities** (task 8422).  The executor
+        ``replan`` (task 7708) qualifies ``action='restart'`` only; any other
+        pairing (``escalation.models.replan_action_conflict``) is refused with
+        code ``replan_requires_restart`` and no record change.  With
+        ``replan=True`` the next dispatch archives, never deletes, a plan
+        confirmed before the ruling into the task's ``superseded-plans/`` and
+        plans fresh with the architect, shown the old plan as reference only;
+        the branch and worktree are kept
+        (``orchestrator/src/orchestrator/superseded_plan.py``).  Use it when a
+        ruling changes the approach but committed branch work may still be
+        reusable.  The archived record carries ``replan``.
+
+        **Policy-table identities** (tasks 8422, 8477).  The executor
         (``authority.EXECUTOR_IDENTITY``) must pass ``resolution_class`` and
         act under a fresh claim on a live class whose evidence the resolution
         quotes (``escalation/src/escalation/authority.py::executor_refusal``,
         the reason behind ``executor_policy_class``); otherwise it gets
         ``level_forbidden`` with a ``policy_refusal`` code.  The coordinator
-        (``authority.COORDINATOR_IDENTITY``) gets ``claimed_by_executor`` on a
-        record carrying a fresh executor claim.  Both answers are shaped by
+        (``authority.COORDINATOR_IDENTITY``) gets ``claimed_by_executor`` only
+        on a record carrying a fresh executor claim whose class is live on this
+        queue (``escalation/src/escalation/policy_gate.py::coordinator_must_wait``);
+        a shadow-class claim, or an unreadable ``policy-table-state.json``,
+        leaves it free.  Both answers are shaped by
         ``escalation/src/escalation/policy_gate.py::identity_resolve_refusal``.
         A row with a corroborate predicate authorises only on the task store's
         read (``escalation/src/escalation/authority.py::corroboration_refusal``).
-        Both gates judge a SNAPSHOT: the record as read before the per-id
-        lock, and the class switches as read before ``queue.resolve`` takes
-        it.  A claim landing, or a class leaving live, inside that window is
-        not seen, so the executor/coordinator disjointness is advisory, not
-        strict.  Making it strict means re-checking under
-        ``escalation_id_lock`` inside ``queue.resolve``, as
-        ``EscalationQueue.claim_policy_class``'s *refuse* callback does.
+        Both identities are judged on the snapshot, then again inside
+        ``queue.resolve`` under ``escalation_id_lock``, on the record as
+        re-read there (its members read again), with freshly read class
+        switches and a fresh clock (:func:`_identity_guard`), so a claim
+        landing, a release, or a class leaving live mid-call is honoured and
+        the close-path executor/coordinator disjointness is strict.  The
+        re-check does no task-store I/O: it replays the snapshot's reads
+        (``escalation/src/escalation/task_status.py::RecordedReads``), and a
+        task the snapshot never read refuses ``corroboration_unavailable``.
+        ``park`` is judged on the snapshot only.  The executor drops its own
+        fresh claim with ``release_policy_class``.
 
         **Resolution text** reaches the agent only on the L0 live-resume path
         (``action='resume'``).  For all other actions the text is stored on the
@@ -2842,7 +2904,8 @@ def create_server(
         **Gate precedence**: the ``project_root`` guard (a bare
         ``{'error': ...}`` with no ``code`` key, the same shape as the sibling
         tools' refusal) → the parse refusals (``invalid_resolution_class``,
-        ``recut_requires_restart``, ``bad_capability_header``, not found, and
+        ``recut_requires_restart``, ``replan_requires_restart``,
+        ``bad_capability_header``, not found, and
         ``cancel_children_invalid`` for the shape of ``children`` /
         ``superseded_by``) → the gates of
         ``escalation/src/escalation/ladder_gates.py::RESOLVE_GATES`` in tuple
@@ -2954,14 +3017,17 @@ def create_server(
         if (refusal := project_root_guard.check(project_root)) is not None:
             return refusal
         if (error := _resolve_argument_error(
-            action=action, resolution_class=resolution_class, recut=recut, terminate=terminate,
+            action=action, resolution_class=resolution_class, recut=recut, replan=replan,
+            terminate=terminate,
         )) is not None:
             return error
+        reads = RecordedReads(task_status)
         ctx = _resolve_gate_input(
             escalation_id, action=action, resolution=resolution,
             resolution_class=resolution_class, ruled_by_human=ruled_by_human,
             acknowledged_pins=tuple(acknowledge_declared_pins or ()),
             children=children, superseded_by=superseded_by, duplicate_of=duplicate_of,
+            task_status=reads.read,
         )
         if isinstance(ctx, dict):
             return ctx
@@ -2991,6 +3057,7 @@ def create_server(
                     dismiss=effect.record_disposition.dismisses,
                     attribution=attribution, resolution_turns=resolution_turns,
                     granted_files=granted_files, escalate_model=escalate_model, recut=recut,
+                    replan=replan, reads=reads,
                 )
             case unhandled:
                 assert_never(unhandled)
@@ -3403,7 +3470,7 @@ def create_server(
         ``level_forbidden``.  A successful claim writes ``policy_class``,
         ``claimed_at`` and ``claimed_by`` and returns the full record.  The
         executor's later ``resolve_issue`` acts only under such a claim, and
-        the coordinator is refused ``claimed_by_executor`` while it is fresh.
+        the coordinator is refused ``claimed_by_executor`` while it is fresh on a live class.
 
         Refused with ``claim_refused`` and a ``policy_refusal`` code when the
         record already carries a fresh claim (``already_claimed``, naming that
@@ -3413,7 +3480,8 @@ def create_server(
         *clean* is the executor's report that ``project_root`` has no
         uncommitted changes.  A record on the executor's deny list gets
         ``level_forbidden``.  A claim expires ``authority.CLAIM_TTL`` after
-        ``claimed_at``.  ``stamp_triage`` stays ungated.
+        ``claimed_at``; ``release_policy_class`` drops it sooner.
+        ``stamp_triage`` stays ungated.
 
         A record that is, or whose L2 cascade reaches, a pending cancel-children
         residue record is refused with
@@ -3439,6 +3507,32 @@ def create_server(
         )
         return with_identity_warning(
             answer, caller, tool='claim_policy_class', action=None, level=answer.get('level'),
+        )
+
+    @mcp.tool()
+    def release_policy_class(escalation_id: str) -> dict[str, Any]:
+        """Drop the executor's own fresh policy-class claim on a pending escalation.
+
+        EXECUTOR-ONLY (task 8477): any other identity, header-less ones
+        included, gets ``level_forbidden``.  Clears ``policy_class``,
+        ``claimed_at`` and ``claimed_by`` and returns the full record, which is
+        then claimable again and no longer holds the coordinator off.  Refused
+        with ``release_refused`` / ``policy_refusal: no_fresh_claim`` when the
+        record carries no fresh executor claim.  A claim is never overwritten:
+        release it, then claim again.
+        """
+        caller = _caller_or_refusal()
+        if not isinstance(caller, CallerIdentity):
+            return caller
+        identity = caller.identity
+        answer = _level_forbidden_audit.observe(
+            perform_release(
+                queue, identity=identity, escalation_id=escalation_id, now=datetime.now(UTC),
+            ),
+            tool='release_policy_class', identity=identity, escalation_id=escalation_id,
+        )
+        return with_identity_warning(
+            answer, caller, tool='release_policy_class', action=None, level=answer.get('level'),
         )
 
     @mcp.tool()
@@ -5715,21 +5809,32 @@ def create_server(
 
         Through the scheduler's own ``update_task`` with ``metadata_mode='merge'``
         and only that key, so every sibling key is preserved.  Each result is
-        reported, never swallowed: no scheduler counts as a failed write.
+        reported, never swallowed: a refused write (``MetadataWriteFailed``) and
+        no scheduler both count as a failed write.
         """
         from orchestrator.merge_lane.types import (
             LaneMetadataWrite,
         )
+        from orchestrator.task_write import MetadataWriteFailed
 
         scheduler = getattr(harness, 'scheduler', None)
 
         async def _write(tid: str) -> LaneMetadataWrite:
-            written = scheduler is not None and await scheduler.update_task(
-                tid, {'merge_lane': lane}, metadata_mode='merge',
-            )
-            if not written:
-                logger.warning('merge_relane: metadata.merge_lane=%s not written for task %s', lane, tid)
-            return LaneMetadataWrite(task_id=tid, written=bool(written))
+            if scheduler is None:
+                logger.warning(
+                    'merge_relane: metadata.merge_lane=%s not written for task %s: no scheduler',
+                    lane, tid,
+                )
+                return LaneMetadataWrite(task_id=tid, written=False)
+            try:
+                await scheduler.update_task(tid, {'merge_lane': lane}, metadata_mode='merge')
+            except MetadataWriteFailed as exc:
+                logger.warning(
+                    'merge_relane: metadata.merge_lane=%s did not land for task %s: %s',
+                    lane, tid, exc,
+                )
+                return LaneMetadataWrite(task_id=tid, written=False)
+            return LaneMetadataWrite(task_id=tid, written=True)
 
         return tuple(await asyncio.gather(*(_write(tid) for tid in task_ids)))
 

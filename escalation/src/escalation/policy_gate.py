@@ -9,9 +9,10 @@ the residue verdict of :func:`~escalation.authority.residue_close_blockers` (tas
 12940) and the merge-halt verdict of :func:`~escalation.authority.halt_close_blockers`
 (task 14655) included, each a :class:`SeatClosePolicy` row walked by
 :func:`automated_seat_close_refusal`.
-:func:`perform_claim` is the one function here that writes: it stamps the
-claim through ``EscalationQueue.claim_policy_class``. The rest read the state
-file at most.
+:func:`perform_claim` and :func:`perform_release` are the two functions here
+that write: one stamps the claim through ``EscalationQueue.claim_policy_class``,
+the other clears it through ``EscalationQueue.release_policy_class`` (task 8477).
+The rest read the state file at most.
 
 This module also shapes the identity warning (S2 PRD ε, row 18a):
 :func:`with_identity_warning` adds ``identity_warning`` to a successful
@@ -40,6 +41,7 @@ from escalation.authority import (
     executor_refusal,
     halt_close_blockers,
     identity_required_refusal,
+    release_refusal,
     residue_close_blockers,
 )
 from escalation.models import RESOLUTION_CLASS_REQUIRED_CODE, CallerIdentity, Escalation
@@ -103,6 +105,23 @@ def read_class_states(queue_dir: Path) -> Mapping[str, ClassSwitch] | PolicyStat
         return exc
 
 
+def coordinator_must_wait(
+    record: Escalation,
+    class_states: Mapping[str, ClassSwitch] | PolicyStateUnreadable,
+    *,
+    now: datetime,
+) -> bool:
+    """True iff the coordinator must not resolve *record* yet (:func:`~escalation.authority.coordinator_denied`).
+
+    *class_states* is :func:`read_class_states`' answer. An unreadable state file
+    leaves the coordinator free: the executor is refused on that same file, so
+    nothing can race the coordinator.
+    """
+    if isinstance(class_states, PolicyStateUnreadable):
+        return False
+    return coordinator_denied(record, class_states, now=now)
+
+
 def identity_resolve_refusal(
     identity: str | None,
     rec: Escalation,
@@ -124,10 +143,10 @@ def identity_resolve_refusal(
     and the coordinator are gated here. The executor needs a
     ``resolution_class`` and a verdict of ``None`` from
     :func:`~escalation.authority.executor_refusal`. The coordinator is refused
-    while *rec* carries a fresh executor claim. *class_states* is
-    :func:`read_class_states`' answer; only the executor branch reads it, as it
-    does the pending cascade *candidates* and the *task_status* read a corroborated
-    row needs.
+    while *rec* carries a fresh executor claim on a class live on this queue
+    (:func:`coordinator_must_wait`). *class_states* is :func:`read_class_states`'
+    answer, and both branches read it. Only the executor branch reads the pending
+    cascade *candidates* and the *task_status* read a corroborated row needs.
     """
     if ruled_by_human is True and identity in RULED_BY_HUMAN_FORBIDDEN:
         return {
@@ -156,7 +175,7 @@ def identity_resolve_refusal(
             'policy_refusal': str(refusal.code),
             'policy_class': rec.policy_class,
         }
-    if identity == COORDINATOR_IDENTITY and coordinator_denied(rec, now):
+    if identity == COORDINATOR_IDENTITY and coordinator_must_wait(rec, class_states, now=now):
         return {
             'error': (
                 f'{rec.id} is claimed by the executor as {rec.policy_class!r} '
@@ -312,6 +331,40 @@ def perform_claim(
     result = queue.claim_policy_class(
         escalation_id, policy_class=policy_class, claimed_by=EXECUTOR_IDENTITY, refuse=refuse,
     )
+    if result.refusal is not None:
+        return result.refusal
+    if result.record is None:
+        return {'error': f'Escalation {escalation_id} not found or not pending'}
+    return result.record.to_dict()
+
+
+def perform_release(
+    queue: EscalationQueue,
+    *,
+    identity: str | None,
+    escalation_id: str,
+    now: datetime,
+) -> dict[str, Any]:
+    """Clear the executor's fresh claim on the record, then answer ``release_policy_class``.
+
+    The answer is the released record, or why the release was refused and
+    nothing was written. Only the executor may release, and only a fresh
+    executor claim (:func:`~escalation.authority.release_refusal`).
+    """
+    if identity != EXECUTOR_IDENTITY:
+        return _level_forbidden(f'only {EXECUTOR_IDENTITY} may release a policy-class claim')
+
+    def refuse(record: Escalation) -> dict[str, Any] | None:
+        refusal = release_refusal(record, now=now)
+        if refusal is None:
+            return None
+        return {
+            'error': refusal.detail,
+            'code': 'release_refused',
+            'policy_refusal': str(refusal.code),
+        }
+
+    result = queue.release_policy_class(escalation_id, refuse=refuse)
     if result.refusal is not None:
         return result.refusal
     if result.record is None:

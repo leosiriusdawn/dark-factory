@@ -50,7 +50,6 @@ from shared.locking import (
 from shared.mcp_envelope import (
     EnvelopeParseError,
     parse_tool_result,
-    tool_error_text,
 )
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY, carrier_held
@@ -83,7 +82,7 @@ from shared.status_paging import (
 from shared.task_claimant import has_live_claimant, is_stranded_blocked
 from shared.task_fields import train_id as train_id_of
 from shared.task_metadata import Milestone
-from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_metadata_wire import MetadataMode, coerce_task_metadata
 from shared.task_priorities import DEFAULT_TIER, PRIORITY_RANK, PRIORITY_TIERS
 from shared.task_read import (
     TaskAbsent,
@@ -157,6 +156,7 @@ from orchestrator.lock_table import (
     one_holder_per_key,
 )
 from orchestrator.main_health_fix_owner import is_main_health_fix
+from orchestrator.main_replay_conflict import MainReplayConflict
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
@@ -192,6 +192,7 @@ from orchestrator.queued_work_claim import (
     plan_built_on,
 )
 from orchestrator.queued_work_later_start import LaterStartVerdict, UnknownStreaks
+from orchestrator.queued_work_main_conflicts import LedgerLoad, MainConflicts
 from orchestrator.recovery_emission import (
     LeaveReason,
     RecoverySite,
@@ -249,6 +250,7 @@ from orchestrator.streaks import StreakCounter, StreakRegistry
 from orchestrator.strict_event_reads import task_ids_with_event
 from orchestrator.task_priority import TaskPriority
 from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
+from orchestrator.task_write import MetadataWriteFailed, metadata_write_failure
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
 from orchestrator.tip_checks import TipChecks
@@ -1074,6 +1076,15 @@ def _terminal_record_is_immutable(record: dict) -> bool:
     return declared_checks(metadata).is_empty and not awaits_scheduled_restart(metadata)
 
 
+def _revalidation_due(fetched_at: float | None, *, now: float, interval_secs: float) -> bool:
+    """Whether a cached checks-carrying terminal dep record must be re-fetched.
+
+    A record with no fetch stamp is due; one fetched *interval_secs* or more
+    ago is due (``delivered_checks.record_revalidate_interval_secs``, task 6656).
+    """
+    return fetched_at is None or now - fetched_at >= interval_secs
+
+
 class McpSessionLike(Protocol):
     """Structural interface for MCP session objects.
 
@@ -1146,8 +1157,8 @@ class SchedulerFacade(Protocol):
     async def get_status(self, task_id: str, /) -> str | None: ...
     async def get_task(self, task_id: str, /) -> dict | None: ...
     async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = ...,
-    ) -> bool: ...
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
+    ) -> None: ...
     async def amend_task_text(
         self,
         task_id: str,
@@ -1534,68 +1545,6 @@ def train_order_key(task: Mapping[str, Any]) -> tuple[int, int]:
         return (1, 0)
 
 
-def _reject_contradictory_metadata_mode(
-    metadata_mode: str | None, append: bool
-) -> None:
-    """Raise if a metadata write asks for both 'merge' and additive semantics.
-
-    THE single definition of the contradictory-pair rejection (task 3890),
-    shared by ``Scheduler.update_task`` and by the ``FakeMetadataBackend`` test
-    double in ``orchestrator/tests/_workflow_helpers.py``.  It lives at module
-    scope, and the fake calls THIS function rather than restating the
-    condition, so the double cannot drift back into being more permissive than
-    production: a later narrowing or widening of the rule lands in both callers
-    at once, by construction.  (Test-infrastructure-lies-about-production drift
-    is the exact failure class this guard was added to close, so re-opening it
-    by hand-copying the condition would be self-defeating.)
-
-    The check has to live client-side, not be delegated downwards: because
-    ``append`` is deliberately never forwarded on the wire by
-    ``Scheduler.update_task`` (``append=False`` would resolve to a destructive
-    REPLACE on the backend), the pair can never reach the backend's
-    ``sqlite_task_backend.py::_resolve_metadata_mode``, so without this every
-    orchestrator caller would be permanently exempt from any backend-side
-    rejection of it.  Task 3581 is the sibling backend fix for the same
-    contradiction one layer down, and it HAS landed — but that does not make
-    this one redundant belt-and-braces: because ``append`` never reaches the
-    wire, 3581's guard is structurally unreachable from any orchestrator
-    caller.  Exactly one guard fires per path — this one for orchestrator
-    callers, 3581's for direct-MCP callers (interactive / curator / recon) —
-    so removing either would leave its path unguarded.
-
-    Deliberately exactly one cell wide: ``('replace', True)`` (the sanctioned
-    destructive co-signal) and ``('additive', True)`` (both signals agree) stay
-    honored, and ``('merge', append=False/omitted)`` — the default-safe #4271
-    path — is untouched.  The *append* test is truthiness, NOT ``is True``,
-    deliberately: the mode resolver it guards reads ``'additive' if append``,
-    so an identity check would let a truthy non-bool (``append=1`` from a
-    dict-splat or a JSON-derived flag) slip past the guard while still reading
-    as additive intent to the resolver — resolving to 'merge' and forwarding
-    the very clobber this rejects.  Truthiness preserves the same one-cell
-    narrowness, since ``append=False``/omitted is falsy either way.
-
-    Raises
-    ------
-    ValueError
-        If ``metadata_mode='merge'`` is passed alongside a truthy ``append``.
-    """
-    if metadata_mode == 'merge' and append:
-        raise ValueError(
-            "Refusing a contradictory metadata_mode='merge' + append=True "
-            'update_task call: append=True asks for the ADDITIVE recursive '
-            "union merge while metadata_mode='merge' asks for a SHALLOW "
-            'last-write-wins overwrite, and there is no coherent way to do '
-            "both.  Resolving it silently to 'merge' overwrote nested keys "
-            "wholesale — a task's whole memory_hints blob (authored "
-            'entities/queries and all) replaced by the incoming stub '
-            'instead of unioned with it.  State intent explicitly: pass '
-            "metadata_mode='additive' (or append=True alone) to UNION "
-            'nested list/dict fields into the existing blob, or drop '
-            "append=True and keep metadata_mode='merge' to CONFIRM a "
-            'shallow top-level last-write-wins overwrite.'
-        )
-
-
 def _park_records(parks_by_owner: Mapping[str, Mapping[str, Any]]) -> dict[str, ParkRecord]:
     return {owner: ParkRecord.model_validate(rec) for owner, rec in parks_by_owner.items()}
 
@@ -1794,14 +1743,26 @@ class Scheduler:
         self._unfinished_deps = UnfinishedDependencyGraph.empty()
         # Starts on queued work (plans/start-on-queued-work-prd.md 5.4, 5.5):
         # refused starts kept until an attempt changes, the storm escape with
-        # its escalation, and the last reason each task was refused.  All
-        # dropped at a restart.  The storm escape's lambdas read the late
-        # attribute-injected escalation_queue at call time, as the
-        # work-product probe's do.
+        # its escalation, and the last reason each task was refused, all
+        # dropped at a restart; and the tasks whose own commits conflict with
+        # main alone, restored from their git-ref ledger (task 14698).  The
+        # storm escape's lambdas read the late attribute-injected
+        # escalation_queue at call time, as the work-product probe's do, and
+        # the main conflicts' emit reads event_store the same way.
         self._remembered_refusals = RememberedRefusals()
         self._storm_escapes = StormEscapes(
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+        )
+        self._main_conflicts = MainConflicts(
+            repo_root=config.project_root,
+            branch_prefix=config.git.branch_prefix,
+            main_ref=config.git.main_branch,
+            emit=lambda event_type, task_id, data: (
+                self.event_store.emit(event_type, task_id=task_id, data=data)
+                if self.event_store is not None else None
+            ),
+            on_lift=self._remembered_refusals.forget,
         )
         # Later starts that answered unknown in a row (task 12591): the bound
         # the storm escape cannot give, as each start ends that escape.
@@ -2223,15 +2184,21 @@ class Scheduler:
         # acceptable implicit reset, matching every other process-local
         # cache above). A cached record that DOES carry
         # metadata.delivered_checks is re-validated (re-fetched and the
-        # cache entry refreshed) on every sweep instead of served stale
-        # (task 2977) — otherwise an operator correcting a DONE dep's
-        # check descriptor in place, at a fixed main SHA, would be served
-        # the stale descriptor forever, freezing task 2975's descriptor-
-        # digest self-heal. The remaining accepted, rare staleness
-        # trade-off is narrower: adding delivered_checks to a previously-
-        # checkless, already-warmed record is not observed until an
-        # orchestrator restart resets the cache.
+        # cache entry refreshed) once its last fetch is
+        # delivered_checks.record_revalidate_interval_secs old (tasks 2977,
+        # 6656) instead of served stale forever — otherwise an operator
+        # correcting a DONE dep's check descriptor in place, at a fixed main
+        # SHA, would never be observed, freezing task 2975's
+        # descriptor-digest self-heal.
+        # The remaining accepted, rare staleness trade-off is narrower:
+        # adding delivered_checks to a previously-checkless, already-warmed
+        # record is not observed until an orchestrator restart resets the
+        # cache.
         self._terminal_dep_record_cache: dict[str, dict] = {}
+        # Monotonic time (self._time_source()) of each cached record's last
+        # successful fetch; written only beside the cache write in
+        # _apply_terminal_dep_records.
+        self._terminal_dep_record_fetched_at: dict[str, float] = {}
         self._streak_registry = StreakRegistry()
         self._streak_registry.register('external_unresolved', self._streak_external_unresolved)
         self._streak_registry.register('local_backfill', self._streak_local_backfill)
@@ -3011,13 +2978,11 @@ class Scheduler:
         if record is None:
             return RejoinWrite.BOUND_REACHED
         try:
-            written = await self.update_task(
+            await self.update_task(
                 task_id, {MERGE_REJOIN_METADATA_KEY: record.to_metadata()}, metadata_mode='merge',
             )
         except Exception as exc:
             raise RejoinStampUnwritten(task_id, f'update_task raised {exc!r:.300}') from exc
-        if not written:
-            raise RejoinStampUnwritten(task_id, 'update_task failed or was refused')
         await self.clear_claim_then_set_status(task_id, TaskStatus.PENDING)
         return RejoinWrite.PENDED
 
@@ -3064,17 +3029,16 @@ class Scheduler:
             reset = _landing_scoped_reset((task or {}).get('metadata') or {})
             if not reset:
                 return
-            written = await self.update_task(task_id, reset, metadata_mode='merge')
-        except Exception:
-            logger.warning(
-                'Task %s is done, but resetting its landing-scoped metadata %s raised',
-                task_id, sorted(reset) or '(row unread)', exc_info=True,
-            )
-            return
-        if not written:
+            await self.update_task(task_id, reset, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
             logger.warning(
                 'Task %s is done, but resetting its landing-scoped metadata %s did not '
-                'reach the store', task_id, sorted(reset),
+                'land: %s', task_id, sorted(reset), exc,
+            )
+        except Exception:
+            logger.warning(
+                'Task %s is done, but resetting its landing-scoped metadata %s did not '
+                'reach the store', task_id, sorted(reset) or '(row unread)', exc_info=True,
             )
 
     async def get_status(self, task_id: str) -> str | None:
@@ -4810,70 +4774,20 @@ class Scheduler:
         task_id: str,
         metadata: str | dict,
         *,
-        append: bool = False,
-        metadata_mode: str | None = None,
-    ) -> bool:
-        """Update task metadata via fused-memory. Returns True on success.
+        metadata_mode: MetadataMode,
+    ) -> None:
+        """Write task metadata via fused-memory; returning None means the backend acknowledged it.
 
-        Parameters
-        ----------
-        task_id:
-            The task whose metadata should be updated.
-        metadata:
-            New metadata as a dict or pre-serialised JSON string.
-        metadata_mode:
-            Explicit merge mode forwarded to fused-memory (#1827 contract).
-            ``'merge'`` (default): shallow last-write-wins — omitted keys are
-            preserved, supplied keys overwrite wholesale.  This is the #4271
-            fix: no-append callers (prd-tagger, auto-eval back-link) now
-            preserve sibling keys like _causation_id and
-            memory_hints instead of silently clobbering them.  Passing
-            ``'merge'`` together with ``append=True`` is a contradiction and
-            raises :class:`ValueError` — see the ``append`` parameter below.
-            ``'additive'``: recursive list-union, dict-recursive, scalar
-            OLD-wins.  Use for list-growth writes (e.g. dry_run_proposals).
-            ``'replace'``: whole-blob overwrite, delete-by-omission.  Also
-            the sanctioned repair path if a task's persisted metadata is
-            corrupt (non-dict): under ``'merge'`` or ``'additive'``, the
-            backend will raise the corrupt-blob guard rather than silently
-            overwriting, so a corrupted blob requires an explicit
-            ``metadata_mode='replace'`` call to repair.
-        append:
-            Legacy shorthand kept for back-compat.  Resolved to
-            ``'additive'`` when ``True``.  Precedence: ``metadata_mode`` >
-            ``append`` > merge, with ONE carve-out: ``metadata_mode='merge'``
-            alongside ``append=True`` is **rejected** as a contradiction
-            rather than silently letting 'merge' win (see Raises).  The other
-            explicit/append combinations are honored unchanged —
-            ``('replace', True)`` stays 'replace' (the sanctioned destructive
-            co-signal) and ``('additive', True)`` stays 'additive' (both
-            signals agree).
+        Raises ``MetadataWriteFailed`` on every tool error, structured
+        rejection, ``isError`` reply and transport exception, so the caller's
+        handler owns the policy for a write that did not land.
 
-        Raises
-        ------
-        ValueError
-            If ``metadata_mode='merge'`` is passed alongside a truthy
-            ``append`` — see ``_reject_contradictory_metadata_mode``.
+        *metadata* is a dict or a pre-serialised JSON string. *metadata_mode*
+        is forwarded verbatim; its semantics are defined at
+        ``shared/src/shared/task_metadata_wire.py::MetadataMode``. ``'replace'``
+        is the only repair path for a corrupt (non-dict) persisted blob, which
+        the backend refuses to overwrite under the other two modes.
         """
-        # The contradictory-pair guard has to live HERE, client-side, and not be
-        # delegated downwards: because 'append' is deliberately never forwarded
-        # on the wire (see below), the pair can never reach the backend's
-        # _resolve_metadata_mode, so without this check every orchestrator
-        # caller would be permanently exempt from any backend-side rejection of
-        # it.  The condition and its message live in the module-level
-        # ``_reject_contradictory_metadata_mode`` (which carries the full
-        # rationale, the one-cell-narrowness carve-outs, and why the *append*
-        # test is truthiness rather than ``is True``) so the FakeMetadataBackend
-        # test double can call the SAME function instead of restating it and
-        # drifting.
-        _reject_contradictory_metadata_mode(metadata_mode, append)
-        # Resolve mode: explicit metadata_mode wins; append=True → additive;
-        # default → merge (the #4271 fix — NOT replace).
-        # NEVER forward 'append' on the wire: append=False resolves to REPLACE
-        # on the backend, which would re-introduce the sibling-clobber bug.
-        mode = metadata_mode if metadata_mode is not None else (
-            'additive' if append else 'merge'
-        )
         # fused-memory update_task expects metadata as a JSON string
         if isinstance(metadata, dict):
             metadata = json.dumps(metadata)
@@ -4881,9 +4795,14 @@ class Scheduler:
             'id': task_id,
             'metadata': metadata,
             'project_root': self._project_root,
-            'metadata_mode': mode,
+            'metadata_mode': metadata_mode,
         }
-        return await self._dispatch_update_task(task_id, arguments)
+        try:
+            result = await self.dispatch_tool('update_task', arguments, timeout=15)
+        except Exception as exc:
+            raise MetadataWriteFailed.unreachable(task_id, exc) from exc
+        if (failure := metadata_write_failure(task_id, result)) is not None:
+            raise failure
 
     async def amend_task_text(
         self,
@@ -4900,7 +4819,7 @@ class Scheduler:
         A compare-and-swap: fused-memory's ``update_task`` refuses the write
         when the stored description and details no longer fingerprint to
         *expected_text_fp* (task 4650). Returns False on that refusal, any
-        other rejection, or a transport failure.
+        other rejection, or a transport failure, logging one WARNING.
         """
         arguments: dict = {
             'id': task_id,
@@ -4912,38 +4831,16 @@ class Scheduler:
         }
         if title is not None:
             arguments['title'] = title
-        return await self._dispatch_update_task(task_id, arguments)
-
-    async def _dispatch_update_task(self, task_id: str, arguments: dict) -> bool:
-        """Send fused-memory ``update_task``; True only when it neither errored nor rejected."""
         try:
-            result = await self.dispatch_tool(
-                'update_task',
-                arguments,
-                timeout=15,
-            )
-            # MCP tool errors return in the response body, not as exceptions
-            content = result.get('result', result) if isinstance(result, dict) else result
-            if isinstance(content, dict) and (text := tool_error_text(content)) is not None:
-                logger.error(f'Failed to update task {task_id}: {text}')
-                return False
-            # Structured rejections (e.g. LockCharterViolation, ValidationError)
-            # come back with rejection fields nested under result['structuredContent']
-            # (or, as a fallback, in a JSON text content block).  On the production
-            # HTTP/mcp_call wire path, content = result['result'] is the CallToolResult
-            # dict, so content.get('error_type') is always None — the fields are one
-            # level deeper.  Delegate to parse_rejection(result) which
-            # correctly unwraps both shapes (mirrors set_task_status).
-            if (rej := parse_rejection(result)) is not None:
-                logger.error('Failed to update task %s: rejected %r', task_id, dict(rej.payload))
-                return False
-            return True
-        except Exception as e:
-            logger.exception(
-                'Failed to update task %s: %s: %s',
-                task_id, type(e).__name__, e,
-            )
+            result = await self.dispatch_tool('update_task', arguments, timeout=15)
+        except Exception as exc:
+            failure: MetadataWriteFailed | None = MetadataWriteFailed.unreachable(task_id, exc)
+        else:
+            failure = metadata_write_failure(task_id, result)
+        if failure is not None:
+            logger.warning('Task text amendment not written: %s', failure)
             return False
+        return True
 
     def _deps_satisfied(
         self,
@@ -5526,8 +5423,19 @@ class Scheduler:
         return dependency_start_refusal(
             task, sealed_dependencies, tip_checks,
             deterministic=self.is_deterministic(task),
-            escaped=self._storm_escapes.escaped(tid),
+            ordinary_only=self._ordinary_only(tid),
         )
+
+    def _ordinary_only(self, task_id: str) -> QueuedWorkRefusal | None:
+        """Why *task_id* is offered only ordinary starts, if it is (PRD 5.4): the storm escape first, then a conflict with main alone."""
+        if self._storm_escapes.escaped(task_id):
+            return QueuedWorkRefusal.STORM_ESCAPE
+        suppressing = self._main_conflicts.suppressing(
+            task_id,
+            wall_now=self._wall_now().timestamp(),
+            retry_secs=self.config.early_start.main_conflict_retry_secs,
+        )
+        return None if suppressing is None else QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
 
     def _bump_skip(
         self,
@@ -6388,9 +6296,11 @@ class Scheduler:
         """Backfill fetched TERMINAL dep records missing from tasks_by_id.
 
         Reads: ``ctx.tasks``, ``ctx.status_map``, ``ctx.tasks_by_id``,
-        ``self._terminal_dep_record_cache``.
+        ``self._terminal_dep_record_cache``,
+        ``self._terminal_dep_record_fetched_at``.
         Writes: ``ctx.terminal_dep_records`` (task 2692, δ/ε follow-up),
-        ``self._terminal_dep_record_cache``.
+        ``self._terminal_dep_record_cache``,
+        ``self._terminal_dep_record_fetched_at``.
         Runs immediately after ``backfill_dep_status`` (so ``status_map`` is
         already populated) and before ``delivered_check_gate`` and the
         dispatch loops — all of which consult
@@ -6424,18 +6334,20 @@ class Scheduler:
         still awaiting its restart (whose ``deploy_state.phase`` the
         settler advances later). Without this, every pending task's
         completed local deps would be re-fetched on EVERY tick forever. A
-        mutable cached record is instead treated as a cache MISS and
-        re-fetched every sweep (task 2977, closing the loop with task
-        2975's descriptor-digest
+        cached checks-carrying record is served while its last fetch is
+        younger than ``config.delivered_checks.record_revalidate_interval_secs``
+        and re-fetched once due (:func:`_revalidation_due`; tasks 2977 and
+        6656, closing the loop with task 2975's descriptor-digest
         self-heal): otherwise an operator's in-place correction of a DONE
-        dep's check descriptor, at a fixed main SHA, would be served
-        stale forever, since this phase is the sole source
-        ``ctx.terminal_dep_records`` is populated from. Only dep_ids that
-        miss this cache (absent, or present-but-checks-carrying) are
-        actually fetched below (and then (re)stashed into it for next
-        time). Boundary: adding delivered_checks to a previously-checkless,
-        already-warmed record is not observed until an orchestrator
-        restart resets the cache.
+        dep's check descriptor, at a fixed main SHA, would be served stale
+        forever, since this phase is the sole source
+        ``ctx.terminal_dep_records`` is populated from. Records fetched at
+        most budget-per-tick also come due at most budget-per-tick. Only
+        dep_ids that miss this cache (absent, held, or checks-carrying and
+        due) are actually fetched below (and then (re)stashed into it for
+        next time). Boundary: adding delivered_checks to a
+        previously-checkless, already-warmed record is not observed until
+        an orchestrator restart resets the cache.
 
         Those still-uncached fetches are further bounded by
         ``config.delivered_checks.max_record_fetches_per_tick``. A tick with
@@ -6446,7 +6358,7 @@ class Scheduler:
         dep is fail-safe: the held record is still served, and the
         never-cached dep is named in ``ctx.deferred_terminal_deps`` so its
         dependents wait (UNKNOWN on the scheduled-deploy arm). A deferred
-        checks-carrying re-validation is not served and fails open that
+        due checks-carrying re-validation is not served and fails open that
         tick, like a failed fetch. Bound:
         never-cached ids get max(1, budget - H) slots per tick, H being
         that tick's held re-validations, so after a restart N of them are
@@ -6462,7 +6374,7 @@ class Scheduler:
         releases them, so without that cap they would starve never-cached
         ids forever once H >= budget. At budget 1 held re-validations wait
         while any never-cached id waits, even one that never fetches (their
-        holds stay). Then never-cached ids, then checks-carrying
+        holds stay). Then never-cached ids, then due checks-carrying
         re-validations (task 2977), so re-validation churn never starves a
         brand-new dep; each group is sorted independently. Re-validation is
         self-limiting: only deps of still-PENDING dependents are ``needed``.
@@ -6503,8 +6415,9 @@ class Scheduler:
     ) -> TerminalRecordRead:
         """The read part of the terminal-record backfill: serve from the cache, fetch the rest.
 
-        Reads ``self._terminal_dep_record_cache`` by key only and never adds
-        to it.  It never raises: this is the backfill's one fail-safe.  An
+        Reads ``self._terminal_dep_record_cache`` and
+        ``self._terminal_dep_record_fetched_at`` by key only and never adds to
+        either.  It never raises: this is the backfill's one fail-safe.  An
         unexpected failure logs a WARNING and answers with what was planned
         before it, so a failed fetch still serves the cached records (a held
         record stays held) and still names the deferred deps, while each of
@@ -6547,11 +6460,14 @@ class Scheduler:
         held: set[str] = set()
         new: list[str] = []
         revalidate: list[str] = []
+        now = self._time_source()
+        interval_secs = self.config.delivered_checks.record_revalidate_interval_secs
         for dep_id in needed:
             cached = self._terminal_dep_record_cache.get(dep_id)
-            # A warmed record skips the re-fetch ONLY while immutable; a held
-            # record is served AND re-fetched, since only an affirmative
-            # fresh read releases its hold (see the phase docstring).
+            # A warmed record skips the re-fetch while immutable or, if it
+            # carries checks, until its re-validation is due; a held record
+            # is served AND re-fetched, since only an affirmative fresh read
+            # releases its hold (see the phase docstring).
             if cached is None:
                 new.append(dep_id)
             elif _terminal_record_is_immutable(cached):
@@ -6559,6 +6475,12 @@ class Scheduler:
             elif awaits_scheduled_restart(cached.get('metadata')):
                 served[dep_id] = cached
                 held.add(dep_id)
+            elif not _revalidation_due(
+                self._terminal_dep_record_fetched_at.get(dep_id),
+                now=now,
+                interval_secs=interval_secs,
+            ):
+                served[dep_id] = cached
             else:
                 revalidate.append(dep_id)
         if not (held or new or revalidate):
@@ -6602,6 +6524,7 @@ class Scheduler:
             record = read.fetched.get(dep_id)
             if record is not None:
                 self._terminal_dep_record_cache[dep_id] = record
+                self._terminal_dep_record_fetched_at[dep_id] = self._time_source()
             elif dep_id in read.held:
                 logger.warning(
                     'acquire_next: terminal dep %s record fetch '
@@ -7402,8 +7325,21 @@ class Scheduler:
         return _CONTINUE
 
     async def _read_queued_work(self, ctx: TickContext) -> None:
-        """Fill ``ctx.sealed_tasks`` and ``ctx.tip_checks``, then record each waiting dependent's refusal."""
+        """Fill ``ctx.sealed_tasks``; while any task is sealed, refresh the tasks that conflict with main alone; fill ``ctx.tip_checks``, then record each waiting dependent's refusal.
+
+        With nothing sealed no start can be built on queued work, so the
+        refresh, which reads git, waits for a pass that has a sealed task.
+        """
         ctx.sealed_tasks = frozenset(task_id for task_id in ctx.tasks_by_id if self._is_sealed(task_id))
+        if ctx.sealed_tasks:
+            early_start = self.config.early_start
+            await self._main_conflicts.refresh(
+                [str(task.get('id')) for task in ctx.tasks if task.get('status') == TaskStatus.PENDING],
+                now=self._time_source(),
+                wall_now=self._wall_now().timestamp(),
+                poll_secs=early_start.settle_poll_secs,
+                retry_secs=early_start.main_conflict_retry_secs,
+            )
         waiting = self._waiting_on_sealed(ctx.tasks, ctx.sealed_tasks)
         for dependency in sorted(frozenset().union(*waiting.values())):
             ctx.tip_checks[dependency] = await self._tip_verdict(ctx.tasks_by_id[dependency])
@@ -8712,7 +8648,7 @@ class Scheduler:
             dependencies=dependencies,
             holds_keys=self.lock_table.is_held(task_id),
             train_member=train_id_of(task) is not None,
-            escaped=self._storm_escapes.escaped(task_id),
+            ordinary_only=self._ordinary_only(task_id),
             requester_sealed=self.lock_table.counts_as_sealed(task_id),
             switch_on=self.config.early_start.enabled,
             paused=self._queued_work_pause.paused,
@@ -8770,6 +8706,26 @@ class Scheduler:
         section 9, "T9. Operator views and the wait report").
         """
         return self._queued_work_refusals.get(task_id)
+
+    async def note_replay_conflict(self, task_id: str) -> None:
+        """*task_id*'s start on queued work was refused as replay_conflicts: offer it only ordinary starts if its own commits conflict with main alone (PRD 5.4).
+
+        The LaunchScheduler port T5's abandon calls
+        (orchestrator/src/orchestrator/queued_work_launch.py).  Never raises.
+        """
+        await self._main_conflicts.note_replay_conflict(
+            task_id,
+            wall_now=self._wall_now().timestamp(),
+            retry_secs=self.config.early_start.main_conflict_retry_secs,
+        )
+
+    def queued_work_main_conflict(self, task_id: str) -> MainReplayConflict | None:
+        """The verdict that *task_id*'s own commits conflict with main alone, if one is held. A READ."""
+        return self._main_conflicts.verdict(task_id)
+
+    def queued_work_main_conflict_ledger(self) -> LedgerLoad:
+        """How this start restored the conflicts with main alone from their ledger. A READ."""
+        return self._main_conflicts.ledger_load
 
     def remember_start_refusal(
         self,
@@ -9546,8 +9502,8 @@ class Scheduler:
         yield no derived modules, and fall back to ``task-<id>`` (under-locking).
 
         Returns the file set now on record (``_declared_file_set`` of the
-        written list) when ``update_task`` reports success, ``None``
-        otherwise.  Logs a warning on failure but never raises — callers that
+        written list) when the write lands, ``None`` when ``update_task``
+        raises ``MetadataWriteFailed``.  Logs a warning on failure but never raises — callers that
         have already applied the in-memory narrowing should continue even when
         the durable write fails (reconcile/next-plan will retry).
         """
@@ -9567,14 +9523,16 @@ class Scheduler:
                 dropped,
             )
         merged = {**fresh_md, 'files': honest}
-        if await self.update_task(task_id, merged):
-            return _declared_file_set(honest)
-        logger.warning(
-            'Task %s: metadata.files persist failed (non-critical — '
-            'in-memory state already applied; reconcile/next-plan will retry).',
-            task_id,
-        )
-        return None
+        try:
+            await self.update_task(task_id, merged, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s: metadata.files persist failed (non-critical — '
+                'in-memory state already applied; reconcile/next-plan will retry): %s',
+                task_id, exc,
+            )
+            return None
+        return _declared_file_set(honest)
 
     async def acquire_uncontested(
         self, task_id: str, modules: list[str], *, reason: str,

@@ -436,8 +436,8 @@ async def _run_unblock(*, config, scheduler, worktree: Path,
 def _routing_mirror_calls(scheduler) -> list:
     """The ``scheduler.update_task`` calls that mirror ``metadata.routing``
     (positional ``(task_id, {'routing': …})`` + ``metadata_mode='merge'``) —
-    distinct from the dry-run proposal persist (``append=True``) and the
-    keep-last trim (positional metadata, no mode)."""
+    distinct from the dry-run proposal persist (``metadata_mode='additive'``)
+    and the keep-last trim (a whole-blob ``'merge'`` write)."""
     return [
         c for c in scheduler.update_task.call_args_list
         if c.kwargs.get('metadata_mode') == 'merge'

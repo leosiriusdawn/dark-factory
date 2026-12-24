@@ -730,7 +730,7 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
     single observable signal that the ambient dependency exists.
 
     The post-fix GREEN is reachable rather than assumed, measured at the same
-    base: ``_discover_module_configs``, ``derive_verify_plan`` and
+    base: ``config.discover_module_configs``, ``derive_verify_plan`` and
     ``verify._executed_module_configs_from_plan`` are unaffected by the
     poisoned env.
 
@@ -898,7 +898,7 @@ def test_scripts_diff_is_lint_gated(
     # POSIX prefix that for_module resolves by.
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk (task 3445), so nothing below can '
+        f'config.discover_module_configs walk (task 3445), so nothing below can '
         f'gate a {MODULE_PREFIX}/ diff. Discovered: {sorted(discovered)}'
     )
 
@@ -913,7 +913,7 @@ def test_scripts_diff_is_lint_gated(
     # verify. A prefix deeper than lock_depth is honoured by
     # run_full_verification (which iterates module_configs.values() directly)
     # but unreachable via scheduler/workflow, which pass normalize_lock-
-    # truncated keys; config._discover_module_configs only WARNS, it does not
+    # truncated keys; config.discover_module_configs only WARNS, it does not
     # fail, so nothing but this assertion would surface the mismatch.
     cfg = OrchestratorConfig(project_root=REPO_ROOT)
     prefix_depth = len(MODULE_PREFIX.split('/'))
@@ -923,7 +923,7 @@ def test_scripts_diff_is_lint_gated(
         'workflow._resolve_module_configs truncate module paths to lock_depth '
         'components via shared.locking.normalize_lock, so this config would be '
         'unreachable through the path that dispatches verify — '
-        'config._discover_module_configs logs a warning for exactly this case '
+        'config.discover_module_configs logs a warning for exactly this case '
         'and carries on'
     )
 
@@ -1301,7 +1301,7 @@ def test_type_gates_resolve_pyright_without_npx(
     candidate for this. That file's
     ``test_no_discovered_module_config_shells_a_guarded_command_through_npx``
     and ``test_every_discovered_pyright_type_gate_resolves_through_uv_run``
-    walk all nine configs ``config._discover_module_configs`` returns, and it
+    walk all nine configs ``config.discover_module_configs`` returns, and it
     was GENERALISED FROM these per-module guards after both existed rather
     than bolted on ahead of them. Only two of this guard's five assertions
     were promoted repo-wide: the exact-token ``npx`` ban, and the "pyright
@@ -1343,7 +1343,7 @@ def test_type_gates_resolve_pyright_without_npx(
         mc = discovered.get(prefix)
         assert mc is not None, (
             f'{prefix}/orchestrator.yaml is no longer discovered by '
-            '_discover_module_configs, so its type gate cannot be checked '
+            'config.discover_module_configs, so its type gate cannot be checked '
             '(task 4358)'
         )
         cmd = mc.type_check_command
@@ -1502,7 +1502,7 @@ def test_scripts_full_suite_pytest_covers_scripts_tests(
     # TypeError rather than on the claim.
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk, so nothing below can gate a '
+        f'config.discover_module_configs walk, so nothing below can gate a '
         f'{MODULE_PREFIX}/ diff. Discovered: {sorted(discovered)}'
     )
     mc = discovered[MODULE_PREFIX]
@@ -1765,7 +1765,7 @@ def test_root_fleet_chain_and_scripts_module_agree_on_the_scripts_suites(
     discovered = discover_module_configs()
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk. Discovered: {sorted(discovered)}'
+        f'config.discover_module_configs walk. Discovered: {sorted(discovered)}'
     )
     mc = discovered[MODULE_PREFIX]
     assert mc.test_command, (

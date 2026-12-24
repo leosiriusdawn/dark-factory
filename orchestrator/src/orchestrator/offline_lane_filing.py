@@ -3,9 +3,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from types import MappingProxyType
 from typing import Any
 
 MAX_TESTS_SHOWN = 10
@@ -294,13 +295,27 @@ def _covered_nodes(metadata: Mapping[str, Any], command: str) -> Sequence[str]:
     return legacy if isinstance(legacy, list) else ()
 
 
+#: For one lane command and the nodes the lane is about to file for, each of those nodes another owner (the
+#: known-red book) already holds, to that owner's fix task.
+BookOwners = Callable[[str, Collection[str]], Mapping[str, str]]
+
+_NOTHING_OWNED: Mapping[str, str] = MappingProxyType({})
+
+
+def no_book_owners(command: str, nodes: Collection[str]) -> Mapping[str, str]:
+    """No other owner holds any node."""
+    return _NOTHING_OWNED
+
+
 def covering_lane_task(
-    tasks: Mapping[str, Mapping[str, Any]], command: str, node: str,
+    tasks: Mapping[str, Mapping[str, Any]], command: str, node: str, owned: Mapping[str, str] = _NOTHING_OWNED,
 ) -> str | None:
-    """The first of *tasks* (task id to task, in lookup order) whose lane metadata
-    covers *node* of *command*. A pre-cutover task names no command, so its
-    ``failing_tests`` cover a node of any command.
+    """The task covering *node* of *command*: the fix task of another owner holding it (*owned*), else the
+    first of *tasks* (task id to task, in lookup order) whose lane metadata covers it. A pre-cutover task
+    names no command, so its ``failing_tests`` cover a node of any command.
     """
+    if node in owned:
+        return owned[node]
     for task_id, task in tasks.items():
         metadata = task.get('metadata')
         if not isinstance(metadata, Mapping) or metadata.get(SPAWN_CONTEXT_KEY) != SPAWN_CONTEXT:

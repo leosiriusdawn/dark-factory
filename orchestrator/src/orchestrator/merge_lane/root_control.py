@@ -19,6 +19,7 @@ from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.known_red_wire import CoveredCheck
 from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeProblem, TreeRun, run_tree
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_evidence import (
@@ -68,6 +69,16 @@ class FileCheck:
         """The module prefix of *file*; None for a file of the root module."""
         prefix = self.file[: -len(_file_part(self.test_id))].rstrip('/')
         return prefix or None
+
+    @property
+    def covered(self) -> CoveredCheck:
+        """This check as a runner sees it in a known-red cover (known_red_wire.py)."""
+        return CoveredCheck(module=self.module, test_id=self.test_id, file=self.file)
+
+    @classmethod
+    def of_covered(cls, covered: CoveredCheck) -> FileCheck:
+        """The check a runner named in a cover or in ``VerifyResult.over_known_red``."""
+        return cls(Check(CheckKind.TEST, None, covered.test_id), covered.file)
 
     @property
     def run_check(self) -> Check:

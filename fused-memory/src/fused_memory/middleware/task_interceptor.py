@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import copy
 import dataclasses
 import json
 import logging
@@ -22,6 +23,7 @@ from shared.cancel_dispositions import (
     DispositionSource,
     sibling_lookup_values,
 )
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS
 from shared.declared_files import (
     DECLARED_FILES_KEY,
     FilesToModifyRetiredError,
@@ -124,7 +126,6 @@ from fused_memory.middleware.cancel_children_gate import (
     parse_cancel_request,
     stamped_dispositions,
 )
-from fused_memory.middleware.candidate_key import normalize_title
 from fused_memory.middleware.combine_defects import combine_defect_events
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
@@ -299,6 +300,7 @@ from fused_memory.reconciliation.consolidation_gate import (
 from fused_memory.reconciliation.stale_gate_citation_guard import (
     stale_gate_citation_error,
 )
+from fused_memory.utils.candidate_key import normalize_title
 from fused_memory.utils.data_dir import dark_factory_data_dir
 
 if TYPE_CHECKING:
@@ -313,7 +315,6 @@ if TYPE_CHECKING:
     from fused_memory.recon_state.backlog_policy import BacklogPolicy
     from fused_memory.recon_state.bulk_reset_guard import BulkResetGuard
     from fused_memory.recon_state.event_queue import EventQueue
-    from fused_memory.reconciliation.targeted import TargetedReconciler
     from fused_memory.services.write_journal import WriteJournal
 
 logger = logging.getLogger(__name__)
@@ -330,6 +331,21 @@ _T = TypeVar('_T')
 # dict). The gate decision itself is
 # ``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``.
 _GATE_MARKER_KEYS = ('execution_class', 'operational_mode', 'task_kind', 'always_escalates')
+
+class TaskTransitionReconciler(Protocol):
+    """What the interceptor calls on a trigger transition; implemented by reconciliation/targeted.py::TargetedReconciler."""
+
+    async def reconcile_task(
+        self,
+        *,
+        task_id: str,
+        transition: str,
+        project_id: str,
+        task_before: dict,
+        project_root: str,
+        cancel_cause: CancelDispositionEntryVariant | None = None,
+    ) -> dict: ...
+
 
 class JournalledRefusal(Protocol):
     """A gate refusal the interceptor journals as a failed status write and returns as its wire dict."""
@@ -801,7 +817,7 @@ class TaskInterceptor:
     def __init__(
         self,
         taskmaster: TaskStore | None,
-        targeted_reconciler: 'TargetedReconciler | None',
+        targeted_reconciler: TaskTransitionReconciler | None,
         event_buffer: EventBuffer,
         config: 'FusedMemoryConfig | None' = None,
         escalator: 'CuratorEscalator | None' = None,
@@ -3350,7 +3366,7 @@ class TaskInterceptor:
             title=title,
             description=str(kwargs.get('description') or ''),
             details=str(kwargs.get('details') or ''),
-            files_to_modify=files,
+            files=files,
             priority=str(kwargs.get('priority') or 'medium'),
             spawned_from=spawned_from_of(meta),
             spawn_context=str(meta.get('spawn_context') or 'manual'),
@@ -3387,7 +3403,7 @@ class TaskInterceptor:
         if registry is None:
             return PathGuardVerdict(outcome='ok', project_id=project_id)
         files = (
-            candidate.files_to_modify if candidate is not None
+            candidate.files if candidate is not None
             else self._extract_meta_files(kwargs)
         )
         return check_files_for_scope(files, project_id, registry)
@@ -3420,7 +3436,7 @@ class TaskInterceptor:
         if registry is None:
             return None
         files = (
-            candidate.files_to_modify if candidate is not None
+            candidate.files if candidate is not None
             else self._extract_meta_files(kwargs)
         )
         return all_files_foreign_owner(files, project_id, registry)
@@ -3593,6 +3609,8 @@ class TaskInterceptor:
         kwargs: dict[str, Any],
         project_root: str,
         project_id: str,
+        *,
+        cap_wait_sanity_secs: float | None = None,
     ) -> None:
         """Soft-signal branch: adjudicate a fileless misfile candidate.
 
@@ -3627,6 +3645,15 @@ class TaskInterceptor:
           is solely about producing a signal where none exists at all.
         * PROSE-ADVISORY fired — already stamped and escalated; running here
           would double-stamp.
+
+        A CAPPED inline adjudication (task 14768) is deferred, never censused
+        as a failure: :meth:`_defer_soft_scope_branch` re-runs this branch in a
+        tracked background task with *cap_wait_sanity_secs* set to the shared
+        default patience, on a deep copy of *kwargs* because the submission
+        has moved on by then.  That run's census line (``deferred=True``) and
+        enforce-mode advisory are its product; its metadata stamp lands only
+        on the copy.  ``None`` (the inline call) means the adjudicator's own
+        inline bound.
         """
         finding = self._soft_scope_check(candidate, kwargs, project_id)
         adjudicator = self._path_scope_adjudicator
@@ -3641,6 +3668,10 @@ class TaskInterceptor:
         # matched on, via the same extraction helper.
         title, description, details = self._soft_scope_texts(candidate, kwargs)
         prompt_description = '\n'.join(p for p in (description, details) if p)
+        patience = (
+            {} if cap_wait_sanity_secs is None
+            else {'cap_wait_sanity_secs': cap_wait_sanity_secs}
+        )
         try:
             adjudication = await adjudicator.adjudicate(
                 title=title,
@@ -3649,6 +3680,7 @@ class TaskInterceptor:
                 project_id=project_id,
                 suggested_project=finding.suggested_project,
                 project_root=project_root,
+                **patience,
             )
         except Exception:
             # adjudicate() is documented never to raise, but this branch is a
@@ -3661,6 +3693,15 @@ class TaskInterceptor:
                 'treating as no-signal',
                 project_id,
                 exc_info=True,
+            )
+            return None
+
+        kinds = ','.join(sig.kind for sig in finding.signals)
+        deferred_run = cap_wait_sanity_secs is not None
+        if getattr(adjudication, 'capped', False) and not deferred_run:
+            self._defer_soft_scope_branch(
+                candidate, kwargs, project_root, project_id,
+                kinds=kinds, suggested_project=finding.suggested_project,
             )
             return None
 
@@ -3678,12 +3719,13 @@ class TaskInterceptor:
         enforced = soft_scope_enforced()
         logger.warning(
             'soft_scope_lint.flagged kinds=%s suggested_project=%s '
-            'verdict=%s failed=%s enforced=%s',
-            ','.join(sig.kind for sig in finding.signals),
+            'verdict=%s failed=%s enforced=%s deferred=%s',
+            kinds,
             finding.suggested_project,
             getattr(adjudication, 'verdict', None),
             getattr(adjudication, 'failed', None),
             enforced,
+            deferred_run,
         )
 
         # ENFORCE — advisory only, and ONLY on an affirmatively CONFIRMED
@@ -3717,6 +3759,56 @@ class TaskInterceptor:
             kwargs, transport, source='soft-signal',
         )
         return None
+
+    def _defer_soft_scope_branch(
+        self,
+        candidate: CandidateTask | None,
+        kwargs: dict[str, Any],
+        project_root: str,
+        project_id: str,
+        *,
+        kinds: str,
+        suggested_project: str | None,
+    ) -> None:
+        """Re-run a capped soft-scope adjudication in a tracked background task.
+
+        The ``soft_scope_lint.deferred`` line is written before the wait, so a
+        firing whose deferred run a restart loses is still counted: it is a
+        deferral with no ``deferred=True`` census line after it.  The deferred
+        run has no caller left to see it raise, so its own done-callback logs
+        the failure when it happens rather than at :meth:`drain`.
+        """
+        logger.warning(
+            'soft_scope_lint.deferred kinds=%s suggested_project=%s enforced=%s',
+            kinds, suggested_project, soft_scope_enforced(),
+        )
+        deferred = asyncio.create_task(
+            self._soft_scope_branch(
+                candidate, copy.deepcopy(kwargs), project_root, project_id,
+                cap_wait_sanity_secs=DEFAULT_CAP_WAIT_SANITY_SECS,
+            ),
+            name=f'soft-scope-deferred-{project_id}',
+        )
+        self._background_tasks.add(deferred)
+        deferred.add_done_callback(self._background_tasks.discard)
+        deferred.add_done_callback(
+            lambda t: self._log_soft_scope_deferral_failure(
+                t, project_id=project_id, suggested_project=suggested_project,
+            ),
+        )
+
+    @staticmethod
+    def _log_soft_scope_deferral_failure(
+        task: asyncio.Task, *, project_id: str, suggested_project: str | None,
+    ) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(
+                'soft_scope_lint.deferred_run_failed project_id=%s suggested_project=%s',
+                project_id, suggested_project, exc_info=exc,
+            )
 
     def _escalation_suggested_root(self, suggested_project: str | None) -> str | None:
         """Resolve the filesystem root of *suggested_project*, or ``None``.
@@ -4432,17 +4524,17 @@ class TaskInterceptor:
         # The curator already produced the coherent rewrite — push it to the
         # backend as structured fields. No prompt, no LLM rewrite at the
         # write boundary; sqlite writes the columns directly. The
-        # files_to_modify list is encoded into details (no dedicated
+        # rewrite's files list is encoded into details (no dedicated
         # column; readers parse it back from the FILES_TO_MODIFY marker —
         # kept for compatibility with existing parsers).
-        files_block = '\n'.join(f'  - {f}' for f in rt.files_to_modify)
+        files_block = '\n'.join(f'  - {f}' for f in rt.files)
         details_with_files = f'FILES_TO_MODIFY:\n{files_block}\n\nDETAILS:\n{rt.details}'
         combine_keys: dict[str, Any] = {
             'curator_action': 'combine',
             'curator_justification': decision.justification[:500],
             'combined_at': datetime.now(UTC).isoformat(),
             DECLARED_SCOPE_METADATA_KEY: derive_declared_scope(
-                rt.files_to_modify, rt.description, rt.details, basis='combine',
+                rt.files, rt.description, rt.details, basis='combine',
             ).model_dump(),
         }
         if items_after:
@@ -5848,7 +5940,7 @@ class TaskInterceptor:
                 task_id=task_id,
                 title=candidate.title,
                 description=candidate.description,
-                files_to_modify=candidate.files_to_modify,
+                files=candidate.files,
                 read_statuses=lambda ids: tm.get_statuses(project_root, ids=ids),
                 threshold=curator_cfg.zot_duplicate_score_threshold,
                 limit=curator_cfg.zot_duplicate_search_limit,
@@ -8023,7 +8115,7 @@ def _combine_fold(
     try:
         items_before = _stored_items(target_title, target_meta)
         extra = task_items(
-            title=candidate.title, files=candidate.files_to_modify, metadata=candidate_meta,
+            title=candidate.title, files=candidate.files, metadata=candidate_meta,
         )
         items_after = merge_items(items_before, extra)
     except FollowupBundleInvalid as exc:

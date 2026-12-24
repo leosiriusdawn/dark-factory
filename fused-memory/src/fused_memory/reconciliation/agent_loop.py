@@ -31,7 +31,6 @@ from fused_memory.models.invocation_ledger import (
 from fused_memory.reconciliation import (
     RECONCILIATION_CLI_ENV_OVERRIDES,
     RECONCILIATION_CLI_SETTING_SOURCES,
-    RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
 )
 from fused_memory.reconciliation.reserve_step_aside import RECONCILIATION_WORK_CLASS
 
@@ -347,6 +346,8 @@ class AgentLoop:
                 f'the claude_cli provider needs the terminal tool {self.terminal_tool!r} '
                 'in tools: its parameters are the CLI output schema'
             )
+        # Default cap patience: the only user, verify.py::CodebaseVerifier, runs
+        # after its run row settles (targeted.py::TargetedReconciler.reconcile_task).
         result = await invoke_with_cap_retry(
             usage_gate=self._usage_gate,
             label=f'Reconciliation agent ({self.config.agent_llm_model})',
@@ -374,7 +375,6 @@ class AgentLoop:
             max_turns=_AGENT_CLI_MAX_TURNS,
             timeout_seconds=float(self.config.agent_cli_timeout_seconds),
             cwd=self.cwd,
-            cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
             **ledger_invoke_kwargs(self._ledger),
         )
         # Counted before the failure guard: a failed or refused result still

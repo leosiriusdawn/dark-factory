@@ -71,6 +71,10 @@ _PENDING_TIER_CALLS: dict[str, tuple[Callable[[EscalationQueue, str], Any], Any]
         ),
         ClaimResult(record=None, refusal=None),
     ),
+    'release_policy_class': (
+        lambda q, i: q.release_policy_class(i, refuse=lambda _esc: None),
+        ClaimResult(record=None, refusal=None),
+    ),
     'release_merge_halt': (lambda q, i: q.release_merge_halt(i, note='n'), None),
     'refresh_pending': (
         lambda q, i: q.refresh_pending(i, level=0, summary='s', detail='d'), None,

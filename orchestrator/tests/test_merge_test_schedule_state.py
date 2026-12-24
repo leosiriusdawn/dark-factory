@@ -14,13 +14,20 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from _merge_test_schedule_fit import model_fit
-from _merge_test_schedule_fixtures import SchedRepo, module_configs, tree_for
+from _merge_test_schedule_fixtures import SchedRepo, module_configs, stacked_tree, tree_for
 from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict, ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
-from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
+from orchestrator.merge_test_schedule.leaks import DetectedBy, LeakClass, LeakRow
+from orchestrator.merge_test_schedule.model import (
+    PRICED_CLASSES,
+    FileClass,
+    Mode,
+    ModelFit,
+    RunReason,
+)
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
     FileState,
@@ -35,16 +42,19 @@ from orchestrator.merge_test_schedule.plan import (
 )
 from orchestrator.merge_test_schedule.state import (
     BoundBreach,
-    LeakRow,
     MainMove,
     ModeState,
     ScheduleStore,
     WouldLeakRow,
     advance_cursor,
     cache_guard_flags,
+    classify_leak,
+    close_leak,
     effective_mode,
     last_green_main_commit,
     left_out_at,
+    move_seqs,
+    open_leak,
     read_leaks,
     read_mode_state,
     read_model_fit,
@@ -56,6 +66,7 @@ from orchestrator.merge_test_schedule.state import (
     record_move,
     record_verdict,
     record_would_leaks,
+    rekey_leak_episode,
     settle_would_leaks,
     write_model_fit,
 )
@@ -667,6 +678,126 @@ class TestBoundCheck:
             assert check.breaches == ()
 
 
+BOUND8 = MergeTestScheduleConfig(bound_main_moves=8)
+
+
+@dataclass(frozen=True)
+class _Stack:
+    """A tree stacked on entries of which the lower three have landed since its root was fixed."""
+
+    root: str
+    landed: tuple[str, ...]
+    batch: tuple[str, ...]
+    tip: str
+
+    @property
+    def tree(self):
+        """Root R kept from the bottom of the stack, as a stacked tree keeps it; 3 + 4 built-on members, 1 own."""
+        return stacked_tree(self.root, [
+            *((f'req-landed-{n}', commit, False) for n, commit in enumerate(self.landed)),
+            *((f'req-batch-{n}', commit, False) for n, commit in enumerate(self.batch)),
+            ('req-own', self.tip, True),
+        ])
+
+
+async def _stacked_on_landed_entries(repo: SchedRepo, git, store) -> _Stack:
+    """F covered three recorded moves below the root R and G covered at R; three built-on entries landed above R,
+    each a recorded move; a live batch entry of four built-on members, then the own tip, unlanded above them."""
+    await _credit(store, repo.head(), F)
+    for n in range(1, 4):
+        await _move(store, git, repo.commit({'README.md': f'{n}\n'}), f'k{n}', config=BOUND8)
+    root = repo.head()
+    await _credit(store, root, G, run_key='rg')
+    landed: list[str] = []
+    for n in range(4, 7):
+        landed.append(repo.commit({'README.md': f'{n}\n'}))
+        await _move(store, git, landed[-1], f'k{n}', config=BOUND8)
+    batch: list[str] = []
+    for n in range(1, 5):
+        batch.append(repo.branch_commit({'README.md': f'b{n}\n'}, parent=batch[-1] if batch else 'HEAD'))
+    tip = repo.branch_commit({'README.md': 'own\n'}, parent=batch[-1])
+    return _Stack(root=root, landed=tuple(landed), batch=tuple(batch), tip=tip)
+
+
+def _tiny_hazard_fit() -> ModelFit:
+    """A fit under which every covered, unchanged file is worth less than its own seconds."""
+    return model_fit(seconds={F: 2.0, G: 3.0}, hazard={cls: 1e-12 for cls in PRICED_CLASSES})
+
+
+# The first live S2 breach (run key 9bdfe7c7, tip 864eb7af, task 15124): a stacked tree's root predated three
+# built-on entries that had landed, so the plan counted their moves nowhere and left bound-due files out.
+@pytest.mark.asyncio
+class TestStackedOnLandedEntries:
+    async def test_built_on_entries_that_landed_after_the_root_count_as_moves(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        states = {state.path: state for state in snapshot.files}
+        decisions = {
+            decision.path: decision
+            for decision in plan_selection(snapshot, _tiny_hazard_fit(), BOUND8.schedule_params()).decisions
+        }
+
+        assert states[F].uncovered_moves == 3 + 3 + 1
+        assert decisions[F].value < 0
+        assert decisions[F].run is RunReason.BOUND
+
+    async def test_a_batch_landing_member_by_member_then_the_stacked_tree_is_no_breach(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        selection = plan_selection(snapshot, _tiny_hazard_fit(), BOUND8.schedule_params())
+
+        for member in stack.batch:
+            repo.fast_forward(member)
+        await record_move(
+            store, git, stack.batch[-1], members=4, run_key='kb', mode=Mode.LOG, selection=None,
+            now=NOW, config=BOUND8, moved_from=stack.landed[-1],
+        )
+        repo.fast_forward(stack.tip)
+        check = await record_move(
+            store, git, stack.tip, members=1, run_key='kt', mode=Mode.LOG, selection=selection,
+            now=NOW, config=BOUND8, moved_from=stack.batch[-1],
+        )
+
+        assert check.breaches == ()
+        assert selection.excluded == frozenset({G})
+
+    async def test_members_already_on_main_are_not_new_members(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        states = {state.path: state for state in snapshot.files}
+
+        assert snapshot.new_members == 4 + 1
+        assert states[F].uncovered_members == 5 + 6
+
+    async def test_a_plan_taken_mid_walk_counts_the_walk_unrecorded_and_in_flight(self, repo, git, store):
+        """Two batch members on main before the walk's one row is written: main_base is the second of them.
+
+        The walk counts twice, once as the unrecorded advance and once as the live entry below; the bound
+        stays conservative only while both terms are added. Its two landed members leave new_members, and
+        the unrecorded advance adds back only one, as one more advance of one request.
+        """
+        stack = await _stacked_on_landed_entries(repo, git, store)
+        repo.fast_forward(stack.batch[1])
+
+        snapshot = await _ready(store, git, stack.tree, in_flight_below=1, config=BOUND8)
+        states = {state.path: state for state in snapshot.files}
+
+        assert snapshot.new_members == 2 + 1
+        assert states[F].uncovered_moves == 3 + 3 + 1 + 1
+        assert states[F].uncovered_members == 3 + 6 + 1
+
+    async def test_a_stacked_tree_whose_main_cannot_be_read_is_tip_unresolved(self, repo, git, store):
+        stack = await _stacked_on_landed_entries(repo, git, store)
+        blind = _SeamGit(git, failing=frozenset({'main_head'}))
+
+        result = await _snapshot(store, blind, stack.tree, in_flight_below=1, config=BOUND8)
+
+        assert isinstance(result, ScheduleUnavailable), result
+        assert result.reason is ScheduleUnavailableReason.TIP_UNRESOLVED
+
+
 @pytest.mark.asyncio
 class TestLastGreenMainCommit:
     async def test_no_store_and_no_row_are_none(self, repo, git, store):
@@ -1091,46 +1222,241 @@ class TestReadModelFits:
         assert f'model fit {bad}' in result.detail
 
 
-def _insert_leak(store: ScheduleStore, *row) -> None:
-    """Leaf B4 writes the leak table; until then a test inserts its rows by hand."""
-    with sqlite3.connect(store.path) as conn:
-        conn.execute(
-            'INSERT INTO leak (episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
-            'members_exposed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            row,
+_OLD_LEAK_SCHEMA = (
+    'CREATE TABLE leak (episode_id TEXT PRIMARY KEY, file TEXT, leak_class TEXT, cause_sha TEXT, '
+    'cause_task_id TEXT, detected_by TEXT, move_seq INTEGER, members_exposed INTEGER)'
+)
+
+
+def _pending(episode_id='e1', file=F, *, first_red_sha: str | None = 'b' * 40, opened_at=NOW) -> LeakRow:
+    return LeakRow(
+        episode_id=episode_id, file=file, leak_class=LeakClass.PENDING, cause_sha=None, cause_task_id=None,
+        detected_by=DetectedBy.ROOT_CONTROL, move_seq=None, members_exposed=None, first_red_sha=first_red_sha,
+        opened_at=opened_at,
+    )
+
+
+async def _classify(
+    store, episode_id='e1', file=F, *, leak_class=LeakClass.SCHEDULE, move_seq: int | None = 3, **fields,
+):
+    facts = dict(cause_sha='c' * 40, cause_task_id='101', last_green_sha='a' * 40, classified_at=NOW)
+    return await classify_leak(
+        store, episode_id, file, leak_class=leak_class, move_seq=move_seq, **{**facts, **fields},
+    )
+
+
+async def _seqs(store) -> dict[str, int]:
+    moves = await read_newest_moves(store, 100)
+    assert isinstance(moves, tuple), moves
+    return {move.tip_commit: move.seq for move in moves}
+
+
+@pytest.mark.asyncio
+class TestLeakRows:
+    """The leak table's writers (task 12440), keyed (episode_id, file); moves are seeded through record_move."""
+
+    async def test_open_writes_a_row_once(self, store):
+        row = _pending()
+
+        assert await open_leak(store, row) is True
+        assert await open_leak(store, dataclasses.replace(row, detected_by=DetectedBy.SCAN)) is False
+
+        assert await read_leaks(store) == (row,)
+
+    async def test_two_files_of_one_episode_are_two_rows(self, store):
+        await open_leak(store, _pending('e1', F))
+        await open_leak(store, _pending('e1', G))
+
+        leaks = await read_leaks(store)
+
+        assert isinstance(leaks, tuple)
+        assert [(leak.episode_id, leak.file) for leak in leaks] == [('e1', F), ('e1', G)]
+
+    async def test_classify_sets_the_class_and_its_facts_once(self, store):
+        await open_leak(store, _pending())
+        later = NOW + timedelta(minutes=5)
+
+        classified = await _classify(store, classified_at=later)
+        assert await _classify(store, leak_class=LeakClass.UNSETTLED, cause_sha=None, move_seq=None) is None
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        (leak,) = leaks
+        assert leak.leak_class is LeakClass.SCHEDULE
+        assert leak == dataclasses.replace(
+            _pending(), leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='101', move_seq=3,
+            last_green_sha='a' * 40, classified_at=later,
         )
+        assert classified == leak
+
+    async def test_classify_of_no_row_is_false(self, store):
+        assert await _classify(store) is None
+
+    async def test_close_counts_the_lane_members_landed_after_the_cause_up_to_the_clearing_move(
+        self, repo, git, store,
+    ):
+        seed = repo.head()
+        cause = repo.commit({'README.md': '1\n'})
+        await _move(store, git, cause, 'k1', members=2, moved_from=seed)
+        after = repo.commit({'README.md': '2\n'})
+        await _move(store, git, after, 'k2', members=3)
+        direct = repo.commit({'README.md': '3\n'})
+        clearing = repo.commit({'README.md': '4\n'})
+        await _move(store, git, clearing, 'k3', members=4, moved_from=direct)
+        beyond = repo.commit({'README.md': '5\n'})
+        await _move(store, git, beyond, 'k4', members=5)
+        seqs = await _seqs(store)
+        await open_leak(store, _pending())
+        await _classify(store, move_seq=seqs[cause])
+        closed_at = NOW + timedelta(hours=1)
+
+        closed = await close_leak(store, 'e1', F, moved_sha=clearing, closed_at=closed_at)
+
+        assert closed is not None
+        assert closed.members_exposed == 3 + 4
+        assert closed.closed_at == closed_at
+        assert not closed.is_open
+        assert await read_leaks(store) == (closed,)
+        assert await close_leak(store, 'e1', F, moved_sha=beyond, closed_at=closed_at) is None
+
+    @pytest.mark.parametrize('clearing', ['none', 'unrecorded'])
+    async def test_close_at_an_unknown_clearing_move_counts_nothing(self, repo, git, store, clearing):
+        cause = repo.commit({'README.md': '1\n'})
+        await _move(store, git, cause, 'k1')
+        await open_leak(store, _pending())
+        await _classify(store, move_seq=(await _seqs(store))[cause])
+        moved_sha = None if clearing == 'none' else 'f' * 40
+
+        closed = await close_leak(store, 'e1', F, moved_sha=moved_sha, closed_at=NOW)
+
+        assert closed is not None
+        assert closed.members_exposed is None
+        assert closed.closed_at == NOW
+
+    async def test_close_of_a_row_with_no_cause_move_counts_nothing(self, repo, git, store):
+        clearing = repo.commit({'README.md': '1\n'})
+        await _move(store, git, clearing, 'k1', members=4)
+        await open_leak(store, _pending())
+
+        closed = await close_leak(store, 'e1', F, moved_sha=clearing, closed_at=NOW)
+
+        assert closed is not None
+        assert closed.members_exposed is None
+        assert closed.leak_class is LeakClass.PENDING
+
+    async def test_close_of_no_row_is_none(self, store):
+        assert await close_leak(store, 'e1', F, moved_sha=None, closed_at=NOW) is None
+
+    async def test_move_seqs_maps_each_recorded_tip_and_omits_the_rest(self, repo, git, store):
+        first = repo.commit({'README.md': '1\n'})
+        await _move(store, git, first, 'k1')
+        second = repo.commit({'README.md': '2\n'})
+        await _move(store, git, second, 'k2')
+        seqs = await _seqs(store)
+
+        assert await move_seqs(store, [second, 'f' * 40, first]) == {first: seqs[first], second: seqs[second]}
+        assert await move_seqs(store, []) == {}
+
+    async def test_move_seqs_of_a_store_that_does_not_exist_is_empty_and_never_created(self, store):
+        assert await move_seqs(store, ['f' * 40]) == {}
+        assert not store.path.exists()
+
+    async def test_rekey_moves_an_episode_s_open_rows_to_the_kept_episode(self, store):
+        await open_leak(store, _pending('e2', F))
+        await open_leak(store, _pending('e2', G))
+        await close_leak(store, 'e2', G, moved_sha=None, closed_at=NOW)
+        await open_leak(store, _pending('e1', G))
+
+        moved = await rekey_leak_episode(store, 'e2', 'e1')
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        assert sorted((leak.episode_id, leak.file, leak.is_open) for leak in leaks) == [
+            ('e1', F, True), ('e1', G, True), ('e2', G, False),
+        ]
+        assert moved == (_pending('e1', F),)
+
+    async def test_rekey_leaves_a_file_the_kept_episode_holds_with_the_absorbed_episode(self, store):
+        await open_leak(store, _pending('e2', G))
+        await open_leak(store, _pending('e1', G))
+
+        assert await rekey_leak_episode(store, 'e2', 'e1') == ()
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        assert sorted((leak.episode_id, leak.file, leak.is_open) for leak in leaks) == [
+            ('e1', G, True), ('e2', G, True),
+        ]
+
+    async def test_an_old_schema_store_keeps_its_row_and_takes_a_second_file_of_the_episode(self, store):
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(_OLD_LEAK_SCHEMA)
+            conn.execute(
+                'INSERT INTO leak VALUES (?, ?, ?, ?, ?, ?, ?, ?)', ('e1', F, 'SCHEDULE', 'c' * 40, '101', 'PROBE', 4, 2),
+            )
+        conn.close()
+        old = LeakRow(
+            episode_id='e1', file=F, leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='101',
+            detected_by=DetectedBy.PROBE, move_seq=4, members_exposed=2,
+        )
+
+        assert await read_leaks(store) == (old,)
+        assert await open_leak(store, _pending('e1', G)) is True
+
+        assert await read_leaks(store) == (old, _pending('e1', G))
+
+    async def test_a_stored_class_that_is_no_leak_class_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE leak SET leak_class = 'MAIN'")
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+
+    async def test_a_stored_detector_that_is_no_arm_source_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE leak SET detected_by = 'scene'")
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+
+    async def test_a_naive_stored_time_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute('UPDATE leak SET opened_at = ?', (NOW.replace(tzinfo=None).isoformat(),))
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
 
 
 @pytest.mark.asyncio
 class TestReadLeaks:
-    """The leak table's rows (task 12430); no producer writes them before leaf B4."""
+    """The leak table's rows in write order (task 12430), written through the leak writers."""
 
     async def test_rows_come_back_in_write_order_with_every_column(self, store):
-        await write_model_fit(store, _fit(fit_id=0), source_counts={})
-        _insert_leak(store, 'ep-z', F, 'SCHEDULE', 'c' * 40, '777', 'probe', 4, 2)
-        _insert_leak(store, 'ep-a', G, 'MAIN', None, None, 'lane', None, None)
+        await open_leak(store, _pending('ep-z', F))
+        await open_leak(store, _pending('ep-a', G, first_red_sha=None))
+        await _classify(store, 'ep-z', F, cause_task_id='777', move_seq=4)
 
         leaks = await read_leaks(store)
 
         assert leaks == (
-            LeakRow(
-                episode_id='ep-z', file=F, leak_class='SCHEDULE', cause_sha='c' * 40, cause_task_id='777',
-                detected_by='probe', move_seq=4, members_exposed=2,
+            dataclasses.replace(
+                _pending('ep-z', F), leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='777',
+                move_seq=4, last_green_sha='a' * 40, classified_at=NOW,
             ),
-            LeakRow(
-                episode_id='ep-a', file=G, leak_class='MAIN', cause_sha=None, cause_task_id=None,
-                detected_by='lane', move_seq=None, members_exposed=None,
-            ),
+            _pending('ep-a', G, first_red_sha=None),
         )
-
-    async def test_a_leak_row_is_frozen(self):
-        row = LeakRow(
-            episode_id='e', file=F, leak_class='SCHEDULE', cause_sha=None, cause_task_id=None, detected_by=None,
-            move_seq=None, members_exposed=None,
-        )
-        field = 'file'
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(row, field, G)
 
     async def test_an_empty_table_is_no_rows(self, repo, git, store):
         await _move(store, git, repo.head(), 'k1')

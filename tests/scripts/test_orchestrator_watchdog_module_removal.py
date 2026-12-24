@@ -21,6 +21,8 @@ from types import ModuleType
 
 import pytest
 from _watched_module_removals import ModuleRemovals, removals_since
+from shared.fleet_coordination import Tier
+from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 
 from df_pytest_isolation import synthetic_unit
 
@@ -321,7 +323,7 @@ def _point_at(
     _write_clock(clock, DEPLOY)
     monkeypatch.setattr(wdog, "REPO_DIR", str(repo))
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock))
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "fleet_redeploy_lease.json"))
+    monkeypatch.setenv("ORCH_FLEET_LEASE", str(tmp_path / "fleet_redeploy_lease.json"))
     monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 259200)
     _set_now(wdog, monkeypatch, now)
     lines: list[str] = []
@@ -547,11 +549,14 @@ def test_live_lease_still_blocks_a_due_removal(
     _delete(repo, CHANGE)
     now = _next_log_bucket(wdog, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS)
     lines = _point_at(wdog, monkeypatch, tmp_path, repo, now)
-    lease = {"pid": os.getpid(), "started_ts": now - 60, "current_unit": synthetic_unit("held")}
-    pathlib.Path(wdog.FLEET_LEASE_PATH).write_text(json.dumps(lease))
+    env = {"ORCH_FLEET_LEASE": os.environ["ORCH_FLEET_LEASE"]}
+    write_lease_body(env, {"schema": 1, "tiers": {Tier.ORCHESTRATOR_FLEET.value: {
+        "pid": os.getpid(), "started_ts": now - 60, "current_units": [synthetic_unit("held")],
+    }}})
     delegations = _wire_pass(wdog, monkeypatch)
 
-    wdog.staleness_pass()
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
+        wdog.staleness_pass()
 
     assert delegations == []
     assert any("lease" in line for line in lines), lines

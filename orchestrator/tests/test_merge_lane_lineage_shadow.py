@@ -31,6 +31,7 @@ from shared.merge_evidence import MergeEvidenceDecodeError, NoEvidence, VerdictF
 from shared.run_events import EventType
 
 from orchestrator.config import GitConfig
+from orchestrator.merge_lane.batch_state import EntryVerdict
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseLedger, DeadBaseSite
 from orchestrator.merge_lane.lineage import DeathCause, NotJudgedReason
 from orchestrator.merge_lane.lineage_shadow import (
@@ -52,7 +53,6 @@ from orchestrator.merge_lane.lineage_shadow import (
     read_merge_lineage_shadow,
 )
 from orchestrator.merge_lane.remerge_base import choose_remerge_base
-from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.types import InflightEntry, RealMergeItem, RemergeBase, RemergeReason
 
 

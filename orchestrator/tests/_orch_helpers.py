@@ -1535,6 +1535,7 @@ _GATE_PROPERTY_DEFAULTS: dict[str, object] = {
     'is_paused': False,
     'project_id': None,
     'run_id': None,
+    'reserve_waits': (),
 }
 # Guard: catch stale keys in _GATE_PROPERTY_DEFAULTS (e.g. renamed @property).
 # Runs at import time so a typo or post-rename ghost key surfaces immediately.

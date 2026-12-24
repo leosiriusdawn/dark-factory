@@ -39,6 +39,7 @@ __all__ = [
     'ReserveEvent',
     'ReserveRefusal',
     'ReserveState',
+    'ReserveWait',
     'ReserveWaitEnd',
     'ScheduleDrift',
     'WeeklyReset',
@@ -232,6 +233,15 @@ def refuses_account(
 class ReserveRefusal:
     account: str
     release_at: datetime
+
+
+@dataclass(frozen=True)
+class ReserveWait:
+    """A caller in a reserve wait now: its class and the refusal it waits under, as its last pass
+    read them."""
+
+    caller: WorkClass
+    refused: ReserveRefusal
 
 
 def refusal(

@@ -1,9 +1,10 @@
 // merge_queue.js — the CLIENT twin of dashboard/src/dashboard/data/merge_queue.py,
 // and the ONE reader of the /merge-queue Datums — in_queue, recent_total,
-// depth (the attempts tile's spark), landing_rate, attempts, chains and
-// verifying_now — and of each queued row's enqueue instant. MergeTab's tiles,
-// pips and captions, its "Verifying now" panel (merge_chains.jsx), the
-// Overview live feed and the rail badge all read them
+// depth (the attempts tile's spark), landing_rate, attempts, chains, verifies
+// and verifying_now — and of each queued row's enqueue instant. MergeTab's tiles,
+// pips and captions, its "Verifying now" panel (merge_chains.jsx), its "Recent
+// verifies" panel (merge_verifies.jsx), the Overview live feed and the rail
+// badge all read them
 // here, so no two of them can disagree. Named for its server twin (the
 // datum.js precedent).
 //
@@ -26,7 +27,7 @@
 // THE CLIENT NEVER ALTERS A SERVED COUNT. Each project's `in_queue` is the
 // server's Datum — the live probe, or its own sampled history's last value,
 // stale and saying why — and its `recent_total`, `depth`, `landing_rate`,
-// `attempts` and `chains` are its runs.db window reads, unknown when that read failed. The
+// `attempts`, `chains` and `verifies` are its runs.db window reads, unknown when that read failed. The
 // only envelopes built here are datum.js's own: a receipt stamp, an unknown
 // placeholder, and a combined total. A lower-bound total over the readable
 // projects that names the unread ones is a combination, not an alteration.
@@ -50,7 +51,8 @@
 // projects' total is a true '≥' of the whole: it is served lower_bound and
 // totalHint names the unreadable projects. The chains Datum joins no total: its
 // rates are per project, and one pooled over several projects would hide how
-// they differ.
+// they differ. Nor does the verifies Datum: its lists and window totals are
+// drawn per project, in each project's own Recent verifies panel.
 //
 // SPARKS KEEP THE BLANK-ON-HOLE RULE. A spark over only the readable projects
 // draws a dip that never happened, and a shape has no '≥' to carry.
@@ -434,15 +436,16 @@ function linkViews(chain) {
   return chain ? chain.links.map(linkView) : [];
 }
 
-// A hole has no rows: the panel renders the head's reason, never a stale row.
-// datum.js::datumView decides what a hole is, so this reader never re-derives it.
-function knownVerifyingNow(datum) {
+// A hole has no value to draw: a panel renders the head's reason, never a stale
+// row. datum.js::datumView decides what a hole is, so no reader here re-derives
+// it; the Verifying now and Recent verifies row builders all ask this.
+function knownQueueValue(datum) {
   return viewOfQueueDatum(datum).isHole ? null : datum.value;
 }
 
 // One display row per verify in flight, in served order.
 function verifyRows(datum) {
-  const value = knownVerifyingNow(datum);
+  const value = knownQueueValue(datum);
   if (!value) return [];
   return value.verifies.map(row => ({
     taskId: row.task_id,
@@ -458,7 +461,7 @@ function verifyRows(datum) {
 
 // One display row per reserved chain no verify row carries.
 function heldRows(datum) {
-  const value = knownVerifyingNow(datum);
+  const value = knownQueueValue(datum);
   if (!value) return [];
   return value.held_without_verify.map(chain => ({
     ownerTaskId: chain.owner_task_id,
@@ -472,6 +475,119 @@ function heldRows(datum) {
 function inFlightText(value, taskId) {
   const id = String(taskId);
   return value.verifies.some(row => String(row.task_id) === id) ? 'in flight ↑' : '';
+}
+
+// ── verifies: the Recent verifies list ──────────────────────────────────────
+
+// *project*'s newest merge verifies, cancelled verifies and voided verdicts
+// over the window, each list with its window total
+// (dashboard/src/dashboard/data/merge_verifies.py::verifies_wire).
+function projectVerifies(data, project) {
+  return projectServed(data, project, 'verifies');
+}
+
+// The panel head's reading: each list's window total.
+function verifiesReading(value) {
+  return `${value.total} verifies · ${value.cancelled.total} cancelled · ${value.voided.total} voided`;
+}
+
+function shownOverTotal(list) {
+  return { shown: list.rows.length, total: list.total };
+}
+
+// Each list's rows shown over its window total, for its caption; null for a hole.
+function verifyTableTotals(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return null;
+  return {
+    verifies: shownOverTotal(value),
+    cancelled: shownOverTotal(value.cancelled),
+    voided: shownOverTotal(value.voided),
+  };
+}
+
+// The words for a deep row whose members the server could not name
+// (merge_verifies.py::MembersReading), held once. A recorded reading names the
+// members themselves; a reading this table does not know renders verbatim.
+const MEMBERS_READING_TEXT = Object.freeze({
+  before_9908: 'members unknown (before 9908)',
+  not_recorded: 'members not recorded',
+});
+
+function orDash(value) {
+  return value === null || value === undefined ? QUEUE_EM_DASH : String(value);
+}
+
+function msText(ms) {
+  return Number.isFinite(ms) ? durationText(ms / 1000) : QUEUE_EM_DASH;
+}
+
+// A single verify names no chain; a deep one its members in served order, the
+// head first, never sorted.
+function membersText(row) {
+  if (!row.deep) return '';
+  if (row.members_reading === 'recorded') return (row.members || []).join(' · ');
+  const known = Object.prototype.hasOwnProperty.call(MEMBERS_READING_TEXT, row.members_reading);
+  return known ? MEMBERS_READING_TEXT[row.members_reading] : String(row.members_reading);
+}
+
+const VERIFY_OUTCOME = Object.freeze({
+  true: { text: 'passed', tone: 'ok' },
+  false: { text: 'failed', tone: 'bad' },
+});
+
+function verifyOutcome(passed) {
+  return typeof passed === 'boolean' ? VERIFY_OUTCOME[passed] : { text: QUEUE_EM_DASH, tone: 'info' };
+}
+
+// One display row per served merge verify, newest first as served.
+function recentVerifyRows(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return [];
+  return value.rows.map(row => {
+    const outcome = verifyOutcome(row.passed);
+    return {
+      taskId: row.task_id,
+      at: row.timestamp,
+      runnerText: orDash(row.runner),
+      outcomeText: outcome.text,
+      outcomeTone: outcome.tone,
+      durationText: msText(row.duration_ms),
+      reasonText: orDash(row.runner_reason),
+      baseText: orDash(row.base_relation),
+      itemsText: orDash(row.chain_items),
+      membersText: membersText(row),
+      chainIdText: orDash(row.chain_id),
+    };
+  });
+}
+
+// One display row per served cancel; the fraction is of the host's median verify.
+function cancelledVerifyRows(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return [];
+  return value.cancelled.rows.map(row => ({
+    taskId: row.task_id,
+    at: row.timestamp,
+    causeText: orDash(row.cause),
+    elapsedText: msText(row.elapsed_ms),
+    fractionText: Number.isFinite(row.fraction) ? `${Math.round(row.fraction * 100)}% of median` : QUEUE_EM_DASH,
+    hostText: orDash(row.host),
+  }));
+}
+
+// One display row per served voided verdict.
+function voidedVerdictRows(datum) {
+  const value = knownQueueValue(datum);
+  if (!value) return [];
+  return value.voided.rows.map(row => ({
+    taskId: row.task_id,
+    at: row.timestamp,
+    itemCommitText: row.item_commit ? row.item_commit.slice(0, 7) : QUEUE_EM_DASH,
+    killerSiteText: orDash(row.killer_site),
+    verifyElapsedText: msText(row.verify_elapsed_ms),
+    chainIdText: orDash(row.chain_id),
+  }));
 }
 
 // Module-unique export const, never a bare `API` — the CANONICAL note in
@@ -508,6 +624,12 @@ const MERGE_QUEUE_API = {
   linkView,
   inFlightText,
   durationText,
+  projectVerifies,
+  verifiesReading,
+  verifyTableTotals,
+  recentVerifyRows,
+  cancelledVerifyRows,
+  voidedVerdictRows,
 };
 
 if (typeof module !== 'undefined' && module.exports) {

@@ -389,7 +389,13 @@ class _ArchitectCall:
             )
         finally:
             if dispatch.write_set is not None:
-                _deliver_plan_tools_outbox(artifacts, self.label)
+                # Shielded as the workflow's relay is
+                # (workflow.py::TaskWorkflow._deliver_markup_outboxes): a
+                # cancellation that arrives while the job is still queued
+                # must not drop the cell's spooled entries.
+                await asyncio.shield(
+                    asyncio.to_thread(_deliver_plan_tools_outbox, artifacts, self.label),
+                )
         return result, artifacts
 
 
@@ -412,7 +418,14 @@ def _ensure_carve_outs(write_set: WriteSet, label: str) -> None:
 
 
 def _deliver_plan_tools_outbox(artifacts: TaskArtifacts, label: str) -> None:
-    """File what the sandboxed architect's plan-tools spooled; never masks the cell's outcome."""
+    """File what the sandboxed architect's plan-tools spooled; never masks the cell's outcome.
+
+    Run on a worker thread: the delivery files through the door's blocking
+    entry (``escalation/filing.py::EscalationFiler.file_blocking``), which
+    refuses a thread running an event loop. ``_ArchitectCall._ask`` awaits it
+    under ``asyncio.shield``, so a cancellation cannot skip a queued job: it
+    runs to completion, and the default executor's shutdown waits for it.
+    """
     try:
         deliver_markup_outbox(artifacts)
     except Exception:

@@ -157,20 +157,20 @@ class TestScenario48RedOutcome:
         assert _shape(broken) == _shape(today)
         controls.start.assert_called_once()
 
-    async def test_scenario_48_red_outcome_on_runs_as_log(self, scenes):
+    async def test_scenario_48_red_outcome_on_awaits_its_control_instead_of_detaching_it(self, scenes):
         on = scenes[KnownRedMode.ON]
         on.runner.release.set()
 
         await red_verify_outcome(_RED, on.context())
-        await asyncio.gather(*on.tasks)
 
+        assert on.tasks == set()
         ((_, data),) = _control_rows(on.db)
-        assert data['mode'] == 'on'
+        assert (data['mode'], data['detached']) == ('on', False)
 
     async def test_scenario_48_red_outcome_a_scanned_batch_owner_starts_nothing(self, scenes):
         log = scenes[KnownRedMode.LOG]
 
-        await red_verify_outcome(_RED, log.context(own_members=2))
+        await red_verify_outcome(_RED, dataclasses.replace(log.context(own_members=2), will_be_scanned=True))
 
         assert log.tasks == set()
         assert log.runner.calls == []

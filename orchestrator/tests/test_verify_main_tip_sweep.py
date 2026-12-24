@@ -693,7 +693,7 @@ class TestRunMainTipSweepRoleStamp:
         The sweep's worktree path is never created on disk (``git worktree
         add`` is faked via ``orchestrator.git_ops._run``), so the real
         ``run_full_verification``'s discovery walk
-        (``_discover_module_configs``) silently finds zero subprojects on the
+        (``discover_module_configs``) silently finds zero subprojects on the
         nonexistent path (``os.walk`` on a missing dir yields nothing) and
         takes the no-subproject global-fallback branch — exercising the same
         single ``run_verification`` call the production sweep hits on a
@@ -1775,9 +1775,9 @@ class TestGroupNodeIdsBySubproject:
 
     @staticmethod
     def _discover(root: Path):
-        from orchestrator.config import _discover_module_configs
+        from orchestrator.config import discover_module_configs
 
-        return _discover_module_configs(root)
+        return discover_module_configs(root)
 
     @staticmethod
     def _group(root: Path, module_configs, node_ids: list[str], *, log_label: str = 'unit'):

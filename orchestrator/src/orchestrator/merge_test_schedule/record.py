@@ -153,7 +153,8 @@ def credited(
     """§6.3's credit table: each module whose test leg ran green, to its enumerated files that ran.
 
     It credits conservatively: a replay, a red, a partial verdict, a verdict with no units, and every module
-    a flake suppression touches credit nothing, and a file the selection left out is never credited.
+    a flake suppression touches credit nothing, and a file the selection left out is never credited. The one
+    red that credits is row 2: a leg red only on known reds the verify passed over credits its files but theirs.
     """
     if verify.units is None or verify.timed_out or verify.trivial or verify.narrow_gate is not None:
         return {}
@@ -169,13 +170,34 @@ def credited(
         if module is not None and path not in excluded:
             files[module].add(path)
     units = {unit.unit: unit for unit in verify.units}
+    passed_over = _passed_over_files(verify)
     result: dict[str, frozenset[str]] = {}
     for module, prefix in configured.items():
         unit = units.get(module_leg_name(prefix, Leg.TEST))
-        if module in withheld or unit is None or not _ran_green(unit) or not files.get(module):
+        if module in withheld or unit is None or not files.get(module):
             continue
-        result[module] = frozenset(files[module])
+        if _ran_green(unit):
+            result[module] = frozenset(files[module])
+        elif module in passed_over and _red_only_on_known_reds(unit, module, verify):
+            result[module] = frozenset(files[module] - passed_over[module])
     return result
+
+
+def _passed_over_files(verify: VerifyResult) -> dict[str, frozenset[str]]:
+    """The files of the known-red checks *verify* passed over, by module (task 12439)."""
+    files: defaultdict[str, set[str]] = defaultdict(set)
+    for check in verify.over_known_red:
+        if check.module is not None:
+            files[check.module.strip('/')].add(check.file)
+    return {module: frozenset(paths) for module, paths in files.items()}
+
+
+def _red_only_on_known_reds(unit: VerifyUnit, module: str, verify: VerifyResult) -> bool:
+    """§6.3 row 2: *module*'s leg ran red, and once the known reds were subtracted no failing id of it remains."""
+    if unit.outcome is not UnitOutcome.RAN_RED or unit.replayed_through_tests:
+        return False
+    by_module = {prefix.strip('/'): ids for prefix, ids in (verify.failing_test_ids_by_module or {}).items()}
+    return module in by_module and not by_module[module]
 
 
 def _ran_green(unit: VerifyUnit) -> bool:

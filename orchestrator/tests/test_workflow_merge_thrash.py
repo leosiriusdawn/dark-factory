@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _merge_lane_fakes import drive_merge
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _workflow_helpers import FakeMetadataBackend, assert_escalated_naming_the_lost_counter
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
@@ -681,3 +682,22 @@ async def test_ensure_l1_escalation_stamps_root_cause():
     assert esc.root_cause == expected_root_cause, (
         f'Expected root_cause={expected_root_cause!r}, got {esc.root_cause!r}'
     )
+
+
+
+@pytest.mark.asyncio
+async def test_a_refused_counter_write_escalates_to_human():
+    """Boundary row 7: a store that refuses the merge-thrash counter write is a lost increment."""
+    f = _make(
+        metadata={'retry_ledger': {'consecutive_merge_thrash': 0}},
+        max_consecutive_merge_thrash=3,
+    )
+    backend = FakeMetadataBackend.refusing(f.wf.task_id)
+    f.update_task.side_effect = backend.update_task
+
+    outcome = await f.wf._check_merge_outcome_thrash(
+        prev_signature=None, current_signature='sig-abc',
+    )
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'merge-thrash counter')

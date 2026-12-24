@@ -60,14 +60,16 @@ from fused_memory.reconciliation import live_workflow_section as section_module
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     GATE_RESOLUTION_FLAG_TYPE,
 )
+from fused_memory.reconciliation.episode_window import UNFINISHED_WRITE_START_STAT
 from fused_memory.reconciliation.gate_owned_finding_phrasing import (
     CANONICAL_HUMAN_GATE_ACTION,
 )
+from fused_memory.reconciliation.live_workflow_section import LiveWorkflowSnapshot
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stage1_payload_format import (
     CONTEXT_FETCH_FAILED_HEADING,
     format_context_fetch_failures,
 )
-from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.stages.memory_consolidator import MemoryConsolidator
 from fused_memory.reconciliation.stale_priority_override_edge_sweep import (
     PRIORITY_OVERRIDE_ENUMERATION_COMPLETE_STAT_KEY,
@@ -85,7 +87,15 @@ from fused_memory.services.live_workflow_detector import WorkflowLiveness
 # Add a new shared consolidator fixture there, not here.
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 from reconciliation.harness_fixtures import make_harness, make_harness_config
-from reconciliation.stage_builders import assemble, build_stage, run_stage, set_stage_inputs
+from reconciliation.stage_builders import (
+    PinnedStages,
+    assemble,
+    assemble_result,
+    build_stage,
+    finish_stage,
+    rebuild_stage,
+    run_stage,
+)
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -281,14 +291,13 @@ class TestMemoryConsolidatorDeterministicCycleSummaryWrite:
         stage = make_consolidator(project_root='/tmp/reify')
         stage.memory.recon_ledger = ledger_store
         if remediation:
-            set_stage_inputs(stage, remediation_findings=[{'description': 'fix this'}])
+            stage = rebuild_stage(stage, remediation_findings=[{'description': 'fix this'}])
 
-        watermark = Watermark(project_id='test_project')
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=self._base_report())):
-            return await run_stage(
-                stage,
-                events=[], watermark=watermark, prior_reports=[], run_id=run_id,
-            )
+        return await finish_stage(
+            stage,
+            self._base_report(),
+            run_id=run_id,
+        )
 
     @pytest.mark.asyncio
     async def test_run_writes_one_authoritative_ledger_row(self, ledger_store):
@@ -459,7 +468,7 @@ class TestWriteStage1CycleSummaryHelper:
 # ---------------------------------------------------------------------------
 
 
-def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc'):
+def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc', **harness_kwargs):
     """Build a minimal ReconciliationHarness wired to a real EscalationQueue.
 
     Uses mocked memory/journal/event_buffer so _escalate can be exercised
@@ -477,6 +486,7 @@ def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc'):
         config=make_harness_config(judge_enabled=False),
         known_projects={},
         escalation_queue=EscalationQueue(queue_dir),
+        **harness_kwargs,
     )
     return harness, queue_dir
 
@@ -904,7 +914,8 @@ class TestReconEscalationDedup:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.run_context import RunRequest, TierConfig, TreeSnapshot
 
-        harness, queue_dir = _make_dedup_harness(tmp_path)
+        stages = PinnedStages()
+        harness, queue_dir = _make_dedup_harness(tmp_path, stage_factory=stages)
         # Override journal with AsyncMock so start_run/complete_run/etc. are awaitable
         harness.journal = AM()
         harness.journal.get_watermark = AM(return_value=None)
@@ -920,9 +931,7 @@ class TestReconEscalationDedup:
         }
         now = datetime.now(UTC)
 
-        # Use real stage instances (to pass the drive's isinstance wiring checks)
-        # with their run() methods patched to return quickly.
-        stages = harness._make_stages(make_scope('test_project', '/tmp/x'))
+        # Real stages are built for the run, with these run doubles installed.
         stages[0].run = AM(return_value=StageReport(
             stage=StageId.memory_consolidator, started_at=now, completed_at=now,
         ))
@@ -933,7 +942,6 @@ class TestReconEscalationDedup:
             stage=StageId.integrity_check, started_at=now, completed_at=now,
             items_flagged=[residue_finding],
         ))
-        harness._make_stages = lambda scope: stages
 
         # Mock _finding_persistence_count to return the threshold value (4) so
         # the escalation gate fires without needing a real journal history.
@@ -1024,17 +1032,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=list(all_flags))
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-a',
             )
 
@@ -1095,17 +1100,16 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[event_high_id, event_low_id],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
+                [event_high_id, event_low_id],
+                [],
                 run_id='run-step11-b',
             )
 
@@ -1158,17 +1162,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=[absence_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-c',
             )
 
@@ -1222,17 +1223,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=list(all_flags))
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step16',
             )
 
@@ -1273,17 +1271,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=[plain_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step5-a',
             )
 
@@ -1331,17 +1326,14 @@ class TestMemoryConsolidatorRunWiring:
         dedup_mock = AsyncMock(return_value=[completion_flag, plain_flag])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step5-b',
             )
 
@@ -1390,23 +1382,20 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-tcv',
             )
 
         assert 'task_count_verification' in report.stats, (
             "run() must set report.stats['task_count_verification'] when "
-            "stage.task_count_verification is set; "
+            "stage.inputs.task_count_verification is set; "
             f"got stats={report.stats!r}"
         )
         assert report.stats['task_count_verification'] == verification_record
@@ -1438,18 +1427,15 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-tcv-warn',
             )
 
@@ -1459,7 +1445,7 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
 
     @pytest.mark.asyncio
     async def test_task_count_verification_absent_when_none(self):
-        """When stage.task_count_verification is None, the key must be absent from report.stats."""
+        """When stage.inputs.task_count_verification is None, the key must be absent from report.stats."""
         stage = make_consolidator(project_root='/tmp/reify')
         # Explicitly leave task_count_verification at the default (None)
 
@@ -1473,22 +1459,19 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step11-tcv-none',
             )
 
         assert 'task_count_verification' not in report.stats, (
-            "When stage.task_count_verification is None, the key must be absent from "
+            "When stage.inputs.task_count_verification is None, the key must be absent from "
             f"report.stats; got stats={report.stats!r}"
         )
 
@@ -1528,23 +1511,20 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step13-gqh',
             )
 
         assert 'graphiti_queue_health' in report.stats, (
             "run() must set report.stats['graphiti_queue_health'] when "
-            "stage.graphiti_queue_health is set; "
+            "stage.inputs.graphiti_queue_health is set; "
             f"got stats={report.stats!r}"
         )
         assert report.stats['graphiti_queue_health'] == health_record
@@ -1572,18 +1552,15 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step13-gqh-warn',
             )
 
@@ -1593,7 +1570,7 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
 
     @pytest.mark.asyncio
     async def test_graphiti_queue_health_absent_when_none(self):
-        """When stage.graphiti_queue_health is None, the key must be absent from report.stats."""
+        """When stage.inputs.graphiti_queue_health is None, the key must be absent from report.stats."""
         stage = make_consolidator(project_root='/tmp/reify')
         # Explicitly leave graphiti_queue_health at the default (None)
 
@@ -1607,22 +1584,19 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step13-gqh-none',
             )
 
         assert 'graphiti_queue_health' not in report.stats, (
-            "When stage.graphiti_queue_health is None, the key must be absent from "
+            "When stage.inputs.graphiti_queue_health is None, the key must be absent from "
             f"report.stats; got stats={report.stats!r}"
         )
 
@@ -1656,19 +1630,14 @@ class TestMemoryConsolidatorIndexHealthWiring:
     async def _run(self, stage, run_id: str) -> StageReport:
         dedup_mock = AsyncMock(return_value=[])
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report())
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id=run_id,
             )
 
@@ -1687,7 +1656,7 @@ class TestMemoryConsolidatorIndexHealthWiring:
         report = await self._run(stage, 'run-3709-ih-unhealthy')
 
         assert 'index_health' in report.stats, (
-            "run() must set report.stats['index_health'] when stage.index_health "
+            "run() must set report.stats['index_health'] when stage.inputs.index_health "
             f'is set; got stats={report.stats!r}'
         )
         assert report.stats['index_health'] == health_record
@@ -1710,20 +1679,15 @@ class TestMemoryConsolidatorIndexHealthWiring:
 
         dedup_mock = AsyncMock(return_value=[])
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report())
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
             caplog.at_level(logging.WARNING),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3709-ih-warn',
             )
 
@@ -1758,20 +1722,15 @@ class TestMemoryConsolidatorIndexHealthWiring:
 
         dedup_mock = AsyncMock(return_value=[])
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report())
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
             caplog.at_level(logging.WARNING),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3709-ih-healthy',
             )
 
@@ -1795,7 +1754,7 @@ class TestMemoryConsolidatorIndexHealthWiring:
         report = await self._run(stage, 'run-3709-ih-none')
 
         assert 'index_health' not in report.stats, (
-            'When stage.index_health is None the key must be ABSENT — a null '
+            'When stage.inputs.index_health is None the key must be ABSENT — a null '
             'would read as "checked and fine"; got '
             f'stats={report.stats!r}'
         )
@@ -1818,7 +1777,7 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
 
     @pytest.mark.asyncio
     async def test_status_correction_reconciliation_stat_set_when_present(self):
-        """When stage.status_correction_reconciliation is set, report.stats carries it."""
+        """When stage.inputs.status_correction_reconciliation is set, report.stats carries it."""
 
         reconciliation_record = {
             'superseded': True, 'diverged': True, 'memory_id': 'x',
@@ -1838,30 +1797,27 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step17-scr',
             )
 
         assert 'status_correction_reconciliation' in report.stats, (
             "run() must set report.stats['status_correction_reconciliation'] when "
-            "stage.status_correction_reconciliation is set; "
+            "stage.inputs.status_correction_reconciliation is set; "
             f"got stats={report.stats!r}"
         )
         assert report.stats['status_correction_reconciliation'] == reconciliation_record
 
     @pytest.mark.asyncio
     async def test_status_correction_reconciliation_absent_when_none(self):
-        """When stage.status_correction_reconciliation is None, the key is absent."""
+        """When stage.inputs.status_correction_reconciliation is None, the key is absent."""
         stage = make_consolidator(project_root='/tmp/reify')
         # Explicitly leave status_correction_reconciliation at the default (None)
 
@@ -1875,22 +1831,19 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
         dedup_mock = AsyncMock(return_value=[])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-step17-scr-none',
             )
 
         assert 'status_correction_reconciliation' not in report.stats, (
-            "When stage.status_correction_reconciliation is None, the key must be "
+            "When stage.inputs.status_correction_reconciliation is None, the key must be "
             f"absent from report.stats; got stats={report.stats!r}"
         )
 
@@ -1953,7 +1906,7 @@ class TestStage1PayloadTaskCountCensus:
     async def test_census_section_in_assembled_payload_path(self):
         """_format_assembled_payload (ContextAssembler path) includes Task Count Census section."""
         stage = self._make_stage_with_census()
-        set_stage_inputs(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
+        stage = rebuild_stage(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
         watermark = Watermark(project_id='test_project')
 
         result = await assemble(
@@ -2054,17 +2007,14 @@ class TestStaleCountSnapshotCorrectionWiring:
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-1786-step3',
             )
 
@@ -2094,341 +2044,120 @@ class TestStaleCountSnapshotCorrectionWiring:
 
 
 class TestConsolidatorFetchDegradedSources:
-    """assemble_payload must track fetch failures in _fetch_degraded_sources.
+    """assemble_payload reports fetch failures in its PayloadResult's stage1_fetch_degraded stat.
 
-    Case A (episodes): when get_episodes raises, a WARNING must be emitted AND
-    'episodes' must appear in stage._fetch_degraded_sources.
+    Case A (episodes): when get_episodes raises, a WARNING is emitted AND
+    'episodes' is in the stat.
 
-    Case B (mem0): when list_memories raises, 'mem0' must appear in
-    stage._fetch_degraded_sources.
+    Case B (mem0): when list_memories raises, 'mem0' is in the stat.
 
-    Case C (status): when get_status raises, a WARNING must be emitted AND
-    'status' must appear in stage._fetch_degraded_sources.
+    Case C (status): when get_status raises, a WARNING is emitted AND
+    'status' is in the stat, on both the windowed and the assembled path.
 
-    RED until step-02 wires the tracking and logging.
+    The stat is always present: an empty list is a genuine empty corpus
+    (task 1812). Since task 9796 it travels on the payload, never on the
+    stage instance, so BaseStage.run merges it into the report.
     """
+
+    @staticmethod
+    async def _degraded(stage: MemoryConsolidator) -> list[str]:
+        result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
+        return result.stats['stage1_fetch_degraded']
 
     @pytest.mark.asyncio
     async def test_episode_fetch_failure_logs_warning_and_tracks_degraded_source(
         self, caplog
     ):
-        """Case A: get_episodes raises → WARNING emitted AND 'episodes' in _fetch_degraded_sources."""
+        """Case A: get_episodes raises → WARNING emitted AND exactly ['episodes'] in the stat."""
         import logging
 
         stage = make_consolidator()
         stage.memory.get_episodes = AsyncMock(side_effect=RuntimeError('graphiti down'))
-        watermark = Watermark(project_id='test_project')
 
         with caplog.at_level(logging.WARNING, logger='fused_memory'):
-            await assemble(stage, events=[], watermark=watermark, prior_reports=[])
+            degraded = await self._degraded(stage)
 
-        # Must emit a WARNING for the episodes fetch failure, with the specific event key
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert any(
             'reconciliation.stage1_episodes_fetch_failed' in r.getMessage()
             for r in warnings
         ), (
             "Expected a WARNING log containing 'reconciliation.stage1_episodes_fetch_failed' "
-            'when get_episodes raises, got none. '
-            'RED: the episodes except is a bare `except Exception: episodes=[]` with no log.'
+            'when get_episodes raises, got none.'
         )
-
-        # Must track the degraded source
-        degraded = getattr(stage, '_fetch_degraded_sources', None)
-        assert degraded is not None, (
-            '_fetch_degraded_sources attribute does not exist on MemoryConsolidator. '
-            'RED: attribute not yet declared.'
-        )
-        assert 'episodes' in degraded, (
-            f"Expected 'episodes' in _fetch_degraded_sources, got: {degraded!r}. "
-            "RED: episodes except does not append to _fetch_degraded_sources."
-        )
+        assert degraded == ['episodes']
 
     @pytest.mark.asyncio
     async def test_mem0_fetch_failure_tracks_degraded_source(self):
-        """Case B: list_memories raises → 'mem0' in _fetch_degraded_sources.
-
-        NOTE: the mem0 except already emits a WARNING on main (added by a sibling task),
-        so the RED driver is solely the missing _fetch_degraded_sources tracking
-        (AttributeError or missing 'mem0' entry), not a missing warning.
-        """
+        """Case B: list_memories raises → 'mem0' in the stat."""
         stage = make_consolidator()
         stage.memory.list_memories = AsyncMock(side_effect=RuntimeError('mem0 down'))
-        watermark = Watermark(project_id='test_project')
 
-        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
-
-        degraded = getattr(stage, '_fetch_degraded_sources', None)
-        assert degraded is not None, (
-            '_fetch_degraded_sources attribute does not exist on MemoryConsolidator. '
-            'RED: attribute not yet declared.'
-        )
-        assert 'mem0' in degraded, (
-            f"Expected 'mem0' in _fetch_degraded_sources, got: {degraded!r}. "
-            "RED: mem0 except does not append to _fetch_degraded_sources."
-        )
+        assert await self._degraded(stage) == ['mem0']
 
     @pytest.mark.asyncio
     async def test_status_fetch_failure_logs_warning_and_tracks_degraded_source(
         self, caplog
     ):
-        """Case C: get_status raises → WARNING emitted AND 'status' in _fetch_degraded_sources."""
+        """Case C: get_status raises → WARNING emitted AND 'status' in the stat."""
         import logging
 
         stage = make_consolidator()
         stage.memory.get_status = AsyncMock(side_effect=RuntimeError('status backend down'))
-        watermark = Watermark(project_id='test_project')
 
         with caplog.at_level(logging.WARNING, logger='fused_memory'):
-            await assemble(stage, events=[], watermark=watermark, prior_reports=[])
+            degraded = await self._degraded(stage)
 
-        # Must emit a WARNING for the status fetch failure, with the specific event key
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert any(
             'reconciliation.stage1_status_fetch_failed' in r.getMessage()
             for r in warnings
         ), (
             "Expected a WARNING log containing 'reconciliation.stage1_status_fetch_failed' "
-            'when get_status raises, got none. '
-            'RED: the store-stats except is a bare `except Exception: status={}` with no log.'
+            'when get_status raises, got none.'
         )
-
-        # Must track the degraded source
-        degraded = getattr(stage, '_fetch_degraded_sources', None)
-        assert degraded is not None, (
-            '_fetch_degraded_sources attribute does not exist on MemoryConsolidator. '
-            'RED: attribute not yet declared.'
-        )
-        assert 'status' in degraded, (
-            f"Expected 'status' in _fetch_degraded_sources, got: {degraded!r}. "
-            "RED: store-stats except does not append to _fetch_degraded_sources."
-        )
+        assert degraded == ['status']
 
     @pytest.mark.asyncio
     async def test_clean_fetch_leaves_degraded_sources_empty(self):
-        """When no fetch fails, _fetch_degraded_sources is empty (genuine empty corpus)."""
-        stage = make_consolidator()
-        watermark = Watermark(project_id='test_project')
-
-        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
-
-        degraded = getattr(stage, '_fetch_degraded_sources', None)
-        assert degraded is not None, (
-            '_fetch_degraded_sources attribute does not exist on MemoryConsolidator.'
-        )
-        assert degraded == [], (
-            f"Expected empty _fetch_degraded_sources on clean fetch, got: {degraded!r}. "
-            "Empty list = genuine empty corpus (distinguishable from fetch failure)."
-        )
+        """When no fetch fails, the stat is [] (genuine empty corpus)."""
+        assert await self._degraded(make_consolidator()) == []
 
     @pytest.mark.asyncio
     async def test_assembled_path_status_fetch_failure_logs_warning_and_tracks_degraded_source(
         self, caplog
     ):
-        """Case D: assembled-payload path, get_status raises → WARNING + 'status' in _fetch_degraded_sources.
-
-        RED on base: _format_assembled_payload has a silent bare-except (no warning, no append).
-        """
+        """Case D: assembled-payload path, get_status raises → WARNING + exactly ['status']."""
         import logging
 
         stage = make_consolidator(assembled_payload=AssembledPayload(events=[], context_items={}))
         stage.memory.get_status = AsyncMock(side_effect=RuntimeError('status backend down'))
-        watermark = Watermark(project_id='test_project')
 
         with caplog.at_level(logging.WARNING, logger='fused_memory'):
-            await assemble(stage, events=[], watermark=watermark, prior_reports=[])
+            degraded = await self._degraded(stage)
 
-        # Must emit a WARNING for the status fetch failure, with the specific event key
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert any(
             'reconciliation.stage1_status_fetch_failed' in r.getMessage()
             for r in warnings
         ), (
             "Expected a WARNING log containing 'reconciliation.stage1_status_fetch_failed' "
-            'when get_status raises on assembled path, got none. '
-            'RED: _format_assembled_payload has a silent bare-except with no log.'
+            'when get_status raises on assembled path, got none.'
         )
-
-        # Must track the degraded source
-        degraded = getattr(stage, '_fetch_degraded_sources', None)
-        assert degraded is not None, (
-            '_fetch_degraded_sources attribute does not exist on MemoryConsolidator.'
-        )
-        assert 'status' in degraded, (
-            f"Expected 'status' in _fetch_degraded_sources for assembled path, got: {degraded!r}. "
-            "RED: _format_assembled_payload bare-except does not append to _fetch_degraded_sources."
-        )
+        assert degraded == ['status']
 
     @pytest.mark.asyncio
-    async def test_assembled_path_reset_prevents_degraded_leak_across_runs(self):
-        """Reused-instance reset guard: call-1 (failure) tracks 'status'; call-2 (clean) resets to [].
-
-        RED on base: call-1 has no append; also RED on naive-append-without-reset (call-2 leaks).
-        This test pins the shared-class-mutable-default subtlety: _fetch_degraded_sources must be
-        reset to a fresh instance [] at the top of _format_assembled_payload so reused instances
-        never leak stale state from a prior run.
-        """
+    async def test_each_assembly_on_a_reused_instance_reports_only_its_own_sources(self):
+        """Call 1 (failure) reports ['status']; call 2 (clean) on the same instance reports []."""
         stage = make_consolidator(assembled_payload=AssembledPayload(events=[], context_items={}))
-        watermark = Watermark(project_id='test_project')
 
-        # Call 1: get_status raises → 'status' should be tracked
         stage.memory.get_status = AsyncMock(side_effect=RuntimeError('status backend down'))
-        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
-        degraded_after_call1 = getattr(stage, '_fetch_degraded_sources', None)
-        assert degraded_after_call1 is not None, (
-            '_fetch_degraded_sources attribute does not exist on MemoryConsolidator.'
-        )
-        assert 'status' in degraded_after_call1, (
-            f"Call 1 (failure): expected 'status' in _fetch_degraded_sources, got: {degraded_after_call1!r}. "
-            'RED: _format_assembled_payload does not append to _fetch_degraded_sources on failure.'
-        )
-
-        # Call 2: get_status succeeds → _fetch_degraded_sources must be reset to []
+        first = await self._degraded(stage)
         stage.memory.get_status = AsyncMock(return_value={})
-        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
-        degraded_after_call2 = getattr(stage, '_fetch_degraded_sources', None)
-        assert degraded_after_call2 == [], (
-            f"Call 2 (clean): expected _fetch_degraded_sources == [], got: {degraded_after_call2!r}. "
-            'RED: _format_assembled_payload does not reset _fetch_degraded_sources before fetches, '
-            'leaking stale state from a prior run (shared class-level mutable default).'
-        )
+        second = await self._degraded(stage)
 
-
-# ---------------------------------------------------------------------------
-# step-03 (RED) / step-04 (GREEN): run() surfacing stage1_fetch_degraded stat
-# ---------------------------------------------------------------------------
-
-
-class TestConsolidatorRunFetchDegradedStat:
-    """MemoryConsolidator.run() must copy _fetch_degraded_sources to
-    report.stats['stage1_fetch_degraded'] (empty list = clean, non-empty = failure).
-
-    RED until step-04 adds the copy in run().
-    """
-
-    @pytest.mark.asyncio
-    async def test_run_surfaces_degraded_episodes_in_stats(self):
-        """When episodes fetch fails, report.stats['stage1_fetch_degraded'] == ['episodes']."""
-        stage = make_consolidator(project_root='/tmp/test_run_degraded')
-        stage.memory.get_episodes = AsyncMock(side_effect=RuntimeError('graphiti down'))
-
-        # Use real assemble_payload (no BaseStage.run mock) — let MemoryConsolidator.run
-        # call assemble_payload() internally, then check the stats it surfaces.
-        # We need to mock BaseStage.run to capture how run() populates report.stats.
-        # Strategy: let the real assemble_payload run (to populate _fetch_degraded_sources),
-        # then replace BaseStage.run with a minimal mock that returns a fresh StageReport,
-        # then check that MemoryConsolidator.run() copies _fetch_degraded_sources onto it.
-
-        # Pre-populate _fetch_degraded_sources by calling assemble_payload directly first.
-        # Then test the run() wiring via the BaseStage.run mock approach.
-        watermark = Watermark(project_id='test_project')
-        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
-
-        # Now run() should copy _fetch_degraded_sources to report.stats
-        base_report = StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[],
-            stats={},
-        )
-
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=watermark,
-                prior_reports=[],
-                run_id='run-step03-degraded',
-            )
-
-        assert 'stage1_fetch_degraded' in report.stats, (
-            "run() must set report.stats['stage1_fetch_degraded']; key is missing. "
-            "RED: run() does not yet copy _fetch_degraded_sources to stats."
-        )
-        assert report.stats['stage1_fetch_degraded'] == ['episodes'], (
-            f"Expected report.stats['stage1_fetch_degraded'] == ['episodes'], "
-            f"got: {report.stats.get('stage1_fetch_degraded')!r}. "
-            "RED: run() does not yet copy _fetch_degraded_sources to stats."
-        )
-
-    @pytest.mark.asyncio
-    async def test_run_surfaces_empty_degraded_on_clean_fetch(self):
-        """When no fetch fails, report.stats['stage1_fetch_degraded'] == []."""
-        stage = make_consolidator(project_root='/tmp/test_run_clean')
-
-        watermark = Watermark(project_id='test_project')
-        # Clean fetch — no exceptions
-        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
-
-        base_report = StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[],
-            stats={},
-        )
-
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=watermark,
-                prior_reports=[],
-                run_id='run-step03-clean',
-            )
-
-        assert report.stats.get('stage1_fetch_degraded') == [], (
-            f"Expected report.stats['stage1_fetch_degraded'] == [] on clean fetch, "
-            f"got: {report.stats.get('stage1_fetch_degraded')!r}. "
-            "RED: stat not yet surfaced by run()."
-        )
-
-    @pytest.mark.asyncio
-    async def test_run_surfaces_degraded_status_for_assembled_path(self):
-        """Assembled-path, get_status raises → report.stats['stage1_fetch_degraded'] == ['status'].
-
-        RED on base: _format_assembled_payload has no append, so _fetch_degraded_sources stays []
-        and report.stats['stage1_fetch_degraded'] is [] rather than ['status'].
-        Mirrors test_run_surfaces_degraded_episodes_in_stats but for the assembled-payload path.
-        """
-        stage = make_consolidator(
-            project_root='/tmp/test_run_degraded_assembled',
-            assembled_payload=AssembledPayload(events=[], context_items={}),
-        )
-        stage.memory.get_status = AsyncMock(side_effect=RuntimeError('status backend down'))
-
-        watermark = Watermark(project_id='test_project')
-        # Pre-populate _fetch_degraded_sources by calling assemble_payload directly.
-        # This exercises _format_assembled_payload (the assembled path).
-        await assemble(stage, events=[], watermark=watermark, prior_reports=[])
-
-        # Now run() should copy _fetch_degraded_sources to report.stats
-        base_report = StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[],
-            stats={},
-        )
-
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=watermark,
-                prior_reports=[],
-                run_id='run-assembled-degraded-status',
-            )
-
-        assert 'stage1_fetch_degraded' in report.stats, (
-            "run() must set report.stats['stage1_fetch_degraded']; key is missing."
-        )
-        assert report.stats['stage1_fetch_degraded'] == ['status'], (
-            f"Expected report.stats['stage1_fetch_degraded'] == ['status'] for assembled path, "
-            f"got: {report.stats.get('stage1_fetch_degraded')!r}. "
-            "RED: _format_assembled_payload does not append 'status' to _fetch_degraded_sources."
-        )
+        assert first == ['status']
+        assert second == []
 
 
 # ---------------------------------------------------------------------------
@@ -2456,34 +2185,18 @@ class TestAFailedContextFetchIsUnknownToStage1:
             payload={'task_id': '42'},
         )
 
-    async def _assemble_and_run(
-        self, failures: tuple[ContextFetchFailure, ...],
-    ) -> tuple[str, StageReport]:
+    async def _assemble(self, failures: tuple[ContextFetchFailure, ...]) -> PayloadResult:
         stage = make_consolidator(
             project_root='/tmp/test_ctx_fetch_failed',
             assembled_payload=AssembledPayload(
                 events=[self._event()], context_items={}, context_fetch_failures=failures,
             ),
         )
-        watermark = Watermark(project_id='test_project')
-        text = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
-        base_report = StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[],
-            stats={},
-        )
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[], watermark=watermark, prior_reports=[], run_id='run-ctx-fetch',
-            )
-        return text, report
+        return await assemble_result(stage, [], Watermark(project_id='test_project'), [], run_id='run-ctx-fetch')
 
     @pytest.mark.asyncio
     async def test_the_payload_names_the_event_whose_context_is_unknown(self):
-        text, _ = await self._assemble_and_run((self._FAILURE,))
+        text = (await self._assemble((self._FAILURE,))).text
 
         assert CONTEXT_FETCH_FAILED_HEADING in text
         note = text[text.index(CONTEXT_FETCH_FAILED_HEADING):]
@@ -2493,17 +2206,17 @@ class TestAFailedContextFetchIsUnknownToStage1:
 
     @pytest.mark.asyncio
     async def test_the_run_reports_event_context_as_degraded(self):
-        _, report = await self._assemble_and_run((self._FAILURE,))
+        result = await self._assemble((self._FAILURE,))
 
-        assert 'event_context' in report.stats['stage1_fetch_degraded']
+        assert 'event_context' in result.stats['stage1_fetch_degraded']
 
     @pytest.mark.asyncio
     async def test_no_failure_leaves_the_payload_and_stat_unchanged(self):
-        text, report = await self._assemble_and_run(())
+        result = await self._assemble(())
 
-        assert CONTEXT_FETCH_FAILED_HEADING not in text
-        assert 'No related context.' in text
-        assert 'event_context' not in report.stats['stage1_fetch_degraded']
+        assert CONTEXT_FETCH_FAILED_HEADING not in result.text
+        assert 'No related context.' in result.text
+        assert 'event_context' not in result.stats['stage1_fetch_degraded']
 
     def test_the_renderer_lists_each_failure_and_renders_nothing_without_one(self):
         second = ContextFetchFailure('ev2', 'memory_added', 'TimeoutError: mem0')
@@ -2660,7 +2373,7 @@ class TestStage1PayloadLiveWorkflowSignalsSection:
         monkeypatch.setattr(lws_module, 'detect_live_workflow', _fake_detect)
 
         stage = make_consolidator(project_root='/project')
-        assert stage.filtered_task_tree is None
+        assert stage.inputs.filtered_task_tree is None
         watermark = Watermark(project_id='test_project')
 
         payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
@@ -2676,8 +2389,8 @@ class TestStage1PayloadLiveWorkflowSignalsSection:
     async def test_assembled_path_includes_section_for_live_task(self, monkeypatch):
         """_format_assembled_payload lists the live task id under '### Live-Workflow Signals'.
 
-        Mirrors test_format_assembled_payload_includes_tree_when_set (tests/test_stages.py)
-        by calling _format_assembled_payload directly.
+        Mirrors test_format_assembled_payload_includes_tree_when_set (tests/test_stages.py):
+        assembled_payload is set, so assemble_payload takes the assembled path.
 
         RED after step-2 alone: only assemble_payload's legacy branch is wired; the
         assembled path is a separate method that must be wired independently (step-4).
@@ -2708,7 +2421,7 @@ class TestStage1PayloadLiveWorkflowSignalsSection:
         )
         watermark = Watermark(project_id='test_project')
 
-        payload = await stage._format_assembled_payload(watermark)
+        payload = await assemble(stage, [], watermark, [])
 
         assert '### Live-Workflow Signals' in payload, (
             f"Expected '### Live-Workflow Signals' section in assembled-path payload; "
@@ -2870,7 +2583,7 @@ class TestStage1RemediationPayloadLiveWorkflowSection:
         monkeypatch.setattr(lws_module, 'detect_live_workflow', _fake_detect)
 
         stage = make_consolidator(project_root='/project', remediation_findings=[])
-        assert stage.filtered_task_tree is None
+        assert stage.inputs.filtered_task_tree is None
         watermark = Watermark(project_id='test_project')
 
         payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
@@ -2926,7 +2639,6 @@ class TestDegenerateTaskNodeSweepWiring:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -2936,11 +2648,9 @@ class TestDegenerateTaskNodeSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2107-step7',
             )
 
@@ -2998,17 +2708,14 @@ class TestDegenerateTaskNodeSweepGuards:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.sweep_degenerate_task_nodes',
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2107-step9a',
             )
 
@@ -3019,7 +2726,7 @@ class TestDegenerateTaskNodeSweepGuards:
     async def test_none_filtered_task_tree_never_sweeps(self):
         """filtered_task_tree left at its None default -> sweep not awaited, no stats set."""
         stage = make_consolidator(project_root='/tmp/reify')
-        assert stage.filtered_task_tree is None
+        assert stage.inputs.filtered_task_tree is None
 
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -3034,17 +2741,14 @@ class TestDegenerateTaskNodeSweepGuards:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.sweep_degenerate_task_nodes',
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2107-step9b',
             )
 
@@ -3084,7 +2788,6 @@ class TestDegenerateTaskNodeSweepGuards:
         sweep_mock = AsyncMock(side_effect=RuntimeError('graphiti backend down'))
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -3094,11 +2797,9 @@ class TestDegenerateTaskNodeSweepGuards:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2107-step9c',
             )
 
@@ -3149,14 +2850,11 @@ class TestStatusSnapshotSweepRetired:
             stats={},
         )
 
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)):
-            report = await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-10087',
-            )
+        report = await finish_stage(
+            stage,
+            base_report,
+            run_id='run-10087',
+        )
 
         retired = sorted(
             key for key in report.stats
@@ -3211,18 +2909,15 @@ class TestStalePriorityOverrideEdgeSweepWiring:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stale_priority_override_edge_sweep.'
                 'read_live_override_state',
                 new=AsyncMock(return_value={'999': {'ttl_until': None}}),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2781-step13a',
             )
 
@@ -3275,7 +2970,6 @@ class TestStalePriorityOverrideEdgeSweepWiring:
         sweep_mock = AsyncMock(side_effect=RuntimeError('graphiti backend down'))
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.'
                 'sweep_stale_priority_override_edges',
@@ -3286,11 +2980,9 @@ class TestStalePriorityOverrideEdgeSweepWiring:
                 new=degenerate_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2781-step13b',
             )
 
@@ -3349,14 +3041,11 @@ class TestSweepEnumerationCompletenessWiring:
         )
 
     async def _run(self, stage) -> StageReport:
-        with patch.object(BaseStage, 'run', new=AsyncMock(return_value=self._base_report())):
-            return await run_stage(
-                stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
-                run_id='run-4386',
-            )
+        return await finish_stage(
+            stage,
+            self._base_report(),
+            run_id='run-4386',
+        )
 
     @pytest.mark.asyncio
     async def test_incomplete_read_surfaces_false_and_the_kind(self):
@@ -3472,17 +3161,14 @@ class TestAlreadyTrackedSystemicPatternWiring:
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2416-step9',
             )
 
@@ -3532,17 +3218,14 @@ class TestAlreadyTrackedSystemicPatternWiring:
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-2416-step9-noop',
             )
 
@@ -3586,17 +3269,14 @@ class TestDedupFlagsCrossProjectWiring:
             stats={},
         )
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-4381-step11',
             )
 
@@ -3811,18 +3491,15 @@ class TestCrossProjectSuppressedFlagIsNotAcknowledged:
             stats={},
         )
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.'
                 'acknowledge_resolved_flags',
                 new=ack_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id=self.PROJECT_ID),
-                prior_reports=[],
+                base_report,
                 run_id='run-4381-ack-carveout',
             )
         return report, ack_mock
@@ -3948,7 +3625,7 @@ class TestMemoryConsolidatorCitationVerificationWiring:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=cli_result),
             ),
-            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
         ):
             report = await run_stage(
                 stage,
@@ -4011,7 +3688,7 @@ class TestMemoryConsolidatorCitationVerificationWiring:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(return_value=cli_result),
             ),
-            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
         ):
             report = await run_stage(
                 stage,
@@ -4099,19 +3776,14 @@ class TestMemoryConsolidatorGateBacklogWiring:
             _FrozenGateDatetime,
         )
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report())
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(return_value=[]),
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id=run_id,
             )
 
@@ -4350,7 +4022,6 @@ class TestCuratorGateResolutionSweepWiring:
         })
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -4360,11 +4031,9 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-3084-step11a',
             )
 
@@ -4419,9 +4088,6 @@ class TestCuratorGateResolutionSweepWiring:
         })
 
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report()),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -4431,11 +4097,9 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            await run_stage(
+            await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3084-step11b',
             )
 
@@ -4467,9 +4131,6 @@ class TestCuratorGateResolutionSweepWiring:
         })
 
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report(items_flagged=[])),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
@@ -4479,11 +4140,9 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(items_flagged=[]),
                 run_id='run-3084-step11c',
             )
 
@@ -4514,9 +4173,6 @@ class TestCuratorGateResolutionSweepWiring:
         })
 
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report()),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
@@ -4526,11 +4182,9 @@ class TestCuratorGateResolutionSweepWiring:
                 new=sweep_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3084-amend-errors',
             )
 
@@ -4574,19 +4228,14 @@ class TestCuratorGateResolutionSweepWiring:
         )
 
         with (
-            patch.object(
-                BaseStage, 'run', new=AsyncMock(return_value=self._base_report()),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(),
                 run_id='run-3084-amend-realsweep',
             )
 
@@ -4652,10 +4301,6 @@ class TestCuratorGateResolutionSweepGuards:
 
     async def _run(self, stage, sweep_mock, run_id: str, *, base_report=None) -> StageReport:
         with (
-            patch.object(
-                BaseStage, 'run',
-                new=AsyncMock(return_value=base_report or self._base_report()),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
@@ -4665,11 +4310,9 @@ class TestCuratorGateResolutionSweepGuards:
                 new=sweep_mock,
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report or self._base_report(),
                 run_id=run_id,
             )
 
@@ -4889,7 +4532,7 @@ class TestStage1PhantomCitationRecurrenceRegression:
                 'fused_memory.reconciliation.stages.base.run_stage_via_cli',
                 new=AsyncMock(side_effect=_fake_cli),
             ),
-            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+            _patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
         ):
             return await run_stage(
                 stage,
@@ -5027,17 +4670,14 @@ class TestStyleOnlyAuthorshipFlagWiring:
             return kw['flags']
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=_dedup),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-3138-step9',
             )
 
@@ -5110,17 +4750,14 @@ class TestStyleOnlyAuthorshipFlagWiring:
         )
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id='run-3138-step9b',
             )
 
@@ -5199,17 +4836,14 @@ class TestAccountedClusterGrowthWiring:
         dedup_mock = AsyncMock(side_effect=lambda **kw: kw['flags'])
 
         with (
-            patch.object(BaseStage, 'run', new=AsyncMock(return_value=base_report)),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=dedup_mock,
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                base_report,
                 run_id=run_id,
             )
         return report, dedup_mock
@@ -5388,10 +5022,6 @@ class TestGateOwnedActionPhrasingWiring:
         which deliberately does not stub it.
         """
         with (
-            patch.object(
-                BaseStage, 'run',
-                new=AsyncMock(return_value=self._base_report(items_flagged)),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
@@ -5403,11 +5033,9 @@ class TestGateOwnedActionPhrasingWiring:
                 }),
             ),
         ):
-            return await run_stage(
+            return await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report(items_flagged),
                 run_id=run_id,
             )
 
@@ -5440,7 +5068,7 @@ class TestGateOwnedActionPhrasingWiring:
 
         assert report.stats.get(self._STAT) == 0, (
             f'{self._STAT} must be present and 0 on a remediation pass — the '
-            'pre-init belongs above the `if self.remediation_findings is not '
+            'pre-init belongs above the `if self.inputs.remediation_findings is not '
             f'None: return report` early return; got stats={report.stats!r}'
         )
 
@@ -5530,7 +5158,7 @@ class TestGateOwnedActionPhrasingWiring:
     async def test_none_filtered_task_tree_normalizes_nothing_and_does_not_raise(self):
         """No task tree -> no structured gate fact to read -> no correction."""
         stage = make_consolidator(project_root='/tmp/reify')
-        assert stage.filtered_task_tree is None, 'guard: the factory default is None'
+        assert stage.inputs.filtered_task_tree is None, 'guard: the factory default is None'
 
         report = await self._run(stage, items_flagged=[self._citing_flag('645')])
 
@@ -5617,20 +5245,14 @@ class TestGateOwnedActionPhrasingWiring:
         stage.memory.get_memories_by_metadata = AsyncMock(return_value=[{'id': 'mem-a'}])
 
         with (
-            patch.object(
-                BaseStage, 'run',
-                new=AsyncMock(return_value=self._base_report([self._citing_flag('645')])),
-            ),
             patch(
                 'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
                 new=AsyncMock(side_effect=lambda **kw: kw['flags']),
             ),
         ):
-            report = await run_stage(
+            report = await finish_stage(
                 stage,
-                events=[],
-                watermark=Watermark(project_id='test_project'),
-                prior_reports=[],
+                self._base_report([self._citing_flag('645')]),
                 run_id='run-4814-carveout',
             )
 
@@ -5754,35 +5376,24 @@ def _stub_live_workflow_probes(
 
 
 async def _run_assembling_payload(stage: MemoryConsolidator, flags: list[dict]) -> StageReport:
-    """Run Stage 1 with BaseStage.run doing what the real one does before the LLM."""
-
-    async def assemble_then_report(self, events, watermark, prior_reports, run_id, **_kwargs):
-        await assemble(self, events, watermark, prior_reports)
-        return StageReport(
-            stage=StageId.memory_consolidator,
-            started_at=datetime.now(UTC),
-            completed_at=datetime.now(UTC),
-            items_flagged=[dict(flag) for flag in flags],
-            stats={},
-        )
+    """Run Stage 1 the way BaseStage.run does, the agent turn replaced by a canned report."""
+    payload = await assemble_result(stage, [], Watermark(project_id='test_project'), [], run_id='run-6aa50844')
+    agent_report = StageReport(
+        stage=StageId.memory_consolidator,
+        started_at=datetime.now(UTC),
+        completed_at=datetime.now(UTC),
+        items_flagged=[dict(flag) for flag in flags],
+        stats={},
+    )
 
     async def dedup_passthrough(*, flags, **_kwargs):
         return flags
 
-    with (
-        patch.object(BaseStage, 'run', new=assemble_then_report),
-        patch(
-            'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
-            new=dedup_passthrough,
-        ),
+    with patch(
+        'fused_memory.reconciliation.stage1_flag_chain.dedup_flags',
+        new=dedup_passthrough,
     ):
-        return await run_stage(
-            stage,
-            events=[],
-            watermark=Watermark(project_id='test_project'),
-            prior_reports=[],
-            run_id='run-6aa50844',
-        )
+        return await finish_stage(stage, agent_report, payload=payload, run_id='run-6aa50844')
 
 
 def _annotation_for(report: StageReport, task_id: str) -> list | None:
@@ -5798,7 +5409,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_the_incident_citation_is_counted_and_annotated(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch)
-        set_stage_inputs(stage, filtered_task_tree=_active_tree(5891, 100))
+        stage = rebuild_stage(stage, filtered_task_tree=_active_tree(5891, 100))
 
         report = await _run_assembling_payload(
             stage, [_citing_flag(_CITATION_INCIDENT), _unrelated_flag()],
@@ -5816,7 +5427,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     ):
         _stub_live_workflow_probes(monkeypatch)
         flags = [_citing_flag(_CITATION_INCIDENT), _unrelated_flag()]
-        set_stage_inputs(stage, filtered_task_tree=_active_tree(5891, 100))
+        stage = rebuild_stage(stage, filtered_task_tree=_active_tree(5891, 100))
         guarded = await _run_assembling_payload(stage, flags)
         inert = await _run_assembling_payload(
             make_consolidator(project_root=str(tmp_path)), flags,
@@ -5832,7 +5443,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_a_citation_the_section_carries_is_not_annotated(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch, worktree_live=frozenset({'5891'}))
-        set_stage_inputs(stage, filtered_task_tree=_active_tree(5891))
+        stage = rebuild_stage(stage, filtered_task_tree=_active_tree(5891))
 
         report = await _run_assembling_payload(
             stage, [_citing_flag('Live-Workflow Signals show task/5891 is live (worktree)')],
@@ -5844,7 +5455,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_a_remediation_pass_is_guarded_too(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch)
-        set_stage_inputs(
+        stage = rebuild_stage(
             stage,
             filtered_task_tree=_active_tree(5891),
             remediation_findings=[{'description': 'fix this'}],
@@ -5867,7 +5478,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_a_task_tree_with_no_active_task_arms_the_guard(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch)
-        set_stage_inputs(stage, filtered_task_tree=FilteredTaskTree())
+        stage = rebuild_stage(stage, filtered_task_tree=FilteredTaskTree())
 
         report = await _run_assembling_payload(stage, [_citing_flag(_CITATION_INCIDENT)])
 
@@ -5879,7 +5490,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_an_unavailable_task_tree_leaves_the_guard_inert(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch)
-        set_stage_inputs(
+        stage = rebuild_stage(
             stage,
             filtered_task_tree=FilteredTaskTree(
                 unavailable_reason=TaskTreeUnavailableReason.fetch_error,
@@ -5898,11 +5509,150 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
         self, stage, monkeypatch,
     ):
         _stub_live_workflow_probes(monkeypatch, worktree_live=frozenset({'5891'}))
-        set_stage_inputs(stage, filtered_task_tree=_active_tree(5891))
+        stage = rebuild_stage(stage, filtered_task_tree=_active_tree(5891))
         await _run_assembling_payload(stage, [])
-        set_stage_inputs(stage, filtered_task_tree=None)
+        stage = rebuild_stage(stage, filtered_task_tree=None)
 
         report = await _run_assembling_payload(stage, [_citing_flag(_CITATION_INCIDENT)])
+
+        assert report.stats[_CITATION_STAT] == 0
+        assert _annotation_for(report, '5891') is None
+
+
+# ---------------------------------------------------------------------------
+# Task 9796 (boundary row 9, Stage 1): the fetch facts an assembly observed ride
+# on its PayloadResult, never on the stage instance, so two runs on two
+# instances each report only their own.
+# ---------------------------------------------------------------------------
+
+_FETCH_DEGRADED_STAT = 'stage1_fetch_degraded'
+_UNDATABLE_STAT = 'stage1_undatable_freshness_records'
+
+
+def _empty_snapshot() -> LiveWorkflowSnapshot:
+    return LiveWorkflowSnapshot(rows=(), project_orchestrator_live=False)
+
+
+async def _finish_with_carry(
+    stage: MemoryConsolidator, flags: list[dict], carry: LiveWorkflowSnapshot | None,
+) -> StageReport:
+    """Hand a canned agent report and a payload carrying *carry* to Stage 1's post-processing."""
+    agent_report = StageReport(
+        stage=StageId.memory_consolidator,
+        started_at=datetime.now(UTC),
+        completed_at=datetime.now(UTC),
+        items_flagged=[dict(flag) for flag in flags],
+        stats={},
+    )
+
+    async def dedup_passthrough(*, flags, **_kwargs):
+        return flags
+
+    with patch('fused_memory.reconciliation.stage1_flag_chain.dedup_flags', new=dedup_passthrough):
+        return await finish_stage(
+            stage, agent_report, payload=PayloadResult(text='', stats={}, carry=carry), run_id='run-carry',
+        )
+
+
+class TestPayloadResultCarriesTheRunsOwnFacts:
+    @pytest.mark.asyncio
+    async def test_two_instances_each_report_only_their_own_fetch_facts(self):
+        degraded = make_consolidator()
+        degraded.memory.get_episodes = AsyncMock(side_effect=RuntimeError('episodes down'))
+        degraded.memory.get_status = AsyncMock(side_effect=RuntimeError('status down'))
+        clean = make_consolidator()
+        watermark = Watermark(project_id='test_project')
+        before = {id(stage): dict(vars(stage)) for stage in (degraded, clean)}
+
+        degraded_result = await assemble_result(degraded, [], watermark, [], run_id='run-a')
+        clean_result = await assemble_result(clean, [], watermark, [], run_id='run-b')
+
+        assert degraded_result.stats[_FETCH_DEGRADED_STAT] == ['episodes', 'status']
+        assert clean_result.stats[_FETCH_DEGRADED_STAT] == []
+        for result in (degraded_result, clean_result):
+            assert _UNDATABLE_STAT in result.stats
+            assert UNFINISHED_WRITE_START_STAT in result.stats
+        for stage in (degraded, clean):
+            assert vars(stage) == before[id(stage)], 'assembly must write no attribute on the stage'
+
+    @pytest.mark.asyncio
+    async def test_undatable_records_are_counted_on_the_payload(self):
+        stage = make_consolidator()
+        stage.memory.get_episodes = AsyncMock(return_value=[
+            {'uuid': 'ep-none', 'created_at': None, 'content': 'x'},
+            {'uuid': 'ep-garbage', 'created_at': 'not-a-timestamp', 'content': 'x'},
+            {'uuid': 'ep-new', 'created_at': '2026-06-02T00:00:00+00:00', 'content': 'x'},
+        ])
+        watermark = Watermark(
+            project_id='test_project', last_episode_timestamp=datetime(2026, 6, 1, tzinfo=UTC),
+        )
+
+        result = await assemble_result(stage, [], watermark, [])
+
+        assert result.stats[_UNDATABLE_STAT] == 2
+
+    @pytest.mark.asyncio
+    async def test_the_assembled_path_reports_an_event_context_fetch_failure(self):
+        stage = make_consolidator(
+            assembled_payload=AssembledPayload(
+                events=[],
+                context_items={},
+                context_fetch_failures=(
+                    ContextFetchFailure('ev1', 'task_status_changed', 'RuntimeError: taskmaster down'),
+                ),
+            ),
+        )
+
+        result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
+
+        assert 'event_context' in result.stats[_FETCH_DEGRADED_STAT]
+
+    @pytest.mark.asyncio
+    async def test_the_carry_is_the_live_workflow_snapshot_the_payload_rendered(self, tmp_path, monkeypatch):
+        import fused_memory.reconciliation.stages.memory_consolidator as consolidator_module
+
+        _stub_live_workflow_probes(monkeypatch, worktree_live=frozenset({'5891'}))
+        built: list[LiveWorkflowSnapshot] = []
+        real_build = consolidator_module.build_live_workflow_snapshot
+
+        async def counting_build(*args, **kwargs) -> LiveWorkflowSnapshot:
+            snapshot = await real_build(*args, **kwargs)
+            built.append(snapshot)
+            return snapshot
+
+        monkeypatch.setattr(consolidator_module, 'build_live_workflow_snapshot', counting_build)
+        stage = make_consolidator(project_root=str(tmp_path), filtered_task_tree=_active_tree(5891))
+
+        result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
+
+        assert len(built) == 1, 'one assembly probes the live-workflow signals once'
+        assert result.carry is built[0]
+        rendered = built[0].render()
+        assert rendered, 'a live task renders a non-empty section'
+        assert rendered in result.text, 'the carry is the snapshot the payload text rendered'
+
+    @pytest.mark.asyncio
+    async def test_no_task_tree_carries_no_snapshot(self, tmp_path):
+        stage = make_consolidator(project_root=str(tmp_path))
+
+        result = await assemble_result(stage, [], Watermark(project_id='test_project'), [])
+
+        assert result.carry is None
+
+    @pytest.mark.asyncio
+    async def test_the_citation_guard_reads_the_payload_carry(self, tmp_path):
+        stage = make_consolidator(project_root=str(tmp_path))
+
+        report = await _finish_with_carry(stage, [_citing_flag(_CITATION_INCIDENT)], _empty_snapshot())
+
+        assert report.stats[_CITATION_STAT] == 1
+        assert _annotation_for(report, '5891') is not None
+
+    @pytest.mark.asyncio
+    async def test_no_carry_leaves_the_citation_guard_inert(self, tmp_path):
+        stage = make_consolidator(project_root=str(tmp_path))
+
+        report = await _finish_with_carry(stage, [_citing_flag(_CITATION_INCIDENT)], None)
 
         assert report.stats[_CITATION_STAT] == 0
         assert _annotation_for(report, '5891') is None

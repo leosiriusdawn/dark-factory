@@ -1967,6 +1967,17 @@ raised that phase's threshold above the silence. It also resolves one when the
 task leaves its slot. The resolution states the silence it measured; it never
 claims the task progressed.
 
+A task whose agent call waits on the allowance reserve (`UsageGate.reserve_waits`)
+is not silent: the usage gate owns that wait until the reserve's release time.
+Its silence counts from the latest pass that saw it waiting, never later than
+that release. Unlike a pause, seeing the wait resolves an open alarm, because it
+is evidence about this one task; the resolution names the reserve account and
+its release time. A wait still open more than a threshold past its release
+files a stall that names the wait: the gate should have released it by then.
+The all-capped park is the fleet pause above; a per-model scope park is not
+excused. Slots held by reserve waiters are the `reserve_slot_wait`
+escalation's concern (task 10431), not this detector's.
+
 **Why not the claimant.** The detector never reads `claimant_run_id` or
 `heartbeat_at`. The claimant lease
 (`orchestrator/src/orchestrator/claimant_lease.py::ClaimantLease`) refreshes the
@@ -2027,7 +2038,9 @@ Retune from this table, and remeasure the same way before moving a default.
 **The record.** A breach files one level-1 `blocking` L1 with category
 `workflow_progress_stalled` and role `orchestrator-progress-age`, under the
 sentinel task id `__progress_stall__<task_id>`. One `workflow_progress_stalled`
-event goes with it, keyed on the real task id. The sentinel is deliberate. An
+event goes with it, keyed on the real task id; its data carries
+`reserve_account` and `reserve_release_at` when the task is still in an
+allowance-reserve wait (both null otherwise). The sentinel is deliberate. An
 L1 under the real id would be a queue hand-off that pins recovery (rule 3 of
 `escalation/src/escalation/pins.py`), so after a restart the startup sweep
 would leave the task stranded until a human resolved the alarm. The role is in
@@ -2106,7 +2119,12 @@ evictions (`idle_eviction`) from operator ones (`operator_eviction`).
   not exempt it.
 
 It also evicts nothing while the fleet's usage pause holds, and ages restart
-from the first pass after the pause ends. Nor does it evict when runs.db is
+from the first pass after the pause ends. It measures the same reserve-excused
+age as the detector, so a task waiting on the allowance reserve keeps its slot
+and module locks until the reserve's release, as
+`plans/allowance-reserve-by-account-prd.md` §9 rules; task 13387 holds the open
+ruling on giving them back. A wait overrunning its release by the threshold
+plus the grace is evicted as usual. Nor does it evict when runs.db is
 unreadable or the escalation queue cannot be read.
 
 **Retry once, then hold.** The first idle eviction of a task re-pends it. The
@@ -3344,6 +3362,13 @@ payload):
 - `early_start_returned`: a dependency it was built on dropped out, so it went
   back to `pending` with its branch and record.
 - `early_start_paused`: the self-pause below.
+- `early_start_main_conflict`: a `replay_conflicts` refusal was confirmed on
+  main alone (`commit` is the first own commit that conflicts, `paths` its
+  conflicted paths, `retry_at` the epoch second it lapses); see "Replay
+  conflicts on main" below. `recorded: false` means its ref could not be
+  written, so this restriction will not survive a restart.
+- `early_start_main_conflict_lifted`: that restriction ended; `reason` is
+  `resolved`, `branch_gone` or `window_elapsed`.
 
 **Reading the live state.**
 
@@ -3445,6 +3470,31 @@ times in a row is offered only ordinary starts until it next starts, and one
 the task's next start, when its requeue history is cleared, when it is done or
 cancelled, and at a restart. Logic:
 `orchestrator/src/orchestrator/queued_work_claim.py::StormEscapes`.
+
+**Replay conflicts on main** (PRD §5.4 and §5.5, task 14698). When a start
+is abandoned as `replay_conflicts`, the task's own commits are replayed onto
+main alone, in the object store. If they conflict there, no other set of
+holders can help, so the task is offered only ordinary starts: one
+`early_start_main_conflict` row, and the scheduler logs "Task <id> not
+started on queued work: main_replay_conflict" when it refuses one. Holder
+changes do not end this, and it survives a restart unless its row says
+`recorded: false`. At start-up the refs are read at the first pass with a
+sealed task; if that read fails, a WARNING "Could not load the main replay
+conflict ledger" is logged and it is retried at the next such pass. It is lifted, with an
+`early_start_main_conflict_lifted` row, when the conflict is gone (the
+branch, its stack-base record or main at the conflicted paths changed and the
+replay is now clean), when the branch is deleted, or
+`early_start.main_conflict_retry_secs` after the refusal that confirmed it
+(its default and tier: `uv run --project orchestrator orchestrator
+describe-config-key early_start.main_conflict_retry_secs`). The re-check runs
+at most once per `early_start.settle_poll_secs`, in a pass that has a sealed
+task. A probe that cannot answer, or a conflict only with the work the start
+was built on, changes nothing. The record is a ref,
+`refs/dark-factory/main-replay-conflict/task/<id>`, which
+`git for-each-ref refs/dark-factory/main-replay-conflict/` lists. To lift it
+by hand, delete that ref with `git update-ref -d` and restart the
+orchestrator, since the running scheduler also keeps it in memory. Logic:
+`orchestrator/src/orchestrator/queued_work_main_conflicts.py::MainConflicts`.
 
 **The wait report.** `scripts/start_wait_report.py` prints the wait from ready
 to first start, by priority and by declared-file class, plus the tasks still
@@ -5619,8 +5669,11 @@ workflows. On this host the watchdog's staleness tier is also 72h, through
 the drop-in `orchestrator-watchdog.service.d/72h-restart-cadence.conf`
 (the committed unit still says 24h). When landed code must go live sooner,
 file an explicit deploy task (`task_kind='deterministic'`, `before_done`
-`scripts/restart-all-orchestrators.sh --drain`, as tasks 2776/5049/7175 do)
-rather than waiting for the window. Where the text below gives the
+`scripts/restart-all-orchestrators.sh --drain --lease-wait 14400`, as tasks
+2776/5049/7175 do without the wait) rather than waiting for the window.
+`--lease-wait` makes a deliberate deploy wait for a sweep that is already
+running instead of failing with 75; it is capped at the tier's lease max-age,
+`python3 -m shared.fleet_coordination lease max-age --tier orchestrator-fleet`. Where the text below gives the
 orchestrator fleet's window as 8h, read 72h; fused-memory's own window is
 still 8h.
 
@@ -5628,7 +5681,8 @@ When landed code or a setting needs only one orchestrator live, for example
 a setting switched on in one project's config, the deploy task passes
 `--drain --only orchestrator-<project>.service` instead (tasks 13006–13009
 do). That unit gets the same merge drain and fresh-start verification, and
-the run takes the fleet lease, but it does NOT stamp the fleet-deploy clock,
+the run takes the orchestrator-fleet sweep lock (pass `--lease-wait SECS` here
+too), but it does NOT stamp the fleet-deploy clock,
 so the other orchestrators still redeploy on the 72h cadence. A UNIT that is
 not a running orchestrator unit exits 2 and restarts nothing.
 
@@ -5670,11 +5724,13 @@ restart:
   the correction below for why that cap does not currently hold,
   delegating the actual restart to
   `scripts/restart-all-orchestrators.sh --drain` — a two-stage drain (task
-  5371, see [Reading a drain](#reading-a-drain)) that, unit by unit as the
-  sweep reaches it, halts that unit's merge admission and holds its restart
-  while one of its merge verifies is in flight on any host, until it ends or
-  passes its own deadline (a per-unit cap and a sweep-wide ceiling bound the
-  wait). Units still on pre-5371 code, and units that refuse the request, keep
+  5371, see [Reading a drain](#reading-a-drain)) that, for every unit but
+  dark-factory at once from sweep start (task 7314), halts that unit's merge
+  admission and holds its restart while one of its merge verifies is in
+  flight on any host, until it ends or passes its own deadline (a per-unit
+  cap and a sweep-wide ceiling bound the wait); restarts run at most
+  `ORCH_RESTART_CONCURRENCY` (default 2) at a time, and dark-factory is gated
+  and restarted last. Units still on pre-5371 code, and units that refuse the request, keep
   the legacy merge-idle gate: defer while busy, then force-restart after
   `ORCH_RESTART_FORCE_FIRE_AFTER_SECS` (10 minutes, the settled default of
   that legacy gate; it was 75 minutes until 2026-08-26, and the script's
@@ -5821,46 +5877,61 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   expires, so the backstop no longer wins the boundary race purely on poll
   cadence.
 - Task **4755** landed the other half — an **in-flight lease**, the state the
-  clock structurally cannot carry. `scripts/restart-all-orchestrators.sh`
-  writes `data/orchestrator/fleet_redeploy_lease.json` at sweep start,
-  advances its `current_unit` as it works, and removes it on every catchable
-  exit path (success, verify failure, no-units, a trapped SIGTERM/SIGINT).
-  Three readers honor it: the staleness backstop and the merge-landed
-  coordinator both stand down while it is held, and the liveness probe skips
-  its restart for `current_unit` **only** — so a genuinely wedged *other* unit
-  is still revived immediately. A lease counts as held only while its recorded
-  pid is alive **and** it is younger than
-  `orchestrator_restart_lease_max_age_secs` (14400s since task 5371), so a SIGKILLed sweep —
-  the one exit no trap can catch — costs at most one delayed window rather
-  than wedging the fleet.
+  clock structurally cannot carry — and S24 gamma (task 9754) put it under a
+  kernel lock. The lease is one file keyed by tier,
+  `data/orchestrator/fleet_redeploy_lease.json` (`ORCH_FLEET_LEASE`). Each
+  restart script — `restart-all-orchestrators.sh` for `orchestrator-fleet`,
+  `restart-fused-memory.sh` for `fused-memory` — holds an exclusive flock on
+  its tier's sweep lock (`python3 -m shared.fleet_coordination path sweep-lock
+  --tier T`) for its whole life, and the kernel frees it on any exit, SIGKILL
+  included. A second sweep of the same tier exits **75** (`EX_TEMPFAIL`) before
+  any drain request, naming the holder's pid, units and age; the other tier is
+  never refused. A broken lease CLI exits **70** (`EX_SOFTWARE`) having
+  written nothing. Readers judge "in flight" by the same lock: the staleness
+  backstops and the merge-landed coordinators of each tier stand down while
+  their tier's lock is held, and the liveness probe skips only the units in
+  the holder's `current_units`, so a genuinely wedged *other* unit is still
+  revived immediately. Past the tier's max-age
+  (`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`: 14400 s
+  orchestrator-fleet, 3600 s fused-memory) a held sweep reads `overrun` and
+  stays in flight; the hourly page for it arrives with the S24 engine tasks.
+  A `--drain` sweep is kept inside the max-age by the sweep-wide verify-wait
+  ceiling, `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
+  So "one deploy per 8h" is now the normal case rather than merely the intent,
+  but read the clock file's timestamp and the two `FLEET-LEASE:` lines (one per
+  tier, from `--report`) rather than assuming it.
 
-  **Still not guaranteed.** The lease max-age is fixed, and a `--drain` sweep
-  is kept inside it by the sweep-wide verify-wait ceiling, whose default is
-  derived to fit under it in one place:
-  `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
-  One residual remains: a unit that never acknowledges its drain request while
-  merge-busy (pre-5371 code, a refused request, or an unwritable request)
-  waits out its busy grace after the ceiling, and enough of them overrun the
-  lease. A sweep that overruns it loses its lease mid-sweep and degrades to
-  exactly the pre-4755 collision. And the
-  **fused-memory tier has no lease at all** — `fused_memory_staleness_pass`
-  can still collide with its own in-flight `restart-fused-memory.sh`, because
-  fm's clock is likewise stamped only on completion. So "one deploy per 8h" is
-  now the normal case rather than merely the intent, but read the clock file's
-  timestamp and the `FLEET-LEASE:` line rather than assuming it.
+  **Transition (one deploy cycle, decision 3).** A sweep started on pre-gamma
+  code writes the legacy single-tier body; post-gamma readers honour it by pid
+  and age, and a post-gamma `lease acquire` refuses it with 75. Conversely,
+  DF's long-running coordinator on pre-gamma code reads the keyed body as no
+  lease and can fire into a live sweep: the new script then refuses with 75,
+  and the coordinator's on-failure escalation files one "fire-time failure"
+  page. The residual lasts at most one 72 h window.
 
 ### Reading a drain
 
-`--drain` (task 5371) runs in two stages, both per unit, when the sweep
-reaches that unit (task 7297; until then every unit was halted up front, and
-on 2026-10-20 dark-factory, restarted last, sat with its lane halted for
-2 h 13 m while the sweep awaited reify). **Stage A**: the script writes
+`--drain` (task 5371) runs in two stages per unit. Since task 7314 both
+stages run concurrently, from sweep start, for every unit but dark-factory
+(`SELF_UNIT`), each in its own background gate job; a unit is restarted as
+soon as its own gate clears and a restart slot is free. At most
+`ORCH_RESTART_CONCURRENCY` restarts (default 2; every sweep, plain or
+`--drain`) run at once, because each restart runs crash recovery, warm-lane
+prewarm and a first scheduler tick; a value that is not a whole number from 1
+to 999 refuses the sweep with exit 2. dark-factory is gated and restarted
+only after every other unit has completed, so its lane keeps admitting merges
+while another unit is awaited (task 7297: on 2026-10-20 dark-factory sat with
+its lane halted for 2 h 13 m while the sweep awaited reify). **Stage A**: the
+script writes
 `data/fleet/<unit>.drain.json`. The unit's 15 s merge-heartbeat service
 honours the request only for its own systemd `INVOCATION_ID`, a live sweep
-pid, and an age within `orchestrator_restart_lease_max_age_secs`; it then
+pid, and an age within the orchestrator-fleet lease max-age
+(`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`, printed by
+`python3 -m shared.fleet_coordination lease max-age --tier orchestrator-fleet`,
+overridden by `ORCH_FLEET_LEASE_MAX_AGE_SECS`); it then
 halts merge *admission* (no new merges or verify dispatches) without aborting
-in-flight verifies. Every unit later in the order keeps admitting merges
-meanwhile. **Stage B**: the script classifies the heartbeat
+in-flight verifies. dark-factory keeps admitting merges until every other
+unit is done. **Stage B**: the script classifies the heartbeat
 (`scripts/drain_check.py::classify`) as one of
 
 - `idle` — acknowledged, halted, nothing in flight: restart.
@@ -5868,14 +5939,13 @@ meanwhile. **Stage B**: the script classifies the heartbeat
   grace, until it finishes, goes `overdue`, or the per-unit cap
   `ORCH_DRAIN_VERIFY_MAX_WAIT_SECS` (counted from this unit's own request)
   expires, or the sweep-wide ceiling `ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`
-  (counted from sweep start) is spent. At the defaults the ceiling binds first:
-  it is the smaller of the two and starts earlier, so the per-unit cap matters
-  only when set lower. The ceiling trips once per sweep, with the line
-  `sweep-wide drain verify-wait ceiling of …s spent after …s, at <unit>; this
-  and later units are force-restarted at their first acknowledged poll`. From
-  then on every unit still gets its drain request, so its lane halts while the
-  sweep is on it, and is restarted as soon as it acknowledges: at once if
-  `verifying`, instead of awaited.
+  (counted from sweep start) is spent, whichever comes first. Each unit whose
+  gate finds the ceiling spent prints its own line,
+  `sweep-wide drain verify-wait ceiling of …s spent after …s, at <unit>;
+  <unit> is restarted at its first acknowledged poll`. A unit whose gate opens
+  after that (dark-factory, typically) still gets its drain request, so its
+  lane halts until its restart, and is restarted as soon as it acknowledges:
+  at once if `verifying`, instead of awaited.
 - `overdue` — every in-flight verify is past its own command timeout: restart
   at once.
 - `busy` / `refused` — not acknowledged yet, or the unit declined the request:
@@ -5886,6 +5956,21 @@ meanwhile. **Stage B**: the script classifies the heartbeat
   this gate.
 - `stale` / `absent` — the unchanged unknown-grace handling.
 
+When `ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS` is unset, the sweep derives the
+ceiling at sweep start from the number of units it is restarting and the
+orchestrator-fleet lease max-age, and prints `sweep-wide drain verify-wait
+ceiling: <C>s, derived for <N> unit(s) restarted at most <K> at a time under
+the <L>s orchestrator-fleet lease`. Adding an orchestrator unit can therefore
+lower the ceiling, and a higher `ORCH_RESTART_CONCURRENCY` raises it. A set value
+above the derived one still governs, but prints a `WARNING:` line naming the
+knob, its value and the derived value, because that sweep can outlast its
+lease. The arithmetic lives at the knob's assignment in
+`scripts/restart-all-orchestrators.sh`. Under `--drain`, any numeric drain knob
+(the script's `DRAIN_WHOLE_SECONDS_KNOBS` names them) that is set but is not a
+whole number of seconds refuses the sweep. The sweep
+exits 2 with an `ERROR:` line naming the knob, before anything is locked or
+written. Leading zeros, signs and fractions are refused too.
+
 The **first** sweep after this lands still runs against old-code units, so the
 first drained restart where the new behaviour applies is the second one.
 
@@ -5895,7 +5980,11 @@ verifies. No unit's restart waits on another unit's verify on a shared host
 (the laptop), before task 7297 or since. In a unit's journal, `Merge
 admission halted: fleet restart drain requested_ts=…` comes shortly before its
 own `Stopping` line, and its `fleet_drain` event's `waited_secs` covers only
-its own wait.
+its own wait, which no longer grows with the unit's position in the sweep.
+While gates run, `--report`'s `FLEET-LEASE:` line lists every unit in flight
+(from its gate entry to the end of its restart), not one unit. If the sweep
+itself is SIGKILLed, each gate job notices at its next poll, removes its own
+request and stops; it never restarts anything.
 
 **Where to read it:**
 
@@ -5919,7 +6008,7 @@ its own wait.
 **A stranded halt is bounded, not impossible.** The request is re-evaluated
 on every heartbeat pass and honoured only while the `sweep_pid` recorded IN
 the request file is alive and the request is younger than
-`orchestrator_restart_lease_max_age_secs` (4 h). Once the sweep dies, the next
+orchestrator-fleet lease max-age (4 h; see above). Once the sweep dies, the next
 pass lifts the halt within about 15 s — unless the dead sweep's pid has been
 reused by another process, which reads as alive and keeps the halt until the
 age bound. If `restart_drain.admission_halted` stays true (equally,
@@ -6029,15 +6118,15 @@ listener, so the socket cannot rebind until the process exits, and a combined
 (its stop hook stops the socket too), then
 `systemctl --user start <x>.socket <service>` — what `scripts/setup-host.sh`
 section 4 does for fused-memory. The port is closed for that stop, so
-connected sessions may drop once. Before restarting fused-memory by hand,
-check `systemctl --user is-active fm-staleness-redeploy.service`: the
-fused-memory tier has no restart lease, so a staleness redeploy in flight
-restarts it again underneath you (seen 2026-09-29).
+connected sessions may drop once. Every fused-memory restart through
+`scripts/restart-fused-memory.sh` holds the fused-memory sweep lock, so a
+second one, by hand or the staleness redeploy, exits 75 unless it passes
+`--lease-wait SECS`.
 
 For fused-memory, `scripts/restart-fused-memory.sh --rebind-socket` is the
 procedure: it installs the committed `scripts/fused-memory.socket.template`
-and runs that stop then start. It refuses with exit 3 while
-`fm-staleness-redeploy.service` is active, exits 1 if `/health` never
+and runs that stop then start. It exits 75 during any fused-memory sweep,
+before the gate, the socket install or any restart, exits 1 if `/health` never
 answers, and otherwise exits with `scripts/check_network_exposure.py`'s
 status. The script's header gives the exact sequence and how the mode
 composes with `--now` and `--drain`.
@@ -8659,11 +8748,14 @@ or shadow codex child keeps none of the codex ones: `EVAL_PROFILE` sets
 `codex_auth` to the ChatGPT login only. A gemini (agy) child keeps none: it
 signs in from the copy of the Antigravity sign-in file in its run home
 (`orchestrator/src/orchestrator/agents/agy_backend.py::agy_spawn_env`). The
-`CLAUDE_OAUTH_TOKEN_*` pool never reaches any agent child. Verify and
-offline-lane children, a target project's build and test runs, inherit every
-credential except the `CLAUDE_OAUTH_TOKEN_*` account pool
-(`shared/src/shared/secret_env.py::without_account_pool`, task 6828); that
-governs what they inherit, not what a test later loads into its own process.
+`CLAUDE_OAUTH_TOKEN_*` pool never reaches any agent child. Verify children, a
+target project's build and test runs, inherit no secret-named variable
+(`shared/src/shared/secret_env.py::without_secret_env`, task 15250). A
+verify-time test that needs a live key therefore skips, as know-live's live
+director probe does. Offline-lane children inherit every credential except the
+`CLAUDE_OAUTH_TOKEN_*` account pool (`without_account_pool`, task 6828),
+because the lane's fused-memory live tests need `OPENAI_API_KEY`. Both rules
+govern what a child inherits, not what a test later loads into its own process.
 Transcripts are redacted as they are archived (task 6820). This sweep is the backstop for
 everything already on disk.
 
@@ -8738,9 +8830,12 @@ everything already on disk.
   `transcript-secret-sweep-shortfall`) naming each shortfall, and exits 2.
   The wrapper still exits 0, as every §12 job does, so the escalation is the
   signal. A failing night re-files: one escalation per night until it is
-  fixed. The archive directory is created when a project archives its first
-  transcript, so a newly onboarded project reports its archive missing until
-  then; that shortfall clears itself. A root a host config names
+  fixed. Each orchestrator creates its archive directory when it starts
+  (startup step `1c1h-archive-root`,
+  `orchestrator/src/orchestrator/harness.py::Harness._ensure_transcript_archive_root`),
+  so a missing archive means the project's orchestrator has not started since
+  it was onboarded, or the project archives somewhere else
+  (`transcript_archive.root`). A root a host config names
   (`--host-configs-dir`, the laptop) has no archive requirement: a verify host
   archives no agent transcripts, and none of the laptop's four roots had an
   archive when measured on 2026-11-19. Under `--dry-run` or `--no-escalation`
@@ -10716,6 +10811,250 @@ store's candidate-key index, and the new task then answers the finding. The
 curator's semantic drop is a second fold, and it excludes only cancelled tasks:
 a re-raise the curator drops onto the home it names recurs nightly until the
 entry is re-owned.
+
+---
+
+## 12b. Write-triage rollout controller (PRD write-triage-shadow η)
+
+The supervised trial of `plans/write-triage-shadow-prd.md` §§4–6: one
+service-wide epoch that moves BASELINE → SHADOW → CANARY → FULL only on ζ's
+gates (`maintenance/triage_gates.py`), and stops, latched, on any safety or
+operational finding. η (task 14601) ships the controller, the operator
+command and the watchdog pass. θ connects override authority to the write
+path, and κ arms the first baseline.
+
+### What ships inert, and what κ arms
+
+`triage_rollout.enabled` is false and `triage_rollout.release_id` is null, so
+`server/main.py::start_triage_controller` builds nothing: there is no worker,
+no observer and no store open in the server. Every `triage_rollout` leaf is
+restart-only except `suspend_overrides` (below). κ ships the commissioned
+policy version in watched fused-memory source, together with
+`triage_rollout.enabled: true`, a `release_id` and an
+`operator_project_root` (the queue that receives the alerts). Either half
+alone stays inert. After the next fused-memory deploy the controller opens
+three owner-only stores in the data dir:
+
+| File | Owner | Holds |
+|---|---|---|
+| `write_triage.db` | `services/triage_store.py` | epochs, transitions, frozen reports, trials, watermarks, consumed releases |
+| `write_triage_audit.db` | `maintenance/triage_audit_ledger.py` | audit runs, receipts, reader routes, call budget |
+| `write_triage_control.db` | `services/triage_control_store.py` | the independent stop flag, sticky faults, heartbeats, the alert outbox, each epoch's freeze, the evaluation carry, release first sightings, remediation ids |
+
+All three are in the server's periodic WAL checkpoint loop
+(`server/background_loops.py::collect_checkpoint_targets`, targets
+`write_triage`, `write_triage_audit` and `write_triage_control`).
+
+The watchdog's `watch` opens the same three files through the operator
+command, so on a host whose watchdog runs they exist even while the config
+is inert. They stay empty until an epoch is armed.
+
+### A controller that fails to open
+
+With `triage_rollout.enabled` set, any failure while the controller opens,
+for example a damaged or mismatched `write_triage.db`, control store or audit
+ledger, or an unreadable prompt file, degrades the server to baseline. The
+server does not exit (`server/triage_controller.py::open_or_baseline`). It
+logs the failure's class and reason at ERROR, files one level-1
+`write_triage_rollout_stop` escalation under the
+`write-triage-rollout-startup-fault` anchor and keeps serving, with no worker,
+no observer and no override. Each restart over the same damage folds into
+that one open record. Whatever opened before the failure is closed again.
+
+Recovery does not touch any epoch. `triage_rollout.py status` exits 3 and
+names the store it cannot read, with the reason (for example
+`schema_mismatch`). Repair that file (its permissions and the disk, as for
+`store_lost` below) or move it aside, then restart. Moving a file aside
+discards what it holds. A moved control store leaves a live epoch with no
+freeze, which the next start stops as `untrusted_epoch`. A moved evidence
+store leaves no epoch until one is armed.
+
+### Normal controls
+
+Run them on the fused-memory host, with or without the server:
+
+```bash
+cd /home/leo/src/dark-factory
+export CONFIG_PATH=fused-memory/config/config.yaml
+uv run --no-sync --project fused-memory python fused-memory/scripts/triage_rollout.py status
+```
+
+Each command prints JSON. It exits 0 when it succeeded, 1 when it refused and
+wrote nothing, and 3 when a store could not be read.
+
+| Command | Does |
+|---|---|
+| `status` | `maintenance/triage_rollout_status.py::read_status`: the same durable reading the server and the watchdog use, whether or not the worker is up. |
+| `report <report_id>` | A frozen report's metrics, plus how many remediation ids it holds. |
+| `stop --epoch E [--reason operator]` | Latches the independent stop flag, stops the epoch by β's CAS (`operator_stop`, with a frozen `operator_stop-…` report), and enqueues one alert. A stale `E`, or a second stop, exits 1. Only `operator` is accepted as a reason: gates and faults stop through the controller. |
+| `rearm --expected-epoch E --release R --policy-digest D` | Arms a fresh BASELINE only when `E` is the latest epoch and STOPPED, `R` has never been consumed and `D` is the deployed `CANDIDATE_POLICY_DIGEST`. It writes the new epoch's freeze, then clears the stop it supersedes. It never reopens `E` or touches its decisions. `E`'s faults and transitions stay as history, and the new epoch starts clean. The frozen project scope is `link_heal.projects` while `write_triage.enabled` (`server/triage_freeze.py::epoch_scope`). An empty scope is refused. |
+| `remediation <report_id> [--limit N]` | The restricted op ids a stop kept behind its report (`N` ≤ 256). They never appear in an alert. |
+| `watch [--renderer UNIT=VERSION\|absent\|unrefreshed\|malformed …]` | The watchdog's pass (below). It judges each unit's raw renderer witness against `triage_audit.renderer_version` and prints that version as `required_renderer_version`. A judged verdict (`current`, `outdated`) is refused at the boundary. An operator may run it. |
+
+A rearm needs a fresh release id, and a live epoch whose release differs from
+the configured `release_id` shows `release_mismatch`. So after a rearm, set
+`triage_rollout.release_id` to the new release with the next restart.
+
+### Emergency controls
+
+- **`triage_rollout.suspend_overrides: true`** through
+  `mcp__escalation__reload_config` (green tier). It forces baseline on every
+  write and holds every PROMOTE (`hold: suspended`), without a restart. It
+  only withholds authority, so a reload can never skip a phase. Set it back
+  to false to restore.
+- **`triage_rollout.py stop`** works with the server down. The stop flag
+  lives in `write_triage_control.db`, apart from the epoch row, so it latches
+  even when `write_triage.db` cannot be read (exit 3, `epoch_stopped: false`).
+  The server checks the epoch row and the flag before every override and
+  again just before the write commits (`TriageController.confirm`).
+
+### Commissioning deadline
+
+The first `watch` that sees a configured `release_id` with no epoch carrying
+it records that release's first sighting in the control store. Until
+`first sighting + commissioning_deadline_hours` (default 12, the 8 h deploy
+interval plus grace), status shows `awaiting_deployment` (a notice). After it,
+`commissioning_overdue` alerts once, with the daily reminder.
+
+### The watchdog pass and the scheduled audit
+
+`scripts/_triage_watchdog.py::triage_watchdog_pass` runs LAST on
+`scripts/orchestrator-watchdog.py`'s timer path, behind its own clock
+(`data/orchestrator/last_triage_watch.json`,
+`ORCH_TRIAGE_WATCH_MIN_INTERVAL_SECS`, default 300 s, stamped on attempt). It:
+
+1. reads each `<unit>.json` heartbeat in the fleet dir (`ORCH_FLEET_DIR`)
+   for its raw renderer witness, using a stdlib mirror of
+   `orchestrator.fleet_heartbeat.renderer_verdict` without the version
+   comparison. The witness is the `related_notes` version it names, or
+   `absent`, `unrefreshed` (older than `ORCH_TRIAGE_HEARTBEAT_MAX_AGE_SECS`,
+   900 s) or `malformed`;
+2. runs `scripts/fused-memory-triage.sh watch --renderer unit=<version|witness> …`
+   (bounded at 120 s). `watch` judges each version against
+   `triage_audit.renderer_version`, at or above it `current` and below it
+   `outdated`, then records the RENDERERS beat and any first sighting, raises
+   the alerts and attempts delivery once;
+3. logs every finding on one journal line and records the outcome in
+   `data/orchestrator/last_triage_watch_outcome.json` for the `--report`
+   row;
+4. when status says `audit_due`, registers
+   `systemd-run --user --collect --no-block --unit=fm-triage-audit.service
+   --property=RuntimeMaxSec=<audit run deadline + 300>
+   scripts/fused-memory-triage.sh audit`. The fixed unit name is the overlap
+   guard (a refused registration while it runs is one no-op line), and ε's
+   run lock (`write_triage_audit.lock`) is the second one.
+
+The pass never restarts, resets or stamps a deploy clock, so it has no
+effect on restart decisions, and it never raises. `--report` prints a
+read-only `write-triage rollout:` row from the last recorded outcome.
+
+The required renderer version has one copy, `triage_audit.renderer_version`,
+which each epoch's freeze also records. A renderer bump is that one config
+edit; the watchdog carries no version of its own, and the old
+`ORCH_TRIAGE_RENDERER_VERSION` variable no longer exists.
+
+Only a CURRENT verdict for every unit lets a PROMOTE proceed. Any other
+verdict, an absent RENDERERS beat, or one older than
+`renderer_witness_expiry_seconds` (900 s) holds it (`hold:
+renderer_unwitnessed`) and never stops the epoch. A stale heartbeat file left
+by a decommissioned unit holds promotion until the file is removed.
+
+### Status fields and findings
+
+`status` carries the epoch (phase, version, policy digest, release, phase
+start), watermarks, pending count against capacity, gap counts, recent
+transitions and report ids, the stop flag, faults, every beat (WORKER,
+PRODUCER, RENDERERS, EVALUATION with its outcome, hold and timeout count),
+audit runs, `audit_due`, `undelivered_alerts` and the stores it could not
+read. `findings` is `watch_findings`, with each finding's severity from the
+one table `triage_rollout_status.py::SEVERITY`:
+
+| Alert | Notice |
+|---|---|
+| `store_unavailable`, `worker_stale`, `producer_absent`, `expired_holds`, `audit_stale`, `commissioning_overdue`, `release_mismatch`, `policy_mismatch`, `faulted` | `inert`, `zero_writes`, `queue_pressure`, `awaiting_deployment`, `stopped`, `renderer_blocked` |
+
+The PRODUCER beat is stamped when it is written, not when its tick began.
+While a tick runs long (a scoring page can take minutes), the worker's
+keep-alive refreshes it with the observer's live state. So `producer_absent`
+means the observer is not running, or has written no beat for
+`heartbeat_expiry_seconds`. A tick that simply ran long does not raise it.
+
+A PROMOTE or gate STOP freezes ζ's `RolloutDecision.metrics` (D, the readers'
+wrong links avoided and useful links lost, coverage and the operational
+measures) under its report id, which `report` prints. An operator stop's
+report holds `from_version`.
+
+### Sticky faults and recovery
+
+A fault latched for an epoch turns overrides off, latches the stop flag
+(`reason: fault`), stops the epoch and enqueues one alert. It stays for that
+epoch: recovery is always `rearm` to a fresh epoch, after fixing the cause.
+
+| Fault | Raised when | Before rearming |
+|---|---|---|
+| `store_lost` | the evidence store stopped answering: at once when it is closed, unreadable, refused or of a foreign schema; after `failure_latch` (5) consecutive ticks when it was only busy or slow | check the file, its permissions and the disk |
+| `auth_lost` | the candidate route's key was refused | restore the judge route's credentials |
+| `probe_failures` | `failure_latch` (5) consecutive failed probes or candidate failures | check the candidate route |
+| `saturation` | the pending queue stayed full for `saturation_latch_seconds` (300) | find what is starving the worker |
+| `drift` | at startup, the live settings, embedder, policy digests, renderer or adjudicator differ from the epoch's freeze | the epoch's evidence no longer describes the service: rearm under the new settings |
+| `untrusted_epoch` | at startup, a live epoch has no freeze (a crash between arm and freeze) | rearm |
+| `inline_overrun`, `evidence_expired` | reserved: no producer on this base | — |
+
+One 429 backs the candidate off for at least `throttle_floor_seconds` (60) or
+the longer Retry-After, sheds background work and reopens with one probe.
+That is a back-off, not a fault.
+
+### Alerts: dedup, retry and reminder
+
+Alerts go through `file_folded_escalation`, category
+`write_triage_rollout_stop`, at level 1 and severity blocking, under one
+anchor per incident: the anchor is derived from the outbox key below, so two
+different incidents of one kind and epoch file two records, and a reminder
+folds into its own incident's record. An escalation carries the report handle, the
+observed against required values and the affected-op count. It never carries
+an op id or note text: those stay behind `remediation`. The durable dedup key
+is the control-store outbox key:
+
+- `stop:<epoch>:<report>`, for a gate stop or an operator stop;
+- `fault:<epoch>:<fault>`, shared by the controller and `watch`;
+- `watch:<epoch or release>:<finding>:<subject>#<n>`: one per incident. An
+  incident that clears is resolved, and a recurrence is incident `n+1`.
+
+Each key has one home in `server/triage_alerts.py`: `stop_alert_key`,
+`fault_alert_key`, and `watch_alert_prefix` with `watch_alert_key`.
+
+A control store `watch` cannot read is the exception, because the outbox
+lives in that store. `watch` then files one level-1 escalation directly,
+under the fixed `write-triage-rollout-control-store-unavailable` anchor
+(`server/triage_alerts.py::emit_triage_control_store_escalation`), and
+prints its id as `alerts.control_store_escalation`. Every later watch over
+the same damage folds into that one open record; a watch that finds another
+reason resolves that record as superseded and files the current one, and a
+watch that reads the store again resolves it, printing the ids as
+`alerts.control_store_escalations_resolved`. No override is authorized
+meanwhile (`store_unavailable`), so writes keep baseline. The record carries
+`reason=`, and `status` and `watch` print each unreadable store's reason
+under `unavailable_reasons`. For `busy` or `timeout`, re-run `watch`; if it
+persists, find what holds the store's write lock or slows its disk, and never
+move the store aside: it holds the stop flag, the sticky faults and each
+epoch's freeze. For any other reason, recover as for a controller that fails
+to open, above.
+
+An undelivered alert is retried from 60 s, doubling, capped at
+`alert_retry_max_seconds` (3600). `undelivered_alerts` on status counts what
+is still owed. While its incident stands, a delivered alert is reminded once
+per `alert_reminder_hours` (24). With the worker down, `watch` delivers.
+
+### Health fields with no producer yet
+
+Missing measurement fails closed (PRD §6): ζ treats a `None` health field as
+unproven, so a gate that needs it cannot pass, and a baseline that cannot
+prove its measurements stops at day 7. η fills only what the durable stores
+measure: coverage, reconciliation, repair backlog, sweep lateness, and
+liveness from beats, ledgers and verdicts. These `OperationalHealth` fields
+have no producer on this base and stay `None`: `fail_open`,
+`baseline_fail_open`, `control_fail_open`, `baseline_overdue_repair_max`,
+`decorated_read_extra_p95_ms` and `add_p95_extra_ms`.
 
 ---
 

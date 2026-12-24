@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
 from shared.account_reserve import WorkClass, WorkKind
 from shared.claude_argv import no_mcp_servers_config
-from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.streak import KeyedStreaks
@@ -223,6 +223,9 @@ async def adjudicate_claims(
 
     *failure_streak* consecutive failed shards stop the run: *on_failure_storm*
     gets the storm summary, and every input not yet asked fails as not_attempted.
+    A usage cap is not a failure: an
+    :class:`~shared.cli_invoke.AllAccountsCappedException` (the cap patience ran
+    out) propagates, and no judgment is returned.
     """
     _refuse_duplicate_keys(inputs)
     ask = ask if ask is not None else ClaudeClaimAsker()
@@ -279,8 +282,13 @@ def _shard(chunk: Sequence[ClaimInput], model: str, field_chars: int) -> ClaimSh
 
 
 async def _ask(ask: ClaimShardAsker, shard: ClaimShard) -> ShardReply:
+    # A cap is waited out by invoke_with_cap_retry and is never a failed shard;
+    # only its 14-day sanity bound ends the run, and the overtaken sweep then
+    # writes its aborted report and re-raises.
     try:
         return await ask(shard)
+    except AllAccountsCappedException:
+        raise
     except Exception as exc:  # any asker fault fails its shard, never the run
         return ShardReply(success=False, detail=f'{type(exc).__name__}: {exc}')
 
@@ -382,8 +390,6 @@ _MAX_TURNS = 3
 #: One shard is up to 40 claims of a 4,000-character note and diff each.
 _SHARD_TIMEOUT_SECONDS = 900.0
 _SHARD_MAX_BUDGET_USD = 5.0
-#: An operator-run script waits out a usage cap for at most this long per shard.
-_CAP_WAIT_SANITY_SECONDS = 3600.0
 _FAILED_OUTPUT_CHARS = 200
 #: The call site's class for the allowance reserve: background work, kept off the
 #: reserve account unless the roster's ``reserve.admit_background_roles`` lists the role.
@@ -433,10 +439,11 @@ class ClaudeClaimAsker:
                 strict_mcp_config=True,
                 permission_mode='bypassPermissions',
                 timeout_seconds=_SHARD_TIMEOUT_SECONDS,
-                cap_wait_sanity_secs=_CAP_WAIT_SANITY_SECONDS,
                 work_class=WORK_CLASS,
                 **ledger_invoke_kwargs(self._ledger),
             )
+        except AllAccountsCappedException:
+            raise
         except Exception as exc:  # a failed call is a failed shard
             return ShardReply(success=False, detail=f'{type(exc).__name__}: {exc}')
         return _shard_reply(result)

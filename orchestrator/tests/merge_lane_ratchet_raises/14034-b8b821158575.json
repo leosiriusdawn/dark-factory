@@ -1,0 +1,24 @@
+{
+  "task_id": "14034",
+  "reason": "Bug fix adds one guard (if not alone) in SpeculativeMergeWorker._dispatch_rebased_head so an already-alone request keeps its red set; net-additive, not a refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1542,
+      "current": 1543
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker::_dispatch_rebased_head",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7090,
+      "current": 7091
+    }
+  ]
+}

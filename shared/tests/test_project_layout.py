@@ -48,6 +48,7 @@ from shared.project_layout import (
     usage_accounts_file,
     verify_logs_dir,
     verify_outcomes_db,
+    worktree_store_root,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -221,6 +222,32 @@ class TestLocatorsArePure:
         assert escalation_queue_dir('proj') == Path('proj/data/escalations')
         assert reconciliation_tickets_db('proj') == Path('proj/data/reconciliation/tickets.db')
         assert reconciliation_escalation_queue_dir('proj') == Path('proj/data/reconciliation/escalations')
+
+
+class TestWorktreeStoreRoot:
+    def test_an_eval_worktree_keeps_its_stores_under_the_eval_worktree_root(
+        self, tmp_path: Path
+    ) -> None:
+        eval_lane = tmp_path / 'proj-eval-worktrees' / 'df_task_1' / 'run-1'
+        assert worktree_store_root(eval_lane, tmp_path / 'proj') == tmp_path / 'proj-eval-worktrees'
+
+    def test_a_task_worktree_keeps_its_stores_under_the_main_checkout(
+        self, tmp_path: Path
+    ) -> None:
+        task_lane = tmp_path / 'proj' / '.worktrees' / '1'
+        assert worktree_store_root(task_lane, tmp_path / 'proj') == tmp_path / 'proj'
+
+    @pytest.mark.parametrize('lane', ['proj-eval-worktrees/df_task_1/run-1', 'proj/.worktrees/1'])
+    def test_str_inputs_answer_a_path(self, lane: str) -> None:
+        assert isinstance(worktree_store_root(lane, 'proj'), Path)
+
+    def test_is_exported(self) -> None:
+        assert 'worktree_store_root' in shared.project_layout.__all__
+
+    @pytest.mark.parametrize('lane', ['proj-eval-worktrees/df_task_1/run-1', 'proj/.worktrees/1'])
+    def test_no_io_on_a_missing_root(self, tmp_path: Path, lane: str) -> None:
+        worktree_store_root(tmp_path / lane, tmp_path / 'proj')
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestKnownProjectRoots:

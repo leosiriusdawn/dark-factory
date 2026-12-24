@@ -63,7 +63,12 @@ concurrent failing merge to the steward would cause an ~85 min-per-task
 livelock for every task whose verify runs against a red main."""
 
 
-AutoHeal = Callable[[MergeOutcome, MergeRequest], Awaitable[None]]
+AutoHeal = Callable[[MergeOutcome, MergeRequest], Awaitable[str | None]]
+
+#: Told ``(verdict, fix_task_id)`` of a confirmed, still-fresh break once the auto-heal returned: the
+#: PREEXISTING verdict, with what main was seen failing, and the task the auto-heal ensured, None when
+#: none was (tasks 12439, 15254).
+ConfirmedBreak = Callable[[MainProbeVerdict, str | None], Awaitable[None]]
 """The lane's response to a confirmed, still-fresh pre-existing break."""
 
 
@@ -332,8 +337,12 @@ async def _run_deferred_main_health_probe(
     auto_heal: AutoHeal | None = None,
     origin_is_local: bool = True,
     on_answer: ProbeAnswer | None = None,
+    on_confirmed: ConfirmedBreak | None = None,
 ) -> None:
     """Off-critical-path main-health classification (task 2564).
+
+    *on_confirmed* is told a confirmed, still-fresh break after the auto-heal (or the fallback
+    escalation) handled it; a raising hook is logged and changes nothing.
 
     *on_answer* is told the probe's answer as :func:`classify_main_health_red` tells it.
 
@@ -436,13 +445,26 @@ async def _run_deferred_main_health_probe(
         origin_host='local' if origin_is_local else 'remote',
         probe_host='local',
     )
+    fix_task_id: str | None = None
     if auto_heal is not None:
-        await auto_heal(outcome, req)
+        fix_task_id = await auto_heal(outcome, req)
     else:
         file_main_health_escalation(
             escalation_queue, req, outcome,
             suggested_action=MainHealthNextAction.NO_FIX_OWNER,
         )
+    await _tell_confirmed(on_confirmed, req, verdict, fix_task_id)
+
+
+async def _tell_confirmed(
+    on_confirmed: ConfirmedBreak | None, req: MergeRequest, verdict: MainProbeVerdict, fix_task_id: str | None,
+) -> None:
+    if on_confirmed is None:
+        return
+    try:
+        await on_confirmed(verdict, fix_task_id)
+    except Exception:
+        logger.warning('Task %s: the confirmed main-break hook raised', req.task_id, exc_info=True)
 
 
 def file_main_health_escalation(
@@ -530,9 +552,12 @@ def spawn_main_health_probe(
     event_store: EventStore | None = None,
     origin_is_local: bool = True,
     on_answer: ProbeAnswer | None = None,
+    on_confirmed: ConfirmedBreak | None = None,
 ) -> bool:
     """Fire-and-forget: spawn the deferred (off-critical-path) main-health
     classification for a post-merge-verify failure.
+
+    *on_confirmed* is forwarded to :func:`_run_deferred_main_health_probe`.
 
     *origin_is_local* (task 2565) is forwarded unchanged into the spawned
     :func:`_run_deferred_main_health_probe` coroutine — it only RECORDS
@@ -603,6 +628,7 @@ def spawn_main_health_probe(
                     auto_heal=handles.auto_heal,
                     origin_is_local=origin_is_local,
                     on_answer=on_answer,
+                    on_confirmed=on_confirmed,
                 ),
                 limit=lambda: req.config.deferred_main_probe_max_concurrent,
                 label=req.task_id,

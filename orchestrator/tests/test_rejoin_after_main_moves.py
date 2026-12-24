@@ -35,6 +35,7 @@ from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_rejoin import FallThroughCause, RejoinStep, recorded_verify_failure
 from orchestrator.recovered_merge_owner import rejoin_kind
 from orchestrator.requeue_cause import RequeueCause
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
 
@@ -208,8 +209,11 @@ async def test_an_unconsumed_stamp_requeues_and_the_next_start_enters_the_merge_
     rig = scene.rig()
     record = scene.stamped()
 
-    async def _refuse_the_consume(task_id: str, metadata: dict | None = None, **kwargs: object) -> bool:
-        return not (isinstance(metadata, dict) and set(metadata) == {MERGE_REJOIN_METADATA_KEY})
+    async def _refuse_the_consume(task_id: str, metadata: dict | None = None, **kwargs: object) -> None:
+        if isinstance(metadata, dict) and set(metadata) == {MERGE_REJOIN_METADATA_KEY}:
+            raise MetadataWriteFailed.refused(
+                task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+            )
     rig.f.update_task.side_effect = _refuse_the_consume
 
     first = await rig.run()

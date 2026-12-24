@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 from sitting import gates as mod
+from sitting_escalation_records import escalation_record
 
 RULING = 'Leo 2026-09-01: esc-3881-3 option C — retarget task 3881 to the safe-A shape'
 
@@ -17,10 +18,9 @@ def _closeable_facts(**overrides) -> mod.CarveoutFacts:
         session_terminated=mod.Fact(held=True, evidence='session unblock-df-3881-4242 status=done'),
         pin_declared_by=(),
         pins_recovery=(),
-        root_cause='design-concern:3881:identity-seam',
         do_not_close_companions=(),
         sideways=mod.Fact(held=True, evidence='get_pending_escalations(task_id=3881): no twin L2'),
-        members=(mod.MemberOutcome('esc-3881-2', 'pending', ''),),
+        members=(mod.MemberOutcome('esc-3881-2', 'pending', 'open'),),
     )
     return replace(facts, **overrides)
 
@@ -51,7 +51,7 @@ class TestAllGatesHold:
         assert evidence['ruling_was_executed'] == 'task 3881 description opens RETARGETED 2026-09-01'
         assert evidence['session_terminated'] == 'session unblock-df-3881-4242 status=done'
         assert evidence['sideways_check_ran'] == 'get_pending_escalations(task_id=3881): no twin L2'
-        assert 'design-concern:3881:identity-seam' in evidence['record_is_not_a_pin']
+        assert evidence['record_is_not_a_pin'] == 'pin_declared_by=[] pins_recovery=() do_not_close_companions=()'
 
     @pytest.mark.parametrize('gate', sorted(SINGLE_MISSES))
     def test_any_single_miss_is_report_only_naming_that_gate(self, gate):
@@ -135,7 +135,6 @@ class TestGateFivePinProtection:
         {'pin_declared_by': ('leo',)},
         {'pins_recovery': ('task 3546 mu-gate specimen',)},
         {'pins_recovery': None},
-        {'root_cause': 'veto-pin-do-not-close:3881'},
         {'do_not_close_companions': ('esc-3881-9',)},
         {'do_not_close_companions': None},
     ])
@@ -150,7 +149,7 @@ class TestGateFivePinProtection:
 
     def test_esc_3105_3_pin_evaluates_report_only(self):
         ruled = tuple(
-            mod.MemberOutcome(f'esc-3105-{n}', 'dismissed', f'Leo ruled the mu-gate question ({n})')
+            mod.MemberOutcome(f'esc-3105-{n}', 'dismissed', 'ruled')
             for n in range(10, 25)
         )
         pin = mod.CarveoutFacts(
@@ -161,7 +160,6 @@ class TestGateFivePinProtection:
             session_terminated=mod.Fact(held=True, evidence='no live session'),
             pin_declared_by=(),
             pins_recovery=(),
-            root_cause='design-concern:3105:mu-gate',
             do_not_close_companions=('esc-3105-5',),
             sideways=mod.Fact(held=True, evidence='15/15 members ruled'),
             members=ruled,
@@ -175,29 +173,90 @@ class TestGateFivePinProtection:
         assert 'esc-3105-5' in verdict.gate('record_is_not_a_pin').note
 
 
-class TestGateSixReadsResolutionText:
-    def test_dedup_marker_member_does_not_satisfy_the_sideways_check(self):
-        members = (mod.MemberOutcome('esc-3881-2', 'dismissed', 'DUPLICATE of esc-3881-7 (survivor, stays open)'),)
+class TestMemberClassificationReadsRecordFields:
+    """B10: a dedup survivor is told by duplicate_of, on the member or on its cascade parent, never by prose."""
+
+    def test_own_duplicate_of_without_any_marker_text_is_a_dedup_survivor(self):
+        member = escalation_record('esc-9-2', status='dismissed', resolution='folded', duplicate_of='esc-9-1')
+
+        assert mod.classify_member(member, None) == 'dedup_survivor'
+
+    @pytest.mark.parametrize('resolution', [
+        'DUPLICATE of esc-9-1 (survivor; stays open)',
+        'DUPLICATE of esc-9-1 (survivor, stays open)',
+    ])
+    def test_marker_text_without_the_field_is_a_ruling(self, resolution):
+        member = escalation_record('esc-9-2', status='dismissed', resolution=resolution)
+
+        assert mod.classify_member(member, None) == 'ruled'
+
+    def test_cascade_parent_carrying_duplicate_of_makes_a_dedup_survivor(self):
+        member = escalation_record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
+        parent = escalation_record('esc-9-4', level=2, status='dismissed', duplicate_of='esc-9-1')
+
+        assert mod.classify_member(member, parent) == 'dedup_survivor'
+
+    def test_cascade_parent_without_duplicate_of_is_a_ruling(self):
+        member = escalation_record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
+        parent = escalation_record('esc-9-4', level=2, status='resolved', resolution='Leo ruled B')
+
+        assert mod.classify_member(member, parent) == 'ruled'
+
+    def test_an_unreadable_cascade_parent_is_unknown(self):
+        member = escalation_record('esc-9-2', status='dismissed', resolution='cascade', cascade_parent_id='esc-9-4')
+
+        assert mod.classify_member(member, None) == 'unknown'
+
+    @pytest.mark.parametrize(('status', 'expected'), [
+        ('pending', 'open'),
+        ('resolved', 'ruled'),
+        ('dismissed', 'ruled'),
+    ])
+    def test_status_without_field_or_parent(self, status, expected):
+        assert mod.classify_member(escalation_record('esc-9-2', status=status, resolution='Leo ruled B'), None) == expected
+
+    def test_a_parent_that_is_not_the_named_cascade_parent_is_refused(self):
+        member = escalation_record('esc-9-2', status='dismissed', cascade_parent_id='esc-9-4')
+        stranger = escalation_record('esc-9-5', level=2, status='dismissed', duplicate_of='esc-9-1')
+
+        with pytest.raises(ValueError) as raised:
+            mod.classify_member(member, stranger)
+
+        assert 'esc-9-4' in str(raised.value)
+        assert 'esc-9-5' in str(raised.value)
+
+    def test_member_outcome_carries_id_status_and_class(self):
+        member = escalation_record('esc-9-2', status='dismissed', duplicate_of='esc-9-1')
+
+        assert mod.member_outcome(member, None) == mod.MemberOutcome('esc-9-2', 'dismissed', 'dedup_survivor')
+
+
+class TestGateSixReadsMemberClass:
+    def test_dedup_survivor_member_does_not_satisfy_the_sideways_check(self):
+        member = escalation_record('esc-3881-2', status='dismissed', resolution='folded', duplicate_of='esc-3881-7')
+        members = (mod.member_outcome(member, None),)
 
         verdict = mod.evaluate_carveout(_closeable_facts(members=members), recommend_only=False)
 
         assert verdict.missed_gates == ('sideways_check_ran',)
+        assert 'esc-3881-2' in verdict.gate('sideways_check_ran').note
 
-    def test_substantive_member_ruling_satisfies_it(self):
-        members = (mod.MemberOutcome('esc-3881-2', 'dismissed', 'Leo: option C, retarget 3881'),)
+    def test_unknown_member_fails_the_sideways_check_closed(self):
+        member = escalation_record('esc-3881-2', status='dismissed', cascade_parent_id='esc-3881-8')
+        members = (mod.member_outcome(member, None),)
+
+        verdict = mod.evaluate_carveout(_closeable_facts(members=members), recommend_only=False)
+
+        assert verdict.missed_gates == ('sideways_check_ran',)
+        assert 'esc-3881-2' in verdict.gate('sideways_check_ran').note
+
+    def test_ruled_member_satisfies_it(self):
+        member = escalation_record('esc-3881-2', status='dismissed', resolution='Leo: option C, retarget 3881')
+        members = (mod.member_outcome(member, None),)
 
         verdict = mod.evaluate_carveout(_closeable_facts(members=members), recommend_only=False)
 
         assert verdict.disposition == 'closeable'
-
-    @pytest.mark.parametrize(('status', 'resolution', 'expected'), [
-        ('dismissed', 'DUPLICATE of esc-9-1 (survivor, stays open)', 'dedup_marker'),
-        ('resolved', 'Leo ruled B', 'ruled'),
-        ('dismissed', 'Leo ruled B', 'ruled'),
-        ('pending', '', 'open'),
-    ])
-    def test_member_classification(self, status, resolution, expected):
-        assert mod.classify_member(status, resolution) == expected
 
 
 class TestRecommendOnly:

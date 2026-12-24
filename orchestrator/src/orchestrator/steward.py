@@ -69,6 +69,7 @@ from shared.cli_invoke import (
 from shared.proc_group import terminate_process_group
 from shared.process_cost import next_resume_prior
 
+from orchestrator.agents.briefing import caller_agent_id
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import STEWARD, STEWARD_ROUTE_DEFAULTS
@@ -78,10 +79,12 @@ from orchestrator.agents.steward_digest import (
     StewardBriefingChoice,
     choose_steward_briefing,
 )
+from orchestrator.build_canon import with_canon_path
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
 from orchestrator.git_ops import WorktreeMissing
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
 from orchestrator.invocation_provenance import cap_hit_resume_data, invocation_provenance_data
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.routing_dispatch import resolve_and_record_route
 from orchestrator.workflow_types import (
     PublishedStewardOutcome,
@@ -722,7 +725,10 @@ class TaskSteward:
         # MCP config
         esc_cfg = self.config.escalation
         escalation_url = f'http://{esc_cfg.host}:{esc_cfg.port}/mcp'
-        mcp_config = self.mcp.mcp_config_json(escalation_url=escalation_url)
+        mcp_config = self.mcp.mcp_config_json(
+            escalation_url=escalation_url,
+            escalation_identity=caller_agent_id(self.task_id, STEWARD.name),
+        )
 
         per_invocation = min(
             self.config.budgets.steward, self._remaining_lifetime_budget(),
@@ -991,6 +997,10 @@ class TaskSteward:
             claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
             codex_auth=scope.codex_auth,
             effort=decision.effort,
+            env_overrides=with_canon_path(
+                self.config.build_canon,
+                {ESCALATION_IDENTITY_ENV: caller_agent_id(self.task_id, STEWARD.name)},
+            ),
         )
         if self._session_id is not None:
             kwargs['resume_session_id'] = self._session_id

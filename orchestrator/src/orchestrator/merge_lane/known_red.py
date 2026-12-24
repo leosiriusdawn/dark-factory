@@ -108,6 +108,7 @@ class BookRow:
     cleared_reason: ClearReason | None = None
     cleared_by: str | None = None
     cleared_note: str | None = None
+    cause_hint: str | None = None
 
     @property
     def is_open(self) -> bool:
@@ -140,6 +141,7 @@ class KnownRedTables(Protocol):
         search_done_at: datetime | None = None,
         brief_note: str | None = None,
         replacements: int = 0,
+        cause_hint: str | None = None,
     ) -> BookRow | None:
         """A new open row for *entry*; None when its check already has an open row.
 
@@ -219,11 +221,13 @@ BriefComposer = Callable[[Sequence[KnownRed], str | None], str]
 
 
 class KnownRedObserver(Protocol):
-    """Told of each persisted arm and clear."""
+    """Told of each persisted arm and clear, under the book's lock: it must not block or call the book."""
 
     def on_armed(self, entries: tuple[KnownRed, ...]) -> None: ...
 
-    def on_cleared(self, entries: tuple[KnownRed, ...], reason: ClearReason) -> None: ...
+    def on_cleared(self, entries: tuple[KnownRed, ...], reason: ClearReason, moved_sha: str | None) -> None:
+        """*moved_sha* is the move of main that cleared *entries*; None for a clear that was no move."""
+        ...
 
 
 class NullObserver:
@@ -232,7 +236,7 @@ class NullObserver:
     def on_armed(self, entries: tuple[KnownRed, ...]) -> None:
         return None
 
-    def on_cleared(self, entries: tuple[KnownRed, ...], reason: ClearReason) -> None:
+    def on_cleared(self, entries: tuple[KnownRed, ...], reason: ClearReason, moved_sha: str | None) -> None:
         return None
 
 
@@ -492,6 +496,10 @@ class KnownRedBook:
         """Distinct files the root control armed in the trailing window, cleared rows included."""
         return frozenset(row.entry.check.file for row in self._rows.values() if self._in_storm_window(row.entry, now))
 
+    def storming_now(self) -> bool:
+        """:meth:`storming` at the book's own clock."""
+        return self.storming(self._clock())
+
     def storming(self, now: datetime) -> bool:
         """True while more than ``arm_storm_files`` files were armed by the control in 24 hours (D8, INV-4)."""
         return len(self._storm_files(now)) > self._settings().arm_storm_files
@@ -668,17 +676,23 @@ class KnownRedBook:
         for group in group_by_episode_file(cleared):
             await self._emit(Transition.CLEARED, group, reason=reason, by=by, moved_sha=moved_sha)
         if cleared:
-            self._observer.on_cleared(tuple(cleared), reason)
+            self._observer.on_cleared(tuple(cleared), reason, moved_sha)
         return tuple(cleared)
 
     async def note_moved(
-        self, moved_sha: str, *, reported_files: Collection[str], still_failing: Collection[FileCheck],
+        self,
+        moved_sha: str,
+        *,
+        reported_files: Collection[str],
+        still_failing: Collection[FileCheck],
+        absent_files: Collection[str] = (),
     ) -> tuple[KnownRed, ...]:
         """Clear by evidence of a move of main (K7); the entries cleared.
 
         *reported_files* are the files the move's verify did not exclude and whose module
         test leg wrote a report; *still_failing* are the checks among its failing ids. An
-        entry that does not collect clears at any move reporting its file.
+        entry that does not collect clears at any move reporting its file. An entry of one
+        of *absent_files*, gone from *moved_sha*'s tree, clears as ABSENT_AT_LANDING.
         """
         async with self._lock:
             targets = [
@@ -686,8 +700,13 @@ class KnownRedBook:
                 if row.entry.check.file in reported_files
                 and (not row.entry.collects or row.entry.check not in still_failing)
             ]
-            return await self._clear_rows(
-                targets, reason=ClearReason.PASSED_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
+            gone = [row for row in targets if row.entry.check.file in absent_files]
+            passed = [row for row in targets if row.entry.check.file not in absent_files]
+            absent = await self._clear_rows(
+                gone, reason=ClearReason.ABSENT_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
+            )
+            return absent + await self._clear_rows(
+                passed, reason=ClearReason.PASSED_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
             )
 
     async def clear(self, check: FileCheck, *, reason: ClearReason, by: str, note: str | None = None) -> None:
@@ -710,16 +729,33 @@ class KnownRedBook:
             self._releases[request_id] = total
             return total
 
-    async def note_search_done(self, episode_id: str, brief_note: str | None = None) -> None:
-        """The search for *episode_id*'s cause ended; its fix task is due, with *brief_note* in the brief."""
+    def searches_pending(self) -> tuple[str, ...]:
+        """The open episodes whose search has not ended, in arming order; an episode is done once any row is."""
+        rows = self._rows_by(lambda row: row.entry.episode_id)
+        return tuple(
+            episode_id for episode_id, episode in rows.items()
+            if not any(row.search_done_at is not None for row in episode)
+        )
+
+    async def note_search_done(
+        self, episode_id: str, brief_note: str | None = None, *, cause_hint: str | None = None,
+    ) -> None:
+        """The search for *episode_id*'s cause ended; its fix task is due, with *brief_note* in the brief.
+
+        A *cause_hint*, the causing landing's sha, keys the fix task in place of the episode id.
+        """
         async with self._lock:
             now = self._clock()
+            changes = {'search_done_at': now, 'brief_note': brief_note, 'cause_hint': cause_hint}
             for row in self._episode_rows(episode_id):
-                updated = dataclasses.replace(row, search_done_at=now, brief_note=brief_note)
-                await self._update(row, {'search_done_at': now, 'brief_note': brief_note}, updated)
+                updated = dataclasses.replace(row, search_done_at=now, brief_note=brief_note, cause_hint=cause_hint)
+                await self._update(row, changes, updated)
 
     async def join_episodes(self, keep: str, absorbed: str) -> bool:
-        """Move *absorbed*'s entries into *keep*; False when either is absent or already has a fix task."""
+        """Move *absorbed*'s entries into *keep*; False when either is absent or already has a fix task.
+
+        Each entry keeps its own search note, and the fix task's brief carries every distinct note of the episode.
+        """
         async with self._lock:
             return await self._join_episodes(keep, absorbed)
 
@@ -807,7 +843,11 @@ class KnownRedBook:
         if self._filer is None:
             return None
         entries = [row.entry for row in rows]
-        brk = MainBreak(category=FIX_CATEGORY, cause_hint=episode_id, reason=self._composer(entries, rows[0].brief_note))
+        cause_hint = next((row.cause_hint for row in rows if row.cause_hint), episode_id)
+        notes = dict.fromkeys(row.brief_note for row in rows if row.brief_note)
+        brk = MainBreak(
+            category=FIX_CATEGORY, cause_hint=cause_hint, reason=self._composer(entries, '\n\n'.join(notes) or None),
+        )
         owner = await self._filer.ensure(brk, project_root=self._project_root)
         return owner.task_id
 
@@ -888,7 +928,7 @@ class KnownRedBook:
         for row in rows:
             by_reason.setdefault(row.cleared_reason or ClearReason.OPERATOR, []).append(row.entry)
         for reason, entries in by_reason.items():
-            self._observer.on_cleared(tuple(entries), reason)
+            self._observer.on_cleared(tuple(entries), reason, None)
 
     async def _expire(self, now: datetime) -> None:
         """Expire each entry past ``max_red_hours``: its episode's L2 is filed first, then expired_at persists.

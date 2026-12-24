@@ -21,14 +21,24 @@ Contract (PRD Sec Contract) — derived per-invocation from the worktree path:
      every sandboxed role write access to every other tool cache there
   9. ``~/.claude/fleet/`` (alpha1 FINAL-WRITABLE-LIST — see
      ``plans/os-sandbox-claude-home-writer-audit.md``)
-  9b. the main checkout's markup-guard journal dir (task 12150), where the
-      plan-tools and verdict-tools markup fact journal lands. It is the only
-      grant under the main checkout's ``data/``; ``data/escalations`` is not
-      granted (``plans/toolcall-markup-containment-prd.md`` D14)
+  9b. the markup-guard journal dir (task 12150) under the worktree's store
+      root (``shared/src/shared/project_layout.py::worktree_store_root``),
+      where the plan-tools and verdict-tools markup fact journal lands. The
+      store root is the main checkout for a task worktree and the eval
+      worktree root for an eval cell (task 15046). It is the only grant under
+      either root's ``data/``; ``data/escalations`` is not granted
+      (``plans/toolcall-markup-containment-prd.md`` D14)
   9c. conditional, codex backend only: enumerated codex-home subpaths
       (``CodexHomeGrants``), never the codex home itself — see
       ``plans/os-sandbox-codex-home-writer-audit.md``. Codex's sqlite state
-      goes into row 1 instead, via ``codex_sandbox_env.py::codex_sandbox_env``
+      goes under ``<worktree>/.task`` instead, via
+      ``codex_sandbox_env.py::codex_sandbox_env``
+
+A read-only codex role under an OS sandbox gets this set narrowed after the
+fact: ``codex_sandbox_env.py::codex_read_only_cell`` drops row 1, every grant
+inside the common git dir and the module grants, and the backend builder
+still grants ``<worktree>/.task`` (audit doc §Read-only roles in a cell). A
+new row inside the worktree or the git dir is dropped there too.
   10-11. ``/tmp/``, ``/dev/``
   12-13. conditional: ``<project_root>/.git/`` plus the narrowest grant per
          declared docs path (a directory grant only inside a top-level docs
@@ -57,10 +67,11 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from shared.backends import Backend
-from shared.project_layout import markup_guard_journal_dir
+from shared.project_layout import markup_guard_journal_dir, worktree_store_root
 
 from orchestrator.agents.codex_login import chatgpt_login_present, codex_home
 from orchestrator.agents.docs_scope import docs_only_paths, is_in_docs_tree
+from orchestrator.agents.worktree_gitdir import admindir_common_dir, parse_gitdir
 from orchestrator.artifacts import TaskArtifacts
 
 logger = logging.getLogger(__name__)
@@ -223,39 +234,6 @@ class WriteSet:
         )
 
 
-_GITDIR_PREFIX = 'gitdir:'
-
-
-def _parse_gitdir(worktree: Path) -> Path:
-    """Read ``<worktree>/.git`` (a linked-worktree gitdir file) and return
-    the resolved admindir it points at.
-
-    Raises ``ValueError`` (naming the ``.git`` path) if it is missing, is a
-    directory (a non-linked/main repo), or lacks a well-formed ``gitdir:``
-    line with a non-empty value. A relative gitdir value is resolved
-    against ``worktree`` — not the process cwd — matching git's own
-    convention for relocatable worktrees.
-    """
-    git_path = worktree / '.git'
-    if not git_path.is_file():
-        raise ValueError(
-            f'compute_write_set: expected a linked-worktree gitdir file at '
-            f'{git_path}, but it is missing or not a regular file'
-        )
-    content = git_path.read_text()
-    if not content.startswith(_GITDIR_PREFIX):
-        raise ValueError(
-            f"compute_write_set: {git_path} does not start with 'gitdir:': {content!r}"
-        )
-    value = content[len(_GITDIR_PREFIX):].strip()
-    if not value:
-        raise ValueError(f'compute_write_set: {git_path} has an empty gitdir value')
-    admindir = Path(value)
-    if not admindir.is_absolute():
-        admindir = worktree / admindir
-    return admindir.resolve()
-
-
 def compute_write_set(
     worktree: Path, *, task_id: str, task_root: Path | None = None, home: Path | None = None,
     declared_files: object = None, backend: Backend = Backend.CLAUDE,
@@ -320,8 +298,8 @@ def _derive_write_set(
         )
     home = home or Path.home()
 
-    admindir = _parse_gitdir(worktree)
-    main_git = admindir.parent.parent
+    admindir = parse_gitdir(worktree)
+    main_git = admindir_common_dir(admindir)
     resolved_worktree = worktree.resolve()
     # .resolve() walks EVERY intermediate path component (not just the
     # trailing one), so a symlinked lane base (e.g. reify's symlinked
@@ -346,7 +324,9 @@ def _derive_write_set(
         # parent, which would grant every other tool cache living there.
         tree_sitter_cache=(home / '.cache' / 'tree-sitter').resolve(),
         claude_fleet=(home / '.claude' / 'fleet').resolve(),
-        markup_guard_journal=markup_guard_journal_dir(main_git.parent).resolve(),
+        markup_guard_journal=markup_guard_journal_dir(
+            worktree_store_root(resolved_worktree, main_git.parent),
+        ).resolve(),
         tmp=Path('/tmp'),
         dev=Path('/dev'),
         docs_main_git=docs_main_git,
@@ -499,7 +479,7 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     and landlock skips any other path
     (``shared/src/shared/sandbox/landlock_exec.py::_add_path``). Both merely warn and
     drop the grant. The agent cannot create these dirs from inside either,
-    because their parents ``~/.claude``, ``~/.cache`` and the main checkout's
+    because their parents ``~/.claude``, ``~/.cache`` and the store root's
     ``data/`` (for ``markup_guard_journal``) are read-only under both
     backends. So the orchestrator materializes them OUTSIDE the sandbox,
     once, before dispatch. Kept SEPARATE from the pure derivation but

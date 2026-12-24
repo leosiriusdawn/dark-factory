@@ -63,7 +63,7 @@ from fused_memory.config.schema import (
     PlanRouteConfig,
     QueueConfig,
 )
-from fused_memory.middleware import _folded_escalation
+from fused_memory.escalators import folded_escalation
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
 from fused_memory.models.scope import configured_primary_root
@@ -460,7 +460,7 @@ _ONE_WRITE_WAITING = 'parked_or_in_flight_writes=1'
 
 
 @pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
+    not folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
 )
 class TestACappedPlanThroughMemoryService:
     @pytest.mark.asyncio

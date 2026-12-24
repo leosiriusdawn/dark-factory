@@ -12,7 +12,7 @@ import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeGuard
 
 import httpx
 from shared.write_queue_statuses import AWAITING_OPERATOR, CLAIMABLE, WriteQueueStatus
@@ -137,12 +137,13 @@ async def get_queue_stats(
     }
 
 
-WRITE_QUEUE_FRESHNESS_BOUND_SECONDS = 30
-"""How long a write-queue reading stays fresh.
+MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS = 30
+"""How long any reading taken by the /memory route's fan-out stays fresh.
 
-It must outlast the /memory route's own fan-out (each leg is bounded at 5 s),
-so the routine slow path does not serve its own probe stale — the same
-reasoning as ``merge_queue.py::LIVE_QUEUE_FRESHNESS_BOUND_SECONDS``.
+It bounds the get_status and get_queue_stats readings alike. It must outlast
+the route's own fan-out (each leg is bounded at 5 s), so the routine slow path
+does not serve its own probe stale — the same reasoning as
+``merge_queue.py::LIVE_QUEUE_FRESHNESS_BOUND_SECONDS``.
 """
 
 #: The rows the queue still owes plus the ones it abandoned; in_flight and
@@ -170,7 +171,7 @@ def write_queue_datum(
     if stats.get('offline'):
         return unknown_datum(
             stats.get('error') or 'get_queue_stats reported offline without an error',
-            WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+            MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
         )
     counts = stats.get('counts') or {}
     return Datum(
@@ -183,11 +184,89 @@ def write_queue_datum(
         measured_at,
         DatumState.FRESH,
         None,
-        WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
+        MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS,
     )
 
 
-PLAN_ROUTE_FRESHNESS_BOUND_SECONDS = WRITE_QUEUE_FRESHNESS_BOUND_SECONDS
+@dataclass(frozen=True, slots=True)
+class StoreCount:
+    """Where one backend's total lives in a get_status answer.
+
+    ``store`` names the backend's connectivity block; ``project_field`` names
+    that backend's count in each ``projects[pid]`` entry.
+    """
+
+    store: str
+    project_field: str
+
+
+GRAPHITI_NODES = StoreCount('graphiti', 'graphiti_nodes')
+MEM0_MEMORIES = StoreCount('mem0', 'mem0_memories')
+STORE_COUNTS: tuple[StoreCount, ...] = (GRAPHITI_NODES, MEM0_MEMORIES)
+"""Every backend whose total /memory serves."""
+
+
+def _is_measured_count(n: object) -> TypeGuard[int]:
+    return type(n) is int and n >= 0
+
+
+def store_total_datum(
+    status: Mapping[str, Any], count: StoreCount, *, measured_at: datetime,
+) -> Datum[int]:
+    """One store's total as one Datum: the one normaliser of a get_status answer.
+
+    Two producer facts (``fused-memory/src/fused_memory/services/memory_service.py::get_status``)
+    decide the arms: a per-project count of -1 marks that project's count as
+    failed, and a backend whose listing failed (``connected`` False) still has
+    every project's count zero-filled. So a total is a hole unless its backend
+    reports ``connected`` True; a failed project makes it a ``lower_bound`` over
+    the measured ones, naming the failed; and with nothing measured it is a hole.
+    """
+    bound = MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS
+    if status.get('offline'):
+        return unknown_datum(
+            status.get('error') or 'get_status reported offline without an error', bound,
+        )
+    served_block = status.get(count.store)
+    block: Mapping[str, Any] = served_block if isinstance(served_block, Mapping) else {}
+    connected = block.get('connected')
+    if connected is False:
+        return unknown_datum(
+            f'{count.store} not connected: {block.get("error") or "no error reported"}', bound,
+        )
+    if connected is not True:
+        return unknown_datum(f'get_status did not report {count.store} connectivity', bound)
+    projects = status.get('projects')
+    if not isinstance(projects, Mapping):
+        return unknown_datum('get_status served no per-project counts', bound)
+
+    measured: list[int] = []
+    failed: list[str] = []
+    for pid, entry in projects.items():
+        n = entry.get(count.project_field) if isinstance(entry, Mapping) else None
+        if _is_measured_count(n):
+            measured.append(n)
+        else:
+            failed.append(pid)
+    failed.sort()
+
+    if failed and not measured:
+        return unknown_datum(
+            f'{count.project_field} failed for every project: ' + ', '.join(failed), bound,
+        )
+    if failed:
+        return Datum(
+            sum(measured),
+            measured_at,
+            DatumState.LOWER_BOUND,
+            f'the total excludes the projects whose {count.project_field} failed: '
+            + ', '.join(failed),
+            bound,
+        )
+    return Datum(sum(measured), measured_at, DatumState.FRESH, None, bound)
+
+
+PLAN_ROUTE_FRESHNESS_BOUND_SECONDS = MEMORY_FANOUT_FRESHNESS_BOUND_SECONDS
 """How long a plan-route reading stays fresh: it rides the same /memory fan-out."""
 
 _PLAN_ROUTE_FIELDS = (

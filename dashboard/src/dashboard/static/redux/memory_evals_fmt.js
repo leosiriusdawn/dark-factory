@@ -191,11 +191,13 @@ function chartForKind(kind) {
 // oversight bucket — "no branch for it" and "considered, nothing to add" are
 // different decisions and only one of them is safe to leave undocumented.
 //
-// test_tab_memory_evals.py::test_parity_vocabulary_fully_covered asserts that
-// split against the exported frozenset rather than a copy pinned in the test
-// file, so a state added by the producer fails there instead of silently
-// rendering through whatever the fall-through happens to be.  (A hand-picked
-// three-member copy DID live in that test, and went blind to six states.)
+// dashboard/tests/test_memory_evals_client_contract.py::
+// test_the_parity_tables_split_exactly_the_producer_states asserts that split
+// against the exported frozenset rather than a copy pinned in the test file,
+// so a state added by the producer fails there instead of silently rendering
+// through whatever the fall-through happens to be.  (A hand-picked
+// three-member copy DID once live in an earlier test, and went blind to six
+// states.)
 //
 // The values are SUFFIXES, never whole labels.  That is what makes "a parity
 // branch may not discard the verdict" structural instead of re-checked per
@@ -265,12 +267,13 @@ const PARITY_PLAIN = [
 // persisted verdicts and the base badge each earns, declared as data and
 // EXPORTED, so both suites drive off the real vocabulary instead of a copy.
 // Three copies of this list existed before task 3481's review — this table,
-// a tuple in test_tab_memory_evals.py, and the producer's own
+// a tuple in a Python test, and the producer's own
 // `memory_evals._KNOWN_VERDICTS` — and only the producer's was authoritative.
 // A fifth verdict added there would have rendered as 'unreadable verdict'
 // with a `badge bad` while every test stayed green.
-// test_tab_memory_evals.py::test_verdict_vocabulary_fully_covered now compares
-// these keys against that frozenset, in both directions.
+// dashboard/tests/test_memory_evals_client_contract.py::
+// test_every_producer_verdict_has_a_badge_base_and_no_base_is_dead now
+// compares these keys against that frozenset, in both directions.
 //
 // Keys are QUOTED for the same reason PARITY_REFINEMENT's are: they are the
 // producer's vocabulary strings, looked up by string and greppable in the form

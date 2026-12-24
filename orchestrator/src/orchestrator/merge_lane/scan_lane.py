@@ -26,7 +26,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Protocol
 
-from shared.merge_evidence import Check, Evidence, VerdictFacts
+from shared.merge_evidence import Check, Evidence
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
@@ -36,7 +36,7 @@ from orchestrator.merge_lane import batch_rule, wire
 from orchestrator.merge_lane.batch_rule import Rates
 from orchestrator.merge_lane.batch_state import (
     BatchState,
-    MemberTip,
+    EntryVerdict,
     check_from_wire,
     scan_verdict_from_wire,
     scan_verdict_to_wire,
@@ -56,7 +56,6 @@ from orchestrator.merge_lane.culprit_scan import (
 )
 from orchestrator.merge_lane.ports import ClockPort, EscalationPort
 from orchestrator.merge_lane.root_control import result_red_test_modules
-from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import EscalationRecord, MergeRequest
 from orchestrator.verify import VerifyResult
 
@@ -67,7 +66,6 @@ __all__ = [
     'AbandonReason',
     'CulpritScanRunner',
     'ESCALATION_TASK_ID',
-    'EntryVerdict',
     'MergeScanRecord',
     'ScanEnd',
     'ScanProbe',
@@ -129,23 +127,6 @@ def _settles(verdict: ScanVerdict) -> bool:
 def _shutting_down() -> bool:
     task = asyncio.current_task()
     return task is not None and task.cancelling() > 0
-
-
-@dataclasses.dataclass(frozen=True)
-class EntryVerdict:
-    """A dispatched entry's verdict over its own members, as ``_take_verdict`` hands it to the lane.
-
-    *origin_is_local* records (never steers by) whether the verify ran on this host.
-    """
-
-    members: tuple[MemberTip, ...]
-    passed: bool
-    facts: VerdictFacts | None
-    observation_id: str | None
-    tree: TestedTree | None
-    result: VerifyResult | None
-    owner: MergeRequest
-    origin_is_local: bool
 
 
 @dataclasses.dataclass(frozen=True)

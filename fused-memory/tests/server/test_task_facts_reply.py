@@ -14,7 +14,7 @@ from _task_facts_store import TaskFactsStore
 from orchestrator.completion_record import completion_record_metadata
 
 from fused_memory.backends.task_backend_types import TaskFactsRow
-from fused_memory.middleware.recall_annotation import MAX_RESULTS_SCANNED, Reading
+from fused_memory.middleware.recall_annotation import MAX_RESULTS_SCANNED
 from fused_memory.middleware.task_facts import NO_TASK_STORE, TaskFactsReader, TaskRef
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import MemoryResult
@@ -27,6 +27,7 @@ from fused_memory.server.task_facts_reply import (
 )
 from fused_memory.utils.canonical_labels import Referent
 from fused_memory.utils.referent_resolution import DeclaredLink, Relation
+from fused_memory.utils.relation_reading import Reading
 from server.task_facts_harness import NO_STORE, task_facts_store_fixture, without_read_at
 
 pytestmark = [pytest.mark.whole_tree_guard]

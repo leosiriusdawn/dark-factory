@@ -37,13 +37,10 @@ production CostStore writer, for both of those suites.
 And `fake_claude_cli` / `pool_roster` / `sentinel_login` (task 6042): a
 JSON-mode fake `claude` binary keyed on the leased OAuth token, a hermetic
 account roster, and a decoy operator login, for the legibility suites that
-drive the shared session runner end to end. The real UsageGate those fixtures
-drive has its dead-PID probe-dir sweep confined by the plugin
-``pytest_configure`` arms (task 6275).
-
-And `private_tempdir` (task 11128): an autouse re-base of
-``tempfile.gettempdir()`` onto a fresh per-test dir, so no session runner's
-dead-PID sweep or scratch config dir touches the host /tmp.
+drive the shared session runner end to end. The real UsageGate and session
+runner those fixtures drive keep their scratch dirs and dead-PID sweeps in the
+suite-wide autouse `private_tempdir`
+(``df_pytest_isolation.py::private_tempdir``), which ``pytest_configure`` arms.
 
 And `fake_recorder` / `fake_timer_systemctl` (task 5285): an executable that records
 each call's argv and environment, replacing the private recorder and fake-`uv`
@@ -57,7 +54,6 @@ import json
 import os
 import sqlite3
 import sys
-import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -78,8 +74,8 @@ from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_fleet_dir_isolation,
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
 from df_pytest_stable_ids import arm_stable_node_id_guard
@@ -108,7 +104,7 @@ if str(_THIS_DIR) not in sys.path:
 
 
 def pytest_configure(config):
-    """Refuse an unsafe --basetemp (esc-3072-3); arm the suite-wide defences and UsageGate sweep confinement."""
+    """Refuse an unsafe --basetemp (esc-3072-3); arm the suite-wide defences and the private per-test tempdir."""
     reject_unsafe_basetemp(config)
     arm_test_root_isolation(config)
     arm_cost_class_enforcement(config)
@@ -117,9 +113,7 @@ def pytest_configure(config):
     arm_test_environment(config)
     arm_fleet_dir_isolation(config)
     arm_leaked_drain_process_guard(config)
-    from shared import usage_gate
-
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
 
 
 # The fleet-deploy-clock redirect this directory relied on used to be defined
@@ -174,39 +168,6 @@ def _isolate_legibility_trickle_state(tmp_path_factory, monkeypatch):
         'DARK_FACTORY_LEGIBILITY_STATE_ROOT',
         str(tmp_path_factory.mktemp('legibility-state')),
     )
-
-
-# ---------------------------------------------------------------------------
-# Private tempdir per test (task 11128).
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture(scope='session')
-def _private_tempdir_parent(tmp_path_factory):
-    return tmp_path_factory.mktemp('tempdir')
-
-
-@pytest.fixture(autouse=True)
-def private_tempdir(_private_tempdir_parent, monkeypatch):
-    """Re-base ``tempfile.gettempdir()`` onto a fresh, empty, private dir.
-
-    It keeps a SessionRunner's dead-PID sweep
-    (``scripts/legibility/session_runner.py::_sweep_stale_session_config_dirs_once``)
-    from listing and deleting under the shared host /tmp, which blocked for
-    >300s on a ~300k-entry /tmp in esc-5296-7. It also keeps the runner's and
-    the UsageGate's scratch ``TaskConfigDir`` dirs out of the host /tmp.
-
-    Autouse, so safety never rests on which test first set the sweep's
-    once-per-process mark. It is an in-process patch: a spawned child sweeps
-    whatever ``TMPDIR`` its spawner passes.
-
-    This is decision D15's mechanism in
-    plans/review-all-s20-cli-invocation-and-usage-gate-prd.md; task 9882 owns
-    the suite-wide arm.
-    """
-    root = Path(tempfile.mkdtemp(dir=_private_tempdir_parent))
-    monkeypatch.setattr(tempfile, 'tempdir', str(root))
-    return root
 
 
 # ---------------------------------------------------------------------------

@@ -46,7 +46,7 @@ from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
 from shared.neutral_cwd import neutral_cli_cwd
@@ -190,13 +190,14 @@ class SessionRunner:
     QUOTES a cap banner is a verdict, and this codebook is full of them.
     """
 
-    def __init__(self, gate, *, label: str) -> None:
+    def __init__(self, gate, *, label: str, scratch_root: Path | None = None) -> None:
         self._gate = gate
         self._label = label
         self._loop = asyncio.Runner()
-        _sweep_stale_session_config_dirs_once()
+        root = default_scratch_root() if scratch_root is None else scratch_root
+        _sweep_stale_session_config_dirs_once(root)
         self._config_dir = TaskConfigDir(
-            f"{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}", cleanup_at_exit=True,
+            f"{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}", base_dir=root, cleanup_at_exit=True,
         )
 
     def __enter__(self) -> SessionRunner:
@@ -406,8 +407,8 @@ def open_pooled_runner(label: str, *, accounts_file=None, env_file=None) -> Sess
     )
 
 
-def _sweep_stale_session_config_dirs_once() -> None:
-    """Reclaim session config dirs whose owning process is dead. Never raises.
+def _sweep_stale_session_config_dirs_once(base_dir: Path) -> None:
+    """Reclaim session config dirs under *base_dir* whose owning process is dead. Never raises.
 
     The ``atexit`` cleanup covers only clean exits; a SIGKILLed trickle leaves
     its dir behind, so the next process sweeps them (the curator's shape,
@@ -416,7 +417,7 @@ def _sweep_stale_session_config_dirs_once() -> None:
     prefix = CONFIG_DIR_PREFIX + _CONFIG_DIR_TASK_PREFIX
     sweep_stale_pid_dirs_once(
         prefix,
-        sweep=sweep_stale_pid_dirs,
+        base_dir=base_dir,
         on_reclaimed=lambda reclaimed: logger.info(
             "reclaimed %d stale legibility config dir(s) under %s", reclaimed, prefix,
         ),

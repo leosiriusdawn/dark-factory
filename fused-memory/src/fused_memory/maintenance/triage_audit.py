@@ -13,6 +13,11 @@ end:
   froze, with both write-time text hashes;
 * a *changed* op is a baseline link the candidate would have separated
   (STANDALONE or STANDALONE_WITH_PREVIEW); a *retained* link is one it kept;
+* a *treated separation*, a separating verdict whose durable write stored a
+  standalone, is a changed op through its *withheld link*
+  (:func:`withheld_link`). It is rendered and controlled like any change, but
+  it is never a baseline link: the sweep is never asked about it and no sweep
+  label is imputed (PRD §5 Canary);
 * *controls* are retained links chosen deterministically (:class:`ControlSampler`,
   the seeded control sampling of PRD §4): each changed op, in settle order,
   takes the unchosen retained link settled at or before it with the lowest
@@ -57,10 +62,12 @@ unresolved. A
 RENDERED answer is due again when its earlier record's worst rendering changed.
 A route fault (a 429, a timeout, a refused key, a drifted model) is recorded
 on the route and sheds that reader's remaining work for the run, so a route
-that reopens takes one probe first; the daily cap and the wall deadline end
-the run. Every run leaves a heartbeat with its :class:`RunOutcome`, even when
-disabled. Nothing here writes ``link_heal.db`` or the rollout store, and no
-note text, prompt or reply is logged.
+that reopens takes one probe first. A plan-billed route's 429 (PLAN_CAPPED) is
+the plan's cap, so it is deferred instead: no reading is recorded and the item
+stays due, and the route backs off without counting toward its latch. The daily
+cap and the wall deadline end the run. Every run leaves a heartbeat with its
+:class:`RunOutcome`, even when disabled. Nothing here writes ``link_heal.db``
+or the rollout store, and no note text, prompt or reply is logged.
 """
 
 from __future__ import annotations
@@ -107,6 +114,7 @@ from fused_memory.maintenance.triage_readers import (
     Question,
     QuoteField,
     ReaderCall,
+    ReaderFault,
     ReaderId,
     ReaderItem,
     ReaderRoute,
@@ -126,11 +134,13 @@ from fused_memory.maintenance.triage_sweep_evidence import (
 )
 from fused_memory.server.grouped_read import DEFAULT_AMENDMENT_TEXT_CHARS
 from fused_memory.services.triage_evidence import (
+    SEPARATIONS,
     EpochState,
     EvaluatedCursor,
     EvaluatedTrial,
     Phase,
     TrialKey,
+    TrialRecord,
     WorkState,
 )
 from fused_memory.services.triage_observation import ObservedAction
@@ -162,6 +172,7 @@ __all__ = [
     'run_audit',
     'select_controls',
     'survey_epoch',
+    'withheld_link',
 ]
 
 logger = logging.getLogger(__name__)
@@ -175,7 +186,6 @@ SWEEP_FAMILY: Final = ModelFamily.ANTHROPIC
 #: Wall bound on each of the snapshot's store and ledger reads.
 READ_TIMEOUT_SECONDS: Final = 60.0
 
-_SEPARATIONS: Final = frozenset({ObservedAction.STANDALONE, ObservedAction.STANDALONE_WITH_PREVIEW})
 #: The questions every member is asked on its original pair.
 _PAIR_QUESTIONS: Final[tuple[Question, ...]] = (Question.MEMBERSHIP, Question.HARM)
 
@@ -280,16 +290,35 @@ def baseline_link(trial: EvaluatedTrial) -> BaselineLink | None:
     parent hash of its own; see :attr:`Membership.unhashed_links`.
     """
     record = trial.evidence.record
+    if record.linked_parent_id != record.parent_id:
+        return None
+    return _link(record, record.linked_parent_id)
+
+
+def withheld_link(trial: EvaluatedTrial) -> BaselineLink | None:
+    """The link a treated separation's baseline decision made and the live writer withheld; else ``None``.
+
+    The same rule by which ``services/triage_store.py::_evaluable`` keeps its
+    pair: a separating verdict with a standalone receipt. Never examined by the
+    sweep.
+    """
+    record = trial.evidence.record
+    if _action(trial) not in SEPARATIONS or record.linked_parent_id is not None:
+        return None
+    return _link(record, record.parent_id)
+
+
+def _link(record: TrialRecord, parent_id: str | None) -> BaselineLink | None:
+    """*record*'s stored write linked to *parent_id* at its pair's write-time texts; ``None`` when any is unknown."""
     if (
-        record.linked_parent_id is None or record.stored_id is None
+        parent_id is None or record.stored_id is None
         or record.parent_sha256 is None or record.child_sha256 is None
-        or record.linked_parent_id != record.parent_id
     ):
         return None
     return BaselineLink(
         project_id=record.project_id,
         child_id=record.stored_id,
-        parent_id=record.linked_parent_id,
+        parent_id=parent_id,
         child_sha256=record.child_sha256,
         parent_sha256=record.parent_sha256,
     )
@@ -332,6 +361,8 @@ class Membership:
     retained: tuple[EvaluatedTrial, ...]
     controls: tuple[EvaluatedTrial, ...]
     baseline_links: tuple[BaselineLink, ...]
+    #: Treated separations: changed members whose link was never written, so never sweep-examined.
+    withheld_links: tuple[BaselineLink, ...]
     projects: frozenset[str]
     #: Baseline links whose evaluation is still pending: any could be a separation.
     unevaluated: int
@@ -356,7 +387,7 @@ class Membership:
         )
 
     def role(self, trial: EvaluatedTrial) -> MemberRole:
-        return MemberRole.CHANGED if _action(trial) in _SEPARATIONS else MemberRole.CONTROL
+        return MemberRole.CHANGED if _action(trial) in SEPARATIONS else MemberRole.CONTROL
 
     def items(self) -> tuple[AuditItem, ...]:
         """Every question about every member, in item-id order.
@@ -382,6 +413,7 @@ class Membership:
             'retained': len(self.retained),
             'controls': len(self.controls),
             'baseline_links': len(self.baseline_links),
+            'withheld_links': len(self.withheld_links),
             'unevaluated': self.unevaluated,
             'verdict_lost': self.verdict_lost,
             'evidence_lost': self.evidence_lost,
@@ -457,17 +489,21 @@ async def collect_membership(
         trials.extend(rows)
         after = rows[-1].cursor
     links: dict[BaselineLink, None] = {}
+    withheld_links: list[BaselineLink] = []
     linked: list[EvaluatedTrial] = []
     changed: list[EvaluatedTrial] = []
     retained: list[EvaluatedTrial] = []
     for trial in trials:
         link = baseline_link(trial)
         if link is None:
+            if (withheld := withheld_link(trial)) is not None:
+                withheld_links.append(withheld)
+                changed.append(trial)
             continue
         links[link] = None
         linked.append(trial)
         action = _action(trial)
-        if action in _SEPARATIONS:
+        if action in SEPARATIONS:
             changed.append(trial)
         elif action is ObservedAction.KEEP:
             retained.append(trial)
@@ -484,6 +520,7 @@ async def collect_membership(
         retained=tuple(retained),
         controls=choice.controls,
         baseline_links=tuple(links),
+        withheld_links=tuple(withheld_links),
         projects=frozenset(trial.evidence.record.project_id for trial in trials),
         unevaluated=sum(1 for trial in linked if _awaiting_verdict(trial)),
         verdict_lost=sum(
@@ -1014,7 +1051,9 @@ _CALL_BLOCKING: Final = frozenset(AuditRefusal) - {AuditRefusal.MEMBERSHIP_INCOM
 _QUESTION_ORDER: Final[Mapping[Question, int]] = {
     Question.MEMBERSHIP: 0, Question.HARM: 1, Question.RENDERED: 2,
 }
-_COUNT_KEYS: Final = ('calls', 'readings', 'faults', 'enrolled', 'shed', 'withdrawn', 'skipped', 'unrouted')
+_COUNT_KEYS: Final = (
+    'calls', 'readings', 'faults', 'plan_capped', 'enrolled', 'shed', 'withdrawn', 'skipped', 'unrouted',
+)
 
 
 @dataclass(frozen=True)
@@ -1279,6 +1318,14 @@ async def _drain(
         counts['calls'] += 1
         outcome = await ask_reader(route, entry.item.question, _reader_item(entry), call=deps.calls[reader])
         done = deps.clock()
+        if outcome.fault is ReaderFault.PLAN_CAPPED:
+            # A plan's cap is deferred, never a failure (Leo's rule, shared/src/shared/cli_invoke.py):
+            # no reading is recorded, so the item stays due, and the back-off never counts toward the latch.
+            assert outcome.retry_after is not None
+            await asyncio.to_thread(ledger.record_plan_cap, reader, retry_after=outcome.retry_after, at=done)
+            shed.add(reader)
+            counts['plan_capped'] += 1
+            continue
         await asyncio.to_thread(
             ledger.record_reading,
             epoch.epoch_id,

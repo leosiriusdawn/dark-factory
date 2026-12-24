@@ -27,6 +27,7 @@ from orchestrator.merge_test_schedule.model import (
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
     MergeTestSelection,
+    ScheduleSnapshot,
     ScheduleUnavailable,
     ScheduleUnavailableReason,
     select_or_unavailable,
@@ -74,7 +75,8 @@ async def _plan_report(config: OrchestratorConfig, tip: str, now: datetime) -> l
     tree_line = f'tip {tree.verified_commit} on root {tree.root_commit}'
     if isinstance(planned, ScheduleUnavailable):
         return [*header, tree_line, _unavailable_line(planned)]
-    return [*header, tree_line, *_selection_lines(planned, new_members=len(tree.members))]
+    assert isinstance(snapshot, ScheduleSnapshot)  # a selection is planned only from a snapshot
+    return [*header, tree_line, *_selection_lines(planned, new_members=snapshot.new_members)]
 
 
 def _tree_for_tip(git: GitCli, tip: str) -> TestedTree | ScheduleUnavailable:

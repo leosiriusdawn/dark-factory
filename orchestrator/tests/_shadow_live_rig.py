@@ -56,6 +56,7 @@ from shared.config_models import AccountConfig
 from shared.cost_store import CostStore
 from shared.eval_lane import is_eval_worktree_path
 from shared.psi import PsiSample
+from shared.task_metadata_wire import MetadataMode
 from shared.task_read import TaskAbsent, TaskFound
 from shared.testing import drive_to
 from shared.usage_gate import UsageGate
@@ -340,8 +341,8 @@ def every_shadow_session(answer: AgentResult | BaseException) -> ShadowScript:
 class LiveScheduler(FakeScheduler):
     """A FakeScheduler whose task record takes every metadata write, as the task store's does.
 
-    ``append=True`` is the store's additive mode: it seeds a key and never
-    replaces one.
+    ``metadata_mode='additive'`` seeds a key and never replaces one; ``'replace'``
+    swaps the whole blob, so a key the write omits is gone.
     """
 
     def __init__(self, task: dict) -> None:
@@ -349,14 +350,17 @@ class LiveScheduler(FakeScheduler):
         self.task_data[str(task['id'])] = copy.deepcopy(task)
 
     async def update_task(
-        self, task_id: str, metadata: str | dict, *, append: bool = False,
-    ) -> bool:
-        await super().update_task(task_id, metadata, append=append)
+        self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
+    ) -> None:
+        await super().update_task(task_id, metadata, metadata_mode=metadata_mode)
         fields = json.loads(metadata) if isinstance(metadata, str) else metadata
         record = self.task_data.setdefault(task_id, {'id': task_id, 'metadata': {}})
+        if metadata_mode == 'replace':
+            record['metadata'] = dict(fields)
+            return
         current = record.setdefault('metadata', {})
-        current.update({k: v for k, v in fields.items() if not (append and k in current)})
-        return True
+        seeding = metadata_mode == 'additive'
+        current.update({k: v for k, v in fields.items() if not (seeding and k in current)})
 
     async def get_task(self, task_id: str) -> dict | None:
         return copy.deepcopy(self.task_data.get(task_id))
@@ -615,8 +619,6 @@ def report_of(workflow: TaskWorkflow, terminal: TerminalReport) -> TaskReport:
         terminal,
         workflow.metrics,
         workflow.artifacts.get_review_cycles_total(),
-        0.0,
-        0,
         block_reason=terminal.reason,
         completed_at=COMPLETED_AT,
     )

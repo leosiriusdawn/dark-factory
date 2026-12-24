@@ -1214,6 +1214,19 @@ class DeliveredChecksConfig(BaseModel):
             'wait.'
         ),
     )
+    record_revalidate_interval_secs: float = Field(
+        default=900.0,
+        ge=0,
+        description=(
+            'Age in seconds at which the scheduler re-fetches a cached '
+            'terminal dep record that carries metadata.delivered_checks; '
+            'until its last fetch is this old the cached record is served. '
+            "An operator's in-place correction of a DONE dep's check "
+            'descriptor is therefore observed within this interval. 0 '
+            're-fetches on every tick. Held scheduled-deploy records are '
+            're-fetched every tick regardless (task 6656).'
+        ),
+    )
     grace_cycles: int = Field(
         default=3,
         ge=1,
@@ -1557,7 +1570,8 @@ class EarlyStartConfig(BaseModel):
         gt=0,
         description=(
             'Seconds after which a transient base refusal is retried and the settle asks '
-            'again (plans/start-on-queued-work-prd.md sections 5.5 and 5.6).'
+            'again, and how often the inputs of a task confirmed to conflict with main alone '
+            'are re-checked (plans/start-on-queued-work-prd.md sections 5.4, 5.5 and 5.6).'
         ),
     )
     refusal_streak_pause: int = Field(
@@ -1566,6 +1580,16 @@ class EarlyStartConfig(BaseModel):
         description=(
             'Starts on queued work in a row, across tasks, abandoned for a fault, after '
             'which the feature pauses itself with one escalation '
+            '(plans/start-on-queued-work-prd.md section 5.4).'
+        ),
+    )
+    main_conflict_retry_secs: float = Field(
+        default=86400,
+        gt=0,
+        description=(
+            'Seconds a task confirmed to conflict with main alone is offered only ordinary '
+            'starts after the refusal that confirmed it, unless its branch, its stack-base '
+            'record or main at the conflicted paths changes and the conflict is gone '
             '(plans/start-on-queued-work-prd.md section 5.4).'
         ),
     )
@@ -4240,7 +4264,7 @@ def _read_yaml_mapping(path: Path) -> dict[Any, Any]:
     return raw
 
 
-def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
+def discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     """Walk *project_root* recursively for ``orchestrator.yaml`` files and load overridable fields.
 
     Contract:
@@ -5611,6 +5635,16 @@ class OrchestratorConfig(BaseSettings):
             'a full architect revalidation regardless of overlap.'
         ),
     )
+    max_revalidation_skip_commits: int = Field(
+        default=300,
+        ge=1,
+        description=(
+            "The most commits main may have gained since the plan's "
+            'revalidation base for the overlap=0 short-circuit to apply; '
+            'beyond it, or when the distance is unmeasurable, the architect '
+            'revalidates (task 7708).'
+        ),
+    )
 
     # Lever C — replace architect+implementer with a single SIMPLE_TASK
     # (sonnet) agent when the classifier matches a trivial doc/comment/
@@ -5849,32 +5883,6 @@ class OrchestratorConfig(BaseSettings):
             'force_fire_after_secs + this. 0 disables. 10-min default.'
         ),
     )
-    # Max age of the in-flight fleet-redeploy lease (task 4755) before the
-    # orchestrator's own coordinator stops believing it. While
-    # scripts/restart-all-orchestrators.sh is mid-sweep it holds that lease and
-    # the coordinator stands down; the bound is what keeps a lease stranded by
-    # a SIGKILLed sweep (whose EXIT trap cannot run, by construction) from
-    # wedging the fleet. FIXED: a --drain sweep is fitted under it at
-    # scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS.
-    # Far below the 72h orchestrator_restart_min_interval_secs, so a leaked
-    # lease delays at most ONE redeploy window. Deliberately NOT
-    # in RELOADABLE_FIELDS:
-    # red-tier / restart-only, matching its siblings
-    # orchestrator_restart_merge_phase_grace_secs /
-    # orchestrator_restart_force_fire_after_secs /
-    # orchestrator_restart_min_interval_secs (captured at coordinator
-    # construction).
-    orchestrator_restart_lease_max_age_secs: float = Field(
-        default=14400.0,
-        description=(
-            'Max age of the in-flight fleet-redeploy lease before the '
-            'orchestrator coordinator stops honouring it and redeploys anyway. '
-            'Fixed; a --drain sweep is fitted under it at '
-            'scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS. '
-            'Kept far below the 72h min-interval, so a lease stranded by a '
-            'SIGKILLed sweep delays at most one window. 4h default.'
-        ),
-    )
 
     # Orphan L0 reaper — re-escalates level-0 escalations whose task has no
     # active workflow/steward (e.g. escalations emitted by the deep reviewer
@@ -6018,8 +6026,10 @@ class OrchestratorConfig(BaseSettings):
     # Catches tasks stranded by transient backend failures (taskmaster
     # restart, fused-memory crash) that the workflow's own retry layer
     # exhausted; they sit in-progress with no live claimant otherwise.
-    # Also fires opportunistically when the main loop is stuck-blocked
-    # (no acquirable assignment, no active workflows) — see Fix 4.
+    # The main loop also sweeps once per work cycle, on the first drained
+    # poll (no acquirable assignment, no active workflows) after a dispatch
+    # — see Fix 4; dead-idle polls leave the periodic pass to this service
+    # (task 6656).
     stranded_reconcile_enabled: bool = Field(default=True)
     stranded_reconcile_interval_secs: float = Field(default=900.0)
 
@@ -7182,7 +7192,7 @@ class OrchestratorConfig(BaseSettings):
     # Project
     project_root: Path = Field(default=Path('.'))
 
-    # Per-module overrides (populated by load_config via _discover_module_configs).
+    # Per-module overrides (populated by load_config via discover_module_configs).
     # None means "discovery never ran" (default); any dict (including {}) means
     # "discovery ran" — the empty-dict case is treated as a valid discovered-empty
     # result, not as uninitialized.  See run_full_verification for the reuse guard.
@@ -8201,7 +8211,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     # idempotent w.r.t. effective_verify_env (it re-merges the same keys with
     # verify_env winning), and is a no-op when sccache is disabled.
     config.verify_env = config.effective_verify_env
-    config._module_configs = _discover_module_configs(config.project_root)
+    config._module_configs = discover_module_configs(config.project_root)
     derive_registry_lane_timing(config)
     # Warn when a discovered config prefix is deeper than lock_depth: its test/lint
     # commands will run in full verification, but scheduler and workflow consumers
@@ -8225,7 +8235,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     #
     # SCOPE (intentional): the census walks the TOP-LEVEL project config only.
     # The per-module orchestrator.yaml files discovered just above by
-    # _discover_module_configs are deliberately NOT censused, so a typo'd key in
+    # discover_module_configs are deliberately NOT censused, so a typo'd key in
     # a per-package orchestrator.yaml is still silently dropped by pydantic
     # extra='ignore'.  This mirrors design decision 1 (project-config-only walk):
     # the incident key lived in the top-level project YAML.  Extending the census
@@ -8756,9 +8766,12 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
         # Delivered-check dep-gate sweep budget (task 2580, capability-
         # delivered-checks PRD delta) and the terminal-dep record-fetch budget
         # (task 9029, S16 D13) — scheduler tuning, same tier as
-        # starvation_watchdog.*.
+        # starvation_watchdog.*. The checks-carrying record re-validation
+        # interval (task 6656) is the same family: the scheduler reads it at
+        # each tick's fetch plan, so a reload applies from the next tick.
         'delivered_checks.max_checks_per_tick',
         'delivered_checks.max_record_fetches_per_tick',
+        'delivered_checks.record_revalidate_interval_secs',
         # Delivered-check grace-streak escalation knobs (task 2583, epsilon
         # of the same PRD) — same green tier: an operator may flip the kill
         # switch, retune the grace window, or adjust the per-check timeout

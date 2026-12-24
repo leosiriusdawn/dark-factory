@@ -222,7 +222,7 @@ UNREAD_CANDIDATES: Mapping[str, str] = MappingProxyType({
     'lock_depth': 'Module prefixes on the task leg come from spec.verify_commands.',
     'for_module': (
         'No host-side prefix resolution happens on the task leg; '
-        'config._discover_module_configs is unreachable from the entry points.'
+        'config.discover_module_configs is unreachable from the entry points.'
     ),
     'merge_verify_workspace': (
         "The task leg's workspace override is spec.force_workspace, which the dispatcher's workflow decides."

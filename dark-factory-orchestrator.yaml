@@ -232,7 +232,7 @@ unlimited_holder_locks:
 # ``_build_fallback_config``, which ``run_scoped_verification``
 # (orchestrator/verify.py) reaches only past its ``if module_configs:``
 # check — i.e. only when NO module config is discovered at all.
-# ``_discover_module_configs`` DOES register a ``scripts`` module config,
+# ``discover_module_configs`` DOES register a ``scripts`` module config,
 # and ``derive_modules`` -> ``OrchestratorConfig.for_module``'s
 # longest-prefix walk resolves every scripts/** path
 # (scripts/legibility/digest.py, scripts/census_trigger.py,
@@ -327,7 +327,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # change meaning later.
 #
 # WHY THE ROOT COMMAND IS THE ONLY LEVER FOR THE TWO ROOT FILES.
-# _discover_module_configs SKIPS a root-level config (prefix == '.'), so
+# discover_module_configs SKIPS a root-level config (prefix == '.'), so
 # conftest.py and df_pytest_isolation.py can never belong to a module config,
 # no matter what orchestrator.yaml is added where. Widening this head is
 # therefore mandatory for them; once made, it covers `skills` through the same
@@ -382,7 +382,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # was load-bearing in the original rationale.
 #
 # RESIDUAL GAP, stated plainly rather than left invisible: because
-# _discover_module_configs skips prefix == '.', NO lever available today lints
+# discover_module_configs skips prefix == '.', NO lever available today lints
 # conftest.py / df_pytest_isolation.py on the diffs that change them. Filed as
 # follow-up ticket tkt_0RS0K2EAS12A8A3G0JXMAVYD0P (a curator ticket from task
 # 3485, not yet a task id). The widening is KEPT regardless: drift detection on
@@ -423,7 +423,7 @@ lint_command: "uv run ruff check shared escalation fused-memory orchestrator das
 # cannot tell the premise moved.
 #
 # STILL TRUE FROM 3485, restated because the decision depends on it.
-# _discover_module_configs registers a module iff the directory DIRECTLY
+# discover_module_configs registers a module iff the directory DIRECTLY
 # contains an `orchestrator.yaml` carrying at least one overridable field, and
 # it SKIPS prefix == '.'. A skills/orchestrator.yaml (prefix `skills`, depth 1)
 # is inside lock_depth at EVERY layer the config can resolve — the pydantic
@@ -1582,11 +1582,13 @@ sandbox:
 # next orchestrator restart.
 strict_mcp_config: true
 
-# Leo 2026-12-13, gate 10455: the reviewer's system prompt carries CLAUDE.md
-# (task 10454), so its prefix and the CLAUDE.md tokens are read from cache across
-# worktrees instead of being written again per dispatch. One role first; a
-# one-week read of its sessions gates the rest. Hot-reloadable (green tier).
-claude_md_in_system_prompt: [reviewer_comprehensive]
+# These roles' system prompts carry CLAUDE.md (task 10454), so the CLAUDE.md
+# tokens are read from cache across worktrees instead of being written again per
+# dispatch. Leo 2026-12-13, gate 10455: the reviewer first. Leo 2026-12-23,
+# gate 13884 (reviewer week-read: write -13k tokens, behaviour unchanged): the
+# five below join it; merger stays off. Gate 15171 reads their first week.
+# Hot-reloadable (green tier).
+claude_md_in_system_prompt: [reviewer_comprehensive, architect, implementer, debugger, steward, simple_task]
 
 # The blocker severity check (task 12182; Leo's ruling 2026-11-29): after each review
 # with a blocking finding, one claude-fable-5-2 call (high, 60 turns, $8) demotes the
@@ -2195,8 +2197,14 @@ narrow_merge_gate:
     - "skills/**/*.md"
 
 # First live shadow-eval campaign (Leo's ruling at dark_factory gate 5393, esc-5393-1,
-# 2026-12-18; dark-factory plans/live-shadow-eval-prd.md). Step 1: the implementer shape
-# on a 5% sample of tasks, five arms, Opus as the control. daily_budget_usd is set high
+# 2026-12-18; dark-factory plans/live-shadow-eval-prd.md). It samples 5% of tasks, and a
+# shape runs only the arms of its own role
+# (orchestrator/src/orchestrator/shadow_open_policy.py::shape_admits). The implementer
+# shape runs the implementer arms, with Opus as the control. The architect shape runs
+# architect-codex-gpt6.3-astra (Leo's 2026-12-23 ruling on gate 14742, PRD decision 12)
+# and has no architect control: its cells are paired against production's own plan. The
+# architect-consequence shape is left out: its leg 2 spends the capped Claude pool and
+# needs its own ruling. daily_budget_usd is set high
 # by hand while the budget still counts list dollars on this host (no private price
 # sheet yet, dark_factory task 14285). A tripped guard pauses the campaign and files one
 # shadow_eval_storm L1; resolving that escalation with action='resume' lifts the pause
@@ -2206,12 +2214,13 @@ narrow_merge_gate:
 shadow_eval:
   enabled: true
   sample_rate: 0.05
-  shapes: [implementer]
+  shapes: [implementer, architect]
   candidates:
     - implementer-opus-xhigh-control
     - implementer-fable52-high
     - mimo-v2.6-flash-endpoint
     - mimo-v2.6-pro-endpoint
     - glm-5.3-flash-endpoint
+    - architect-codex-gpt6.3-astra
   control: implementer-opus-xhigh-control
   daily_budget_usd: 300.0

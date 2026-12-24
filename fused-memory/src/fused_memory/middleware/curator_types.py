@@ -40,12 +40,16 @@ from fused_memory.utils.clip_disclosure import elide_text
 
 logger = logging.getLogger(__name__)
 
-CURATOR_FILES_FIELD: Final = 'files_to_modify'
-"""The curator's own files field: its LLM schema, ``CandidateTask``/``RewrittenTask``, vector payloads and ``search_tasks`` hits.
+CURATOR_FILES_FIELD: Final = 'files'
+"""The curator's own wire name for a candidate's declared files: its LLM schema, vector payloads and ``search_tasks``/``similar_tasks`` hits.
 
-It is the curator's internal wire name, not task metadata: a task declares its
-files in ``metadata.files`` (:func:`shared.declared_files.declared_files`),
-and the metadata key of the same name is retired.
+The values come from task metadata (``metadata.files``, read through
+:func:`shared.declared_files.declared_files`), but this name is the curator's
+own contract and is kept apart from
+:data:`shared.declared_files.DECLARED_FILES_KEY`. Corpus payloads written
+before the rename (task 9307) carry the old key and read as no files until
+re-indexed by
+``fused_memory/maintenance/backfill_curator_corpus.py::main``.
 """
 
 
@@ -162,7 +166,7 @@ class CandidateTask:
     title: str
     description: str = ''
     details: str = ''
-    files_to_modify: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
     priority: str = DEFAULT_TIER
     spawned_from: str | None = None  # the review-chain anchor's id, canonical per spawned_from_id
     spawn_context: str = 'manual'  # review | steward-triage | planning | agent_followup | manual
@@ -205,7 +209,7 @@ class CandidateTask:
         h.update(b'\x00')
         h.update(self.details.encode())
         h.update(b'\x00')
-        h.update('\n'.join(sorted(self.files_to_modify)).encode())
+        h.update('\n'.join(sorted(self.files)).encode())
         h.update(b'\x00')
         h.update((self.spawned_from or '').encode())
         h.update(b'\x00')
@@ -244,7 +248,7 @@ class CandidateTask:
             title=rt.title,
             description=rt.description,
             details=rt.details,
-            files_to_modify=rt.files_to_modify,
+            files=rt.files,
             priority=rt.priority,
         )
 
@@ -256,7 +260,7 @@ class RewrittenTask:
     title: str
     description: str
     details: str
-    files_to_modify: list[str]
+    files: list[str]
     priority: str
 
 
@@ -593,7 +597,7 @@ class PoolEntry:
     title: str
     description: str
     details: str
-    files_to_modify: list[str]
+    files: list[str]
     module_keys: list[str]
     status: str
     priority: str
@@ -610,7 +614,7 @@ class PoolEntry:
         """
         desc = clip_for_prompt(self.description, desc_cap)
         det = clip_for_prompt(self.details, details_cap)
-        files = ', '.join(self.files_to_modify) if self.files_to_modify else '(none)'
+        files = ', '.join(self.files) if self.files else '(none)'
         return (
             f'[Task {self.task_id}] status={self.status} priority={self.priority} '
             f'source={self.source} combine_eligible={self.combine_eligible} '
@@ -618,7 +622,7 @@ class PoolEntry:
             f'  title: {self.title}\n'
             f'  description: {desc}\n'
             f'  details: {det}\n'
-            f'  files_to_modify: {files}\n'
+            f'  files: {files}\n'
             f'  declared_scope: {render_declared_scope(self.declared_scope)}'
         )
 
@@ -746,7 +750,7 @@ def clip_for_embedding(text: str, *, subject: str | None = None) -> str:
 
 
 def embedding_text(
-    title: str, description: str, files_to_modify: list[str], *, subject: str | None = None,
+    title: str, description: str, files: list[str], *, subject: str | None = None,
 ) -> str:
     """Compose the text every curator corpus embedding is computed over, bounded by :func:`clip_for_embedding`.
 
@@ -757,8 +761,8 @@ def embedding_text(
     parts = [title]
     if description:
         parts.append(description)
-    if files_to_modify:
-        parts.append('\n'.join(files_to_modify))
+    if files:
+        parts.append('\n'.join(files))
     return clip_for_embedding('\n\n'.join(parts), subject=subject)
 
 

@@ -52,6 +52,7 @@ from orchestrator.escalation_rulings import Ruling
 from orchestrator.event_store import EventType
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -90,6 +91,7 @@ class _RulingRecordingBriefing(FakeBriefing):
         committed_work: list[dict] | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        superseded_plan: SupersededPlan | None = None,
     ) -> str:
         self._record('build_architect_prompt', rulings)
         return await super().build_architect_prompt(task, worktree, context)

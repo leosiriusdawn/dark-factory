@@ -6,11 +6,12 @@ Contract: C1/C2 of plans/review-all-s12-reconciliation-run-lifecycle-and-stage-i
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeVar
 from uuid import uuid4
 
 from fused_memory.models.reconciliation import (
@@ -21,6 +22,21 @@ from fused_memory.models.reconciliation import (
 )
 from fused_memory.models.scope import ProjectScope
 from fused_memory.reconciliation.task_filter import FilteredTaskTree
+from fused_memory.utils.validation import require_run_id
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
+    from shared.cost_store import CostStore
+    from shared.streak import KeyedStreaks
+    from shared.usage_gate import UsageGate
+
+    from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
+    from fused_memory.config.schema import ReconciliationConfig
+    from fused_memory.recon_state.journal import ReconciliationJournal
+    from fused_memory.services.memory_service import MemoryService
+    from fused_memory.services.overreach_shadow import OverreachFlagPage
+
+C = TypeVar('C')
 
 
 @dataclass
@@ -317,5 +333,149 @@ class RunContext:
     cycle_fence: datetime
     tree_read_at: datetime | None
 
+    def __post_init__(self) -> None:
+        require_run_id(self.run_id)
+
     def for_stage(self, stage: StageId) -> RunContext:
         return dataclasses.replace(self, stage=stage)
+
+
+@dataclass(frozen=True)
+class PayloadResult(Generic[C]):
+    """What assemble_payload hands back: the prompt text, the stats BaseStage.run merges into the report, and the stage-typed carry its after_report reads (PRD D6)."""
+
+    text: str
+    stats: Mapping[str, Any]
+    carry: C | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'stats', MappingProxyType(dict(self.stats)))
+
+
+class ReconReportSink(Protocol):
+    """What a stage calls on the recon-report state: ``server/recon_report.py::ReconReportState``'s stage-facing methods."""
+
+    def start_report(self, run_id: str, stage: str, project_id: str) -> dict[str, Any]: ...
+
+    def get_assembled_report(self, run_id: str, stage: str) -> dict[str, Any] | None: ...
+
+    def apply_citation_verification(self, run_id: str, results: list[dict[str, Any]]) -> dict[str, Any]: ...
+
+    def get_findings_for_run(self, run_id: str) -> list[dict[str, Any]]: ...
+
+
+@dataclass(frozen=True)
+class ReconReportEndpoint:
+    """Where a stage's agent files its report: the recon-report server's port and its shared state."""
+
+    port: int
+    state: ReconReportSink | None
+
+
+@dataclass(frozen=True)
+class EscalationEndpoint:
+    """The run's escalation queue, and the escalation server's url once it has started (None before)."""
+
+    queue: EscalationQueue
+    url: str | None = None
+
+
+@dataclass(frozen=True)
+class StageCollaborators:
+    """Everything a stage talks to, handed over at construction and never replaced (C2)."""
+
+    memory: MemoryService
+    tasks: TaskBackendProtocol | None
+    journal: ReconciliationJournal
+    config: ReconciliationConfig
+    usage_gate: UsageGate | None
+    cost_store: CostStore | None
+    known_projects: Mapping[str, str]
+    recon_report: ReconReportEndpoint
+    escalation: EscalationEndpoint | None
+    degenerate_lock_busy_streaks: KeyedStreaks[str]
+
+
+@dataclass(frozen=True)
+class Stage1Inputs:
+    """MemoryConsolidator's per-run inputs; None means the run handed that input over absent.
+
+    The cycle fence is not here: it is ``RunContext.cycle_fence``, the same for every stage.
+    """
+
+    episode_limit: int | None = None
+    memory_limit: int | None = None
+    prior_s3_findings: Sequence[dict] | None = None
+    remediation_findings: Sequence[dict] | None = None
+    assembled_payload: AssembledPayload | None = None
+    filtered_task_tree: FilteredTaskTree | None = None
+    filtered_task_tree_fetched_at: datetime | None = None
+    task_count_verification: dict | None = None
+    graphiti_queue_health: dict | None = None
+    index_health: dict | None = None
+    status_correction_reconciliation: dict | None = None
+    overreach_flags: OverreachFlagPage | None = None
+
+    def __post_init__(self) -> None:
+        for name in ('prior_s3_findings', 'remediation_findings'):
+            findings = getattr(self, name)
+            if findings is not None:
+                object.__setattr__(self, name, tuple(findings))
+
+
+@dataclass(frozen=True)
+class Stage2Inputs:
+    """TaskKnowledgeSync's per-run inputs."""
+
+    filtered_task_tree: FilteredTaskTree | None = None
+    filtered_task_tree_fetched_at: datetime | None = None
+    remediation_mode: bool = False
+
+
+@dataclass(frozen=True)
+class Stage3Inputs:
+    """IntegrityCheck's per-run inputs."""
+
+    filtered_task_tree: FilteredTaskTree | None = None
+
+
+StageInputs = Stage1Inputs | Stage2Inputs | Stage3Inputs
+
+STAGE_INPUTS_TYPES: Mapping[StageId, type[StageInputs]] = MappingProxyType({
+    StageId.memory_consolidator: Stage1Inputs,
+    StageId.task_knowledge_sync: Stage2Inputs,
+    StageId.integrity_check: Stage3Inputs,
+})
+
+
+def require_stage_inputs(stage_id: StageId, inputs: object) -> None:
+    """Refuse *inputs* unless it is the inputs type *stage_id* takes."""
+    expected = STAGE_INPUTS_TYPES[stage_id]
+    if type(inputs) is not expected:
+        raise TypeError(
+            f'stage {stage_id.value} takes {expected.__name__}, '
+            f'got {type(inputs).__name__}'
+        )
+
+
+@dataclass(frozen=True)
+class PipelineInputs:
+    """One run's inputs for the three stages."""
+
+    stage1: Stage1Inputs
+    stage2: Stage2Inputs
+    stage3: Stage3Inputs
+
+    def __post_init__(self) -> None:
+        for stage_id, inputs in self._by_stage().items():
+            require_stage_inputs(stage_id, inputs)
+
+    def _by_stage(self) -> Mapping[StageId, StageInputs]:
+        return {
+            StageId.memory_consolidator: self.stage1,
+            StageId.task_knowledge_sync: self.stage2,
+            StageId.integrity_check: self.stage3,
+        }
+
+    def for_stage(self, stage_id: StageId) -> StageInputs:
+        return self._by_stage()[stage_id]

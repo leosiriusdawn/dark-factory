@@ -40,6 +40,7 @@ from _link_heal_harness import (
 )
 from orchestrator.agents.memory_recall import render_memory_results
 
+from fused_memory.escalators import folded_escalation
 from fused_memory.maintenance.link_heal import BasisSource, HealAction, LinkBasis
 from fused_memory.maintenance.link_heal_executor import (
     BACKLOG_ANCHOR,
@@ -64,7 +65,6 @@ from fused_memory.maintenance.link_heal_ledger import (
 )
 from fused_memory.maintenance.link_heal_store import LinkHealStore, ToolCaller
 from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
-from fused_memory.middleware import _folded_escalation
 from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 OTHER_PARENT = '33333333-3333-4333-8333-333333333333'
@@ -545,7 +545,7 @@ class TestTheBacklogEscape:
         )
 
     @pytest.mark.skipif(
-        not _folded_escalation.HAS_ESCALATION,
+        not folded_escalation.HAS_ESCALATION,
         reason='escalation package unavailable (minimal env)',
     )
     @pytest.mark.asyncio

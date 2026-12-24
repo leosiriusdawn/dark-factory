@@ -16,7 +16,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 import pytest
-from orchestrator.config import _discover_module_configs
+from orchestrator.config import discover_module_configs
 from orchestrator.verify_cmd import ToolKind, parse_config_command
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -70,7 +70,7 @@ def _pytest_roots(prefix: str, test_command: str) -> set[str]:
 def _verify_leg_roots() -> set[str]:
     return {
         root
-        for mc in _discover_module_configs(REPO_ROOT).values()
+        for mc in discover_module_configs(REPO_ROOT).values()
         if mc.test_command
         for root in _pytest_roots(mc.prefix, mc.test_command)
     }

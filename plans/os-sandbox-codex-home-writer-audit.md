@@ -4,7 +4,9 @@
 contract). **Consumer**:
 `orchestrator/src/orchestrator/agents/write_set.py::compute_write_set`
 (`backend=Backend.CODEX`), `write_set.py::ensure_codex_home` and
-`orchestrator/src/orchestrator/agents/codex_sandbox_env.py::codex_sandbox_env`. This file is the single home of the codex
+`orchestrator/src/orchestrator/agents/codex_sandbox_env.py::codex_sandbox_env`,
+`orchestrator/src/orchestrator/agents/invoke.py::_invoke_codex` and
+`codex_sandbox_env.py::codex_read_only_cell`. This file is the single home of the codex
 write-surface rationale; the code points here rather than restating it.
 
 The codex home is `$CODEX_HOME`, else `~/.codex`
@@ -98,6 +100,49 @@ This host was migrated under gate 10798.
   and granting one as the credential dir would make it writable;
 - otherwise (absent, or an API-key login, which never refreshes): no auth grant.
 
+## Read-only roles in a cell
+
+Task 15129. A role that cannot write (Edit/Write or `*` denied, or an allowlist
+naming neither) used to run codex's own `-s read-only` sandbox, which codex
+implements with bwrap. That sandbox cannot nest in a landlock cell. Measured
+2026-12-23 with codex-cli 0.177.4, in task 15129's landlock-sandboxed architect
+session (a real orchestrator landlock cell):
+
+- `bwrap --unshare-user --ro-bind / / true` and `codex sandbox -- git status`
+  both fail with "bwrap: setting up uid map: Permission denied", rc 1:
+  landlock denies every write under `/proc`, `/proc/self/uid_map` included.
+  Granting `/proc` would not help: bwrap must also mount(2) in its new
+  namespace, and Landlock refuses mount(2) and pivot_root(2) to every
+  filesystem-restricted domain (kernel `landlock.rst`, "Current limitations").
+- `codex sandbox --enable use_legacy_landlock -- git status` exits 101 with the
+  panic "filesystem-restricted execution requires bubblewrap to isolate
+  app-server sockets". codex has no read-only mode without a user namespace.
+- `shared/src/shared/sandbox/landlock_exec.py --writable <tmpdir> -- git status
+  --short`, run from the worktree, exits 0, and a `touch` in the worktree under
+  the same cell is denied. A cell whose write set leaves out the worktree is
+  therefore read-only on its own.
+
+The rule (`invoke.py::_invoke_codex`): the sandbox backend is resolved once per
+dispatch, and that one value picks the confinement and does the wrap.
+
+- When an OS sandbox wraps the child (landlock or bwrap), every role runs
+  `--dangerously-bypass-approvals-and-sandbox`. A role that cannot write is
+  wrapped with no module grants, and its extras go through
+  `codex_read_only_cell`, which drops the worktree root and every grant equal to
+  or inside the worktree's common git dir. Everything else stays: the
+  worktree's `.task` (codex's sqlite state, granted by the landlock builder
+  itself), the meta and task roots, the markup journal, the codex-home rows,
+  the caches, `/tmp` and `/dev`.
+- When nothing wraps the child (no sandbox requested, or the fail-open `none`),
+  a role that cannot write keeps `-s read-only`. A read-only role never runs the
+  bypass without a confining wrap.
+
+The in-repo proof is
+`orchestrator/tests/test_invoke_codex_sandbox.py::test_a_read_only_codex_cell_runs_git_status_and_denies_worktree_writes`:
+in a real landlock cell built from the production write set, `git status`
+exits 0, a worktree write is denied and a `.task` write succeeds. The live
+re-measure with a real model is operator gate 15150.
+
 ## Residuals
 
 - The `<home>/tmp/arg0-*` alias dirs are shared with concurrent codex processes
@@ -116,6 +161,13 @@ This host was migrated under gate 10798.
   already read it, since `/` is readable.
 - The sqlite state is per task, so orchestrator-sandboxed threads do not appear
   in an interactive `codex resume`.
+- `~/.codex/rules` still reaches every codex child. Under the bypass an allow
+  prefix rule grants nothing a command lacks already, since every command runs
+  under the cell's confinement alone. Gate 14742's `curl` escape is therefore
+  moot. Forbid and prompt rules in the operator's `~/.codex` can still constrain
+  a cell. They are not isolated, because a `CODEX_HOME` override drops the
+  ChatGPT login (§Read-only roles in a cell; same class as the `config.toml`
+  residual in `plans/live-shadow-eval-prd.md` decision 12).
 
 ## Re-measure
 

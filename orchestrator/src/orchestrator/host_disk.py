@@ -59,6 +59,11 @@ class HostDiskReading:
         )
 
 
+def volume_free_bytes(path: Path) -> int:
+    """Bytes free to a non-root writer on the volume holding *path*; ``OSError`` propagates."""
+    return shutil.disk_usage(path).free
+
+
 def read_host_disk(path: Path, floor_bytes: int) -> HostDiskReading:
     """Measure the volume holding *path*, at its nearest existing ancestor.
 
@@ -69,7 +74,7 @@ def read_host_disk(path: Path, floor_bytes: int) -> HostDiskReading:
     while not probe.exists() and probe != probe.parent:
         probe = probe.parent
     return HostDiskReading(
-        path=str(probe), free_bytes=shutil.disk_usage(probe).free, floor_bytes=floor_bytes
+        path=str(probe), free_bytes=volume_free_bytes(probe), floor_bytes=floor_bytes
     )
 
 

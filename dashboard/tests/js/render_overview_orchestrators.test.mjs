@@ -13,17 +13,22 @@ import assert from 'node:assert/strict';
 
 import {
   allowAsyncAct,
+  assertPageRefusesToMount,
   assertRefusesToLoad,
+  censusPips,
   click,
+  metaOf,
   openContainingWindow,
   openWindow,
   orchTaskRow,
   panelTitled,
   railButton,
   settle,
+  sparkLine,
   statTile,
   stubFetch,
   styledColor,
+  view,
 } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
@@ -125,20 +130,6 @@ function seededOverview(t, arm) {
   const harness = openWindow(t);
   seedOverview(harness.window, arm);
   return { window: harness.window, container: mountOverview(harness) };
-}
-
-function view(window, datum, format) {
-  return window.DF_DATUM.datumView(datum, { now: Date.now(), format });
-}
-
-// The `d` of a Sparkline's line: its last path, drawn over the area.
-function sparkLine(tile) {
-  const paths = tile.querySelectorAll('.spark svg path');
-  return paths.length === 0 ? null : paths[paths.length - 1].getAttribute('d');
-}
-
-function metaOf(panel) {
-  return panel.querySelector('.panel-head > .meta');
 }
 
 // ── OverviewTab ───────────────────────────────────────────────────────────
@@ -443,12 +434,6 @@ function orchGroup(container, project) {
   const heads = [...container.querySelectorAll('.proj-head')].filter(head => head.querySelector('.name')?.textContent === project);
   assert.equal(heads.length, 1, `expected exactly one orchestrator group for ${project}`);
   return heads[0].closest('.panel');
-}
-
-// The census pips: the last pip per view in the group's summary.
-function censusPips(window, group) {
-  const pips = [...group.querySelectorAll('.proj-head .summary > .pip')];
-  return pips.slice(pips.length - window.DF_TASK_SNAPSHOT.CENSUS_VIEWS.length);
 }
 
 function filterButtons(group) {
@@ -859,16 +844,7 @@ for (const { arm, seed, expected } of [
 }
 
 for (const global of ['DF_TASK_SNAPSHOT', 'DF_SPEND_READINGS']) {
-  test(`app.jsx refuses to load without window.${global}`, t => {
-    const harness = openContainingWindow(t);
-    delete harness.window[global];
-
-    assert.throws(
-      () => harness.mountPage(),
-      err => err instanceof harness.window.TypeError && err.stack.includes('app.jsx'),
-      `a page bootstrapped without window.${global} must fail loudly, in app.jsx, rather than load on a fallback`,
-    );
-  });
+  test(`app.jsx refuses to load without window.${global}`, t => assertPageRefusesToMount(t, global));
 }
 
 test('the loaded page defines none of the retired interim modules\' globals', t => {

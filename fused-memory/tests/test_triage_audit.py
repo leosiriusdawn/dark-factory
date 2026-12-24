@@ -34,6 +34,7 @@ from _triage_audit_fixtures import (
     SettableClock,
     SweptLink,
     TrialBuilder,
+    sha,
     shadow_store,
     shadow_verdict,
     tagged,
@@ -75,12 +76,17 @@ from fused_memory.maintenance.triage_readers import (
     Question,
     QuoteField,
     QuoteRef,
+    ReaderFault,
     ReaderId,
     ReaderOutcome,
     ReaderRoute,
     normalized,
 )
-from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint, SweepRating
+from fused_memory.maintenance.triage_sweep_evidence import (
+    AdjudicatorFingerprint,
+    BaselineLink,
+    SweepRating,
+)
 from fused_memory.services.triage_evidence import (
     ArmRequest,
     EpochState,
@@ -234,6 +240,36 @@ class TestMembership:
         assert membership.complete is True
         assert keys(membership.controls) == ['w-keep']
 
+    @pytest.mark.asyncio
+    async def test_a_treated_separation_is_a_changed_member_but_never_a_baseline_link(self, world):
+        store, epoch, trials, _, _ = world
+        await trials.trial('w-keep', minute=1, action=KEEP)
+        await trials.trial('w-keep-2', minute=1.5, action=KEEP)
+        await trials.trial('w-treated', minute=2, action=STANDALONE, treated=True)
+        await trials.trial('w-treated-prev', minute=3, action=PREVIEW, treated=True)
+        # A baseline standalone carries no verdict, so it is no treated separation.
+        await trials.trial('w-unlinked', minute=4, action=STANDALONE, linked=False)
+
+        membership = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(membership.changed) == ['w-treated', 'w-treated-prev']
+        assert {link.child_id for link in membership.baseline_links} == {'mem-w-keep', 'mem-w-keep-2'}
+        assert membership.withheld_links == tuple(
+            BaselineLink(PROJECT, f'mem-{key}', 'mem-parent-1', sha(tagged(CHILD_TEXT, key)), sha(PARENT_TEXT))
+            for key in ('w-treated', 'w-treated-prev')
+        )
+        assert (len(membership.controls), membership.controls_short, membership.complete) == (2, 0, True)
+        record = membership.as_record()
+        assert (record['withheld_links'], record['baseline_links']) == (2, 2)
+        asked = {(item.key.write_key, item.question): item.role for item in membership.items()}
+        assert {(q, role) for (key, q), role in asked.items() if key == 'w-treated-prev'} == {
+            (Question.MEMBERSHIP, MemberRole.CHANGED), (Question.HARM, MemberRole.CHANGED),
+            (Question.RENDERED, MemberRole.CHANGED),
+        }
+        assert {(q, role) for (key, q), role in asked.items() if key == 'w-treated'} == {
+            (Question.MEMBERSHIP, MemberRole.CHANGED), (Question.HARM, MemberRole.CHANGED),
+        }
+
 
 class TestDeterministicControls:
     @pytest.mark.asyncio
@@ -336,6 +372,25 @@ class TestDeterministicControls:
         settled = await collect_membership(store, epoch, sampler=SAMPLER)
 
         assert keys(settled.controls) == [tied], "the tied link, ranked below r-0, competes once it is KEEP"
+        assert settled.controls_deferred == 0
+
+    @pytest.mark.asyncio
+    async def test_a_treated_separation_takes_its_control_and_waits_for_it_like_any_change(self, world):
+        store, epoch, trials, _, _ = world
+        await trials.trial('r-a', minute=1, action=KEEP)
+        await trials.trial('c-1', minute=2, action=STANDALONE)
+        pending = await trials.trial('w-pending', minute=3, action=None)
+        await trials.trial('t-1', minute=4, action=STANDALONE, treated=True)
+
+        waiting = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(waiting.controls) == ['r-a']
+        assert (waiting.controls_deferred, waiting.controls_short, waiting.complete) == (1, 0, False)
+
+        await store.finish_work(pending.key, verdict=shadow_verdict(KEEP))
+        settled = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(settled.controls) == ['r-a', 'w-pending']
         assert settled.controls_deferred == 0
 
 
@@ -639,10 +694,10 @@ def _item_id(user: str) -> str:
     return match.group(1)
 
 
-def reader_route(reader: ReaderId) -> ReaderRoute:
+def reader_route(reader: ReaderId, *, plan_billed: bool = False) -> ReaderRoute:
     return ReaderRoute(
         reader=reader, base_url=None, api_key='synthetic-key',
-        call_timeout_seconds=30.0, throttle_floor_seconds=60.0,
+        call_timeout_seconds=30.0, throttle_floor_seconds=60.0, plan_billed=plan_billed,
     )
 
 
@@ -888,6 +943,36 @@ class TestBlindPreviewAudit:
         assert ops['w-d'].readings[ReaderId.OPUS][Question.RENDERED]['stale'] is False
         assert ops['w-d'].rendering['worst']['preview_ids'] == ['mem-w-f', 'mem-w-d']
 
+    @pytest.mark.asyncio
+    async def test_both_readers_are_asked_about_a_treated_separation_and_no_sweep_label_is_imputed(self, rig):
+        await rig.trials.trial('w-a', minute=1, action=KEEP)
+        await rig.trials.trial('w-t', minute=2, action=PREVIEW, treated=True)
+        rig.ledger.run([swept('w-a', verdict=Verdict.SAME)])
+        ids = await item_ids(rig)
+
+        report = await rig.run()
+
+        assert report.outcome is RunOutcome.COMPLETED, report
+        questions = (Question.MEMBERSHIP, Question.HARM, Question.RENDERED)
+        assert {q for (key, q) in ids if key == 'w-t'} == set(questions)
+        expected = sorted((question.value, item) for (_key, question), item in ids.items())
+        for reader in ('opus', 'astra'):
+            assert sorted(rig.asked(reader)) == expected, 'each question asked exactly once per reader'
+        treated = ops_of(report)['w-t']
+        assert (treated.role, treated.child_id, treated.parent_id, treated.sweep) == (
+            MemberRole.CHANGED, 'mem-w-t', 'mem-parent-1', None,
+        )
+        for reader in ReaderId:
+            for question in questions:
+                answer = treated.readings[reader][question]
+                assert answer is not None and answer['stale'] is False, (reader, question)
+        assert not {OpFlag.UNRESOLVED, OpFlag.CORRECTS} & treated.flags
+        assert treated.rendering['worst']['preview_ids'] == ['mem-w-t']
+        assert report.snapshot is not None and report.snapshot.membership is not None
+        assert {m.link.child_id for m in report.snapshot.sweep_matches} == {'mem-w-a'}
+        assert report.snapshot.membership['withheld_links'] == 1
+        assert report.snapshot.decisive is True
+
 
 def rig_world(rig: Rig):
     return rig.store, rig.epoch, rig.trials, rig.ledger, rig.audit
@@ -1067,6 +1152,52 @@ class TestRouteHealth:
         assert rig.audit.route_health(ReaderId.OPUS, at=at).state is RouteState.LATCHED
         await rig.run(at=at + timedelta(days=1))
         assert len(rig.opus.requests) == 5, 'a latched route is never called'
+
+
+class TestPlanCap:
+    """A plan-billed route's 429 is the plan's cap: deferred and retried, never a failure.
+
+    Leo's rule (``shared/src/shared/cli_invoke.py``): no reading is recorded,
+    the route backs off without counting toward the latch, the reader is shed
+    for the run and the item stays due for a later run.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_plan_cap_defers_the_item_and_backs_off_without_latching(self, rig):
+        await two_changed(rig)
+        rig.opus.queue('membership', 'opus_throttled.json')
+        routes = {
+            ReaderId.OPUS: reader_route(ReaderId.OPUS, plan_billed=True),
+            ReaderId.ASTRA: reader_route(ReaderId.ASTRA),
+        }
+        epoch_id = rig.epoch.epoch_id
+        start = rig.clock()
+
+        first = await rig.run(at=start, routes=routes)
+
+        [(question, item_id)] = rig.asked('opus')
+        capped = AuditKey(item_id, ReaderId.OPUS, Question(question))
+        assert first.outcome is RunOutcome.COMPLETED
+        assert first.counts['plan_capped'] == 1
+        assert first.counts['faults'] == 0
+        assert first.counts['skipped'] == 8, "the rest of Opus's work is shed for the run"
+        assert rig.audit.fault_counts(epoch_id) == {}, 'no faulted reading row'
+        assert capped not in {reading.key for reading in rig.audit.readings(epoch_id)}
+        assert capped in {due.key for due in rig.audit.due(epoch_id, at=rig.clock())}
+        health = rig.audit.route_health(ReaderId.OPUS, at=start)
+        assert health.state is RouteState.BACKING_OFF
+        assert health.backing_off_until == start + timedelta(seconds=120)
+        assert health.consecutive_failures == 0
+        assert health.last_fault is ReaderFault.PLAN_CAPPED
+        assert rig.audit.last_runs(limit=1)[0].counts['plan_capped'] == 1
+
+        second = await rig.run(at=start + timedelta(seconds=121), routes=routes)
+
+        assert rig.asked('opus')[1] == (question, item_id), 'the deferred item is asked again'
+        assert second.counts['plan_capped'] == 0
+        assert capped in {reading.key for reading in rig.audit.readings(epoch_id)}
+        assert capped not in {due.key for due in rig.audit.due(epoch_id, at=rig.clock())}
+        assert rig.audit.route_health(ReaderId.OPUS, at=rig.clock()).state is RouteState.OPEN
 
 
 class TestBounds:

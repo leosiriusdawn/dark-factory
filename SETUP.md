@@ -82,9 +82,8 @@ a `dark-factory-orchestrator.yaml` in a sibling repo that doesn't exist for
 you, so once `default.target` restarts them (next login/boot), they'll
 crash-loop until `StartLimitBurst` is exhausted. `orchestrator-dark-factory.service`
 itself is genuinely yours and is fine to run — but its `After=` line also
-lists `reify-jobserver.service pytest-jobserver.service`, two more units it
-doesn't actually need that will show up as (harmless) "not found" ordering
-warnings in the journal.
+lists `reify-jobserver.service`, one more unit it doesn't actually need that
+will show up as a (harmless) "not found" ordering warning in the journal.
 
 **After running `setup-host.sh`, disable the units that aren't yours:**
 

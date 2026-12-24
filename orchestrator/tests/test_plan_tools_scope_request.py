@@ -14,6 +14,7 @@ import pytest
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.scope_drift import ScopeRequest
 
 _PACKAGE = 'orchestrator/src/orchestrator'
@@ -37,7 +38,8 @@ def artifacts(tmp_path) -> TaskArtifacts:
 
 
 async def _report(artifacts: TaskArtifacts, path: str, reason: str) -> dict[str, Any]:
-    tool = await plan_tools.create_server(artifacts).get_tool('report_missing_plan_file')
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
+    tool = await server.get_tool('report_missing_plan_file')
     assert tool is not None
     result = await tool.run({'path': path, 'reason': reason})
     assert result.structured_content is not None

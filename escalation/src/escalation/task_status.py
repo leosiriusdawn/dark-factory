@@ -89,3 +89,37 @@ def within_budget(
         return task_status(task_id)
 
     return read
+
+
+class RecordedReads:
+    """One ``resolve_issue`` call's task-store reads, replayable without touching the store (task 8477).
+
+    :meth:`read` asks the wrapped lookup at most once per task id and records the
+    answer; :meth:`replay` returns a recorded answer and raises
+    :class:`TaskStatusUnavailable` for an id never read. A failed read is not
+    recorded. It exists because the identity gate's re-check under
+    ``escalation_id_lock`` must do no task-store I/O: :func:`blocking_task_status`
+    runs each read on the event loop, and that loop takes per-id flocks inline
+    (``server.promote_to_l2`` -> ``queue.add_members_to_l2``), so a read made while
+    holding an id's flock could deadlock the server. Make one per call; never
+    share one across calls.
+    """
+
+    def __init__(self, lookup: TaskStatusLookup) -> None:
+        self._lookup = lookup
+        self._answers: dict[str, str | None] = {}
+
+    def read(self, task_id: str) -> str | None:
+        """*task_id*'s status, from the lookup the first time and from the record after."""
+        if task_id not in self._answers:
+            self._answers[task_id] = self._lookup(task_id)
+        return self._answers[task_id]
+
+    def replay(self, task_id: str) -> str | None:
+        """The status :meth:`read` recorded for *task_id*; TaskStatusUnavailable if it never read it."""
+        try:
+            return self._answers[task_id]
+        except KeyError:
+            raise TaskStatusUnavailable(
+                f'task {task_id!r} was not read before the re-check, which reads no task store'
+            ) from None

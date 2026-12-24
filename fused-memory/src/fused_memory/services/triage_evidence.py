@@ -14,7 +14,10 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 
-from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
+from fused_memory.services.triage_observation import ObservedAction, ShadowVerdict, TrialMeasures
+
+#: The verdicts that file a note apart from its pair's parent.
+SEPARATIONS: frozenset[ObservedAction] = frozenset({ObservedAction.STANDALONE, ObservedAction.STANDALONE_WITH_PREVIEW})
 
 
 class Phase(StrEnum):
@@ -417,6 +420,8 @@ class TrialRecord:
     child_sha256: str | None
     #: The parent the durable write actually linked to, from its receipt.
     linked_parent_id: str | None = None
+    #: The earlier record the stored note's related-note reference names, from its receipt.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,6 +434,8 @@ class Receipt:
     at: datetime
     #: The parent the stored record links to, as its journaled intent says; ``None`` for a standalone.
     linked_parent_id: str | None = None
+    #: The earlier record the stored note's related-note reference names; ``None`` when it carries none.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

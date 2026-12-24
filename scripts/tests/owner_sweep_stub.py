@@ -16,7 +16,7 @@ from pathlib import Path
 
 from _task_db_scan import decode_metadata, tasks_db_path
 from exception_owner_sweep import ActOutcome, Ports, RegisterView, Tally, act, scan
-from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 NOW = datetime.datetime(2026, 10, 17, 6, 0, tzinfo=datetime.UTC)
 
