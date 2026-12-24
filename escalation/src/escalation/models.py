@@ -1264,7 +1264,7 @@ class Escalation:
     # Why a human gate filed milestone_gate rather than review_due (the
     # orchestrator/src/orchestrator/review_due.py::ReviewDueWithheld reason);
     # None on every other record.  Written only by orchestrator/src/orchestrator/
-    # deterministic_runner.py::build_gate_escalation; zero migration via the from_dict filter.
+    # deterministic_runner.py::build_gate_escalation_draft; zero migration via the from_dict filter.
     review_due_withheld: str | None = None
     # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
     # its member at construction.

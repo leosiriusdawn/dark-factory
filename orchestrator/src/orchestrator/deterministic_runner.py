@@ -23,12 +23,25 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from escalation.categories import EscalationCategory
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingFailed,
+    FilingPolicy,
+    OpenAtLevel,
+    ReservedId,
+    Suppressed,
+    TaskSubject,
+    written_id,
+)
 from escalation.models import Escalation, ReviewDueState
 from shared.before_done_paths import (
     BeforeDonePaths,
@@ -63,6 +76,7 @@ from orchestrator.deploy_state import (
     DeployPhase,
     DeployState,
     IllegalDeployTransition,
+    TransitionEscalationSink,
     VerifyBaseline,
     enforce_transition,
 )
@@ -601,49 +615,97 @@ def _is_scheduled_self_deploy_complete(task: dict | None) -> bool:
     return bool(metadata.get('before_done_scheduled_at'))
 
 
-def file_illegal_deploy_transition(
-    escalation_queue: EscalationQueue,
-    task_id: str,
-    old: DeployPhase,
-    new: DeployPhase,
-    *,
-    actor: str,
-) -> None:
-    """DS-2 sink: file a born-at-L2 escalation for an illegal deploy-phase edge *actor* attempted.
+#: The runner's dedup: skip a filing while one of its own records is pending, at any level.
+OWN_ROLE_OPEN = FilingPolicy(dedup=OpenAtLevel(any_level=True, agent_role=DETERMINISTIC_AGENT_ROLE))
 
-    Wired into ``enforce_transition``'s ``escalation_sink`` — files BEFORE
-    ``enforce_transition`` raises ``IllegalDeployTransition``, so an illegal
-    edge is never silently swallowed (D2).  Mirrors the other
-    escalation-filing helpers' construction (sentinel role keeps level=2 past
-    the server downgrade gate) but is unconditional — no dedup guard — since
-    an illegal transition is itself a bug signal that must never be
-    suppressed by an unrelated pending escalation.
-    """
-    esc = Escalation(
-        id=escalation_queue.make_id(task_id),
-        task_id=task_id,
+
+def deterministic_escalation_draft(
+    task_id: str, *, summary: str, detail: str, category: str,
+) -> EscalationDraft:
+    """A born-at-L2 record: the sentinel role keeps severity ``critical`` past the downgrade gate."""
+    return EscalationDraft(
+        subject=TaskSubject(task_id),
         agent_role=DETERMINISTIC_AGENT_ROLE,
         severity='critical',
-        category='illegal_deploy_transition',
-        summary=f'Illegal deploy-phase transition {old} -> {new}'[:200],
+        category=EscalationCategory(category),
+        summary=summary[:200],
+        detail=detail,
+    )
+
+
+def illegal_deploy_transition_draft(
+    task_id: str, old: DeployPhase, new: DeployPhase, *, actor: str,
+) -> EscalationDraft:
+    """The born-at-L2 record for an illegal deploy-phase edge *actor* attempted."""
+    return deterministic_escalation_draft(
+        task_id,
+        summary=f'Illegal deploy-phase transition {old} -> {new}',
         detail=(
             f'{actor} attempted an illegal deploy-phase '
             f'transition {old!r} -> {new!r} for task {task_id}. This '
             f'indicates a bug in {actor} or corrupted deploy_state metadata — '
             'investigate before resuming.'
         ),
-        level=2,
+        category=EscalationCategory.ILLEGAL_DEPLOY_TRANSITION,
     )
-    escalation_queue.submit(esc)
+
+
+async def file_illegal_deploy_transition(
+    filer: EscalationFiler,
+    task_id: str,
+    old: DeployPhase,
+    new: DeployPhase,
+    *,
+    actor: str,
+) -> None:
+    """DS-2: file a born-at-L2 escalation for an illegal deploy-phase edge *actor* attempted.
+
+    Never deduplicated: an illegal transition is itself a bug signal that an
+    unrelated pending escalation must not suppress.  Reached through
+    :func:`deploy_transition_sink`.
+    """
+    outcome = await filer.file(
+        illegal_deploy_transition_draft(task_id, old, new, actor=actor), FilingPolicy.none(),
+    )
     logger.error(
         '%s: filed L2 illegal_deploy_transition escalation '
         '%s for task %s (%s -> %s)',
-        actor, esc.id, task_id, old, new,
+        actor, written_id(outcome), task_id, old, new,
     )
 
 
-def file_deterministic_escalation(
-    escalation_queue: EscalationQueue,
+@asynccontextmanager
+async def deploy_transition_sink(
+    filer: EscalationFiler, *, actor: str,
+) -> AsyncIterator[TransitionEscalationSink]:
+    """A sync ``enforce_transition`` sink whose illegal edges are filed before the block is left.
+
+    ``enforce_transition`` raises ``IllegalDeployTransition`` right after the
+    sink returns, so the sink only records the edge; the filing is awaited on
+    the way out, so the record is on disk before the exception reaches any
+    caller.  A filing that fails is logged, never raised, so callers still
+    see ``IllegalDeployTransition``.
+    """
+    edges: list[tuple[str, DeployPhase, DeployPhase]] = []
+
+    def sink(task_id: str, old: DeployPhase, new: DeployPhase) -> None:
+        edges.append((task_id, old, new))
+
+    try:
+        yield sink
+    finally:
+        for task_id, old, new in edges:
+            try:
+                await file_illegal_deploy_transition(filer, task_id, old, new, actor=actor)
+            except FilingFailed as exc:
+                logger.error(
+                    '%s: could not file the illegal_deploy_transition escalation for task %s '
+                    '(%s -> %s): %s', actor, task_id, old, new, exc, exc_info=exc,
+                )
+
+
+async def file_deterministic_escalation(
+    filer: EscalationFiler,
     task_id: str,
     *,
     actor: str,
@@ -653,35 +715,25 @@ def file_deterministic_escalation(
 ) -> str | None:
     """File a born-at-L2 escalation unless one of ours is pending; its id, or None when skipped.
 
-    *actor* names the filer in the log lines.  Dedup rationale:
-    ``DeterministicRunner._file_infra_issue_and_block``.
+    *actor* names the filer in the log lines.  Dedup: :data:`OWN_ROLE_OPEN`.
     """
-    existing_pending = escalation_queue.get_by_task(
-        task_id, status='pending', agent_role=DETERMINISTIC_AGENT_ROLE,
+    outcome = await filer.file(
+        deterministic_escalation_draft(task_id, summary=summary, detail=detail, category=category),
+        OWN_ROLE_OPEN,
     )
-    if existing_pending:
+    if isinstance(outcome, Suppressed):
         logger.info(
-            '%s: task %s already has %d pending escalation(s) — '
+            '%s: task %s already has pending escalation %s — '
             'skipping re-file (%s dedup guard)',
-            actor, task_id, len(existing_pending), category,
+            actor, task_id, outcome.open_id, category,
         )
         return None
-    esc = Escalation(
-        id=escalation_queue.make_id(task_id),
-        task_id=task_id,
-        agent_role=DETERMINISTIC_AGENT_ROLE,
-        severity='critical',
-        category=category,
-        summary=summary[:200],
-        detail=detail,
-        level=2,
-    )
-    escalation_queue.submit(esc)
+    esc_id = written_id(outcome)
     logger.info(
         '%s: filed L2 %s escalation %s for task %s',
-        actor, category, esc.id, task_id,
+        actor, category, esc_id, task_id,
     )
-    return esc.id
+    return esc_id
 
 
 @dataclass(frozen=True)
@@ -746,7 +798,7 @@ def build_gate_escalation_fields(
 
     ``DeterministicRunner._file_milestone_gate_and_block`` and
     ``Harness._recover_stranded_deterministic_gate`` both reach it through
-    :func:`build_gate_escalation` with *human_gate* from
+    :func:`build_gate_escalation_draft` with *human_gate* from
     :func:`read_human_gate_facts`, so a recovered gate matches the runner's
     filing. ``HumanGateFacts`` files ``review_due``
     (plans/completion-driven-triggers-prd.md C4); anything else files
@@ -797,41 +849,41 @@ def build_gate_escalation_fields(
     )
 
 
-def build_gate_escalation(
+def build_gate_escalation_draft(
     task: dict | None,
     metadata: dict,
     human_gate: HumanGateFacts | ReviewDueWithheld | None,
     *,
     task_id: str,
-    escalation_id: str,
+    reserved_id: ReservedId,
     fired_at: str,
     filing_claimant_run_id: str | None = None,
-) -> Escalation:
-    """The born-at-L2 record both pure-gate producers file.
+) -> EscalationDraft:
+    """The born-at-L2 draft both pure-gate producers file, under *reserved_id*.
 
     Wraps :func:`build_gate_escalation_fields`, so the runner's filing and
     ``Harness._recover_stranded_deterministic_gate``'s re-file map the fields
-    onto the record in one place.
+    onto the draft in one place; ``review_due.launched_from`` names the
+    reserved id, which the filer writes the record under.
     """
     fields = build_gate_escalation_fields(
         task, metadata, human_gate,
-        task_id=task_id, escalation_id=escalation_id, fired_at=fired_at,
+        task_id=task_id, escalation_id=reserved_id.id, fired_at=fired_at,
     )
-    return Escalation(
-        id=escalation_id,
-        task_id=task_id,
+    return EscalationDraft(
+        subject=TaskSubject(task_id),
         agent_role=DETERMINISTIC_AGENT_ROLE,
         severity='critical',
-        category=fields.category,
-        summary=fields.summary,
+        category=EscalationCategory(fields.category),
+        summary=fields.summary or f'Deterministic gate for task {task_id}',
         detail=fields.detail,
-        options=list(fields.options),
-        level=2,
+        options=fields.options,
         filing_claimant_run_id=filing_claimant_run_id,
         review_due=fields.review_due,
         review_due_withheld=fields.review_due_withheld,
-        pin_declared_by=list(fields.pin.declared_by),
+        pin_declared_by=fields.pin.declared_by,
         pin_declared_reason=fields.pin.reason,
+        reserved_id=reserved_id,
     )
 
 
@@ -840,7 +892,7 @@ async def read_human_gate_facts(
 ) -> HumanGateFacts | ReviewDueWithheld | None:
     """A human gate's chain and facts, or why it withholds ``review_due``; ``None`` for any other gate.
 
-    Both producers call it before :func:`build_gate_escalation`, so
+    Both producers call it before :func:`build_gate_escalation_draft`, so
     they cannot read the chain, the project or the completion gate
     differently. Nothing is read for a gate that is not a human gate.
     """
@@ -974,6 +1026,7 @@ class DeterministicRunner:
     ):
         self.scheduler = scheduler
         self.escalation_queue = escalation_queue
+        self._filer = EscalationFiler(escalation_queue)
         self._unit_inspector = unit_inspector
         self._script_runner = script_runner
         self._own_unit_resolver = own_unit_resolver
@@ -1398,8 +1451,8 @@ class DeterministicRunner:
         Returns:
             WorkflowOutcome.BLOCKED
         """
-        file_deterministic_escalation(
-            self.escalation_queue, task_id,
+        await file_deterministic_escalation(
+            self._filer, task_id,
             actor=_RUNNER_ACTOR, summary=summary, detail=detail, category=category,
         )
 
@@ -1718,18 +1771,13 @@ class DeterministicRunner:
             )
         return WorkflowOutcome.BLOCKED
 
-    def _deploy_transition_escalation_sink(
-        self, task_id: str, old: DeployPhase, new: DeployPhase,
-    ) -> None:
-        """DS-2 sink for every ``_advance_deploy_phase``: see :func:`file_illegal_deploy_transition`."""
-        file_illegal_deploy_transition(self.escalation_queue, task_id, old, new, actor=_RUNNER_ACTOR)
-
     def _compute_deploy_phase_advance(
         self,
         task_id: str,
         metadata: dict,
         new_phase: DeployPhase,
         *,
+        escalation_sink: TransitionEscalationSink,
         verify_baseline: VerifyBaseline | dict | None = None,
         phase_timestamp: str | None = None,
     ) -> DeployState:
@@ -1737,8 +1785,8 @@ class DeterministicRunner:
 
         Pure computation, no I/O — reads the CURRENT phase from *metadata*
         (the in-memory dict threaded through ``run()``), enforces the
-        transition (files a loud escalation then raises on an illegal edge
-        via ``_deploy_transition_escalation_sink``), and returns the new
+        transition (an illegal edge goes to *escalation_sink*, a
+        :func:`deploy_transition_sink`, then raises), and returns the new
         ``DeployState`` with the OLD ``ran_at``/``verified_at``/
         ``escalated_at``/``verify_baseline`` evidence carried forward.
 
@@ -1766,10 +1814,7 @@ class DeterministicRunner:
         """
         old_state = DeployState.from_metadata(metadata)
         old_phase = old_state.phase if old_state is not None else None
-        enforce_transition(
-            old_phase, new_phase, task_id=task_id,
-            escalation_sink=self._deploy_transition_escalation_sink,
-        )
+        enforce_transition(old_phase, new_phase, task_id=task_id, escalation_sink=escalation_sink)
 
         if verify_baseline is not None and not isinstance(verify_baseline, VerifyBaseline):
             verify_baseline = VerifyBaseline(**verify_baseline)
@@ -1815,10 +1860,11 @@ class DeterministicRunner:
         state-construction logic this wraps, including what
         ``phase_timestamp`` does.
         """
-        new_state = self._compute_deploy_phase_advance(
-            task_id, metadata, new_phase,
-            verify_baseline=verify_baseline, phase_timestamp=phase_timestamp,
-        )
+        async with deploy_transition_sink(self._filer, actor=_RUNNER_ACTOR) as sink:
+            new_state = self._compute_deploy_phase_advance(
+                task_id, metadata, new_phase, escalation_sink=sink,
+                verify_baseline=verify_baseline, phase_timestamp=phase_timestamp,
+            )
         payload = {**new_state.to_metadata(), **(evidence or {})}
         await self.scheduler.update_task(task_id, payload, metadata_mode='merge')
         metadata['deploy_state'] = new_state.to_metadata()['deploy_state']
@@ -1939,10 +1985,11 @@ class DeterministicRunner:
         # verified deploy still converges to done — the escalation sink
         # already made the anomaly loud (file-before-raise).
         try:
-            verified_deploy_state = self._compute_deploy_phase_advance(
-                task_id, metadata, DeployPhase.VERIFIED,
-                phase_timestamp=verified_iso,
-            )
+            async with deploy_transition_sink(self._filer, actor=_RUNNER_ACTOR) as sink:
+                verified_deploy_state = self._compute_deploy_phase_advance(
+                    task_id, metadata, DeployPhase.VERIFIED, escalation_sink=sink,
+                    phase_timestamp=verified_iso,
+                )
             deploy_state_payload = verified_deploy_state.to_metadata()
         except IllegalDeployTransition as exc:
             logger.warning(
@@ -2070,7 +2117,7 @@ class DeterministicRunner:
     ) -> WorkflowOutcome:
         """File the gate's born-at-L2 escalation and block the task.
 
-        The record comes from :func:`build_gate_escalation`:
+        The record comes from :func:`build_gate_escalation_draft`:
         ``milestone_gate``, or ``review_due`` for a ``trigger_chain`` human gate.
 
         Encapsulates section 3's gate-filing logic for reuse by:
@@ -2132,27 +2179,24 @@ class DeterministicRunner:
         # File the born-at-L2 escalation FIRST (crash-safe ordering: a stamp
         # failure on the following update_task re-files the gate on next dispatch
         # rather than silently skipping it).
-        existing_pending = self.escalation_queue.get_by_task(
-            task_id, status='pending', agent_role=DETERMINISTIC_AGENT_ROLE,
+        # The shared builder, so strand recovery re-files the same gate.
+        human_gate = await read_human_gate_facts(self.scheduler, task, metadata)
+        draft = build_gate_escalation_draft(
+            task, metadata, human_gate,
+            task_id=task_id, reserved_id=await self._filer.reserve_id(TaskSubject(task_id)),
+            fired_at=now_iso,
         )
-        if existing_pending:
+        filing = await self._filer.file(draft, OWN_ROLE_OPEN)
+        if isinstance(filing, Suppressed):
             logger.info(
-                'DeterministicRunner: task %s already has %d pending escalation(s) — '
+                'DeterministicRunner: task %s already has pending escalation %s — '
                 'skipping re-file (gate_escalated_at stamp must have failed on prior dispatch)',
-                task_id, len(existing_pending),
+                task_id, filing.open_id,
             )
         else:
-            # The shared builder, so strand recovery re-files the same gate.
-            human_gate = await read_human_gate_facts(self.scheduler, task, metadata)
-            esc_id = self.escalation_queue.make_id(task_id)
-            esc = build_gate_escalation(
-                task, metadata, human_gate,
-                task_id=task_id, escalation_id=esc_id, fired_at=now_iso,
-            )
-            self.escalation_queue.submit(esc)
             logger.info(
                 'DeterministicRunner: filed L2 %s gate escalation %s for task %s',
-                esc.category, esc.id, task_id,
+                draft.category, written_id(filing), task_id,
             )
 
         # Stamp gate_escalated_at AFTER successful escalation submit.  ζ: on the
@@ -2284,8 +2328,8 @@ class DeterministicRunner:
         Returns:
             WorkflowOutcome.BLOCKED
         """
-        file_deterministic_escalation(
-            self.escalation_queue, task_id,
+        await file_deterministic_escalation(
+            self._filer, task_id,
             actor=_RUNNER_ACTOR, summary=summary, detail=detail, category=category,
         )
 
