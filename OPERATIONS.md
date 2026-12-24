@@ -6394,8 +6394,8 @@ cutting a reconciliation run short, unless one outlasts the bound.
   bound and where it came from, the elapsed time and the cut runs
   (`recon_busy_cycle ... run_id=...` lines). The submit runs under `timeout 60`
   (`DRAIN_ESCALATION_SUBMIT_TIMEOUT`). A submit that fails, hangs or finds no
-  uv is logged as `not filed` with its status, and the restart goes ahead
-  either way.
+  uv is logged as `not filed` with its status (a hung one as `exited 124 (cut
+  at the 60s bound)`), and the restart goes ahead either way.
 - **Acting on that escalation.** `journalctl --user -u fused-memory` around the
   timeout names the cut runs and what they were doing. The next fused-memory
   instance recovers a run left at `running`
@@ -6408,8 +6408,14 @@ cutting a reconciliation run short, unless one outlasts the bound.
   abandoned: exiting <rc> ...`, with the script's exit status unchanged
   (`scripts/restart-fused-memory.sh::on_exit`). A stderr that cannot be
   written (a dropped SSH session, a dead `| tee`) therefore does not skip the
-  restart. Only SIGKILL skips it. A run refused with 75 or failing with 70
-  exits before the signal and restarts nothing.
+  restart. Only SIGKILL skips it. A run refused with 75, or failing with 70
+  on a bound or lock read (`path sweep-lock`, `lease max-age`, `lease
+  acquire`, `drain max-wait`), exits before the signal and restarts nothing.
+  A 70 from `lease set-units` comes after the signal, so it still restarts.
+- **A signal that cannot be sent.** If `systemctl --user kill` fails
+  (fused-memory inactive, or the user bus unreachable), nothing is draining,
+  so the script logs `failed to signal fused-memory`, skips the wait and
+  files no drain-timeout escalation, and restarts at once.
 - **Unchanged.** The default path's recon gate (`RECON_GATE_TIMEOUT`, 2,100 s)
   and `--now` do not read the drain bound.
 

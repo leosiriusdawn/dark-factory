@@ -14,7 +14,10 @@ set -euo pipefail
 #                      #   shared drain bound (`fleet_coordination drain
 #                      #   max-wait`, or DRAIN_TIMEOUT) for the drained
 #                      #   marker, restart; a timed-out drain files one
-#                      #   urgent escalation first, and never waits on it
+#                      #   urgent escalation first, waits at most
+#                      #   DRAIN_ESCALATION_SUBMIT_TIMEOUT for it, and never
+#                      #   lets it block the restart; a SIGUSR1 that cannot
+#                      #   be sent skips the wait and restarts at once
 # HOW to restart:
 #   (no flag)          # `systemctl --user restart fused-memory`
 #   --rebind-socket    # adopt the committed fused-memory.socket template,
@@ -34,8 +37,10 @@ set -euo pipefail
 # restart --no-block fused-memory`, with the exit status unchanged; only
 # SIGKILL skips it. The restart is issued before the abandoned-drain log
 # line, so a stderr that cannot be written (a closed SSH tty, a dead
-# `| tee`) does not skip it. The 75 and 70 exits come before the signal and
-# restart nothing.
+# `| tee`) does not skip it. A 75, and a 70 from the bound and lock reads
+# (`path sweep-lock`, `lease max-age`, `lease acquire`, `drain max-wait`),
+# come before the signal and restart nothing; a 70 from `lease set-units`
+# comes after it and still restarts.
 #
 # Exit statuses: 0, 1 (health), 2 (usage), 70 (the fleet_coordination CLI
 # failed; nothing was written), 75 (refused); --rebind-socket otherwise exits
@@ -197,9 +202,9 @@ read_recon_busy() {
 }
 
 file_drain_timeout_escalation() {
-    # $1 = the bound, $2 = where it came from, $3 = elapsed seconds, $4 = the
-    # runs the restart cuts. Best-effort: always returns 0, so the restart
-    # that follows is never blocked or skipped.
+    # Best-effort: always returns 0, so the restart that follows is never
+    # blocked or skipped.
+    local bound=$1 bound_source=$2 elapsed=$3 busy_runs=$4
     local task_id="fused-memory-drain-timeout"
     local UV_RESOLVED queue_dir uv_rc=0 queue_rc=0 submit_rc=0
     if ! source "$SCRIPT_DIR/lib/resolve_uv.sh"; then
@@ -225,15 +230,56 @@ file_drain_timeout_escalation() {
         --severity urgent \
         --category infra_issue \
         --agent-role harness-fused-memory-restart \
-        --summary "fused-memory drain timed out after ${3}s (bound ${1}s); the restart cut the running reconciliation runs" \
-        --detail "restart-fused-memory.sh --drain sent SIGUSR1 but saw no '${DRAIN_MARKER}' journal line within the ${1}s bound (${2}). It restarted fused-memory after ${3}s anyway. Runs the restart cut, from /health recon_busy: ${4}" \
+        --summary "fused-memory drain timed out after ${elapsed}s (bound ${bound}s); restarting fused-memory now, which cuts any reconciliation run still running" \
+        --detail "restart-fused-memory.sh --drain sent SIGUSR1 but saw no '${DRAIN_MARKER}' journal line within the ${bound}s bound (${bound_source}). It is restarting fused-memory now, after ${elapsed}s. Runs the restart cuts, from /health recon_busy: ${busy_runs}" \
         || submit_rc=$?
     if [[ $submit_rc -eq 0 ]]; then
         echo "Filed the ${task_id} escalation."
-    else
-        echo "WARNING: ${task_id} escalation not filed: escalation submit exited ${submit_rc} (124: cut at the ${DRAIN_ESCALATION_SUBMIT_TIMEOUT}s bound)" >&2
+        return 0
     fi
+    local why=""
+    if [[ $submit_rc -eq 124 ]]; then
+        why=" (cut at the ${DRAIN_ESCALATION_SUBMIT_TIMEOUT}s bound)"
+    fi
+    echo "WARNING: ${task_id} escalation not filed: escalation submit exited ${submit_rc}${why}" >&2
     return 0
+}
+
+wait_for_drain() {
+    # Polls for the drained marker up to DRAIN_TIMEOUT; on a timeout, logs
+    # the runs the restart will cut and files the escalation.
+    local drain_start drain_deadline drained=0 journal elapsed busy_output busy_runs
+    drain_start=$SECONDS
+    drain_deadline=$((drain_start + DRAIN_TIMEOUT))
+    while [[ $SECONDS -lt $drain_deadline ]]; do
+        # Pure-bash substring match (no pipeline): `grep -q` exits the
+        # instant it finds a match, which can lose the SIGPIPE race against
+        # a still-writing journalctl on a burst larger than the pipe
+        # buffer (plausible during an active recon cycle — exactly when
+        # --drain is used). Since this pipeline is an `if` condition,
+        # `set -e` would not abort on that SIGPIPE — the condition would
+        # just silently evaluate false, missing a marker it actually saw
+        # and spinning to the full DRAIN_TIMEOUT (task 3838).
+        journal="$(journalctl --user -u "$SERVICE" --since "10 seconds ago" --no-pager -q || true)"
+        if [[ "$journal" == *"$DRAIN_MARKER"* ]]; then
+            echo "${DRAIN_MARKER}."
+            drained=1
+            break
+        fi
+        sleep "$DRAIN_POLL_INTERVAL"
+    done
+
+    if [[ $drained -eq 0 ]]; then
+        elapsed=$((SECONDS - drain_start))
+        busy_output="$(read_recon_busy)"
+        if [[ "$busy_output" == *$'\n'* ]]; then
+            busy_runs="${busy_output#*$'\n'}"
+        else
+            busy_runs="none listed (recon_busy verdict: ${busy_output})"
+        fi
+        echo "WARNING: Drain timed out after ${elapsed}s (bound ${DRAIN_TIMEOUT}s); restarting anyway, which cuts these runs: ${busy_runs}" >&2
+        file_drain_timeout_escalation "$DRAIN_TIMEOUT" "$drain_bound_source" "$elapsed" "$busy_runs"
+    fi
 }
 
 # 1. DEFAULT: defer while a full recon cycle is in flight.
@@ -284,40 +330,10 @@ if [[ "$gate" == "drain" ]]; then
     fi
     echo "Draining fused-memory recon (SIGUSR1 via systemctl kill); waiting up to ${DRAIN_TIMEOUT}s for the drained marker..."
     drain_signalled=1
-    systemctl --user kill --kill-who=main --signal=SIGUSR1 "$SERVICE" \
-        || echo "WARNING: failed to signal ${SERVICE}; proceeding to drain wait anyway." >&2
-
-    drain_start=$SECONDS
-    drain_deadline=$((drain_start + DRAIN_TIMEOUT))
-    drained=0
-    while [[ $SECONDS -lt $drain_deadline ]]; do
-        # Pure-bash substring match (no pipeline): `grep -q` exits the
-        # instant it finds a match, which can lose the SIGPIPE race against
-        # a still-writing journalctl on a burst larger than the pipe
-        # buffer (plausible during an active recon cycle — exactly when
-        # --drain is used). Since this pipeline is an `if` condition,
-        # `set -e` would not abort on that SIGPIPE — the condition would
-        # just silently evaluate false, missing a marker it actually saw
-        # and spinning to the full DRAIN_TIMEOUT (task 3838).
-        journal="$(journalctl --user -u "$SERVICE" --since "10 seconds ago" --no-pager -q || true)"
-        if [[ "$journal" == *"$DRAIN_MARKER"* ]]; then
-            echo "${DRAIN_MARKER}."
-            drained=1
-            break
-        fi
-        sleep "$DRAIN_POLL_INTERVAL"
-    done
-
-    if [[ $drained -eq 0 ]]; then
-        elapsed=$((SECONDS - drain_start))
-        busy_output="$(read_recon_busy)"
-        if [[ "$busy_output" == *$'\n'* ]]; then
-            busy_runs="${busy_output#*$'\n'}"
-        else
-            busy_runs="none listed (recon_busy verdict: ${busy_output})"
-        fi
-        echo "WARNING: Drain timed out after ${elapsed}s (bound ${DRAIN_TIMEOUT}s); restarting anyway, which cuts these runs: ${busy_runs}" >&2
-        file_drain_timeout_escalation "$DRAIN_TIMEOUT" "$drain_bound_source" "$elapsed" "$busy_runs"
+    if systemctl --user kill --kill-who=main --signal=SIGUSR1 "$SERVICE"; then
+        wait_for_drain
+    else
+        echo "WARNING: failed to signal ${SERVICE}; nothing is draining, so restarting now without the drain wait." >&2
     fi
 fi
 
