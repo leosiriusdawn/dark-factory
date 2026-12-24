@@ -12073,11 +12073,21 @@ class TestCrossUnitDeployCarriesBeforeDoneEnv:
         assert 'environment variable name' in pending[0].detail
 
 
+class _RaisingSubmitQueue(EscalationQueue):
+    """A real queue whose every submit raises, as a full disk would."""
+
+    def submit(self, escalation: Escalation) -> str:
+        raise OSError(f'no space left writing {escalation.id}')
+
+
 class TestFileIllegalDeployTransition:
-    """The DS-2 sink is a module-level function, so the scheduled-deploy settler
+    """The DS-2 filing is a module-level function, so the scheduled-deploy settler
     files the same born-at-L2 record as the runner does."""
 
-    def test_files_one_born_at_l2_record_naming_both_phases(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_files_one_born_at_l2_record_naming_both_phases(self, tmp_path):
+        from escalation.filing import EscalationFiler
+
         from orchestrator.deploy_state import DeployPhase
         from orchestrator.deterministic_runner import (
             DETERMINISTIC_AGENT_ROLE,
@@ -12085,8 +12095,9 @@ class TestFileIllegalDeployTransition:
         )
 
         queue = EscalationQueue(tmp_path)
-        file_illegal_deploy_transition(
-            queue, '7238', DeployPhase.SCHEDULED, DeployPhase.DONE, actor='ScheduledDeploySettler',
+        await file_illegal_deploy_transition(
+            EscalationFiler(queue), '7238', DeployPhase.SCHEDULED, DeployPhase.DONE,
+            actor='ScheduledDeploySettler',
         )
 
         [record] = queue.get_by_task('7238')
@@ -12099,42 +12110,114 @@ class TestFileIllegalDeployTransition:
         assert record.detail.startswith('ScheduledDeploySettler attempted')
         assert 'DeterministicRunner' not in record.detail
 
+    @pytest.mark.asyncio
+    async def test_a_second_illegal_edge_is_never_suppressed(self, tmp_path):
+        from escalation.filing import EscalationFiler
+
+        from orchestrator.deploy_state import DeployPhase
+        from orchestrator.deterministic_runner import file_illegal_deploy_transition
+
+        queue = EscalationQueue(tmp_path)
+        filer = EscalationFiler(queue)
+        for _ in range(2):
+            await file_illegal_deploy_transition(
+                filer, '7238', DeployPhase.SCHEDULED, DeployPhase.DONE, actor='ScheduledDeploySettler',
+            )
+
+        assert len(queue.get_by_task('7238', status='pending')) == 2
+
+
+class TestDeployTransitionSink:
+    """enforce_transition's sync sink collects; the context manager files before the raise leaves it."""
+
+    @pytest.mark.asyncio
+    async def test_the_illegal_edge_is_on_disk_when_the_caller_sees_the_raise(self, tmp_path):
+        from escalation.filing import EscalationFiler
+
+        from orchestrator.deploy_state import DeployPhase, IllegalDeployTransition, enforce_transition
+        from orchestrator.deterministic_runner import deploy_transition_sink
+
+        queue = EscalationQueue(tmp_path)
+        with pytest.raises(IllegalDeployTransition):
+            async with deploy_transition_sink(EscalationFiler(queue), actor='ScheduledDeploySettler') as sink:
+                enforce_transition(
+                    DeployPhase.SCHEDULED, DeployPhase.DONE, task_id='7238', escalation_sink=sink,
+                )
+
+        [record] = queue.get_by_task('7238')
+        assert record.category == 'illegal_deploy_transition'
+        assert record.detail.startswith('ScheduledDeploySettler attempted')
+
+    @pytest.mark.asyncio
+    async def test_a_legal_edge_files_nothing(self, tmp_path):
+        from escalation.filing import EscalationFiler
+
+        from orchestrator.deploy_state import DeployPhase, enforce_transition
+        from orchestrator.deterministic_runner import deploy_transition_sink
+
+        queue = EscalationQueue(tmp_path)
+        async with deploy_transition_sink(EscalationFiler(queue), actor='ScheduledDeploySettler') as sink:
+            enforce_transition(None, DeployPhase.SCHEDULED, task_id='7238', escalation_sink=sink)
+
+        assert queue.get_by_task('7238') == []
+
+    @pytest.mark.asyncio
+    async def test_a_failed_filing_still_surfaces_the_illegal_transition(self, tmp_path, caplog):
+        from escalation.filing import EscalationFiler
+
+        from orchestrator.deploy_state import DeployPhase, IllegalDeployTransition, enforce_transition
+        from orchestrator.deterministic_runner import deploy_transition_sink
+
+        filer = EscalationFiler(_RaisingSubmitQueue(tmp_path))
+        with caplog.at_level(logging.ERROR, logger='orchestrator.deterministic_runner'):
+            with pytest.raises(IllegalDeployTransition):
+                async with deploy_transition_sink(filer, actor='ScheduledDeploySettler') as sink:
+                    enforce_transition(
+                        DeployPhase.SCHEDULED, DeployPhase.DONE, task_id='7238', escalation_sink=sink,
+                    )
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert any('7238' in m and 'illegal_deploy_transition' in m for m in errors), errors
+
 
 class TestFileDeterministicEscalation:
     """The runner's born-at-L2 filing is a module-level function, so the
     scheduled-deploy settler files the same record the runner does."""
 
     @staticmethod
-    def _file(queue, **kwargs):
+    async def _file(queue, **kwargs):
+        from escalation.filing import EscalationFiler
+
         from orchestrator.deterministic_runner import file_deterministic_escalation
 
-        return file_deterministic_escalation(
-            queue, '7238', actor='ScheduledDeploySettler',
+        return await file_deterministic_escalation(
+            EscalationFiler(queue), '7238', actor='ScheduledDeploySettler',
             summary=kwargs.pop('summary', 'restart failed'),
             detail=kwargs.pop('detail', 'the transient read failed'), **kwargs,
         )
 
     @staticmethod
-    def _own_role_record(queue) -> str:
+    def _seed_record(queue, *, agent_role: str | None = None, level: int = 2) -> str:
         from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE
 
         esc = Escalation(
             id=queue.make_id('7238'),
             task_id='7238',
-            agent_role=DETERMINISTIC_AGENT_ROLE,
-            severity='critical',
+            agent_role=agent_role or DETERMINISTIC_AGENT_ROLE,
+            severity='critical' if level == 2 else 'blocking',
             category='infra_issue',
             summary='an earlier filing',
-            level=2,
+            level=level,
         )
         queue.submit(esc)
         return esc.id
 
-    def test_files_one_born_at_l2_record_and_returns_its_id(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_files_one_born_at_l2_record_and_returns_its_id(self, tmp_path):
         from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE
 
         queue = EscalationQueue(tmp_path)
-        esc_id = self._file(queue, summary='x' * 300, detail='the transient read failed')
+        esc_id = await self._file(queue, summary='x' * 300, detail='the transient read failed')
 
         [record] = queue.get_by_task('7238')
         assert esc_id == record.id
@@ -12145,33 +12228,48 @@ class TestFileDeterministicEscalation:
         assert record.summary == 'x' * 200
         assert record.detail == 'the transient read failed'
 
-    def test_a_pending_own_role_escalation_skips_the_filing(self, tmp_path):
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('level', [0, 1, 2])
+    async def test_a_pending_own_role_escalation_at_any_level_skips_the_filing(self, tmp_path, level):
         queue = EscalationQueue(tmp_path)
-        self._own_role_record(queue)
+        self._seed_record(queue, level=level)
 
-        assert self._file(queue) is None
+        assert await self._file(queue) is None
         assert len(queue.get_by_task('7238')) == 1
 
-    def test_a_resolved_own_role_escalation_does_not_skip_the_filing(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_another_roles_pending_escalation_does_not_skip_the_filing(self, tmp_path):
         queue = EscalationQueue(tmp_path)
-        queue.resolve(self._own_role_record(queue), 'fixed', resolution_class='actionable')
+        self._seed_record(queue, agent_role='implementer', level=1)
 
-        esc_id = self._file(queue)
+        esc_id = await self._file(queue)
+
+        assert esc_id is not None
+        assert len(queue.get_by_task('7238', status='pending')) == 2
+
+    @pytest.mark.asyncio
+    async def test_a_resolved_own_role_escalation_does_not_skip_the_filing(self, tmp_path):
+        queue = EscalationQueue(tmp_path)
+        queue.resolve(self._seed_record(queue), 'fixed', resolution_class='actionable')
+
+        esc_id = await self._file(queue)
 
         assert esc_id is not None
         assert len(queue.get_by_task('7238')) == 2
 
-    def test_the_category_is_honoured(self, tmp_path):
+    @pytest.mark.asyncio
+    async def test_the_category_is_honoured(self, tmp_path):
         queue = EscalationQueue(tmp_path)
-        self._file(queue, category='milestone_check_failed')
+        await self._file(queue, category='milestone_check_failed')
 
         [record] = queue.get_by_task('7238')
         assert record.category == 'milestone_check_failed'
 
-    def test_the_filing_is_logged_under_its_actor(self, tmp_path, caplog):
+    @pytest.mark.asyncio
+    async def test_the_filing_is_logged_under_its_actor(self, tmp_path, caplog):
         queue = EscalationQueue(tmp_path)
         with caplog.at_level(logging.INFO, logger='orchestrator.deterministic_runner'):
-            self._file(queue)
+            await self._file(queue)
 
         messages = [r.getMessage() for r in caplog.records]
         assert any(m.startswith('ScheduledDeploySettler: filed L2 infra_issue') for m in messages), messages
