@@ -18,6 +18,7 @@ Scaffolding stubs defined here are completed in step-2.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import os
 import shutil
@@ -28,6 +29,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _free_space_fakes import ScriptedFreeSpace
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import make_lane, merge_through_lane, running_lane, times_out
 from _orch_helpers import wire_scheduler_liveness_mock
@@ -2088,16 +2090,17 @@ class TestGate01TrainDiskGuard:
         main_sha_before = main_sha_before.strip()
 
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
-        lane = MergeLane(git_ops, queue)
+        lane = MergeLane(
+            git_ops,
+            queue,
+            # 1 GiB << 10 GiB threshold
+            verifier=dataclasses.replace(PRODUCTION_VERIFIER, free_bytes=ScriptedFreeSpace(1 * _GIB)),
+        )
 
         with (
             patch(
                 "orchestrator.merge_lane.worker.run_scoped_verification",
                 AsyncMock(return_value=_make_passing_verify_result()),
-            ),
-            patch(
-                "orchestrator.merge_lane.worker.shutil.disk_usage",
-                return_value=MagicMock(free=1 * _GIB),  # 1 GiB << 10 GiB threshold
             ),
             patch.object(
                 git_ops,

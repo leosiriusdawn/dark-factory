@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Generic, TypeVar, assert_type
 
 import pytest
+from _free_space_fakes import ScriptedFreeSpace
 from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeClock,
@@ -428,14 +429,21 @@ class _RecordingStub:
         return {}
 
 
+_NOT_RESOLVERS = frozenset({'verify_cache', 'free_bytes'})
+
+
 def _recording_production_verifier() -> tuple[ProductionVerifier, dict[str, _RecordingStub]]:
-    """A port whose every resolver hands back a recording stub; ``verify_cache`` is no resolver."""
+    """A port whose every resolver hands back a recording stub.
+
+    ``verify_cache`` and ``free_bytes`` are no resolvers: the cache is left unset
+    and the free-space probe is a scripted one of its own.
+    """
     stubs = {
         field.name: _RecordingStub()
-        for field in dataclasses.fields(ProductionVerifier) if field.name != 'verify_cache'
+        for field in dataclasses.fields(ProductionVerifier) if field.name not in _NOT_RESOLVERS
     }
     resolvers: dict[str, Any] = {name: (lambda stub=stub: stub) for name, stub in stubs.items()}
-    return ProductionVerifier(**resolvers), stubs
+    return ProductionVerifier(**resolvers, free_bytes=ScriptedFreeSpace(0)), stubs
 
 
 @pytest.mark.asyncio
@@ -452,6 +460,19 @@ async def test_the_cold_shadow_port_binds_the_verifier_that_owns_it() -> None:
         assert call.options.get('verifier') is port
         assert call.options.get('verifier') is not PRODUCTION_VERIFIER
         assert all(not stub.calls for name, stub in stubs.items() if name != 'cold_shadow_verify')
+
+
+@pytest.mark.asyncio
+async def test_the_disk_guard_port_reads_free_space_through_its_own_probe() -> None:
+    port, stubs = _recording_production_verifier()
+
+    await port.ensure_disk_space('git_ops', 'wt', 10, 't', keep_worktrees={'k'})
+
+    (call,) = stubs['disk_guard'].calls
+    assert call.args == ('git_ops', 'wt', 10, 't')
+    assert call.options == {'keep_worktrees': {'k'}, 'free_bytes': port.free_bytes}
+    assert port.free_bytes is not PRODUCTION_VERIFIER.free_bytes
+    assert all(not stub.calls for name, stub in stubs.items() if name != 'disk_guard')
 
 
 @pytest.mark.asyncio
