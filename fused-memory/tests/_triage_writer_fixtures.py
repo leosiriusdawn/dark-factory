@@ -140,14 +140,15 @@ class CheckTransport:
 
 @dataclass
 class HookedAuthority:
-    """The controller as the writer's ``OverrideAuthority``, with ``on_authorize`` / ``on_confirm`` run before each delegates.
+    """The controller as the writer's ``OverrideAuthority``, with an ``on_*`` hook run before each call delegates.
 
-    A test moves the writer's clock, or hangs, inside η's calls through them.
+    A test moves the writer's clock, hangs or raises inside η's calls through them.
     """
 
     controller: TriageController
     on_authorize: Hook | None = None
     on_confirm: Hook | None = None
+    on_report_overrun: Hook | None = None
 
     async def authorize_override(self, project_id: str, write_key: str) -> OverrideGrant | OverrideRefusal:
         if self.on_authorize is not None:
@@ -160,6 +161,8 @@ class HookedAuthority:
         return await self.controller.confirm(grant)
 
     async def report_overrun(self, grant: OverrideGrant) -> None:
+        if self.on_report_overrun is not None:
+            await self.on_report_overrun()
         await self.controller.report_overrun(grant)
 
 
@@ -301,6 +304,10 @@ class WriterRig:
     async def intents(self, write_op_id: str) -> tuple[Any, ...]:
         return (await self.journal.mem0_receipt(write_op_id)).intents
 
+    def build_writer(self, **overrides: Any) -> TriageWriter:
+        """A writer over this rig's authority, transport, Mem0 reads and clock, with *overrides* applied."""
+        return _writer(self.authority, self.service, self.transport, self.clock, self.config, **overrides)
+
     def standalone_write(self, write_op_id: str, content: str = CHILD_TEXT) -> Callable[..., Awaitable[Any]]:
         """The standalone write ``finalize_triage`` performs, as the handler binds it."""
         return functools.partial(
@@ -316,6 +323,21 @@ def live_request(write_op_id: str, content: str = CHILD_TEXT) -> LiveRequest:
         content=content, decision=attach_decision(PARENT_ID), caller_controls=frozenset(), dual_write=False,
         previews_readable=True,
     )
+
+
+def _writer(
+    authority: HookedAuthority, service: Any, transport: CheckTransport, clock: SteppedClock, config: Any,
+    **overrides: Any,
+) -> TriageWriter:
+    arguments: dict[str, Any] = {
+        'model_call': transport,
+        'parent_reader': mem0_parent_reader(service),
+        'duplicate_probe': mem0_duplicate_probe(service),
+        'backoff_floor_seconds': config.triage_rollout.throttle_floor_seconds,
+        'clock': clock,
+        **overrides,
+    }
+    return TriageWriter(authority, **arguments)
 
 
 async def _arm(tmp_path: Path, config: Any, service: Any, phase: Phase) -> EpochState:
@@ -378,10 +400,7 @@ async def writer_rig(
     try:
         await controller.run_tick()
         authority = HookedAuthority(controller)
-        writer = TriageWriter(
-            authority, model_call=transport, parent_reader=mem0_parent_reader(service),
-            duplicate_probe=mem0_duplicate_probe(service), clock=clock,
-        )
+        writer = _writer(authority, service, transport, clock, config)
         server = create_mcp_server(
             service, write_journal=journal,
             add_memory_replay=AddMemoryReplay(journal, window=REPLAY_WINDOW, deadline_seconds=math.inf),

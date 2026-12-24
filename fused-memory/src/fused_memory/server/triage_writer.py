@@ -33,11 +33,12 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Protocol
 
+from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.llm.openai_responses import ResponsesCall
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.maintenance.triage_readers import normalized
 from fused_memory.memory_metadata import RelatedNoteReference, child_parent_id
-from fused_memory.models.memory import AddMemoryResponse
+from fused_memory.models.memory import AddMemoryResponse, Mem0WriteState
 from fused_memory.server.triage_candidate import (
     CANDIDATE_POLICY,
     CallerControl,
@@ -77,8 +78,6 @@ __all__ = [
 LIVE_BUDGET_SECONDS: Final = CANDIDATE_POLICY.budget_seconds
 #: Past the deadline by more than this, the overrun latches a stop (PRD §6).
 CANCELLATION_ALLOWANCE_SECONDS: Final = 0.1
-#: The shortest back-off after a throttled, exhausted or refused candidate call (PRD §6).
-BACKOFF_FLOOR_SECONDS: Final = 60.0
 #: The longest the intent gate may hold the journal's write unit.
 GATE_SECONDS: Final = 1.0
 #: The search hits the duplicate probe compares.
@@ -103,7 +102,8 @@ class OverrideAuthority(Protocol):
 
     async def confirm(self, grant: OverrideGrant) -> OverrideGrant | OverrideRefusal: ...
 
-    async def report_overrun(self, grant: OverrideGrant) -> None: ...
+    async def report_overrun(self, grant: OverrideGrant) -> None:
+        """Latch the inline-overrun stop; the writer contains a failure here, so the write still files."""
 
 
 class LiveKeep(StrEnum):
@@ -172,7 +172,10 @@ class Override:
 class WriterStatus:
     """Counters since construction."""
 
+    #: Standalones whose Mem0 leg landed or is durably queued for retry.
     applied: int
+    #: Standalones whose intent committed but whose Mem0 leg neither landed nor was queued.
+    not_landed: int
     overruns: int
     kept: Mapping[LiveKeep, int]
     refusals: Mapping[OverrideRefusal, int]
@@ -209,8 +212,8 @@ class _IntentGate:
         self._deadline = deadline
         self._clock = clock
         self.asked = False
-        self.refused: LiveKeep | None = None
-        self.refusal: OverrideRefusal | None = None
+        self.keep_reason: LiveKeep | None = None
+        self.confirm_refusal: OverrideRefusal | None = None
         #: How far past the deadline a refusal overran the cancellation allowance; None when it did not.
         self.overrun_seconds: float | None = None
 
@@ -229,12 +232,12 @@ class _IntentGate:
         if self._late():  # lateness first, so a refusal never masks an overrun
             return False
         if confirmed is None and bound < GATE_SECONDS:  # cut off by the deadline itself
-            self.refused = LiveKeep.LATE
+            self.keep_reason = LiveKeep.LATE
             return False
         if confirmed is None:
             confirmed = OverrideRefusal.STORE_UNAVAILABLE
         if isinstance(confirmed, OverrideRefusal):
-            self.refused, self.refusal = LiveKeep.NOT_CONFIRMED, confirmed
+            self.keep_reason, self.confirm_refusal = LiveKeep.NOT_CONFIRMED, confirmed
             return False
         return True
 
@@ -244,7 +247,7 @@ class _IntentGate:
         lateness = _lateness(now, self._deadline)
         if lateness is _Lateness.ON_TIME:
             return False
-        self.refused = LiveKeep.LATE
+        self.keep_reason = LiveKeep.LATE
         if lateness is _Lateness.OVERRUN:
             self.overrun_seconds = now - self._deadline
         return True
@@ -260,6 +263,7 @@ class TriageWriter:
         model_call: ResponsesCall,
         parent_reader: ParentReader,
         duplicate_probe: DuplicateProbe,
+        backoff_floor_seconds: float,
         budget_seconds: float = LIVE_BUDGET_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
@@ -270,9 +274,11 @@ class TriageWriter:
         self._parent_reader = parent_reader
         self._duplicate_probe = duplicate_probe
         self._budget = budget_seconds
+        self._backoff_floor = backoff_floor_seconds
         self._clock = clock
         self._backoff_until = float('-inf')
         self._applied = 0
+        self._not_landed = 0
         self._overruns = 0
         self._kept: collections.Counter[LiveKeep] = collections.Counter()
         self._refusals: collections.Counter[OverrideRefusal] = collections.Counter()
@@ -281,6 +287,7 @@ class TriageWriter:
     def status(self) -> WriterStatus:
         return WriterStatus(
             applied=self._applied,
+            not_landed=self._not_landed,
             overruns=self._overruns,
             kept=MappingProxyType(dict(self._kept)),
             refusals=MappingProxyType(dict(self._refusals)),
@@ -365,7 +372,7 @@ class TriageWriter:
         """Hold candidate calls for the floor or the longer Retry-After after a call that clears only with time."""
         stopping = [call for call in decision.calls if call.fault in STOPPING_FAULTS]
         if stopping:
-            wait = max([BACKOFF_FLOOR_SECONDS, *(call.retry_after_seconds or 0.0 for call in stopping)])
+            wait = max([self._backoff_floor, *(call.retry_after_seconds or 0.0 for call in stopping)])
             self._backoff_until = max(self._backoff_until, self._clock() + wait)
 
     async def _past_deadline(self, grant: OverrideGrant, deadline: float) -> LiveKeep | None:
@@ -379,9 +386,13 @@ class TriageWriter:
         return LiveKeep.LATE
 
     async def _latch_overrun(self, grant: OverrideGrant, seconds_past: float) -> None:
+        """Count the overrun and report it; a failed report is logged, never raised into the write."""
         self._overruns += 1
         logger.warning('triage writer: inline overrun of %.3f s; latching a stop', seconds_past)
-        await self._authority.report_overrun(grant)
+        try:
+            await self._authority.report_overrun(grant)
+        except Exception as exc:
+            logger.warning('triage writer: overrun stop not reported (%s)', type(exc).__name__)
 
     # -- finalize ------------------------------------------------------------
 
@@ -409,9 +420,9 @@ class TriageWriter:
         except Mem0IntentNotCommitted:
             if gate.overrun_seconds is not None:  # the journal unit has closed: the stop may write now
                 await self._latch_overrun(override.grant, gate.overrun_seconds)
-            if gate.refusal is not None:
-                self._refusals[gate.refusal] += 1
-            self._keep(gate.refused or LiveKeep.INTENT_NOT_DURABLE, request)
+            if gate.confirm_refusal is not None:
+                self._refusals[gate.confirm_refusal] += 1
+            self._keep(gate.keep_reason or LiveKeep.INTENT_NOT_DURABLE, request)
             return None
         except Exception as exc:
             if gate.asked:
@@ -419,7 +430,10 @@ class TriageWriter:
             logger.warning('triage writer: standalone write failed before its intent (%s)', type(exc).__name__)
             self._keep(LiveKeep.FAULT, request)
             return None
-        self._applied += 1
+        if response.mem0_write_state is Mem0WriteState.NOT_LANDED:
+            self._not_landed += 1
+        else:
+            self._applied += 1
         return response
 
     async def _recheck(self, override: Override) -> LiveKeep | None:
@@ -480,11 +494,18 @@ def mem0_duplicate_probe(memory_service: Any) -> DuplicateProbe:
     return probe
 
 
-def build_triage_writer(controller: TriageController, memory_service: Any) -> TriageWriter:
-    """The production writer over *controller*: the candidate on the judge route's client, Mem0 reads for the rest."""
+def build_triage_writer(
+    controller: TriageController, memory_service: Any, rollout: TriageRolloutConfig,
+) -> TriageWriter:
+    """The production writer over *controller*: the candidate on the judge route's client, Mem0 reads for the rest.
+
+    Its back-off floor is *rollout*'s, the one the background worker's
+    ``server/triage_worker.py::CandidateBackoff`` also reads.
+    """
     return TriageWriter(
         controller,
         model_call=candidate_model_call(candidate_client_kwargs(memory_service)),
         parent_reader=mem0_parent_reader(memory_service),
         duplicate_probe=mem0_duplicate_probe(memory_service),
+        backoff_floor_seconds=rollout.throttle_floor_seconds,
     )

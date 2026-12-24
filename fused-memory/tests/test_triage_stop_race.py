@@ -31,9 +31,9 @@ from _triage_writer_fixtures import (
 
 from fused_memory.maintenance.triage_cohort import Arm
 from fused_memory.server.triage_candidate import Check
-from fused_memory.server.triage_controller import OverrideRefusal, mem0_parent_reader
+from fused_memory.server.triage_controller import OverrideRefusal
 from fused_memory.server.triage_evaluation import arm_of
-from fused_memory.server.triage_writer import LiveKeep, TriageWriter
+from fused_memory.server.triage_writer import LIVE_BUDGET_SECONDS, LiveKeep
 from fused_memory.services.triage_controls import ControlFault
 from fused_memory.services.triage_evidence import Phase
 from fused_memory.services.write_journal import Mem0IntentStatus
@@ -81,10 +81,7 @@ async def test_a_cancel_before_the_intent_leaves_nothing_of_the_override(
             await asyncio.Event().wait()
             raise AssertionError('a hung probe never answers')
 
-        writer = TriageWriter(
-            rig.controller, model_call=rig.transport, parent_reader=mem0_parent_reader(rig.service),
-            duplicate_probe=hanging_probe, clock=rig.clock,
-        )
+        writer = rig.build_writer(duplicate_probe=hanging_probe)
         op = str(uuid.uuid4())
         override = await writer.propose(live_request(op))
         assert override is not None
@@ -132,6 +129,8 @@ async def test_a_cancel_after_the_intent_finishes_through_recovery_once(
 
 
 _OVERRUN_DEFECT = 'review:14602:0f6e8a7e666e'
+#: An authorize that outlived the deadline: unbounded, or unlatched on the control-arm and back-off exits.
+_LATE_AUTHORIZE_DEFECT = 'review:14602:df8f64a90fa3'
 
 
 async def _stops_on_overrun(rig) -> None:
@@ -189,21 +188,17 @@ def _control_arm_key(epoch) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.defect(_OVERRUN_DEFECT)
-@pytest.mark.parametrize('exit_after_authorize', ['treated', 'control_arm', 'backing_off'])
+@pytest.mark.parametrize('exit_after_authorize', [
+    'treated',
+    pytest.param('control_arm', marks=pytest.mark.defect(_LATE_AUTHORIZE_DEFECT)),
+    pytest.param('backing_off', marks=pytest.mark.defect(_LATE_AUTHORIZE_DEFECT)),
+])
 async def test_an_authorize_past_the_allowance_latches_a_stop(
     tmp_path, mock_config, build_memory_service, exit_after_authorize,
 ):
     phase = Phase.CANARY if exit_after_authorize == 'control_arm' else Phase.FULL
     transport = CheckTransport(bodies={**EXTENSION, Check.SHARED_CLAIM: throttled(5)})
     async with writer_rig(tmp_path, mock_config, build_memory_service, phase=phase, transport=transport) as rig:
-        async def hung_reader(project_id: str, memory_id: str):
-            await hang_forever()
-
-        rig.writer = TriageWriter(
-            rig.authority, model_call=rig.transport,
-            parent_reader=hung_reader if exit_after_authorize == 'treated' else mem0_parent_reader(rig.service),
-            duplicate_probe=lambda *_: asyncio.sleep(0, False), clock=rig.clock,
-        )
         request = live_request(str(uuid.uuid4()))
         if exit_after_authorize == 'control_arm':
             request = dataclasses.replace(request, write_key=_control_arm_key(rig.epoch))
@@ -222,17 +217,34 @@ async def test_an_authorize_past_the_allowance_latches_a_stop(
 
 
 @pytest.mark.asyncio
-@pytest.mark.timing(reason='the propose deadline cutting a hung authorize is the behaviour under test')
+@pytest.mark.defect(_LATE_AUTHORIZE_DEFECT)
 async def test_an_authorize_that_outlives_the_deadline_is_cut_off(tmp_path, mock_config, build_memory_service):
     async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
         rig.authority.on_authorize = hang_forever
-        rig.writer = TriageWriter(
-            rig.authority, model_call=rig.transport, parent_reader=mem0_parent_reader(rig.service),
-            duplicate_probe=lambda *_: asyncio.sleep(0, False), budget_seconds=0.05,
-        )
+        rig.writer = rig.build_writer(budget_seconds=1e-6)
 
-        async with asyncio.timeout(5):
-            assert await rig.writer.propose(live_request(str(uuid.uuid4()))) is None
+        assert await rig.writer.propose(live_request(str(uuid.uuid4()))) is None
 
         assert rig.writer.status().kept.get(LiveKeep.LATE) == 1
         assert rig.transport.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect(_OVERRUN_DEFECT)
+async def test_a_target_read_past_the_allowance_latches_a_stop(tmp_path, mock_config, build_memory_service):
+    async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+        async def authorize_at_the_deadline() -> None:
+            rig.clock.advance(LIVE_BUDGET_SECONDS)  # on time to the tick: the target read gets a zero bound
+
+        async def overrunning_reader(project_id: str, memory_id: str):
+            rig.clock.advance(20.0)
+            await hang_forever()
+
+        rig.authority.on_authorize = authorize_at_the_deadline
+        rig.writer = rig.build_writer(parent_reader=overrunning_reader)
+
+        assert await rig.writer.propose(live_request(str(uuid.uuid4()))) is None
+
+        assert rig.writer.status().kept.get(LiveKeep.LATE) == 1
+        assert rig.transport.calls == []
+        await _stops_on_overrun(rig)

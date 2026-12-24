@@ -10,12 +10,14 @@ amendment and names its reason.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sqlite3
 import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _injected_backends import injected_backends
 from _triage_observer_fixtures import throttled
 from _triage_writer_fixtures import (
     CHILD_TEXT,
@@ -31,7 +33,7 @@ from _triage_writer_fixtures import (
 )
 
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.server.triage_candidate import Check
+from fused_memory.server.triage_candidate import Check, KeepReason
 from fused_memory.server.triage_writer import LiveKeep
 from fused_memory.services.triage_evidence import Phase
 from fused_memory.services.write_journal import Mem0IntentStatus
@@ -119,9 +121,26 @@ class TestOneAuthorizedOverride:
             retried = await rig.service.retry_due_mem0_intents(now=datetime.now(UTC) + timedelta(days=1))
 
             assert retried.landed == 1
+            assert rig.writer.status().applied == 1
             [point] = rig.mem0.written().values()
             assert 'parent_id' not in point
             assert point['related_note']['earlier_id'] == PARENT_ID
+
+
+    @pytest.mark.asyncio
+    async def test_a_standalone_whose_mem0_leg_did_not_land_is_not_counted_applied(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            async def rejected() -> None:
+                raise ValueError('rejected by the provider')
+
+            rig.mem0.on_add = rejected
+            ack = await rig.add()
+
+            assert not ack.get('memory_ids') and 'mem0' not in ack.get('stores_pending_retry', []), ack
+            status = rig.writer.status()
+            assert (status.applied, status.not_landed) == (0, 1)
 
 
 class TestArmsAndDisabledBehaviour:
@@ -161,9 +180,82 @@ class TestTheBaselineIsKept:
         async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
             ack = await rig.add(metadata={'allow_near_duplicate': True})
 
-            assert 'error' not in ack, ack
+            assert 'error' not in ack and 'canonical_id' not in ack, ack  # the caller's control stores it
+            assert ack['memory_ids'] == list(rig.mem0.written())
             assert rig.transport.calls == []
+            assert dict(rig.writer.status().candidate_keeps) == {KeepReason.CALLER_CONTROL: 1}
+            assert _kept(rig, LiveKeep.CANDIDATE_KEPT) == 1
             assert rig.writer.status().applied == 0
+
+    @pytest.mark.asyncio
+    async def test_a_dual_write_is_never_judged(self, tmp_path, mock_config, build_memory_service):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            authorized = []
+
+            async def count_authorize() -> None:
+                authorized.append(True)
+
+            rig.authority.on_authorize = count_authorize
+            ack = await rig.add(dual_write=True)
+
+            assert 'error' not in ack, ack
+            assert rig.transport.calls == [] and authorized == []
+            assert _kept(rig, LiveKeep.DUAL_WRITE) == 1
+            assert rig.writer.status().applied == 0
+
+    @pytest.mark.asyncio
+    async def test_an_unbound_write_is_never_judged(self, tmp_path, mock_config, build_memory_service):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            unbound = dataclasses.replace(live_request(str(uuid.uuid4())), write_op_id=None)
+
+            assert await rig.writer.propose(unbound) is None
+
+            assert rig.transport.calls == []
+            assert _kept(rig, LiveKeep.UNBOUND) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_gated_write_with_a_graphiti_leg_is_refused_before_any_trace(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            op = str(uuid.uuid4())
+            gated = []
+
+            async def gate() -> bool:
+                gated.append(True)
+                return True
+
+            with pytest.raises(ValueError, match='Mem0-only'):
+                await rig.standalone_write(op)(dual_write=True, related_note=None, intent_authority=gate)
+
+            assert gated == []
+            assert await rig.journal.get_write_op(op) is None
+            assert await rig.intents(op) == ()
+            assert rig.mem0.written() == {}
+            graphiti_client = injected_backends(rig.service).graphiti.client
+            assert graphiti_client.mock_calls == [], graphiti_client.mock_calls
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect(_OVERRUN_DEFECT)
+    async def test_an_overrun_whose_stop_cannot_be_reported_still_files_the_amendment(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            async def overrun() -> None:
+                rig.clock.advance(20.0)
+
+            async def unreachable_store() -> None:
+                raise ValueError('unknown phase')
+
+            rig.authority.on_confirm = overrun
+            rig.authority.on_report_overrun = unreachable_store
+            ack = await rig.add()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            [point] = rig.mem0.written().values()
+            assert point['parent_id'] == PARENT_ID
+            assert _kept(rig, LiveKeep.LATE) == 1
+            assert rig.writer.status().overruns == 1
 
     @pytest.mark.asyncio
     async def test_a_target_edited_mid_decision_keeps_the_amendment(
