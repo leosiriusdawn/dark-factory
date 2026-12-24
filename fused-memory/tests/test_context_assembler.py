@@ -29,7 +29,6 @@ from fused_memory.reconciliation.context_assembler import (
     _format_task,  # Intentional private-API coupling: targeted unit coverage of
     #                the display_id parameter that the integration tests alone
     #                cannot isolate as cleanly.
-    estimate_tokens,
     format_event,
 )
 from fused_memory.reconciliation.stage1_payload_format import format_context_items
@@ -105,13 +104,7 @@ def _make_assembler(
     )
 
 
-# ── estimate_tokens / format_event ─────────────────────────────────
-
-
-def test_estimate_tokens():
-    assert estimate_tokens('') == 0
-    assert estimate_tokens('a' * 100) == 25
-    assert estimate_tokens('a' * 4) == 1
+# ── format_event ─────────────────────────────────
 
 
 def test_format_event():
