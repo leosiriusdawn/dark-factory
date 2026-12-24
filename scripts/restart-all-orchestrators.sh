@@ -250,16 +250,18 @@ DRAIN_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_VERIFY_MAX_WAIT_SECS:-11400}"
 #   LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS
 #     - (n - 1) x DRAIN_SWEEP_LATER_UNIT_SECS, clamped at 0;
 # 14400 - 1080 - 7 x 420 = 10380 at 8 units. A set knob above the derived
-# value draws a WARNING and still governs; an overrun lease only reads OVERRUN
-# under the sweep lock.
+# value draws a WARNING and still governs.
 # Residual: a later unit that never acknowledges while merge-busy (pre-5371
 # code, a refused request, or an unwritable request) waits out its busy grace
 # instead of two polls, up to ~660s more each.
 DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS=1080
 DRAIN_SWEEP_LATER_UNIT_SECS=420
 DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS:-}"
-# Every knob above that a --drain sweep reads arithmetically or passes on as a
-# count of seconds; drain_knobs_valid refuses the sweep if any is malformed.
+# Every ORCH_* seconds knob that only the --drain gate reads, by a [[ -ge ]]
+# comparison or as drain_check.py --fresh-window; drain_knobs_valid refuses a
+# --drain sweep if any is malformed. RESTART_VERIFY_TIMEOUT and
+# RESTART_VERIFY_GRACE_SECS are left out because a plain sweep reads them too,
+# and validation runs only under --drain.
 readonly DRAIN_WHOLE_SECONDS_KNOBS=(
     ORCH_RESTART_FORCE_FIRE_AFTER_SECS
     ORCH_DRAIN_FRESH_WINDOW_SECS
