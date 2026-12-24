@@ -3048,13 +3048,18 @@ class TaskWorkflow:
         ``self.task['metadata']`` mirrors the payload only once the write lands,
         so in-session reads never see a record the backend refused.  Any other
         exception propagates: each caller owns its failure policy.
-        Returns the persisted list, or None when the backend refused the write.
+        Returns the persisted list, or None (logged at WARNING with the
+        failure's reason) when the write did not land.
         """
         chosen = (merged.get('files') or []) if files is None else files
         merged['files'] = sanitize_files_for_persist(chosen)
         try:
             await self.scheduler.update_task(self.task_id, merged, metadata_mode='merge')
-        except MetadataWriteFailed:
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s: metadata.files=%s write did not land: %s',
+                self.task_id, merged['files'], exc,
+            )
             return None
         self.task['metadata'] = merged
         return merged['files']

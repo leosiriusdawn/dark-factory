@@ -19,6 +19,7 @@ is no longer a diff input at all.
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -319,8 +320,12 @@ async def test_writes_empty_list_when_diff_returns_empty(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_a_refused_files_write_returns_none_and_leaves_memory_unchanged(tmp_path: Path):
-    """The write seam mirrors the payload in memory only once the write lands."""
+async def test_a_refused_files_write_returns_none_and_leaves_memory_unchanged(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+):
+    """The write seam mirrors the payload in memory only once the write lands,
+    and logs one WARNING naming the task and the refusal's reason."""
+    caplog.set_level(logging.WARNING, logger='orchestrator.workflow')
     wf, update_task, _, _ = _make_workflow(project_root=tmp_path)
     wf.task['metadata'] = {'files': ['src/old.py']}
     update_task.side_effect = MetadataWriteFailed.refused(
@@ -332,6 +337,13 @@ async def test_a_refused_files_write_returns_none_and_leaves_memory_unchanged(tm
     assert persisted is None
     update_task.assert_awaited_once()
     assert wf.task['metadata'] == {'files': ['src/old.py']}
+    warnings = [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and r.name == 'orchestrator.workflow'
+    ]
+    assert len(warnings) == 1
+    assert 'Task 101:' in warnings[0]
+    assert 'LockCharterViolation' in warnings[0]
 
 
 @pytest.mark.asyncio
