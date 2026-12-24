@@ -407,6 +407,7 @@ def run(prd: Path | None, config: OrchestratorConfig, dry_run: bool, delay: str 
             force_dirty_start=force_dirty_start,
             until_idle=until_idle,
             apply_project_slice_weight=True,
+            split_agent_cgroups=True,
         )
 
     try:

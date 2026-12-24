@@ -112,6 +112,7 @@ from orchestrator import (
 )
 from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
+from orchestrator.agent_cgroups import AgentCgroups
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -2206,6 +2207,10 @@ class Harness:
             UsageGate(config.usage_cap) if config.usage_cap.enabled else None
         )
 
+        # Places each agent spawn in its own cgroup once startup step 1c1j has
+        # split the service; until then, and off the daemon, it places nothing.
+        self.agent_cgroups = AgentCgroups(config)
+
         # Review checkpoints
         self.review_checkpoint: ReviewCheckpoint | None = (
             ReviewCheckpoint(config, self.mcp, self.usage_gate)
@@ -2772,7 +2777,8 @@ class Harness:
         task-meta-gc, stale-service-restart, merge-heartbeat,
         verify-admission-watch, flake-debt-drain, flake-debt-resolution,
         flake-ledger-health, progress-age, idle-workflow-reaper,
-        merge-test-schedule-fit, shadow-settle.
+        merge-test-schedule-fit, known-red-tick, known-red-search,
+        agent-cgroup-sweep, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2794,7 +2800,8 @@ class Harness:
         sweep, task 3792, whose kill switch is read per tick; the progress-age
         detector, task 3171, and the idle-workflow reaper, task 5153, whose
         kill switches are read per pass). merge-test-schedule-fit is always
-        registered and reads its mode per pass (task 12429).
+        registered and reads its mode per pass (task 12429). agent-cgroup-sweep
+        always runs and is a no-op unless startup split the service (task 10462).
         """
         if self._lifecycle is not None:
             return
@@ -3042,6 +3049,14 @@ class Harness:
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
             streak_port=streak_port,
+        ))
+        registry.register(BackgroundService(
+            name='agent-cgroup-sweep',
+            pass_fn=self.agent_cgroups.sweep_pass,
+            interval_secs=self.config.agent_cgroups.sweep_interval_secs,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
         ))
         registry.register(BackgroundService(
             name='shadow-settle',
@@ -3442,6 +3457,7 @@ class Harness:
         force_dirty_start: bool = False,
         until_idle: bool = False,
         apply_project_slice_weight: bool = False,
+        split_agent_cgroups: bool = False,
     ) -> HarnessReport:
         """Execute the full orchestration pipeline.
 
@@ -3455,6 +3471,9 @@ class Harness:
         project slice's and its service's CPUWeights (``project_slice``
         config); only ``cli.py::run``, the units' ExecStart,
         passes it (docs/cgroup-slice-topology.md §Slice weight).
+        If *split_agent_cgroups* is True, startup step 1c1j splits the
+        service into daemon/ and per-attempt agent children; only
+        ``cli.py::run`` passes it (docs/cgroup-slice-topology.md §Agent cgroups).
         """
         self._until_idle = until_idle
         self.report.started_at = datetime.now(UTC).isoformat()
@@ -3617,6 +3636,10 @@ class Harness:
                     functools.partial(
                         self._ensure_project_slice_weight, apply_project_slice_weight,
                     ),
+                ),
+                StartupStep(
+                    '1c1j-agent-cgroups',
+                    functools.partial(self._prepare_agent_cgroups, split_agent_cgroups),
                 ),
             )
             task_tree_steps = (
@@ -10112,6 +10135,16 @@ class Harness:
             self.config.fused_memory.project_id, resolve_own_cgroup(None).path,
             slice_cpu_weight=self.config.project_slice.cpu_weight,
             service_cpu_weight=self.config.project_slice.service_cpu_weight,
+        )
+
+    async def _prepare_agent_cgroups(self, requested: bool) -> None:
+        """Split this service for per-attempt agent cgroups, only on the daemon's
+        opt-in; prepare() never raises and logs its own outcome."""
+        if not requested:
+            return
+        await asyncio.to_thread(
+            self.agent_cgroups.prepare,
+            self.config.fused_memory.project_id, resolve_own_cgroup(None).path,
         )
 
     async def _block_and_escalate_cross_repo(
