@@ -24,31 +24,19 @@ from pathlib import Path
 from typing import Any
 
 from shared import safe_io
+from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
 from orchestrator.agents.related_notes import renderer_witness
-
-# Fleet-common heartbeat directory default.  Matches the stdlib watchdog's
-# hardcoded REPO_DIR (scripts/orchestrator-watchdog.py:70) so this producer
-# and the future reader (γ) agree with zero config coupling — all six units
-# run with WorkingDirectory=/home/leo/src/dark-factory regardless of their
-# own (possibly foreign) config.project_root.
-DEFAULT_FLEET_DIR = Path('/home/leo/src/dark-factory/data/fleet')
 
 
 def resolve_fleet_dir(env: Mapping[str, str] | None = None) -> Path:
     """Resolve the fleet-common heartbeat directory.
 
-    Returns ``Path(env['ORCH_FLEET_DIR'])`` when that key is present and
-    non-empty, else ``DEFAULT_FLEET_DIR``.  ``env`` defaults to
-    ``os.environ`` so production call sites need no arguments while tests
-    can inject an explicit mapping (or monkeypatch ``os.environ``).
+    The default is shared.fleet_coordination's HEARTBEAT_DIR under
+    fleet_home(); a non-empty ``ORCH_FLEET_DIR`` in *env* (``os.environ``
+    when None) overrides it.
     """
-    if env is None:
-        env = os.environ
-    override = env.get('ORCH_FLEET_DIR', '')
-    if override:
-        return Path(override)
-    return DEFAULT_FLEET_DIR
+    return resolve(HEARTBEAT_DIR, os.environ if env is None else env)
 
 
 _BENCH_FIELDS = ('quarantine_class', 'kind', 'reason', 'unavailable_since')
