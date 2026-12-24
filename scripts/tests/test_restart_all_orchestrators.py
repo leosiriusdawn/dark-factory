@@ -3113,6 +3113,12 @@ def _assert_each_units_request_lives_from_its_gate_entry_to_its_own_restart(
             "ORCH_FLEET_LEASE": str(lease_path),
             "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
             "ORCH_DRAIN_FRESH_WINDOW_SECS": str(_WALL_CLOCK_HORIZON_SECS),
+            # One restart at a time, so "released right after its own restart"
+            # is exact: main releases a unit's request when it reaps that
+            # unit's restart job, before it dispatches the next. With two in
+            # flight, the earlier unit legitimately still holds its request
+            # at the later one's restart. The gates still run concurrently.
+            "ORCH_RESTART_CONCURRENCY": "1",
         },
     )
 
