@@ -5300,6 +5300,7 @@ class SpeculativeMergeWorker:
             wake=lambda: self._resume_signal.set(),
             spawn_probe=self._spawn_scan_probe,
             background_tasks=self._background_tasks,
+            known_red_book=lambda: None if self._known_red is None else self._known_red.book,
         )
         self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE

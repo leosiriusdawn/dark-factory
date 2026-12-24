@@ -12,13 +12,15 @@ run dies or outlives twice its trees' budget; an open scan reached while
 stays open and runs again after the restart (S3); a drain that dies turns
 scanning off until the restart and files one L1. When the root
 fails, the main-health probe is spawned for the owner, from the verify result
-kept in memory beside the scan.
+kept in memory beside the scan. In ``merge_known_red`` mode on, the root's
+twice-failed checks are armed in the known-red book (source SCAN), no probe
+runs for them, and a release only those checks explain is not counted
+(``merge_lane/scan_known_red.py``).
 """
 from __future__ import annotations
 
 import asyncio
 import dataclasses
-import functools
 import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -55,8 +57,10 @@ from orchestrator.merge_lane.culprit_scan import (
     run_scan,
     scan_input,
 )
+from orchestrator.merge_lane.known_red import KnownRedBook
 from orchestrator.merge_lane.ports import ClockPort, EscalationPort
 from orchestrator.merge_lane.root_control import result_red_test_modules
+from orchestrator.merge_lane.scan_known_red import scan_book_outcome
 from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.merge_lane.types import EscalationRecord, MergeRequest
 from orchestrator.verify import VerifyResult
@@ -322,6 +326,10 @@ def _evidenced(verdict: ScanVerdict, runs: Sequence[TreeRun]) -> tuple[ScanVerdi
     return kept, {rid: failures[rid] for rid in culprits}
 
 
+def _no_book() -> KnownRedBook | None:
+    return None
+
+
 class ScanQueue:
     """The lane's scans: begun from red batches, run one at a time, applied to the batch state."""
 
@@ -338,6 +346,7 @@ class ScanQueue:
         wake: Callable[[], None],
         spawn_probe: Callable[[ScanProbe], None],
         background_tasks: set[asyncio.Task[Any]],
+        known_red_book: Callable[[], KnownRedBook | None] = _no_book,
     ) -> None:
         self._batch_state = batch_state
         self._runner = runner
@@ -349,6 +358,7 @@ class ScanQueue:
         self._wake = wake
         self._spawn_probe = spawn_probe
         self._background_tasks = background_tasks
+        self._known_red_book = known_red_book
         self._ready = asyncio.Event()
         self._running: str | None = None
         self._begun_at: dict[str, float] = {}
@@ -531,17 +541,17 @@ class ScanQueue:
         waited = self._waited(scan.observation_id)
         self._running = scan.observation_id
         try:
-            runs = await self._supervised(runner, scan)
+            ran: tuple[TreeRun, ...] | _Abandoned = await self._supervised(runner, scan)
         except _Abandoned as abandoned:
-            settle = functools.partial(self._abandon, scan, abandoned.reason, waited)
-            attempted = ScanEnd.ABANDONED
-        else:
-            settle = functools.partial(self._apply, scan, runs, waited)
-            attempted = ScanEnd.APPLIED
+            ran = abandoned
         finally:
             self._running = None
+        attempted = ScanEnd.ABANDONED if isinstance(ran, _Abandoned) else ScanEnd.APPLIED
         try:
-            settle()
+            if isinstance(ran, _Abandoned):
+                self._abandon(scan, ran.reason, waited)
+            else:
+                await self._apply(scan, ran, waited)
         except Exception:
             self._contain_settle_failure(scan, attempted)
 
@@ -600,15 +610,18 @@ class ScanQueue:
         begun = self._begun_at.pop(observation_id, None)
         return None if begun is None else self._clock.monotonic() - begun
 
-    def _apply(self, scan: ScanInput, runs: Sequence[TreeRun], waited: float | None) -> None:
+    async def _apply(self, scan: ScanInput, runs: Sequence[TreeRun], waited: float | None) -> None:
         verdict, evidence = _evidenced(attribute(scan, runs), runs)
-        self._batch_state.apply_scan(scan.observation_id, verdict, evidence)
+        outcome = await scan_book_outcome(self._known_red_book(), scan, runs, verdict)
+        self._batch_state.apply_scan(scan.observation_id, verdict, evidence, uncounted=outcome.uncounted)
         kept = self._probe_for.pop(scan.observation_id, None)
-        probe = kept if verdict.main_failed else None
+        probe = kept if outcome.probes(verdict) else None
         self._write(merge_scan_data(
             scan, outcome=ScanEnd.APPLIED, reason=None, runs=runs, verdict=verdict, waited_secs=waited,
             probe=probe is not None,
         ))
+        for row in outcome.release_rows:
+            self._emit(EventType.merge_main_red_release, row)
         self._note_streak(settled=_settles(verdict))
         if probe is not None:
             self._spawn_probe(probe)
@@ -640,5 +653,8 @@ class ScanQueue:
             )
 
     def _write(self, data: dict[str, Any]) -> None:
+        self._emit(EventType.merge_scan, data)
+
+    def _emit(self, event_type: EventType, data: dict[str, Any]) -> None:
         if self._event_store is not None:
-            self._event_store.emit_checked(EventType.merge_scan, data=data)
+            self._event_store.emit_checked(event_type, data=data)
