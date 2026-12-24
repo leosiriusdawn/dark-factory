@@ -19,6 +19,7 @@ import pytest
 from pydantic import ValidationError
 
 from shared.built_on_edge import EdgeKind
+from shared.pin_vocab import OverrideSource
 from shared.project_layout import runs_db, scheduler_state_json
 from shared.scheduler_state import (
     BuiltOnRecord,
@@ -91,7 +92,7 @@ def _populated() -> SchedulerStateSnapshot:
         park_stacks={'pin/mod': (_FAIRNESS_STACK_ENTRY, _PIN_STACK_ENTRY)},
         pin_reservations={'P': ParkRecord(modules=('pin/mod', 'pin/other'), installed_at=_INSTALLED_AT)},
         effective_priorities={'T3': 'high'},
-        pin_queue=(PinQueueEntry(task_id='P', order=1),),
+        pin_queue=(PinQueueEntry(task_id='P', order=1, source=OverrideSource.OPERATOR),),
         start_first_queue=(
             StartFirstEntry(task_id='R', kind='waiting_for_start', waiting_since=_INSTALLED_AT),
         ),
@@ -101,6 +102,8 @@ def _populated() -> SchedulerStateSnapshot:
                 pinned=True,
                 reserve_now=True,
                 ttl_until='2026-10-16T00:00:00+00:00',
+                source=OverrideSource.MAIN_HEALTH_FIX,
+                pin_order=1,
             ),
         },
         current_holders={'mod/a': 'T7'},
@@ -198,7 +201,9 @@ class TestWireShape:
         }
 
     def test_pin_queue(self) -> None:
-        assert _populated().to_json()['pin_queue'] == [{'task_id': 'P', 'order': 1}]
+        assert _populated().to_json()['pin_queue'] == [
+            {'task_id': 'P', 'order': 1, 'source': 'operator'},
+        ]
 
     def test_start_first_queue(self) -> None:
         assert _populated().to_json()['start_first_queue'] == [
@@ -212,6 +217,8 @@ class TestWireShape:
                 'pinned': True,
                 'reserve_now': True,
                 'ttl_until': '2026-10-16T00:00:00+00:00',
+                'source': 'main_health_fix',
+                'pin_order': 1,
             },
         }
 
@@ -260,6 +267,36 @@ class TestWireShape:
             ),
         )
         assert SchedulerStateSnapshot.from_json(json.loads(json.dumps(snap.to_json()))) == snap
+
+
+class TestPinSourceFields:
+    def test_pin_queue_entry_round_trips_its_source(self) -> None:
+        entry = PinQueueEntry(task_id='P', order=1, source=OverrideSource.OPERATOR)
+        snap = SchedulerStateSnapshot(pin_queue=(entry,))
+        (back,) = SchedulerStateSnapshot.from_json(snap.to_json()).pin_queue
+        assert back == entry
+        assert back.source is OverrideSource.OPERATOR
+
+    def test_override_record_round_trips_source_and_pin_order(self) -> None:
+        record = OverrideRecord(pinned=True, source=OverrideSource.STARVATION_WATCHDOG, pin_order=4)
+        snap = SchedulerStateSnapshot(overrides={'T': record})
+        assert SchedulerStateSnapshot.from_json(snap.to_json()).overrides['T'] == record
+
+    def test_an_unrecognised_stored_source_reads_unknown(self) -> None:
+        body = SchedulerStateSnapshot().to_json()
+        body['pin_queue'] = [{'task_id': 'P', 'order': 1, 'source': 'bogus'}]
+        body['overrides'] = {'P': {'pinned': True, 'source': 'bogus', 'pin_order': 1}}
+        snap = SchedulerStateSnapshot.from_json(body)
+        assert snap.pin_queue[0].source == 'unknown'
+        assert snap.overrides['P'].source == 'unknown'
+
+    def test_an_older_body_reads_none(self) -> None:
+        body = SchedulerStateSnapshot().to_json()
+        body['pin_queue'] = [{'task_id': 'P', 'order': 1}]
+        body['overrides'] = {'P': {'pinned': True}}
+        snap = SchedulerStateSnapshot.from_json(body)
+        assert snap.pin_queue[0].source is None
+        assert (snap.overrides['P'].source, snap.overrides['P'].pin_order) == (None, None)
 
 
 class TestPinnedTier:
