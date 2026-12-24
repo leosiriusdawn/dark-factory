@@ -26,10 +26,13 @@ from orchestrator.merge_lane.known_red import (
     ArmEvidence,
     BookLoad,
     BookRow,
+    BriefComposer,
     ClearReason,
     KnownRed,
     KnownRedBook,
+    KnownRedObserver,
     KnownRedTables,
+    plain_brief,
 )
 from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.root_control import FileCheck
@@ -276,13 +279,28 @@ class FakeAncestry:
 @dataclass
 class RecordingObserver:
     armed: list[tuple[KnownRed, ...]] = field(default_factory=list)
-    cleared: list[tuple[tuple[KnownRed, ...], ClearReason]] = field(default_factory=list)
+    cleared: list[tuple[tuple[KnownRed, ...], ClearReason, str | None]] = field(default_factory=list)
 
     def on_armed(self, entries: tuple[KnownRed, ...]) -> None:
         self.armed.append(entries)
 
-    def on_cleared(self, entries: tuple[KnownRed, ...], reason: ClearReason) -> None:
-        self.cleared.append((entries, reason))
+    def on_cleared(self, entries: tuple[KnownRed, ...], reason: ClearReason, moved_sha: str | None) -> None:
+        self.cleared.append((entries, reason, moved_sha))
+
+
+@dataclass(frozen=True)
+class FanOutObserver:
+    """Tells every one of *observers*, in order."""
+
+    observers: tuple[KnownRedObserver, ...]
+
+    def on_armed(self, entries: tuple[KnownRed, ...]) -> None:
+        for observer in self.observers:
+            observer.on_armed(entries)
+
+    def on_cleared(self, entries: tuple[KnownRed, ...], reason: ClearReason, moved_sha: str | None) -> None:
+        for observer in self.observers:
+            observer.on_cleared(entries, reason, moved_sha)
 
 
 @dataclass
@@ -311,6 +329,9 @@ class BookScene:
     observer: RecordingObserver
     clock: Clock
     settings: dict[str, Any]
+    #: Told beside :attr:`observer`, e.g. a leak tracker under test.
+    listener: KnownRedObserver | None = None
+    composer: BriefComposer = plain_brief
     #: Set by reopen, which make_book calls before handing the scene out.
     book: KnownRedBook = field(init=False)
 
@@ -339,15 +360,24 @@ async def _open(scene: BookScene, tables: KnownRedTables) -> KnownRedBook:
         owner_status=scene.owners,
         project_root=str(scene.db.parent),
         is_ancestor=scene.ancestry,
-        observer=scene.observer,
+        observer=scene.observer if scene.listener is None else FanOutObserver((scene.observer, scene.listener)),
+        composer=scene.composer,
         clock=scene.clock,
     )
 
 
-async def make_book(tmp_path: Path, *, tables_db: Path | None = None, **settings: Any) -> BookScene:
+async def make_book(
+    tmp_path: Path,
+    *,
+    tables_db: Path | None = None,
+    observer: KnownRedObserver | None = None,
+    composer: BriefComposer = plain_brief,
+    **settings: Any,
+) -> BookScene:
     """A book over ``<tmp_path>/runs.db``, its settings *settings* over the config defaults.
 
-    *tables_db* puts the book's tables in another file than the events, for a broken store.
+    *tables_db* puts the book's tables in another file than the events, for a broken store. *observer* is
+    told of arms and clears beside the scene's RecordingObserver, and *composer* writes the fix-task brief.
     """
     db = tmp_path / 'runs.db'
     scene = BookScene(
@@ -361,6 +391,8 @@ async def make_book(tmp_path: Path, *, tables_db: Path | None = None, **settings
         observer=RecordingObserver(),
         clock=Clock(),
         settings=dict(settings),
+        listener=observer,
+        composer=composer,
     )
     await scene.reopen()
     return scene
