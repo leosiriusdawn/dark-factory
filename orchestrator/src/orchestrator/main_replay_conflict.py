@@ -1,20 +1,25 @@
-"""Whether a branch's own commits conflict when replayed onto main alone, and
-the durable record of that fact (task 14698).
+"""Whether a branch's own commits conflict when replayed onto main, and the
+durable record of that fact (task 14698).
 
 A start on queued work for a task that already has a branch re-stacks the
 branch's own commits onto a base made from main and the tips of unlanded work.
 When that re-stack stops on a conflict, the conflict is either with the
 unlanded work, which another holder set may avoid, or with main itself, which
 no holder set avoids.  :func:`probe_main_replay` tells the two apart.  It
-replays the commits the re-stack replays onto main ALONE, in the object store
-only: the cut rule is ``branch_stack.py::own_work_upstream`` and the
-per-commit replay ``branch_stack.py::replay_in_object_store``.  A conflict
-there is a :class:`MainReplayConflict`, the verdict.  A probe that cannot
-answer is :class:`ProbeUnknown`, never a verdict.
+replays the commits the re-stack replays onto main, in the object store only:
+the cut rule is ``branch_stack.py::own_work_upstream`` and the per-commit
+replay ``branch_stack.py::replay_in_object_store``.  When those commits sit on
+an unlanded recorded base whose edges are recorded, the replay is onto main
+merged with that base (task 15310): a later start is built on that work again
+while its task is sealed, so a conflict only for want of it is no conflict
+with main (plans/start-on-queued-work-prd.md section 5.5).  A conflict there
+is a :class:`MainReplayConflict`, the verdict.  A probe that cannot answer is
+:class:`ProbeUnknown`, never a verdict.
 
 A verdict depends on three inputs: the branch tip, its stack-base record, and
-main's blob at each conflicted path.  :func:`inputs_moved` re-reads only
-those, so a caller re-probes only when one of them moved.
+main's blob at each conflicted path.  The base a replay carries follows from
+the record, because a base's edges are written once.  :func:`inputs_moved`
+re-reads only those inputs, so a caller re-probes only when one of them moved.
 
 :class:`MainReplayConflictLedger` keeps one verdict per branch, as a ref under
 :data:`MAIN_REPLAY_CONFLICT_REF_NAMESPACE` naming a commit whose parent is the
@@ -47,8 +52,10 @@ from pydantic import TypeAdapter
 
 from orchestrator.branch_stack import (
     StackBaseLedger,
+    StackBaseRead,
     StackRecordState,
     TreeMergeOutcome,
+    merge_in_object_store,
     own_work_upstream,
     replay_in_object_store,
     require_full_sha,
@@ -70,11 +77,12 @@ MAIN_REPLAY_CONFLICT_REF_NAMESPACE = 'refs/dark-factory/main-replay-conflict/'
 
 @dataclass(frozen=True)
 class MainReplayConflict:
-    """*branch*'s commits after *upstream*, replayed onto *main* alone, stop at
-    *commit* on *paths*.  *tip* and *record_base* (None: no stack-base record)
-    are the branch as probed; *main_blobs* maps each path to main's blob there,
-    None where main has none.  *confirmed_at* is the wall-clock time of the
-    real refusal that confirmed it."""
+    """*branch*'s commits after *upstream*, replayed onto *main* (merged with
+    *record_base* when the probe carried it), stop at *commit* on *paths*.
+    *tip* and *record_base* (None: no stack-base record) are the branch as
+    probed; *main_blobs* maps each path to main's blob there, None where main
+    has none.  *confirmed_at* is the wall-clock time of the real refusal that
+    confirmed it."""
 
     branch: str
     tip: str
@@ -125,7 +133,7 @@ _VERDICT_WIRE: Final = TypeAdapter(MainReplayConflict)
 
 @dataclass(frozen=True)
 class ProbeClean:
-    """The own commits replay onto main alone without a conflict."""
+    """The own commits replay onto main without a conflict."""
 
 
 @dataclass(frozen=True)
@@ -147,7 +155,12 @@ async def probe_main_replay(
     run: GitRunner, repo_root: Path, *,
     branch: str, main_ref: str, ledger: StackBaseLedger, max_commits: int, now: float,
 ) -> ProbeAnswer:
-    """Do *branch*'s own commits conflict when replayed onto *main_ref* alone?
+    """Do *branch*'s own commits conflict when replayed onto *main_ref*?
+
+    The replay is onto *main_ref* alone, or onto *main_ref* merged with the
+    recorded base when the own commits sit on that unlanded base and its
+    edges are recorded.  Main and that base not merging, or edges that do
+    not read, is :class:`ProbeUnknown`.
 
     *main_ref* is pinned once.  A verdict is returned only when the tip, the
     stack-base record and *main_ref* read the same after the replay as before
@@ -175,8 +188,13 @@ async def _probe(
     if record.state is StackRecordState.UNREADABLE:
         return ProbeUnknown(f'the stack-base record of {branch} is unreadable: {record.detail}')
     upstream = await own_work_upstream(run, repo_root, tip=tip, main=main, record=record)
+    onto = await _replay_target(
+        run, repo_root, main=main, record=record, upstream=upstream, ledger=ledger,
+    )
+    if isinstance(onto, ProbeUnknown):
+        return onto
     replay = await replay_in_object_store(
-        run, repo_root, onto=main, upstream=upstream, tip=tip, max_commits=max_commits,
+        run, repo_root, onto=onto, upstream=upstream, tip=tip, max_commits=max_commits,
     )
     if replay.outcome is TreeMergeOutcome.CLEAN:
         return ProbeClean()
@@ -195,6 +213,35 @@ async def _probe(
         commit=replay.commit, paths=replay.conflicted_paths, main_blobs=main_blobs,
         confirmed_at=now,
     )
+
+
+async def _replay_target(
+    run: GitRunner, repo_root: Path, *,
+    main: str, record: StackBaseRead, upstream: str, ledger: StackBaseLedger,
+) -> str | ProbeUnknown:
+    """The commit the own work after *upstream* replays onto: *main*, or
+    *main* merged in the object store with the recorded base when the own
+    work sits on it and its edges are recorded."""
+    base = record.base
+    if base is None or upstream == main:
+        return main
+    edges = await ledger.edges_of(base)
+    if edges.state is StackRecordState.UNREADABLE:
+        return ProbeUnknown(f'the edges of the recorded base {base} are unreadable: {edges.detail}')
+    if edges.state is StackRecordState.ABSENT:
+        return main
+    merged = await merge_in_object_store(run, repo_root, ours=main, theirs=base)
+    if merged.outcome is TreeMergeOutcome.CONFLICT:
+        conflicted = ', '.join(merged.conflicted_paths)
+        return ProbeUnknown(f'main {main} and the recorded base {base} do not merge: {conflicted}')
+    if merged.outcome is not TreeMergeOutcome.CLEAN or merged.tree is None:
+        return ProbeUnknown(
+            f'main {main} and the recorded base {base} could not be merged: {merged.detail}',
+        )
+    return (await git_out(
+        run, repo_root, 'commit-tree', merged.tree, '-p', main, '-p', base,
+        '-m', 'replay probe target',
+    )).strip()
 
 
 class InputsCheck(StrEnum):

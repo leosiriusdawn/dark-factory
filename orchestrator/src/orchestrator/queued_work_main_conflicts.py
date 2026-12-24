@@ -4,10 +4,11 @@ commits conflict with main alone (plans/start-on-queued-work-prd.md 5.4).
 A start on queued work refused as ``replay_conflicts`` may have met a conflict
 with the unlanded work it was built on, which another holder set may avoid, or
 with main itself, which none avoids.  At the refusal the launch asks
-:meth:`MainConflicts.note_replay_conflict`, which probes the branch on main
-alone (``main_replay_conflict.py::probe_main_replay``).  A confirmed conflict
-is recorded durably and suppresses every speculative start of the task
-(:meth:`MainConflicts.suppressing`); its ordinary starts are untouched.
+:meth:`MainConflicts.note_replay_conflict`, which probes the branch's own
+commits on main; ``main_replay_conflict.py::probe_main_replay`` says what that
+replay carries.  A confirmed conflict is recorded durably and suppresses every
+speculative start of the task (:meth:`MainConflicts.suppressing`); its
+ordinary starts are untouched.
 
 :meth:`MainConflicts.refresh` keeps each suppression honest at the scheduler's
 read phase.  It lifts a suppression whose window has lapsed

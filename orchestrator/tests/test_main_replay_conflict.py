@@ -1,6 +1,7 @@
 """Tests for orchestrator.main_replay_conflict (task 14698): whether a branch's
-own commits conflict when replayed onto main alone, the cheap check of the
-inputs that answer depends on, and the durable ref ledger that keeps it.
+own commits conflict when replayed onto main (carrying the recorded base they
+sit on when its edges are recorded, task 15310), the cheap check of the inputs
+that answer depends on, and the durable ref ledger that keeps it.
 
 Every test runs against a REAL temp git repository built by the replay scenes
 of ``orchestrator/tests/_stacked_repo.py``.  The git runner is
@@ -22,10 +23,12 @@ from _stacked_repo import (
     D_FILE,
     F_FILE,
     G_FILE,
+    P_FILE,
     FailingGitRunner,
     ReplayScene,
     add_worktree,
     build_borrowed_conflict_replay,
+    build_built_base_replay,
     build_clean_replay,
     build_conflicting_replay,
     build_merged_main_replay,
@@ -37,7 +40,7 @@ from _stacked_repo import (
     rev_parse,
 )
 
-from orchestrator.branch_stack import STACK_BASE_REF_NAMESPACE
+from orchestrator.branch_stack import BASE_EDGES_REF_NAMESPACE, STACK_BASE_REF_NAMESPACE, EdgeKind
 from orchestrator.git_ops import _run
 from orchestrator.main_replay_conflict import (
     MAIN_REPLAY_CONFLICT_REF_NAMESPACE,
@@ -174,6 +177,66 @@ class TestProbeMainReplay:
         assert verdict.paths == (G_FILE,)
         assert verdict.record_base == scene.upstream
 
+    @pytest.mark.parametrize('kind', [EdgeKind.DEPENDENCY, EdgeKind.LOCK])
+    async def test_own_commits_that_edit_the_work_their_recorded_base_was_built_on_are_clean(
+        self, tmp_path: Path, kind: EdgeKind,
+    ) -> None:
+        """A later start is built on that work again while its task is
+        sealed, so a conflict only for want of it is no conflict with main
+        (task 15310)."""
+        scene = await build_built_base_replay(await make_repo(tmp_path / 'repo'), kind=kind)
+
+        assert await _probe(scene) == ProbeClean()
+
+    async def test_a_conflict_with_main_beside_the_carried_base_names_only_mains_path(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await build_built_base_replay(
+            await make_repo(tmp_path / 'repo'), own={P_FILE: 'd\n', F_FILE: 'own\n'},
+        )
+
+        verdict = await _verdict(scene)
+
+        assert (verdict.commit, verdict.paths) == (scene.tip, (F_FILE,))
+        assert (verdict.record_base, verdict.upstream) == (scene.upstream, scene.upstream)
+        assert verdict.main == scene.main
+
+    async def test_main_and_a_recorded_base_that_do_not_merge_is_unknown(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await build_built_base_replay(
+            await make_repo(tmp_path / 'repo'), main_writes={P_FILE: 'main\n'},
+        )
+
+        probed = await _probe(scene)
+
+        assert isinstance(probed, ProbeUnknown), probed
+        assert scene.upstream in probed.detail
+        assert f'do not merge: {P_FILE}' in probed.detail
+
+    async def test_main_and_a_recorded_base_that_git_cannot_merge_is_unknown(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await build_built_base_replay(await make_repo(tmp_path / 'repo'))
+        run = FailingGitRunner('merge-tree')
+
+        probed = await _probe(scene, run=run)
+
+        assert isinstance(probed, ProbeUnknown), probed
+        assert f'{scene.upstream} could not be merged: fatal: injected failure' in probed.detail
+        assert run.count('merge-tree') == 1
+
+    async def test_unreadable_edges_of_the_recorded_base_is_unknown(self, tmp_path: Path) -> None:
+        scene = await build_built_base_replay(await make_repo(tmp_path / 'repo'))
+        bogus = f'{BASE_EDGES_REF_NAMESPACE}{scene.upstream}/edges/bogus/X'
+        await git(scene.root, 'update-ref', bogus, scene.upstream)
+
+        probed = await _probe(scene)
+
+        assert isinstance(probed, ProbeUnknown), probed
+        assert f'the edges of the recorded base {scene.upstream} are unreadable' in probed.detail
+        assert bogus in probed.detail
+
     async def test_clean_own_commits_are_clean(self, tmp_path: Path) -> None:
         scene = await _scene(tmp_path, build_clean_replay)
 
@@ -227,6 +290,7 @@ class TestProbeMainReplay:
 
     @pytest.mark.parametrize('build', [
         build_conflicting_replay, build_merged_main_replay, build_clean_replay,
+        build_built_base_replay,
     ])
     async def test_the_probe_moves_nothing(self, tmp_path: Path, build: SceneBuilder) -> None:
         scene = await _scene(tmp_path, build)

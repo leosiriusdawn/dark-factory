@@ -20,12 +20,14 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _stacked_repo import (
     F_FILE,
+    P_FILE,
     S_FILE,
     ReplayScene,
     add_worktree,
     build_base_on_main,
     build_conflicting_replay,
     commit_files,
+    create_stacked_worktree,
     fail_git_calls_starting,
     git,
     ledger_of,
@@ -729,6 +731,36 @@ class TestReplayConflictsOnMain:
 
         again = await rig.claim(n)
         assert again is not None and again.task_id == 'N' and again.built_on
+
+    async def test_a_conflict_only_for_want_of_a_sealed_dependencys_work_is_not_confirmed_on_main(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """task/D sits on a base built on sealed dependency P and edits the file P added; sealed S also adds f.py (task 15310)."""
+        rig = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        await rig.queue('P', (P_FILE,), {P_FILE: 'p\n'})
+        p_tip = await rig.tip('P')
+        base = await build_base_on_main(rig.git_ops, BaseEdge('P', p_tip, EdgeKind.DEPENDENCY))
+        d_worktree = await create_stacked_worktree(rig.git_ops, 'D', base)
+        await commit_files(d_worktree, {P_FILE: 'd\n', F_FILE: 'd\n'}, 'd1: own work')
+        s_request = await rig.queue('S', (F_FILE,), {F_FILE: 's\n'})
+        d = _dependent('D', F_FILE, on=('P',))
+
+        _assert_abandoned(rig, await rig.launch(d), 'D', 'replay_conflicts')
+
+        assert _main_conflicts(rig, 'D') == []
+        rig.past_the_requeue_cooldown()
+        assert await rig.claim(d) is None
+        assert rig.scheduler.queued_work_refusal('D') is QueuedWorkRefusal.REMEMBERED_REFUSAL
+
+        await rig.answer(s_request, ok=True)
+        await _lands(rig, 'S')
+
+        assignment = await rig.claim(d)
+        assert assignment is not None and assignment.task_id == 'D'
+        assert {edge.built_on.task_id for edge in assignment.built_on} == {'P'}
+        view = _seen((await rig.run_slot(assignment)).agent.view)
+        assert (view.cwd / P_FILE).read_text() == 'd\n'
+        assert (await _base_and_edges(rig, 'D'))[1] == {('P', DEPENDENCY, p_tip)}
 
     async def test_a_probe_that_git_fails_abandons_as_today_and_suppresses_nothing(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
