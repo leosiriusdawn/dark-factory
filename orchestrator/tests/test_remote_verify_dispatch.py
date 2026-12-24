@@ -17,7 +17,6 @@ import os
 import shlex
 import shutil
 import subprocess
-import sys
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
@@ -41,6 +40,7 @@ from _gate_fixtures import (
     tag_refspec,
 )
 from _narrow_remote_host import evidenced_verdict
+from _remote_verify_sleepers import sleeper, stop, verify_sleeper
 from _xdist_crash_fixtures import XDIST_IN_FLIGHT_NODEID, XDIST_SESSION_ABORTED_OUTPUT
 from shared.junit_cases import CaseOutcome, CaseTimingTable, JunitCase
 from shared.testing_own_time import run_on_own_time
@@ -1365,24 +1365,6 @@ class TestExclusiveDispatchAcrossPaths:
         assert await verifying == _green()
 
 
-def _sleeper(*argv: str) -> subprocess.Popen:
-    return subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', *argv])
-
-
-def _verify_sleeper(subcommand: str, request_id: str) -> subprocess.Popen:
-    """A process whose command line has a dispatch's shape, its spec past 4096 bytes."""
-    return _sleeper(
-        'orchestrator', subcommand, '--sha', 's', '--request-id', request_id,
-        '--spec', 'x' * 9000,
-    )
-
-
-def _stop(*children: subprocess.Popen) -> None:
-    for child in children:
-        child.kill()
-        child.wait()
-
-
 def _pgrep(pattern: str) -> list[str]:
     return subprocess.run(
         ['pgrep', '-f', pattern], capture_output=True, text=True, check=False,
@@ -1413,14 +1395,14 @@ class TestRemoteVerifyProcessPattern:
         if shutil.which('pgrep') is None:
             pytest.skip('pgrep is not installed')
         request_id, other_id = uuid.uuid4().hex, uuid.uuid4().hex
-        task = _verify_sleeper('verify-task', request_id)
-        merge = _verify_sleeper('verify-merge', request_id)
-        at_the_end = _sleeper('orchestrator', 'verify-merge', '--request-id', request_id)
+        task = verify_sleeper('verify-task', request_id)
+        merge = verify_sleeper('verify-merge', request_id)
+        at_the_end = sleeper('orchestrator', 'verify-merge', '--request-id', request_id)
         others = [
-            _verify_sleeper('verify-task', other_id),
-            _verify_sleeper('verify-task', f'{request_id}0'),
-            _verify_sleeper('verify-other', request_id),
-            _sleeper('orchestrator', 'cancel-verify', '--request-id', request_id),
+            verify_sleeper('verify-task', other_id),
+            verify_sleeper('verify-task', f'{request_id}0'),
+            verify_sleeper('verify-other', request_id),
+            sleeper('orchestrator', 'cancel-verify', '--request-id', request_id),
         ]
         try:
             listed = _pgrep(remote_verify_process_pattern(request_id))
@@ -1428,7 +1410,7 @@ class TestRemoteVerifyProcessPattern:
             assert {str(task.pid), str(merge.pid), str(at_the_end.pid)} <= set(listed)
             assert not {str(child.pid) for child in others} & set(listed)
         finally:
-            _stop(task, merge, at_the_end, *others)
+            stop(task, merge, at_the_end, *others)
 
     def test_the_pattern_keeps_the_subcommand_alternation(self):
         assert remote_verify_process_pattern('r1') == (
@@ -1532,10 +1514,10 @@ class TestParkedMergeSlotProbesItsOwnRequest:
         if shutil.which('pgrep') is None:
             pytest.skip('pgrep is not installed')
         request_id = uuid.uuid4().hex
-        _stop(_verify_sleeper('verify-merge', request_id))
+        stop(verify_sleeper('verify-merge', request_id))
         siblings = [
-            _verify_sleeper('verify-task', uuid.uuid4().hex),
-            _verify_sleeper('verify-merge', uuid.uuid4().hex),
+            verify_sleeper('verify-task', uuid.uuid4().hex),
+            verify_sleeper('verify-merge', uuid.uuid4().hex),
         ]
         try:
             allocator, dispatch = await self._park_and_probe(request_id)
@@ -1544,20 +1526,20 @@ class TestParkedMergeSlotProbesItsOwnRequest:
             assert allocator.is_parked('laptop') is False
             assert allocator.is_busy('laptop') is False
         finally:
-            _stop(*siblings)
+            stop(*siblings)
 
     async def test_a_parked_slot_stays_parked_while_its_own_request_runs(self):
         if shutil.which('pgrep') is None:
             pytest.skip('pgrep is not installed')
         request_id = uuid.uuid4().hex
-        own = _verify_sleeper('verify-merge', request_id)
+        own = verify_sleeper('verify-merge', request_id)
         try:
             allocator, dispatch = await self._park_and_probe(request_id)
             await self._unwind(dispatch)
 
             assert allocator.is_parked('laptop') is True
         finally:
-            _stop(own)
+            stop(own)
 
 
 # ---------------------------------------------------------------------------
