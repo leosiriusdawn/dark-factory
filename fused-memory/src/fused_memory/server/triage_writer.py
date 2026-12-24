@@ -6,9 +6,17 @@ bound to the observer's write_op_id, in the treated arm of a live epoch (η's
 ``server/triage_controller.py::TriageController.authorize_override``), has its
 final parent re-read and checked by the candidate
 (``server/triage_candidate.py::decide_candidate``), all inside one
-:data:`LIVE_BUDGET_SECONDS` budget. A passing veto becomes an :class:`Override`;
-every other write keeps its baseline filing, counted under its
-:class:`LiveKeep` reason.
+:data:`LIVE_BUDGET_SECONDS` budget. The candidate runs through the
+controller's one ``server/triage_candidate_lane.py::CandidateLane``, shared
+with the background worker: a live throttle backs off both, and a live write
+never waits behind background work. A passing veto becomes an
+:class:`Override`; every other write keeps its baseline filing, counted under
+its :class:`LiveKeep` reason.
+
+Every write holding a treated grant reports to :class:`LiveVerdicts` (the
+observer) exactly once: the candidate's decision when it ran, applied or not,
+and None when it did not. That report is the treated trial's verdict, so the
+worker never reruns the candidate on it.
 
 :meth:`TriageWriter.finalize_triage` rechecks the target, an exact duplicate
 standalone in scope and the deadline, then files the note standalone (with its
@@ -33,8 +41,6 @@ from enum import Enum, StrEnum
 from types import MappingProxyType
 from typing import Any, Final, Protocol
 
-from fused_memory.config.triage_rollout import TriageRolloutConfig
-from fused_memory.llm.openai_responses import ResponsesCall
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.maintenance.triage_readers import normalized
 from fused_memory.memory_metadata import RelatedNoteReference, child_parent_id
@@ -47,10 +53,8 @@ from fused_memory.server.triage_candidate import (
     CandidateRequest,
     KeepReason,
     TargetRecord,
-    candidate_model_call,
-    decide_candidate,
 )
-from fused_memory.server.triage_candidate_lane import STOPPING_FAULTS
+from fused_memory.server.triage_candidate_lane import Admission, CandidateLane
 from fused_memory.server.triage_controller import (
     OverrideGrant,
     OverrideRefusal,
@@ -59,7 +63,6 @@ from fused_memory.server.triage_controller import (
 )
 from fused_memory.server.triage_observer import ParentReader
 from fused_memory.server.write_triage import BandDecision
-from fused_memory.server.write_triage_judge import candidate_client_kwargs
 from fused_memory.services.write_journal import IntentAuthorization, Mem0IntentNotCommitted
 
 logger = logging.getLogger(__name__)
@@ -68,6 +71,7 @@ __all__ = [
     'LIVE_BUDGET_SECONDS',
     'LiveKeep',
     'LiveRequest',
+    'LiveVerdicts',
     'Override',
     'TriageWriter',
     'WriterStatus',
@@ -107,6 +111,13 @@ class OverrideAuthority(Protocol):
         """Latch the inline-overrun stop; the writer contains a failure here, so the write still files."""
 
 
+class LiveVerdicts(Protocol):
+    """Where a treated write's live decision is reported, as ``server/triage_observer.py::TriageObserver`` takes it."""
+
+    def record_live(self, write_op_id: str, decision: CandidateDecision | None) -> None:
+        """Synchronous and never raising: the report is queued, not written, on the write path."""
+
+
 class LiveKeep(StrEnum):
     """Why a write keeps its baseline filing; each is safe and counted, none is an error."""
 
@@ -119,6 +130,8 @@ class LiveKeep(StrEnum):
     CONTROL_ARM = 'control_arm'
     #: A recent call was throttled, exhausted or refused: no candidate call until the back-off ends.
     BACKING_OFF = 'backing_off'
+    #: Both candidate slots are held by live decisions; saturation records a gap (PRD §6).
+    AT_CAPACITY = 'at_capacity'
     TARGET_UNREADABLE = 'target_unreadable'
     #: The candidate kept the link (its reason is counted apart).
     CANDIDATE_KEPT = 'candidate_kept'
@@ -181,6 +194,21 @@ class WriterStatus:
     kept: Mapping[LiveKeep, int]
     refusals: Mapping[OverrideRefusal, int]
     candidate_keeps: Mapping[KeepReason, int]
+
+
+#: What each lane admission that ran no decision keeps.
+_ADMISSION_KEEPS: Final[Mapping[Admission, LiveKeep]] = MappingProxyType({
+    Admission.BACKING_OFF: LiveKeep.BACKING_OFF,
+    Admission.AT_CAPACITY: LiveKeep.AT_CAPACITY,
+})
+
+
+@dataclass
+class _TreatedReport:
+    """What one ``propose`` owes :class:`LiveVerdicts`: owed once a treated grant is held, with the decision if one ran."""
+
+    owed: bool = False
+    decision: CandidateDecision | None = None
 
 
 class _Lateness(Enum):
@@ -261,23 +289,22 @@ class TriageWriter:
         self,
         authority: OverrideAuthority,
         *,
-        model_call: ResponsesCall,
+        lane: CandidateLane,
         parent_reader: ParentReader,
         duplicate_probe: DuplicateProbe,
-        backoff_floor_seconds: float,
+        live_verdicts: LiveVerdicts,
         budget_seconds: float = LIVE_BUDGET_SECONDS,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         if not 0 < budget_seconds <= LIVE_BUDGET_SECONDS:
             raise ValueError(f'budget_seconds must be in (0, {LIVE_BUDGET_SECONDS}]; got {budget_seconds}')
         self._authority = authority
-        self._model_call = model_call
+        self._lane = lane
         self._parent_reader = parent_reader
         self._duplicate_probe = duplicate_probe
+        self._live_verdicts = live_verdicts
         self._budget = budget_seconds
-        self._backoff_floor = backoff_floor_seconds
         self._clock = clock
-        self._backoff_until = float('-inf')
         self._applied = 0
         self._not_landed = 0
         self._overruns = 0
@@ -302,18 +329,31 @@ class TriageWriter:
     # -- propose -------------------------------------------------------------
 
     async def propose(self, request: LiveRequest) -> Override | None:
-        """The authorized veto for *request*, or None when it keeps its baseline filing; never raises but on cancel."""
+        """The authorized veto for *request*, or None when it keeps its baseline filing; never raises but on cancel.
+
+        A write that held a treated grant has reported to :class:`LiveVerdicts` by the time this returns.
+        """
+        report = _TreatedReport()
         try:
-            proposed = await self._propose(request)
+            proposed = await self._propose(request, report)
         except Exception as exc:  # the write must never see a writer fault
             logger.warning('triage writer: propose failed (%s) for project=%s', type(exc).__name__, request.project_id)
             proposed = LiveKeep.FAULT
+        finally:
+            if report.owed and request.write_op_id is not None:
+                self._report_live(request.write_op_id, report.decision)
         if isinstance(proposed, LiveKeep):
             self._keep(proposed, request)
             return None
         return proposed
 
-    async def _propose(self, request: LiveRequest) -> Override | LiveKeep:
+    def _report_live(self, write_op_id: str, decision: CandidateDecision | None) -> None:
+        try:
+            self._live_verdicts.record_live(write_op_id, decision)
+        except Exception as exc:  # the write must never see a reporting fault
+            logger.warning('triage writer: live report failed (%s)', type(exc).__name__)
+
+    async def _propose(self, request: LiveRequest, report: _TreatedReport) -> Override | LiveKeep:
         started = self._clock()
         deadline = started + self._budget
         if request.dual_write:
@@ -332,20 +372,20 @@ class TriageWriter:
             return late
         if not grant.treated:
             return LiveKeep.CONTROL_ARM
-        if self._clock() < self._backoff_until:
-            return LiveKeep.BACKING_OFF
+        report.owed = True
         try:
             target = await self._read_target(request, deadline)
         except TimeoutError:
             return await self._past_deadline(grant, deadline) or LiveKeep.LATE
         except Exception:
             return LiveKeep.TARGET_UNREADABLE
-        decision = await decide_candidate(
+        decision = await self._lane.decide_live(
             CandidateRequest(request.decision, request.content, target, request.caller_controls),
-            model_call=self._model_call,
             budget_seconds=max(0.0, min(deadline - self._clock(), CANDIDATE_POLICY.budget_seconds)),
         )
-        self._back_off_after(decision)
+        if isinstance(decision, Admission):
+            return _ADMISSION_KEEPS.get(decision, LiveKeep.FAULT)
+        report.decision = decision
         if late := await self._past_deadline(grant, deadline):
             return late
         if decision.action is CandidateAction.KEEP:
@@ -368,13 +408,6 @@ class TriageWriter:
             return None
         async with asyncio.timeout(max(0.0, deadline - self._clock())):
             return await self._parent_reader(request.project_id, parent_id)
-
-    def _back_off_after(self, decision: CandidateDecision) -> None:
-        """Hold candidate calls for the floor or the longer Retry-After after a call that clears only with time."""
-        stopping = [call for call in decision.calls if call.fault in STOPPING_FAULTS]
-        if stopping:
-            wait = max([self._backoff_floor, *(call.retry_after_seconds or 0.0 for call in stopping)])
-            self._backoff_until = max(self._backoff_until, self._clock() + wait)
 
     async def _past_deadline(self, grant: OverrideGrant, deadline: float) -> LiveKeep | None:
         """LATE once *deadline* passed; past it by more than the cancellation allowance, the overrun stops the epoch."""
@@ -495,18 +528,16 @@ def mem0_duplicate_probe(memory_service: Any) -> DuplicateProbe:
     return probe
 
 
-def build_triage_writer(
-    controller: TriageController, memory_service: Any, rollout: TriageRolloutConfig,
-) -> TriageWriter:
-    """The production writer over *controller*: the candidate on the judge route's client, Mem0 reads for the rest.
+def build_triage_writer(controller: TriageController, memory_service: Any) -> TriageWriter:
+    """The production writer over *controller*: its candidate lane and observer, Mem0 reads for the rest.
 
-    Its back-off floor is *rollout*'s, the one the background worker's
-    ``server/triage_candidate_lane.py::CandidateBackoff`` also reads.
+    Sharing ``controller.candidates`` with the background worker is what makes
+    a live throttle shed the worker and count toward its failure latch.
     """
     return TriageWriter(
         controller,
-        model_call=candidate_model_call(candidate_client_kwargs(memory_service)),
+        lane=controller.candidates,
         parent_reader=mem0_parent_reader(memory_service),
         duplicate_probe=mem0_duplicate_probe(memory_service),
-        backoff_floor_seconds=rollout.throttle_floor_seconds,
+        live_verdicts=controller.observer,
     )

@@ -19,7 +19,9 @@ its result folds in. ``failure_latch`` consecutive failures read
 clock; a background pass folds once, through :meth:`CandidateLane.record_pass`,
 on the worker's tick time. Nothing here latches a fault or touches a store:
 the worker tick (``server/triage_worker.py::WorkerPasses``) reads
-:attr:`~CandidateLane.latched` and :attr:`~CandidateLane.auth_lost`.
+:attr:`~CandidateLane.latched` and :attr:`~CandidateLane.auth_lost`. Nor does
+the lane report a decision: the live writer hands each treated write's
+decision to the observer, which records it as that trial's verdict.
 """
 
 from __future__ import annotations

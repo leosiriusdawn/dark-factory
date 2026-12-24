@@ -53,6 +53,14 @@ async def _last_op(rig) -> str:
     return max(trials, key=lambda trial: trial.offered_at).write_op_id
 
 
+async def _added_op(rig, content: str) -> str:
+    """The write_op_id *content*'s add was journaled under; offer times can tie on the rig's still clock."""
+    before = {trial.write_op_id for trial in await rig.controller.store.unsettled(100)}
+    await rig.add(content)
+    (op,) = {trial.write_op_id for trial in await rig.controller.store.unsettled(100)} - before
+    return op
+
+
 def _kept(rig, reason: LiveKeep) -> int:
     return rig.writer.status().kept.get(reason, 0)
 
@@ -493,10 +501,8 @@ class TestOneSharedLane:
             tmp_path, mock_config, build_memory_service, transport=transport, phase=Phase.CANARY,
         ) as rig:
             await rig.add(content_in_arm(rig.epoch, treated=True))
-            await rig.add(content_in_arm(rig.epoch, treated=True, base=f'{CHILD_TEXT} Later.'))
-            backed_off = await _last_op(rig)
-            await rig.add(content_in_arm(rig.epoch, treated=False, base=f'{CHILD_TEXT} Control.'))
-            control = await _last_op(rig)
+            backed_off = await _added_op(rig, content_in_arm(rig.epoch, treated=True, base=f'{CHILD_TEXT} Later.'))
+            control = await _added_op(rig, content_in_arm(rig.epoch, treated=False, base=f'{CHILD_TEXT} Control.'))
 
             await rig.controller.run_tick()
 
@@ -518,6 +524,8 @@ class TestOneSharedLane:
             for attempt in range(5):
                 await rig.add(f'{CHILD_TEXT} Probe {attempt}.')
                 rig.controller_clock.advance(floor)
+                if attempt < 4:  # keeps the WORKER beat fresh, so the next write is still granted
+                    await rig.controller.run_tick()
 
             await rig.controller.run_tick()
 
