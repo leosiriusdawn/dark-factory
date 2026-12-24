@@ -45,6 +45,7 @@ from _scan_scene import T, absent_on_root, fails_where, red_on, scan_on, scan_ru
 from _scripts_loader import load_script
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.known_red_wire import CoveredCheck, covered_checks_field
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.lineage import DeathCause, NotJudgedReason
 from orchestrator.merge_lane.lineage_shadow import (
@@ -276,6 +277,38 @@ class TestRim:
 
         assert f'{SKIPPED_PREFIX}merge_observation 1, merge_verify_cancelled 2' in header(out)
         assert_no_rows_report(out)
+
+    def test_an_undecodable_known_red_row_is_counted_per_type_and_the_other_sections_still_print(
+        self, tmp_path, capsys,
+    ):
+        """An over_known_red with no overflow, a release from an unknown source, a leak of an unknown class.
+
+        Beside them one verify passed over two known reds, of which its row listed one.
+        """
+        db = empty_events_db(tmp_path)
+        store = EventStore(db, run_id='rim')
+        passed_over = [CoveredCheck(None, f'tests/test_{n}.py::test_{n}', f'tests/test_{n}.py') for n in 'ab']
+        store.emit(EventType.merge_verify, task_id='t1', data={
+            'passed': True, 'over_known_red': covered_checks_field(passed_over, cap=1),
+        })
+        store.emit(EventType.merge_verify, task_id='t2', data={'passed': True, 'over_known_red': {'checks': []}})
+        store.emit(EventType.merge_main_red_release, task_id='t1', data={'source': 'NO_SUCH_SOURCE', 'release_count': 1})
+        store.emit(EventType.merge_schedule_leak, task_id='t1', data={
+            'transition': 'classified', 'leak_class': 'NO_SUCH_CLASS', 'cause_task_id': None,
+        })
+
+        out = run_readout(db, capsys)
+
+        assert f'{SKIPPED_PREFIX}merge_main_red_release 1, merge_schedule_leak 1, merge_verify 1' in header(out)
+        report = sections(out)
+        assert report['verifies that passed over a known red'] == [
+            '  verifies 1', '    tests/test_a.py::test_a: 1', '    not listed: 1',
+        ]
+        for title in (
+            'known-red releases, by source and by release count', 'leaks by class',
+            'landed requests named as a causing landing',
+        ):
+            assert report[title] == [no_rows_line(NO_ROWS_KIND_BY_SECTION[title])]
 
     def test_a_row_whose_timestamp_does_not_parse_is_a_read_fault_naming_the_row(self, tmp_path, capsys):
         """The row is the writer's; its stored timestamp is garbled after the write, within the window's bounds.
