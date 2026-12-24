@@ -102,7 +102,23 @@ since this fake is already per-unit-state-based.
 `show -p InvocationID --value UNIT` (task 5371) prints the unit's
 "InvocationID" state key (default: 32 zeros) bare, as the real systemctl
 does under --value: the sweep reads it to address its drain request.
+
+CONCURRENCY (task 7314): the sweep runs gate and restart jobs at once, so
+every load -> mutate -> save holds an exclusive flock on STATE_PATH.lock;
+the save stays an atomic os.replace, so lock-free readers see a whole state.
+`restart UNIT` records an OVERLAP LEDGER: state["restarts_in_flight"] and
+state["restart_events"], a {"event": "begin"|"end", "unit", "in_flight"}
+entry as each restart starts and ends (in_flight counted after the change).
+Two optional per-unit keys make an overlap deterministic:
+    "restart_barrier": N   hold the restart until N restarts are in flight,
+                           or until "restart_barrier_timeout_secs" (default
+                           20) passes;
+    "restart_hold_secs": S then hold it S more seconds.
+A unit with neither key restarts at once, as before. Both waits are Python's
+time.sleep, never the PATH `sleep` a virtual clock shadows.
 """
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
@@ -111,11 +127,28 @@ import tempfile
 import time
 
 STATE_PATH = os.environ["FAKE_SYSTEMCTL_STATE"]
+BARRIER_POLL_SECS = 0.05
 
 
 def _load():
     with open(STATE_PATH) as f:
         return json.load(f)
+
+
+@contextlib.contextmanager
+def _state_lock():
+    with open(f"{STATE_PATH}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def _locked_state():
+    """The state, loaded under the lock and saved before it is dropped."""
+    with _state_lock():
+        state = _load()
+        yield state
+        _save(state)
 
 
 def _save(state):
@@ -211,29 +244,43 @@ def _observe_drain_requests():
     return seen
 
 
-def main(argv):
-    args = [a for a in argv[1:] if a != "--user"]
-    if not args:
-        return 1
-    verb, rest = args[0], args[1:]
-
-    state = _load()
+def _record_call(state, argv, args):
     state.setdefault("calls", []).append(argv[1:])
     state.setdefault("lease_observations", []).append(_observe_lease(args))
     state.setdefault("drain_request_observations", []).append(
         {"args": args, "requests": _observe_drain_requests()}
     )
 
-    if verb == "list-units":
-        for unit in state.get("running_units", []):
-            print(f"{unit} loaded active running Orchestrator")
-        _save(state)
-        return 0
 
-    if verb == "restart":
-        unit = rest[0] if rest else ""
-        units = state.setdefault("units", {})
-        ustate = units.setdefault(unit, {})
+def _restart_event(state, event, unit, delta):
+    state["restarts_in_flight"] = state.get("restarts_in_flight", 0) + delta
+    state.setdefault("restart_events", []).append(
+        {"event": event, "unit": unit, "in_flight": state["restarts_in_flight"]}
+    )
+
+
+def _await_restart_barrier(barrier, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        with _state_lock():
+            if _load().get("restarts_in_flight", 0) >= barrier:
+                return
+        time.sleep(BARRIER_POLL_SECS)
+
+
+def _restart(argv, args, unit):
+    with _locked_state() as state:
+        _record_call(state, argv, args)
+        ustate = state.setdefault("units", {}).setdefault(unit, {})
+        barrier = ustate.get("restart_barrier")
+        barrier_timeout_secs = ustate.get("restart_barrier_timeout_secs", 20)
+        hold_secs = ustate.get("restart_hold_secs", 0)
+        _restart_event(state, "begin", unit, +1)
+    if barrier:
+        _await_restart_barrier(barrier, barrier_timeout_secs)
+    time.sleep(hold_secs)
+    with _locked_state() as state:
+        ustate = state.setdefault("units", {}).setdefault(unit, {})
         scenario = ustate.get("scenario", "stale")
         if scenario == "fresh":
             ustate["MainPID"] = ustate.get("MainPID", 1000) + 1
@@ -245,7 +292,28 @@ def main(argv):
         elif scenario == "delayed-fresh":
             ustate["restarted"] = True
             ustate["post_restart_shows"] = 0
-        _save(state)
+        _restart_event(state, "end", unit, -1)
+    return 0
+
+
+def main(argv):
+    args = [a for a in argv[1:] if a != "--user"]
+    if not args:
+        return 1
+    verb, rest = args[0], args[1:]
+
+    if verb == "restart":
+        return _restart(argv, args, rest[0] if rest else "")
+
+    with _locked_state() as state:
+        _record_call(state, argv, args)
+        return _answer(state, verb, rest)
+
+
+def _answer(state, verb, rest):
+    if verb == "list-units":
+        for unit in state.get("running_units", []):
+            print(f"{unit} loaded active running Orchestrator")
         return 0
 
     if verb == "show":
@@ -289,7 +357,6 @@ def main(argv):
         keys = fields.split(",") if fields else list(current.keys())
         for k in keys:
             print(current.get(k, "") if value_only else f"{k}={current.get(k, '')}")
-        _save(state)
         return 0
 
     return 1
@@ -3080,6 +3147,8 @@ def test_the_request_sweep_completes_when_every_interpreter_start_is_starved(tmp
 
 
 UNIT_SELF = synthetic_unit("dark-factory")
+# A fourth unit, for scenes where two units besides the awaited one must overlap.
+UNIT_C = synthetic_unit("chorus")
 
 
 @contextlib.contextmanager
@@ -3110,14 +3179,15 @@ def _drain_requests_seen_at_gate_poll(fleet_dir, trace_path, poll):
         watcher.join(timeout=5)
 
 
-def _three_unit_drain_sweep(tmp_path, heartbeats):
-    """Fake systemctl over [UNIT_R, UNIT_S, UNIT_SELF] with SELF_UNIT=UNIT_SELF,
+def _drain_sweep_scene(tmp_path, heartbeats):
+    """Fake systemctl over `list(heartbeats)`, in that order, with
+    SELF_UNIT=UNIT_SELF, which callers put last: [UNIT_R, UNIT_S, UNIT_SELF] is
     the sweep order of the 2026-10-20 incident (reify, a later project,
     dark-factory last). `heartbeats` maps each unit to `_write_heartbeat`
     overrides. Returns (bin_dir, state_path, fleet_dir, trace_path, env)."""
     fleet_dir = tmp_path / "fleet"
     trace_path = tmp_path / "drain-poll-trace.tsv"
-    units = [UNIT_R, UNIT_S, UNIT_SELF]
+    units = list(heartbeats)
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=units,
         units={unit: {"scenario": "fresh"} for unit in units},
@@ -3137,7 +3207,7 @@ def _three_unit_drain_sweep(tmp_path, heartbeats):
 def _assert_only_the_awaited_unit_is_halted(tmp_path, *, spawn_latency_secs=None) -> float:
     """Returns how long the sweep itself ran, in seconds."""
     awaited_polls = 3
-    bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
+    bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
             UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),
@@ -3218,7 +3288,7 @@ _STALL_PIN_TIMEOUT_SECS = 3
 
 
 def _assert_a_repolling_sweep_is_reported_as_stalled(tmp_path, *, first_poll_latency_secs=None):
-    bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
+    bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
             UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),
@@ -3269,7 +3339,7 @@ def _assert_each_units_cap_counts_from_its_own_request(
     starts _install_spawn_latency delays."""
     cap_secs = 3
     polls_per_cap = math.ceil(cap_secs / _DRAIN_POLL_INTERVAL_SECS) + 1
-    bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
+    bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
             UNIT_R: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)]),
@@ -3619,7 +3689,7 @@ def test_the_sweep_wide_ceiling_counts_from_sweep_start_and_force_restarts_the_r
     a verdict."""
     ceiling_secs = 8
     unit_r_polls = ceiling_secs * 5 // 8
-    bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
+    bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
             unit: _hb_drain([_verifying_entry(deadline_in=_WALL_CLOCK_HORIZON_SECS)])
@@ -3677,7 +3747,7 @@ def _assert_a_ceiling_spent_between_units_is_announced_at_the_next_units_entry(
     starts _install_spawn_latency delays."""
     ceiling_secs = 2
     busy_grace_secs = ceiling_secs + 2
-    bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
+    bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
             UNIT_R: {"merge_idle": False, "drain": None, "verifies_in_flight": []},
@@ -3770,6 +3840,15 @@ def _restart_calls(state_path):
         call for call in _load_state(state_path)["calls"]
         if [arg for arg in call if arg != "--user"][:1] == ["restart"]
     ]
+
+
+def _restart_events(state):
+    """The fake's overlap ledger: (event, unit, in_flight) per restart begin and end."""
+    return [(e["event"], e["unit"], e["in_flight"]) for e in state.get("restart_events", [])]
+
+
+def _max_restarts_in_flight(state):
+    return max((n for event, _, n in _restart_events(state) if event == "begin"), default=0)
 
 
 _DERIVED_CEILING_LINE = re.compile(
@@ -4202,7 +4281,7 @@ def test_only_restarts_the_named_unit_and_leaves_the_other_two_untouched(tmp_pat
 
 def test_drain_only_awaits_that_units_in_flight_verify_and_drains_no_other_unit(tmp_path):
     awaited_polls = 2
-    bin_dir, state_path, fleet_dir, trace_path, env = _three_unit_drain_sweep(
+    bin_dir, state_path, fleet_dir, trace_path, env = _drain_sweep_scene(
         tmp_path,
         {
             UNIT_R: _hb_drain([_verifying_entry(deadline_in=3600)]),

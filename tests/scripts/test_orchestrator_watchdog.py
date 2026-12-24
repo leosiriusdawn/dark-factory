@@ -5003,6 +5003,8 @@ RESTART_ALL_SCRIPT = REPO_ROOT / "scripts" / "restart-all-orchestrators.sh"
 # scripts/tests/test_restart_all_orchestrators.py's FAKE_SYSTEMCTL_SRC.
 _BOUNDARY_FAKE_SYSTEMCTL_SRC = '''#!/usr/bin/env python3
 """Fake multi-unit `systemctl` for ε's --drain boundary scenarios."""
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
@@ -5011,11 +5013,28 @@ import tempfile
 import time
 
 STATE_PATH = os.environ["FAKE_SYSTEMCTL_STATE"]
+BARRIER_POLL_SECS = 0.05
 
 
 def _load():
     with open(STATE_PATH) as f:
         return json.load(f)
+
+
+@contextlib.contextmanager
+def _state_lock():
+    with open(f"{STATE_PATH}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def _locked_state():
+    """The state, loaded under the lock and saved before it is dropped."""
+    with _state_lock():
+        state = _load()
+        yield state
+        _save(state)
 
 
 def _save(state):
@@ -5111,29 +5130,43 @@ def _observe_drain_requests():
     return seen
 
 
-def main(argv):
-    args = [a for a in argv[1:] if a != "--user"]
-    if not args:
-        return 1
-    verb, rest = args[0], args[1:]
-
-    state = _load()
+def _record_call(state, argv, args):
     state.setdefault("calls", []).append(argv[1:])
     state.setdefault("lease_observations", []).append(_observe_lease(args))
     state.setdefault("drain_request_observations", []).append(
         {"args": args, "requests": _observe_drain_requests()}
     )
 
-    if verb == "list-units":
-        for unit in state.get("running_units", []):
-            print(f"{unit} loaded active running Orchestrator")
-        _save(state)
-        return 0
 
-    if verb == "restart":
-        unit = rest[0] if rest else ""
-        units = state.setdefault("units", {})
-        ustate = units.setdefault(unit, {})
+def _restart_event(state, event, unit, delta):
+    state["restarts_in_flight"] = state.get("restarts_in_flight", 0) + delta
+    state.setdefault("restart_events", []).append(
+        {"event": event, "unit": unit, "in_flight": state["restarts_in_flight"]}
+    )
+
+
+def _await_restart_barrier(barrier, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        with _state_lock():
+            if _load().get("restarts_in_flight", 0) >= barrier:
+                return
+        time.sleep(BARRIER_POLL_SECS)
+
+
+def _restart(argv, args, unit):
+    with _locked_state() as state:
+        _record_call(state, argv, args)
+        ustate = state.setdefault("units", {}).setdefault(unit, {})
+        barrier = ustate.get("restart_barrier")
+        barrier_timeout_secs = ustate.get("restart_barrier_timeout_secs", 20)
+        hold_secs = ustate.get("restart_hold_secs", 0)
+        _restart_event(state, "begin", unit, +1)
+    if barrier:
+        _await_restart_barrier(barrier, barrier_timeout_secs)
+    time.sleep(hold_secs)
+    with _locked_state() as state:
+        ustate = state.setdefault("units", {}).setdefault(unit, {})
         scenario = ustate.get("scenario", "stale")
         if scenario == "fresh":
             ustate["MainPID"] = ustate.get("MainPID", 1000) + 1
@@ -5145,7 +5178,28 @@ def main(argv):
         elif scenario == "delayed-fresh":
             ustate["restarted"] = True
             ustate["post_restart_shows"] = 0
-        _save(state)
+        _restart_event(state, "end", unit, -1)
+    return 0
+
+
+def main(argv):
+    args = [a for a in argv[1:] if a != "--user"]
+    if not args:
+        return 1
+    verb, rest = args[0], args[1:]
+
+    if verb == "restart":
+        return _restart(argv, args, rest[0] if rest else "")
+
+    with _locked_state() as state:
+        _record_call(state, argv, args)
+        return _answer(state, verb, rest)
+
+
+def _answer(state, verb, rest):
+    if verb == "list-units":
+        for unit in state.get("running_units", []):
+            print(f"{unit} loaded active running Orchestrator")
         return 0
 
     if verb == "show":
@@ -5189,7 +5243,6 @@ def main(argv):
         keys = fields.split(",") if fields else list(current.keys())
         for k in keys:
             print(current.get(k, "") if value_only else f"{k}={current.get(k, '')}")
-        _save(state)
         return 0
 
     return 1
