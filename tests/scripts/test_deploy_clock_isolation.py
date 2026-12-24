@@ -40,9 +40,11 @@ from nested_pytest_session import arming_conftest, run_nested_pytest
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
+    FM_ON_MERGE_CLOCK,
     PROTECTED_FILES,
     REDEPLOY_LEASE,
     SUPERVISION_STATE,
+    fleet_home,
 )
 
 import df_pytest_isolation
@@ -193,6 +195,19 @@ class TestTheProtectedTableIsFleetCoordinations:
         redirected = Path(os.environ[state_file.env_var]).resolve()
 
         assert redirected.is_relative_to(basetemp), (state_file.env_var, redirected)
+
+    def test_the_fm_on_merge_clock_is_change_detected(self) -> None:
+        assert FM_ON_MERGE_CLOCK.relpath in PROTECTED_DEPLOY_CLOCK_RELPATHS
+        assert FM_ON_MERGE_CLOCK.relpath not in REDIRECT_ONLY_RELPATHS
+
+    def test_this_session_redirects_the_fm_on_merge_clock(
+        self, tmp_path_factory: pytest.TempPathFactory,
+    ) -> None:
+        basetemp = tmp_path_factory.getbasetemp().resolve()
+        redirected = Path(os.environ[FM_ON_MERGE_CLOCK.env_var]).resolve()
+
+        assert redirected != (fleet_home() / FM_ON_MERGE_CLOCK.relpath).resolve()
+        assert redirected.is_relative_to(basetemp), redirected
 
 
 # The gitignored worktree-root vocabulary, .gitignore:15-17.  Spelled out here

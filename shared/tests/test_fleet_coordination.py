@@ -1,6 +1,6 @@
 """Tests for shared.fleet_coordination: the one home of fleet state paths and lease ages.
 
-Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1 and C2.
+Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1, C2 and C5.
 """
 
 from __future__ import annotations
@@ -23,11 +23,14 @@ import shared.fleet_coordination as fleet_coordination
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
+    FM_ON_MERGE_CLOCK,
+    FM_ON_MERGE_MIN_INTERVAL_SECS,
     HEARTBEAT_DIR,
     LEASE_MAX_AGE_SECS,
     PROTECTED_FILES,
     REDEPLOY_LEASE,
     SUPERVISION_STATE,
+    WATCH_CLOSURE,
     Acquired,
     FleetFile,
     Lease,
@@ -72,6 +75,21 @@ class TestTable:
             'data/fused-memory/last_redeploy_fused_memory.json', 'FM_DEPLOY_CLOCK', False
         ) == FM_DEPLOY_CLOCK
 
+    def test_fm_on_merge_clock_is_change_detected(self) -> None:
+        assert FleetFile(
+            'data/fused-memory/last_on_merge_restart_fused_memory.json', 'FM_ON_MERGE_CLOCK', False
+        ) == FM_ON_MERGE_CLOCK
+
+    def test_fm_on_merge_min_interval_is_four_hours(self) -> None:
+        assert FM_ON_MERGE_MIN_INTERVAL_SECS == 14400
+
+    def test_watch_closure_is_a_read_only_row_per_tier(self) -> None:
+        assert isinstance(WATCH_CLOSURE, MappingProxyType)
+        assert set(WATCH_CLOSURE) == set(Tier)
+        for row in WATCH_CLOSURE.values():
+            assert isinstance(row, tuple)
+            assert all(isinstance(entry, str) for entry in row)
+
     def test_redeploy_lease(self) -> None:
         assert FleetFile(
             'data/orchestrator/fleet_redeploy_lease.json', 'ORCH_FLEET_LEASE', True
@@ -95,6 +113,7 @@ class TestTable:
         assert (
             FLEET_DEPLOY_CLOCK,
             FM_DEPLOY_CLOCK,
+            FM_ON_MERGE_CLOCK,
             REDEPLOY_LEASE,
             *SUPERVISION_STATE.values(),
         ) == PROTECTED_FILES
