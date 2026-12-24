@@ -17,7 +17,7 @@ Pure: no I/O and no clock read.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import Any
 
@@ -76,9 +76,7 @@ def lineage_entry(metadata: Mapping[str, Any], project_root: str) -> LineageEntr
     facts = lineage_facts(metadata, project_root)
     done_stamped_at, done_kind = _done_provenance(metadata.get(DONE_PROVENANCE_KEY))
     return LineageEntry(
-        own_prd=facts.own_prd,
-        link=facts.link,
-        multi_link=facts.multi_link,
+        **{field.name: getattr(facts, field.name) for field in fields(facts)},
         done_stamped_at=done_stamped_at,
         done_kind=done_kind,
     )

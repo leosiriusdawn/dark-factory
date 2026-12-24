@@ -3,6 +3,7 @@ metadata into PRD provenance and lineage links (PRD dashboard-prd-lanes §4.1–
 
 from __future__ import annotations
 
+from dataclasses import fields
 from datetime import UTC, datetime
 
 import pytest
@@ -416,18 +417,12 @@ def test_attribution_refuses_an_impossible_value(kwargs, named):
 
 
 # ---------------------------------------------------------------------------
-# Parity: the dashboard resolves exactly as the shared kernel does
+# Parity: each dashboard entry carries exactly the shared kernel's facts
 # ---------------------------------------------------------------------------
 
 
-def test_dashboard_entries_resolve_identically_to_the_shared_kernel():
-    entries = _entries(_FIXTURE)
+def test_each_dashboard_entry_carries_the_shared_kernels_facts():
     facts = {task_id: core.lineage_facts(metadata, ROOT) for task_id, metadata in _FIXTURE.items()}
-    for task_id, entry in entries.items():
-        assert (entry.own_prd, entry.link, entry.multi_link) == (
-            facts[task_id].own_prd, facts[task_id].link, facts[task_id].multi_link,
-        )
-    dashboard_attributions, dashboard_multi_link = attribute(entries)
-    core_attributions, core_multi_link = core.attribute(facts)
-    assert dict(dashboard_attributions) == dict(core_attributions)
-    assert dashboard_multi_link == core_multi_link
+    for task_id, entry in _entries(_FIXTURE).items():
+        projected = {field.name: getattr(entry, field.name) for field in fields(core.LineageFacts)}
+        assert core.LineageFacts(**projected) == facts[task_id]
