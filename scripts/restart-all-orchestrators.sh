@@ -317,7 +317,7 @@ _REAPED_STATUS=0
 # docstring, task 3852).
 _DRAIN_VERDICT=""
 
-# The lease, CLI and knob helpers are defined HERE, above the argument parser,
+# The lease, CLI, knob and trap helpers are defined HERE, above the argument parser,
 # while every other function is defined below it: the path resolution right
 # after parsing needs fleet_cli, the EXIT trap armed after it needs
 # lease_release, and the knob checks under that trap need
@@ -457,9 +457,27 @@ drain_requests_release_all() {
     return 0
 }
 
+sweep_jobs_kill() {
+    # Ends every job sweep_batch launched and has not reaped.  Each job's
+    # children (a `sleep`, a `python3`) first, while they can still be found
+    # by parent pid, then the job, then a wait for it.  A job's traps are the
+    # defaults, so TERM ends it at once, mid-`sleep` included.  `pkill -P`
+    # matches by parent pid, not by a -f pattern, so it cannot match itself.
+    # Never fails: it runs in the EXIT trap.
+    local pid
+    for pid in "${!JOB_UNIT[@]}"; do
+        pkill -TERM -P "$pid" 2>/dev/null || true
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    return 0
+}
+
 release_sweep_state() {
-    # The EXIT trap.  Requests first, so no halt outlives the lease entry that
-    # says a sweep is running.
+    # The EXIT trap.  Jobs first, so no gate can re-write a request after the
+    # release; requests before the lease, so no halt outlives the lease entry
+    # that says a sweep is running.
+    sweep_jobs_kill
     drain_requests_release_all
     lease_release
 }
