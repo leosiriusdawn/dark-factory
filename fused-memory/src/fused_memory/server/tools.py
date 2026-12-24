@@ -25,6 +25,7 @@ from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
 from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type
+from shared.pin_vocab import PinActor
 from shared.project_layout import park_eviction_requests_db, scheduler_overrides_db
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.scheduler_overrides import (
@@ -442,7 +443,9 @@ class _CascadePreflightOutcome(NamedTuple):
 # shared.scheduler_overrides owns both SQLite files: their schemas, the
 # connection setup, the transactions and the argument validation.  The tools
 # below call it through asyncio.to_thread and issue no SQL of their own; these
-# helpers are the synchronous bodies of those hops.  Constructing a store
+# helpers are the synchronous bodies of those hops.  Each write is journaled by
+# the store in its own transaction (scheduler_overrides.db::pin_transitions),
+# attributed to fused-memory.  Constructing a store
 # creates its file, so each write helper runs the store's own argument check
 # first: input the tool rejects leaves no database behind.  The one exception is
 # reorder_pin_queue's set-equality check, which needs the current pin set and
@@ -475,17 +478,22 @@ def _set_override_sync(
         pin_order=pin_order,
         reserve_now=reserve_now,
         ttl_until=ttl_until,
+        actor=PinActor.FUSED_MEMORY,
     )
 
 
 def _clear_override_sync(project_root: str, task_id: str, field: str | None) -> None:
     validate_clear_field(field)
-    _override_store(project_root).clear_override(project_root, task_id, field)
+    _override_store(project_root).clear_override(
+        project_root, task_id, field, actor=PinActor.FUSED_MEMORY,
+    )
 
 
 def _reorder_pin_queue_sync(project_root: str, ordered_task_ids: list[str] | str) -> None:
     normalize_reorder_ids(ordered_task_ids)
-    _override_store(project_root).reorder_pin_queue(project_root, ordered_task_ids)
+    _override_store(project_root).reorder_pin_queue(
+        project_root, ordered_task_ids, actor=PinActor.FUSED_MEMORY,
+    )
 
 
 def _pin_queue_sync(project_root: str) -> list[dict[str, Any]]:
