@@ -23,7 +23,11 @@ and :class:`RefusalStreakPause`, and the scheduler's per-task last-refusal
 map (``scheduler.py::Scheduler._queued_work_refusals``), are dropped at a
 restart: the set is tried once more and a streak starts again.  Owners: task
 12588 (T4) and task 12589 (T5).  An open storm-escape or pause escalation is
-closed at start-up by ``resolve_orphaned`` (task 12881).
+closed at start-up by ``resolve_orphaned`` (task 12881).  A task confirmed to
+conflict with main alone is not among the dropped stores: it is restored from
+its git-ref ledger by
+``orchestrator/src/orchestrator/queued_work_main_conflicts.py::MainConflicts``
+(task 14698), and reaches the claim as ``ClaimFacts.ordinary_only``.
 """
 
 from __future__ import annotations
