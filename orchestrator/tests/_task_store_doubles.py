@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock
 
 from shared.task_metadata_wire import MetadataMode
 
+from orchestrator.task_write import MetadataWriteFailed
+
 
 class TaskStoreDouble:
     """Task records in one dict; every write is logged in ``calls``."""
@@ -54,17 +56,19 @@ class TaskStoreDouble:
 
     async def update_task(
         self, task_id: str, metadata: dict[str, Any], *, metadata_mode: MetadataMode,
-    ) -> bool:
-        """Refuse (return False) a patch carrying any of ``refused_metadata_keys``."""
+    ) -> None:
+        """Refuse a patch carrying any of ``refused_metadata_keys`` by raising, as the store does."""
         self.calls.append(('update_task', task_id, copy.deepcopy(metadata), metadata_mode))
-        if self.refused_metadata_keys & metadata.keys():
-            return False
+        refused = self.refused_metadata_keys & metadata.keys()
+        if refused:
+            raise MetadataWriteFailed.refused(task_id, {
+                'error': f'refused keys {sorted(refused)}', 'error_type': 'LockCharterViolation',
+            })
         task = self.tasks[task_id]
         if metadata_mode == 'replace':
             task['metadata'] = copy.deepcopy(metadata)
         else:
             task['metadata'] = {**task['metadata'], **copy.deepcopy(metadata)}
-        return True
 
     async def set_task_status(self, task_id: str, status: str, **_: Any) -> None:
         self.calls.append(('set_task_status', task_id, status))
