@@ -1102,15 +1102,54 @@ def _abandon_by_error(tmp_path):
 )
 def test_drain_is_never_abandoned_after_the_signal(tmp_path, abandon, rc):
     returncode, stdout, stderr = abandon(tmp_path)
-    state = _state(tmp_path)
-    context = f"stdout={stdout!r} stderr={stderr!r} state={state!r}"
+    context = f"stdout={stdout!r} stderr={stderr!r} state={_state(tmp_path)!r}"
     assert returncode == rc, context
-    assert state["systemctl_calls"].count(["restart", "--no-block", UNIT]) == 1, context
-    assert ["restart", UNIT] not in state["systemctl_calls"], context
     (abandoned,) = [line for line in stderr.splitlines() if "drain abandoned" in line]
     assert re.search(rf"\b{rc}\b", abandoned), context
+    _assert_abandoned_drain_restarted(tmp_path, context)
+
+
+def _assert_abandoned_drain_restarted(tmp_path, context):
+    calls = _state(tmp_path)["systemctl_calls"]
+    assert calls.count(["restart", "--no-block", UNIT]) == 1, context
+    assert ["restart", UNIT] not in calls, context
     assert not _lease_path(tmp_path).exists(), _lease_path(tmp_path).read_text()
     assert not _fm_held(tmp_path)
+
+
+def _run_with_unwritable_stderr(tmp_path, stderr_kind):
+    """Abandon a drain by a set -e error after SIGUSR1 while stderr cannot be
+    written: closed, full (every write fails ENOSPC), or a pipe whose reader
+    is gone (the deterministic form of a dead `| tee`)."""
+    env = _script_env(tmp_path, env={**_ABANDONED_DRAIN_ENV, "DRAIN_POLL_INTERVAL": "not-a-number"})
+    spawn = {"env": env, "stdout": subprocess.PIPE, "text": True, "timeout": 30}
+    if stderr_kind == "closed":
+        return subprocess.run(
+            ["bash", "-c", 'exec 2>&-; exec bash "$0" --drain', str(SCRIPT)], **spawn,
+        )
+    argv = ["bash", str(SCRIPT), "--drain"]
+    if stderr_kind == "full":
+        with open("/dev/full", "w") as full:
+            return subprocess.run(argv, stderr=full, **spawn)
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        return subprocess.run(argv, stderr=write_end, **spawn)
+    finally:
+        os.close(write_end)
+
+
+@pytest.mark.defect("review:9795:0ff9914145ac")
+@pytest.mark.parametrize(
+    ("stderr_kind", "rc"),
+    [("closed", 1), ("full", 1), ("reader-gone", 141)],
+    ids=["closed", "full", "reader-gone"],
+)
+def test_an_abandoned_drain_restarts_even_when_stderr_cannot_be_written(tmp_path, stderr_kind, rc):
+    result = _run_with_unwritable_stderr(tmp_path, stderr_kind)
+    context = f"stdout={result.stdout!r} state={_state(tmp_path)!r}"
+    assert result.returncode == rc, context
+    _assert_abandoned_drain_restarted(tmp_path, context)
 
 
 def test_a_drain_refused_before_the_signal_restarts_nothing(tmp_path):
