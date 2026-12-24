@@ -65,6 +65,11 @@ PIPELINE_STAGES: Mapping[type[BaseStage], StageId] = MappingProxyType({
 
 _RECON_REPORT_PORT_DEFAULT: int = ServerConfig.model_fields['recon_report_port'].default
 _CYCLE_FENCE = datetime(2026, 1, 1, tzinfo=UTC)
+_REQUIRED_COLLABORATOR_KEYWORDS = frozenset({'memory_service', 'taskmaster', 'journal', 'config'})
+_COLLABORATOR_KEYWORDS = _REQUIRED_COLLABORATOR_KEYWORDS | {
+    'usage_gate', 'cost_store', 'known_projects', 'recon_report_port', 'recon_report_state',
+    'escalation_url', 'escalation_queue', 'degenerate_lock_busy_streaks',
+}
 
 
 def stage_input_names(stage_id: StageId) -> frozenset[str]:
@@ -93,8 +98,13 @@ def _stage_inputs(stage_cls: type[BaseStage], stage_id: StageId, keywords: dict[
 
 
 def _collaborators(stage_cls: type[BaseStage], keywords: dict[str, Any]) -> StageCollaborators:
-    """Pop the collaborator keywords out of *keywords* into one StageCollaborators."""
-    missing = sorted({'memory_service', 'taskmaster', 'journal', 'config'} - keywords.keys())
+    """Pop the collaborator keywords out of *keywords* into one StageCollaborators, or pop a ready ``collaborators=``."""
+    if 'collaborators' in keywords:
+        given = sorted(keywords.keys() & _COLLABORATOR_KEYWORDS)
+        if given:
+            raise TypeError(f'{stage_cls.__name__}: pass collaborators= or collaborator keywords {given}, not both')
+        return keywords.pop('collaborators')
+    missing = sorted(_REQUIRED_COLLABORATOR_KEYWORDS - keywords.keys())
     if missing:
         raise TypeError(f'{stage_cls.__name__} needs collaborator keywords {missing}')
     escalation_url = keywords.pop('escalation_url', None)
@@ -155,7 +165,7 @@ def build_stage(stage_cls: type[S], deps: Mapping[str, Any] = MappingProxyType({
     merged = {**deps, **keywords}
     stage_id = _stage_id(stage_cls, merged)
     inputs = _stage_inputs(stage_cls, stage_id, merged)
-    collaborators = merged.pop('collaborators') if 'collaborators' in merged else _collaborators(stage_cls, merged)
+    collaborators = _collaborators(stage_cls, merged)
     stray = sorted(merged.keys() - {'scope'})
     if stray:
         raise TypeError(

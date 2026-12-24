@@ -147,6 +147,20 @@ def test_inputs_and_input_keywords_together_are_refused():
         build_stage(MemoryConsolidator, mock_stage_deps(), inputs=Stage1Inputs(), episode_limit=1)
 
 
+def test_collaborators_and_collaborator_keywords_together_are_refused():
+    stage = build_stage(IntegrityCheck, mock_stage_deps())
+
+    with pytest.raises(TypeError) as excinfo:
+        build_stage(
+            IntegrityCheck, scope=stage.scope, collaborators=stage.collaborators, escalation_queue=MagicMock(),
+        )
+
+    message = str(excinfo.value)
+    assert 'pass collaborators= or collaborator keywords' in message
+    assert "'escalation_queue'" in message
+    assert 'stage input' not in message
+
+
 def test_rebuild_stage_refuses_an_input_its_stage_does_not_take():
     stage = build_stage(IntegrityCheck, mock_stage_deps())
 
