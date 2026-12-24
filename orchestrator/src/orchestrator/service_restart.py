@@ -54,6 +54,7 @@ from __future__ import annotations
 # here (amendment: reviewer_comprehensive flagged this coupling as
 # low-priority test-infra debt).
 import asyncio  # noqa: F401
+import enum
 import json
 import logging
 import time
@@ -208,6 +209,15 @@ async def schedule_detached_systemd_restart(
 # ---------------------------------------------------------------------------
 # Coordinator
 # ---------------------------------------------------------------------------
+
+
+class _Refusal(enum.Enum):
+    """A gate that stopped ``maybe_restart`` from firing an armed restart."""
+
+    PRECONDITION_UNSATISFIED = enum.auto()
+    MERGE_PHASE_HELD = enum.auto()
+    MIN_INTERVAL = enum.auto()
+    SWEEP_IN_FLIGHT = enum.auto()
 
 
 class StaleServiceRestartCoordinator:
@@ -483,6 +493,10 @@ class StaleServiceRestartCoordinator:
         # exhausted-transient, successful-fire) in maybe_restart, so
         # pending=True iff _first_pending_monotonic is not None.
         self._first_pending_monotonic: float | None = None
+        # The refusal _log_refusal_once last logged. Cleared when note_merge
+        # arms a new pending episode and when maybe_restart gets past every
+        # gate to a fire attempt, so the next refusal after either is logged.
+        self._last_refusal: _Refusal | None = None
 
     # ------------------------------------------------------------------
     # Properties
@@ -497,6 +511,20 @@ class StaleServiceRestartCoordinator:
     def enabled(self) -> bool:
         """True if the coordinator is enabled."""
         return self._enabled
+
+    @property
+    def owed_age_secs(self) -> float | None:
+        """Seconds on ``clock`` since the pending restart was first armed.
+
+        None when no restart is pending. A re-arm does not reset it; this is
+        the age ``force_fire_after_secs`` is measured against.
+        """
+        return self._owed_age_at(self._clock())
+
+    def _owed_age_at(self, now: float) -> float | None:
+        if self._first_pending_monotonic is None:
+            return None
+        return now - self._first_pending_monotonic
 
     # ------------------------------------------------------------------
     # API
@@ -547,6 +575,7 @@ class StaleServiceRestartCoordinator:
         now = self._clock()
         if not self._pending:
             self._first_pending_monotonic = now
+            self._last_refusal = None
         self._pending = True
         self._last_request_monotonic = now
         self._trigger_task_ids.append(task_id)
@@ -597,11 +626,11 @@ class StaleServiceRestartCoordinator:
             return False
 
         now = self._clock()
-        first_pending = self._first_pending_monotonic
+        owed = self._owed_age_at(now)
         force_fire = (
             self._force_fire_after_secs > 0
-            and first_pending is not None
-            and (now - first_pending) >= self._force_fire_after_secs
+            and owed is not None
+            and owed >= self._force_fire_after_secs
         )
 
         if not force_fire:
@@ -622,17 +651,19 @@ class StaleServiceRestartCoordinator:
                     )
                     return False
                 if not satisfied:
-                    logger.info(
-                        f'{self._service_name} restart deferred: restart_precondition'
-                        ' not satisfied (pending retained).',
+                    self._log_refusal_once(
+                        _Refusal.PRECONDITION_UNSATISFIED,
+                        '%s restart deferred: restart_precondition not satisfied'
+                        ' (pending retained).',
+                        self._service_name,
                     )
                     return False
         else:
-            # force_fire is only True when the `and` chain above proved
-            # first_pending is not None; re-assert so the type checker
-            # narrows it here too (its own narrowing doesn't survive past
-            # the boolean expression that produced `force_fire`).
-            assert first_pending is not None
+            # force_fire is only True when the `and` chain above proved owed
+            # is not None; re-assert so the type checker narrows it here too
+            # (its own narrowing doesn't survive past the boolean expression
+            # that produced `force_fire`).
+            assert owed is not None
             # Bounded pre-enqueue MERGE-phase hold (task 2753). Defer the
             # force-fire while a MERGE-phase workflow is still racing to the
             # durable merge journal (merge_phase_hold() truthy), but ONLY up to
@@ -644,7 +675,6 @@ class StaleServiceRestartCoordinator:
             # to fire), preserving force-fire's anti-starvation guarantee; the
             # durable-queue crash-recovery + graceful SIGTERM remain the safety
             # net for the rare workflow still un-enqueued at the ceiling.
-            owed = now - first_pending
             ceiling = self._force_fire_after_secs + self._merge_phase_grace_secs
             if self._merge_phase_hold is not None and owed < ceiling:
                 try:
@@ -658,26 +688,19 @@ class StaleServiceRestartCoordinator:
                         exc_info=True,
                     )
                 if held:
-                    logger.info(
-                        f'{self._service_name} restart force-fire HELD: a'
-                        ' pre-enqueue MERGE-phase workflow is racing to the'
-                        ' durable journal (owed %.0fs < %.0fs ceiling ='
-                        ' force_fire_after %.0fs + merge_phase_grace %.0fs);'
-                        ' pending retained.',
+                    self._log_refusal_once(
+                        _Refusal.MERGE_PHASE_HELD,
+                        '%s restart force-fire HELD: a pre-enqueue MERGE-phase'
+                        ' workflow is racing to the durable journal (owed %.0fs <'
+                        ' %.0fs ceiling = force_fire_after %.0fs + merge_phase_grace'
+                        ' %.0fs); pending retained.',
+                        self._service_name,
                         owed,
                         ceiling,
                         self._force_fire_after_secs,
                         self._merge_phase_grace_secs,
                     )
                     return False
-            logger.warning(
-                f'{self._service_name} restart FORCE-FIRING: pending restart owed'
-                ' %.0fs (>= %.0fs bound) — bypassing agents_idle, the debounce, and'
-                ' the merge-drain preference; the min_interval clock is still'
-                ' honored.',
-                now - first_pending,
-                self._force_fire_after_secs,
-            )
 
         # Restart-safe minimum-interval rate cap (wall-clock). Enforced AFTER
         # every other gate so it only ever gates an otherwise-ready fire. When
@@ -689,9 +712,10 @@ class StaleServiceRestartCoordinator:
         ):
             elapsed = self._wall_clock() - self._last_fire_wall
             if elapsed < self._min_interval_secs:
-                logger.info(
-                    f'{self._service_name} skip redeploy: %.0fs since last,'
-                    ' %.0fs cap (pending retained).',
+                self._log_refusal_once(
+                    _Refusal.MIN_INTERVAL,
+                    '%s skip redeploy: %.0fs since last, %.0fs cap (pending retained).',
+                    self._service_name,
                     elapsed,
                     self._min_interval_secs,
                 )
@@ -710,18 +734,31 @@ class StaleServiceRestartCoordinator:
         # anchor, identical to the cap above: the restart fires on the first
         # tick after the sweep finishes rather than waiting to be re-armed.
         if self._lease_tier is not None:
-            now = self._wall_clock()
-            reading = classify(self._lease_tier, now=now, log=logger.warning)
+            wall_now = self._wall_clock()
+            reading = classify(self._lease_tier, now=wall_now, log=logger.warning)
             if reading.held:
-                logger.info(
+                self._log_refusal_once(
+                    _Refusal.SWEEP_IN_FLIGHT,
                     '%s skip redeploy: a %s restart sweep is already in flight'
                     ' (%s, %s); pending retained.',
                     self._service_name,
                     self._lease_tier.value,
                     reading.state.value,
-                    describe(reading.lease, now=now),
+                    describe(reading.lease, now=wall_now),
                 )
                 return False
+
+        self._last_refusal = None
+        if force_fire:
+            logger.warning(
+                '%s restart FORCE-FIRING: pending restart owed %.0fs (>= %.0fs'
+                ' bound) — firing past agents_idle, the debounce, and the'
+                ' merge-drain preference; the min_interval clock and the sweep'
+                ' gate both passed.',
+                self._service_name,
+                owed,
+                self._force_fire_after_secs,
+            )
 
         # Snapshot trigger metadata before clearing
         trigger_task_ids = list(self._trigger_task_ids)
@@ -829,6 +866,17 @@ class StaleServiceRestartCoordinator:
             self._persist_last_fire_wall(self._last_fire_wall)
 
         return True
+
+    def _log_refusal_once(self, reason: _Refusal, msg: str, *args: object) -> None:
+        """INFO-log ``msg`` unless ``reason`` is the refusal last logged.
+
+        ``maybe_restart`` runs every tick and one refusing gate can hold a
+        pending restart for days, so only a change of reason is news.
+        """
+        if self._last_refusal is reason:
+            return
+        self._last_refusal = reason
+        logger.info(msg, *args)
 
     async def _default_restart_executor(self) -> None:
         """Fire-and-forget: spawn the restart script detached.

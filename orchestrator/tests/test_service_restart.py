@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -1888,6 +1889,7 @@ def _make_force_fire_coordinator(
     merge_phase_hold=None,
     merge_phase_grace_secs: float = 0.0,
     lease_tier: Tier | None = None,
+    state_path: Path | None = None,
 ) -> tuple[StaleServiceRestartCoordinator, list[float], list[float], AsyncMock]:
     """Build a coordinator with independently-mutable monotonic (owed-age +
     debounce) and wall (min-interval rate cap) clocks.
@@ -1897,10 +1899,10 @@ def _make_force_fire_coordinator(
     directly, mirroring ``_make_coordinator_with_mutable_clock`` and
     ``_make_rate_capped_coordinator`` above.
 
-    ``merge_phase_hold`` / ``merge_phase_grace_secs`` (task 2753) and
-    ``lease_tier`` (task 4755, S24 C2) are passed to the
-    constructor ONLY when set, so existing callers stay byte-identical (they
-    never construct with the new kwargs).
+    ``merge_phase_hold`` / ``merge_phase_grace_secs`` (task 2753),
+    ``lease_tier`` (task 4755, S24 C2) and ``state_path`` (task 7278) are
+    passed to the constructor ONLY when set, so existing callers stay
+    byte-identical (they never construct with the new kwargs).
     """
     git_ops = MagicMock()
     git_ops.get_merge_diff_files = AsyncMock(
@@ -1918,6 +1920,8 @@ def _make_force_fire_coordinator(
         extra_kwargs['merge_phase_grace_secs'] = merge_phase_grace_secs
     if lease_tier is not None:
         extra_kwargs['lease_tier'] = lease_tier
+    if state_path is not None:
+        extra_kwargs['state_path'] = state_path
 
     coord = StaleServiceRestartCoordinator(
         git_ops=git_ops,
@@ -2427,3 +2431,174 @@ async def test_a_missing_lease_fires_silently(lease_env: dict[str, str], caplog)
     assert not [r for r in caplog.records if 'lease' in r.message.lower()], (
         f'an absent lease must be silent; got {[r.message for r in caplog.records]!r}'
     )
+
+
+# ---------------------------------------------------------------------------
+# Refusal and FORCE-FIRING logging (task 7278). maybe_restart runs every tick,
+# and one refusing gate (the 72h min_interval cap, a running sweep) can hold a
+# pending restart for days: the dark_factory coordinator logged "FORCE-FIRING
+# ... skip redeploy ... 259200s cap" every 15 s (plans/
+# reify-merge-stall-2026-10-20.md, D3). A refusal is now logged once per run
+# of the same reason, and FORCE-FIRING only beside a real fire attempt.
+# ---------------------------------------------------------------------------
+
+_LOGGER = 'orchestrator.service_restart'
+
+
+def _last_fire_state(tmp_path: Path, *, ts: float) -> Path:
+    state_path = tmp_path / 'last-fire.json'
+    state_path.write_text(json.dumps({'ts': ts}), encoding='utf-8')
+    return state_path
+
+
+def _logged(caplog: pytest.LogCaptureFixture, needle: str) -> int:
+    return sum(needle in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_a_refusing_min_interval_clock_logs_once_and_force_fire_only_at_the_fire(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Refusing ticks log one skip line and no FORCE-FIRING; the fire that
+    follows once the clock opens carries the FORCE-FIRING line, and the next
+    pending episode's first refusal is logged again."""
+    coord, current_time, wall_now, executor = _make_force_fire_coordinator(
+        force_fire_after_secs=4500.0,
+        min_interval_secs=259200.0,
+        wall_now=[1_000_000.0],
+        state_path=_last_fire_state(tmp_path, ts=1_000_000.0 - 3600.0),
+    )
+    await coord.note_merge('task-1', 'base', 'head')
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        for tick in range(3):
+            current_time[0] = 4500.0 + 15.0 * tick
+            assert await coord.maybe_restart(agents_idle=False) is False
+        assert _logged(caplog, 'skip redeploy') == 1
+        assert _logged(caplog, 'FORCE-FIRING') == 0
+        executor.assert_not_awaited()
+
+        wall_now[0] += 259200.0
+        assert await coord.maybe_restart(agents_idle=False) is True
+        assert _logged(caplog, 'FORCE-FIRING') == 1
+        executor.assert_awaited_once()
+
+        caplog.clear()
+        await coord.note_merge('task-2', 'base', 'head')
+        current_time[0] += 4500.0
+        for _ in range(2):
+            assert await coord.maybe_restart(agents_idle=False) is False
+    assert _logged(caplog, 'skip redeploy') == 1
+    assert _logged(caplog, 'FORCE-FIRING') == 0
+    executor.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_each_change_of_refusal_reason_logs_once(
+    lease_env: dict[str, str], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The min_interval cap refuses, then a held sweep refuses twice: one skip
+    line per reason."""
+    coord, current_time, wall_now, executor = _ready_coordinator(
+        Tier.ORCHESTRATOR_FLEET,
+        min_interval_secs=259200.0,
+        wall_now=[1_000_000.0],
+        state_path=_last_fire_state(tmp_path, ts=1_000_000.0 - 3600.0),
+    )
+    await coord.note_merge('task-1', 'base', 'head')
+    current_time[0] = 301.0
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        assert await coord.maybe_restart(agents_idle=True) is False
+        wall_now[0] += 259200.0
+        with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, lease_env):
+            for _ in range(2):
+                assert await coord.maybe_restart(agents_idle=True) is False
+
+    skips = [r.message for r in caplog.records if 'skip redeploy' in r.message]
+    assert len(skips) == 2, skips
+    assert 'cap (pending retained)' in skips[0]
+    assert 'sweep is already in flight' in skips[1]
+    executor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_after_a_failed_fire_attempt_logs_again(
+    lease_env: dict[str, str], caplog: pytest.LogCaptureFixture
+) -> None:
+    """A transient executor failure keeps the restart pending, and the refusal
+    logged before that attempt is news again after it."""
+    executor = AsyncMock(side_effect=RuntimeError('systemd-run hiccup'))
+    coord, current_time, _, _ = _ready_coordinator(
+        Tier.ORCHESTRATOR_FLEET, restart_executor=executor
+    )
+    await coord.note_merge('task-1', 'base', 'head')
+    current_time[0] = 301.0
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, lease_env):
+            assert await coord.maybe_restart(agents_idle=True) is False
+        assert await coord.maybe_restart(agents_idle=True) is False
+        assert coord.is_pending is True
+        with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, lease_env):
+            assert await coord.maybe_restart(agents_idle=True) is False
+
+    assert _logged(caplog, 'skip redeploy') == 2
+    executor.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_unsatisfied_restart_precondition_logs_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    coord, current_time, _, executor = _make_force_fire_coordinator(
+        force_fire_after_secs=4500.0,
+        restart_precondition=lambda: False,
+        debounce_secs=300.0,
+    )
+    await coord.note_merge('task-1', 'base', 'head')
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        for tick in range(3):
+            current_time[0] = 301.0 + 15.0 * tick
+            assert await coord.maybe_restart(agents_idle=True) is False
+
+    assert _logged(caplog, 'restart_precondition not satisfied') == 1
+    executor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_held_merge_phase_logs_once(caplog: pytest.LogCaptureFixture) -> None:
+    coord, current_time, _, executor = _make_force_fire_coordinator(
+        force_fire_after_secs=4500.0,
+        merge_phase_hold=lambda: True,
+        merge_phase_grace_secs=600.0,
+    )
+    await coord.note_merge('task-1', 'base', 'head')
+
+    with caplog.at_level(logging.INFO, logger=_LOGGER):
+        for tick in range(3):
+            current_time[0] = 4500.0 + 15.0 * tick
+            assert await coord.maybe_restart(agents_idle=False) is False
+
+    assert _logged(caplog, 'force-fire HELD') == 1
+    executor.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_owed_age_secs_counts_from_the_first_arm_until_the_fire() -> None:
+    """None while nothing is pending, measured from the first arm across a
+    re-arm, and None again once the restart fires."""
+    coord, current_time, _, _ = _make_force_fire_coordinator(force_fire_after_secs=4500.0)
+    assert coord.owed_age_secs is None
+
+    current_time[0] = 100.0
+    await coord.note_merge('task-1', 'base', 'head')
+    current_time[0] = 400.0
+    await coord.note_merge('task-2', 'base2', 'head2')
+    current_time[0] = 1000.0
+    assert coord.owed_age_secs == 900.0
+
+    current_time[0] = 4600.0
+    assert await coord.maybe_restart(agents_idle=False) is True
+    assert coord.owed_age_secs is None
