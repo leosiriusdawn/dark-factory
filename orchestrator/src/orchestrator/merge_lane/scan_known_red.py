@@ -45,7 +45,8 @@ __all__ = [
 class ScanBookOutcome:
     """What the book made of one applied scan.
 
-    *armed*: the scan's main_failed checks open in the book; *uncounted*: the members whose release
+    *armed*: the scan's main_failed checks open in the book as collecting entries, the only kind a
+    dispatch may cover (a file that does not collect is owned, never covered); *uncounted*: the members whose release
     those checks alone explain, within the release cap; *release_rows*: their ``merge_main_red_release`` rows.
     """
 
@@ -84,7 +85,7 @@ async def _outcome(
     proven = _failed_twice_on_root(mapped, runs)
     if proven:
         await arm_confirmed(book, proven, scan.root_commit, source=ArmSource.SCAN)
-    open_checks = {entry.check: entry for entry in book.open()}
+    open_checks = {entry.check: entry for entry in book.open() if entry.collects}
     armed = {check: file_check for check, file_check in mapped.items() if file_check in open_checks}
     if not armed:
         return UNCHANGED

@@ -56,6 +56,7 @@ from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 T = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_t.py::test_t')
 U = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_u.py::test_u')
 V = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_v.py::test_v')
+W = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_w.py')
 LINT = Check(kind=CheckKind.LINT, module='orchestrator', test_id=None)
 FAIL, PASS, ERROR = CheckStatus.FAIL, CheckStatus.PASS, CheckStatus.ERROR
 RED_MODULES = frozenset({'orchestrator'})
@@ -221,6 +222,22 @@ class TestScanBookOutcome:
         assert outcome.probes(verdict) is True
         assert outcome.uncounted == frozenset()
         assert outcome.release_rows == ()
+
+    async def test_a_main_file_that_does_not_collect_is_recorded_but_keeps_the_probe_and_the_count(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await make_book(tmp_path, mode='on')
+        scan = scan_of(W, red_test_modules=RED_MODULES)
+        runs = [run('root', {W: FAIL}), run('tip', {W: FAIL})]
+        verdict = attribute(scan, runs)
+        assert verdict.main_failed == (W,)
+
+        outcome = await scan_book_outcome(scene.book, scan, runs, verdict)
+
+        [entry] = scene.book.open()
+        assert (entry.check.test_id, entry.collects, entry.armed_by) == (W.test_id, False, ArmSource.SCAN)
+        assert outcome == UNCHANGED
+        assert outcome.probes(verdict) is True
 
     async def test_past_the_release_cap_the_release_is_counted(self, tmp_path: Path) -> None:
         scene = await make_book(tmp_path, mode='on', release_cap=1)
