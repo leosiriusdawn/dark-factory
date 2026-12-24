@@ -4058,7 +4058,8 @@ def _max_restarts_in_flight(state):
 
 _DERIVED_CEILING_LINE = re.compile(
     r"^sweep-wide drain verify-wait ceiling: (?P<ceiling>\d+)s, derived for "
-    r"(?P<units>\d+) unit\(s\) under the (?P<lease>\d+)s orchestrator-fleet lease$",
+    r"(?P<units>\d+) unit\(s\) restarted at most (?P<cap>\d+) at a time under the "
+    r"(?P<lease>\d+)s orchestrator-fleet lease$",
     re.MULTILINE,
 )
 
@@ -4089,25 +4090,40 @@ def _idle_fleet_sweep(tmp_path, units, env):
 
 
 @pytest.mark.parametrize(
-    ("running", "only", "lease_max_age", "ceiling", "units"),
+    ("running", "only", "lease_max_age", "cap", "ceiling", "units"),
     [
-        pytest.param(8, False, 14400, 10380, 8, id="eight-units"),
-        pytest.param(9, False, 14400, 9960, 9, id="a-ninth-unit-lowers-it-by-one-later-unit-term"),
-        pytest.param(1, False, 7200, 6120, 1, id="the-lease-is-read-through-the-cli"),
-        pytest.param(3, True, 14400, 13320, 1, id="only-counts-the-units-it-restarts"),
-        pytest.param(1, False, 1000, 0, 1, id="clamped-never-negative"),
+        # 14400 - 1080 - ceil(7/2) x 420
+        pytest.param(8, False, 14400, None, 11640, 8, id="eight-units"),
+        pytest.param(
+            9, False, 14400, None, 11640, 9,
+            id="a-ninth-unit-inside-the-last-restart-wave-keeps-it",
+        ),
+        pytest.param(
+            10, False, 14400, None, 11220, 10,
+            id="a-unit-opening-a-new-restart-wave-lowers-it-by-one-later-unit-term",
+        ),
+        pytest.param(8, False, 14400, 1, 10380, 8, id="a-cap-of-one-keeps-the-serial-arithmetic"),
+        pytest.param(8, False, 14400, 3, 12060, 8, id="a-cap-of-three"),
+        pytest.param(1, False, 7200, None, 6120, 1, id="the-lease-is-read-through-the-cli"),
+        pytest.param(3, True, 14400, None, 13320, 1, id="only-counts-the-units-it-restarts"),
+        pytest.param(1, False, 1000, None, 0, 1, id="clamped-never-negative"),
     ],
 )
 def test_an_unset_sweep_ceiling_is_derived_from_the_unit_count_and_the_lease(
-    tmp_path, running, only, lease_max_age, ceiling, units,
+    tmp_path, running, only, lease_max_age, cap, ceiling, units,
 ):
     """With ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS unset, the ceiling is derived
-    at sweep start from the units this sweep restarts and the orchestrator-fleet
-    lease max-age, and printed once, so a fleet that grows a unit gets a lower
-    ceiling instead of a sweep that outlasts its lease."""
+    at sweep start from the units this sweep restarts, how many it restarts at
+    once and the orchestrator-fleet lease max-age, and printed once, so a fleet
+    that grows a unit gets a lower ceiling instead of a sweep that outlasts its
+    lease."""
     fleet = [synthetic_unit(f"fleet-{i}") for i in range(running)]
     bin_dir, state_path, fleet_dir, trace_path, env = _idle_fleet_sweep(
-        tmp_path, fleet, {"ORCH_FLEET_LEASE_MAX_AGE_SECS": str(lease_max_age)},
+        tmp_path, fleet,
+        {
+            "ORCH_FLEET_LEASE_MAX_AGE_SECS": str(lease_max_age),
+            **({"ORCH_RESTART_CONCURRENCY": str(cap)} if cap else {}),
+        },
     )
     extra_args = ["--drain", *(["--only", fleet[0]] if only else [])]
 
@@ -4118,7 +4134,10 @@ def test_an_unset_sweep_ceiling_is_derived_from_the_unit_count_and_the_lease(
     context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
     assert result.returncode == 0, context
     assert _derived_ceilings(result.stdout) == [
-        {"ceiling": str(ceiling), "units": str(units), "lease": str(lease_max_age)},
+        {
+            "ceiling": str(ceiling), "units": str(units), "cap": str(cap or 2),
+            "lease": str(lease_max_age),
+        },
     ], f"expected one derived-ceiling line. {context}"
 
 
@@ -4158,6 +4177,7 @@ def test_a_set_sweep_ceiling_above_the_derived_safe_value_warns(tmp_path, knob_v
             if "WARNING" in line
             and f"ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS={knob_value}" in line
             and "13320s" in line
+            and "restarted at most 2 at a time" in line
         ]
         assert len(warnings) == 1, f"expected one WARNING naming the safe 13320s. {context}"
     else:
