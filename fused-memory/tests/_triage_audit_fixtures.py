@@ -477,21 +477,25 @@ class TrialBuilder:
         action: ObservedAction | None = ObservedAction.KEEP,
         tag: str | None = None,
         pair: TrialPair | None = None,
-        linked: bool = True,
+        linked: bool | None = None,
         project_id: str = PROJECT,
         policy_digest: str = VERDICT_POLICY,
         treated: bool = False,
     ) -> TrialRecord:
         """One settled trial; *action* None leaves its evaluation pending (no verdict).
 
-        The trial's pair is tagged with *write_key* unless *tag* says otherwise,
-        and its durable write links to the pair's parent unless *linked* is False.
+        The trial's pair is tagged with *write_key* unless *tag* says otherwise.
+        *linked* says whether its durable write links to the pair's parent; None
+        means the mode's own write: linked, or standalone when *treated*.
         *treated* makes it a separation the live writer applied: its verdict is
         recorded while the trial is still OFFERED, and its receipt stores a
         standalone that names the pair's parent exactly when it asks for a preview.
         """
         if treated and action not in SEPARATIONS:
             raise ValueError(f'a treated trial is a separation, not {action}')
+        if treated and linked:
+            raise ValueError('a treated trial stores a standalone; it cannot be linked')
+        links_parent = not treated if linked is None else linked
         at = self.start + timedelta(minutes=minute)
         frozen = pair if pair is not None else trial_pair(
             parent_id, tag=write_key if tag is None else tag,
@@ -517,7 +521,7 @@ class TrialBuilder:
             state=ReceiptState.DURABLE,
             stored_ids=(stored_id or f'mem-{write_key}',),
             at=at + timedelta(seconds=30),
-            linked_parent_id=frozen.parent_id if linked and not treated else None,
+            linked_parent_id=frozen.parent_id if links_parent else None,
             related_earlier_id=(
                 frozen.parent_id if treated and action is ObservedAction.STANDALONE_WITH_PREVIEW else None
             ),
