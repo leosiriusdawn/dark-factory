@@ -7,6 +7,7 @@ import dataclasses
 import logging
 
 import pytest
+from shared.task_statuses import TaskStatus
 
 from orchestrator.scheduler import TerminalExitRejection
 from orchestrator.status_write import Failed, Rejected, Written, write_status
@@ -27,7 +28,7 @@ class _FakeStore:
         self.get_calls.append(task_id)
         return None if self.row is None else dict(self.row)
 
-    async def set_task_status(self, task_id: str, status: str, /, **kwargs) -> None:
+    async def set_task_status(self, task_id: str, status: TaskStatus, /, **kwargs) -> None:
         self.status_calls.append(((task_id, status), kwargs))
         if self.raises is not None:
             raise self.raises
@@ -43,23 +44,26 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
 
 
 class TestWriteStatus:
+    @pytest.mark.asyncio
     async def test_a_clean_write_is_written_and_passes_only_positional_arguments(self) -> None:
         store = _FakeStore({'id': '42', 'status': 'pending'})
 
-        outcome = await write_status(store, '42', 'blocked', site=_SITE)
+        outcome = await write_status(store, '42', TaskStatus.BLOCKED, site=_SITE)
 
         assert outcome == Written()
         assert store.status_calls == [(('42', 'blocked'), {})]
 
+    @pytest.mark.asyncio
     async def test_done_provenance_is_forwarded_only_when_given(self) -> None:
         store = _FakeStore({'id': '42', 'status': 'pending'})
         provenance = {'kind': 'deterministic_runner', 'actor': 'x'}
 
-        outcome = await write_status(store, '42', 'done', site=_SITE, done_provenance=provenance)
+        outcome = await write_status(store, '42', TaskStatus.DONE, site=_SITE, done_provenance=provenance)
 
         assert outcome == Written()
         assert store.status_calls == [(('42', 'done'), {'done_provenance': provenance})]
 
+    @pytest.mark.asyncio
     async def test_a_terminal_exit_refusal_is_rejected_and_warned(
         self, caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -67,7 +71,7 @@ class TestWriteStatus:
         store = _FakeStore({'id': '42', 'status': 'cancelled'}, raises=refusal)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.status_write'):
-            outcome = await write_status(store, '42', 'blocked', site=_SITE)
+            outcome = await write_status(store, '42', TaskStatus.BLOCKED, site=_SITE)
 
         assert isinstance(outcome, Rejected)
         assert outcome.error is refusal
@@ -77,6 +81,7 @@ class TestWriteStatus:
         for fragment in ('42', 'blocked', 'terminal_exit_rejected', _SITE):
             assert fragment in warnings[0]
 
+    @pytest.mark.asyncio
     async def test_any_other_exception_is_failed_and_warned(
         self, caplog: pytest.LogCaptureFixture,
     ) -> None:
@@ -84,7 +89,7 @@ class TestWriteStatus:
         store = _FakeStore({'id': '42', 'status': 'pending'}, raises=boom)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.status_write'):
-            outcome = await write_status(store, '42', 'blocked', site=_SITE)
+            outcome = await write_status(store, '42', TaskStatus.BLOCKED, site=_SITE)
 
         assert isinstance(outcome, Failed)
         assert outcome.exc is boom
@@ -93,11 +98,12 @@ class TestWriteStatus:
         for fragment in ('42', 'blocked', 'RuntimeError', _SITE):
             assert fragment in warnings[0]
 
+    @pytest.mark.asyncio
     async def test_cancellation_propagates(self) -> None:
         store = _FakeStore({'id': '42', 'status': 'pending'}, raises=asyncio.CancelledError())
 
         with pytest.raises(asyncio.CancelledError):
-            await write_status(store, '42', 'blocked', site=_SITE)
+            await write_status(store, '42', TaskStatus.BLOCKED, site=_SITE)
 
     @pytest.mark.parametrize('outcome', [
         Written(),
