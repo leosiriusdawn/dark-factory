@@ -75,6 +75,7 @@ PURE_STDLIB_LEAVES = (
     'durability',
     'escalation_layout',
     'eval_lane',
+    'fleet_coordination',
     'git_async',
     'governed_exceptions',
     'host_half',

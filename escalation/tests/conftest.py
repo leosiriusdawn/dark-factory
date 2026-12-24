@@ -39,9 +39,11 @@ if TYPE_CHECKING:
 # conftest wires the defence itself.  APPEND the repo root, never insert(0, ...):
 # at sys.path[0] it would make the subproject directories resolve as namespace
 # packages pointing at the project folder instead of src/<pkg>/, beating the
-# inserts below.  df_pytest_isolation is stdlib + pytest only, so it imports
-# cleanly ahead of the stubbing block in this venv, which deliberately excludes
-# aiosqlite.
+# inserts below.  df_pytest_isolation imports only the stdlib, pytest and the
+# stdlib shared leaves, so it imports cleanly ahead of the stubbing block in this
+# venv, which deliberately excludes aiosqlite.  Its shared leaf binds the real
+# installed lazy `shared` package, whose __init__ imports no submodule, so only
+# the aiosqlite-importing submodules below need stubs.
 if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
     sys.path.append(str(REPO_ROOT))
 
@@ -112,15 +114,6 @@ def _checkpoint_result_stub(async_base_source: Path) -> type:
 
 
 if _SHARED_SRC.is_dir() and _ORCH_SRC.is_dir():
-    # Stub ``shared`` package before adding shared/src to sys.path so that
-    # Python never executes ``shared/__init__.py`` (which imports aiosqlite,
-    # not installed in the escalation project-scoped venv).
-    if 'shared' not in sys.modules:
-        _shared_stub = types.ModuleType('shared')
-        _shared_stub.__path__ = [str(_SHARED_SRC / 'shared')]
-        _shared_stub.__package__ = 'shared'
-        sys.modules['shared'] = _shared_stub
-
     # ``shared.async_sqlite_base`` imports aiosqlite.
     # ``shared.sqlite_sync_base`` re-exports CheckpointResult from it.
     # Provide minimal stubs so orchestrator modules that import these can load.

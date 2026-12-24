@@ -25,7 +25,18 @@ from collections.abc import Callable
 
 import _watchdog_crash_loop as crash_loop
 import pytest
+import shared.fleet_coordination as fleet_coordination
 from fake_uv import argv_flag, recorded_argvs, write_fake_uv
+from shared.fleet_coordination import (
+    FLEET_DEPLOY_CLOCK,
+    FM_DEPLOY_CLOCK,
+    HEARTBEAT_DIR,
+    LEASE_MAX_AGE_SECS,
+    REDEPLOY_LEASE,
+    FleetFile,
+    Tier,
+    resolve,
+)
 from shared.testing_script_virtual_clock import install_virtual_clock
 
 # Importable by name only because tests/scripts/conftest.py puts this
@@ -2477,143 +2488,99 @@ def test_orch_restart_min_interval_secs_env_override(monkeypatch: pytest.MonkeyP
     assert wdog.ORCH_RESTART_MIN_INTERVAL_SECS == 60
 
 
-def test_fleet_deploy_clock_path_matches_across_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The shared clock-path literal must not silently diverge across tiers.
+_FLEET_PATH_ENV_VARS = (
+    "ORCH_FLEET_DEPLOY_CLOCK",
+    "ORCH_FLEET_LEASE",
+    "FM_DEPLOY_CLOCK",
+    "ORCH_FLEET_LEASE_MAX_AGE_SECS",
+)
 
-    orchestrator.service_restart.FLEET_DEPLOY_CLOCK_RELPATH is the single
-    authoritative relative path (task 2396). Neither the stdlib watchdog
-    (FLEET_DEPLOY_CLOCK_PATH), restart-all-orchestrators.sh (CLOCK_FILE), nor
-    df_pytest_isolation (PROTECTED_DEPLOY_CLOCK_RELPATHS — stdlib+pytest only,
-    since every subproject conftest imports it) can import it, so each
-    hardcodes its own mirror. If those mirrors ever drifted from the
-    authoritative constant, the watchdog would read a different file than the
-    script writes — permanently un-gating the staleness backstop and silently
-    reintroducing the I2 hole this task closes, with every other test still
-    green; and the test-suite guard (task 3797) would watch a file nobody
-    writes, i.e. green and useless. This pins all FOUR copies together,
-    mirroring test_orch_restart_min_interval_secs_matches_config_default above.
+
+def test_watchdog_fleet_paths_and_lease_age_come_from_fleet_coordination(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+) -> None:
+    """The watchdog's fleet paths and lease bound are C1's, resolved with no override.
+
+    Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1.
+    C1's home and lease bound are moved to values no other source could
+    produce: on this host the live fleet_home() equals the watchdog's REPO_DIR
+    and the old int-env parse also gives 14400, so comparing against the live
+    C1 answers would pass a watchdog that never adopted C1.
     """
-    from orchestrator.service_restart import FLEET_DEPLOY_CLOCK_RELPATH
-
-    # --- watchdog mirror (FLEET_DEPLOY_CLOCK_PATH) ---
-    monkeypatch.delenv("ORCH_FLEET_DEPLOY_CLOCK", raising=False)
-    monkeypatch.delenv("FM_DEPLOY_CLOCK", raising=False)
+    for var in _FLEET_PATH_ENV_VARS:
+        monkeypatch.delenv(var, raising=False)
+    home = tmp_path / "fleet-home"
+    monkeypatch.setattr(fleet_coordination, "fleet_home", lambda: home)
+    monkeypatch.setattr(
+        fleet_coordination,
+        "LEASE_MAX_AGE_SECS",
+        types.MappingProxyType({Tier.ORCHESTRATOR_FLEET: 12345, Tier.FUSED_MEMORY: 678}),
+    )
     wdog = _load_watchdog()
-    expected_watchdog_path = str(pathlib.Path(wdog.REPO_DIR) / FLEET_DEPLOY_CLOCK_RELPATH)
-    assert expected_watchdog_path == wdog.FLEET_DEPLOY_CLOCK_PATH
-
-    # --- bash script mirror (CLOCK_FILE default) ---
-    script_src = (REPO_ROOT / "scripts" / "restart-all-orchestrators.sh").read_text()
-    match = re.search(
-        r'CLOCK_FILE="\$\{ORCH_FLEET_DEPLOY_CLOCK:-\$REPO_DIR/([^}]+)\}"',
-        script_src,
-    )
-    assert match is not None, (
-        "restart-all-orchestrators.sh CLOCK_FILE default pattern not found — "
-        "did its literal shape change? Update this regex to match."
-    )
-    assert match.group(1) == FLEET_DEPLOY_CLOCK_RELPATH
-
-    # --- pytest-guard mirror (df_pytest_isolation, task 3797) ---
-    # The suite-wide guard that fails a run which stamped a REAL deploy clock
-    # can only protect the file it names. A drifted mirror there is the worst
-    # kind of failure: silently green, watching a path nobody writes.
-    import df_pytest_isolation
-
-    assert FLEET_DEPLOY_CLOCK_RELPATH in df_pytest_isolation.PROTECTED_DEPLOY_CLOCK_RELPATHS, (
-        "df_pytest_isolation.PROTECTED_DEPLOY_CLOCK_RELPATHS has drifted off "
-        f"FLEET_DEPLOY_CLOCK_RELPATH ({FLEET_DEPLOY_CLOCK_RELPATH!r}); the "
-        "test-suite deploy-clock guard would watch a file nobody writes."
-    )
-
-    fm_relpath = str(
-        pathlib.Path(wdog.FM_DEPLOY_CLOCK_PATH).relative_to(pathlib.Path(wdog.REPO_DIR))
-    )
-    assert fm_relpath in df_pytest_isolation.PROTECTED_DEPLOY_CLOCK_RELPATHS, (
-        "df_pytest_isolation.PROTECTED_DEPLOY_CLOCK_RELPATHS has drifted off the "
-        f"watchdog's FM_DEPLOY_CLOCK_PATH default ({fm_relpath!r}); fused-memory's "
-        "deploy clock has the identical min-interval semantics and needs the "
-        "same guard."
-    )
+    assert str(home / FLEET_DEPLOY_CLOCK.relpath) == wdog.FLEET_DEPLOY_CLOCK_PATH
+    assert str(home / REDEPLOY_LEASE.relpath) == wdog.FLEET_LEASE_PATH
+    assert str(home / FM_DEPLOY_CLOCK.relpath) == wdog.FM_DEPLOY_CLOCK_PATH
+    assert wdog.FLEET_LEASE_MAX_AGE_SECS == 12345
 
 
-def test_fleet_dir_default_matches_across_tiers() -> None:
-    """The fleet-heartbeat DIRECTORY default must not diverge across tiers.
+@pytest.mark.parametrize(
+    ("attribute", "fleet_file"),
+    [
+        ("FLEET_DEPLOY_CLOCK_PATH", FLEET_DEPLOY_CLOCK),
+        ("FLEET_LEASE_PATH", REDEPLOY_LEASE),
+        ("FM_DEPLOY_CLOCK_PATH", FM_DEPLOY_CLOCK),
+    ],
+)
+def test_an_empty_fleet_path_override_falls_through_to_the_default(
+    monkeypatch: pytest.MonkeyPatch, attribute: str, fleet_file: FleetFile
+) -> None:
+    """An empty override is no override, as bash's `${VAR:-...}` already reads it."""
+    monkeypatch.setenv(fleet_file.env_var, "")
+    wdog = _load_watchdog()
+    assert str(resolve(fleet_file, {})) == getattr(wdog, attribute)
 
-    Four mirrors of one absolute path, none of which can import the others'
-    home: the bash script (stdlib-free), scripts/drain_check.py (stdlib-only, so
-    it cannot import orchestrator), orchestrator.fleet_heartbeat (the canonical
-    PRODUCER) and df_pytest_isolation (STDLIB+PYTEST only, since every subproject
-    conftest imports it). scripts/tests/test_drain_check.py already pins legs 2
-    and 3 against each other; this adds the BASH leg, which has never had a pin,
-    and the task-3799 guard leg.
 
-    THE DECISION THIS ENCODES, not merely the mismatch: data/fleet/ is a
-    MACHINE-GLOBAL, CROSS-PROJECT rendezvous directory (task 2395's Open-Q2,
-    decided at decompose) — measured 2026-08-07 and again 2026-08-09 holding live
-    heartbeats for SEVEN different projects' orchestrators. It sits under
-    dark-factory/data/ only because dark-factory is the fleet HOST.
+@pytest.mark.parametrize("raw", ["0", "-1", "abc"])
+def test_a_non_positive_lease_max_age_override_is_ignored(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    """A lease bound of zero or less would make every live lease read as stale."""
+    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", raw)
+    wdog = _load_watchdog()
+    assert wdog.FLEET_LEASE_MAX_AGE_SECS == 14400
 
-    So the tempting symmetry with the adjacent CLOCK_FILE six lines below it in
-    the script — "make it $REPO_DIR-relative like its neighbour" — is WRONG, and
-    wrong in the silent direction: every .worktrees/<id> checkout would resolve
-    to its own empty data/fleet, read ZERO heartbeats, and conclude the fleet is
-    absent. That is a fail-SOFT in exactly the drain gate this task family exists
-    to protect. The clock is a dark-factory REPO artifact, for which per-checkout
-    IS correct; the asymmetry is deliberate.
 
-    A CHARACTERIZATION PIN, not a RED test: the production values are already
-    correct and must not change. Test isolation is achieved by SETTING
-    ORCH_FLEET_DIR (df_pytest_isolation._df_fleet_dir_redirect), never by
-    changing this default.
+def test_interim_copies_match_fleet_coordination() -> None:
+    """The copies S24 gamma has not yet replaced still name C1's files and bound.
+
+    orchestrator.service_restart's two relpaths and lease max-age default, and
+    restart-all-orchestrators.sh's CLOCK_FILE, LEASE_FILE and FLEET_DIR
+    defaults, are pinned here to shared/src/shared/fleet_coordination.py.
+    S24 gamma deletes this test together with the copies it pins. The bash
+    defaults are compared by relpath and env-var name, so the pin holds on a
+    `git clone --local` gate where fleet_home() is the clone.
     """
-    from orchestrator.fleet_heartbeat import DEFAULT_FLEET_DIR as PRODUCER_DEFAULT
+    from orchestrator import service_restart
 
-    import df_pytest_isolation
-
-    expected = str(PRODUCER_DEFAULT)
-    drift_note = (
-        "\ndata/fleet/ is a MACHINE-GLOBAL, CROSS-PROJECT rendezvous directory "
-        "(task 2395 Open-Q2) holding seven projects' live orchestrator "
-        "heartbeats; it lives under dark-factory/data/ only because dark-factory "
-        "is the fleet host. Making it $REPO_DIR-relative -- the tempting symmetry "
-        "with the CLOCK_FILE default six lines below it -- would make every "
-        ".worktrees/<id> checkout resolve to its own EMPTY data/fleet, read zero "
-        "heartbeats, and silently conclude the fleet is absent: a fail-soft in "
-        "exactly the drain gate this guards. Isolate tests by setting "
-        "ORCH_FLEET_DIR instead."
+    assert FLEET_DEPLOY_CLOCK.relpath == service_restart.FLEET_DEPLOY_CLOCK_RELPATH
+    assert REDEPLOY_LEASE.relpath == service_restart.FLEET_LEASE_RELPATH
+    assert (
+        LEASE_MAX_AGE_SECS[Tier.ORCHESTRATOR_FLEET]
+        == service_restart.DEFAULT_FLEET_LEASE_MAX_AGE_SECS
     )
 
-    # --- bash script mirror (FLEET_DIR default) ---
     script_src = (REPO_ROOT / "scripts" / "restart-all-orchestrators.sh").read_text()
-    match = re.search(r'FLEET_DIR="\$\{ORCH_FLEET_DIR:-([^}]+)\}"', script_src)
-    assert match is not None, (
-        "restart-all-orchestrators.sh FLEET_DIR default pattern not found -- "
-        "did its literal shape change? Update this regex to match."
-    )
-    assert match.group(1) == expected, (
-        f"restart-all-orchestrators.sh FLEET_DIR default {match.group(1)!r} has "
-        f"drifted from orchestrator.fleet_heartbeat.DEFAULT_FLEET_DIR {expected!r}."
-        + drift_note
-    )
+    for name, fleet_file in (("CLOCK_FILE", FLEET_DEPLOY_CLOCK), ("LEASE_FILE", REDEPLOY_LEASE)):
+        match = re.search(rf'^{name}="\$\{{(\w+):-\$REPO_DIR/([^}}]+)\}}"', script_src, re.M)
+        assert match is not None, f"restart-all-orchestrators.sh {name} default pattern not found"
+        assert match.groups() == (fleet_file.env_var, fleet_file.relpath)
 
-    # --- drain_check mirror (the gate the script actually spawns) ---
-    import drain_check
-
-    assert str(drain_check.DEFAULT_FLEET_DIR) == expected, (
-        f"drain_check.DEFAULT_FLEET_DIR {str(drain_check.DEFAULT_FLEET_DIR)!r} has "
-        f"drifted from the producer's {expected!r}." + drift_note
-    )
-
-    # --- pytest-guard mirror (df_pytest_isolation, task 3799) ---
-    # A drifted mirror here is the worst kind: silently green, guarding a
-    # directory nothing writes while the real one takes the leaks.
-    assert str(df_pytest_isolation.LIVE_FLEET_DIR) == expected, (
-        f"df_pytest_isolation.LIVE_FLEET_DIR "
-        f"{str(df_pytest_isolation.LIVE_FLEET_DIR)!r} has drifted from the "
-        f"producer's {expected!r}; the synthetic-heartbeat leak guard would watch "
-        "a directory nothing writes." + drift_note
-    )
+    match = re.search(r'^FLEET_DIR="\$\{(\w+):-([^}]+)\}"', script_src, re.M)
+    assert match is not None, "restart-all-orchestrators.sh FLEET_DIR default pattern not found"
+    env_var, default = match.groups()
+    assert env_var == HEARTBEAT_DIR.env_var
+    relpath_parts = pathlib.PurePosixPath(HEARTBEAT_DIR.relpath).parts
+    assert pathlib.PurePosixPath(default).parts[-len(relpath_parts):] == relpath_parts
 
 
 def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
@@ -2942,8 +2909,8 @@ def test_staleness_head_start_gates_read_separate_clocks(
     """ACCEPTANCE (task 4754): the two tiers' head-start gates consume SEPARATE
     clocks — "do not collapse the two clocks".
 
-    Complements test_fleet_deploy_clock_path_matches_across_tiers above, which
-    pins that the two PATHS differ and are both protected; this pins that the
+    Complements shared/tests/test_fleet_coordination.py, which pins that C1's
+    two deploy-clock PATHS differ and are both protected; this pins that the
     two new GATES actually consume those separate paths. A fresh orchestrator
     fleet redeploy must NOT open or reset fm's head-start window, and vice
     versa — so each direction writes exactly one tier's clock inside its
@@ -6141,12 +6108,10 @@ def test_boundary8_coordinator_fire_while_busy_link_seam(
     re-derived here -- ε only asserts the integration seam that makes
     fire-while-busy safe under the shared 8h cap:
 
-    (a) the watchdog's FLEET_DEPLOY_CLOCK_PATH resolves to the SAME
-        data/orchestrator/last_redeploy_orchestrator.json relative path the
-        coordinator persists to (orchestrator.service_restart.
-        FLEET_DEPLOY_CLOCK_RELPATH) -- the single shared clock both tiers
-        honor (restates test_fleet_deploy_clock_path_matches_across_tiers
-        above as part of this scenario's acceptance signal).
+    (a) the watchdog's FLEET_DEPLOY_CLOCK_PATH resolves to C1's
+        FLEET_DEPLOY_CLOCK (shared/src/shared/fleet_coordination.py), the
+        single shared clock both tiers honor; the coordinator's copy is pinned
+        to it by test_interim_copies_match_fleet_coordination above.
     (b) a bare OrchestratorConfig() exposes
         orchestrator_restart_force_fire_after_secs (δ's fire-while-busy
         knob), default 4500 (75 min).
@@ -6157,11 +6122,10 @@ def test_boundary8_coordinator_fire_while_busy_link_seam(
     """
     pytest.importorskip("orchestrator.config")
     from orchestrator.config import OrchestratorConfig
-    from orchestrator.service_restart import FLEET_DEPLOY_CLOCK_RELPATH
 
     monkeypatch.delenv("ORCH_FLEET_DEPLOY_CLOCK", raising=False)
     wdog = _load_watchdog()
-    expected_path = str(pathlib.Path(wdog.REPO_DIR) / FLEET_DEPLOY_CLOCK_RELPATH)
+    expected_path = str(resolve(FLEET_DEPLOY_CLOCK, {}))
     assert expected_path == wdog.FLEET_DEPLOY_CLOCK_PATH, (
         "the watchdog and the coordinator must honor the exact same shared "
         "fleet-deploy clock path for fire-while-busy to be safe under the "
@@ -7530,12 +7494,10 @@ def test_fm_watched_paths_are_distinct_existing_paths() -> None:
 
 
 def test_fm_deploy_clock_path_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FM_DEPLOY_CLOCK_PATH defaults to fm's OWN clock file under REPO_DIR."""
+    """FM_DEPLOY_CLOCK_PATH defaults to fm's OWN clock file, C1's FM_DEPLOY_CLOCK."""
     monkeypatch.delenv("FM_DEPLOY_CLOCK", raising=False)
     wdog = _load_watchdog()
-    assert os.path.join(
-        wdog.REPO_DIR, "data", "fused-memory", "last_redeploy_fused_memory.json"
-    ) == wdog.FM_DEPLOY_CLOCK_PATH
+    assert str(resolve(FM_DEPLOY_CLOCK, {})) == wdog.FM_DEPLOY_CLOCK_PATH
 
 
 def test_fm_deploy_clock_path_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -12598,84 +12560,6 @@ def test_report_never_creates_or_removes_the_lease(
     capsys.readouterr()
 
 
-# ---------------------------------------------------------------------------
-# Cross-tier drift pins for the lease (task 4755)
-#
-# The lease has the same four-mirror shape as the fleet deploy clock, and the
-# same failure mode if a mirror drifts: silently green. A watchdog reading a
-# different path than the script writes never sees a lease, so the backstop
-# un-gates itself and the collision this task exists to close reopens — with
-# every other test still passing. The df_pytest_isolation leg is worse still:
-# it would watch a file nobody writes, leaving the suite free to falsify the
-# REAL lease while reporting nothing.
-# ---------------------------------------------------------------------------
-
-
-def test_fleet_lease_path_matches_across_tiers(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The in-flight lease path literal must not diverge across its FOUR tiers.
-
-    Sibling of test_fleet_deploy_clock_path_matches_across_tiers above, same
-    rationale and the same set of tiers that cannot import each other:
-    orchestrator.service_restart.FLEET_LEASE_RELPATH is authoritative; the
-    stdlib watchdog (FLEET_LEASE_PATH), restart-all-orchestrators.sh
-    (LEASE_FILE) and df_pytest_isolation (stdlib+pytest only, since every
-    subproject conftest imports it) each hardcode a mirror.
-
-    The df_pytest_isolation leg is asserted against
-    PROTECTED_DEPLOY_CLOCK_ENV_VARS, which is both where the path mirror lives
-    and the half of that guard the lease actually gets. Since task 5299 that
-    dict is the single place the suite-wide redirect fixture and the failure
-    message's "set $VAR" remedy derive from, so asserting the env var name
-    pins the path and the remedy together.
-
-    NON-membership in the derived PROTECTED_DEPLOY_CLOCK_RELPATHS tuple is
-    asserted just as deliberately: the lease is REDIRECT-ONLY. A real sweep
-    creates, per-unit rewrites and removes the live lease for its whole
-    duration in the main checkout that guard also watches, so change-detecting
-    it fails innocent branches — see
-    tests/scripts/test_deploy_clock_isolation.py::
-    TestALeaseOnlyChangeIsNeverReported for the behavioural pin.
-    """
-    from orchestrator.service_restart import FLEET_LEASE_RELPATH
-
-    # --- watchdog mirror (FLEET_LEASE_PATH) ---
-    monkeypatch.delenv("ORCH_FLEET_LEASE", raising=False)
-    wdog = _load_watchdog()
-    assert str(pathlib.Path(wdog.REPO_DIR) / FLEET_LEASE_RELPATH) == wdog.FLEET_LEASE_PATH
-
-    # --- bash script mirror (LEASE_FILE default) ---
-    script_src = (REPO_ROOT / "scripts" / "restart-all-orchestrators.sh").read_text()
-    match = re.search(r'LEASE_FILE="\$\{ORCH_FLEET_LEASE:-\$REPO_DIR/([^}]+)\}"', script_src)
-    assert match is not None, (
-        "restart-all-orchestrators.sh LEASE_FILE default pattern not found — "
-        "did its literal shape change? Update this regex to match."
-    )
-    assert match.group(1) == FLEET_LEASE_RELPATH
-
-    # --- pytest-guard mirror (df_pytest_isolation, tasks 3797 + 5299) ---
-    import df_pytest_isolation
-
-    assert FLEET_LEASE_RELPATH in df_pytest_isolation.PROTECTED_DEPLOY_CLOCK_ENV_VARS, (
-        "df_pytest_isolation.PROTECTED_DEPLOY_CLOCK_ENV_VARS has drifted off "
-        f"FLEET_LEASE_RELPATH ({FLEET_LEASE_RELPATH!r}); the suite-wide "
-        "redirect would point ORCH_FLEET_LEASE at nothing, leaving a test that "
-        "spawns the sweep free to release a genuine in-flight sweep's lease."
-    )
-    assert (
-        df_pytest_isolation.PROTECTED_DEPLOY_CLOCK_ENV_VARS[FLEET_LEASE_RELPATH]
-        == "ORCH_FLEET_LEASE"
-    ), (
-        "the guard's redirect and its failure message both read the env var out "
-        "of PROTECTED_DEPLOY_CLOCK_ENV_VARS; a drifted name there redirects the "
-        "wrong variable and tells a 3am reader to set one that does nothing."
-    )
-    assert FLEET_LEASE_RELPATH not in df_pytest_isolation.PROTECTED_DEPLOY_CLOCK_RELPATHS, (
-        "the lease is REDIRECT-ONLY and must not be change-detected: a real "
-        "sweep writes, rewrites and removes it in the main checkout the guard "
-        "also watches, so watching it fails innocent branches."
-    )
-
-
 def test_fleet_lease_max_age_matches_config_default(monkeypatch: pytest.MonkeyPatch) -> None:
     """The max-age bound's default must not drift across its two statements.
 
@@ -12687,8 +12571,9 @@ def test_fleet_lease_max_age_matches_config_default(monkeypatch: pytest.MonkeyPa
     one.
 
     Two statements, because there are exactly two tiers that READ the value:
-    the coordinator via OrchestratorConfig and the watchdog via its own env
-    knob. restart-all-orchestrators.sh documents the default in its header
+    the coordinator via OrchestratorConfig and the watchdog via
+    shared.fleet_coordination.lease_max_age_secs, whose env knob is
+    ORCH_FLEET_LEASE_MAX_AGE_SECS. restart-all-orchestrators.sh documents the default in its header
     env-knob block but never reads it — it holds its lease for as long as the
     sweep takes — so that block is documentation about someone else's knob and
     is deliberately left unpinned. If a future change moves the real default,

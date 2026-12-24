@@ -86,10 +86,9 @@ logger = logging.getLogger(__name__)
 # the coordinator's own last-fire-wall persistence AND (as of task 2396) the
 # file restart-all-orchestrators.sh stamps on a verified-fresh fleet restart
 # and scripts/orchestrator-watchdog.py reads to gate its staleness backstop.
-# Neither the stdlib watchdog (no orchestrator package import) nor the bash
-# script (no Python) can import this constant directly, so both hardcode a
-# mirror of this literal value — guarded by drift/consistency tests so the
-# three copies cannot silently diverge.
+# An interim copy of shared/src/shared/fleet_coordination.py::FLEET_DEPLOY_CLOCK,
+# pinned to it by tests/scripts/test_orchestrator_watchdog.py::
+# test_interim_copies_match_fleet_coordination until S24 gamma replaces it.
 FLEET_DEPLOY_CLOCK_RELPATH = 'data/orchestrator/last_redeploy_orchestrator.json'
 
 # Relative path (from project_root) of the IN-FLIGHT fleet-redeploy lease
@@ -98,13 +97,9 @@ FLEET_DEPLOY_CLOCK_RELPATH = 'data/orchestrator/last_redeploy_orchestrator.json'
 # restart-all-orchestrators.sh for exactly as long as its sweep lasts, and
 # removed on every exit path a shell can catch.
 #
-# Same import constraint as the clock, so the same mirroring: FOUR copies of
-# this literal — here, scripts/orchestrator-watchdog.py's FLEET_LEASE_PATH,
-# the bash script's LEASE_FILE, and df_pytest_isolation.FLEET_LEASE_RELPATH
-# (which the suite-wide deploy-state guard derives its watched relpath, its
-# redirect and its failure message from) — pinned against each other by
-# tests/scripts/test_orchestrator_watchdog.py::
-# test_fleet_lease_path_matches_across_tiers.
+# An interim copy of shared/src/shared/fleet_coordination.py::REDEPLOY_LEASE,
+# pinned to it by tests/scripts/test_orchestrator_watchdog.py::
+# test_interim_copies_match_fleet_coordination until S24 gamma replaces it.
 FLEET_LEASE_RELPATH = 'data/orchestrator/fleet_redeploy_lease.json'
 
 # How old a lease may be before its readers stop believing it. The default of

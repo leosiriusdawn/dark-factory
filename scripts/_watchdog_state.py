@@ -2,7 +2,8 @@
 
 Pure in its inputs: the caller passes its journal sink, so every line these
 primitives emit lands on the CALLER's log, and nothing here reads a module
-global of scripts/orchestrator-watchdog.py. Stdlib-only, like its importer.
+global of scripts/orchestrator-watchdog.py. Stdlib-only, though its importer
+also binds the checkout's shared package through scripts/_checkout.py.
 
 Import-resolution contract, the same as scripts/_watched_module_removals.py's:
 this stays a flat sibling in scripts/, which a directly executed script finds
@@ -24,10 +25,9 @@ LogSink = Callable[[str], None]
 # MIRROR df_pytest_isolation.py::CLOCK_PROVENANCE_SOURCE_KEY /
 # ::CLOCK_PROVENANCE_SESSION_KEY / ::PYTEST_SESSION_TOKEN_ENV, which
 # df_pytest_isolation.py::deploy_clock_change_report reads and is the one place
-# that explains what they are for. They cannot be imported: the watchdog is
-# stdlib-only and imports no first-party package (the same constraint that
-# forced the four-way FLEET_DEPLOY_CLOCK_RELPATH mirror in
-# scripts/orchestrator-watchdog.py). Both mirrors are pinned together by
+# that explains what they are for. They are not imported: the mirrored names
+# live in df_pytest_isolation.py, a test-root module the deployed watchdog does
+# not import. Both mirrors are pinned together by
 # tests/scripts/test_watchdog_state.py. CLOCK_SOURCE names the writer
 # tier deploy_clock_change_report attributes, not this file.
 CLOCK_SOURCE = "orchestrator-watchdog.py"
