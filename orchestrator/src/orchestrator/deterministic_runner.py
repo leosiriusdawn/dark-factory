@@ -648,7 +648,7 @@ def deterministic_escalation_draft(
     )
 
 
-def illegal_deploy_transition_draft(
+def _illegal_deploy_transition_draft(
     task_id: str, old: DeployPhase, new: DeployPhase, *, actor: str,
 ) -> EscalationDraft:
     """The born-at-L2 record for an illegal deploy-phase edge *actor* attempted."""
@@ -680,7 +680,7 @@ async def file_illegal_deploy_transition(
     :func:`deploy_transition_sink`.
     """
     outcome = await filer.file(
-        illegal_deploy_transition_draft(task_id, old, new, actor=actor), FilingPolicy.none(),
+        _illegal_deploy_transition_draft(task_id, old, new, actor=actor), FilingPolicy.none(),
     )
     logger.error(
         '%s: filed L2 illegal_deploy_transition escalation '
@@ -736,10 +736,10 @@ async def file_deterministic_escalation(
         deterministic_escalation_draft(task_id, summary=summary, detail=detail, category=category),
         OWN_ROLE_OPEN,
     )
-    return log_deterministic_filing(actor, task_id, outcome, category)
+    return _log_deterministic_filing(actor, task_id, outcome, category)
 
 
-def log_deterministic_filing(actor: str, task_id: str, outcome: FilingOutcome, category: str) -> str | None:
+def _log_deterministic_filing(actor: str, task_id: str, outcome: FilingOutcome, category: str) -> str | None:
     """Log a born-at-L2 filing under *actor*; the written id, or None when an open record suppressed it."""
     if isinstance(outcome, Suppressed):
         logger.info(
@@ -1481,7 +1481,7 @@ class DeterministicRunner:
             self._filer, self.scheduler, task_id, draft, policy,
             expected_status=DISPATCHED_STATUS, site=site, before_block=before_block,
         )
-        log_deterministic_filing(_RUNNER_ACTOR, task_id, outcome.filing, draft.category)
+        _log_deterministic_filing(_RUNNER_ACTOR, task_id, outcome.filing, draft.category)
         if isinstance(outcome.block, Written):
             logger.info('DeterministicRunner: task %s blocked — %s', task_id, draft.category)
         return WorkflowOutcome.BLOCKED
@@ -2080,7 +2080,7 @@ class DeterministicRunner:
     async def _stamp_gate_escalated(
         self, task_id: str, task: dict, metadata: dict, now_iso: str,
     ) -> None:
-        """Stamp ``gate_escalated_at`` after the gate filing; best-effort, never raises.
+        """Stamp ``gate_escalated_at`` after the gate filing; best-effort: a failed stamp write is logged.
 
         File-before-stamp ordering: a stamp that does not land leaves the
         next dispatch to re-file behind the dedup (the record is still
@@ -3809,7 +3809,7 @@ class DeterministicRunner:
                             'fire_delay_secs': on_active_secs,
                         }},
                     )
-                    scheduled_provenance = _build_done_provenance(
+                    scheduled_provenance = None if always_escalates else _build_done_provenance(
                         SCHEDULED_DEPLOY_PROVENANCE_KIND,
                         unit=target_unit,
                         transient_unit=transient_unit,
@@ -3818,7 +3818,7 @@ class DeterministicRunner:
                 except Exception as exc:
                     return await _completion_failure(exc)
 
-                if not always_escalates:
+                if scheduled_provenance is not None:
                     logger.info(
                         'DeterministicRunner: task %s self-restart scheduled — '
                         'transient_unit=%s on_active_secs=%d — setting done',
