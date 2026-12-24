@@ -182,7 +182,7 @@ class OfflineLaneWorker:
             config, git_ops, task_client=task_client, escalation_queue=escalation_queue, now=self._now,
             book_owners=book_owners,
         )
-        self._hooks = tuple(pass_outcome_hooks)
+        self.pass_outcome_hooks = tuple(pass_outcome_hooks)
 
         # Coalescing state — flipped by on_post_merge (and the poll
         # backstop), cleared at the START of _run_once (clear-before-snapshot).
@@ -370,7 +370,7 @@ class OfflineLaneWorker:
                 confirm=self._confirm,
                 store=self.records,
                 engine=self._engine,
-                hooks=self._hooks,
+                hooks=self.pass_outcome_hooks,
                 run_bound=self._run_timeout_secs,
                 stopping=self.stopping,
                 meter=self._pressure_meter,
