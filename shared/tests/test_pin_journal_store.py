@@ -172,3 +172,56 @@ class TestPrune:
         assert (counts.cohorts, counts.command_results) == (1, 1)
         assert [c.task_id for c in store.journal.pending('proj', after_seq=0, limit=10).cohorts] == ['B']
         assert _count(store.db_path, 'pin_command_results') == 2
+
+
+class _LockProbingClock:
+    """A clock that records, at each reading, whether another writer holds the file's write lock."""
+
+    def __init__(self, db_path: Path, at: datetime) -> None:
+        self.db_path = db_path
+        self.at = at
+        self.lock_held: list[bool] = []
+
+    def __call__(self) -> datetime:
+        probe = sqlite3.connect(self.db_path, timeout=0)
+        try:
+            probe.execute('BEGIN IMMEDIATE')
+            probe.execute('ROLLBACK')
+            self.lock_held.append(False)
+        except sqlite3.OperationalError:
+            self.lock_held.append(True)
+        finally:
+            probe.close()
+        return self.at
+
+
+_WRITES = {
+    'set_override': lambda s: s.set_override('proj', 'B', pinned=True),
+    'clear_override': lambda s: s.clear_override('proj', 'A'),
+    'reorder_pin_queue': lambda s: s.reorder_pin_queue('proj', ['A']),
+    'create_watchdog_pin': lambda s: s.create_watchdog_pin(
+        'proj', 'W', ttl_until=_T0 + timedelta(hours=1),
+    ),
+    'release_watchdog_pin': lambda s: s.release_watchdog_pin('proj', 'A'),
+    'pin_main_health_fix': lambda s: s.pin_main_health_fix('proj', 'F'),
+    'settle_dispatch': lambda s: s.settle_dispatch('proj', 'A', dispatched_at=_T0),
+    'clear_terminal': lambda s: s.clear_terminal('proj', {'A': 'done'}),
+    'clear_expired': lambda s: s.clear_expired('proj'),
+}
+
+
+class TestEffectiveAt:
+    @pytest.mark.parametrize('write', sorted(_WRITES))
+    def test_the_clock_is_read_inside_the_write_transaction(
+        self, tmp_path: Path, write: str,
+    ) -> None:
+        db_path = tmp_path / 'scheduler_overrides.db'
+        clock = _LockProbingClock(db_path, _T0)
+        store = OverrideStore(db_path, clock=clock)
+        store.set_override('proj', 'A', pinned=True)
+        clock.lock_held.clear()
+
+        _WRITES[write](store)
+
+        assert clock.lock_held, 'the write read no clock'
+        assert all(clock.lock_held), clock.lock_held

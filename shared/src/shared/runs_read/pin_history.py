@@ -11,6 +11,11 @@ pin-queue read and pinned throughput (plans/dashboard-tasks-pin-queue-overhaul-p
 - :func:`latest_pin_blocked_by_task`: each requested task's newest pin_blocked;
 - :func:`pin_coverage_checkpoint`: the newest membership checkpoint at or before an instant.
 
+A transition's timestamp is the instant its write took the store's write lock,
+so it follows seq order; still, a membership reconstructed from a checkpoint
+must apply the transitions with ``seq > checkpoint.synced_seq`` in seq order,
+not select or order them by timestamp.
+
 Windows are ``since <= timestamp < until``; bounds must be timezone-aware.  A
 row whose data is not a JSON object, or whose payload lacks a required key or
 carries an unrecognised kind, raises
