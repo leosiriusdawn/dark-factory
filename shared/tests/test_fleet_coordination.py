@@ -81,7 +81,7 @@ class TestTable:
             'data/fused-memory/last_on_merge_restart_fused_memory.json', 'FM_ON_MERGE_CLOCK', False
         ) == FM_ON_MERGE_CLOCK
 
-    def test_fm_on_merge_min_interval_is_four_hours(self) -> None:
+    def test_fm_on_merge_min_interval_is_one_hour(self) -> None:
         assert FM_ON_MERGE_MIN_INTERVAL_SECS == 3600
 
     def test_fm_drain_max_wait_is_two_hours(self) -> None:
