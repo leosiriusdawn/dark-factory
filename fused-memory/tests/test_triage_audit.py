@@ -34,6 +34,7 @@ from _triage_audit_fixtures import (
     SettableClock,
     SweptLink,
     TrialBuilder,
+    sha,
     shadow_store,
     shadow_verdict,
     tagged,
@@ -81,7 +82,11 @@ from fused_memory.maintenance.triage_readers import (
     ReaderRoute,
     normalized,
 )
-from fused_memory.maintenance.triage_sweep_evidence import AdjudicatorFingerprint, SweepRating
+from fused_memory.maintenance.triage_sweep_evidence import (
+    AdjudicatorFingerprint,
+    BaselineLink,
+    SweepRating,
+)
 from fused_memory.services.triage_evidence import (
     ArmRequest,
     EpochState,
@@ -235,6 +240,36 @@ class TestMembership:
         assert membership.complete is True
         assert keys(membership.controls) == ['w-keep']
 
+    @pytest.mark.asyncio
+    async def test_a_treated_separation_is_a_changed_member_but_never_a_baseline_link(self, world):
+        store, epoch, trials, _, _ = world
+        await trials.trial('w-keep', minute=1, action=KEEP)
+        await trials.trial('w-keep-2', minute=1.5, action=KEEP)
+        await trials.trial('w-treated', minute=2, action=STANDALONE, treated=True)
+        await trials.trial('w-treated-prev', minute=3, action=PREVIEW, treated=True)
+        # A baseline standalone carries no verdict, so it is no treated separation.
+        await trials.trial('w-unlinked', minute=4, action=STANDALONE, linked=False)
+
+        membership = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(membership.changed) == ['w-treated', 'w-treated-prev']
+        assert {link.child_id for link in membership.baseline_links} == {'mem-w-keep', 'mem-w-keep-2'}
+        assert membership.withheld_links == tuple(
+            BaselineLink(PROJECT, f'mem-{key}', 'mem-parent-1', sha(tagged(CHILD_TEXT, key)), sha(PARENT_TEXT))
+            for key in ('w-treated', 'w-treated-prev')
+        )
+        assert (len(membership.controls), membership.controls_short, membership.complete) == (2, 0, True)
+        record = membership.as_record()
+        assert (record['withheld_links'], record['baseline_links']) == (2, 2)
+        asked = {(item.key.write_key, item.question): item.role for item in membership.items()}
+        assert {(q, role) for (key, q), role in asked.items() if key == 'w-treated-prev'} == {
+            (Question.MEMBERSHIP, MemberRole.CHANGED), (Question.HARM, MemberRole.CHANGED),
+            (Question.RENDERED, MemberRole.CHANGED),
+        }
+        assert {(q, role) for (key, q), role in asked.items() if key == 'w-treated'} == {
+            (Question.MEMBERSHIP, MemberRole.CHANGED), (Question.HARM, MemberRole.CHANGED),
+        }
+
 
 class TestDeterministicControls:
     @pytest.mark.asyncio
@@ -337,6 +372,25 @@ class TestDeterministicControls:
         settled = await collect_membership(store, epoch, sampler=SAMPLER)
 
         assert keys(settled.controls) == [tied], "the tied link, ranked below r-0, competes once it is KEEP"
+        assert settled.controls_deferred == 0
+
+    @pytest.mark.asyncio
+    async def test_a_treated_separation_takes_its_control_and_waits_for_it_like_any_change(self, world):
+        store, epoch, trials, _, _ = world
+        await trials.trial('r-a', minute=1, action=KEEP)
+        await trials.trial('c-1', minute=2, action=STANDALONE)
+        pending = await trials.trial('w-pending', minute=3, action=None)
+        await trials.trial('t-1', minute=4, action=STANDALONE, treated=True)
+
+        waiting = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(waiting.controls) == ['r-a']
+        assert (waiting.controls_deferred, waiting.controls_short, waiting.complete) == (1, 0, False)
+
+        await store.finish_work(pending.key, verdict=shadow_verdict(KEEP))
+        settled = await collect_membership(store, epoch, sampler=SAMPLER)
+
+        assert keys(settled.controls) == ['r-a', 'w-pending']
         assert settled.controls_deferred == 0
 
 
@@ -888,6 +942,36 @@ class TestBlindPreviewAudit:
         ops = ops_of(report)
         assert ops['w-d'].readings[ReaderId.OPUS][Question.RENDERED]['stale'] is False
         assert ops['w-d'].rendering['worst']['preview_ids'] == ['mem-w-f', 'mem-w-d']
+
+    @pytest.mark.asyncio
+    async def test_both_readers_are_asked_about_a_treated_separation_and_no_sweep_label_is_imputed(self, rig):
+        await rig.trials.trial('w-a', minute=1, action=KEEP)
+        await rig.trials.trial('w-t', minute=2, action=PREVIEW, treated=True)
+        rig.ledger.run([swept('w-a', verdict=Verdict.SAME)])
+        ids = await item_ids(rig)
+
+        report = await rig.run()
+
+        assert report.outcome is RunOutcome.COMPLETED, report
+        questions = (Question.MEMBERSHIP, Question.HARM, Question.RENDERED)
+        assert {q for (key, q) in ids if key == 'w-t'} == set(questions)
+        expected = sorted((question.value, item) for (_key, question), item in ids.items())
+        for reader in ('opus', 'astra'):
+            assert sorted(rig.asked(reader)) == expected, 'each question asked exactly once per reader'
+        treated = ops_of(report)['w-t']
+        assert (treated.role, treated.child_id, treated.parent_id, treated.sweep) == (
+            MemberRole.CHANGED, 'mem-w-t', 'mem-parent-1', None,
+        )
+        for reader in ReaderId:
+            for question in questions:
+                answer = treated.readings[reader][question]
+                assert answer is not None and answer['stale'] is False, (reader, question)
+        assert not {OpFlag.UNRESOLVED, OpFlag.CORRECTS} & treated.flags
+        assert treated.rendering['worst']['preview_ids'] == ['mem-w-t']
+        assert report.snapshot is not None and report.snapshot.membership is not None
+        assert {m.link.child_id for m in report.snapshot.sweep_matches} == {'mem-w-a'}
+        assert report.snapshot.membership['withheld_links'] == 1
+        assert report.snapshot.decisive is True
 
 
 def rig_world(rig: Rig):
