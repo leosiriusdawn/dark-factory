@@ -29,9 +29,11 @@ from shared.task_text_fingerprint import TaskTextDrift
 
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.agents.roles import ARCHITECT, ARCHITECT_PLAN_TOOLS_RECIPE
+from orchestrator.artifacts import Plan
 from orchestrator.escalation_rulings import Ruling
 from orchestrator.plan_descope import DoneStepIntegrityVerdict
 from orchestrator.review_lineage import RetiredReview
+from orchestrator.superseded_plan import SupersededPlan
 
 _RECIPE_CONTRACT = SpliceContract(
     constant_name='ARCHITECT_PLAN_TOOLS_RECIPE',
@@ -122,6 +124,19 @@ _SPOT_RETIRED_REVIEWS = (
     ),
 )
 
+_SPOT_SUPERSEDED_PLAN = SupersededPlan(
+    ruling=Ruling(
+        escalation_id='esc-5532-10', level=2, summary='drop the write-through cache',
+        resolution='DROP the cache; plan fresh', resolved_at='2026-12-20T00:00:00+00:00',
+        resolved_by='interactive', resolution_action='restart', replan=True,
+    ),
+    archived_as=Path('/meta/task-5532/superseded-plans/plan.esc-5532-10.20261220T000000Z.json'),
+    plan=Plan.from_json({
+        'files': ['orchestrator/x.py'],
+        'steps': [{'id': 's1', 'type': 'impl', 'description': 'keep the cache', 'status': 'pending'}],
+    }),
+)
+
 _SPOT_INTEGRITY_REFUSAL = DoneStepIntegrityVerdict(
     undisposed_drops=(('s1', 'b' * 40),),
     introduced_duplicates=(),
@@ -155,6 +170,7 @@ _ARCHITECT_DISPATCHES: Mapping[str, _ArchitectDispatch] = MappingProxyType({
         committed_work=_SPOT_COMMITTED_WORK,
         rulings=_SPOT_RULINGS,
         retired_reviews=_SPOT_RETIRED_REVIEWS,
+        superseded_plan=_SPOT_SUPERSEDED_PLAN,
     ),
     'revalidation': _dispatch('build_revalidation_prompt', _SPOT_TASK, _SPOT_PLAN, ['a.py']),
     'revalidation_with_optional_sections': _dispatch(

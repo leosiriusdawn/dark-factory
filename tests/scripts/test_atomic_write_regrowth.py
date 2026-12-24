@@ -190,6 +190,13 @@ _ALLOWED_RENAMERS = {
         'concurrent resolver removes it (task 10785). No content to write; the '
         'rename is the operation. Same class as pytest_temp_root._claim_if_stale '
         '/ GitOps._rename_unregistered.',
+    ('orchestrator/src/orchestrator/superseded_plan.py', 'archive_superseded_plan'):
+        'MOVES the existing plan.json, under plan_mutex, into the task-rooted '
+        'superseded-plans/ archive when a replan ruling retires it (task 7708). '
+        'No content to write; the rename is the operation, and it is what '
+        'leaves no plan.json behind for _plan() to revalidate. The archive name '
+        'is checked first and a taken name raises, so nothing is overwritten '
+        'or deleted. Same class as rebase_recovery._move_aside.',
     ('orchestrator/src/orchestrator/mcp/markup_outbox.py', '_set_aside'):
         'MOVES an existing outbox entry aside as <entry>.rejected (task 7927) '
         'so the relay stops retrying it. No content to write; the rename is '

@@ -5588,6 +5588,16 @@ class OrchestratorConfig(BaseSettings):
             'a full architect revalidation regardless of overlap.'
         ),
     )
+    max_revalidation_skip_commits: int = Field(
+        default=300,
+        ge=1,
+        description=(
+            "The most commits main may have gained since the plan's "
+            'revalidation base for the overlap=0 short-circuit to apply; '
+            'beyond it, or when the distance is unmeasurable, the architect '
+            'revalidates (task 7708).'
+        ),
+    )
 
     # Lever C — replace architect+implementer with a single SIMPLE_TASK
     # (sonnet) agent when the classifier matches a trivial doc/comment/

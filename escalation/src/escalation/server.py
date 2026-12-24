@@ -151,6 +151,7 @@ from escalation.models import (
     parse_evidence,
     parse_filable_level,
     recut_action_conflict,
+    replan_action_conflict,
 )
 from escalation.note_to_file import note_to_file_refusal
 from escalation.pins import classify_pins
@@ -703,7 +704,7 @@ def _stamp_grant_delivery(
 
 
 def _resolve_argument_error(
-    *, action: str, resolution_class: str | None, recut: bool, terminate: Any,
+    *, action: str, resolution_class: str | None, recut: bool, replan: bool, terminate: Any,
 ) -> dict[str, Any] | None:
     """The refusal of ``resolve_issue`` arguments that are wrong before any read or gate, or None.
 
@@ -727,6 +728,8 @@ def _resolve_argument_error(
         }
     if (conflict := recut_action_conflict(action, recut)) is not None:
         return {'error': conflict, 'code': 'recut_requires_restart'}
+    if (conflict := replan_action_conflict(action, replan)) is not None:
+        return {'error': conflict, 'code': 'replan_requires_restart'}
     return None
 
 
@@ -2556,6 +2559,7 @@ def create_server(
         granted_files: list[str] | None,
         escalate_model: bool,
         recut: bool,
+        replan: bool,
         reads: RecordedReads,
     ) -> dict[str, Any]:
         """Resolve or dismiss the record through ``queue.resolve``, after the abandon pre-flight.
@@ -2579,6 +2583,7 @@ def create_server(
                 granted_files=granted_files,
                 resolution_action=ctx.action,
                 recut=recut,
+                replan=replan,
                 outcome=resolve_outcome,
                 ruled_by_human=ctx.ruled_by_human,
                 children=ctx.dispositions.children_json(),
@@ -2623,6 +2628,7 @@ def create_server(
         acknowledge_declared_pins: list[str] | None = None,
         escalate_model: bool = False,
         recut: bool = False,
+        replan: bool = False,
         terminate: Any = None,
         ruled_by_human: bool | None = None,
         project_root: str | None = None,
@@ -2645,9 +2651,13 @@ def create_server(
         +--------------+------------+----------------------------+------------------------+
         | restart      | resolved   | workflow killed, task re-  | reset to pending       |
         |              |            | pended; branch, worktree   |                        |
-        |              |            | and plan are REUSED, and a |                        |
-        |              |            | recent plan may skip the   |                        |
-        |              |            | architect (Lever B); pass  |                        |
+        |              |            | REUSED; a plan confirmed   |                        |
+        |              |            | before this resolution is  |                        |
+        |              |            | revalidated by the         |                        |
+        |              |            | architect with the ruling  |                        |
+        |              |            | (Lever B declines); pass   |                        |
+        |              |            | replan=True to plan fresh  |                        |
+        |              |            | keeping the branch, or     |                        |
         |              |            | recut=True to re-cut       |                        |
         +--------------+------------+----------------------------+------------------------+
         | park         | kept OPEN  | workflow killed; task      | → blocked (held under  |
@@ -2678,6 +2688,17 @@ def create_server(
         (``orchestrator/src/orchestrator/recut_ruling.py``).  Use it when the
         plan or branch itself is in question; a plain restart keeps committed
         branch work.  The archived record carries ``recut``.
+
+        ``replan`` (task 7708) qualifies ``action='restart'`` only; any other
+        pairing (``escalation.models.replan_action_conflict``) is refused with
+        code ``replan_requires_restart`` and no record change.  With
+        ``replan=True`` the next dispatch archives, never deletes, a plan
+        confirmed before the ruling into the task's ``superseded-plans/`` and
+        plans fresh with the architect, shown the old plan as reference only;
+        the branch and worktree are kept
+        (``orchestrator/src/orchestrator/superseded_plan.py``).  Use it when a
+        ruling changes the approach but committed branch work may still be
+        reusable.  The archived record carries ``replan``.
 
         **Policy-table identities** (tasks 8422, 8477).  The executor
         (``authority.EXECUTOR_IDENTITY``) must pass ``resolution_class`` and
@@ -2883,7 +2904,8 @@ def create_server(
         **Gate precedence**: the ``project_root`` guard (a bare
         ``{'error': ...}`` with no ``code`` key, the same shape as the sibling
         tools' refusal) → the parse refusals (``invalid_resolution_class``,
-        ``recut_requires_restart``, ``bad_capability_header``, not found, and
+        ``recut_requires_restart``, ``replan_requires_restart``,
+        ``bad_capability_header``, not found, and
         ``cancel_children_invalid`` for the shape of ``children`` /
         ``superseded_by``) → the gates of
         ``escalation/src/escalation/ladder_gates.py::RESOLVE_GATES`` in tuple
@@ -2995,7 +3017,8 @@ def create_server(
         if (refusal := project_root_guard.check(project_root)) is not None:
             return refusal
         if (error := _resolve_argument_error(
-            action=action, resolution_class=resolution_class, recut=recut, terminate=terminate,
+            action=action, resolution_class=resolution_class, recut=recut, replan=replan,
+            terminate=terminate,
         )) is not None:
             return error
         reads = RecordedReads(task_status)
@@ -3034,7 +3057,7 @@ def create_server(
                     dismiss=effect.record_disposition.dismisses,
                     attribution=attribution, resolution_turns=resolution_turns,
                     granted_files=granted_files, escalate_model=escalate_model, recut=recut,
-                    reads=reads,
+                    replan=replan, reads=reads,
                 )
             case unhandled:
                 assert_never(unhandled)

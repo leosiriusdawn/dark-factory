@@ -63,6 +63,7 @@ from orchestrator.scheduler import (
     TaskAssignment,
     _reject_contradictory_metadata_mode,
 )
+from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
@@ -576,6 +577,7 @@ class FakeBriefing:
         committed_work: list[dict] | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        superseded_plan: SupersededPlan | None = None,
     ) -> str:
         return f'Plan task: {task.get("title", "")}'
 
@@ -1455,6 +1457,7 @@ def _build_workflow_with_escalation(
     steward_factory: type | None = None,
     queue: EscalationQueue | None = None,
     stack_target: StackTarget | None = None,
+    resume_session_id: dict | None = None,
 ) -> tuple[TaskWorkflow, FakeScheduler, EscalationQueue]:
     """Wire up a TaskWorkflow with an EscalationQueue attached.
 
@@ -1464,8 +1467,9 @@ def _build_workflow_with_escalation(
     request itself; omitting create_task avoids the 'Task was destroyed but it
     is pending!' warning in pytest teardown.  ``queue`` lets a caller submit
     records, and build a steward that closes over the queue, before the
-    workflow exists; ``steward_factory`` and ``stack_target`` go to the public
-    constructor arguments of the same names.
+    workflow exists; ``steward_factory``, ``stack_target`` and
+    ``resume_session_id`` go to the public constructor arguments of the same
+    names.
     """
     scheduler = FakeScheduler()
     queue = queue if queue is not None else EscalationQueue(tmp_path / 'escalation_queue')
@@ -1487,6 +1491,7 @@ def _build_workflow_with_escalation(
         merge_worker=worker,
         steward_factory=steward_factory,
         stack_target=stack_target,
+        resume_session_id=resume_session_id,
     )
     return workflow, scheduler, queue
 

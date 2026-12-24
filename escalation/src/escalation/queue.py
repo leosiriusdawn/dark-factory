@@ -76,6 +76,7 @@ from escalation.models import (
     max_severity,
     parse_action,
     recut_action_conflict,
+    replan_action_conflict,
 )
 from escalation.resolution_events import resolution_event
 from escalation.scan import read_escalation_for_scan
@@ -1222,6 +1223,7 @@ class EscalationQueue:
         granted_files: list[str] | None = None,
         resolution_action: str | None = None,
         recut: bool = False,
+        replan: bool = False,
         outcome: ResolveOutcome | None = None,
         ruled_by_human: bool | None = None,
         children: dict[str, dict] | None = None,
@@ -1268,6 +1270,14 @@ class EscalationQueue:
         ``resolution_action`` on the applied path only; never on the
         already-terminal path and not propagated through the member cascade —
         a cascade member's event carries its parent's, as it does the action.
+
+        ``replan`` (task 7708): qualifies a ``'restart'`` resolution — the next
+        dispatch archives a plan confirmed before the ruling and plans fresh,
+        keeping the branch.  Any other pairing
+        (``models.replan_action_conflict``) raises ``ValueError`` BEFORE the
+        lock, so nothing is persisted (INV-1).  Stamped beside ``recut`` on
+        the applied path only; never on the already-terminal path and not
+        propagated through the member cascade.
 
         ``duplicate_of`` (S2 PRD C5): the id of the survivor this record
         duplicates. A non-dismissing close or the record's own id
@@ -1412,6 +1422,8 @@ class EscalationQueue:
             )
         if (conflict := recut_action_conflict(parsed_action, recut)) is not None:
             raise ValueError(conflict)
+        if (conflict := replan_action_conflict(parsed_action, replan)) is not None:
+            raise ValueError(conflict)
         if (conflict := duplicate_of_conflict(escalation_id, duplicate_of, dismiss=dismiss)) is not None:
             raise DuplicateOfRefused(conflict)
         if duplicate_of is not None and (conflict := duplicate_of_survivor_conflict(
@@ -1458,6 +1470,7 @@ class EscalationQueue:
             if duplicate_of is not None:
                 esc.duplicate_of = duplicate_of
             esc.recut = recut
+            esc.replan = replan
             return True
 
         result = self._mutate_pending(escalation_id, apply, archive_after=True)

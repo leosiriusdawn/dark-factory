@@ -224,7 +224,12 @@ from orchestrator.escalation_router import (
     reviewer_notes,
     router_owns,
 )
-from orchestrator.escalation_rulings import Ruling, plan_confirmed_at, select_rulings
+from orchestrator.escalation_rulings import (
+    Ruling,
+    plan_confirmed_at,
+    select_rulings,
+    superseding_replan_ruling,
+)
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
 from orchestrator.execution_path import (
     PathSelection,
@@ -491,6 +496,7 @@ from orchestrator.stranded_verified_green import (
     merge_request_marker_is_fresh,
     submit_verified_green_merge_request,
 )
+from orchestrator.superseded_plan import SupersededPlan, archive_superseded_plan
 from orchestrator.task_priority import TaskPriorityLookup
 from orchestrator.task_status import (
     ACTIVE_TASK_STATUSES,
@@ -992,6 +998,7 @@ class _BriefingLike(Protocol):
         committed_work: list[dict] | None = ...,
         rulings: Sequence[Ruling] = ...,
         retired_reviews: Sequence[RetiredReview] = ...,
+        superseded_plan: SupersededPlan | None = ...,
     ) -> str: ...
     async def build_resume_prompt(
         self,
@@ -3664,7 +3671,7 @@ class TaskWorkflow:
                 # SIMPLE_TASK already populated self.plan — skip the
                 # initial_plan / _plan() branch entirely.
                 pass
-            elif self.initial_plan and self._adopt_initial_plan():
+            elif self.initial_plan and await self._adopt_initial_plan():
                 logger.info(
                     f'Task {self.task_id}: using provided plan '
                     f'({len(self.plan.get("steps", []))} steps)'
@@ -6551,6 +6558,10 @@ class TaskWorkflow:
             if stale is not None and stale.state is PlanState.SHELL:
                 self.artifacts.artifact_path('plan.json').unlink(missing_ok=True)
 
+        # A replan ruling resolved after the plan's confirmation retires it
+        # before the state dispatch reads it, so `case _:` plans fresh (task 7708).
+        superseded = await self._retire_superseded_plan()
+
         # ── Dispatch on the plan's state (PRD S9 D2) ─────────────────
         # PARTIAL: a prior session wrote steps but never confirmed them (cut
         # off by a cap or a crash), so the completion pass finishes it.
@@ -6607,7 +6618,9 @@ class TaskWorkflow:
                     self.config.revalidation_skip_enabled
                     and not overlap
                     and text_drift is None
-                    and await self._can_skip_revalidation(reconciled)
+                    and await self._can_skip_revalidation(
+                        reconciled, revalidation_base=revalidation_base, current_main=current_main,
+                    )
                 ):
                     skipped = await self._apply_revalidation_skip(
                         reconciled, current_main,
@@ -6652,7 +6665,7 @@ class TaskWorkflow:
                 # Belt-and-braces best-effort: the detector already swallows its own
                 # exceptions and returns [], but a failure here must NEVER sink
                 # PLAN, so the call site falls back to [] too.
-                include_prior_proposals = existing is not None
+                include_prior_proposals = existing is not None or superseded is not None
 
                 async def build_fresh_prompt() -> str:
                     try:
@@ -6670,6 +6683,7 @@ class TaskWorkflow:
                         committed_work=committed_work,
                         rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
                         retired_reviews=self._retired_reviews_since(None),
+                        superseded_plan=superseded,
                     )
 
                 build_prompt = build_fresh_prompt
@@ -7334,8 +7348,8 @@ class TaskWorkflow:
         plan = self.artifacts.read_plan_model()
         return plan.lifecycle.task_text_fp if plan is not None else None
 
-    def _adopt_initial_plan(self) -> bool:
-        """Write ``initial_plan`` and adopt it when it is confirmed; False leaves it on disk for ``_plan()``.
+    async def _adopt_initial_plan(self) -> bool:
+        """Write ``initial_plan`` and adopt it when it is confirmed and no ruling postdates a recovered one; False leaves it on disk for ``_plan()``.
 
         An injected plan is confirmed INJECTED first. A recovered plan keeps
         its own lifecycle: a PARTIAL one is never confirmed here, so it reaches
@@ -7345,11 +7359,35 @@ class TaskWorkflow:
         self.artifacts.write_plan(self.initial_plan)
         if self.initial_plan_origin == 'injected':
             self.artifacts.confirm_injected_plan()
-        if not is_confirmed(self.artifacts.read_plan_model()):
+        plan = self.artifacts.read_plan_model()
+        if not is_confirmed(plan):
+            return False
+        if self.initial_plan_origin == 'recovered' and await self._recovered_plan_awaits_rulings(plan):
             return False
         self.artifacts.stamp_plan_provenance(self.session_id)
         self.artifacts.lock_plan(self.session_id)
         self.plan = self.artifacts.read_plan()
+        return True
+
+    async def _recovered_plan_awaits_rulings(self, plan: Plan) -> bool:
+        """Whether rulings resolved after the recovered *plan* was confirmed send it to ``_plan()`` (task 7708).
+
+        On a hit the pending session resume is dropped: the resumed session
+        worked from the plan those rulings postdate.
+        """
+        rulings = await self._rulings_since_confirmation(plan, purpose='recovered plan')
+        if not rulings:
+            return False
+        self._clear_pending_resume()
+        if self.event_store:
+            self.event_store.emit(
+                EventType.recovered_plan_demoted, task_id=self.task_id,
+                data={'escalation_ids': [ruling.escalation_id for ruling in rulings]},
+            )
+        logger.info(
+            'Task %s: the recovered plan predates %d ruling(s); it will be planned, not resumed',
+            self.task_id, len(rulings),
+        )
         return True
 
     async def _stamp_authored_plan(self) -> None:
@@ -7399,7 +7437,9 @@ class TaskWorkflow:
             )
         return self._old_plan_base
 
-    async def _can_skip_revalidation(self, plan: Plan) -> bool:
+    async def _can_skip_revalidation(
+        self, plan: Plan, *, revalidation_base: str, current_main: str,
+    ) -> bool:
         """Lever B pre-flight checks for the revalidation skip.
 
         All checks must pass for the optimisation to apply. Conservative —
@@ -7472,7 +7512,79 @@ class TaskWorkflow:
                 self.task_id,
             )
             return False
-        return True
+        if await self._rulings_await_revalidation(plan):
+            return False
+        return not await self._main_moved_too_far(revalidation_base, current_main)
+
+    async def _rulings_await_revalidation(self, plan: Plan) -> bool:
+        """Whether rulings resolved since *plan* was confirmed decline the skip, so they reach the architect."""
+        rulings = await self._rulings_since_confirmation(plan, purpose='revalidation skip')
+        if rulings:
+            logger.info(
+                'Task %s: revalidation skip declined — %d ruling(s) resolved since '
+                'the plan was confirmed await the architect',
+                self.task_id, len(rulings),
+            )
+        return bool(rulings)
+
+    async def _main_moved_too_far(self, revalidation_base: str, current_main: str) -> bool:
+        """Whether main gained more than ``max_revalidation_skip_commits`` since *revalidation_base*, or an unmeasurable number."""
+        distance = await self.git_ops.get_rebase_distance(revalidation_base, current_main)
+        bound = self.config.max_revalidation_skip_commits
+        too_far = distance < 0 or distance > bound
+        if too_far:
+            logger.info(
+                'Task %s: revalidation skip declined — main moved %s commit(s) since '
+                'the plan was validated (bound %d)',
+                self.task_id, distance if distance >= 0 else 'an unmeasurable number of', bound,
+            )
+        return too_far
+
+    async def _rulings_since_confirmation(self, plan: Plan, *, purpose: str) -> tuple[Ruling, ...]:
+        """The task's rulings resolved after *plan* was last confirmed; read-only, recording no briefing."""
+        return await self._read_rulings(since=plan.lifecycle.confirmed_at_utc(), briefed=purpose)
+
+    async def _retire_superseded_plan(self) -> SupersededPlan | None:
+        """Archive the plan a replan ruling resolved since its confirmation superseded; None when none did.
+
+        A failed move leaves the plan in place, where the same rulings decline
+        Lever B, so the ruling still reaches the revalidating architect.
+        """
+        assert self.artifacts is not None
+        plan = self.artifacts.peek_plan_model()
+        if plan is None or (confirmed_at := plan.lifecycle.confirmed_at_utc()) is None:
+            return None
+        rulings = await self._rulings_since_confirmation(plan, purpose='superseded plan')
+        ruling = superseding_replan_ruling(rulings, confirmed_at=confirmed_at)
+        if ruling is None:
+            return None
+        try:
+            superseded = archive_superseded_plan(self.artifacts, ruling, at=datetime.now(UTC))
+        except OSError as exc:
+            logger.warning(
+                'Task %s: archiving the plan replan ruling %s superseded failed (%s: %s); '
+                'it stays for the revalidating architect',
+                self.task_id, ruling.escalation_id, type(exc).__name__, exc,
+            )
+            return None
+        if superseded is None:
+            return None
+        if self.event_store:
+            self.event_store.emit(
+                EventType.plan_superseded, task_id=self.task_id,
+                data={
+                    'escalation_id': ruling.escalation_id,
+                    'archived_as': str(superseded.archived_as),
+                    'plan_session_id': plan.lifecycle.session_id,
+                },
+            )
+        self._clear_pending_resume()
+        logger.warning(
+            'Task %s: replan ruling %s superseded the plan confirmed at %s; archived as %s, '
+            'planning fresh on the same branch',
+            self.task_id, ruling.escalation_id, plan.lifecycle.confirmed_at, superseded.archived_as,
+        )
+        return superseded
 
     def _retired_reviews_since(self, since: datetime | None) -> tuple[RetiredReview, ...]:
         """The quarantine-retired review rounds after *since*, narrowed to this task's lock set.
