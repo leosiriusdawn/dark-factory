@@ -427,10 +427,11 @@ lanes in pick order, high, docs, normal.
   waits behind it at the pick. Other docs-lane requests may wait behind it, and
   so may code held in a halted lane; code submitted during it waits until it
   ends. A rider costs the merger no more than a code request. Task 12601
-  measured the idle-lane landing on 2026-12-24 and found it not material: with
-  task 14035 deployed, every docs-lane request rode the pipeline and no inline
-  landing held the merger while work waited. So the inline landing stays on the
-  merger coroutine, which the "Halts" and "Overtaking" bullets rely on.
+  measured this on 2026-12-24 and found it not material: since task 14035, a
+  docs request picked with work waiting rides the pipeline, so an inline
+  landing delays only code submitted while it runs (the measurement is in that
+  task's commit). So the inline landing stays on the merger coroutine, which
+  the "Halts" and "Overtaking" bullets rely on.
 - **Overtaking.** Neither route overtakes lane code. A rider lands in
   pipeline order. An inline landing starts only when no lane request is in
   flight, and the merger runs it itself, so no lane code is built or dispatched
