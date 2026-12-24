@@ -12240,6 +12240,155 @@ class TestBlockWriteRereadsStatus:
         assert (infra.status, infra.resolution_class) == ('resolved', 'benign')
 
 
+def _status_side_effect(**by_status):
+    """A set_task_status side effect raising the exception given for a status (``done=...``)."""
+    def side_effect(_task_id, status, **_kwargs):
+        error = by_status.get(str(status))
+        if error is not None:
+            raise error
+    return side_effect
+
+
+def _statuses(scheduler) -> list[str]:
+    return [str(c.args[1]) for c in scheduler.set_task_status.await_args_list]
+
+
+@pytest.mark.asyncio
+class TestDoneWriteOutcomes:
+    """S1 γ: the done write's outcomes, as the writeback retry, the self-restart
+    branch and the plain closes each handle them."""
+
+    async def test_a_failed_done_write_is_retried_within_the_writeback_budget(self, tmp_path: Path):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(task_id='2066', target_unit='orchestrator-reify.service')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        scheduler.set_task_status = AsyncMock(side_effect=[RuntimeError('transient'), None])
+        runner = DeterministicRunner(
+            scheduler=scheduler,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(side_effect=[_BASELINE_UNIT_STATE, _FRESH_UNIT_STATE]),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            writeback_backoffs=[0.01] * 2,
+            sleeper=AsyncMock(),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.DONE
+        assert _statuses(scheduler) == ['done', 'done']
+        stamps = [
+            c for c in scheduler.update_task.await_args_list
+            if 'before_done_verified_at' in c.args[1]
+        ]
+        assert len(stamps) == 1
+        assert queue.get_by_task('2066') == []
+
+    async def test_a_refused_done_write_blocks_behind_one_infra_issue_without_retrying(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.scheduler import SetTaskStatusRejected
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(task_id='2066', target_unit='orchestrator-reify.service')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        refusal = SetTaskStatusRejected(
+            '2066', 'done_provenance_invalid', raw='{}', old_status='pending', target_status='done',
+        )
+        scheduler.set_task_status = AsyncMock(side_effect=_status_side_effect(done=refusal))
+        runner = DeterministicRunner(
+            scheduler=scheduler,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(side_effect=[_BASELINE_UNIT_STATE, _FRESH_UNIT_STATE]),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            writeback_backoffs=[0.01] * 2,
+            sleeper=AsyncMock(),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert _statuses(scheduler) == ['done', 'blocked']
+        [infra] = queue.get_by_task('2066', status='pending')
+        assert infra.category == 'infra_issue'
+
+    async def test_a_failed_self_restart_done_write_routes_to_the_completion_failure(
+        self, tmp_path: Path,
+    ):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(task_id='850', target_unit='orchestrator-reify.service')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        scheduler.set_task_status = AsyncMock(
+            side_effect=_status_side_effect(done=RuntimeError('transient')),
+        )
+        runner = DeterministicRunner(
+            scheduler=scheduler,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(return_value=_BASELINE_UNIT_STATE),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            own_unit_resolver=lambda: 'orchestrator-reify.service',
+            restart_scheduler=AsyncMock(return_value=(0, 'scheduled')),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        assert _statuses(scheduler) == ['done', 'blocked']
+        [infra] = queue.get_by_task('850', status='pending')
+        assert infra.summary.startswith('Self-restart completion failed')
+
+    async def test_a_self_restart_done_refused_for_a_terminal_row_is_done(self, tmp_path: Path):
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.scheduler import SetTaskStatusRejected
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _deploy_task(task_id='850', target_unit='orchestrator-reify.service')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        refusal = SetTaskStatusRejected(
+            '850', 'done_provenance_invalid', raw='{}', old_status='cancelled', target_status='done',
+        )
+        scheduler.set_task_status = AsyncMock(side_effect=_status_side_effect(done=refusal))
+        runner = DeterministicRunner(
+            scheduler=scheduler,
+            escalation_queue=queue,
+            unit_inspector=AsyncMock(return_value=_BASELINE_UNIT_STATE),
+            script_runner=AsyncMock(return_value=(0, 'ok')),
+            own_unit_resolver=lambda: 'orchestrator-reify.service',
+            restart_scheduler=AsyncMock(return_value=(0, 'scheduled')),
+        )
+
+        outcome = await runner.run(_make_assignment(task))
+
+        assert outcome == WorkflowOutcome.DONE
+        assert _statuses(scheduler) == ['done']
+        assert queue.get_by_task('850') == []
+
+    async def test_a_failed_done_write_on_a_plain_close_propagates(self, tmp_path: Path):
+        from orchestrator.deterministic_runner import DeterministicRunner
+
+        task = _gate_task(task_id='99', gate_escalated_at='2026-07-01T00:05:00+00:00')
+        queue = EscalationQueue(tmp_path)
+        _seed_resolved_gate(queue, '99')
+        scheduler = _mock_scheduler(task)
+        scheduler.set_task_status = AsyncMock(
+            side_effect=_status_side_effect(done=RuntimeError('transient exhausted')),
+        )
+        runner = DeterministicRunner(scheduler=scheduler, escalation_queue=queue)
+
+        with pytest.raises(RuntimeError, match='transient exhausted'):
+            await runner.run(_make_assignment(task))
+
+        assert _statuses(scheduler) == ['done']
+
+
 class _RaisingSubmitQueue(EscalationQueue):
     """A real queue whose every submit raises, as a full disk would."""
 
@@ -12301,7 +12450,11 @@ class TestDeployTransitionSink:
     async def test_the_illegal_edge_is_on_disk_when_the_caller_sees_the_raise(self, tmp_path):
         from escalation.filing import EscalationFiler
 
-        from orchestrator.deploy_state import DeployPhase, IllegalDeployTransition, enforce_transition
+        from orchestrator.deploy_state import (
+            DeployPhase,
+            IllegalDeployTransition,
+            enforce_transition,
+        )
         from orchestrator.deterministic_runner import deploy_transition_sink
 
         queue = EscalationQueue(tmp_path)
@@ -12332,18 +12485,24 @@ class TestDeployTransitionSink:
     async def test_a_failed_filing_still_surfaces_the_illegal_transition(self, tmp_path, caplog):
         from escalation.filing import EscalationFiler
 
-        from orchestrator.deploy_state import DeployPhase, IllegalDeployTransition, enforce_transition
+        from orchestrator.deploy_state import (
+            DeployPhase,
+            IllegalDeployTransition,
+            enforce_transition,
+        )
         from orchestrator.deterministic_runner import deploy_transition_sink
 
         filer = EscalationFiler(_RaisingSubmitQueue(tmp_path))
-        with caplog.at_level(logging.ERROR, logger='orchestrator.deterministic_runner'):
-            with pytest.raises(IllegalDeployTransition):
-                async with deploy_transition_sink(filer, actor='ScheduledDeploySettler') as sink:
-                    enforce_transition(
-                        DeployPhase.SCHEDULED, DeployPhase.DONE, task_id='7238', escalation_sink=sink,
-                    )
+        with (
+            caplog.at_level(logging.ERROR, logger='orchestrator.deterministic_runner'),
+            pytest.raises(IllegalDeployTransition),
+        ):
+            async with deploy_transition_sink(filer, actor='ScheduledDeploySettler') as sink:
+                enforce_transition(
+                    DeployPhase.SCHEDULED, DeployPhase.DONE, task_id='7238', escalation_sink=sink,
+                )
 
-        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        errors =[r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
         assert any('7238' in m and 'illegal_deploy_transition' in m for m in errors), errors
 
 
