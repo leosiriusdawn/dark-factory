@@ -195,6 +195,31 @@ class TestScenario46:
 
 @pytest.mark.asyncio
 @pytest.mark.medium  # a real tmp repo: the scene runs git
+class TestARedTheScanTakes:
+    async def test_a_batch_red_on_an_unowned_check_is_scanned_with_no_root_control(self, tmp_path: Path) -> None:
+        scene = _on_scene(tmp_path / 'lane', chain_cap=3)
+        book = (await make_book(tmp_path / 'book', mode='on')).book
+        requests = {name: await task_request(scene, name) for name in ('X', 'A', 'B')}
+        verifier = TreeKeyedVerifier(red_on_t(holding('X')))
+        runner = ByCheckRunner(failing={T})
+
+        async with scanning(
+            scene, verifier, scan_runner(scene, 'X'), merge_evidence=pinned_batch_size(3, scan='on'),
+            known_red_book=book, root_control_run=runner,
+        ) as run:
+            run.put(*requests.values())
+            outcomes = {name: await run.run.outcome(request) for name, request in requests.items()}
+
+        assert runner.calls == []
+        assert _releases(scene) == []
+        assert book.open() == ()
+        assert outcomes['X'].status == 'blocked'
+        assert 'a culprit scan of a red batch' in outcomes['X'].reason
+        assert (outcomes['A'].status, outcomes['B'].status) == ('done', 'done')
+
+
+@pytest.mark.asyncio
+@pytest.mark.medium  # a real tmp repo: the scene runs git
 class TestScenario31:
     async def test_scenario_31_an_armed_check_survives_a_restart_and_files_one_fix_task(
         self, tmp_path: Path,
