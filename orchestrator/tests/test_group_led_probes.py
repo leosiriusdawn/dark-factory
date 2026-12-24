@@ -96,6 +96,20 @@ def test_an_exception_in_the_block_does_not_wait_for_a_descendant_that_left_the_
             os.close(pidfd)
 
 
+def test_a_leader_the_block_reaped_still_has_its_group_killed_on_exit(tmp_path: Path) -> None:
+    command = ProbeCommand(('sh', '-c', 'sleep 600 </dev/null >/dev/null 2>&1 & echo $!'), tmp_path)
+    descendants: list[int] = []
+    with group_led_probes({'probe': command}, env=os.environ) as probes:
+        descendants.append(_first_line_pid(probes['probe']))
+        assert probes['probe'].wait() == 0
+
+    [descendant] = descendants
+    assert wait_pid_gone(descendant, timeout=_DEADLOCK_BREAKER_SECS), (
+        f'the backgrounded sleep {descendant} outlived the block: reaping the '
+        'leader inside the block must not spare the rest of its process group.'
+    )
+
+
 def test_a_probe_read_to_completion_keeps_its_exit_status_and_both_streams(tmp_path: Path) -> None:
     command = ProbeCommand(
         (sys.executable, '-c', 'import sys; print("to-out"); print("to-err", file=sys.stderr); sys.exit(3)'),

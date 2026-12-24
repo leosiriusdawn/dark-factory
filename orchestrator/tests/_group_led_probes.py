@@ -13,7 +13,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from shared.proc_group import sigkill_process_group
+from shared.proc_group import LeaderPidfd, open_leader_pidfd, sigkill_process_group
 
 
 @dataclass(frozen=True)
@@ -30,30 +30,35 @@ def group_led_probes(
 ) -> Iterator[dict[str, subprocess.Popen[str]]]:
     """Start every command as the leader of its own process group, and yield the running probes by name.
 
-    When the block exits, each group whose leader is still unreaped is
-    SIGKILLed before that leader is reaped, because only an unreaped leader
-    keeps the group's id from being recycled. Testing ``returncode`` rather
-    than calling ``poll()`` is what keeps that order. The pipes are then closed
-    unread, so a descendant that left the group and still holds them cannot
-    hold the exit.
+    When the block exits, every probe's group is SIGKILLed, then its leader is
+    reaped and its pipes are closed unread, so a descendant that left the group
+    and still holds them cannot hold the exit.
+
+    Each leader's pidfd is held from spawn and names its group rather than the
+    group's recyclable number, so the kill reaches the group even when the
+    block already reaped the leader (``poll()``, ``wait()``, ``communicate()``).
+    Where no pidfd can be held, or the kernel cannot signal a group through one,
+    only a group whose leader is still unreaped is killed.
 
     A group rather than a session, for the reason
     ``tests/scripts/process_group_run.py``'s module docstring gives.
     """
     probes: dict[str, subprocess.Popen[str]] = {}
-    try:
-        for name, command in commands.items():
-            probes[name] = subprocess.Popen(
-                list(command.argv),
-                cwd=command.cwd, env=dict(env), stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, process_group=0,
-            )
-        yield probes
-    finally:
-        for probe in probes.values():
-            if probe.returncode is None:
-                sigkill_process_group(probe, probe.pid)
-            probe.wait()
-            for stream in (probe.stdout, probe.stderr):
-                if stream is not None:
-                    stream.close()
+    leader_pidfds: dict[str, LeaderPidfd | None] = {}
+    with contextlib.ExitStack() as held_pidfds:
+        try:
+            for name, command in commands.items():
+                probes[name] = subprocess.Popen(
+                    list(command.argv),
+                    cwd=command.cwd, env=dict(env), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, process_group=0,
+                )
+                leader_pidfds[name] = held_pidfds.enter_context(open_leader_pidfd(probes[name]))
+            yield probes
+        finally:
+            for name, probe in probes.items():
+                sigkill_process_group(probe, probe.pid, leader_pidfd=leader_pidfds.get(name))
+                probe.wait()
+                for stream in (probe.stdout, probe.stderr):
+                    if stream is not None:
+                        stream.close()
