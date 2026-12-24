@@ -35,7 +35,12 @@ from _triage_writer_fixtures import (
 
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check, KeepReason
-from fused_memory.server.triage_writer import LiveKeep, build_triage_writer
+from fused_memory.server.triage_writer import (
+    CANCELLATION_ALLOWANCE_SECONDS,
+    LIVE_BUDGET_SECONDS,
+    LiveKeep,
+    build_triage_writer,
+)
 from fused_memory.services.triage_controls import ControlFault, Pulse
 from fused_memory.services.triage_evidence import (
     ArmRequest,
@@ -517,6 +522,29 @@ class TestTheLiveDecisionIsTheVerdict:
             assert evidence.verdict is not None and evidence.verdict.action is ObservedAction.KEEP
             assert rig.transport.calls == live_calls
             assert (await _evaluated(rig, op)).pair is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:15174:esc-15174-1-deferred-suggestions')
+    async def test_a_treated_grant_already_late_reports_no_decision_once(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service) as rig:
+            async def slow_authorize() -> None:
+                rig.clock.advance(LIVE_BUDGET_SECONDS + CANCELLATION_ALLOWANCE_SECONDS / 2)
+
+            rig.authority.on_authorize = slow_authorize
+            ack = await rig.add()
+            await rig.controller.observer.drained()
+
+            assert ack.get('canonical_id') == PARENT_ID, ack
+            assert _kept(rig, LiveKeep.LATE) == 1
+            assert rig.transport.calls == []
+            assert rig.controller.observer.status().live_recorded == 1
+            evidence = await rig.controller.store.trial_evidence(await _last_op(rig))
+            assert evidence is not None
+            assert evidence.verdict is None
+            assert evidence.record.work is WorkState.DONE
+            assert not await rig.controller.control.faults(rig.epoch.epoch_id)
 
 
 class TestOneSharedLane:

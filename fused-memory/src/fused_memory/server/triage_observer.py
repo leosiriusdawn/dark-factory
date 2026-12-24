@@ -775,7 +775,7 @@ class TriageObserver:
         return AuditSummary(read, MappingProxyType(dict(settled)), result.recorded, applied=result.applied)
 
     async def score_pending(
-        self, lane: CandidateLane, *, limit: int, decided_live: Callable[[TrialRecord], Awaitable[bool]] | None = None,
+        self, lane: CandidateLane, *, limit: int, decided_live: Callable[[TrialRecord], Awaitable[bool]],
     ) -> ScoreSummary:
         """Run the candidate on up to *limit* settled, linked trials through *lane*'s background admission.
 
@@ -787,15 +787,17 @@ class TriageObserver:
         the lane backed off before its call stays pending and ends the pass. A
         trial *decided_live* names is the live writer's to decide, never the
         candidate's here: still pending, it has no live verdict, so its work
-        ends without one and is counted as live_unrecorded.
+        ends without one and is counted as live_unrecorded. Those trials are
+        ended before any scoring starts, so a store failure there reaches the
+        caller as itself.
         """
+        scorable, live_unrecorded = await self._end_decided_live(limit, decided_live)
         # Paces this pass to the lane's budget, so a stop is seen before the next trial starts.
         turns = asyncio.Semaphore(CANDIDATE_REQUESTS_IN_FLIGHT)
         counts: collections.Counter[CandidateAction] = collections.Counter()
         stop: list[CandidateDecision] = []
         halted = False
         preempted = 0
-        live_unrecorded = 0
 
         async def score(pending: PendingTrial) -> None:
             nonlocal halted, preempted
@@ -824,11 +826,7 @@ class TriageObserver:
                     stop.append(decision)
 
         async with asyncio.TaskGroup() as group:
-            for pending in await self._store.pending_work(limit):
-                if decided_live is not None and await decided_live(pending.trial):
-                    await self._store.finish_work(pending.trial.key)
-                    live_unrecorded += 1
-                    continue
+            for pending in scorable:
                 await turns.acquire()
                 if stop or halted or lane.shedding:
                     turns.release()
@@ -837,6 +835,20 @@ class TriageObserver:
         return dataclasses.replace(
             _score_summary(counts, stop), preempted=preempted, live_unrecorded=live_unrecorded,
         )
+
+    async def _end_decided_live(
+        self, limit: int, decided_live: Callable[[TrialRecord], Awaitable[bool]],
+    ) -> tuple[list[PendingTrial], int]:
+        """The scorable trials among up to *limit* pending ones, and how many *decided_live* named; those end here unscored."""
+        scorable: list[PendingTrial] = []
+        ended = 0
+        for pending in await self._store.pending_work(limit):
+            if await decided_live(pending.trial):
+                await self._store.finish_work(pending.trial.key)
+                ended += 1
+            else:
+                scorable.append(pending)
+        return scorable, ended
 
     async def _score_one(self, pending: PendingTrial, lane: CandidateLane) -> CandidateDecision | Admission | None:
         trial, pair = pending.trial, pending.pair

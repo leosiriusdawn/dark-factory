@@ -23,6 +23,7 @@ import openai
 from _triage_observer_fixtures import (
     CHILD_TEXT,
     PARENT_TEXT,
+    T0,
     ParentReader,
     SettableClock,
     attach_decision,
@@ -36,7 +37,13 @@ from _triage_observer_fixtures import (
 
 from fused_memory.llm.openai_responses import ResponsesReply
 from fused_memory.server.triage_observer import TriageCapture, TriageObserver
-from fused_memory.services.triage_evidence import EpochState, TriageLimits
+from fused_memory.services.triage_evidence import (
+    EpochState,
+    Phase,
+    TransitionCause,
+    TransitionRequest,
+    TriageLimits,
+)
 from fused_memory.services.triage_store import TriageStore
 from fused_memory.services.write_journal import Mem0IntentStatus, WriteJournal
 
@@ -51,7 +58,10 @@ def tagged(name: str) -> str:
 
 @dataclass
 class WorkerRig:
-    """A live SHADOW epoch with its journal and a started observer, on one settable clock."""
+    """A live epoch in the rig's phase (SHADOW by default) with its journal and a started observer, on one settable clock.
+
+    Under CANARY or FULL every trial offered carries the promoted phase version.
+    """
 
     store: TriageStore
     epoch: EpochState
@@ -104,13 +114,15 @@ async def worker_rig(
     limits: TriageLimits | None = None,
     settle_grace: timedelta = SETTLE_GRACE,
     busy_timeout_ms: int | None = None,
+    phase: Phase = Phase.SHADOW,
 ) -> AsyncIterator[WorkerRig]:
-    """A :class:`WorkerRig` under *tmp_path*, closed (observer, journal, store) on exit."""
+    """A :class:`WorkerRig` under *tmp_path* with its epoch in *phase*, closed (observer, journal, store) on exit."""
     clock = SettableClock(datetime.now(UTC))
     store_kwargs: dict[str, Any] = {} if limits is None else {'limits': limits}
     if busy_timeout_ms is not None:
         store_kwargs['busy_timeout_ms'] = busy_timeout_ms
     store, epoch = await shadow_store(tmp_path / 'triage', **store_kwargs)
+    epoch = await _promoted(store, epoch, phase)
     journal = await open_journal(tmp_path / 'journal')
     reader = ParentReader()
     observer = TriageObserver(
@@ -124,6 +136,31 @@ async def worker_rig(
         await observer.aclose()
         await journal.close()
         await store.close()
+
+
+#: The promotions a fresh SHADOW epoch climbs, in order, each after shadow_store's SHADOW stamp.
+_LADDER: tuple[tuple[Phase, datetime], ...] = (
+    (Phase.CANARY, T0 - timedelta(minutes=30)),
+    (Phase.FULL, T0 - timedelta(minutes=25)),
+)
+_RIG_PHASES: tuple[Phase, ...] = (Phase.SHADOW, *(target for target, _at in _LADDER))
+
+
+async def _promoted(store: TriageStore, epoch: EpochState, phase: Phase) -> EpochState:
+    """Walk a fresh SHADOW *epoch* up :data:`_LADDER` until it reaches *phase*."""
+    if phase not in _RIG_PHASES:
+        supported = ', '.join(rig_phase.name for rig_phase in _RIG_PHASES)
+        raise ValueError(f'worker_rig opens its epoch only in {supported}; got {phase.name}')
+    for target, at in _LADDER:
+        if epoch.phase is phase:
+            break
+        moved = await store.transition(TransitionRequest(
+            epoch_id=epoch.epoch_id, expected_version=epoch.version,
+            target=target, cause=TransitionCause.PROMOTED, at=at,
+        ))
+        assert moved.applied and moved.state is not None, moved.refusal
+        epoch = moved.state
+    return epoch
 
 
 @contextlib.contextmanager

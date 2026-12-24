@@ -932,6 +932,10 @@ def _lane(transport: CandidateTransport, clock: SettableClock) -> CandidateLane:
     return CandidateLane(transport, config=TriageRolloutConfig(), clock=clock)
 
 
+async def _no_trial_decided_live(_record: object) -> bool:
+    return False
+
+
 class TestScorePending:
     async def _settled_pairs(
         self, observer: TriageObserver, journal: WriteJournal, reader: ParentReader, names: list[str],
@@ -990,7 +994,9 @@ class TestScorePending:
             {'trial-malformed': candidate_reply('not json at all')}, await_peak=2,
         )
 
-        summary = await settling.score_pending(_lane(transport, clock), limit=50)
+        summary = await settling.score_pending(
+            _lane(transport, clock), limit=50, decided_live=_no_trial_decided_live,
+        )
 
         assert transport.trials_sent([f'trial-{n}' for n in [*scored, *unscored]]) == {
             f'trial-{n}' for n in scored
@@ -1049,7 +1055,9 @@ class TestScorePending:
         await self._settled_pairs(settling, journal, reader, ['t-1', 't-2', 't-3', 't-4'])
         transport = CandidateTransport({'trial-t-': throttled(30)})
 
-        summary = await settling.score_pending(_lane(transport, clock), limit=50)
+        summary = await settling.score_pending(
+            _lane(transport, clock), limit=50, decided_live=_no_trial_decided_live,
+        )
 
         assert summary.stopped_by is CallFault.THROTTLED
         assert summary.retry_after_seconds == 30

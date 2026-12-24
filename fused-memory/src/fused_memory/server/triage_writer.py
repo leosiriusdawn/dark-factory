@@ -68,6 +68,7 @@ from fused_memory.services.write_journal import IntentAuthorization, Mem0IntentN
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    'CANCELLATION_ALLOWANCE_SECONDS',
     'LIVE_BUDGET_SECONDS',
     'LiveKeep',
     'LiveRequest',
@@ -368,11 +369,11 @@ class TriageWriter:
         if isinstance(grant, OverrideRefusal):
             self._refusals[grant] += 1
             return LiveKeep.REFUSED
+        report.owed = grant.treated
         if late := await self._past_deadline(grant, deadline):
             return late
         if not grant.treated:
             return LiveKeep.CONTROL_ARM
-        report.owed = True
         try:
             target = await self._read_target(request, deadline)
         except TimeoutError:
