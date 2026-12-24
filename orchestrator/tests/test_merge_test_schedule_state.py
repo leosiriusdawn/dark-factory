@@ -182,9 +182,6 @@ class _SeamGit:
     def changed_paths(self, a, b):
         return self._ask('changed_paths', a, b)
 
-    def merge_base(self, a, b):
-        return self._ask('merge_base', a, b)
-
     def is_ancestor(self, a, b):
         return self._ask('is_ancestor', a, b)
 
@@ -880,7 +877,7 @@ class TestLastGreenMainCommit:
 
         assert last_green_main_commit(store, git, F, config=CONFIG) == older
 
-    async def test_coverage_at_an_unlanded_tree_is_its_merge_base_with_main(self, repo, git, store):
+    async def test_coverage_at_an_unlanded_tree_is_its_fork_point_on_main(self, repo, git, store):
         landed = repo.commit({'README.md': '1\n'})
         side = repo.branch_commit({'README.md': 'side\n'})
         await _credit(store, git, side, F)

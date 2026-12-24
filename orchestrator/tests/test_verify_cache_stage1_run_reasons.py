@@ -65,9 +65,6 @@ class _CountingGit:
     def changed_paths(self, a: str, b: str) -> frozenset[str] | None:
         return self.inner.changed_paths(a, b)
 
-    def merge_base(self, a: str, b: str) -> str | None:
-        return self.inner.merge_base(a, b)
-
     def is_ancestor(self, a: str, b: str) -> bool | None:
         return self.inner.is_ancestor(a, b)
 

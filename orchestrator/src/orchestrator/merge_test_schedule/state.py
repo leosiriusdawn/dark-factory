@@ -457,18 +457,31 @@ def _parse_time(text: str) -> datetime | None:
 
 @dataclass(frozen=True)
 class _MainLine:
-    """The recorded moves placed on a first-parent listing; a larger index is older."""
+    """The recorded moves placed on a first-parent listing of main, index 0 newest; a larger index is older."""
 
+    listing: tuple[str, ...]
     index_of: Mapping[str, int]
     placed: tuple[tuple[int, _MoveRow], ...]
     newest_recorded: int
 
-    def position(self, git: ScheduleGit, newest: str, commit: str) -> int | None:
-        """Where a commit's coverage sits: its merge-base with *newest*, the listing's index 0, on the listing."""
+    def position(self, git: ScheduleGit, commit: str) -> int | None:
+        """The index of the newest listed commit that is *commit* or its ancestor; None when none is or git fails.
+
+        Ancestry is monotone along a first-parent listing, so a binary search over it is exact.
+        """
         if commit in self.index_of:
             return self.index_of[commit]
-        base = git.merge_base(commit, newest)
-        return None if base is None else self.index_of.get(base)
+        newer, older = 0, len(self.listing)
+        while newer < older:
+            middle = (newer + older) // 2
+            answer = git.is_ancestor(self.listing[middle], commit)
+            if answer is None:
+                return None
+            if answer:
+                older = middle
+            else:
+                newer = middle + 1
+        return None if newer == len(self.listing) else newer
 
     def rows_above(self, position: int) -> tuple[_MoveRow, ...]:
         return tuple(row for index, row in self.placed if index < position)
@@ -482,7 +495,7 @@ def _main_line(moves: Sequence[_MoveRow], listing: Sequence[str]) -> _MainLine:
     index_of = {commit: index for index, commit in enumerate(listing)}
     placed = tuple((index_of[row.tip_commit], row) for row in moves if row.tip_commit in index_of)
     newest = min((index for index, _row in placed), default=len(listing))
-    return _MainLine(index_of=index_of, placed=placed, newest_recorded=newest)
+    return _MainLine(listing=tuple(listing), index_of=index_of, placed=placed, newest_recorded=newest)
 
 
 def _top_segment_diff(git: ScheduleGit, line: _MainLine, history: _History) -> frozenset[str] | None:
@@ -510,7 +523,7 @@ def _covered_at(
     changed_since = git.changed_paths(commit, history.tip)
     if changed_since is None:
         logger.warning('merge test schedule: files covered at %s count as changed; git could not diff it', commit)
-    position = line.position(git, history.main_base, commit)
+    position = line.position(git, commit)
     if position is None:
         return _CoveredAt(uncovered_members=None, uncovered_moves=None, changed_since=changed_since)
     rows = line.rows_above(position)
@@ -869,7 +882,7 @@ def _bound_check(
         coverage, moves = ({}, ()) if conn is None else (_coverage(conn, left_out), _moves(conn, listing))
     line = _main_line([row for row in moves if row.run_key != run_key], listing)
     covered = {path: coverage[path] for path in left_out if path in coverage}
-    positions = {commit: line.position(git, tip_commit, commit) for commit in set(covered.values())}
+    positions = {commit: line.position(git, commit) for commit in set(covered.values())}
     breaches = []
     for path in left_out:
         position = positions[covered[path]] if path in covered else None
@@ -1011,14 +1024,22 @@ async def cache_guard_flags(store: ScheduleStore, git: ScheduleGit, commit: str)
 def last_green_main_commit(
     store: ScheduleStore, git: ScheduleGit, path: str, *, config: MergeTestScheduleConfig,
 ) -> str | None:
-    """The main commit *path* last ran green on: its covered commit's merge-base with main; call off the loop thread."""
+    """The newest commit on main's first-parent line that *path*'s covered commit descends from; off the loop thread.
+
+    None when the row, main's head or its listing is missing, or the covered commit is placed on no listed commit.
+    """
+    history_cap = _state_params(config).history_cap_commits
     try:
         row = _read_row(store, 'SELECT covered_commit FROM file_coverage WHERE path = ?', (path,))
     except sqlite3.Error as exc:
         logger.warning('merge test schedule: no last green commit for %s; %s: %s', path, store.path, exc)
         return None
     head = None if row is None else git.main_head()
-    return None if row is None or head is None else git.merge_base(row[0], head)
+    listing = None if row is None or head is None else git.first_parent(head, history_cap)
+    if row is None or listing is None:
+        return None
+    position = _main_line((), listing).position(git, row[0])
+    return None if position is None else listing[position]
 
 
 def left_out_at(store: ScheduleStore, moved_tip: str, path: str) -> bool | None:
