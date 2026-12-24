@@ -38,6 +38,7 @@ from orchestrator.deterministic_runner import (
     file_deterministic_escalation,
     file_illegal_deploy_transition,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -145,7 +146,7 @@ class TaskStore(Protocol):
 
     async def update_task(
         self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
-    ) -> bool: ...
+    ) -> None: ...
 
 
 class ScheduledDeploySettler:
@@ -335,13 +336,15 @@ class ScheduledDeploySettler:
             escalation_sink=partial(file_illegal_deploy_transition, self._queue, actor=_ACTOR),
         )
         new_state = state.model_copy(update={'phase': phase, **changes})
-        if await self._store.update_task(task_id, new_state.to_metadata(), metadata_mode='merge'):
-            return True
-        logger.warning(
-            'scheduled-deploy settle: task %s deploy_state.phase=%s write refused; '
-            'retried next pass', task_id, phase,
-        )
-        return False
+        try:
+            await self._store.update_task(task_id, new_state.to_metadata(), metadata_mode='merge')
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'scheduled-deploy settle: task %s deploy_state.phase=%s write refused (%s); '
+                'retried next pass', task_id, phase, exc.reason,
+            )
+            return False
+        return True
 
     def _log_settled(
         self, task_id: str, phase: DeployPhase, restart: ScheduledRestart, failures: list[str],

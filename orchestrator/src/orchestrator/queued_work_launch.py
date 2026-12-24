@@ -75,7 +75,7 @@ class LaunchScheduler(Protocol):
 
     async def update_task(
         self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> bool: ...
+    ) -> None: ...
 
     def note_queued_work_launched(self) -> None: ...
 
@@ -428,16 +428,13 @@ class QueuedWorkLaunch:
 
     async def _announce(self, started: QueuedWorkStart) -> None:
         try:
-            written = await self._scheduler.update_task(
+            await self._scheduler.update_task(
                 self._task_id,
                 {EARLY_START_METADATA_KEY: early_start_mark()},
                 metadata_mode='merge',
             )
         except Exception:
             logger.exception('Task %s: writing the early-start mark failed', self._task_id)
-        else:
-            if not written:
-                logger.warning('Task %s: the early-start mark was not written', self._task_id)
         self._scheduler.note_queued_work_launched()
         if self._events is not None:
             self._events.emit(EventType.early_start_dispatched, task_id=self._task_id, data=started.event_data())

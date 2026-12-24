@@ -33,7 +33,7 @@ class TaskMetadataWriter(Protocol):
 
     async def __call__(
         self, task_id: str, metadata: dict[str, dict], /, *, metadata_mode: MetadataMode,
-    ) -> bool: ...
+    ) -> None: ...
 
 
 def strand_converted_payload(
@@ -104,15 +104,10 @@ async def _write_stamp(
     task_id: str, stamp: StrandConverted, update_task: TaskMetadataWriter,
 ) -> bool:
     try:
-        accepted = await update_task(task_id, stamp.to_metadata(), metadata_mode='merge')
+        await update_task(task_id, stamp.to_metadata(), metadata_mode='merge')
     except Exception as exc:
         logger.warning(
-            'strand conversion of task %s: metadata.strand_converted write raised: %s', task_id, exc,
-        )
-        return False
-    if not accepted:
-        logger.warning(
-            'strand conversion of task %s: metadata.strand_converted write was refused', task_id,
+            'strand conversion of task %s: metadata.strand_converted write failed: %s', task_id, exc,
         )
         return False
     return True

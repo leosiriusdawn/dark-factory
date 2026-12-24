@@ -250,7 +250,7 @@ async def emit_pipeline_landing_tripwire(
     landing_changed_files: list[str],
     inflight: list[tuple[str, str]],
     get_branch_diff: Callable[[str], Awaitable[list[str] | None]],
-    update_task: Callable[..., Awaitable[bool]],
+    update_task: Callable[..., Awaitable[None]],
     oracle_timeout_secs: float = DEFAULT_ORACLE_TIMEOUT_SECS,
 ) -> None:
     """Advisory pipeline-landing tripwire (PRD task δ, boundary rows 5-6).
