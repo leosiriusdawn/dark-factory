@@ -1041,6 +1041,7 @@ class Sentinel(StrEnum):
     WARM_LANE_STRUCTURAL_EXHAUSTION = '__warm_lane_structural_exhaustion__'
     WATCHER_SUPERVISOR = '__watcher_supervisor__'
     # Dunder prefixes: the id is the value followed by a qualifier.
+    BACKGROUND_SERVICE_FAILING = '__background_service_failing__'
     BUILD_CACHE_DEGRADED = '__build_cache_degraded__'
     COLD_BUILD_FALLBACK = '__cold_build_fallback__'
     GATE_REAPER_STALE = '__gate_reaper_stale__'
@@ -1137,6 +1138,7 @@ class Sentinel(StrEnum):
 
 #: The Sentinel members that are prefixes rather than whole ids.
 PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
+    Sentinel.BACKGROUND_SERVICE_FAILING,
     Sentinel.BUILD_CACHE_DEGRADED,
     Sentinel.COLD_BUILD_FALLBACK,
     Sentinel.GATE_REAPER_STALE,
