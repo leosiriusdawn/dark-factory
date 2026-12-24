@@ -1745,8 +1745,6 @@ def task_report_from_run(
     terminal_report: TerminalReport,
     metrics: WorkflowMetrics,
     review_cycles: int,
-    steward_cost: float,
-    steward_invocations: int,
     *,
     block_reason: str,
     completed_at: str,
@@ -1762,8 +1760,8 @@ def task_report_from_run(
         execute_iterations=metrics.execute_iterations,
         verify_attempts=metrics.verify_attempts,
         review_cycles=review_cycles,
-        steward_cost_usd=steward_cost,
-        steward_invocations=steward_invocations,
+        steward_cost_usd=metrics.steward_cost_usd,
+        steward_invocations=metrics.steward_invocations,
         completed_at=completed_at,
         block_reason=block_reason,
         block_detail=terminal_report.detail,
@@ -11573,17 +11571,10 @@ class Harness:
             # Held in `terminal_report` (NOT `report`) so the `finally`
             # block's `report is not None` guard stays a reliable "did we
             # build a real TaskReport" check — `report` must stay None if an
-            # exception fires in the narrow window below (steward-cost
-            # computation) before the TaskReport is actually constructed.
+            # exception fires in the narrow window below (cancel-reason
+            # read) before the TaskReport is actually constructed.
             terminal_report: TerminalReport = await workflow.run()
             outcome = terminal_report.outcome
-
-            steward_cost = 0.0
-            steward_invocations = 0
-            steward = workflow._steward
-            if steward and hasattr(steward, 'metrics'):
-                steward_cost = steward.metrics.total_cost_usd
-                steward_invocations = steward.metrics.invocations
 
             block_reason = (
                 self._consume_cancel_reason(assignment.task_id, lease)
@@ -11599,8 +11590,6 @@ class Harness:
                     if workflow.artifacts is not None
                     else 0
                 ),
-                steward_cost,
-                steward_invocations,
                 block_reason=block_reason,
                 completed_at=datetime.now(UTC).isoformat(),
             )
