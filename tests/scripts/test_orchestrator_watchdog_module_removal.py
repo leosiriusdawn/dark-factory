@@ -186,7 +186,7 @@ class _RecordingLog:
 
 
 def _probe(
-    wdog: ModuleType, repo_dir: pathlib.Path, since: float = STARTED, log: _RecordingLog | None = None
+    repo_dir: pathlib.Path, since: float = STARTED, log: _RecordingLog | None = None
 ) -> ModuleRemovals | None:
     return removals_since(
         str(repo_dir), since, WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], log or _RecordingLog()
@@ -195,47 +195,41 @@ def _probe(
 
 @pytest.mark.parametrize(("scenario", "expected"), TRIGGERS)
 def test_removed_watched_module_is_reported_with_its_landing_time(
-    wdog: ModuleType, tmp_path: pathlib.Path, scenario: Scenario, expected: tuple[str, ...]
+    tmp_path: pathlib.Path, scenario: Scenario, expected: tuple[str, ...]
 ) -> None:
     repo = _build_repo(tmp_path)
     scenario(repo, CHANGE)
-    assert _probe(wdog, repo) == ModuleRemovals(expected, CHANGE)
+    assert _probe(repo) == ModuleRemovals(expected, CHANGE)
 
 
 @pytest.mark.parametrize("scenario", NON_TRIGGERS)
 def test_change_that_removes_no_watched_module_reports_nothing(
-    wdog: ModuleType, tmp_path: pathlib.Path, scenario: Scenario
+    tmp_path: pathlib.Path, scenario: Scenario
 ) -> None:
     repo = _build_repo(tmp_path)
     scenario(repo, CHANGE)
-    assert _probe(wdog, repo) is None
+    assert _probe(repo) is None
 
 
-def test_module_turned_into_a_package_reads_as_a_removal(
-    wdog: ModuleType, tmp_path: pathlib.Path
-) -> None:
+def test_module_turned_into_a_package_reads_as_a_removal(tmp_path: pathlib.Path) -> None:
     repo = _build_repo(tmp_path)
     _turn_into_package(repo, CHANGE)
-    assert _probe(wdog, repo) == ModuleRemovals((GONE,), CHANGE)
+    assert _probe(repo) == ModuleRemovals((GONE,), CHANGE)
 
 
-def test_side_branch_removal_is_dated_by_its_merge_onto_main(
-    wdog: ModuleType, tmp_path: pathlib.Path
-) -> None:
+def test_side_branch_removal_is_dated_by_its_merge_onto_main(tmp_path: pathlib.Path) -> None:
     repo = _build_repo(tmp_path)
     _git(repo, CHANGE - 1000, "checkout", "-q", "-b", "side")
     _delete(repo, CHANGE - 1000)
     _git(repo, CHANGE, "checkout", "-q", "main")
     _git(repo, CHANGE, "merge", "-q", "--no-ff", "-m", "merge side", "side")
-    assert _probe(wdog, repo) == ModuleRemovals((GONE,), CHANGE)
+    assert _probe(repo) == ModuleRemovals((GONE,), CHANGE)
 
 
-def test_removal_before_the_baseline_is_not_reported(
-    wdog: ModuleType, tmp_path: pathlib.Path
-) -> None:
+def test_removal_before_the_baseline_is_not_reported(tmp_path: pathlib.Path) -> None:
     repo = _build_repo(tmp_path)
     _delete(repo, T0 + 50)
-    assert _probe(wdog, repo) is None
+    assert _probe(repo) is None
 
 
 ProbeBreaker = Callable[[pytest.MonkeyPatch, pathlib.Path, pathlib.Path], tuple[pathlib.Path, float]]
@@ -280,7 +274,6 @@ def _a_baseline_before_all_history(
     ],
 )
 def test_failed_probe_reports_nothing_and_warns(
-    wdog: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
     breaker: ProbeBreaker,
@@ -289,7 +282,7 @@ def test_failed_probe_reports_nothing_and_warns(
     _delete(repo, CHANGE)
     repo_dir, since = breaker(monkeypatch, tmp_path, repo)
     log = _RecordingLog()
-    assert _probe(wdog, repo_dir, since, log) is None
+    assert _probe(repo_dir, since, log) is None
     assert log.warnings
 
 

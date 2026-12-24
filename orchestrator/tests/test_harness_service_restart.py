@@ -540,11 +540,11 @@ class TestMaybeRestartStaleServiceWhileAgentsDispatch:
         (esc-2814-1).
         """
         current_time: list[float] = [0.0]
-        executor = AsyncMock()
+        systemd_run = _RecordingSystemdRun()
 
-        coord = harness._build_service_restart_coordinator()
-        coord._clock = lambda: current_time[0]
-        coord._restart_executor = executor
+        coord = harness._build_service_restart_coordinator(
+            systemd_run=systemd_run, clock=lambda: current_time[0],
+        )
         harness._service_restart_coordinators = [coord]
 
         # Arm: a fused-memory/src merge lands. _first_pending_monotonic anchors
@@ -561,7 +561,7 @@ class TestMaybeRestartStaleServiceWhileAgentsDispatch:
         # agents dispatch — force-fire not yet armed.
         current_time[0] = 899.0
         assert await harness._maybe_restart_stale_service(agents_idle=False) is False
-        executor.assert_not_awaited()
+        assert systemd_run.calls == []
         assert coord.is_pending is True
 
         # Owed-age 900s >= bound: force-fire bypasses agents_idle + the debounce
@@ -569,7 +569,13 @@ class TestMaybeRestartStaleServiceWhileAgentsDispatch:
         # FM_ON_MERGE_CLOCK, so the 4 h interval has nothing to hold.
         current_time[0] = 900.0
         assert await harness._maybe_restart_stale_service(agents_idle=False) is True
-        executor.assert_awaited_once()
+        assert len(systemd_run.calls) == 1
+        argv = systemd_run.calls[0]
+        assert '--unit=fm-on-merge-restart-0.service' in argv
+        assert argv[-1].startswith(shlex.join([
+            str(Path(harness.config.project_root) / 'scripts/restart-fused-memory.sh'),
+            '--drain',
+        ]))
         assert coord.is_pending is False
 
 

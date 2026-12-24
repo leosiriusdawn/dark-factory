@@ -6348,6 +6348,15 @@ that fused-memory loads. The coordinator is built by
   it has sent SIGUSR1. A non-zero exit files one born-at-L2 escalation, task
   `fused-memory-on-merge-restart`. The coordinator still defers while the
   fused-memory sweep lock is held.
+- **Exit 75 in that escalation.** The coordinator checks the sweep lock
+  before it registers the unit, and the script then waits `--on-active=5`
+  plus its default 5 s `--lease-wait`. If the watchdog's fm staleness
+  restart or a hand-run `restart-fused-memory.sh` takes the lock in that
+  window, the script exits 75 and the escalation is filed. fused-memory was
+  still restarted, by the lock holder, onto the same merged code, so this
+  escalation needs no action beyond checking that holder's journal. The
+  executor does not pass a longer `--lease-wait` on purpose: waiting out the
+  holder would drain-restart fused-memory a second time for no new code.
 - **Reading it.** `journalctl --user -u orchestrator-dark-factory` has the
   registration and `restart pending` lines. `journalctl --user -u
   'fm-on-merge-restart-*'`, or `-u <unit>` for one fire, has the script's own

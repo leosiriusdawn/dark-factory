@@ -13948,9 +13948,17 @@ class Harness:
         from the executor's own counter, so no two fires in one process share
         a unit name. When the escalation queue is wired at fire time, a
         non-zero exit of the deferred script files an escalation about
-        *failure_sentinel* (RP-4). *on_active_secs* is read at fire time, as
-        the escalation queue is. *systemd_run* is
+        *failure_sentinel* (RP-4). *systemd_run* is
         ``schedule_detached_systemd_restart``'s runner seam.
+
+        Inputs are read at two times. *unit_stem*, *script*, *script_args*,
+        *failure_sentinel* and *failure_summary* are fixed when the
+        coordinator is built. ``self.config.project_root``,
+        ``self._escalation_queue`` and the *on_active_secs* thunk are read on
+        each fire. The thunk is fire-time only so that harness tests whose
+        MagicMock config leaves ``orchestrator_restart_on_active_secs`` unset
+        can still build every coordinator; both delay values are
+        restart-only, so production sees no difference.
         """
         counter = itertools.count()
 

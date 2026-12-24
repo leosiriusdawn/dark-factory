@@ -1,4 +1,5 @@
-"""Where the fleet's shared state files live, how old a redeploy lease may grow, and who holds it.
+"""Where the fleet's shared state files live, how old a redeploy lease may grow, who holds it,
+and which code each tier loads, so which merges make it stale.
 
 Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1, C2 and C5.
 Imports only the stdlib, shared.project_layout, shared.safe_io and

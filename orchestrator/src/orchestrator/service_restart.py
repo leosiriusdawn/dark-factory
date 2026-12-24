@@ -64,7 +64,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from shared.fleet_coordination import Tier, classify, describe
+from shared.fleet_coordination import WATCH_CLOSURE, Tier, classify, describe
 
 if TYPE_CHECKING:
     from orchestrator.event_store import EventStore
@@ -242,7 +242,8 @@ class StaleServiceRestartCoordinator:
         May be None (no-op emit).
     watch_prefixes:
         File path prefixes that trigger a restart when present in the diff.
-        Default: ``['fused-memory/src/']``.
+        Default: fused-memory's code closure,
+        ``shared/fleet_coordination.py::WATCH_CLOSURE[Tier.FUSED_MEMORY]``.
     debounce_secs:
         Minimum quiet-time (seconds, monotonic) since the LAST
         watched-path merge before the restart fires.
@@ -424,7 +425,8 @@ class StaleServiceRestartCoordinator:
         self._git_ops = git_ops
         self._event_store = event_store
         self._watch_prefixes: list[str] = (
-            watch_prefixes if watch_prefixes is not None else ['fused-memory/src/']
+            watch_prefixes if watch_prefixes is not None
+            else list(WATCH_CLOSURE[Tier.FUSED_MEMORY])
         )
         self._debounce_secs = debounce_secs
         self._enabled = enabled
