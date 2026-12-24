@@ -10828,7 +10828,6 @@ class TestMergeFailureDiagnostic:
         misroute), carrying no failure_diagnostic; a valid branch still merges
         cleanly with no failure_diagnostic (byte-identical success shape).
         """
-        from escalation.queue import EscalationQueue
         from escalation.server import create_server
 
         esc_queue = EscalationQueue(tmp_path / 'esc')

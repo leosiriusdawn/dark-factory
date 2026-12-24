@@ -16195,8 +16195,8 @@ class SpeculativeMergeWorker:
             )
             # Which landings promote, and when:
             # orchestrator/src/orchestrator/git_ops.py::GitOps::promote_warm_base_if_due.
-            promote = await self._git_ops.promote_warm_base_if_due(merge_wt, candidate.built_commit)
-            await self._warm_base_pin_alarm.observe(promote, candidate.built_commit)
+            decision = await self._git_ops.promote_warm_base_if_due(merge_wt, candidate.built_commit)
+            await self._warm_base_pin_alarm.observe(decision, candidate.built_commit)
         # ── task 3186 (PRD δ): THE IN-ORDER CAS WALK ────────────
         # Chain item #1 (this entry) is now on main; I2..Ik follow,
         # in order, on the SAME tip verdict's authority.  Placed
