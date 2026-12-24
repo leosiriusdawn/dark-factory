@@ -510,6 +510,19 @@ class PinTransitionReading:
     terminal_status: str | None
     legacy_new_order: tuple[str, ...] | None
 
+    @property
+    def source(self) -> SourceReading | None:
+        """The source of the pin this transition is about: the one that held it before
+        a removal, and the one that holds it after anything else."""
+        if self.kind in _REMOVAL_KINDS:
+            return self.before_source
+        return self.after_source
+
+
+_REMOVAL_KINDS = frozenset({
+    PinTransitionKind.UNPINNED, PinTransitionKind.TERMINAL_GC, PinTransitionKind.TOMBSTONE_CLEARED,
+})
+
 
 def _opt_source(data: Mapping[str, Any], key: str) -> SourceReading | None:
     raw = data.get(key)
