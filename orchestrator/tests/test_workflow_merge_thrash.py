@@ -20,6 +20,7 @@ reaching the steward path, so its signature never enters the counter.
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -27,11 +28,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _merge_lane_fakes import drive_merge
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
-from _workflow_helpers import FakeMetadataBackend, assert_escalated_naming_the_lost_counter
+from _workflow_helpers import (
+    FakeMetadataBackend,
+    assert_escalated_naming_the_lost_counter,
+    wire_metadata_backend,
+)
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
 from orchestrator.merge_lane.worker import DROPPED_PLAN_TARGETS_REASON_PREFIX, MergeOutcome
+from orchestrator.module_charter import derive_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -40,6 +46,7 @@ pytestmark = pytest.mark.medium
 @dataclass
 class _Fixture:
     wf: TaskWorkflow
+    scheduler: MagicMock
     update_task: AsyncMock
     mark_blocked: AsyncMock
 
@@ -102,7 +109,9 @@ def _make(
     mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
     wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
 
-    return _Fixture(wf=wf, update_task=update_task, mark_blocked=mark_blocked)
+    return _Fixture(
+        wf=wf, scheduler=scheduler, update_task=update_task, mark_blocked=mark_blocked,
+    )
 
 
 def _persisted_metadata(update_task: AsyncMock) -> dict:
@@ -701,3 +710,43 @@ async def test_a_refused_counter_write_escalates_to_human():
 
     assert outcome == WorkflowOutcome.BLOCKED
     assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'merge-thrash counter')
+
+
+@pytest.mark.asyncio
+async def test_counter_write_leaves_backend_only_keys_intact():
+    """The counter write must not re-assert the dispatch-time snapshot over the backend.
+
+    The scope reconcile persists a refined ``metadata.files`` on the backend
+    only (``Scheduler.handle_blast_radius_expansion(persist_files=...)``), and
+    reconciliation attaches ``memory_hints`` there too; the in-memory blob
+    still holds the dispatch-time ``files``. Writing that whole blob would
+    revert the task's scope.
+    """
+    f = _make(metadata={
+        'files': ['other/b.py'],
+        'retry_ledger': {'consecutive_merge_thrash': 0},
+    })
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    await backend.handle_blast_radius_expansion(
+        f.wf.task_id,
+        derive_modules(['other/b.py'], backend.lock_depth),
+        derive_modules(['pkg/a.py'], backend.lock_depth),
+        persist_files=['pkg/a.py'],
+    )
+    backend.blob['memory_hints'] = ['hint-A']
+    before = copy.deepcopy(backend.blob)
+
+    outcome = await f.wf._check_merge_outcome_thrash(
+        prev_signature=None, current_signature='sig-1',
+    )
+
+    assert outcome is None
+    assert {k: v for k, v in backend.blob.items() if k != 'retry_ledger'} == {
+        k: v for k, v in before.items() if k != 'retry_ledger'
+    }
+    assert backend.blob['files'] == ['pkg/a.py']
+    ledger = backend.blob['retry_ledger']
+    assert ledger['consecutive_merge_thrash'] == 1
+    assert ledger['last_merge_outcome_signature'] == 'sig-1'
+    assert f.wf.task['metadata']['retry_ledger'] == ledger
