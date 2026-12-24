@@ -4495,7 +4495,7 @@ def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
 ) -> None:
     """_classify_unit_heartbeat's fail-soft branch (scripts/orchestrator-
     watchdog.py): when the lazy drain_check reuse path raises for any reason
-    (here, drain_check.resolve_fleet_dir() itself blowing up), report() must
+    (here, drain_check.heartbeat_path() itself blowing up), report() must
     still complete rather than crash, render MERGE-IDLE='unknown' with
     WOULD-DEFER='no' for the affected row (never silently drop the row,
     never guess a verdict), and log a WARNING naming the swallowed
@@ -4531,10 +4531,10 @@ def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
 
-    def _boom():
+    def _boom(*_args, **_kwargs):
         raise OSError("simulated: fleet dir unreadable")
 
-    monkeypatch.setattr(drain_check, "resolve_fleet_dir", _boom)
+    monkeypatch.setattr(drain_check, "heartbeat_path", _boom)
 
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", lambda msg: logged.append(msg))
