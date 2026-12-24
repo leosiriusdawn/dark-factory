@@ -17,6 +17,7 @@ Fixture shape (``stacked`` fixture):
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
@@ -27,10 +28,22 @@ from _git_fixtures import GitScene, copy_scene
 from _stacked_repo import (
     CONFLICTING_RESTACK_SCENE,
     D_FILE,
+    F_FILE,
+    G_FILE,
     P_FILE,
     RESTACK_SCENE,
+    ReplayScene,
     RestackScene,
+    build_borrowed_conflict_replay,
+    build_clean_replay,
+    build_conflicting_replay,
+    build_merge_only_replay,
+    build_merged_main_replay,
+    build_picked_replay,
+    build_reverted_line_replay,
     copy_restack_scene,
+    fail_git_calls_starting,
+    make_repo,
 )
 
 from orchestrator.branch_stack import (
@@ -39,6 +52,7 @@ from orchestrator.branch_stack import (
     BaseEdgesRead,
     CherryRead,
     EdgeKind,
+    ObjectStoreReplay,
     RestackBlocked,
     RestackConflict,
     RestackOutcome,
@@ -50,10 +64,14 @@ from orchestrator.branch_stack import (
     StackInspectionError,
     StackRecordState,
     StackTarget,
+    TreeMergeOutcome,
     base_owners,
     foreign_commit_cut,
+    merge_in_object_store,
+    own_work_upstream,
     read_cherry,
     rebase_own_delta,
+    replay_in_object_store,
     restack_failure,
     restack_own_delta,
     restack_trial,
@@ -1294,3 +1312,275 @@ class TestRestackResult:
     def test_a_restacked_result_has_no_failure(self) -> None:
         with pytest.raises(ValueError):
             restack_failure(_result(RestackOutcome.RESTACKED, new_tip='d' * 40))
+
+
+# ---------------------------------------------------------------------------
+# own_work_upstream and replay_in_object_store (task 14698): the re-stack's
+# cut rule, and its per-commit replay done in the object store only.
+# ---------------------------------------------------------------------------
+
+
+async def _upstream_of_m(s: Stacked, record: StackBaseRead) -> str:
+    return await own_work_upstream(
+        _run, s.repo, tip=s.m_tip, main=await _rev_parse(s.repo, 'main'), record=record,
+    )
+
+
+@pytest.mark.asyncio
+class TestOwnWorkUpstream:
+    async def test_no_record_is_main(self, stacked: Stacked) -> None:
+        upstream = await _upstream_of_m(stacked, StackBaseRead(StackRecordState.ABSENT))
+
+        assert upstream == await _rev_parse(stacked.repo, 'main')
+
+    async def test_a_landed_base_is_main(self, stacked: Stacked) -> None:
+        await _git(stacked.repo, 'merge', '--no-ff', '-m', 'land P', 'task/P')
+        record = StackBaseRead(StackRecordState.RECORDED, stacked.p_tip)
+
+        upstream = await _upstream_of_m(stacked, record)
+
+        assert upstream == await _rev_parse(stacked.repo, 'main')
+
+    async def test_an_unlanded_base_below_the_own_commits_is_the_foreign_cut(
+        self, stacked: Stacked,
+    ) -> None:
+        record = StackBaseRead(StackRecordState.RECORDED, stacked.p_tip)
+
+        upstream = await _upstream_of_m(stacked, record)
+
+        assert upstream == stacked.p_tip
+        assert upstream == await _cut(stacked, tip=stacked.m_tip, base=stacked.p_tip)
+
+    async def test_a_base_the_branch_carries_no_commit_of_is_main(
+        self, stacked: Stacked,
+    ) -> None:
+        x_wt = await _add_branch(stacked.git_ops, 'X', 'main')
+        x_tip = await _commit_file(x_wt, 'x1.txt', 'x1\n')
+        record = StackBaseRead(StackRecordState.RECORDED, x_tip)
+
+        upstream = await _upstream_of_m(stacked, record)
+
+        assert upstream == await _rev_parse(stacked.repo, 'main')
+
+    async def test_an_unreadable_record_raises(self, stacked: Stacked) -> None:
+        record = StackBaseRead(StackRecordState.UNREADABLE, detail='injected unreadable')
+
+        with pytest.raises(GitReadError, match='injected unreadable'):
+            await _upstream_of_m(stacked, record)
+
+
+ReplayBuilder = Callable[[GitOps], Awaitable[ReplayScene]]
+
+_AGREEMENT_SCENES = [
+    pytest.param(build_conflicting_replay, id='a-conflicting'),
+    pytest.param(build_reverted_line_replay, id='b-reverted-line'),
+    pytest.param(build_borrowed_conflict_replay, id='c-borrowed'),
+    pytest.param(build_picked_replay, id='d-picked'),
+    pytest.param(build_merge_only_replay, id='e-merge-only'),
+    pytest.param(build_merged_main_replay, id='h-merged-main'),
+]
+_REPLAY_SCENES = [*_AGREEMENT_SCENES, pytest.param(build_clean_replay, id='clean')]
+
+
+async def _replay_scene(tmp_path: Path, build: ReplayBuilder) -> ReplayScene:
+    return await build(await make_repo(tmp_path / 'repo'))
+
+
+async def _replay(
+    scene: ReplayScene, *, run: GitRunner = _run, max_commits: int = 100,
+) -> ObjectStoreReplay:
+    return await replay_in_object_store(
+        run, scene.root, onto=scene.main, upstream=scene.upstream, tip=scene.tip,
+        max_commits=max_commits,
+    )
+
+
+def _conflict(commit: str, *paths: str) -> ObjectStoreReplay:
+    return ObjectStoreReplay(TreeMergeOutcome.CONFLICT, commit=commit, conflicted_paths=paths)
+
+
+_CLEAN_REPLAY = ObjectStoreReplay(TreeMergeOutcome.CLEAN)
+
+
+async def _replay_observables(scene: ReplayScene) -> tuple[str, str, str]:
+    return (
+        await _git(scene.root, 'for-each-ref'),
+        await _rev_parse(scene.root, f'refs/heads/{scene.branch}'),
+        await _git(scene.worktree, 'status', '--porcelain'),
+    )
+
+
+async def _where_git_rebase_stops(scene: ReplayScene, scratch: Path) -> str | None:
+    """The commit a real ``git rebase --onto <main> <upstream>`` of the tip
+    stops on (REBASE_HEAD), in a scratch detached worktree; None when it
+    completes.  The scratch worktree is removed either way."""
+    await _git(scene.root, 'worktree', 'add', '--detach', str(scratch), scene.tip)
+    try:
+        rc, _, _ = await _run(['git', 'rebase', '--onto', scene.main, scene.upstream], cwd=scratch)
+        if rc == 0:
+            return None
+        stopped = await _rev_parse(scratch, 'REBASE_HEAD')
+        await _git(scratch, 'rebase', '--abort')
+        return stopped
+    finally:
+        await _git(scene.root, 'worktree', 'remove', '--force', str(scratch))
+
+
+@pytest.mark.asyncio
+class TestReplayInObjectStore:
+    async def test_an_own_commit_main_also_rewrote_conflicts(self, tmp_path: Path) -> None:
+        scene = await _replay_scene(tmp_path, build_conflicting_replay)
+
+        assert await _replay(scene) == _conflict(scene.tip, F_FILE)
+
+    async def test_a_commit_that_conflicts_conflicts_though_the_whole_tip_merges_clean(
+        self, tmp_path: Path,
+    ) -> None:
+        """The task 12427 shape: own commit 1 rewrites line X, which main also
+        rewrote, and own commit 2 puts it back."""
+        scene = await _replay_scene(tmp_path, build_reverted_line_replay)
+
+        whole_tip = await merge_in_object_store(_run, scene.root, ours=scene.main, theirs=scene.tip)
+        replay = await _replay(scene)
+
+        assert whole_tip.outcome is TreeMergeOutcome.CLEAN
+        assert replay == _conflict(scene.own_commits[0], F_FILE)
+
+    async def test_commits_borrowed_from_a_recorded_base_are_never_replayed(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _replay_scene(tmp_path, build_borrowed_conflict_replay)
+        upstream = await own_work_upstream(
+            _run, scene.root, tip=scene.tip, main=scene.main,
+            record=await scene.ledger.read(scene.branch),
+        )
+        seen: list[list[str]] = []
+
+        replay = await replay_in_object_store(
+            _runner_failing(seen=seen), scene.root, onto=scene.main, upstream=upstream,
+            tip=scene.tip, max_commits=100,
+        )
+
+        assert upstream == scene.upstream
+        assert replay == _CLEAN_REPLAY
+        assert [cmd[-1] for cmd in seen if cmd[1:2] == ['merge-tree']] == [scene.tip]
+
+    async def test_an_own_commit_main_already_picked_is_skipped(self, tmp_path: Path) -> None:
+        scene = await _replay_scene(tmp_path, build_picked_replay)
+        unskipped = await merge_in_object_store(
+            _run, scene.root, ours=scene.main, theirs=scene.tip, merge_base=f'{scene.tip}^',
+        )
+
+        replay = await _replay(scene)
+
+        assert unskipped.outcome is TreeMergeOutcome.CONFLICT
+        assert replay == _CLEAN_REPLAY
+
+    async def test_a_merge_commit_is_skipped(self, tmp_path: Path) -> None:
+        scene = await _replay_scene(tmp_path, build_merge_only_replay)
+        unskipped = await merge_in_object_store(
+            _run, scene.root, ours=scene.main, theirs=scene.tip, merge_base=f'{scene.tip}^1',
+        )
+
+        replay = await _replay(scene)
+
+        assert unskipped.outcome is TreeMergeOutcome.CONFLICT
+        assert replay == _CLEAN_REPLAY
+
+    async def test_a_branch_that_merged_main_conflicts_at_its_own_commit(
+        self, tmp_path: Path,
+    ) -> None:
+        """A branch that merged main above its recorded base: the range is n1,
+        main's g.txt commit taken in by the merge, and n2; the merge is skipped
+        and main's commit replays as empty.  n1 then conflicts with main's
+        g.txt, because the merge's resolution is lost.
+
+        This is TODAY's re-stack behaviour (``git rebase --onto main <cut>``),
+        which plans/start-on-queued-work-prd.md section 14 item 6 records as
+        task 14702's defect.  The probe follows the re-stack on purpose: when
+        task 14702 changes the re-stack (refuse or carry), it must change
+        replay_in_object_store and this test with it.
+        """
+        scene = await _replay_scene(tmp_path, build_merged_main_replay)
+        n1 = scene.own_commits[0]
+        upstream = await own_work_upstream(
+            _run, scene.root, tip=scene.tip, main=scene.main,
+            record=await scene.ledger.read(scene.branch),
+        )
+
+        replay = await replay_in_object_store(
+            _run, scene.root, onto=scene.main, upstream=upstream, tip=scene.tip, max_commits=100,
+        )
+
+        assert upstream == scene.upstream
+        assert replay == _conflict(n1, G_FILE)
+
+    async def test_more_own_commits_than_the_cap_is_unknown_naming_it(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await build_clean_replay(await make_repo(tmp_path / 'repo'), own_commits=3)
+
+        replay = await _replay(scene, max_commits=2)
+
+        assert replay.outcome is TreeMergeOutcome.UNKNOWN
+        assert '2' in re.findall(r'\d+', replay.detail)
+
+    @pytest.mark.parametrize('prefix', [
+        'rev-list --reverse --topo-order --no-merges', 'commit-tree',
+    ])
+    async def test_a_git_failure_is_unknown(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str,
+    ) -> None:
+        scene = await _replay_scene(tmp_path, build_clean_replay)
+        matched = fail_git_calls_starting(monkeypatch, tmp_path / 'shim', prefix)
+
+        replay = await _replay(scene)
+
+        assert matched.exists()
+        assert replay.outcome is TreeMergeOutcome.UNKNOWN
+        assert 'injected failure' in replay.detail
+
+    async def test_a_commit_with_no_parent_is_unknown(self, tmp_path: Path) -> None:
+        scene = await _replay_scene(tmp_path, build_clean_replay)
+        root_commit = (
+            await _git(scene.root, 'commit-tree', f'{scene.main}^{{tree}}', '-m', 'a root')
+        ).strip()
+
+        replay = await replay_in_object_store(
+            _run, scene.root, onto=scene.main, upstream=scene.main, tip=root_commit,
+            max_commits=100,
+        )
+
+        assert replay.outcome is TreeMergeOutcome.UNKNOWN
+        assert root_commit in replay.detail
+
+    @pytest.mark.parametrize('build', _REPLAY_SCENES)
+    async def test_the_replay_moves_nothing(self, tmp_path: Path, build: ReplayBuilder) -> None:
+        scene = await _replay_scene(tmp_path, build)
+        before = await _replay_observables(scene)
+
+        await _replay(scene)
+
+        assert await _replay_observables(scene) == before
+
+    @pytest.mark.parametrize('build', _AGREEMENT_SCENES)
+    async def test_the_replay_agrees_with_git_rebase(
+        self, tmp_path: Path, build: ReplayBuilder,
+    ) -> None:
+        scene = await _replay_scene(tmp_path, build)
+
+        replay = await _replay(scene)
+        stopped_at = await _where_git_rebase_stops(scene, tmp_path / 'scratch')
+
+        assert (replay.outcome is TreeMergeOutcome.CONFLICT) == (stopped_at is not None)
+        assert replay.commit == stopped_at
+
+
+class TestObjectStoreReplay:
+    def test_a_conflict_without_a_commit_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            ObjectStoreReplay(TreeMergeOutcome.CONFLICT, conflicted_paths=(F_FILE,))
+
+    def test_a_conflict_without_a_path_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            ObjectStoreReplay(TreeMergeOutcome.CONFLICT, commit='a' * 40)
