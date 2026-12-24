@@ -7,8 +7,11 @@ comes from the engine's own ``culprit_scan.attribute`` over ``TreeRun``s built h
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
 import pytest
+from _known_red_fakes import BookScene, GatedLoadTables, make_book
 from shared.merge_evidence import Check, CheckKind
 
 from orchestrator.merge_lane.culprit_scan import (
@@ -20,12 +23,22 @@ from orchestrator.merge_lane.culprit_scan import (
     TreeRun,
     attribute,
 )
-from orchestrator.merge_lane.scan_known_red import released_by_armed_only
+from orchestrator.merge_lane.known_red import ArmSource, KnownRed
+from orchestrator.merge_lane.root_control import FileCheck
+from orchestrator.merge_lane.scan_known_red import (
+    UNCHANGED,
+    ScanBookOutcome,
+    released_by_armed_only,
+    scan_book_outcome,
+)
 
 T = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_t.py::test_t')
 U = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_u.py::test_u')
 V = Check(kind=CheckKind.TEST, module=None, test_id='tests/test_v.py::test_v')
+LINT = Check(kind=CheckKind.LINT, module='orchestrator', test_id=None)
 FAIL, PASS, ERROR = CheckStatus.FAIL, CheckStatus.PASS, CheckStatus.ERROR
+RED_MODULES = frozenset({'orchestrator'})
+T_FILE = FileCheck(T, 'orchestrator/tests/test_t.py')
 MEMBERS = ('S', 'B1', 'B2', 'B3')
 ROOT = 'c-root'
 
@@ -49,14 +62,19 @@ def run(
     return TreeRun(tree=tree, statuses=statuses, confirm=confirm, failure=None, secs=1.0, problem=None)
 
 
-def scenario_23_runs(*, root_confirm: CheckStatus = FAIL, b1: TreeRun | None = None) -> list[TreeRun]:
-    """The root fails main's T; the tip fails T and U; B2's own tree fails U twice; the others pass U."""
+def scenario_23_runs(
+    *, root_confirm: CheckStatus = FAIL, b1: TreeRun | None = None, lint: bool = False,
+) -> list[TreeRun]:
+    """The root fails main's T; the tip fails T and U; B2's own tree fails U twice; the others pass U.
+
+    *lint*: main fails a lint leg too, on the root and the tip."""
     members = {m: run(m, {U: FAIL} if m == 'B2' else {U: PASS}) for m in MEMBERS}
     if b1 is not None:
         members['B1'] = b1
+    extra: dict[Check, CheckStatus] = {LINT: FAIL} if lint else {}
     return [
-        run('root', {T: FAIL, U: PASS}, {T: root_confirm}),
-        run('tip', {T: FAIL, U: FAIL}),
+        run('root', {T: FAIL, U: PASS, **extra}, {T: root_confirm, **extra}),
+        run('tip', {T: FAIL, U: FAIL, **extra}),
         *members.values(),
     ]
 
@@ -121,3 +139,95 @@ class TestReleasedByArmedOnly:
         scan, runs = scan_of(T, U), scenario_23_runs()
 
         assert armed_only(scan, runs, frozenset()) == set()
+
+
+class RaisingTables(GatedLoadTables):
+    """The book's tables, whose insert raises what the book does not catch."""
+
+    def insert_open(self, entry: KnownRed, **kwargs: Any) -> Any:
+        raise RuntimeError('the tables broke')
+
+
+async def scenario_23_outcome(scene: BookScene | None, *, lint: bool = False, root_confirm: CheckStatus = FAIL):
+    checks = (T, U, LINT) if lint else (T, U)
+    scan = scan_of(*checks, red_test_modules=RED_MODULES)
+    runs = scenario_23_runs(lint=lint, root_confirm=root_confirm)
+    verdict = attribute(scan, runs)
+    outcome = await scan_book_outcome(None if scene is None else scene.book, scan, runs, verdict)
+    return outcome, verdict
+
+
+@pytest.mark.asyncio
+class TestScanBookOutcome:
+
+    async def test_scenario_23_mode_on_arms_main_s_t_from_the_scan_and_leaves_its_releases_uncounted(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await make_book(tmp_path, mode='on')
+
+        outcome, verdict = await scenario_23_outcome(scene)
+
+        [entry] = scene.book.open()
+        assert (entry.check, entry.armed_by, entry.first_red_sha) == (T_FILE, ArmSource.SCAN, ROOT)
+        assert [data['source'] for _, data in scene.events('armed')] == ['SCAN']
+        assert outcome.armed == {T}
+        assert outcome.probes(verdict) is False
+        assert outcome.uncounted == {'S', 'B1', 'B3'}
+        assert [row['request_id'] for row in outcome.release_rows] == ['S', 'B1', 'B3']
+        for row in outcome.release_rows:
+            assert row == {
+                'request_id': row['request_id'], 'task_id': None,
+                'checks': [{'file': T_FILE.file, 'test_id': T.test_id}], 'checks_overflow': 0,
+                'first_red_sha': ROOT, 'root_sha': ROOT, 'source': 'SCAN', 'release_count': 1,
+            }
+
+    async def test_a_check_the_root_failed_once_is_not_armed_and_the_probe_runs(self, tmp_path: Path) -> None:
+        scene = await make_book(tmp_path, mode='on')
+
+        outcome, verdict = await scenario_23_outcome(scene, root_confirm=PASS)
+
+        assert scene.book.open() == ()
+        assert outcome == ScanBookOutcome(frozenset(), frozenset(), ())
+        assert outcome.probes(verdict) is True
+
+    async def test_an_unmappable_main_check_beside_t_keeps_the_probe_and_the_count(self, tmp_path: Path) -> None:
+        scene = await make_book(tmp_path, mode='on')
+
+        outcome, verdict = await scenario_23_outcome(scene, lint=True)
+
+        assert [entry.check for entry in scene.book.open()] == [T_FILE]
+        assert outcome.armed == {T}
+        assert outcome.probes(verdict) is True
+        assert outcome.uncounted == frozenset()
+        assert outcome.release_rows == ()
+
+    async def test_past_the_release_cap_the_release_is_counted(self, tmp_path: Path) -> None:
+        scene = await make_book(tmp_path, mode='on', release_cap=1)
+        for rid in MEMBERS:
+            await scene.book.note_release(rid)
+
+        outcome, _ = await scenario_23_outcome(scene)
+
+        assert outcome.armed == {T}
+        assert outcome.uncounted == frozenset()
+        assert outcome.release_rows == ()
+
+    @pytest.mark.parametrize('mode', ['off', 'log', None], ids=['off', 'log', 'no_book'])
+    async def test_every_other_mode_leaves_the_scan_unchanged(self, tmp_path: Path, mode: str | None) -> None:
+        scene = await make_book(tmp_path, mode=mode or 'on')
+
+        outcome, verdict = await scenario_23_outcome(None if mode is None else scene)
+
+        assert outcome is UNCHANGED
+        assert scene.book.open() == ()
+        assert scene.events() == []
+        assert outcome.probes(verdict) is True
+
+    async def test_a_book_that_raises_leaves_the_scan_unchanged(self, tmp_path: Path) -> None:
+        scene = await make_book(tmp_path, mode='on')
+        await scene.reopen(RaisingTables(scene.store))
+
+        outcome, verdict = await scenario_23_outcome(scene)
+
+        assert outcome is UNCHANGED
+        assert outcome.probes(verdict) is True
