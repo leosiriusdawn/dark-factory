@@ -9,14 +9,21 @@ from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+from _orch_helpers import HermeticMcpSession
+from _scheduler_owner import Schedulers
+from _scheduler_owner import schedulers as schedulers
 from escalation.queue import EscalationQueue
 from shared.pin_vocab import PinActor
 from shared.scheduler_overrides import OverrideStore
 
+from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, StarvationWatchdogConfig
 from orchestrator.event_store import EventStore
+from orchestrator.pause_policy import PauseClass
 from orchestrator.pin_journal import PIN_JOURNAL_SENTINEL, PinJournalProjector
+from orchestrator.scheduler import Scheduler
 from orchestrator.sentinel_l1 import open_sentinel_l1s
 
 _T0 = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
@@ -247,3 +254,202 @@ def test_the_sentinel_is_registered() -> None:
     from escalation.models import Sentinel
 
     assert Sentinel(PIN_JOURNAL_SENTINEL) is Sentinel.PIN_JOURNAL_SYNC
+
+
+# ---------------------------------------------------------------------------
+# Part 2: the Scheduler projects the journal; its tick diff emits no pin event
+# ---------------------------------------------------------------------------
+
+
+def _task(tid: str, status: str = 'blocked') -> dict:
+    return {
+        'id': tid, 'title': f'Task {tid}', 'status': status, 'dependencies': [],
+        'metadata': {'files': [f'{tid}/src.py']}, 'priority': 'medium',
+    }
+
+
+class _SchedulerRig:
+    """A real Scheduler over a real OverrideStore and EventStore.
+
+    Tasks are 'blocked' unless a test says otherwise: active, so their pins
+    are not garbage-collected as missing, and never dispatched.
+    """
+
+    def __init__(self, schedulers: Schedulers, tmp_path: Path, store: OverrideStore | None = None) -> None:
+        config = OrchestratorConfig(
+            project_root=tmp_path, max_per_module=1,
+            psi_admission=PsiAdmissionConfig(enabled=False),
+            starvation_watchdog=StarvationWatchdogConfig(enabled=False),
+        )
+        self.root = str(config.project_root)
+        self.store = store or OverrideStore(tmp_path / 'scheduler_overrides.db')
+        self.events = EventStore(tmp_path / 'runs.db', 'run-1')
+        self.tasks: dict[str, dict] = {}
+        self.scheduler = schedulers.own(Scheduler(
+            config, self.events,
+            mcp_session=HermeticMcpSession(),
+            override_store=self.store,
+        ))
+
+        async def get_tasks(*, statuses=None, **_: object) -> list[dict]:
+            wanted = None if statuses is None else set(statuses)
+            return [dict(t) for t in self.tasks.values() if wanted is None or t['status'] in wanted]
+
+        async def get_statuses(ids: list[str] | None = None) -> tuple[dict[str, str], None]:
+            return {
+                tid: t['status'] for tid, t in self.tasks.items() if ids is None or tid in ids
+            }, None
+
+        self.scheduler.get_tasks = AsyncMock(side_effect=get_tasks)
+        self.scheduler.get_statuses = AsyncMock(side_effect=get_statuses)
+        self.scheduler.finish_startup()
+
+    def add(self, *tasks: dict) -> None:
+        for task in tasks:
+            self.tasks[task['id']] = task
+
+    async def tick(self):
+        return await self.scheduler.acquire_next()
+
+    def rows(self, *event_types: str) -> list[dict]:
+        placeholders = ', '.join('?' for _ in event_types)
+        with closing(sqlite3.connect(self.events.db_path)) as conn:
+            rows = conn.execute(
+                'SELECT event_type, task_id, data FROM events '
+                f'WHERE event_type IN ({placeholders}) ORDER BY id',
+                event_types,
+            ).fetchall()
+        return [{'event_type': t, 'task_id': task, 'data': json.loads(d)} for t, task, d in rows]
+
+    def pin_rows(self) -> list[dict]:
+        return self.rows('task_pinned', 'task_unpinned', 'pin_queue_reordered', 'pin_owner_changed')
+
+    def journal_len(self) -> int:
+        return len(self.store.journal.pending(self.root, after_seq=0, limit=10_000).entries)
+
+
+@pytest.mark.asyncio
+class TestSchedulerProjection:
+    async def test_pin_events_are_exactly_the_projected_ones(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        rig = _SchedulerRig(schedulers, tmp_path)
+        rig.add(_task('A'), _task('B'))
+        await rig.tick()
+        rig.store.set_override(rig.root, 'A', pinned=True)
+        await rig.tick()
+        rig.store.set_override(rig.root, 'B', pinned=True)
+        await rig.tick()
+        rig.store.reorder_pin_queue(rig.root, ['B', 'A'])
+        await rig.tick()
+        rig.store.clear_override(rig.root, 'A', field='pinned')
+        await rig.tick()
+        rig.store.set_override(rig.root, 'B', boost_tier='high')
+        await rig.tick()
+        await rig.tick()
+
+        pin_rows = rig.pin_rows()
+        assert len(pin_rows) == rig.journal_len() == 5
+        for row in pin_rows:
+            assert row['data']['mutation_id']
+            assert {'before_source', 'after_source'} <= row['data'].keys()
+        (boost,) = rig.rows('priority_override_set')
+        assert boost['task_id'] == 'B'
+        assert 'mutation_id' not in boost['data']
+
+    async def test_a_pin_written_before_start_is_projected_on_the_first_tick(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        store = OverrideStore(tmp_path / 'scheduler_overrides.db')
+        store.set_override(str(tmp_path), 'A', pinned=True, actor=PinActor.FUSED_MEMORY)
+        rig = _SchedulerRig(schedulers, tmp_path, store)
+        rig.add(_task('A'))
+
+        await rig.tick()
+
+        (pinned,) = rig.rows('task_pinned')
+        assert pinned['task_id'] == 'A'
+        assert (pinned['data']['actor'], pinned['data']['seq']) == ('fused-memory', 1)
+
+    async def test_replaying_the_projection_recomposes_the_queue(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        rig = _SchedulerRig(schedulers, tmp_path)
+        rig.add(_task('A'), _task('B'), _task('C'), _task('W'))
+        for tid in ('A', 'B'):
+            rig.store.set_override(rig.root, tid, pinned=True)
+        await rig.tick()
+        rig.store.reorder_pin_queue(rig.root, ['B', 'A'])
+        rig.store.create_watchdog_pin(
+            rig.root, 'W', ttl_until=datetime.now(UTC) + timedelta(days=1),
+        )
+        await rig.tick()
+        rig.store.clear_override(rig.root, 'A', field='pinned')
+        rig.store.set_override(rig.root, 'C', pinned=True)
+        rig.store.pin_main_health_fix(rig.root, 'W')
+        await rig.tick()
+
+        orders: dict[str, int] = {}
+        for row in rig.pin_rows():
+            data = row['data']
+            if data['kind'] in ('pinned', 'reordered', 'owner_changed'):
+                orders[row['task_id']] = data['after_order']
+            elif data['kind'] in ('unpinned', 'terminal_gc'):
+                orders.pop(row['task_id'], None)
+        recomposed = sorted(orders, key=orders.__getitem__)
+        assert recomposed == [tid for tid, _ in rig.store.get_pin_queue(rig.root)]
+        assert recomposed == ['W', 'B', 'C']
+
+    async def test_a_watchdog_pinned_dispatch_projects_its_cohort(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        rig = _SchedulerRig(schedulers, tmp_path)
+        rig.add(_task('W', status='pending'))
+        rig.store.create_watchdog_pin(
+            rig.root, 'W', ttl_until=datetime.now(UTC) + timedelta(days=1),
+        )
+
+        assignment = await rig.tick()
+        assert assignment is not None and assignment.task_id == 'W'
+        rig.tasks['W']['status'] = 'in-progress'
+        await rig.tick()
+
+        (cohort,) = rig.rows('pin_dispatch_cohort')
+        assert (cohort['task_id'], cohort['data']['source']) == ('W', 'starvation_watchdog')
+        assert 'W' not in rig.store.get_overrides(rig.root)
+        assert rig.pin_rows()[-1]['data']['reason'] == 'dispatch_release'
+
+    async def test_terminal_gc_projects_the_terminal_status(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        rig = _SchedulerRig(schedulers, tmp_path)
+        rig.add(_task('D'), _task('C'), _task('K'))
+        for tid in ('D', 'C'):
+            rig.store.set_override(rig.root, tid, pinned=True)
+        await rig.tick()
+        rig.tasks['D']['status'] = 'done'
+        rig.tasks['C']['status'] = 'cancelled'
+
+        await rig.tick()
+        await rig.tick()
+
+        gc = {
+            row['task_id']: (row['data']['kind'], row['data']['terminal_status'])
+            for row in rig.rows('task_unpinned')
+        }
+        assert gc == {'D': ('terminal_gc', 'done'), 'C': ('terminal_gc', 'cancelled')}
+
+    async def test_a_paused_scheduler_projects_nothing_until_resumed(
+        self, schedulers: Schedulers, tmp_path: Path,
+    ) -> None:
+        rig = _SchedulerRig(schedulers, tmp_path)
+        rig.add(_task('A'))
+        rig.store.set_override(rig.root, 'A', pinned=True)
+        rig.scheduler.pause('test', PauseClass.OPERATOR)
+
+        await rig.tick()
+        assert rig.pin_rows() == []
+
+        rig.scheduler.resume(PauseClass.OPERATOR)
+        await rig.tick()
+        assert [row['task_id'] for row in rig.rows('task_pinned')] == ['A']
