@@ -1969,22 +1969,19 @@ class DeterministicRunner:
                         },
                         metadata_mode='merge',
                     )
-                except MetadataWriteFailed:
-                    stamped = False
-                else:
-                    stamped = True
-                if stamped and 'deploy_state' in deploy_state_payload:
-                    metadata['deploy_state'] = deploy_state_payload['deploy_state']
-                if not stamped:
+                except MetadataWriteFailed as exc:
                     logger.warning(
-                        'DeterministicRunner: task %s verified-stamp writeback failed '
-                        '(attempt %d/%d) — connection may be severed by the deploy; '
-                        'retrying',
-                        task_id, attempt + 1, attempts,
+                        'DeterministicRunner: task %s verified-stamp writeback did not '
+                        'land (attempt %d/%d): %s — connection may be severed by the '
+                        'deploy; retrying',
+                        task_id, attempt + 1, attempts, exc,
                     )
                     if attempt < len(backoffs):
                         await self._sleeper(backoffs[attempt])
                     continue
+                stamped = True
+                if 'deploy_state' in deploy_state_payload:
+                    metadata['deploy_state'] = deploy_state_payload['deploy_state']
 
             # Shared-budget design (task 2066 amendment): the verified-stamp
             # write above and the done-write below intentionally draw from
@@ -2122,6 +2119,8 @@ class DeterministicRunner:
         escaping ``run()`` and leaving the task neither done nor cleanly
         blocked. Swallowing the exception here converts an escaped raise
         into this already-designed recovery rather than adding a new one.
+        The pure-gate stamp (``before_done`` unset) is best-effort the same
+        way: a ``MetadataWriteFailed`` is logged and the task still blocks.
 
         Returns:
             ``WorkflowOutcome.BLOCKED``
@@ -2214,11 +2213,19 @@ class DeterministicRunner:
                         task_id, type(exc).__name__, exc,
                     )
         else:
-            await self.scheduler.update_task(
-                task_id,
-                {'gate_escalated_at': now_iso, **gate_preconditions_stamp(task)},
-                metadata_mode='merge',
-            )
+            try:
+                await self.scheduler.update_task(
+                    task_id,
+                    {'gate_escalated_at': now_iso, **gate_preconditions_stamp(task)},
+                    metadata_mode='merge',
+                )
+            except MetadataWriteFailed as exc:
+                logger.warning(
+                    'DeterministicRunner: %s gate_escalated_at stamp did not land '
+                    '(%s) — the gate escalation above is already durable, and the '
+                    'next dispatch re-stamps behind the dedup guard',
+                    task_id, exc,
+                )
 
         # Set status to blocked — gate awaits human decision.  Best-effort, same
         # as _file_infra_issue_and_block (reviewer amendment): the escalation +
@@ -2285,12 +2292,21 @@ class DeterministicRunner:
         # Stamp gate_escalated_at AFTER successful escalation submit (file-before-stamp
         # ordering, same as _file_milestone_gate_and_block) so a stamp failure re-files
         # on the next dispatch rather than silently skipping it.  A predicate NEVER
-        # stamps before_done_ran_at — there is no I1 side effect to guard here.
-        await self.scheduler.update_task(
-            task_id,
-            {'gate_escalated_at': now.isoformat(), **stamps},
-            metadata_mode='merge',
-        )
+        # stamps before_done_ran_at — there is no I1 side effect to guard here, so a
+        # stamp that did not land is logged and the task still blocks.
+        try:
+            await self.scheduler.update_task(
+                task_id,
+                {'gate_escalated_at': now.isoformat(), **stamps},
+                metadata_mode='merge',
+            )
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'DeterministicRunner: %s gate_escalated_at stamp did not land (%s) '
+                '— the %s escalation above is already durable, and the next '
+                'dispatch re-stamps behind the dedup guard',
+                task_id, exc, category,
+            )
 
         # Best-effort, same as _file_infra_issue_and_block (reviewer amendment):
         # the escalation + gate_escalated_at stamp above are already durable, so
@@ -2636,7 +2652,7 @@ class DeterministicRunner:
                 )
             except MetadataWriteFailed as exc:
                 logger.warning(
-                    'DeterministicRunner: task %s predicate verdict stamp write refused '
+                    'DeterministicRunner: task %s predicate verdict stamp write did not land '
                     '(keys %s): %s — driving to done regardless',
                     task_id, sorted(settled_stamps), exc,
                 )
@@ -2733,14 +2749,14 @@ class DeterministicRunner:
         }
         try:
             await self.scheduler.update_task(task_id, stamps, metadata_mode='merge')
-        except MetadataWriteFailed:
+        except MetadataWriteFailed as exc:
             return await self._file_infra_issue_and_block(
                 task_id,
                 summary='Predicate re-arm write failed (rc=75)',
                 detail='\n'.join([
                     f'The predicate answered "not yet" (exit 75) and should have re-armed '
                     f'to next_check_at={next_check_at}, but the metadata write advancing '
-                    'milestone.at was refused, so the gate was not re-armed.',
+                    f'milestone.at did not land ({exc}), so the gate was not re-armed.',
                     'Blocked rather than re-pended: with milestone.at unchanged, a '
                     're-dispatch would re-run the check at once into the same verdict.',
                     'Resume to re-run the check.',

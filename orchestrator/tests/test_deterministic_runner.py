@@ -3732,14 +3732,15 @@ class TestDeployTransitionEnforcement:
         assert raised.value is refusal
         assert metadata == {'deploy_state': {'phase': 'scheduled'}}
 
-    async def test_refused_predicate_verdict_stamp_propagates_after_filing(
-        self, tmp_path: Path,
+    async def test_refused_predicate_verdict_stamp_still_blocks_after_filing(
+        self, tmp_path: Path, caplog,
     ):
         """The verdict escalation is filed before the gate_escalated_at stamp, so
-        a refused stamp propagates with the escalation already durable."""
+        a refused stamp is logged with its reason and the task still blocks."""
         from datetime import UTC, datetime
 
         from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
 
         queue = EscalationQueue(tmp_path)
         scheduler = _mock_scheduler(_predicate_task(task_id='701'))
@@ -3748,8 +3749,8 @@ class TestDeployTransitionEnforcement:
         ))
         runner = DeterministicRunner(scheduler=scheduler, escalation_queue=queue)
 
-        with pytest.raises(MetadataWriteFailed):
-            await runner._file_predicate_escalation_and_block(
+        with caplog.at_level(logging.WARNING, logger='orchestrator.deterministic_runner'):
+            outcome = await runner._file_predicate_escalation_and_block(
                 '701',
                 category='milestone_check_failed',
                 summary='Predicate failed',
@@ -3758,9 +3759,47 @@ class TestDeployTransitionEnforcement:
                 now=datetime.now(UTC),
             )
 
+        assert outcome == WorkflowOutcome.BLOCKED
         pending = queue.get_by_task('701', status='pending')
         assert [esc.category for esc in pending] == ['milestone_check_failed']
-        scheduler.set_task_status.assert_not_awaited()
+        scheduler.set_task_status.assert_awaited_once_with('701', 'blocked')
+        assert any(
+            'gate_escalated_at stamp did not land' in r.getMessage()
+            and 'LockCharterViolation' in r.getMessage()
+            for r in caplog.records if r.levelno == logging.WARNING
+        )
+
+    async def test_refused_pure_gate_stamp_still_blocks_after_filing(
+        self, tmp_path: Path, caplog,
+    ):
+        """A pure gate (no before_done) files its milestone_gate escalation, and a
+        refused gate_escalated_at stamp is logged with its reason; the task blocks."""
+        from orchestrator.deterministic_runner import DeterministicRunner
+        from orchestrator.workflow import WorkflowOutcome
+
+        task = _gate_task(task_id='702')
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(task)
+        scheduler.update_task = AsyncMock(side_effect=MetadataWriteFailed.refused(
+            '702', {'error': 'refused', 'error_type': 'LockCharterViolation'},
+        ))
+        runner = DeterministicRunner(scheduler=scheduler, escalation_queue=queue)
+
+        with caplog.at_level(logging.WARNING, logger='orchestrator.deterministic_runner'):
+            outcome = await runner._file_milestone_gate_and_block(
+                '702', task, task['metadata'],
+            )
+
+        assert outcome == WorkflowOutcome.BLOCKED
+        pending = queue.get_by_task('702', status='pending')
+        assert [esc.category for esc in pending] == ['milestone_gate']
+        scheduler.update_task.assert_awaited_once()
+        scheduler.set_task_status.assert_awaited_once_with('702', 'blocked')
+        assert any(
+            'gate_escalated_at stamp did not land' in r.getMessage()
+            and 'LockCharterViolation' in r.getMessage()
+            for r in caplog.records if r.levelno == logging.WARNING
+        )
 
 
 # ---------------------------------------------------------------------------
