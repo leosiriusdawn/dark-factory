@@ -99,6 +99,42 @@ def test_scenario_26_a_red_partly_covered_keeps_only_the_rest():
     assert result.over_known_red == (T,)
 
 
+def _hinted_red(*printed: str) -> VerifyResult:
+    """A red failing T then V, whose output prints T's FAILED line as *printed* and whose hint names it."""
+    output = ''.join(f'FAILED {node_id} - AssertionError\n' for node_id in (*printed, V_ID))
+    return _red(T_ID, V_ID, test_output=output, cause_hint=f'FAILED {printed[0]} - AssertionError')
+
+
+@pytest.mark.parametrize('printed_t', [
+    pytest.param(T_ID, id='module_relative'),
+    pytest.param(f'{MODULE}/{T_ID}', id='repo_relative'),
+    pytest.param(f'{T_ID}@serial', id='xdist_group'),
+])
+def test_a_partly_covered_red_hints_only_what_still_fails(printed_t: str):
+    red = _hinted_red(printed_t)
+
+    result = subtract_known_red(red, _cover(T))
+
+    assert result.failing_test_ids == [V_ID]
+    assert result.cause_hint == f'FAILED {V_ID} - AssertionError'
+    assert result.test_output == red.test_output
+
+
+def test_a_wholly_covered_red_carries_no_hint():
+    result = subtract_known_red(_red(T_ID, cause_hint=f'FAILED {T_ID} - AssertionError'), _cover(T))
+
+    assert result.passed
+    assert result.cause_hint == ''
+
+
+def test_a_red_with_nothing_covered_keeps_its_hint():
+    red = _hinted_red(T_ID)
+
+    elsewhere = CoveredCheck(module=MODULE, test_id='tests/test_w.py::test_w', file='orchestrator/tests/test_w.py')
+
+    assert subtract_known_red(red, _cover(elsewhere)).cause_hint == f'FAILED {T_ID} - AssertionError'
+
+
 @pytest.mark.parametrize(
     ('printed', 'junit'),
     [

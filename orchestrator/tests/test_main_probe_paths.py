@@ -27,6 +27,7 @@ from _verify_artifact_fixtures import registry_config
 
 from orchestrator import verify, verify_fallback_floor
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.main_probe_record import (
     BaselineShadow,
     MainProbeRecord,
@@ -39,6 +40,7 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_command_resources import Capture, CommandResources
 from orchestrator.verify_evidence import UnitFailure, module_leg_unit, plan_hash
+from orchestrator.verify_known_red import subtract_known_red
 
 pytestmark = pytest.mark.medium
 
@@ -715,3 +717,63 @@ class TestASkipRecordNeverRaises:
             asyncio.run(verify.record_skipped_main_probe(_raising, FAILING, ProbePath.SKIPPED_DISABLED))
 
         assert any('path=skipped_disabled' in r.getMessage() for r in caplog.records)
+
+
+# --- a red that passed over known reds (task 15225) -------------------------
+
+T_ID = 'tests/test_a.py::test_t'
+V_ID = 'tests/test_a.py::test_v'
+T_CHECK = CoveredCheck(module='A', test_id=T_ID, file='A/tests/test_a.py')
+
+
+def _main_failing(test_id: str) -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='', summary='Failures: main',
+        cause_hint=f'FAILED {test_id} - AssertionError', category='test_failure',
+    )
+
+
+def _passed_over_t() -> VerifyResult:
+    """A red failing T then V, with T passed over as a known red by the real subtraction."""
+    red = VerifyResult(
+        passed=False,
+        test_output=f'FAILED {T_ID} - AssertionError\nFAILED {V_ID} - AssertionError\n2 failed in 1.00s\n',
+        lint_output='', type_output='', summary='Failures: tests failed',
+        cause_hint=f'FAILED {T_ID} - AssertionError', category='test_failure',
+        failing_test_ids=[T_ID, V_ID], failing_test_ids_by_module={'A': [T_ID, V_ID]},
+        failing_leg_categories=['test_failure'], incomplete_causes=[],
+        units=(module_leg_unit('A', 'test', 1),),
+    )
+    subtracted = subtract_known_red(red, WireCover(root_sha='f' * 40, checks=(T_CHECK,)))
+    assert subtracted.failing_test_ids == [V_ID]
+    assert subtracted.over_known_red == (T_CHECK,)
+    return subtracted
+
+
+def _probed_on_signature(config, harness, role: Literal['merge', 'task']) -> MainProbeRecord:
+    if role == 'merge':
+        harness.main_ids = {'A': None}
+    return _probed(config, harness, _passed_over_t(), role=role)
+
+
+class TestARedThatPassedOverKnownReds:
+    @pytest.mark.parametrize('role', ['task', 'merge'])
+    def test_main_failing_only_the_passed_over_check_is_task_own(self, config, harness, role):
+        harness.scoped_result = _main_failing(T_ID)
+
+        record = _probed_on_signature(config, harness, role)
+
+        assert (record.decision.path, record.decision.verdict, record.decision.reason) == (
+            ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.SIGNATURE_MISMATCH,
+        )
+
+    @pytest.mark.parametrize('role', ['task', 'merge'])
+    def test_main_failing_what_remains_alike_is_still_inherited(self, config, harness, role):
+        harness.scoped_result = _main_failing(V_ID)
+
+        record = _probed_on_signature(config, harness, role)
+
+        assert (record.decision.path, record.decision.verdict, record.decision.reason) == (
+            ProbePath.LEGACY_PROBE, ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH,
+        )
+        assert record.main_sha == MAIN_SHA
