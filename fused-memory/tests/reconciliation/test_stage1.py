@@ -88,12 +88,13 @@ from fused_memory.services.live_workflow_detector import WorkflowLiveness
 from reconciliation.consolidator_fixtures import make_consolidator, make_scope
 from reconciliation.harness_fixtures import make_harness, make_harness_config
 from reconciliation.stage_builders import (
+    PinnedStages,
     assemble,
     assemble_result,
     build_stage,
     finish_stage,
+    rebuild_stage,
     run_stage,
-    set_stage_inputs,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -290,7 +291,7 @@ class TestMemoryConsolidatorDeterministicCycleSummaryWrite:
         stage = make_consolidator(project_root='/tmp/reify')
         stage.memory.recon_ledger = ledger_store
         if remediation:
-            set_stage_inputs(stage, remediation_findings=[{'description': 'fix this'}])
+            stage = rebuild_stage(stage, remediation_findings=[{'description': 'fix this'}])
 
         return await finish_stage(
             stage,
@@ -467,7 +468,7 @@ class TestWriteStage1CycleSummaryHelper:
 # ---------------------------------------------------------------------------
 
 
-def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc'):
+def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc', **harness_kwargs):
     """Build a minimal ReconciliationHarness wired to a real EscalationQueue.
 
     Uses mocked memory/journal/event_buffer so _escalate can be exercised
@@ -485,6 +486,7 @@ def _make_dedup_harness(tmp_path: Path, queue_subdir: str = 'recon_esc'):
         config=make_harness_config(judge_enabled=False),
         known_projects={},
         escalation_queue=EscalationQueue(queue_dir),
+        **harness_kwargs,
     )
     return harness, queue_dir
 
@@ -912,7 +914,8 @@ class TestReconEscalationDedup:
         from fused_memory.models.reconciliation import StageId, StageReport
         from fused_memory.reconciliation.run_context import RunRequest, TierConfig, TreeSnapshot
 
-        harness, queue_dir = _make_dedup_harness(tmp_path)
+        stages = PinnedStages()
+        harness, queue_dir = _make_dedup_harness(tmp_path, stage_factory=stages)
         # Override journal with AsyncMock so start_run/complete_run/etc. are awaitable
         harness.journal = AM()
         harness.journal.get_watermark = AM(return_value=None)
@@ -928,9 +931,7 @@ class TestReconEscalationDedup:
         }
         now = datetime.now(UTC)
 
-        # Use real stage instances (to pass the drive's isinstance wiring checks)
-        # with their run() methods patched to return quickly.
-        stages = harness._make_stages(make_scope('test_project', '/tmp/x'))
+        # Real stages are built for the run, with these run doubles installed.
         stages[0].run = AM(return_value=StageReport(
             stage=StageId.memory_consolidator, started_at=now, completed_at=now,
         ))
@@ -941,7 +942,6 @@ class TestReconEscalationDedup:
             stage=StageId.integrity_check, started_at=now, completed_at=now,
             items_flagged=[residue_finding],
         ))
-        harness._make_stages = lambda scope: stages
 
         # Mock _finding_persistence_count to return the threshold value (4) so
         # the escalation gate fires without needing a real journal history.
@@ -1395,7 +1395,7 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
 
         assert 'task_count_verification' in report.stats, (
             "run() must set report.stats['task_count_verification'] when "
-            "stage.task_count_verification is set; "
+            "stage.inputs.task_count_verification is set; "
             f"got stats={report.stats!r}"
         )
         assert report.stats['task_count_verification'] == verification_record
@@ -1445,7 +1445,7 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
 
     @pytest.mark.asyncio
     async def test_task_count_verification_absent_when_none(self):
-        """When stage.task_count_verification is None, the key must be absent from report.stats."""
+        """When stage.inputs.task_count_verification is None, the key must be absent from report.stats."""
         stage = make_consolidator(project_root='/tmp/reify')
         # Explicitly leave task_count_verification at the default (None)
 
@@ -1471,7 +1471,7 @@ class TestMemoryConsolidatorTaskCountVerificationWiring:
             )
 
         assert 'task_count_verification' not in report.stats, (
-            "When stage.task_count_verification is None, the key must be absent from "
+            "When stage.inputs.task_count_verification is None, the key must be absent from "
             f"report.stats; got stats={report.stats!r}"
         )
 
@@ -1524,7 +1524,7 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
 
         assert 'graphiti_queue_health' in report.stats, (
             "run() must set report.stats['graphiti_queue_health'] when "
-            "stage.graphiti_queue_health is set; "
+            "stage.inputs.graphiti_queue_health is set; "
             f"got stats={report.stats!r}"
         )
         assert report.stats['graphiti_queue_health'] == health_record
@@ -1570,7 +1570,7 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
 
     @pytest.mark.asyncio
     async def test_graphiti_queue_health_absent_when_none(self):
-        """When stage.graphiti_queue_health is None, the key must be absent from report.stats."""
+        """When stage.inputs.graphiti_queue_health is None, the key must be absent from report.stats."""
         stage = make_consolidator(project_root='/tmp/reify')
         # Explicitly leave graphiti_queue_health at the default (None)
 
@@ -1596,7 +1596,7 @@ class TestMemoryConsolidatorGraphitiQueueHealthWiring:
             )
 
         assert 'graphiti_queue_health' not in report.stats, (
-            "When stage.graphiti_queue_health is None, the key must be absent from "
+            "When stage.inputs.graphiti_queue_health is None, the key must be absent from "
             f"report.stats; got stats={report.stats!r}"
         )
 
@@ -1656,7 +1656,7 @@ class TestMemoryConsolidatorIndexHealthWiring:
         report = await self._run(stage, 'run-3709-ih-unhealthy')
 
         assert 'index_health' in report.stats, (
-            "run() must set report.stats['index_health'] when stage.index_health "
+            "run() must set report.stats['index_health'] when stage.inputs.index_health "
             f'is set; got stats={report.stats!r}'
         )
         assert report.stats['index_health'] == health_record
@@ -1754,7 +1754,7 @@ class TestMemoryConsolidatorIndexHealthWiring:
         report = await self._run(stage, 'run-3709-ih-none')
 
         assert 'index_health' not in report.stats, (
-            'When stage.index_health is None the key must be ABSENT — a null '
+            'When stage.inputs.index_health is None the key must be ABSENT — a null '
             'would read as "checked and fine"; got '
             f'stats={report.stats!r}'
         )
@@ -1777,7 +1777,7 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
 
     @pytest.mark.asyncio
     async def test_status_correction_reconciliation_stat_set_when_present(self):
-        """When stage.status_correction_reconciliation is set, report.stats carries it."""
+        """When stage.inputs.status_correction_reconciliation is set, report.stats carries it."""
 
         reconciliation_record = {
             'superseded': True, 'diverged': True, 'memory_id': 'x',
@@ -1810,14 +1810,14 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
 
         assert 'status_correction_reconciliation' in report.stats, (
             "run() must set report.stats['status_correction_reconciliation'] when "
-            "stage.status_correction_reconciliation is set; "
+            "stage.inputs.status_correction_reconciliation is set; "
             f"got stats={report.stats!r}"
         )
         assert report.stats['status_correction_reconciliation'] == reconciliation_record
 
     @pytest.mark.asyncio
     async def test_status_correction_reconciliation_absent_when_none(self):
-        """When stage.status_correction_reconciliation is None, the key is absent."""
+        """When stage.inputs.status_correction_reconciliation is None, the key is absent."""
         stage = make_consolidator(project_root='/tmp/reify')
         # Explicitly leave status_correction_reconciliation at the default (None)
 
@@ -1843,7 +1843,7 @@ class TestMemoryConsolidatorStatusCorrectionReconciliationWiring:
             )
 
         assert 'status_correction_reconciliation' not in report.stats, (
-            "When stage.status_correction_reconciliation is None, the key must be "
+            "When stage.inputs.status_correction_reconciliation is None, the key must be "
             f"absent from report.stats; got stats={report.stats!r}"
         )
 
@@ -1906,7 +1906,7 @@ class TestStage1PayloadTaskCountCensus:
     async def test_census_section_in_assembled_payload_path(self):
         """_format_assembled_payload (ContextAssembler path) includes Task Count Census section."""
         stage = self._make_stage_with_census()
-        set_stage_inputs(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
+        stage = rebuild_stage(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
         watermark = Watermark(project_id='test_project')
 
         result = await assemble(
@@ -2373,7 +2373,7 @@ class TestStage1PayloadLiveWorkflowSignalsSection:
         monkeypatch.setattr(lws_module, 'detect_live_workflow', _fake_detect)
 
         stage = make_consolidator(project_root='/project')
-        assert stage.filtered_task_tree is None
+        assert stage.inputs.filtered_task_tree is None
         watermark = Watermark(project_id='test_project')
 
         payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
@@ -2583,7 +2583,7 @@ class TestStage1RemediationPayloadLiveWorkflowSection:
         monkeypatch.setattr(lws_module, 'detect_live_workflow', _fake_detect)
 
         stage = make_consolidator(project_root='/project', remediation_findings=[])
-        assert stage.filtered_task_tree is None
+        assert stage.inputs.filtered_task_tree is None
         watermark = Watermark(project_id='test_project')
 
         payload = await assemble(stage, events=[], watermark=watermark, prior_reports=[])
@@ -2726,7 +2726,7 @@ class TestDegenerateTaskNodeSweepGuards:
     async def test_none_filtered_task_tree_never_sweeps(self):
         """filtered_task_tree left at its None default -> sweep not awaited, no stats set."""
         stage = make_consolidator(project_root='/tmp/reify')
-        assert stage.filtered_task_tree is None
+        assert stage.inputs.filtered_task_tree is None
 
         base_report = StageReport(
             stage=StageId.memory_consolidator,
@@ -5068,7 +5068,7 @@ class TestGateOwnedActionPhrasingWiring:
 
         assert report.stats.get(self._STAT) == 0, (
             f'{self._STAT} must be present and 0 on a remediation pass — the '
-            'pre-init belongs above the `if self.remediation_findings is not '
+            'pre-init belongs above the `if self.inputs.remediation_findings is not '
             f'None: return report` early return; got stats={report.stats!r}'
         )
 
@@ -5158,7 +5158,7 @@ class TestGateOwnedActionPhrasingWiring:
     async def test_none_filtered_task_tree_normalizes_nothing_and_does_not_raise(self):
         """No task tree -> no structured gate fact to read -> no correction."""
         stage = make_consolidator(project_root='/tmp/reify')
-        assert stage.filtered_task_tree is None, 'guard: the factory default is None'
+        assert stage.inputs.filtered_task_tree is None, 'guard: the factory default is None'
 
         report = await self._run(stage, items_flagged=[self._citing_flag('645')])
 
@@ -5409,7 +5409,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_the_incident_citation_is_counted_and_annotated(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch)
-        set_stage_inputs(stage, filtered_task_tree=_active_tree(5891, 100))
+        stage = rebuild_stage(stage, filtered_task_tree=_active_tree(5891, 100))
 
         report = await _run_assembling_payload(
             stage, [_citing_flag(_CITATION_INCIDENT), _unrelated_flag()],
@@ -5427,7 +5427,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     ):
         _stub_live_workflow_probes(monkeypatch)
         flags = [_citing_flag(_CITATION_INCIDENT), _unrelated_flag()]
-        set_stage_inputs(stage, filtered_task_tree=_active_tree(5891, 100))
+        stage = rebuild_stage(stage, filtered_task_tree=_active_tree(5891, 100))
         guarded = await _run_assembling_payload(stage, flags)
         inert = await _run_assembling_payload(
             make_consolidator(project_root=str(tmp_path)), flags,
@@ -5443,7 +5443,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_a_citation_the_section_carries_is_not_annotated(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch, worktree_live=frozenset({'5891'}))
-        set_stage_inputs(stage, filtered_task_tree=_active_tree(5891))
+        stage = rebuild_stage(stage, filtered_task_tree=_active_tree(5891))
 
         report = await _run_assembling_payload(
             stage, [_citing_flag('Live-Workflow Signals show task/5891 is live (worktree)')],
@@ -5455,7 +5455,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_a_remediation_pass_is_guarded_too(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch)
-        set_stage_inputs(
+        stage = rebuild_stage(
             stage,
             filtered_task_tree=_active_tree(5891),
             remediation_findings=[{'description': 'fix this'}],
@@ -5478,7 +5478,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_a_task_tree_with_no_active_task_arms_the_guard(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch)
-        set_stage_inputs(stage, filtered_task_tree=FilteredTaskTree())
+        stage = rebuild_stage(stage, filtered_task_tree=FilteredTaskTree())
 
         report = await _run_assembling_payload(stage, [_citing_flag(_CITATION_INCIDENT)])
 
@@ -5490,7 +5490,7 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
     @pytest.mark.asyncio
     async def test_an_unavailable_task_tree_leaves_the_guard_inert(self, stage, monkeypatch):
         _stub_live_workflow_probes(monkeypatch)
-        set_stage_inputs(
+        stage = rebuild_stage(
             stage,
             filtered_task_tree=FilteredTaskTree(
                 unavailable_reason=TaskTreeUnavailableReason.fetch_error,
@@ -5509,9 +5509,9 @@ class TestMemoryConsolidatorLiveWorkflowCitationGuard:
         self, stage, monkeypatch,
     ):
         _stub_live_workflow_probes(monkeypatch, worktree_live=frozenset({'5891'}))
-        set_stage_inputs(stage, filtered_task_tree=_active_tree(5891))
+        stage = rebuild_stage(stage, filtered_task_tree=_active_tree(5891))
         await _run_assembling_payload(stage, [])
-        set_stage_inputs(stage, filtered_task_tree=None)
+        stage = rebuild_stage(stage, filtered_task_tree=None)
 
         report = await _run_assembling_payload(stage, [_citing_flag(_CITATION_INCIDENT)])
 

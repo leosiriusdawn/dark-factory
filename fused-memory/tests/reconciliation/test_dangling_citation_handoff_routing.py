@@ -15,6 +15,7 @@ level.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock
@@ -65,14 +66,14 @@ def stage_1_calls(monkeypatch):
 
     Records ``(remediation_findings, prior_s3_findings)`` for every Stage-1 run.
     """
-    calls: list[tuple[list[dict] | None, list[dict] | None]] = []
+    calls: list[tuple[Sequence[dict] | None, Sequence[dict] | None]] = []
     integrity_runs: list[int] = []
 
     async def fake_run(self, events, watermark, prior_reports, run) -> StageReport:
         now = datetime.now(UTC)
         items: list[dict[str, Any]] = []
         if isinstance(self, MemoryConsolidator):
-            calls.append((self.remediation_findings, self.prior_s3_findings))
+            calls.append((self.inputs.remediation_findings, self.inputs.prior_s3_findings))
         elif isinstance(self, IntegrityCheck):
             if not integrity_runs:
                 items = [build_dangling_citation_finding(RECORD)]
@@ -85,8 +86,8 @@ def stage_1_calls(monkeypatch):
     return calls
 
 
-def _parses_to_record(findings: list[dict] | None) -> list[DanglingCitation | None]:
-    return [dangling_citation_from_finding(f) for f in findings or []]
+def _parses_to_record(findings: Sequence[dict] | None) -> list[DanglingCitation | None]:
+    return [dangling_citation_from_finding(f) for f in findings or ()]
 
 
 @pytest.mark.asyncio

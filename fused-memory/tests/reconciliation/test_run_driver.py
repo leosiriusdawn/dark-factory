@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -265,7 +265,7 @@ async def test_each_stage_runs_under_a_context_carrying_the_runs_own_values(
     async def fake_run(self, events, watermark, prior_reports, run):
         contexts.append(run)
         if isinstance(self, TaskKnowledgeSync):
-            stage_2_tree_read_at.append(self.filtered_task_tree_fetched_at)
+            stage_2_tree_read_at.append(self.inputs.filtered_task_tree_fetched_at)
         return _report(self.stage_id)
 
     stub_stage_runs(monkeypatch, fake_run)
@@ -538,14 +538,14 @@ async def test_a_completed_remediation_pass_records_its_parent_and_drains_nothin
 ):
     request, _ = await request_for(RunKind.REMEDIATION, harness)
     last_full_run_before = (await harness.journal.get_watermark(PROJECT_ID)).last_full_run_id
-    stage_1_findings: list[list[dict] | None] = []
+    stage_1_findings: list[Sequence[dict] | None] = []
     stage_2_remediation_mode: list[bool] = []
 
     async def fake_run(self, events, watermark, prior_reports, run):
         if isinstance(self, MemoryConsolidator):
-            stage_1_findings.append(self.remediation_findings)
+            stage_1_findings.append(self.inputs.remediation_findings)
         if isinstance(self, TaskKnowledgeSync):
-            stage_2_remediation_mode.append(self.remediation_mode)
+            stage_2_remediation_mode.append(self.inputs.remediation_mode)
         return _report(self.stage_id)
 
     stub_stage_runs(monkeypatch, fake_run)
@@ -569,7 +569,7 @@ async def test_a_completed_remediation_pass_records_its_parent_and_drains_nothin
         (record,) = _records_named(caplog, message)
         assert getattr(record, 'run_id', None) == request.run_id
         assert getattr(record, 'parent_run_id', None) == PARENT_RUN_ID
-    assert stage_1_findings == [list(request.findings)]
+    assert stage_1_findings == [request.findings]
     assert stage_2_remediation_mode == [True]
 
 
@@ -595,9 +595,9 @@ async def test_a_remediation_pass_shows_stage_1_no_overreach_flags_and_stage_3_n
 
         async def fake_run(self, events, watermark, prior_reports, run):
             if isinstance(self, MemoryConsolidator):
-                stage_1_flags.append(self.overreach_flags)
+                stage_1_flags.append(self.inputs.overreach_flags)
             if isinstance(self, IntegrityCheck):
-                stage_3_trees.append(self.filtered_task_tree)
+                stage_3_trees.append(self.inputs.filtered_task_tree)
             return _report(self.stage_id)
 
         stub_stage_runs(monkeypatch, fake_run)

@@ -33,14 +33,13 @@ from _fused_memory_tool_surface import (
 from _tool_surface_classification import assert_tool_surface_classified
 from df_pytest_child_env import workspace_child_env
 from reconciliation._preservation_specimen_history import unresolved_passes
-from reconciliation.harness_fixtures import make_harness
 from reconciliation.stage_builders import (
     assemble,
     assemble_result,
     build_stage,
     finish_stage,
+    rebuild_stage,
     run_stage,
-    set_stage_inputs,
 )
 from reconciliation.stage_builders import mock_stage_deps as _mock_stage_deps
 from shared.cancel_dispositions import GET_CANCEL_CHILDREN_TOOL, render_cancel_children_rules
@@ -1106,12 +1105,16 @@ class TestMcpConfig:
 
     @pytest.mark.parametrize('stage_cls', [MemoryConsolidator, IntegrityCheck])
     def test_stage1_and_stage3_get_no_escalation_server_with_a_url_configured(self, stage_cls):
-        stage = build_stage(stage_cls, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp')
+        stage = build_stage(
+            stage_cls, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp', escalation_queue=MagicMock(),
+        )
 
         assert 'escalation' not in stage._build_mcp_config()['mcpServers']
 
     def test_stage2_keeps_its_escalation_server(self):
-        stage = build_stage(TaskKnowledgeSync, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp')
+        stage = build_stage(
+            TaskKnowledgeSync, _mock_stage_deps(), escalation_url='http://127.0.0.1:8103/mcp', escalation_queue=MagicMock(),
+        )
 
         entry = stage._build_mcp_config()['mcpServers']['escalation']
 
@@ -1545,7 +1548,7 @@ class TestTaskKnowledgeSyncDoneAuditSection:
     async def test_audit_section_absent_in_remediation_mode(self, mock_deps, tmp_path):
         """No Done-Task Completion-Memory Audit is rendered during a remediation pass.
 
-        The section is gated on ``not self.remediation_mode`` (mirroring the
+        The section is gated on ``not self.inputs.remediation_mode`` (mirroring the
         Proactive Task Sample gate): remediation is a focused second pass, not a
         general sync, so the potentially large audit must not be emitted there.
         """
@@ -1600,8 +1603,8 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
             },
         }
 
-    def _stage(self, mock_deps, tmp_path):
-        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)))
+    def _stage(self, mock_deps, tmp_path, **inputs):
+        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('p', str(tmp_path)), **inputs)
 
     @pytest.mark.asyncio
     async def test_gate_audit_enumerates_gate_task_evicted_from_proactive_sample(
@@ -1636,8 +1639,7 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
 
     @pytest.mark.asyncio
     async def test_gate_audit_section_absent_in_remediation_mode(self, mock_deps, tmp_path):
-        stage = self._stage(mock_deps, tmp_path)
-        set_stage_inputs(stage, remediation_mode=True)
+        stage = self._stage(mock_deps, tmp_path, remediation_mode=True)
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': [self._gate()]}
 
         payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
@@ -1646,8 +1648,7 @@ class TestTaskKnowledgeSyncBlockedGateAuditSection:
 
     @pytest.mark.asyncio
     async def test_gate_audit_reads_harness_injected_tree(self, mock_deps, tmp_path):
-        stage = self._stage(mock_deps, tmp_path)
-        set_stage_inputs(stage, filtered_task_tree=filter_task_tree({'tasks': [self._gate()]}))
+        stage = self._stage(mock_deps, tmp_path, filtered_task_tree=filter_task_tree({'tasks': [self._gate()]}))
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         payload = await assemble(stage, [], Watermark(project_id='p'), [], run_id='test-run')
@@ -2412,7 +2413,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
             # are set BEFORE the remediation early-return, so a caller reading
             # report.stats never has to .get() them.  All eight stay 0 here —
             # the orphaned-recon-escalation sweep is guarded on BOTH
-            # _escalation_queue and taskmaster being set, and this stage is
+            # escalation_queue and taskmaster being set, and this stage is
             # built from mock_deps with no escalation queue, so it never runs.
             'orphaned_recon_escalations_scanned': 0,
             'orphaned_recon_escalations_terminal': 0,
@@ -2618,7 +2619,7 @@ class TestProjectIdValidation(BaseStageValidationTest):
             # are set BEFORE the remediation early-return, so a caller reading
             # report.stats never has to .get() them.  All eight stay 0 here —
             # the orphaned-recon-escalation sweep is guarded on BOTH
-            # _escalation_queue and taskmaster being set, and this stage is
+            # escalation_queue and taskmaster being set, and this stage is
             # built from mock_deps with no escalation queue, so it never runs.
             'orphaned_recon_escalations_scanned': 0,
             'orphaned_recon_escalations_terminal': 0,
@@ -2849,7 +2850,7 @@ class TestProactiveSampling:
 
     @pytest.mark.asyncio
     async def test_proactive_sample_skipped_in_remediation_mode(self, mock_deps, watermark):
-        """When stage.remediation_mode=True, payload does NOT contain '### Proactive Task Sample'."""
+        """When stage.inputs.remediation_mode=True, payload does NOT contain '### Proactive Task Sample'."""
         stage = build_stage(
             TaskKnowledgeSync,
             mock_deps,
@@ -3576,21 +3577,20 @@ class TestTierConfig:
             memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
         )
-        assert stage.episode_limit is None
-        assert stage.memory_limit is None
+        assert stage.inputs.episode_limit is None
+        assert stage.inputs.memory_limit is None
 
-    def test_limits_are_writable(self):
+    def test_limits_are_construction_inputs(self):
         config = ReconciliationConfig()
         stage = build_stage(
             MemoryConsolidator,
             memory_service=AsyncMock(), taskmaster=AsyncMock(), journal=AsyncMock(), config=config,
             scope=_scope('test_project', '/tmp/test'),
+            episode_limit=125,
+            memory_limit=250,
         )
-        assert stage.episode_limit is None
-        assert stage.memory_limit is None
-        set_stage_inputs(stage, episode_limit=125, memory_limit=250)
-        assert stage.episode_limit == 125
-        assert stage.memory_limit == 250
+        assert stage.inputs.episode_limit == 125
+        assert stage.inputs.memory_limit == 250
 
     @pytest.mark.asyncio
     async def test_assemble_payload_raises_without_limits(self):
@@ -3601,7 +3601,7 @@ class TestTierConfig:
             scope=_scope('test_project', '/tmp/test'),
         )
         watermark = Watermark(project_id='test_project')
-        with pytest.raises(ValueError, match='episode_limit and memory_limit must be explicitly set'):
+        with pytest.raises(ValueError, match='episode_limit and memory_limit come from Stage1Inputs'):
             await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
     @pytest.mark.asyncio
@@ -3642,7 +3642,7 @@ class TestTierConfig:
         )
         # Set remediation findings but leave limits as None
         watermark = Watermark(project_id='test_project')
-        with pytest.raises(ValueError, match='episode_limit and memory_limit must be explicitly set'):
+        with pytest.raises(ValueError, match='episode_limit and memory_limit come from Stage1Inputs'):
             await assemble(stage, events=[], watermark=watermark, prior_reports=[])
 
 
@@ -3726,16 +3726,16 @@ class TestStagePayloadProjectIdGuideline:
             'IntegrityCheck': IntegrityCheck,
         }
         project_root = '/home/leo/src/test_proj' if extra_setup == 'taskmaster' else '/tmp/test'
+        limits = {'episode_limit': 125, 'memory_limit': 250} if extra_setup == 'limits' else {}
         stage = build_stage(
             cls_map[stage_class],
             mock_deps_for_stage,
             stage_id=stage_id,
             scope=_scope(project_id, project_root),
+            **limits,
         )
 
-        if extra_setup == 'limits':
-            set_stage_inputs(stage, episode_limit=125, memory_limit=250)
-        elif extra_setup == 'taskmaster':
+        if extra_setup == 'taskmaster':
             mock_deps_for_stage['taskmaster'].get_tasks.return_value = {'tasks': []}
 
         payload = await assemble(stage, [], Watermark(project_id=project_id), [])
@@ -3995,7 +3995,7 @@ class TestTaskKnowledgeSyncUsesFilterTaskTree:
         Asserts on RENDERED OUTPUT (the '### Recently Completed Tasks' section), not on
         source text.  The tree is deliberately OVERSIZED
         (``MAX_DONE_TASKS_RETAINED + 5`` — a state ``filter_task_tree`` can never produce)
-        and injected through the ``stage.filtered_task_tree`` seam that ``assemble_payload``
+        and injected through the ``stage.inputs.filtered_task_tree`` seam that ``assemble_payload``
         honours ahead of its ``filter_task_tree`` fallback, because the sibling
         ``test_stage_does_not_apply_second_slice_on_done_tasks`` sits exactly at the cap
         where a re-introduced ``done_tasks[:30]`` passes all 30 through and stays green.
@@ -7126,7 +7126,7 @@ class TestMemoryConsolidatorStaleOperatorDetector:
 
     @pytest.mark.asyncio
     async def test_no_escalation_queue_skips_all_stall_logic(self, mock_deps):
-        """(d) _escalation_queue is None → entire stall-detector block skipped; no crash.
+        """(d) escalation_queue is None → entire stall-detector block skipped; no crash.
 
         Tracking is suppressed (not just escalation) to avoid accumulating Mem0
         markers that nothing will ever consume when escalation is unavailable.
@@ -13203,167 +13203,27 @@ class TestPostFlightGuardsNoFlagCounterClamp:
 
 
 # ---------------------------------------------------------------------------
-# Task 1201 — BaseStage._escalation_queue attribute + harness wiring
+# Task 1201 — BaseStage.escalation_queue reads the stage's escalation endpoint
 # ---------------------------------------------------------------------------
 
 
-class TestBaseStageEscalationQueueAttribute:
-    """BaseStage.__init__ initialises _escalation_queue to None."""
+class TestBaseStageEscalationQueue:
+    """BaseStage.escalation_queue is the queue of the endpoint the stage was built with."""
 
     @pytest.fixture
     def mock_deps(self):
         return _mock_stage_deps()
 
-    def test_escalation_queue_initialised_to_none(self, mock_deps):
-        """(a) Fresh MemoryConsolidator has _escalation_queue == None."""
+    def test_no_endpoint_means_no_queue(self, mock_deps):
+        """(a) A MemoryConsolidator built without an escalation endpoint has no queue."""
         stage = build_stage(MemoryConsolidator, mock_deps)
-        assert stage._escalation_queue is None
+        assert stage.escalation_queue is None
 
-    def test_escalation_queue_is_settable(self, mock_deps):
-        """(b) _escalation_queue is settable and round-trips."""
-        stage = build_stage(MemoryConsolidator, mock_deps)
+    def test_the_endpoint_queue_is_the_stage_queue(self, mock_deps):
+        """(b) The queue handed over at construction is the stage's queue."""
         fake_queue = MagicMock()
-        set_stage_inputs(stage, escalation_queue=fake_queue)
-        assert stage._escalation_queue is fake_queue
-
-
-def _minimal_harness(*, escalation_queue=None):
-    """Construct a minimal ReconciliationHarness with all deps mocked."""
-    from fused_memory.config.schema import FusedMemoryConfig
-
-    return make_harness(
-        journal=AsyncMock(),
-        event_buffer=AsyncMock(),
-        memory_service=AsyncMock(),
-        taskmaster=AsyncMock(),
-        config=FusedMemoryConfig(),
-        escalation_queue=escalation_queue,
-    )
-
-
-class TestHarnessWiresEscalationQueueOntoStages:
-    """ReconciliationHarness._make_stages wires _escalation_queue onto each stage."""
-
-    def test_make_stages_wires_escalation_queue(self):
-        """_make_stages() propagates the harness's escalation queue to each returned stage."""
-        fake_queue = MagicMock()
-        harness = _minimal_harness(escalation_queue=fake_queue)
-
-        stages = harness._make_stages(_scope('test_project', '/tmp/test'))
-
-        for stage in stages:
-            assert stage._escalation_queue is fake_queue, (
-                f'Stage {stage.stage_id} did not receive _escalation_queue from harness'
-            )
-
-    def test_make_stages_no_queue_leaves_stages_at_none(self):
-        """When the harness has no queue, stages are left with _escalation_queue=None."""
-        harness = _minimal_harness()
-
-        stages = harness._make_stages(_scope('test_project', '/tmp/test'))
-
-        for stage in stages:
-            assert stage._escalation_queue is None
-
-
-class TestPropagateEscalationQueueHelper:
-    """ReconciliationHarness._propagate_escalation_queue wires URL and queue onto an arbitrary stage list."""
-
-    def test_propagates_url_and_queue_onto_pre_existing_stages(self):
-        """Helper propagates harness URL and queue to every stage in the supplied list."""
-        fake_queue = MagicMock()
-        harness = _minimal_harness(escalation_queue=fake_queue)
-        harness._escalation_url = 'http://test.local:9999/mcp'
-
-        stages = [MagicMock(_escalation_url=None, _escalation_queue=None) for _ in range(3)]
-        harness._propagate_escalation_queue(stages)
-
-        for stage in stages:
-            assert stage._escalation_url == 'http://test.local:9999/mcp', (
-                'Stage did not receive _escalation_url from harness'
-            )
-            assert stage._escalation_queue is fake_queue, (
-                'Stage did not receive _escalation_queue from harness'
-            )
-
-    def test_no_op_when_harness_has_no_url_or_queue(self):
-        """When harness has no URL or queue, pre-existing stage values are not overwritten."""
-        sentinel_queue = MagicMock()
-        harness = _minimal_harness()
-
-        stages = [
-            MagicMock(_escalation_url='preexisting', _escalation_queue=sentinel_queue)
-            for _ in range(3)
-        ]
-        harness._propagate_escalation_queue(stages)
-
-        for stage in stages:
-            assert stage._escalation_url == 'preexisting', (
-                'Helper must not overwrite _escalation_url when harness has no URL'
-            )
-            assert stage._escalation_queue is sentinel_queue, (
-                'Helper must not overwrite _escalation_queue when harness has no queue'
-            )
-
-    def test_propagates_url_only_when_queue_is_none(self):
-        """When only URL is set on harness, URL propagates but queue is left at pre-existing value."""
-        sentinel_queue = MagicMock()
-        harness = _minimal_harness()
-        harness._escalation_url = 'http://test.local:9999/mcp'
-
-        stages = [
-            MagicMock(_escalation_url=None, _escalation_queue=sentinel_queue)
-            for _ in range(3)
-        ]
-        harness._propagate_escalation_queue(stages)
-
-        for stage in stages:
-            assert stage._escalation_url == 'http://test.local:9999/mcp', (
-                'Helper must propagate _escalation_url when harness has a URL'
-            )
-            assert stage._escalation_queue is sentinel_queue, (
-                'Helper must not overwrite _escalation_queue when harness queue is None'
-            )
-
-    def test_propagates_to_single_pass_iterable(self):
-        """Helper must propagate URL and queue even when stages is a single-pass iterable (e.g., generator/iter())."""
-        fake_queue = MagicMock()
-        harness = _minimal_harness(escalation_queue=fake_queue)
-        harness._escalation_url = 'http://test.local:9999/mcp'
-
-        stages = [MagicMock(_escalation_url=None, _escalation_queue=None) for _ in range(3)]
-        harness._propagate_escalation_queue(iter(stages))
-
-        for stage in stages:
-            assert stage._escalation_url == 'http://test.local:9999/mcp', (
-                'Stage did not receive _escalation_url — single-pass iterator was exhausted by URL pass'
-            )
-            assert stage._escalation_queue is fake_queue, (
-                'Stage did not receive _escalation_queue — single-pass iterator was exhausted by URL pass'
-            )
-
-    def test_propagates_queue_only_when_url_is_none(self):
-        """When only queue is set on harness, queue propagates but URL is left at pre-existing value.
-
-        Symmetric counterpart of test_propagates_url_only_when_queue_is_none; completes
-        the asymmetric-guard matrix: (url+queue, neither, url-only, queue-only).
-        """
-        fake_queue = MagicMock()
-        harness = _minimal_harness(escalation_queue=fake_queue)
-
-        stages = [
-            MagicMock(_escalation_url='preexisting', _escalation_queue=None)
-            for _ in range(3)
-        ]
-        harness._propagate_escalation_queue(stages)
-
-        for stage in stages:
-            assert stage._escalation_queue is fake_queue, (
-                'Helper must propagate _escalation_queue when harness has a queue'
-            )
-            assert stage._escalation_url == 'preexisting', (
-                'Helper must not overwrite _escalation_url when harness has no URL'
-            )
+        stage = build_stage(MemoryConsolidator, mock_deps, escalation_queue=fake_queue)
+        assert stage.escalation_queue is fake_queue
 
 
 class TestStage2HintAttentionDetection:
@@ -13372,7 +13232,7 @@ class TestStage2HintAttentionDetection:
     Tests that the new conditional ``### Tasks Needing Memory Hint Attention``
     section is produced by ``assemble_payload()`` exactly when active tasks fail
     ``_needs_hint_attention()``.  Uses the harness-injection pattern
-    (``stage.filtered_task_tree``) from ``TestTaskKnowledgeSyncFilteredTaskTree``
+    (``stage.inputs.filtered_task_tree``) from ``TestTaskKnowledgeSyncFilteredTaskTree``
     to control the task pool without calling taskmaster.
     """
 
@@ -13780,8 +13640,8 @@ class TestStage2HintAttentionDetection:
 
     _READ_INSTANT_MISSING_EVENT = 'reconciliation.task_tree_read_instant_missing'
 
-    def _stage(self, mock_deps) -> TaskKnowledgeSync:
-        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'))
+    def _stage(self, mock_deps, **inputs) -> TaskKnowledgeSync:
+        return build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('test_project', '/tmp/test_project'), **inputs)
 
     def _read_instant_missing_warnings(self, caplog) -> list[logging.LogRecord]:
         return [
@@ -13793,9 +13653,8 @@ class TestStage2HintAttentionDetection:
     @pytest.mark.asyncio
     async def test_live_claimed_task_left_out_of_hint_section_only(self, mock_deps, watermark):
         fetched_at = datetime.now(UTC)
-        stage = self._stage(mock_deps)
-        set_stage_inputs(
-            stage,
+        stage = self._stage(
+            mock_deps,
             filtered_task_tree=self._make_tree([
                 self._make_claimed_task_no_hints(70, 'pending', heartbeat_at=fetched_at - timedelta(minutes=1)),
                 self._make_task_no_hints(71, 'pending'),
@@ -13816,9 +13675,8 @@ class TestStage2HintAttentionDetection:
     async def test_section_omitted_when_every_candidate_is_live_claimed(self, mock_deps, watermark):
         fetched_at = datetime.now(UTC)
         fresh = fetched_at - timedelta(minutes=1)
-        stage = self._stage(mock_deps)
-        set_stage_inputs(
-            stage,
+        stage = self._stage(
+            mock_deps,
             filtered_task_tree=self._make_tree([
                 self._make_claimed_task_no_hints(70, 'pending', heartbeat_at=fresh),
                 self._make_claimed_task_no_hints(71, 'in-progress', heartbeat_at=fresh),
@@ -13835,9 +13693,8 @@ class TestStage2HintAttentionDetection:
         self, mock_deps, watermark
     ):
         read_at = datetime(2026, 1, 1, tzinfo=UTC)
-        stage = self._stage(mock_deps)
-        set_stage_inputs(
-            stage,
+        stage = self._stage(
+            mock_deps,
             filtered_task_tree=self._make_tree([
                 self._make_claimed_task_no_hints(73, 'pending', heartbeat_at=read_at - timedelta(minutes=1)),
                 self._make_task_no_hints(74, 'pending'),
@@ -13860,9 +13717,8 @@ class TestStage2HintAttentionDetection:
     async def test_injected_tree_without_usable_read_instant_warns_and_ages_at_wall_clock(
         self, mock_deps, watermark, caplog, read_instant, reason
     ):
-        stage = self._stage(mock_deps)
-        set_stage_inputs(
-            stage,
+        stage = self._stage(
+            mock_deps,
             filtered_task_tree=self._make_tree([
                 self._make_claimed_task_no_hints(
                     75, 'pending', heartbeat_at=datetime.now(UTC) - timedelta(minutes=1)
@@ -14556,8 +14412,8 @@ class TestAssemblePayloadRequiredSections:
             'concatenated in REGISTRY ORDER, with no separator and no '
             f'post-processing; expected {self.EXPECTED_SECTIONS!r} in:\n{payload!r}'
         )
-        assert received['alpha'][0] is stage.filtered_task_tree
-        assert received['beta'][0] is stage.filtered_task_tree
+        assert received['alpha'][0] is stage.inputs.filtered_task_tree
+        assert received['beta'][0] is stage.inputs.filtered_task_tree
 
     @pytest.mark.asyncio
     async def test_self_fetched_tree_reaches_every_registry_renderer(
@@ -14566,7 +14422,7 @@ class TestAssemblePayloadRequiredSections:
         """With no harness-injected tree, renderers get the tree assemble_payload fetched.
 
         Pins Stage 2's contract over Stage 1's zero-arg aggregator: a renderer
-        reading self.filtered_task_tree would see None on this path.  The tree
+        reading self.inputs.filtered_task_tree would see None on this path.  The tree
         travels with the instant it was read, stamped once the fetch returned.
         """
         fetch_returned_by: list[datetime] = []
@@ -14583,7 +14439,7 @@ class TestAssemblePayloadRequiredSections:
         assembled_by = datetime.now(UTC)
 
         assert self.EXPECTED_SECTIONS in payload
-        assert stage.filtered_task_tree is None
+        assert stage.inputs.filtered_task_tree is None
         tree, tree_read_at = received['alpha']
         assert received['beta'][0] is tree and received['beta'][1] == tree_read_at, (
             'Every Stage-2 registry renderer must receive the SAME resolved '
@@ -15832,7 +15688,7 @@ class TestTaskKnowledgeSyncDeterministicCycleSummaryWrite:
 
         mock_deps['taskmaster'].get_tasks.return_value = {'tasks': []}
         stage = build_stage(TaskKnowledgeSync, mock_deps, scope=_scope('reify', '/home/leo/src/reify'))
-        assert stage.remediation_mode is False
+        assert stage.inputs.remediation_mode is False
 
         await finish_stage(stage, full_report, run_id=run_id)
 
@@ -18300,10 +18156,10 @@ class TestMemoryConsolidatorSuppressionStreak:
     )
     _strong_flag = TestMemoryConsolidatorEntityStandingDecision._strong_flag
 
-    @pytest.fixture
-    def stage(self):
+    @staticmethod
+    def _stage(**keywords):
         config = ReconciliationConfig(enabled=True, explore_codebase_root='/tmp/test')
-        stage = build_stage(
+        return build_stage(
             MemoryConsolidator,
             memory_service=AsyncMock(),
             taskmaster=AsyncMock(),
@@ -18312,8 +18168,12 @@ class TestMemoryConsolidatorSuppressionStreak:
             scope=_scope('p', '/proj'),
             episode_limit=10,
             memory_limit=10,
+            **keywords,
         )
-        return stage
+
+    @pytest.fixture
+    def stage(self):
+        return self._stage()
 
     async def _run_cycle(self, stage, run_id: str, flags: list[dict]) -> StageReport:
         """One full Stage-1 cycle whose LLM pass emitted *flags*."""
@@ -18353,14 +18213,14 @@ class TestMemoryConsolidatorSuppressionStreak:
         ]
 
     @pytest.mark.asyncio
-    async def test_one_flag_per_cycle_never_files(self, stage, tmp_path):
+    async def test_one_flag_per_cycle_never_files(self, tmp_path):
         """The review-round-1 regression, end to end. A decision that works
         suppresses its re-derived complaint about once per cycle; K+1 such
         cycles carry its streak past K and file nothing."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path / 'escalations')
-        set_stage_inputs(stage, escalation_queue=queue)
+        stage = self._stage(escalation_queue=queue)
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
 
@@ -18376,13 +18236,13 @@ class TestMemoryConsolidatorSuppressionStreak:
         assert observed == [(1, 0), (2, 0), (3, 0), (4, 0)]
 
     @pytest.mark.asyncio
-    async def test_sustained_volume_files_on_the_kth_cycle(self, stage, tmp_path):
+    async def test_sustained_volume_files_on_the_kth_cycle(self, tmp_path):
         """Two flags per cycle stay under the per-cycle N, yet total more than
         N across K consecutive cycles, so the streak escape files on the Kth."""
         from escalation.queue import EscalationQueue
 
         queue = EscalationQueue(tmp_path / 'escalations')
-        set_stage_inputs(stage, escalation_queue=queue)
+        stage = self._stage(escalation_queue=queue)
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
 
@@ -18407,7 +18267,7 @@ class TestMemoryConsolidatorSuppressionStreak:
     @pytest.mark.asyncio
     async def test_streak_accrues_without_an_escalation_queue(self, stage, tmp_path):
         """State is real before a queue is wired; only the filing needs one."""
-        assert stage._escalation_queue is None
+        assert stage.escalation_queue is None
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
         filer = AsyncMock(return_value=[])
@@ -18458,13 +18318,13 @@ class TestMemoryConsolidatorSuppressionStreak:
             await self._suppressing_cycle(stage, 'r-rem-1')
             await self._suppressing_cycle(stage, 'r-rem-2')
 
-            set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
+            remediation = rebuild_stage(stage, remediation_findings=[{'description': 'fix me'}])
             with patch(
                 'fused_memory.reconciliation.stages.memory_consolidator.'
                 'update_suppression_streaks',
                 new=updater,
             ):
-                report = await self._suppressing_cycle(stage, 'r-rem-3')
+                report = await self._suppressing_cycle(remediation, 'r-rem-3')
             assert await self._stored_streak(ledger) == 2
         finally:
             await ledger.close()
@@ -18473,12 +18333,12 @@ class TestMemoryConsolidatorSuppressionStreak:
         assert report.stats[self._STAT] == 0
 
     @pytest.mark.asyncio
-    async def test_both_escapes_run_with_one_per_cycle_n(self, stage, tmp_path):
+    async def test_both_escapes_run_with_one_per_cycle_n(self, tmp_path):
         """The streak total leaves out a cycle over the per-cycle N only because
         the per-cycle escape reported it, so the two must be handed one N."""
         from escalation.queue import EscalationQueue
 
-        set_stage_inputs(stage, escalation_queue=EscalationQueue(tmp_path / 'escalations'))
+        stage = self._stage(escalation_queue=EscalationQueue(tmp_path / 'escalations'))
         ledger = await self._ledger_with_active_decision(tmp_path)
         stage.memory.recon_ledger = ledger
         storm = AsyncMock(return_value=[])
@@ -18550,13 +18410,14 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
             'scope': _scope('test_project', '/tmp/test'),
         }
 
-    def _make_stage(self, mock_deps):
+    def _make_stage(self, mock_deps, **keywords):
         stage = build_stage(
             MemoryConsolidator,
             mock_deps,
             scope=_scope('p', '/proj'),
             episode_limit=10,
             memory_limit=10,
+            **keywords,
         )
         # Hook A is not under test here; leave it nothing to read.
         stage.memory.recon_ledger = None
@@ -18686,9 +18547,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
         stage1_flag_suppression for task 3105 was widened (run f16954ae
         2026-08-26, run 720ebf37 2026-09-11) were both remediation runs.
         """
-        stage = self._make_stage(mock_deps)
+        stage = self._make_stage(mock_deps, remediation_findings=[{'description': 'fix me'}])
         self._corroborating_memory(stage)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         specimen = self._stranded_flag(flag_type='stranded_merge_phase_liveness')
         base_report = self._make_base_report([specimen])
@@ -18728,10 +18588,9 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     @pytest.mark.asyncio
     async def test_stats_are_present_and_zero_on_a_quiet_remediation_pass(self, mock_deps):
         """(c) Same promise on the path that returns before the filter chain."""
-        stage = self._make_stage(mock_deps)
+        stage = self._make_stage(mock_deps, remediation_findings=[{'description': 'fix me'}])
         stage.memory.get_memories_by_metadata = AsyncMock(return_value=[])
         stage.memory.get_entity = AsyncMock(return_value={'nodes': [], 'edges': []})
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         base_report = self._make_base_report([{'task_id': '9', 'flag_type': 'task_absent'}])
 
@@ -18821,8 +18680,7 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     @pytest.mark.asyncio
     async def test_guard_failure_on_a_remediation_pass_is_also_swallowed(self, mock_deps):
         """(e) Both paths call the guard, so both must survive its failure."""
-        stage = self._make_stage(mock_deps)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
+        stage = self._make_stage(mock_deps, remediation_findings=[{'description': 'fix me'}])
         specimen = self._stranded_flag()
         base_report = self._make_base_report([specimen])
 
@@ -18847,10 +18705,9 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
             PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE,
         )
 
-        stage = self._make_stage(mock_deps)
-        self._corroborating_memory(stage)
         queue = EscalationQueue(tmp_path / 'escalations')
-        set_stage_inputs(stage, escalation_queue=queue)
+        stage = self._make_stage(mock_deps, escalation_queue=queue)
+        self._corroborating_memory(stage)
 
         n = PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE + 1
         storm_flags = [self._stranded_flag(flag_type=f'task_stranded_v{i}') for i in range(n)]
@@ -18867,12 +18724,10 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     # ── Both disclosures on both pass classes (task 5464) ─────────────────────
 
     @staticmethod
-    def _wire_queue(stage, tmp_path):
+    def _queue(tmp_path):
         from escalation.queue import EscalationQueue
 
-        queue = EscalationQueue(tmp_path / 'escalations')
-        set_stage_inputs(stage, escalation_queue=queue)
-        return queue
+        return EscalationQueue(tmp_path / 'escalations')
 
     @staticmethod
     def _degraded_memory(stage):
@@ -18887,10 +18742,9 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     @pytest.mark.asyncio
     async def test_storm_escalation_filed_on_a_remediation_pass(self, mock_deps, tmp_path):
         """The guard runs on remediation passes, so its storm escape must too."""
-        stage = self._make_stage(mock_deps)
+        queue = self._queue(tmp_path)
+        stage = self._make_stage(mock_deps, escalation_queue=queue, remediation_findings=[{'description': 'fix me'}])
         self._corroborating_memory(stage)
-        queue = self._wire_queue(stage, tmp_path)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
 
         n = PRESERVATION_SUPPRESSION_STORM_THRESHOLD_PER_CYCLE + 1
         storm_flags = [self._stranded_flag(flag_type=f'task_stranded_v{i}') for i in range(n)]
@@ -18909,10 +18763,9 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     @pytest.mark.asyncio
     async def test_unresolved_disclosure_filed_on_a_remediation_pass(self, mock_deps, tmp_path):
         """Persistent blindness is reported on a remediation pass, from the stage's journal."""
-        stage = self._make_stage(mock_deps)
+        queue = self._queue(tmp_path)
+        stage = self._make_stage(mock_deps, escalation_queue=queue, remediation_findings=[{'description': 'fix me'}])
         self._degraded_memory(stage)
-        queue = self._wire_queue(stage, tmp_path)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
         stage.journal.get_recent_runs = AsyncMock(
             return_value=unresolved_passes(
                 '3105', project_id='p', count=UNRESOLVED_CORROBORATION_STREAK_THRESHOLD - 1,
@@ -18931,9 +18784,9 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     @pytest.mark.asyncio
     async def test_single_unresolved_pass_files_nothing(self, mock_deps, tmp_path):
         """One degraded pass is disclosed in the stats, not as a pending L1."""
-        stage = self._make_stage(mock_deps)
+        queue = self._queue(tmp_path)
+        stage = self._make_stage(mock_deps, escalation_queue=queue)
         self._degraded_memory(stage)
-        queue = self._wire_queue(stage, tmp_path)
         stage.journal.get_recent_runs = AsyncMock(return_value=[])
         base_report = self._make_base_report([self._stranded_flag()])
 
@@ -18959,9 +18812,8 @@ class TestMemoryConsolidatorPreservationSpecimenGuard:
     @pytest.mark.asyncio
     async def test_guard_failure_on_a_remediation_pass_files_nothing(self, mock_deps, tmp_path):
         """No result, no disclosure: the escape is gated on the guard having answered."""
-        stage = self._make_stage(mock_deps)
-        queue = self._wire_queue(stage, tmp_path)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix me'}])
+        queue = self._queue(tmp_path)
+        stage = self._make_stage(mock_deps, escalation_queue=queue, remediation_findings=[{'description': 'fix me'}])
         base_report = self._make_base_report([self._stranded_flag()])
 
         with (

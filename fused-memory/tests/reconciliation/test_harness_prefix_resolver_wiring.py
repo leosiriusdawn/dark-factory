@@ -106,6 +106,7 @@ def test_a_stage_sends_its_project_on_the_escalation_connection():
         mock_stage_deps(),
         scope=ProjectScope(ProjectId('reify'), ProjectRoot('/tmp/test')),
         escalation_url='http://127.0.0.1:8103/mcp',
+        escalation_queue=MagicMock(),
     )
 
     entry = stage._build_mcp_config()['mcpServers']['escalation']

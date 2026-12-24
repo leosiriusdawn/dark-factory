@@ -42,6 +42,15 @@ class _FakeReconReportState:
             raise self._raises
         return self._findings
 
+    def start_report(self, run_id: str, stage: str, project_id: str) -> dict:
+        raise AssertionError('Stage 2 findings poll never starts a report')
+
+    def get_assembled_report(self, run_id: str, stage: str) -> dict | None:
+        raise AssertionError('Stage 2 findings poll never reads an assembled report')
+
+    def apply_citation_verification(self, run_id: str, results: list[dict]) -> dict:
+        raise AssertionError('Stage 2 findings poll never verifies citations')
+
 
 class TestQueryReconReportFindings:
     """Tests for _query_recon_report_findings(recon_report_state, run_id)."""

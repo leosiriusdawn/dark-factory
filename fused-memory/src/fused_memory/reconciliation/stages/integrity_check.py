@@ -24,14 +24,13 @@ from fused_memory.reconciliation.flag_dedup import (
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.prompts import PROJECT_ID_GUIDELINE
 from fused_memory.reconciliation.prompts.stage3 import STAGE3_SYSTEM_PROMPT
-from fused_memory.reconciliation.run_context import PayloadResult, RunContext
+from fused_memory.reconciliation.run_context import PayloadResult, RunContext, Stage3Inputs
 from fused_memory.reconciliation.stage_report_format import (
     format_flagged_items,
     format_stage_report,
 )
 from fused_memory.reconciliation.stages.base import BaseStage
 from fused_memory.reconciliation.task_filter import (
-    FilteredTaskTree,
     available_tree,
     detect_task_dump_contamination,
 )
@@ -39,12 +38,8 @@ from fused_memory.reconciliation.task_filter import (
 logger = logging.getLogger(__name__)
 
 
-class IntegrityCheck(BaseStage):
+class IntegrityCheck(BaseStage[Stage3Inputs]):
     """Stage 3: Read-only cross-system consistency verification."""
-
-    # Active task tree — injected by harness before run() (mirrors Stage 1/2 wiring).
-    # Used by record_task_dump_spot_check to spot-check the cached task dump source.
-    filtered_task_tree: FilteredTaskTree | None = None
 
     def get_system_prompt(self) -> str:
         return STAGE3_SYSTEM_PROMPT
@@ -130,9 +125,9 @@ class IntegrityCheck(BaseStage):
         self.record_task_dump_spot_check(report)
 
     def record_task_dump_spot_check(self, report: StageReport) -> None:
-        """Spot-check the harness-injected filtered_task_tree for contamination signals.
+        """Spot-check this run's Stage3Inputs.filtered_task_tree for contamination signals.
 
-        If self.filtered_task_tree is set and was really fetched, builds a synthetic raw-dump dict from the
+        If the inputs carry a tree that was really fetched, builds a synthetic raw-dump dict from the
         tree's task lists, runs detect_task_dump_contamination against it, and — when
         contamination is detected — records report.stats['task_dump_spot_check'] and
         emits a WARNING for operator triage.
@@ -141,7 +136,7 @@ class IntegrityCheck(BaseStage):
         Only records the stat key when contaminated=True (clean cycles leave stats
         untouched, matching the Stage 1 census-inconsistency pattern).
         """
-        tree = available_tree(self.filtered_task_tree)
+        tree = available_tree(self.inputs.filtered_task_tree)
         if tree is None:
             return
 
