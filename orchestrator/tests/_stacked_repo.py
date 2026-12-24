@@ -192,6 +192,26 @@ def fail_git_calls_starting(monkeypatch: pytest.MonkeyPatch, where: Path, prefix
     return where / 'bin' / 'matched'
 
 
+class FailingGitRunner:
+    """The real git runner, in process: every call is appended to
+    :attr:`calls`, and while :attr:`failing` is non-empty a call whose
+    arguments start with it answers rc 128 without running."""
+
+    def __init__(self, *failing: str) -> None:
+        self.failing: tuple[str, ...] = failing
+        self.calls: list[list[str]] = []
+
+    async def __call__(self, cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        self.calls.append(list(cmd))
+        if self.failing and tuple(cmd[1:1 + len(self.failing)]) == self.failing:
+            return 128, '', 'fatal: injected failure'
+        return await _run(cmd, cwd=cwd)
+
+    def count(self, subcommand: str) -> int:
+        """How many calls ran git *subcommand*."""
+        return sum(1 for cmd in self.calls if cmd[1] == subcommand)
+
+
 @dataclass(frozen=True)
 class RestackScene:
     git_ops: GitOps

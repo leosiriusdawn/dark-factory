@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 from _stacked_repo import (
     F_FILE,
+    FailingGitRunner,
     ReplayScene,
     build_clean_replay,
     build_conflicting_replay,
@@ -44,30 +45,22 @@ RETRY = 3_600.0
 POLL = 300.0
 
 
-class _Runner:
-    """The real runner, recording every git call.  A call whose arguments
-    start with ``failing`` answers rc 128 while it is set; the first call of
-    the ``pause_at`` subcommand waits for ``release`` once ``entered`` is set."""
+class _Runner(FailingGitRunner):
+    """The shared failing runner; besides, the first call of the ``pause_at``
+    subcommand sets ``entered`` and waits for ``release`` before it runs."""
 
     def __init__(self) -> None:
-        self.calls: list[list[str]] = []
-        self.failing: tuple[str, ...] | None = None
+        super().__init__()
         self.pause_at: str | None = None
         self.entered = asyncio.Event()
         self.release = asyncio.Event()
 
     async def __call__(self, cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-        self.calls.append(list(cmd))
-        if self.failing and tuple(cmd[1:1 + len(self.failing)]) == self.failing:
-            return 128, '', 'fatal: injected failure'
         if self.pause_at is not None and cmd[1] == self.pause_at:
             self.pause_at = None
             self.entered.set()
             await self.release.wait()
-        return await _run(cmd, cwd=cwd)
-
-    def count(self, subcommand: str) -> int:
-        return sum(1 for cmd in self.calls if cmd[1] == subcommand)
+        return await super().__call__(cmd, cwd)
 
 
 @dataclass
@@ -330,7 +323,7 @@ class TestTheBoundedSchedule:
 
         assert rig.suppressing() is not None
         assert rig.runner.count('ls-tree') == 1
-        rig.runner.failing = None
+        rig.runner.failing = ()
         await rig.refresh(now=1000.0 + POLL)
         assert rig.suppressing() is None
 
@@ -345,7 +338,7 @@ class TestTheBoundedSchedule:
 
         assert rig.suppressing() is not None
         assert rig.recorder.of(EventType.early_start_main_conflict_lifted) == []
-        rig.runner.failing = None
+        rig.runner.failing = ()
         await rig.refresh(now=1000.0 + POLL)
         assert rig.suppressing() is None
 
@@ -397,7 +390,7 @@ class TestRestart:
         load = restarted.conflicts.ledger_load
         assert load.state is LedgerLoadState.FAILED
         assert 'for-each-ref' in load.detail
-        restarted.runner.failing = None
+        restarted.runner.failing = ()
         await restarted.refresh(now=1.0)
         assert restarted.suppressing() is not None
         assert restarted.conflicts.ledger_load == LedgerLoad(LedgerLoadState.LOADED)

@@ -3,8 +3,10 @@ own commits conflict when replayed onto main alone, the cheap check of the
 inputs that answer depends on, and the durable ref ledger that keeps it.
 
 Every test runs against a REAL temp git repository built by the replay scenes
-of ``orchestrator/tests/_stacked_repo.py``; the git runner is
-orchestrator.git_ops._run, injected exactly as production injects it.
+of ``orchestrator/tests/_stacked_repo.py``.  The git runner is
+orchestrator.git_ops._run, a real runner over the same shared.git_async spawn
+that production's default, ``orchestrator/src/orchestrator/git_runner.py::spawn_git``,
+uses.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from _stacked_repo import (
     D_FILE,
     F_FILE,
     G_FILE,
+    FailingGitRunner,
     ReplayScene,
     add_worktree,
     build_borrowed_conflict_replay,
@@ -109,15 +112,6 @@ def _runner_moving_branch_after_replay_listing(branch: str, to: str) -> GitRunne
             rc, _, err = await _run(['git', 'update-ref', f'refs/heads/{branch}', to], cwd=cwd)
             assert rc == 0, err
         return answer
-
-    return run
-
-
-def _runner_failing(*prefix: str) -> GitRunner:
-    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-        if tuple(cmd[1:1 + len(prefix)]) == prefix:
-            return 128, '', 'fatal: injected failure'
-        return await _run(cmd, cwd=cwd)
 
     return run
 
@@ -296,7 +290,7 @@ class TestInputsMoved:
         scene = await _scene(tmp_path, build_conflicting_replay)
         verdict = await _verdict(scene)
 
-        check = await self._check(scene, verdict, run=_runner_failing('ls-tree'))
+        check = await self._check(scene, verdict, run=FailingGitRunner('ls-tree'))
 
         assert check is InputsCheck.UNKNOWN
 
@@ -371,7 +365,7 @@ class TestMainReplayConflictLedger:
         await _ledger(scene).record(verdict)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.main_replay_conflict'):
-            forgotten = await _ledger(scene, _runner_failing('update-ref')).forget(verdict)
+            forgotten = await _ledger(scene, FailingGitRunner('update-ref')).forget(verdict)
 
         assert forgotten is False
         assert scene.branch in caplog.text
@@ -425,7 +419,7 @@ class TestMainReplayConflictLedger:
         verdict = await _verdict(scene)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.main_replay_conflict'):
-            written = await _ledger(scene, _runner_failing('update-ref')).record(verdict)
+            written = await _ledger(scene, FailingGitRunner('update-ref')).record(verdict)
 
         assert written is False
         assert scene.branch in caplog.text

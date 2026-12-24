@@ -32,6 +32,7 @@ from _stacked_repo import (
     G_FILE,
     P_FILE,
     RESTACK_SCENE,
+    FailingGitRunner,
     ReplayScene,
     RestackScene,
     build_borrowed_conflict_replay,
@@ -283,20 +284,6 @@ class TestStackBaseLedger:
 # ---------------------------------------------------------------------------
 
 
-def _runner_failing(*prefix: str, seen: list[list[str]] | None = None) -> GitRunner:
-    """The real runner, except that a git call whose arguments start with
-    *prefix* answers rc 128; every call is appended to *seen* when given."""
-
-    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-        if seen is not None:
-            seen.append(list(cmd))
-        if prefix and tuple(cmd[1:1 + len(prefix)]) == prefix:
-            return 128, '', 'fatal: injected failure'
-        return await _run(cmd, cwd=cwd)
-
-    return run
-
-
 def _runner_pausing_after(*prefix: str, then: Callable[[], Awaitable[None]]) -> GitRunner:
     """The real runner, except that once a git call whose arguments start with
     *prefix* has run, it awaits *then* before answering."""
@@ -347,7 +334,7 @@ class TestStackBaseRead:
         self, stacked: Stacked,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record('task/M', stacked.p_tip)
-        ledger = StackBaseLedger(stacked.repo, _runner_failing('for-each-ref'))
+        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
 
         read = await ledger.read('task/M')
 
@@ -386,19 +373,19 @@ class TestStackBaseRead:
         self, stacked: Stacked,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record('task/M', stacked.p_tip)
-        seen: list[list[str]] = []
-        ledger = StackBaseLedger(stacked.repo, _runner_failing(seen=seen))
+        recording = FailingGitRunner()
+        ledger = StackBaseLedger(stacked.repo, recording)
 
         read = await ledger.ensure_record('task/M', stacked.p_tip)
 
         assert read.state is StackRecordState.RECORDED
         assert read.base == stacked.p_tip
-        assert not [cmd for cmd in seen if 'update-ref' in cmd]
+        assert not [cmd for cmd in recording.calls if 'update-ref' in cmd]
 
     async def test_ensure_record_whose_write_fails_reads_back_without_the_base(
         self, stacked: Stacked,
     ) -> None:
-        ledger = StackBaseLedger(stacked.repo, _runner_failing('update-ref'))
+        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref'))
 
         read = await ledger.ensure_record('task/M', stacked.p_tip)
 
@@ -518,7 +505,7 @@ class TestBaseEdges:
         self, stacked: Stacked,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record_edges(stacked.m_tip, _edges(stacked))
-        ledger = StackBaseLedger(stacked.repo, _runner_failing('for-each-ref'))
+        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
 
         read = await ledger.edges_of(stacked.m_tip)
 
@@ -587,21 +574,21 @@ class TestBaseEdges:
         first = _edges(stacked)
         second = frozenset({BaseEdge('9', stacked.m_tip, EdgeKind.LOCK)})
         await StackBaseLedger(stacked.repo, _run).record_edges(stacked.m_tip, first)
-        seen: list[list[str]] = []
-        ledger = StackBaseLedger(stacked.repo, _runner_failing(seen=seen))
+        recording = FailingGitRunner()
+        ledger = StackBaseLedger(stacked.repo, recording)
 
         read = await ledger.record_edges(stacked.m_tip, second)
 
         edges_prefix = f'{ledger.edges_ref_prefix(stacked.m_tip)}edges/'
         assert not [
-            cmd for cmd in seen
+            cmd for cmd in recording.calls
             if cmd[1:2] == ['update-ref'] and any(arg.startswith(edges_prefix) for arg in cmd)
         ]
         assert read.names(first)
         assert not read.names(second)
 
     async def test_a_failing_write_reads_back_without_the_edges(self, stacked: Stacked) -> None:
-        ledger = StackBaseLedger(stacked.repo, _runner_failing('update-ref'))
+        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref'))
 
         read = await ledger.record_edges(stacked.m_tip, _edges(stacked))
 
@@ -611,7 +598,7 @@ class TestBaseEdges:
     async def test_a_partial_write_reads_back_short_of_the_edges(self, stacked: Stacked) -> None:
         prefix = StackBaseLedger(stacked.repo, _run).edges_ref_prefix(stacked.m_tip)
         ledger = StackBaseLedger(
-            stacked.repo, _runner_failing('update-ref', f'{prefix}edges/lock/P'),
+            stacked.repo, FailingGitRunner('update-ref', f'{prefix}edges/lock/P'),
         )
 
         read = await ledger.record_edges(stacked.m_tip, _edges(stacked))
@@ -736,7 +723,7 @@ class TestBaseEdgesPrune:
     ) -> None:
         ledger = StackBaseLedger(stacked.repo, _run)
         await ledger.record_edges(stacked.m_tip, _edges(stacked))
-        failing = StackBaseLedger(stacked.repo, _runner_failing('update-ref', '-d'))
+        failing = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref', '-d'))
 
         with caplog.at_level(logging.INFO, logger='orchestrator.branch_stack'):
             await failing.prune_orphans(now=await _grace_ends(stacked, stacked.m_tip))
@@ -799,7 +786,7 @@ class TestBaseEdgesPrune:
     async def test_a_failing_listing_prunes_nothing(self, stacked: Stacked) -> None:
         ledger = StackBaseLedger(stacked.repo, _run)
         await ledger.record_edges(stacked.m_tip, _edges(stacked))
-        failing = StackBaseLedger(stacked.repo, _runner_failing('for-each-ref'))
+        failing = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
 
         assert await failing.prune_orphans(now=await _grace_ends(stacked, stacked.m_tip)) == ()
 
@@ -1454,16 +1441,16 @@ class TestReplayInObjectStore:
             _run, scene.root, tip=scene.tip, main=scene.main,
             record=await scene.ledger.read(scene.branch),
         )
-        seen: list[list[str]] = []
+        recording = FailingGitRunner()
 
         replay = await replay_in_object_store(
-            _runner_failing(seen=seen), scene.root, onto=scene.main, upstream=upstream,
+            recording, scene.root, onto=scene.main, upstream=upstream,
             tip=scene.tip, max_commits=100,
         )
 
         assert upstream == scene.upstream
         assert replay == _CLEAN_REPLAY
-        assert [cmd[-1] for cmd in seen if cmd[1:2] == ['merge-tree']] == [scene.tip]
+        assert [cmd[-1] for cmd in recording.calls if cmd[1:2] == ['merge-tree']] == [scene.tip]
 
     async def test_an_own_commit_main_already_picked_is_skipped(self, tmp_path: Path) -> None:
         scene = await _replay_scene(tmp_path, build_picked_replay)

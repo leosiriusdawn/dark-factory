@@ -1302,11 +1302,12 @@ class TestAConflictWithMainAlone:
         scene, rig = await _conflicting_rig(
             schedulers, tmp_path, monkeypatch, switch=False, time_source=clock,
         )
+        rig.sealed('S', 's.py')
         await rig.scheduler.note_replay_conflict('N')
         await commit_files(scene.root, {F_FILE: 'a\n'}, 'main reverts f.py')
         clock.now += rig.scheduler.config.early_start.settle_poll_secs
 
-        await dispatch(rig, pending('N', 'f.py'))
+        await dispatch(rig, pending('N', 'f.py'), running('S', 's.py'))
 
         assert _lifted_rows(rig) == []
         assert rig.scheduler.queued_work_main_conflict('N') is not None
