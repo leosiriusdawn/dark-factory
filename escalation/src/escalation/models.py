@@ -1020,7 +1020,6 @@ class Sentinel(StrEnum):
     NO_LANDINGS_BREAKER = '__no_landings_breaker__'
     PARK_STOP = '__park_stop__'
     PARK_STOP_STREAK = '__park_stop_streak__'
-    PIN_JOURNAL_SYNC = '__pin_journal_sync__'
     POOL_STORAGE_ABSENT = '__pool_storage_absent__'
     PROGRESS_AGE_UNREADABLE = '__progress_age_unreadable__'
     PTODO_LIVENESS_SWEEP = '__ptodo_liveness_sweep__'

@@ -250,12 +250,6 @@ class TestFailureAlert:
         assert len(rig.transitions()) == 1
 
 
-def test_the_sentinel_is_registered() -> None:
-    from escalation.models import Sentinel
-
-    assert Sentinel(PIN_JOURNAL_SENTINEL) is Sentinel.PIN_JOURNAL_SYNC
-
-
 # ---------------------------------------------------------------------------
 # Part 2: the Scheduler projects the journal; its tick diff emits no pin event
 # ---------------------------------------------------------------------------
