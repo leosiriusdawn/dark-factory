@@ -121,8 +121,8 @@ directly, bypassing `TaskInterceptor`.
 
 *Post-soak measurement (task 7118, 2026-12-24).* Machine-written `details` notes
 caused none (0 of 57) of the `amended` `plan_text_drift` events from 2026-10-23 to
-2026-12-22. Every one was text an author meant to write. So no machine-note channel
-or fingerprint exclusion was built. Figures, method and the re-open trigger are in
+2026-12-22. None was a machine-written note; the small residual is described in the
+report. So no machine-note channel or fingerprint exclusion was built. Figures, method and the re-open trigger are in
 `plans/machine-note-drift-measurement-2026-12-24/REPORT.md`.
 
 ### 2.5 The curator combine race (measured; this PRD's cheapest win)

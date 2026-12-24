@@ -23,21 +23,23 @@ transition, and the last one was on 2026-11-23.
 
 ## 3. What caused the 57
 
-Every one is text an author meant to write: Leo's rulings and amendments,
-fix or scope guidance from an L2 watcher (`MERGE-VERIFY FIX REQUIRED`,
-`REWORK BEFORE MERGE`, `SCOPE NOTE`), specimens and findings, coordination
+Apart from the two groups below, every one is text an author meant to
+write: Leo's rulings and amendments, fix or scope guidance from an L2
+watcher (`MERGE-VERIFY FIX REQUIRED`, `REWORK BEFORE MERGE`, `SCOPE NOTE`), specimens and findings, coordination
 notes between tasks, rewritten descriptions, and `PREMISE CORRECTION`
 write-backs from a planning architect. That text should trigger revalidation,
 and the gate correctly did.
 
-Two groups are left over:
+Two groups do not fit that description:
 
 - **Tasks 4589, 6657, 5777 and 9874 ($4.32).** For each of these, the only
   text write in the window was the orchestrator's own `PREMISE CORRECTION`
   write-back (`workflow.py::TaskWorkflow._write_back_premise_corrections`).
   It landed seconds after the architect pass. This is left over from task
-  4560's write-back and re-stamp code, not a machine note. Task 15232 tracks
-  it.
+  4560's write-back and re-stamp code, not a machine note. The re-stamp in
+  `workflow.py::TaskWorkflow._stamp_architect_plan` is meant to absorb that
+  write-back, so these four are false triggers and the gate did not act
+  correctly on them. Task 15232 tracks the defect.
 - **Task 5726.** The journal holds no text write for it since its first
   plan, so this drift has no known cause.
 
@@ -74,17 +76,32 @@ Two groups are left over:
   plan-phase architect invocation.
 - **Limit.** `write_ops.params` cuts each text value to 201 characters, so
   shapes are matched on prefixes only.
+- **Blind spot.** `write_ops` does not see TaskCurator combine rewrites.
+  `fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`
+  rewrites description and details through the backend `update_task` and
+  records the rewrite only in `data/combine_audit.jsonl`. Checked on
+  2026-12-24 by matching each audit row's `project_id` and `target_id` to the
+  57 drifts: the only applied combines on drifted dark_factory tasks are
+  5139 (2026-09-11) and 8031 (2026-11-08T08:53Z). Both came before the
+  task's first plan, so neither falls inside a drift window, and no combine
+  targets 5726. Matching on `target_id` alone also finds `reify` rows for
+  7379 and 7799, which are different tasks. A re-run must repeat this check
+  and filter on `project_id`.
 - **Where and when.** The planning architect took these measurements on
   2026-12-24 at about 02:30Z, against the live stores on the factory host.
   The implementer re-ran the census, the cost totals (amended, unstamped and
   the four write-back drifts) and the attribution query in the same context
   later that day. All of them came out the same, and no drift was newer than
-  2026-12-22. The duration mean and the section 4 scans come from the
-  planning-time run only.
+  2026-12-22. An amendment pass re-ran the cost query in section 6, which
+  reproduced every cost and duration figure, and the attribution query with
+  the `success` filter, which returned the same 57 rows. The section 4 scans
+  come from the planning-time run only.
 
 ## 6. Re-runnable queries
 
-Here `<main>` is the main checkout. The drift census:
+Here `<main>` is the main checkout. Run each query with
+`sqlite3 -readonly 'file:<main>/data/orchestrator/runs.db?mode=ro' < query.sql`.
+Each takes under a minute. The drift census:
 
 ```sql
 SELECT json_extract(data, '$.drift'), count(*), count(DISTINCT task_id),
@@ -92,10 +109,40 @@ SELECT json_extract(data, '$.drift'), count(*), count(DISTINCT task_id),
   FROM events WHERE event_type = 'plan_text_drift' GROUP BY 1;
 ```
 
-Attribution, one row per amended drift with the text writes in its window.
-Run it with
-`sqlite3 -readonly 'file:<main>/data/orchestrator/runs.db?mode=ro' < query.sql`.
-It took about 25 s on 2026-12-24.
+Cost of the architect pass after each drift, grouped by drift kind. The
+pass is the first plan-phase architect `invocation_end` after the drift. To
+get the four write-back drifts' $4.32, add
+`AND e.task_id IN ('4589', '6657', '5777', '9874')` after the line
+`WHERE e.event_type = 'plan_text_drift'`.
+
+```sql
+WITH pass AS (
+  SELECT json_extract(e.data, '$.drift') AS drift,
+         (SELECT a.id
+            FROM events a
+           WHERE a.task_id = e.task_id
+             AND a.timestamp > e.timestamp
+             AND a.event_type = 'invocation_end'
+             AND a.phase = 'plan'
+             AND a.role = 'architect'
+           ORDER BY a.timestamp
+           LIMIT 1) AS pass_id
+    FROM events e
+   WHERE e.event_type = 'plan_text_drift'
+)
+SELECT p.drift,
+       count(a.id) AS passes,
+       round(sum(a.cost_usd), 2) AS total_usd,
+       round(avg(a.cost_usd), 2) AS mean_usd,
+       round(avg(a.duration_ms) / 60000.0, 1) AS mean_min
+  FROM pass p
+  LEFT JOIN events a ON a.id = p.pass_id
+ GROUP BY p.drift;
+```
+
+Attribution: one row per amended drift, with the text writes in its window.
+A write counts only if it succeeded (`w.success = 1`), because a refused
+`update_task` changes no text.
 
 ```sql
 ATTACH 'file:<main>/data/reconciliation/write_journal.db?mode=ro' AS wj;
@@ -117,9 +164,9 @@ SELECT d.task_id,
        substr(d.ts, 1, 16) AS drifted_at,
        count(w.id) AS text_writes,
        group_concat(
-         substr(replace(trim(coalesce(json_extract(w.params, '$.description'),
-                                      json_extract(w.params, '$.details'))),
-                        char(10), ' '), 1, 40),
+         substr(trim(replace(coalesce(json_extract(w.params, '$.description'),
+                                      json_extract(w.params, '$.details')),
+                             char(10), ' ')), 1, 40),
          ' | ') AS write_prefixes
   FROM drift d
   LEFT JOIN wj.write_ops w
@@ -128,6 +175,7 @@ SELECT d.task_id,
    AND json_extract(w.params, '$.task_id') = d.task_id
    AND w.created_at > coalesce(d.planned_at, '')
    AND w.created_at < d.ts
+   AND w.success = 1
    AND (json_extract(w.params, '$.details') IS NOT NULL
         OR json_extract(w.params, '$.description') IS NOT NULL)
  GROUP BY d.task_id, d.ts
