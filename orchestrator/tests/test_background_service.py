@@ -42,6 +42,7 @@ import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from shared.testing_virtual_clock import virtual_clock_test
 
 pytestmark = pytest.mark.medium
 
@@ -290,6 +291,138 @@ class TestBackgroundServiceLoop:
         # path routes through BackoffPolicy rather than the plain interval.
         assert recording_sleep.delays.count(42.0) == 5
         assert recording_sleep.delays.count(0) >= 1
+
+
+class _RecordingPort:
+    """A FailureStreakPort that records every report, in call order.
+
+    ``raises=True`` makes both callbacks raise after recording, to prove the
+    loop survives a broken port.
+    """
+
+    def __init__(self, raises: bool = False) -> None:
+        self.records: list[tuple] = []
+        self._raises = raises
+
+    def on_streak(self, name: str, consecutive: int, exc: Exception) -> None:
+        self.records.append(('streak', name, consecutive, exc))
+        if self._raises:
+            raise RuntimeError('port on_streak broke')
+
+    def on_recovered(self, name: str) -> None:
+        self.records.append(('recovered', name))
+        if self._raises:
+            raise RuntimeError('port on_recovered broke')
+
+
+class _ScriptedRun:
+    """What a scripted service did: how many passes ran, the exception each
+    failing pass raised, and (when asked) the streak count each pass read on
+    entry."""
+
+    def __init__(self) -> None:
+        self.passes = 0
+        self.raised: dict[int, Exception] = {}
+        self.entry_streaks: list[int] = []
+
+
+async def _run_scripted(
+    outcomes: list[str], port: _RecordingPort, *, read_streak: bool = False
+) -> _ScriptedRun:
+    """Run a max_failure_logs=3 service whose passes walk *outcomes*, then stop it.
+
+    'fail' raises RuntimeError(f'boom-{i}'); 'ok' returns. Once the outcomes
+    are spent the pass signals and parks, so the test stops the service at a
+    known point.
+    """
+    run = _ScriptedRun()
+    exhausted = asyncio.Event()
+
+    async def scripted_pass() -> None:
+        index = run.passes
+        run.passes += 1
+        if read_streak:
+            run.entry_streaks.append(svc.consecutive_failures)
+        if index >= len(outcomes):
+            exhausted.set()
+            await asyncio.Event().wait()
+        if outcomes[index] == 'fail':
+            exc = RuntimeError(f'boom-{index}')
+            run.raised[index] = exc
+            raise exc
+
+    svc = _make_service(scripted_pass, failure_streak=port, max_failure_logs=3)
+    svc.start()
+    await exhausted.wait()
+    await svc.stop()
+    return run
+
+
+class TestFailureStreakPort:
+    """Task 15100: a persistently failing pass reports its streak instead of
+    going silent after the last logged failure, and reports its recovery."""
+
+    @pytest.mark.defect('explore:20261223T045736:1')
+    @virtual_clock_test
+    async def test_a_streak_is_reported_once_at_the_last_logged_failure(self) -> None:
+        port = _RecordingPort()
+
+        run = await _run_scripted(['fail'] * 5, port)
+
+        assert port.records == [('streak', 'test-service', 3, run.raised[2])]
+        assert port.records[0][3] is run.raised[2]
+
+    @virtual_clock_test
+    async def test_failures_below_the_threshold_report_no_streak(self) -> None:
+        port = _RecordingPort()
+
+        await _run_scripted(['fail', 'fail', 'ok'], port)
+
+        assert [record for record in port.records if record[0] == 'streak'] == []
+
+    @virtual_clock_test
+    async def test_each_streak_reports_once_and_recovers_once(self) -> None:
+        port = _RecordingPort()
+
+        await _run_scripted(['fail'] * 3 + ['ok', 'ok'] + ['fail'] * 3 + ['ok'], port)
+
+        assert [record[:3] for record in port.records] == [
+            ('streak', 'test-service', 3),
+            ('recovered', 'test-service'),
+            ('streak', 'test-service', 3),
+            ('recovered', 'test-service'),
+        ]
+
+    @virtual_clock_test
+    async def test_the_first_healthy_pass_after_start_owes_one_recovery(self) -> None:
+        port = _RecordingPort()
+
+        await _run_scripted(['ok', 'ok'], port)
+
+        assert port.records == [('recovered', 'test-service')]
+
+    @virtual_clock_test
+    async def test_consecutive_failures_reads_the_live_streak(self) -> None:
+        run = await _run_scripted(['fail', 'fail', 'ok', 'ok'], _RecordingPort(), read_streak=True)
+
+        assert run.entry_streaks[:4] == [0, 1, 2, 0]
+
+    @virtual_clock_test
+    async def test_a_raising_port_neither_stops_the_loop_nor_counts_as_a_failure(self) -> None:
+        port = _RecordingPort(raises=True)
+
+        run = await _run_scripted(['fail'] * 3 + ['ok', 'fail'], port, read_streak=True)
+
+        assert run.passes == 6
+        assert run.entry_streaks[4] == 0
+        assert [record[0] for record in port.records] == ['streak', 'recovered']
+
+    def test_max_failure_logs_below_one_is_refused_at_construction(self) -> None:
+        with pytest.raises(ValueError) as refused:
+            _make_service(AsyncMock(), max_failure_logs=0)
+
+        assert 'max_failure_logs' in str(refused.value)
+        assert '0' in str(refused.value)
 
 
 class TestBackgroundServiceStop:
