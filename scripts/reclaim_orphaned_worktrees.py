@@ -88,13 +88,18 @@ import re
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 import _checkout as _checkout
 from git_env import scrubbed_git_env
-from shared.project_layout import default_project_root
+from shared.project_layout import (
+    KNOWN_PROJECT_ROOTS_ENV,
+    default_project_root,
+    known_project_roots,
+)
 
 logger = logging.getLogger('reclaim_orphaned_worktrees')
 
@@ -102,8 +107,9 @@ logger = logging.getLogger('reclaim_orphaned_worktrees')
 _LOG_PREFIX = 'reclaim_orphaned_worktrees:'
 
 # The quarantine base is a direct sibling of the worktree dir (mirrors
-# GitOps.quarantine_base: ``<worktree_dir>-orphaned``). Derived per-repo in
-# main() as ``<repo>/.worktrees-orphaned`` unless --parking-root overrides it.
+# GitOps.quarantine_base: ``<worktree_dir>-orphaned``). Derived per root in
+# sweep_targets() as ``<root>/.worktrees-orphaned`` unless --parking-root
+# overrides it.
 PARKING_ROOT_NAME = '.worktrees-orphaned'
 
 # Default age floor. 48h sits in the task's suggested 48-72h band and clears the
@@ -221,6 +227,45 @@ def select_reclaimable(
         else:
             keep.append(record)
     return ReclaimDecision(keep=keep, reclaim=reclaim)
+
+
+@dataclass(frozen=True)
+class SweepTarget:
+    """One root a sweep covers: the repository and the parking dir swept in it."""
+
+    repo: Path
+    parking_root: Path
+
+
+def sweep_targets(
+    repo: Path | None,
+    parking_root: Path | None,
+    environ: Mapping[str, str],
+) -> tuple[SweepTarget, ...]:
+    """The roots one run sweeps, in order.
+
+    *repo* narrows the run to that one root, with *parking_root* honoured.
+    Otherwise every root in ``DASHBOARD_KNOWN_PROJECT_ROOTS`` is swept in its
+    declared order, de-duplicated; when none is set, only the main checkout is
+    swept, after one WARNING. *parking_root* without *repo* raises
+    ``ValueError``: several roots share no single parking dir.
+    """
+    if repo is not None:
+        return (SweepTarget(repo, parking_root or repo / PARKING_ROOT_NAME),)
+    if parking_root is not None:
+        raise ValueError(
+            '--parking-root narrows the sweep to one root; pass --repo with it'
+        )
+    roots = known_project_roots(environ)
+    if not roots:
+        roots = (default_project_root(),)
+        logger.warning(
+            '%s %s is unset or empty; sweeping only the main checkout %s',
+            _LOG_PREFIX,
+            KNOWN_PROJECT_ROOTS_ENV,
+            roots[0],
+        )
+    return tuple(SweepTarget(root, root / PARKING_ROOT_NAME) for root in dict.fromkeys(roots))
 
 
 def _run_git(args: list[str], cwd: Path) -> tuple[int, str, str]:
