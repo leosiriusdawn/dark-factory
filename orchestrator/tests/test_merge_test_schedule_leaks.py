@@ -7,7 +7,12 @@ from datetime import UTC, datetime
 
 import pytest
 
-from orchestrator.merge_test_schedule.leaks import LeakClass, LeakRow, LeakTransition, leak_event_data
+from orchestrator.merge_test_schedule.leaks import (
+    LeakClass,
+    LeakRow,
+    LeakTransition,
+    leak_event_data,
+)
 
 NOW = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
 F = 'A/tests/test_a.py'
