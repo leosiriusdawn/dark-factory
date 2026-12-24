@@ -51,7 +51,6 @@ def fleet_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture
 def harness(mock_orch_config) -> Harness:
-    mock_orch_config.orchestrator_restart_lease_max_age_secs = 14_400.0
     with patch('orchestrator.harness.McpLifecycle'), \
          patch('orchestrator.harness.Scheduler'), \
          patch('orchestrator.harness.BriefingAssembler'):
@@ -122,3 +121,28 @@ async def test_the_heartbeat_halts_the_lane_and_the_stop_reports_what_it_kills(
     assert event['requested_ts'] == requested_ts
     assert [v['task_id'] for v in event['merge_verifies_killed']] == ['held']
     assert [v['task_id'] for v in event['merge_verifies_awaited']] == ['held']
+
+
+@pytest.mark.parametrize(('max_age', 'honoured'), [('60', False), ('600', True)])
+async def test_the_drain_request_age_bound_is_the_orchestrator_fleet_lease_max_age(
+    harness: Harness, fleet_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    max_age: str, honoured: bool,
+) -> None:
+    """A 120 s old request is past a 60 s ORCH_FLEET_LEASE_MAX_AGE_SECS and is
+    not honoured, but within 600 s it is: DrainIdentity reads
+    lease_max_age_secs(Tier.ORCHESTRATOR_FLEET)."""
+    monkeypatch.setenv('ORCH_FLEET_LEASE_MAX_AGE_SECS', max_age)
+    repo = seed_repo(tmp_path / 'repo', RepoSeed(files=(('README.md', '# Test\n'),), message='init'))
+    queue: asyncio.Queue[Any] = asyncio.Queue()
+    lane = make_lane(GitOps(_GIT, repo), queue, verifier=FakeVerifier(scripts={}))
+    harness._merge_worker = lane
+    harness._merge_worker_task = asyncio.create_task(lane.run())
+    try:
+        (fleet_dir / f'{UNIT}.drain.json').write_text(json.dumps({
+            'unit': UNIT, 'invocation_id': INVOCATION,
+            'sweep_pid': os.getpid(), 'requested_ts': int(time.time()) - 120,
+        }))
+        await harness._write_merge_heartbeat()
+        assert lane.is_admission_halted is honoured
+    finally:
+        await harness._stop_merge_worker()
