@@ -39,6 +39,7 @@ from shared.async_sqlite_base import (
 from fused_memory.services.triage_evidence import (
     BARE_COUNT_GAPS,
     JOURNAL_AUDIT_GAPS,
+    SEPARATIONS,
     TRIAL_PHASES,
     UNENROLLED_GAPS,
     ArmRequest,
@@ -78,7 +79,7 @@ from fused_memory.services.triage_evidence import (
     require_cause,
     require_gap_in,
 )
-from fused_memory.services.triage_observation import ObservedAction, ShadowVerdict, TrialMeasures
+from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
 from fused_memory.utils.private_file import (
     PrivateFileFault,
     PrivateFileRefused,
@@ -651,7 +652,7 @@ async def _evaluable(unit: aiosqlite.Connection, trial: TrialRecord, receipt: Re
     )
     if row is None:
         return False
-    separates = ShadowVerdict.from_json(row[0]).action is not ObservedAction.KEEP
+    separates = ShadowVerdict.from_json(row[0]).action in SEPARATIONS
     return links_pair or (separates and receipt.linked_parent_id is None)
 
 

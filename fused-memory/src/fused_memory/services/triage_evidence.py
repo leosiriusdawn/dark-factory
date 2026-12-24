@@ -14,7 +14,10 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 
-from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
+from fused_memory.services.triage_observation import ObservedAction, ShadowVerdict, TrialMeasures
+
+#: The verdicts that file a note apart from its pair's parent.
+SEPARATIONS: frozenset[ObservedAction] = frozenset({ObservedAction.STANDALONE, ObservedAction.STANDALONE_WITH_PREVIEW})
 
 
 class Phase(StrEnum):

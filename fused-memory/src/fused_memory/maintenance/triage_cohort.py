@@ -45,7 +45,13 @@ from fused_memory.maintenance.triage_audit import (
 )
 from fused_memory.maintenance.triage_readers import Clutter, Question, ReaderId
 from fused_memory.maintenance.triage_sweep_evidence import SweepRating
-from fused_memory.services.triage_evidence import EvaluatedTrial, Phase, TrialRecord, WorkState
+from fused_memory.services.triage_evidence import (
+    SEPARATIONS,
+    EvaluatedTrial,
+    Phase,
+    TrialRecord,
+    WorkState,
+)
 from fused_memory.services.triage_observation import (
     ObservedAction,
     ShadowVerdict,
@@ -58,7 +64,6 @@ __all__ = [
     'MISSING_USAGE_INPUT_TOKENS',
     'MISSING_USAGE_OUTPUT_TOKENS',
     'PENDING_FLAGS',
-    'SEPARATIONS',
     'Arm',
     'CohortOp',
     'Component',
@@ -80,7 +85,6 @@ MISSING_USAGE_INPUT_TOKENS: Final = 32_000
 #: ...and as the judge's whole output allowance (``server/write_triage_judge.py``'s max_output_tokens).
 MISSING_USAGE_OUTPUT_TOKENS: Final = 2_048
 
-SEPARATIONS: Final = frozenset({ObservedAction.STANDALONE, ObservedAction.STANDALONE_WITH_PREVIEW})
 DECISIVE_RATINGS: Final = frozenset({SweepRating.WRONG, SweepRating.USEFUL})
 #: Op facts that say evidence is still owed.
 PENDING_FLAGS: Final = frozenset({OpFlag.UNRESOLVED, OpFlag.OVERDUE})
