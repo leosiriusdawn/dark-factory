@@ -4498,6 +4498,36 @@ def test_sigterm_to_the_sweep_alone_kills_its_gate_jobs_and_releases_exactly_its
     assert f"{foreign.name} in place" in stderr, context
 
 
+def test_a_sigkilled_sweeps_gate_jobs_abandon_at_their_next_poll_without_restarting(tmp_path):
+    """Task 3852's invariant for the background gate jobs: SIGKILL reaches the
+    sweep's shell alone and no trap runs, so each orphaned gate job must notice
+    at its next poll that its sweep is gone, remove its own request and stop,
+    rather than poll for up to the 11400 s verify cap. It never restarts
+    anything: only the sweep restarts units. The lease is not asserted on:
+    SIGKILL strands it by design
+    (test_sigkill_mid_sweep_leaves_the_lease_behind_by_design)."""
+    bin_dir, state_path, fleet_dir, lease_path, trace_path, env = _two_units_awaited_forever(
+        tmp_path,
+    )
+
+    with _sweep_in_background(
+        bin_dir, state_path, fleet_dir, lease_path, "--drain", env=env,
+    ) as (proc, pgid):
+        _await_gate_poll(proc, trace_path, ("verifying", UNIT_R))
+        _await_gate_poll(proc, trace_path, ("verifying", UNIT_S))
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=load_scaled_grace(30))
+        left = _await_group_gone(
+            pgid, within_secs=load_scaled_grace(5 * _DRAIN_POLL_INTERVAL_SECS),
+        )
+
+    assert left == [], f"the SIGKILLed sweep's gate jobs keep polling: pids {left!r}"
+    assert _restart_calls(state_path) == [], "an orphaned gate job must never restart a unit"
+    assert not list(fleet_dir.glob("*.drain.json")), (
+        "each orphaned gate job must remove its own request as it abandons"
+    )
+
+
 def test_a_unit_that_acknowledges_the_request_mid_defer_moves_from_busy_to_verifying_to_idle(
     tmp_path,
 ):
