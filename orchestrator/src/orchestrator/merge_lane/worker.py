@@ -22,7 +22,6 @@ import logging
 import math
 import os
 import re
-import shutil
 import time
 import traceback
 import uuid
@@ -65,6 +64,7 @@ from orchestrator.git_ops import (
     _run,
 )
 from orchestrator.guard_state import PersistentSet, guard_path
+from orchestrator.host_disk import volume_free_bytes
 from orchestrator.log_coalesce import ExponentialLogCoalescer
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_health_fix_owner import (
@@ -222,6 +222,7 @@ from orchestrator.merge_lane.ports import (
     ClockPort,
     ContainmentPredicate,
     EscalationPort,
+    FreeSpaceProbe,
     MergeFinalizedSink,
     ProductionClock,
     ProductionVerifier,
@@ -655,6 +656,8 @@ async def _ensure_verify_disk_space(
     min_free_bytes: int,
     task_id: str,
     keep_worktrees: Collection[Path] | None = None,
+    *,
+    free_bytes: FreeSpaceProbe,
 ) -> str | None:
     """Pre-verify disk guard.  Returns a blocked-reason string (prefixed with
     ``TRANSIENT_INFRA_REASON_PREFIX``) when free space on *merge_wt*'s volume
@@ -664,7 +667,7 @@ async def _ensure_verify_disk_space(
     proceed with verify (either there was already enough space, or pruning
     freed enough).
 
-    Fails open: any ``shutil.disk_usage`` ``OSError`` returns ``None``.  A
+    Fails open: any ``OSError`` from *free_bytes* returns ``None``.  A
     merge must never be blocked because we couldn't stat the volume — the
     post-verify ENOSPC retry/escalate path is the backstop for builds that
     pass this guard (≥ threshold free) but still exhaust the disk mid-run.
@@ -676,10 +679,10 @@ async def _ensure_verify_disk_space(
     """
     gib = 1024**3
     try:
-        free = shutil.disk_usage(merge_wt).free
+        free = free_bytes(merge_wt)
     except OSError as exc:
         logger.warning(
-            'Task %s: pre-verify disk guard: disk_usage(%s) failed (%s); '
+            'Task %s: pre-verify disk guard: free-space probe of %s failed (%s); '
             'failing open (proceeding with verify)',
             task_id, merge_wt, exc,
         )
@@ -694,10 +697,10 @@ async def _ensure_verify_disk_space(
     keep = {merge_wt, *(keep_worktrees or ())}
     pruned = await git_ops.prune_stale_merge_worktrees(keep=keep)
     try:
-        free = shutil.disk_usage(merge_wt).free
+        free = free_bytes(merge_wt)
     except OSError as exc:
         logger.warning(
-            'Task %s: pre-verify disk guard: post-prune disk_usage(%s) failed '
+            'Task %s: pre-verify disk guard: post-prune free-space probe of %s failed '
             '(%s); failing open (proceeding with verify)',
             task_id, merge_wt, exc,
         )
@@ -726,6 +729,7 @@ PRODUCTION_VERIFIER: ProductionVerifier = ProductionVerifier(
     disk_guard=lambda: _ensure_verify_disk_space,
     cold_shadow_verify=lambda: _run_cold_shadow_verify,
     dry_run=lambda: run_dry_run_unblock,
+    free_bytes=volume_free_bytes,
 )
 PRODUCTION_CLOCK: ClockPort = ProductionClock(
     content_mtime=lambda: newest_content_mtime, cpu_ticks=lambda: verify_tree_cpu_ticks,
