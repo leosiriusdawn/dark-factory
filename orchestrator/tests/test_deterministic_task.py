@@ -27,6 +27,7 @@ from orchestrator.deterministic_runner import DeterministicRunner
 from orchestrator.harness import Harness
 from orchestrator.scheduler import ProvenanceValidationRejection, Scheduler, TaskAssignment
 from orchestrator.slot_lease import SlotLease
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 # Repo root of this worktree: <root>/orchestrator/tests/<this file> -> <root>.
@@ -159,16 +160,17 @@ class _StoreScheduler:
         fields: dict,
         *,
         metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         tid = str(task_id)
         if tid not in self._tasks:
-            return False
+            raise MetadataWriteFailed.refused(
+                tid, {'error': f'task {tid} not found', 'error_type': 'TaskNotFoundError'},
+            )
         meta = self._tasks[tid].setdefault('metadata', {})
         if metadata_mode == 'merge':
             meta.update(fields)
         else:
             self._tasks[tid]['metadata'] = dict(fields)
-        return True
 
     def release(self, task_id: str, *, requeued: bool = False) -> None:
         """No-op — no module lock table in this stand-in."""
@@ -1460,10 +1462,10 @@ class _RaisingScheduledStampStoreScheduler(_StoreScheduler):
         fields: dict,
         *,
         metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         if 'before_done_scheduled_at' in fields:
             raise RuntimeError('simulated before_done_scheduled_at write failure')
-        return await super().update_task(task_id, fields, metadata_mode=metadata_mode)
+        await super().update_task(task_id, fields, metadata_mode=metadata_mode)
 
 
 @pytest.mark.asyncio

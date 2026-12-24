@@ -30,11 +30,13 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.process_identity import ProcessIdentity, capture
 
-# The one orchestrator symbol imported at module scope (the rest are imported
-# inside each test, as this file has always done): a `parametrize` decorator is
+# The two orchestrator modules imported at module scope (the rest are imported
+# inside each test, as this file has always done). A `parametrize` decorator is
 # evaluated at collection time, so the disposition matrix below cannot name its
-# enum members any other way.
+# enum members any other way; MetadataWriteFailed is built by module-level
+# helpers shared across test classes.
 from orchestrator.before_done_script import REAP_GRACE_SECS, ProcessTeardown
+from orchestrator.task_write import MetadataWriteFailed
 
 pytestmark = pytest.mark.medium
 
@@ -108,6 +110,11 @@ def _make_assignment(task: dict):
     """
     from orchestrator.scheduler import TaskAssignment
     return TaskAssignment(task_id=str(task['id']), task=task, modules=[])
+
+
+def _severed(task_id: str) -> MetadataWriteFailed:
+    """The raise ``Scheduler.update_task`` makes while the deploy severs the connection."""
+    return MetadataWriteFailed.unreachable(task_id, ConnectionError('fused-memory severed'))
 
 
 def _mock_scheduler(task: dict):
@@ -3701,6 +3708,60 @@ class TestDeployTransitionEnforcement:
 
         scheduler.update_task.assert_not_awaited()
 
+    async def test_refused_phase_write_propagates_and_leaves_memory_unchanged(
+        self, tmp_path: Path,
+    ):
+        """A legal edge whose write is refused raises MetadataWriteFailed out of
+        the advance, and the in-memory phase stays where the store left it."""
+        from orchestrator.deploy_state import DeployPhase
+        from orchestrator.deterministic_runner import DeterministicRunner
+
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(_deploy_task(task_id='999'))
+        refusal = MetadataWriteFailed.refused(
+            '999', {'error': 'refused', 'error_type': 'LockCharterViolation'},
+        )
+        scheduler.update_task = AsyncMock(side_effect=refusal)
+        runner = DeterministicRunner(scheduler=scheduler, escalation_queue=queue)
+
+        metadata = {'deploy_state': {'phase': 'scheduled'}}
+
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await runner._advance_deploy_phase('999', metadata, DeployPhase.RAN)
+
+        assert raised.value is refusal
+        assert metadata == {'deploy_state': {'phase': 'scheduled'}}
+
+    async def test_refused_predicate_verdict_stamp_propagates_after_filing(
+        self, tmp_path: Path,
+    ):
+        """The verdict escalation is filed before the gate_escalated_at stamp, so
+        a refused stamp propagates with the escalation already durable."""
+        from datetime import UTC, datetime
+
+        from orchestrator.deterministic_runner import DeterministicRunner
+
+        queue = EscalationQueue(tmp_path)
+        scheduler = _mock_scheduler(_predicate_task(task_id='701'))
+        scheduler.update_task = AsyncMock(side_effect=MetadataWriteFailed.refused(
+            '701', {'error': 'refused', 'error_type': 'LockCharterViolation'},
+        ))
+        runner = DeterministicRunner(scheduler=scheduler, escalation_queue=queue)
+
+        with pytest.raises(MetadataWriteFailed):
+            await runner._file_predicate_escalation_and_block(
+                '701',
+                category='milestone_check_failed',
+                summary='Predicate failed',
+                detail='rc=1',
+                stamps={},
+                now=datetime.now(UTC),
+            )
+
+        pending = queue.get_by_task('701', status='pending')
+        assert [esc.category for esc in pending] == ['milestone_check_failed']
+        scheduler.set_task_status.assert_not_awaited()
+
 
 # ---------------------------------------------------------------------------
 # Task 2238 (W10-δ), step-3: run()'s cross-unit `if not self_target:` branch
@@ -4028,12 +4089,12 @@ class TestCrossUnitWritebackResilience:
         # recovered on the 3rd (before_done_ran_at's stamp is unaffected — True).
         verified_call_returns: list[bool] = []
 
-        def _update_task_side_effect(_task_id, metadata, **_kwargs):
+        def _update_task_side_effect(task_id, metadata, **_kwargs):
             if 'before_done_verified_at' in metadata:
                 result = len(verified_call_returns) >= 2
                 verified_call_returns.append(result)
-                return result
-            return True
+                if not result:
+                    raise _severed(task_id)
 
         scheduler.update_task = AsyncMock(side_effect=_update_task_side_effect)
         sleeper = AsyncMock()
@@ -4049,14 +4110,14 @@ class TestCrossUnitWritebackResilience:
         outcome = await runner.run(assignment)
 
         # (a) update_task retried more than once for the verified stamp, and the
-        # final such call returned True — the stamp durably persisted despite
-        # the transient failure.
+        # final such call landed — the stamp durably persisted despite the
+        # transient failure.
         assert len(verified_call_returns) > 1, (
             f'Expected the verified-stamp write to be retried; got only '
             f'{len(verified_call_returns)} attempt(s): {verified_call_returns}'
         )
         assert verified_call_returns[-1] is True, (
-            'Final before_done_verified_at update_task call must have returned True'
+            'Final before_done_verified_at update_task call must have landed'
         )
 
         # (b) paced retry — the injected sleeper was awaited at least once.
@@ -4140,9 +4201,10 @@ class TestCrossUnitWritebackResilience:
         unit_inspector = AsyncMock(side_effect=[_BASELINE_UNIT_STATE, _FRESH_UNIT_STATE])
         script_runner = AsyncMock(return_value=(0, 'ok'))
 
-        def _update_task_side_effect(_task_id, metadata, **_kwargs):
+        def _update_task_side_effect(task_id, metadata, **_kwargs):
             # Connection never recovers in-window for the verified stamp.
-            return 'before_done_verified_at' not in metadata
+            if 'before_done_verified_at' in metadata:
+                raise _severed(task_id)
 
         scheduler.update_task = AsyncMock(side_effect=_update_task_side_effect)
         sleeper = AsyncMock()
@@ -4287,12 +4349,12 @@ class TestCrossUnitWritebackResilience:
         # the 3rd/last attempt (writeback_backoffs=[0.01]*2 below -> attempts=3).
         verified_attempts: list[bool] = []
 
-        def _update_task_side_effect(_task_id, metadata, **_kwargs):
+        def _update_task_side_effect(task_id, metadata, **_kwargs):
             if 'before_done_verified_at' in metadata:
                 result = len(verified_attempts) >= 2
                 verified_attempts.append(result)
-                return result
-            return True
+                if not result:
+                    raise _severed(task_id)
 
         scheduler.update_task = AsyncMock(side_effect=_update_task_side_effect)
 
@@ -4479,10 +4541,11 @@ class TestWritebackBackoffsSeam:
         script_runner = AsyncMock(return_value=(0, 'ok'))
 
         # The verified-stamp write never lands (persistently severed connection).
-        scheduler.update_task = AsyncMock(
-            side_effect=lambda _task_id, metadata, **_kwargs:
-                'before_done_verified_at' not in metadata
-        )
+        def _update_task_side_effect(task_id, metadata, **_kwargs):
+            if 'before_done_verified_at' in metadata:
+                raise _severed(task_id)
+
+        scheduler.update_task = AsyncMock(side_effect=_update_task_side_effect)
         sleeper = AsyncMock()
 
         runner = DeterministicRunner(
@@ -4596,9 +4659,10 @@ class TestWritebackBackoffsSeam:
         unit_inspector = AsyncMock(side_effect=[_BASELINE_UNIT_STATE, _FRESH_UNIT_STATE])
         script_runner = AsyncMock(return_value=(0, 'ok'))
 
-        def _update_task_side_effect(_task_id, metadata, **_kwargs):
+        def _update_task_side_effect(task_id, metadata, **_kwargs):
             # Connection never recovers in-window for the verified stamp.
-            return 'before_done_verified_at' not in metadata
+            if 'before_done_verified_at' in metadata:
+                raise _severed(task_id)
 
         scheduler.update_task = AsyncMock(side_effect=_update_task_side_effect)
         sleeper = AsyncMock()
