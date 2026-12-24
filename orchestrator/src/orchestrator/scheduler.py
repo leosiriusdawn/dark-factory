@@ -1216,9 +1216,10 @@ class BlastRadiusResult:
 
     - ``applied``: the locks now cover the refined scope;
     - not ``applied``, no ``repend_error``: metadata.files persisted, the row
-      re-pended, and the locks released;
-    - not ``applied``, with ``repend_error``: the pending write died, and the
-      locks are deliberately still held.
+      re-pended, and every lock released;
+    - not ``applied``, with ``repend_error``: metadata.files persisted and
+      every lock released, but the pending write died, so the row stays
+      in-progress.
 
     ``counts_against_requeue_cap`` is False for a requeue only sealed
     attempts refused (plans/start-on-queued-work-prd.md 5.4, row 33): the
@@ -9686,8 +9687,9 @@ class Scheduler:
            tasks can acquire modules the refined plan no longer touches
         3. On acquire failure: update task with new modules, reset to pending,
            release current locks.  Returns ``BlastRadiusResult(applied=False)``,
-           carrying ``repend_error`` when the pending write died (locks then
-           stay held); steps 1-2 and the no-op return ``applied=True``.
+           carrying ``repend_error`` when the pending write died (locks are
+           released either way); steps 1-2 and the no-op return
+           ``applied=True``.
 
         ``persist_files`` — optional list of raw file-level paths to store in
         ``metadata.files`` when the persist branch fires.  If supplied, these
@@ -9822,30 +9824,29 @@ class Scheduler:
         recorded = await self._persist_files_metadata(task_id, files_to_persist)
         # Cache expanded modules in memory so _get_modules uses them on retry
         self._write_module_cache(task_id, sorted(needed_set), source_files=recorded)
+        repend_error: RuntimeError | None = None
         try:
             await self.set_task_status(task_id, TaskStatus.PENDING)
         except RuntimeError as e:
-            # Transient retries exhausted — keep locks held so the worktree
-            # stays reserved for this task; the next reconcile cycle (mid-run
-            # sweep or startup) will revert the in-progress status when the
-            # backend recovers.  Releasing locks here would let another task
-            # claim the modules while this one is still nominally in-progress.
-            # The error is returned so the workflow's run()-exit contract
-            # records the exit as store-unavailable
-            # (orchestrator/src/orchestrator/exit_contract.py).
+            # Transient retries exhausted.  Both not-applied arms release: the
+            # row stays in-progress, a crash shape the run()-exit contract
+            # records as store-unavailable and the stranded sweep recovers
+            # (docs/task-escalation-state-spec.md §8 E6).
+            repend_error = e
             logger.warning(
                 'Task %s: set_task_status(pending) failed during '
-                'blast-radius requeue (%s) — keeping locks held for '
-                'reconcile to recover.', task_id, e,
+                'blast-radius requeue (%s) — row left in-progress for the '
+                'stranded sweep; exit is store-unavailable.', task_id, e,
             )
-            return BlastRadiusResult(applied=False, repend_error=e)
-        # Route through Scheduler.release (requeued=True — status was just set
-        # to 'pending'): the single writer that emits lock_released, clears the
-        # dispatch guard and arms the anti-hot-loop cooldown.  Stays AFTER that
-        # status write (INV-6).  Why a bare lock_table.release here was a
-        # stuck-lock hazard: contract C5 / task 3818, written up in
+        # Route through Scheduler.release (requeued=True): the single writer
+        # that emits lock_released, clears the dispatch guard and arms the
+        # anti-hot-loop cooldown.  Stays AFTER the attempted status write
+        # (INV-6).  Why a bare lock_table.release here was a stuck-lock
+        # hazard: contract C5 / task 3818, written up in
         # orchestrator/tests/test_lock_release_single_writer_guard.py.
         self.release(task_id, requeued=True)
+        if repend_error is not None:
+            return BlastRadiusResult(applied=False, repend_error=repend_error)
         if sealed_only:
             self.note_uncounted_requeue(task_id)
             return BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
