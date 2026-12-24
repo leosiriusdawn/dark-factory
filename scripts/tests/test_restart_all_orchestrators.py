@@ -2738,6 +2738,58 @@ def test_lease_wait_above_the_max_age_is_capped(tmp_path):
     assert len(cap_lines) == 1, f"expected one line naming the 3s cap. {context}"
 
 
+@pytest.mark.parametrize(
+    ("knob", "value"),
+    [
+        ("ORCH_RESTART_FORCE_FIRE_AFTER_SECS", "10m"),
+        ("ORCH_DRAIN_FRESH_WINDOW_SECS", "2m"),
+        # A leading zero: bash arithmetic reads it as octal, and 08 as an error.
+        ("ORCH_DRAIN_POLL_INTERVAL_SECS", "08"),
+        ("ORCH_DRAIN_UNKNOWN_GRACE_SECS", "-1"),
+        ("ORCH_DRAIN_VERIFY_MAX_WAIT_SECS", "3h"),
+        ("ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS", "1.5"),
+    ],
+)
+def test_a_malformed_drain_knob_refuses_the_sweep_before_anything_is_written(
+    tmp_path, knob, value,
+):
+    """A numeric drain knob that is not a whole number of seconds would break
+    the gate's arithmetic tests silently -- an `if` reads bash's arithmetic
+    error as false, so a deadline never trips -- or, for the freshness window,
+    make every drain_check.py poll fail into "absent". The --drain sweep
+    therefore refuses it at startup with exit 2, naming the knob and its value,
+    before it locks, leases, enumerates or writes a drain request."""
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
+    )
+    _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True)
+
+    result = _run_script(
+        bin_dir, state_path, fleet_dir, "--drain",
+        env={
+            "RESTART_VERIFY_TIMEOUT": "5",
+            # 0, so a sweep that wrongly proceeds does not wait out a 120 s grace.
+            "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0",
+            knob: value,
+        },
+        timeout=60,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 2, context
+    assert any(knob in line and value in line for line in result.stderr.splitlines()), (
+        f"expected a stderr line naming {knob} and its value {value!r}. {context}"
+    )
+    assert _drain_requests(fleet_dir) == {}, context
+    assert not lease_path.exists(), f"the lease was written. {context}"
+    assert not _sweep_lock_path(lease_path).exists(), f"the sweep lock was taken. {context}"
+    assert _load_state(state_path)["calls"] == [], (
+        f"the sweep enumerated or restarted units before refusing. {context}"
+    )
+
+
 def test_every_exit_after_acquisition_is_covered_by_the_release_trap():
     """(f)+(j) Trap COVERAGE, asserted structurally -- the only way it can be.
 
