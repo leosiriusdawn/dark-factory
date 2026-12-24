@@ -3775,6 +3775,51 @@ def test_an_unset_sweep_ceiling_is_derived_from_the_unit_count_and_the_lease(
     ], f"expected one derived-ceiling line. {context}"
 
 
+@pytest.mark.parametrize(
+    ("knob_value", "warns"),
+    [
+        pytest.param("13321", True, id="one-second-above-the-safe-value-warns"),
+        pytest.param("13320", False, id="at-the-safe-value-stays-quiet"),
+    ],
+)
+def test_a_set_sweep_ceiling_above_the_derived_safe_value_warns(tmp_path, knob_value, warns):
+    """A set ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS still governs, but a value
+    above what the lease leaves for this sweep's units draws one WARNING naming
+    the knob, its value and the safe value: 14400 - 1080 = 13320 for one unit."""
+    bin_dir, state_path, fleet_dir, trace_path, env = _idle_fleet_sweep(
+        tmp_path, [UNIT_R],
+        {
+            "ORCH_FLEET_LEASE_MAX_AGE_SECS": "14400",
+            "ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS": knob_value,
+        },
+    )
+
+    result = _run_sweep_while_progressing(
+        bin_dir, state_path, fleet_dir, trace_path, "--drain", env=env,
+    )
+
+    context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert result.returncode == 0, context
+    assert _restart_calls(state_path) == [["--user", "restart", UNIT_R]], context
+    assert _derived_ceilings(result.stdout) == [], (
+        f"a set knob is not replaced by the derived value. {context}"
+    )
+    stderr_lines = result.stderr.splitlines()
+    if warns:
+        warnings = [
+            line for line in stderr_lines
+            if "WARNING" in line
+            and f"ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS={knob_value}" in line
+            and "13320s" in line
+        ]
+        assert len(warnings) == 1, f"expected one WARNING naming the safe 13320s. {context}"
+    else:
+        assert not [
+            line for line in stderr_lines
+            if "WARNING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS" in line
+        ], f"a knob at the safe value must not warn. {context}"
+
+
 def test_the_derived_ceiling_is_the_one_the_gate_enforces(tmp_path):
     """The derived value is the ceiling the gate trips on, not only a printed
     figure: a 1180 s lease leaves 100 s for one unit, so a unit verifying
