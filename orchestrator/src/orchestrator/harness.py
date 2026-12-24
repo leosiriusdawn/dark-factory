@@ -13923,7 +13923,7 @@ class Harness:
                 unit_stem='fm-on-merge-restart-',
                 script=self.config.fused_memory_restart_script,
                 script_args=['--drain'],
-                on_active_secs=FM_ON_MERGE_RESTART_ON_ACTIVE_SECS,
+                on_active_secs=lambda: FM_ON_MERGE_RESTART_ON_ACTIVE_SECS,
                 failure_sentinel=Sentinel.FUSED_MEMORY_ON_MERGE_RESTART,
                 failure_summary='fused-memory on-merge restart fire-time failure',
                 systemd_run=systemd_run,
@@ -13936,7 +13936,7 @@ class Harness:
         unit_stem: str,
         script: str,
         script_args: list[str],
-        on_active_secs: int,
+        on_active_secs: Callable[[], int],
         failure_sentinel: Sentinel,
         failure_summary: str,
         systemd_run: Callable[..., Awaitable[Any]] | None = None,
@@ -13948,7 +13948,8 @@ class Harness:
         from the executor's own counter, so no two fires in one process share
         a unit name. When the escalation queue is wired at fire time, a
         non-zero exit of the deferred script files an escalation about
-        *failure_sentinel* (RP-4). *systemd_run* is
+        *failure_sentinel* (RP-4). *on_active_secs* is read at fire time, as
+        the escalation queue is. *systemd_run* is
         ``schedule_detached_systemd_restart``'s runner seam.
         """
         counter = itertools.count()
@@ -13976,7 +13977,7 @@ class Harness:
                 script_args=script_args,
                 project_root=self.config.project_root,
                 transient_unit=transient_unit,
-                on_active_secs=on_active_secs,
+                on_active_secs=on_active_secs(),
                 on_failure_escalation=on_failure_escalation,
                 runner=systemd_run,
             )
@@ -14087,7 +14088,7 @@ class Harness:
             unit_stem='orch-selfrestart-on-merge-',
             script=self.config.orchestrator_restart_script,
             script_args=['--drain'],
-            on_active_secs=max(self.config.orchestrator_restart_on_active_secs, 5),
+            on_active_secs=lambda: max(self.config.orchestrator_restart_on_active_secs, 5),
             failure_sentinel=Sentinel.ORCHESTRATOR_SELF_REDEPLOY,
             failure_summary='Orchestrator self-restart fire-time failure',
         )
