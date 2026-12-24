@@ -57,7 +57,13 @@ from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
 from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
-from shared.fleet_coordination import FLEET_DEPLOY_CLOCK, Tier, lease_max_age_secs, resolve
+from shared.fleet_coordination import (
+    FLEET_DEPLOY_CLOCK,
+    HEARTBEAT_DIR,
+    Tier,
+    lease_max_age_secs,
+    resolve,
+)
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
@@ -201,7 +207,6 @@ from orchestrator.fleet_drain import DrainIdentity, DrainParticipant, FleetDrain
 from orchestrator.fleet_heartbeat import (
     build_heartbeat_payload,
     is_bare_unit_name,
-    resolve_fleet_dir,
     verify_host_benches,
     write_heartbeat,
 )
@@ -2502,7 +2507,7 @@ class Harness:
         # worker's admission from the heartbeat pass, reports at stop.
         self._drain_participant = DrainParticipant(
             lane=lambda: self._merge_worker,
-            fleet_dir=resolve_fleet_dir,
+            fleet_dir=lambda: resolve(HEARTBEAT_DIR),
             identity=lambda: DrainIdentity.from_environ(
                 os.environ,
                 max_age_secs=lease_max_age_secs(Tier.ORCHESTRATOR_FLEET),
@@ -14089,7 +14094,7 @@ class Harness:
                 ),
                 verify_host_benches=self._benched_verify_hosts(),
             )
-            await asyncio.to_thread(write_heartbeat, resolve_fleet_dir(), unit, payload)
+            await asyncio.to_thread(write_heartbeat, resolve(HEARTBEAT_DIR), unit, payload)
         except Exception:
             if is_bare_unit_name(unit):
                 logger.warning(
