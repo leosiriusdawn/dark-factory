@@ -17,11 +17,7 @@ from _lane_episode_fakes import T0, _episode, _run
 
 from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane.known_red import ArmSource
-from orchestrator.merge_lane.known_red_audit_hook import (
-    KnownRedAuditHook,
-    audit_book_owners,
-    node_of,
-)
+from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook, audit_book_owners
 from orchestrator.offline_lane_confirm import (
     Confirmed,
     ConfirmMode,
@@ -236,18 +232,51 @@ async def test_an_ended_episode_leaves_last_green_to_the_lane_record(tmp_path):
     assert entry.last_green_sha == GREEN
 
 
-async def test_node_of_gives_the_audit_spelling_of_a_check():
-    assert node_of(T) == NODE
+@pytest.mark.defect('review:12440:7e0c8623f8d8')
+@pytest.mark.parametrize(
+    ('node', 'file'),
+    [
+        (NODE, F),
+        ('tests/repo_guards::tests/repo_guards/test_y.py::test_t', 'tests/repo_guards/test_y.py'),
+    ],
+    ids=['self-rooted', 'tree-rooted'],
+)
+async def test_scenario_24_an_audit_node_resolves_to_the_fix_task_of_the_entry_it_armed(tmp_path, node, file):
+    rig = await rig_of(tmp_path, present=Present({H: {file}}), search=False)
+
+    await rig.call(confirmed(node))
+
+    (entry,) = rig.scene.book.open()
+    assert entry.fix_task_id is not None
+    assert audit_book_owners(rig.scene.book)(AUDIT_COMMAND, [node]) == {node: entry.fix_task_id}
+
+
+@pytest.mark.defect('review:12440:7e0c8623f8d8')
+async def test_scenario_24_either_module_s_spelling_of_one_root_run_test_resolves_to_one_owner(tmp_path):
+    rig = await rig_of(tmp_path, present=Present({H: {'tests/scripts/test_a.py'}}), search=False)
+    as_scripts = 'scripts::tests/scripts/test_a.py::t'
+    as_tests_scripts = 'tests/scripts::tests/scripts/test_a.py::t'
+
+    await rig.call(confirmed(as_tests_scripts))
+
+    (entry,) = rig.scene.book.open()
+    assert entry.fix_task_id is not None
+    owners = audit_book_owners(rig.scene.book)
+    assert owners(AUDIT_COMMAND, [as_scripts, as_tests_scripts]) == {
+        as_scripts: entry.fix_task_id, as_tests_scripts: entry.fix_task_id,
+    }
 
 
 async def test_audit_book_owners_maps_each_owned_entry_s_audit_node_to_its_fix_task(tmp_path):
     scene = await make_book(tmp_path, mode='on')
     W = file_check('w', 'pkg/tests/test_other.py')
+    w_node = 'pkg::tests/test_other.py::test_w'
     await scene.book.arm([T], first_red_sha=H, source=ArmSource.AUDIT, evidence=evidence([T], H), fix_task_id='7')
     await scene.book.arm([W], first_red_sha=H, source=ArmSource.AUDIT, evidence=evidence([W], H))
 
     owners = audit_book_owners(scene.book)
 
-    assert owners(AUDIT_COMMAND) == {NODE: '7'}
-    assert owners('integration') == {}
-    assert audit_book_owners(None)(AUDIT_COMMAND) == {}
+    asked = [NODE, U_NODE, w_node, 'pkg::__leg__.py::lint', 'no-separator']
+    assert owners(AUDIT_COMMAND, asked) == {NODE: '7'}
+    assert owners('integration', [NODE]) == {}
+    assert audit_book_owners(None)(AUDIT_COMMAND, [NODE]) == {}

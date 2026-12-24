@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -950,11 +951,11 @@ async def test_r13_an_open_lane_task_covering_the_test_is_adopted_and_nothing_is
 @pytest.mark.asyncio
 async def test_r13_a_test_another_owner_holds_is_adopted_from_it_and_nothing_is_filed(tmp_path):
     lane = Lane(tmp_path)
-    asked: list[str] = []
+    asked: list[tuple[str, tuple[str, ...]]] = []
 
-    def book_owners(command: str) -> dict[str, str]:
-        asked.append(command)
-        return {A: '9100'} if command == COMMAND else {}
+    def book_owners(command: str, nodes: Collection[str]) -> dict[str, str]:
+        asked.append((command, tuple(nodes)))
+        return {A: '9100'} if command == COMMAND and A in nodes else {}
 
     lane.engine = LaneEngine(
         lane.config, lane.ancestry, task_client=lane.client, escalation_queue=lane.queue, now=lane.clock,
@@ -968,7 +969,7 @@ async def test_r13_a_test_another_owner_holds_is_adopted_from_it_and_nothing_is_
     assert lane.client.submitted == []
     assert 'commit_planning' not in lane.log
     assert lane.episode().covering_task_id == '9100'
-    assert COMMAND in asked
+    assert any(command == COMMAND and A in nodes for command, nodes in asked)
 
 
 @pytest.mark.parametrize(

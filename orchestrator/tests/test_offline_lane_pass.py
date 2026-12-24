@@ -574,25 +574,25 @@ BETA_NODE = str(PytestNode('beta', 'tests/test_b.py::t1'))
 BETA_KEY = keys.UnitKey.of('module:beta:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:beta', 'b' * 40)))
 
 
-def _audit_record(store: RunRecordStore, phase: str) -> RunRecord:
+def _audit_record(store: RunRecordStore, phase: str, node: str = ALPHA_NODE) -> RunRecord:
     lane_pass = store.current_pass(AUDIT_COMMAND)
     assert lane_pass is not None
-    record = dataclasses.replace(_run(phase, lane_pass.head, store.now(), failing=(ALPHA_NODE,)), command=AUDIT_COMMAND)
+    record = dataclasses.replace(_run(phase, lane_pass.head, store.now(), failing=(node,)), command=AUDIT_COMMAND)
     store.write_run(lane_pass, record)
     return record
 
 
-def _audit_detect(store: RunRecordStore) -> DetectSeam:
+def _audit_detect(store: RunRecordStore, node: str = ALPHA_NODE) -> DetectSeam:
     async def detect() -> tuple[int, str]:
-        return _audit_record(store, 'detect').returncode, ''
+        return _audit_record(store, 'detect', node).returncode, ''
 
     return detect
 
 
-def _audit_confirm(store: RunRecordStore) -> ConfirmSeam:
+def _audit_confirm(store: RunRecordStore, node: str = ALPHA_NODE) -> ConfirmSeam:
     async def confirm(target: ConfirmTarget, detect: RunRecord | None, runner: ConfirmRunner) -> Confirmed:
-        _audit_record(store, 'confirm')
-        return Confirmed(ConfirmMode.INTERSECTED, (ALPHA_NODE,), (), ())
+        _audit_record(store, 'confirm', node)
+        return Confirmed(ConfirmMode.INTERSECTED, (node,), (), ())
 
     return confirm
 
@@ -776,8 +776,21 @@ async def test_open_question_8_the_hooks_see_one_head_and_the_episode_records_it
 
 @pytest.mark.medium
 @pytest.mark.asyncio
-async def test_scenario_24_the_lane_files_no_second_task_for_a_red_the_book_owns(tmp_path):
-    repo = SchedRepo.init(tmp_path / 'repo', {'alpha/tests/test_a.py': 'def t1():\n    assert False\n'})
+@pytest.mark.defect('review:12440:7e0c8623f8d8')
+@pytest.mark.parametrize(
+    ('repo_file', 'node', 'expected'),
+    [
+        ('alpha/tests/test_a.py', ALPHA_NODE, ('alpha/tests/test_a.py', 'tests/test_a.py::t1')),
+        (
+            'tests/repo_guards/test_y.py',
+            str(PytestNode('tests/repo_guards', 'tests/repo_guards/test_y.py::test_t')),
+            ('tests/repo_guards/test_y.py', 'tests/repo_guards/test_y.py::test_t'),
+        ),
+    ],
+    ids=['self-rooted', 'tree-rooted'],
+)
+async def test_scenario_24_the_lane_files_no_second_task_for_a_red_the_book_owns(tmp_path, repo_file, node, expected):
+    repo = SchedRepo.init(tmp_path / 'repo', {repo_file: 'def t1():\n    assert False\n'})
     head = repo.head()
     scene = await make_book(tmp_path, mode='on', search=False)
     config = OrchestratorConfig(project_root=repo.root, merge_known_red=MergeKnownRedConfig(mode=KnownRedMode.ON, search=False))
@@ -791,14 +804,14 @@ async def test_scenario_24_the_lane_files_no_second_task_for_a_red_the_book_owns
 
     async def one_pass() -> None:
         await lane.run(
-            _audit_detect(lane.store), target=AUDIT_LEG, confirm=_audit_confirm(lane.store), hooks=hooks,
+            _audit_detect(lane.store, node), target=AUDIT_LEG, confirm=_audit_confirm(lane.store, node), hooks=hooks,
             engine=engine, head=head,
         )
 
     await one_pass()
 
     (entry,) = scene.book.open()
-    assert (entry.check.file, entry.check.test_id) == ('alpha/tests/test_a.py', 'tests/test_a.py::t1')
+    assert (entry.check.file, entry.check.test_id) == expected
     assert (entry.first_red_sha, entry.armed_by) == (head, ArmSource.AUDIT)
     (brk,) = scene.filer.breaks
     assert entry.fix_task_id == '1001'
@@ -808,5 +821,5 @@ async def test_scenario_24_the_lane_files_no_second_task_for_a_red_the_book_owns
 
     assert client.submitted == []
     assert scene.filer.breaks == [brk]
-    episode = EpisodeStore(repo.root, clock=lane.clock).load(AUDIT_COMMAND).episodes[ALPHA_NODE]
+    episode = EpisodeStore(repo.root, clock=lane.clock).load(AUDIT_COMMAND).episodes[node]
     assert episode.covering_task_id == '1001'
