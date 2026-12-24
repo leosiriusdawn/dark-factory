@@ -417,12 +417,12 @@ def test_build_repair_payload_provenance_key_uses_the_x_namespace():
 # ---------------------------------------------------------------------------
 # classify_live_task — the immediately-before-write re-read gate.
 #
-# NOT CEREMONY. Task 3113's correction addendum documents _stamp_optimistic_path
-# (orchestrator/src/orchestrator/workflow.py:4550 — the method MOVED from 4413
-# since this plan was first written, so locate it by NAME) writing a task's
-# STALE dispatch-time metadata snapshot back as a whole blob. A repair applied
-# underneath a live workflow is therefore not merely racy: it is guaranteed to
-# be undone.
+# NOT CEREMONY. A live workflow keeps writing its task's metadata: its scope
+# reconcile persists files, and read-modify-write counters and stamps, and
+# replace-mode clears built from a re-read across an await (for example
+# orchestrator/src/orchestrator/workflow.py::TaskWorkflow._clear_merge_retry_pending),
+# land throughout its run. A repair applied underneath a live workflow
+# therefore races those writes and can be undone.
 # ---------------------------------------------------------------------------
 
 
@@ -435,8 +435,8 @@ def test_classify_live_task_repairs_a_terminal_task_with_empty_files():
 
 
 def test_classify_live_task_skips_every_non_terminal_status():
-    """(b) a live workflow holds a dispatch-time metadata snapshot it writes
-    back wholesale, so repairing underneath one would be undone."""
+    """(b) a live workflow keeps writing its task's metadata, so a repair
+    applied underneath one races those writes and can be undone."""
     candidate = _candidate(21)
 
     for status in ("pending", "in-progress", "blocked", "deferred", "review"):
@@ -1158,8 +1158,8 @@ def test_repair_project_declines_to_write_when_the_live_task_is_not_terminal(tmp
     verdict: a refactor that dropped the ``continue`` after the disposition
     check would leave every one of those tests green while writing to a live
     task. This is the single most safety-critical branch in the script — the
-    whole "repairing underneath a live workflow is guaranteed to be undone"
-    argument rests on it — so the wiring is asserted end-to-end, on the absence
+    whole "a repair underneath a live workflow can be undone" argument
+    rests on it — so the wiring is asserted end-to-end, on the absence
     of the update_task call.
     """
     root = _wiped_project(tmp_path)

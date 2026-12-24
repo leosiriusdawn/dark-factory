@@ -8849,6 +8849,10 @@ class TaskWorkflow:
         through to the resubmit.  Persist failure escalates to a human
         immediately rather than logging and proceeding, for the same reason
         as the no-plan and infra-resume guards.
+
+        The counter write is a narrow single-key ``retry_ledger`` merge write,
+        so it cannot clobber a sibling key; :meth:`_stamp_optimistic_path`
+        (task 3579) gives the rationale.
         """
         metadata = self.task.get('metadata') or {}
 
@@ -8871,14 +8875,11 @@ class TaskWorkflow:
             self.config.max_consecutive_merge_thrash,
         )
 
-        # No backend overlay here (unlike no-plan/infra-resume) — preserves
-        # the existing plain-dict merge policy for this guard.
-        new_metadata = dict(metadata)
-        new_metadata['retry_ledger'] = verdict.ledger.model_dump()
-        self.task['metadata'] = new_metadata
+        ledger_dump = verdict.ledger.model_dump()
+        self.task['metadata'] = {**metadata, 'retry_ledger': ledger_dump}
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=new_metadata, metadata_mode='merge',
+                self.task_id, {'retry_ledger': ledger_dump}, metadata_mode='merge',
             )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(
@@ -9188,19 +9189,25 @@ class TaskWorkflow:
         discharges the stamp at the enqueue boundary INSIDE that loop
         (review-fix R2-B).
 
-        Mirrors :meth:`_stamp_merge_retry_pending`'s durability contract but
-        carries only a timestamp (no worktree HEAD / base SHA): read fresh
-        backend metadata (via :meth:`_read_fresh_backend_metadata`, the same
-        read :meth:`_merge_fresh_metadata` performs) so a concurrent write
-        (``retry_ledger``, ``memory_hints``) is not clobbered, update the
-        in-memory task, and persist via ``scheduler.update_task`` inside a
-        logged try/except. A persistence failure must never crash the merge
-        path — a lost stamp is self-healing (re-written on the next merge entry).
+        Carries only a timestamp (no worktree HEAD / base SHA), persisted as a
+        narrow single-key ``merge_phase_liveness`` merge write, so it cannot
+        clobber a sibling key whether or not the backend read succeeded
+        (:meth:`_stamp_optimistic_path`, task 3579, gives the rationale). The
+        write sits inside a logged try/except: a persistence failure must
+        never crash the merge path, and a lost stamp is self-healing
+        (re-written on the next merge entry).
+
+        The backend read (:meth:`_read_fresh_backend_metadata`) serves two
+        purposes only: it refreshes the in-memory mirror with backend-side
+        additions (``memory_hints`` re-attached by reconciliation, a
+        backend-persisted ``files``), and it is the prefetch handed to
+        :meth:`_check_scope_invariant`.
 
         Returns:
             The backend metadata blob this stamp just read (``{}`` when the
-            backend blob is empty), or ``None`` when it could not be read.
-            The merge-entry caller threads it straight into
+            backend blob is empty), or ``None`` when it could not be read, in
+            which case the scope check does its own read. Never the in-memory
+            mirror. The merge-entry caller threads it straight into
             :meth:`_check_scope_invariant`, which needs the SAME blob — that
             saves a second ``get_task`` round-trip on the merge hot path and
             makes the stamp and the scope check evaluate one snapshot rather
@@ -9210,16 +9217,14 @@ class TaskWorkflow:
         backend = await self._read_fresh_backend_metadata(
             log_context='merge_phase_liveness stamp',
         )
-        # Same merge policy as _merge_fresh_metadata: in-memory first, backend
-        # overlaid (a backend-side addition is an external write that must not
-        # be discarded); an unreadable backend (None) falls back to in-memory.
-        fresh = {**metadata, **(backend or {})}
-        fresh['merge_phase_liveness'] = {
-            'entered_at': datetime.now(UTC).isoformat(),
+        stamp = {'entered_at': datetime.now(UTC).isoformat()}
+        self.task['metadata'] = {
+            **metadata, **(backend or {}), 'merge_phase_liveness': stamp,
         }
-        self.task['metadata'] = fresh
         try:
-            await self.scheduler.update_task(self.task_id, metadata=fresh, metadata_mode='merge')
+            await self.scheduler.update_task(
+                self.task_id, {'merge_phase_liveness': stamp}, metadata_mode='merge',
+            )
         except Exception as exc:  # durability best-effort, never fatal
             logger.warning(
                 'Task %s: failed to persist merge_phase_liveness stamp '
