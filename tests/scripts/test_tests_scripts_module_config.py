@@ -22,7 +22,7 @@ carries the runs that may be.
 
 Registering a real module config makes the list non-empty, which is by itself
 sufficient to bypass the fallback builder entirely. These tests assert that
-routing against the PRODUCTION functions (``_discover_module_configs``,
+routing against the PRODUCTION functions (``config.discover_module_configs``,
 ``derive_modules``, ``OrchestratorConfig.for_module``,
 ``derive_verify_plan``, ``_executed_module_configs_from_plan``) rather than
 reimplementations, so the guard cannot drift from the routing it protects.
@@ -115,7 +115,7 @@ def test_tests_scripts_is_a_registered_module_config(
     # (1) Discovery registers it at all.
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk (task 3350). Without it, a diff '
+        f'config.discover_module_configs walk (task 3350). Without it, a diff '
         f'confined to {MODULE_PREFIX}/ leaves module_configs EMPTY, which is the '
         'sole trigger for _build_fallback_config — whose __fallback__ branch '
         'hands back the whole-fleet test_command that measured 1800.66s / '
@@ -310,7 +310,7 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
     dependency exists at all.
 
     The post-fix GREEN is reachable rather than assumed, measured at that same
-    base: ``_discover_module_configs``, ``derive_verify_plan`` and
+    base: ``config.discover_module_configs``, ``derive_verify_plan`` and
     ``verify._executed_module_configs_from_plan`` are all unaffected by the
     poisoned env — they read this module's own yaml and the config they are
     handed, never ``ORCH_CONFIG_PATH``.

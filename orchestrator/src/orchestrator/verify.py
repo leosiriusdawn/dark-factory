@@ -99,7 +99,7 @@ from orchestrator.config import (
     LOCAL_VERIFY_HOST_NAME,
     ModuleConfig,
     OrchestratorConfig,
-    _discover_module_configs,
+    discover_module_configs,
 )
 from orchestrator.event_store import EventType
 
@@ -10331,7 +10331,7 @@ async def run_full_verification(
     meaning discovery ran and found no subprojects) and *project_root* resolves
     to the same absolute path as ``config.project_root``, the pre-discovered
     dict is reused directly and no additional filesystem walk is performed.  A
-    fresh walk via ``_discover_module_configs`` is retained as a fallback for
+    fresh walk via ``discover_module_configs`` is retained as a fallback for
     two cases: (1) *project_root* differs from ``config.project_root``; or (2)
     the config was constructed without going through ``load_config`` (e.g.
     direct instantiation in tests) so ``_module_configs`` is still ``None``.
@@ -10354,7 +10354,7 @@ async def run_full_verification(
     if not force_rediscover and config._module_configs is not None and resolved == config.project_root:
         module_configs = config._module_configs
     else:
-        module_configs = _discover_module_configs(project_root)
+        module_configs = discover_module_configs(project_root)
     admission_plan = begin_plan(role, task_id=None)
 
     async def verify_all() -> VerifyResult:
@@ -14511,7 +14511,7 @@ async def _sweep_failure_reproduces_in_isolation(
 
         # Discover module configs on the SWEEP worktree (never config's
         # snapshot — that is for a different worktree/SHA).
-        module_configs = _discover_module_configs(worktree)
+        module_configs = discover_module_configs(worktree)
 
         groups = _group_node_ids_by_subproject(
             worktree, module_configs, node_ids,
@@ -14681,7 +14681,7 @@ async def confirm_main_tip_failure_is_real(
             return True
 
         try:
-            module_configs = _discover_module_configs(tmp_path)
+            module_configs = discover_module_configs(tmp_path)
         except Exception:
             logger.debug(
                 'confirm_main_tip_failure_is_real: module discovery raised',
@@ -15895,7 +15895,7 @@ async def _main_probe_failure_is_isolated_flake(
     ``verify_failure_is_preexisting_on_main``'s own caller — reused as-is
     rather than re-discovered on *probe_worktree*, unlike
     ``confirm_main_tip_failure_is_real`` (which re-runs
-    ``_discover_module_configs`` against its own fresh probe tree). This is
+    ``discover_module_configs`` against its own fresh probe tree). This is
     consistent with, not a new departure from,
     ``verify_failure_is_preexisting_on_main``'s own PRE-EXISTING behaviour:
     it already runs ``run_scoped_verification(tmp_path, config,

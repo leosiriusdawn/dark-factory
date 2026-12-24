@@ -559,7 +559,7 @@ def test_module_carries_its_own_measured_verify_budget(
 
     assert prefix in discovered, (
         f'{prefix}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk (task 3473), so nothing below '
+        f'config.discover_module_configs walk (task 3473), so nothing below '
         f'can bound its verify. Discovered: {sorted(discovered)}'
     )
     mc = discovered[prefix]
@@ -1006,7 +1006,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
     # assertion below would pass vacuously on what remained.
     missing = KNOWN_MODULE_CONFIG_PREFIXES - set(discovered)
     assert not missing, (
-        f'the production walk (config._discover_module_configs, filtered to '
+        f'the production walk (config.discover_module_configs, filtered to '
         f'configs defining a test_command) failed to resolve known module '
         f'config(s) {sorted(missing)} (task 3473) — discovery has regressed, '
         f'and the coverage loop below would pass vacuously on the shrunken '
@@ -1030,7 +1030,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
         f'module prefix(es) {sorted(dead)} appear in this file\'s tables '
         f'(MODULE_BUDGET_EXCLUSIONS / MEASURED_BY_SIBLING_GUARD / '
         f'MEASURED_MODULE_SUITE_WORST_SECS) but are no longer registered by '
-        f'config._discover_module_configs with a test_command (task 3473). '
+        f'config.discover_module_configs with a test_command (task 3473). '
         f'Either the module was renamed or removed — in which case delete the '
         f'entries — or discovery has regressed. Discovered: {sorted(discovered)}'
     )
@@ -1194,7 +1194,7 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
 
       (6) RAISE-TOGETHER MADE STRUCTURAL. For each family prefix, the
           PRODUCTION-discovered ``verify_command_timeout_secs`` (via
-          ``config._discover_module_configs``, not a yaml re-read) is declared
+          ``config.discover_module_configs``, not a yaml re-read) is declared
           and is >= ``min_budget(published worst)``. Every yaml in the family
           carries a RAISE-TOGETHER rule in prose; this makes refreshing a
           measurement without raising its budget fail in ONE place for the WHOLE
@@ -1352,7 +1352,7 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
         mc = discovered.get(prefix)
         assert mc is not None, (
             f'{prefix} publishes a measurement/floor pair in {pair.path.name} '
-            f'but config._discover_module_configs no longer registers a module '
+            f'but config.discover_module_configs no longer registers a module '
             f'config at that prefix (task 4320), so the floor gates nothing in '
             f'production'
         )

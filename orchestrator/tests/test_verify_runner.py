@@ -3326,7 +3326,7 @@ class TestRunMergeVerifyOnWorktree:
 
     async def test_spec_module_set_overrides_host_config_registry(self):
         """Task 4536: the SPEC names the module SET, so the (remote) host's own
-        `_discover_module_configs` registry can neither narrow nor widen it.
+        `discover_module_configs` registry can neither narrow nor widen it.
 
         The natural extension of fix (a) above: the module set is the third
         spec-supplied element of the merge-deciding profile, alongside

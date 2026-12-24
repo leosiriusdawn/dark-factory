@@ -39,7 +39,7 @@ import pytest
 import verify_command_invariants as vci
 import yaml
 from fleet_chain_suites import fleet_pytest_suite_names
-from orchestrator.config import ModuleConfig, _discover_module_configs
+from orchestrator.config import ModuleConfig, discover_module_configs
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from verify_budget_census_records import ORCHESTRATOR_BUDGET_CENSUS
 
@@ -169,7 +169,7 @@ def _discover_per_module_configs() -> dict[str, ModuleConfig]:
     Keyed by repo-relative module prefix (``shared``, ``tests/scripts``), which
     is what the orchestrator itself registers configs under.
 
-    Delegates to the PRODUCTION walk ``config._discover_module_configs`` rather
+    Delegates to the PRODUCTION walk ``config.discover_module_configs`` rather
     than globbing (task 3350). The previous ``REPO_ROOT/*/orchestrator.yaml``
     glob looked ONE level deep, so a config like ``tests/scripts/
     orchestrator.yaml`` silently escaped the per-test timeout guard below —
@@ -196,7 +196,7 @@ def _discover_per_module_configs() -> dict[str, ModuleConfig]:
     """
     return {
         prefix: mc
-        for prefix, mc in _discover_module_configs(REPO_ROOT).items()
+        for prefix, mc in discover_module_configs(REPO_ROOT).items()
         if mc.test_command
     }
 
@@ -383,7 +383,7 @@ def test_per_module_merge_verify_raises_per_test_timeout() -> None:
     # vacuously pass on a shrunken set — fail loudly instead.
     missing = KNOWN_PER_MODULE_CONFIG_NAMES - set(discovered)
     assert not missing, (
-        "dynamic discovery (config._discover_module_configs, filtered to "
+        "dynamic discovery (config.discover_module_configs, filtered to "
         f"configs defining a test_command) failed to resolve known per-module "
         f"config(s) {sorted(missing)} (task 2769) — discovery has regressed; "
         f"discovered: {sorted(discovered)}"
@@ -518,7 +518,7 @@ def test_per_module_verify_commands_never_pair_project_with_directory() -> None:
     # resolving, the loop below would vacuously pass on a shrunken set.
     missing = KNOWN_PER_MODULE_CONFIG_NAMES - set(discovered)
     assert not missing, (
-        "dynamic discovery (config._discover_module_configs, filtered to "
+        "dynamic discovery (config.discover_module_configs, filtered to "
         f"configs defining a test_command) failed to resolve known per-module "
         f"config(s) {sorted(missing)} (task 3830) — discovery has regressed; "
         f"discovered: {sorted(discovered)}"

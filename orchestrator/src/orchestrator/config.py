@@ -4228,7 +4228,7 @@ def _read_yaml_mapping(path: Path) -> dict[Any, Any]:
     return raw
 
 
-def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
+def discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     """Walk *project_root* recursively for ``orchestrator.yaml`` files and load overridable fields.
 
     Contract:
@@ -7156,7 +7156,7 @@ class OrchestratorConfig(BaseSettings):
     # Project
     project_root: Path = Field(default=Path('.'))
 
-    # Per-module overrides (populated by load_config via _discover_module_configs).
+    # Per-module overrides (populated by load_config via discover_module_configs).
     # None means "discovery never ran" (default); any dict (including {}) means
     # "discovery ran" — the empty-dict case is treated as a valid discovered-empty
     # result, not as uninitialized.  See run_full_verification for the reuse guard.
@@ -8175,7 +8175,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     # idempotent w.r.t. effective_verify_env (it re-merges the same keys with
     # verify_env winning), and is a no-op when sccache is disabled.
     config.verify_env = config.effective_verify_env
-    config._module_configs = _discover_module_configs(config.project_root)
+    config._module_configs = discover_module_configs(config.project_root)
     derive_registry_lane_timing(config)
     # Warn when a discovered config prefix is deeper than lock_depth: its test/lint
     # commands will run in full verification, but scheduler and workflow consumers
@@ -8199,7 +8199,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     #
     # SCOPE (intentional): the census walks the TOP-LEVEL project config only.
     # The per-module orchestrator.yaml files discovered just above by
-    # _discover_module_configs are deliberately NOT censused, so a typo'd key in
+    # discover_module_configs are deliberately NOT censused, so a typo'd key in
     # a per-package orchestrator.yaml is still silently dropped by pydantic
     # extra='ignore'.  This mirrors design decision 1 (project-config-only walk):
     # the incident key lived in the top-level project YAML.  Extending the census

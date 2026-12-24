@@ -217,7 +217,7 @@ UNREAD_CANDIDATES: Mapping[str, str] = MappingProxyType({
     'lock_depth': 'Module prefixes on the merge path come from spec.verify_commands.',
     'for_module': (
         'No host-side prefix resolution happens on the merge path; '
-        'config._discover_module_configs is unreachable from the entry points.'
+        'config.discover_module_configs is unreachable from the entry points.'
     ),
 })
 

@@ -599,7 +599,7 @@ def test_root_ruff_config_matches_every_workspace_member() -> None:
         'everything beneath its directory, at any depth and with no gate going red.\n'
         'If a per-directory rule set is genuinely wanted, change the repo-root table and this '
         'guard together, deliberately. Note additionally that a pyproject.toml under scripts/ '
-        'is NOT a safe vehicle at all: orchestrator.config._discover_module_configs and '
+        'is NOT a safe vehicle at all: orchestrator.config.discover_module_configs and '
         'verify._single_subproject_prefix both key on pyproject.toml PRESENCE, so adding one '
         'silently re-routes verify for scripts/ diffs on top of shadowing the lint config.'
     )

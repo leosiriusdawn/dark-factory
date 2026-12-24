@@ -64,7 +64,7 @@ import tomllib
 
 import pytest
 import yaml
-from orchestrator.config import _discover_module_configs
+from orchestrator.config import discover_module_configs
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -311,7 +311,7 @@ def test_no_lint_gate_invokes_ruff_format() -> None:
     none of them.
 
     Module configs come from the PRODUCTION walk
-    ``config._discover_module_configs`` rather than a hand-rolled glob — the
+    ``config.discover_module_configs`` rather than a hand-rolled glob — the
     precedent set by ``_discover_per_module_configs`` in
     ``test_fallback_verify_config.py`` (task 3350). A ``*/orchestrator.yaml``
     glob looks one level deep and would miss ``tests/scripts/``; a
@@ -325,7 +325,7 @@ def test_no_lint_gate_invokes_ruff_format() -> None:
         for key in _COMMAND_KEYS
         if root_config.get(key)
     }
-    for prefix, module_config in sorted(_discover_module_configs(REPO_ROOT).items()):
+    for prefix, module_config in sorted(discover_module_configs(REPO_ROOT).items()):
         for key in _COMMAND_KEYS:
             command = getattr(module_config, key)
             if command:
