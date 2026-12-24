@@ -4,8 +4,11 @@
 Reads a window of an orchestrator runs.db: the merge_observation,
 merge_batch_state, merge_scan, merge_verify_cancelled and merge_lineage_shadow
 rows, each through the decoder its writer owns, and the queue rows
-scripts/merge_lane_throughput.py reads. It prints the figures PRD section 9
-names, then the lineage shadow's (task 13293), which price option C of
+scripts/merge_lane_throughput.py reads. It also reads the known-red book's
+rows (plans/rotating-merge-test-schedule-prd.md §6.12 row 3): merge_verify's
+over_known_red, merge_main_red_release and merge_schedule_leak, decoded here
+into typed records. It prints the figures PRD section 9 names, the known-red
+figures, then the lineage shadow's (task 13293), which price option C of
 plans/merge-lane-verify-base-class-2026-12-08.md for gate task 11058; each
 lineage section opens with its counting rule. A section with no rows of its
 kind prints ``no <kind> rows yet``, which is not a zero count.
@@ -40,8 +43,10 @@ import merge_lane_throughput as mlt
 from _report_stats import WINDOW_GRAMMAR, parse_instant, parse_window
 from merge_lane_throughput import _series
 from orchestrator.event_store import EventType
+from orchestrator.merge_lane import wire
 from orchestrator.merge_lane.batch_state import ChangeRow, RowChange, read_change_row
 from orchestrator.merge_lane.culprit_scan import CheckStatus, MemberVerdict, ScanOutcome
+from orchestrator.merge_lane.known_red import ArmSource
 from orchestrator.merge_lane.lineage_shadow import (
     BaseChoiceDifference,
     CascadeDifference,
@@ -60,6 +65,7 @@ from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancelRecord,
     read_merge_verify_cancelled,
 )
+from orchestrator.merge_test_schedule.leaks import LeakClass, LeakTransition
 from shared.merge_evidence import Check, Evidence, NoEvidence
 from shared.project_layout import runs_db
 from shared.runs_read.events import MalformedEventRow
@@ -83,6 +89,64 @@ class Stamped(Generic[RecordT]):
 
 
 @dataclass(frozen=True)
+class OverKnownRed:
+    """A merge_verify row's verdict and the known-red checks it passed over."""
+
+    passed: bool
+    test_ids: tuple[str, ...]
+    overflow: int
+
+
+@dataclass(frozen=True)
+class ReleaseRow:
+    """A merge_main_red_release row: which path released the request, and its release count."""
+
+    source: ArmSource
+    release_count: int
+
+
+@dataclass(frozen=True)
+class LeakEventRow:
+    """A merge_schedule_leak row: its transition, class, the causing landing's task and the file."""
+
+    transition: LeakTransition
+    leak_class: LeakClass
+    cause_task_id: str | None
+    file: str
+
+
+def read_over_known_red(data: object) -> OverKnownRed:
+    row = wire.mapping(data, '')
+    over = wire.mapping(wire.field(row, '', 'over_known_red', dict), 'over_known_red')
+    checks = wire.field(over, 'over_known_red', 'checks', list)
+    test_ids = tuple(
+        wire.field(wire.mapping(check, f'over_known_red.checks[{i}]'), f'over_known_red.checks[{i}]', 'test_id', str)
+        for i, check in enumerate(checks)
+    )
+    return OverKnownRed(
+        passed=wire.field(row, '', 'passed', bool), test_ids=test_ids,
+        overflow=wire.field(over, 'over_known_red', 'overflow', int),
+    )
+
+
+def read_release_row(data: object) -> ReleaseRow:
+    row = wire.mapping(data, '')
+    return ReleaseRow(
+        source=wire.member(ArmSource, row, '', 'source'), release_count=wire.field(row, '', 'release_count', int),
+    )
+
+
+def read_leak_event_row(data: object) -> LeakEventRow:
+    row = wire.mapping(data, '')
+    return LeakEventRow(
+        transition=wire.member(LeakTransition, row, '', 'transition'),
+        leak_class=wire.member(LeakClass, row, '', 'leak_class'),
+        cause_task_id=wire.field(row, '', 'cause_task_id', str, optional=True),
+        file=wire.field(row, '', 'file', str),
+    )
+
+
+@dataclass(frozen=True)
 class EvidenceRows:
     """Every row the readout reads, decoded; ``skipped`` counts the undecodable rows per event type."""
 
@@ -97,6 +161,9 @@ class EvidenceRows:
     dequeued: tuple[Event, ...] = ()
     verifies: tuple[Event, ...] = ()
     finalized: tuple[Event, ...] = ()
+    over_known_red: tuple[Stamped[OverKnownRed], ...] = ()
+    releases: tuple[Stamped[ReleaseRow], ...] = ()
+    leaks: tuple[Stamped[LeakEventRow], ...] = ()
     skipped: Mapping[str, int] | None = None
 
     def changes_of(self, *changes: RowChange) -> list[Stamped[ChangeRow]]:
@@ -163,15 +230,25 @@ def load_rows(conn: sqlite3.Connection, window: tuple[datetime, datetime]) -> Ev
     scans, skipped_scans = _decoded(load(EventType.merge_scan), read_merge_scan)
     cancels, skipped_cancels = _decoded(load(EventType.merge_verify_cancelled), read_merge_verify_cancelled)
     lineage, skipped_lineage = _decoded(load(EventType.merge_lineage_shadow), read_merge_lineage_shadow)
+    verifies = tuple(load(EventType.merge_verify))
+    over_known_red, skipped_over = _decoded(
+        [event for event in verifies if 'over_known_red' in (event.get('data') or {})], read_over_known_red,
+    )
+    releases, skipped_releases = _decoded(load(EventType.merge_main_red_release), read_release_row)
+    leaks, skipped_leaks = _decoded(load(EventType.merge_schedule_leak), read_leak_event_row)
     return EvidenceRows(
         window=window,
         observations=observations, changes=changes, scans=scans, cancels=cancels, lineage=lineage,
         heartbeats=tuple(load(EventType.merge_heartbeat)),
         queued=tuple(load(EventType.merge_queued)),
         dequeued=tuple(load(EventType.merge_dequeued)),
-        verifies=tuple(load(EventType.merge_verify)),
+        verifies=verifies,
         finalized=tuple(load(EventType.merge_finalized)),
+        over_known_red=over_known_red, releases=releases, leaks=leaks,
         skipped={
+            EventType.merge_verify.value: skipped_over,
+            EventType.merge_main_red_release.value: skipped_releases,
+            EventType.merge_schedule_leak.value: skipped_leaks,
             EventType.merge_observation.value: skipped_observations,
             EventType.merge_batch_state.value: skipped_changes,
             EventType.merge_scan.value: skipped_scans,
@@ -603,6 +680,55 @@ def queue_wait_by_day(rows: EvidenceRows) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# The known-red book's sections (rotating-schedule PRD 6.12 row 3).
+# ---------------------------------------------------------------------------
+
+
+def passed_over_known_red(rows: EvidenceRows) -> list[str]:
+    """The passed verifies that passed over a known-red check, and how often each check was passed over."""
+    over = [row.record for row in rows.over_known_red if row.record.passed and (row.record.test_ids or row.record.overflow)]
+    if not over:
+        return no_rows('over_known_red merge_verify')
+    lines = [f'{INDENT}verifies {len(over)}', *tally(Counter(test_id for o in over for test_id in o.test_ids))]
+    unlisted = sum(o.overflow for o in over)
+    return [*lines, f'{INDENT * 2}not listed: {unlisted}'] if unlisted else lines
+
+
+def known_red_releases(rows: EvidenceRows) -> list[str]:
+    if not rows.releases:
+        return no_rows('merge_main_red_release')
+    return [
+        f'{INDENT}by source', *tally(Counter(row.record.source.value for row in rows.releases)),
+        f'{INDENT}by release count', *tally(Counter(str(row.record.release_count) for row in rows.releases)),
+    ]
+
+
+def classified_leaks(rows: EvidenceRows) -> list[LeakEventRow]:
+    return [row.record for row in rows.leaks if row.record.transition is LeakTransition.CLASSIFIED]
+
+
+def leaks_by_class(rows: EvidenceRows) -> list[str]:
+    classified = classified_leaks(rows)
+    if not classified:
+        return no_rows('classified merge_schedule_leak')
+    return tally(Counter(leak.leak_class.value for leak in classified), depth=1)
+
+
+def causing_landings(rows: EvidenceRows) -> list[str]:
+    """Each landed task a classified leak names as its causing landing: its rows and their classes."""
+    by_task: dict[str, list[LeakEventRow]] = defaultdict(list)
+    for leak in classified_leaks(rows):
+        if leak.cause_task_id is not None:
+            by_task[leak.cause_task_id].append(leak)
+    if not by_task:
+        return no_rows('cause_task_id merge_schedule_leak')
+    return [
+        f'{INDENT}task {task_id}: rows {len(leaks)}  classes {",".join(sorted({leak.leak_class.value for leak in leaks}))}'
+        for task_id, leaks in sorted(by_task.items())
+    ]
+
+
+# ---------------------------------------------------------------------------
 # The lineage shadow's sections (task 13293): each prints its counting rule first.
 # ---------------------------------------------------------------------------
 
@@ -767,6 +893,10 @@ SECTIONS = (
     Section('builds cut short', builds_cut_short),
     Section('queue depth by day', queue_depth_by_day),
     Section('queue wait by day', queue_wait_by_day),
+    Section('verifies that passed over a known red', passed_over_known_red),
+    Section('known-red releases, by source and by release count', known_red_releases),
+    Section('leaks by class', leaks_by_class),
+    Section('landed requests named as a causing landing', causing_landings),
     Section('lineage shadow rows by week', lineage_section(RULE_BY_WEEK, rows_by_week)),
     Section('base choices that differ from the lineage tip', lineage_section(RULE_BASE_CHOICE, base_choices)),
     Section('verify seconds run after a base died, by cause', lineage_section(RULE_AFTER_DEATH, seconds_after_death)),

@@ -5247,7 +5247,8 @@ class SpeculativeMergeWorker:
         # The known-red book (task 12435): its detached controls run in the worker's background set.
         self._known_red: KnownRedHandles | None = known_red_handles(
             known_red_book, self._background_tasks, run=root_control_run,
-            prefetch=known_red_prefetch, scanning=lambda: self._scan_queue.scanning,
+            prefetch=known_red_prefetch,
+            would_scan=lambda own, facts, tree, result: self._scan_queue.would_scan(own, facts, tree, result),
         )
         self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(

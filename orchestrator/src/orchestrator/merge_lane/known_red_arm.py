@@ -49,7 +49,9 @@ from orchestrator.merge_lane.root_control import (
     file_checks_of,
     run_control,
 )
+from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
+from orchestrator.verify import VerifyResult
 
 logger = logging.getLogger(__name__)
 
@@ -276,18 +278,29 @@ async def no_prefetch(pairs: Iterable[tuple[str, str]]) -> None:
     """The prefetch of an Ancestry that answers without one, such as a test's fake."""
 
 
-def never_scanning() -> bool:
+class WouldScan(Protocol):
+    """Whether the culprit scan would take a red of *own_members* over *tree* now
+    (``merge_lane/scan_lane.py::ScanQueue.would_scan``)."""
+
+    def __call__(
+        self, own_members: int, facts: VerdictFacts | None, tree: TestedTree | None, result: VerifyResult | None,
+    ) -> bool: ...
+
+
+def never_scans(
+    own_members: int, facts: VerdictFacts | None, tree: TestedTree | None, result: VerifyResult | None,
+) -> bool:
     return False
 
 
 @dataclass(frozen=True)
 class KnownRedHandles:
-    """The book, the worker's control spawner, the book's ancestry prefetch and whether red batches are scanned."""
+    """The book, the worker's control spawner, the book's ancestry prefetch and the scan queue's would-scan rule."""
 
     book: KnownRedBook
     controls: LogControls
     prefetch: AncestryPrefetch = no_prefetch
-    scanning: Callable[[], bool] = never_scanning
+    would_scan: WouldScan = never_scans
 
 
 def known_red_handles(
@@ -296,12 +309,12 @@ def known_red_handles(
     run: ControlRunner = run_control,
     *,
     prefetch: AncestryPrefetch = no_prefetch,
-    scanning: Callable[[], bool] = never_scanning,
+    would_scan: WouldScan = never_scans,
 ) -> KnownRedHandles | None:
     """The merge worker's bundle over its *background_tasks*; None without a book."""
     if book is None:
         return None
-    return KnownRedHandles(book, LogControls(background_tasks, run=run), prefetch=prefetch, scanning=scanning)
+    return KnownRedHandles(book, LogControls(background_tasks, run=run), prefetch=prefetch, would_scan=would_scan)
 
 
 def known_red_status(handles: KnownRedHandles | None, now: datetime) -> dict[str, Any] | None:

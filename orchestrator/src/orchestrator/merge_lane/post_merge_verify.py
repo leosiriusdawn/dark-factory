@@ -682,7 +682,7 @@ class _PostMergeVerify:
         self._deliver_verdict(verify, facts)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
-            return await red_verify_outcome(verify, self._red_verify_context(facts))
+            return await red_verify_outcome(verify, self._red_verify_context(verify, facts))
         return await self._pass_outcome(verify)
 
     def _remote_spec(self, spec: MergeVerifySpec) -> MergeVerifySpec:
@@ -1077,7 +1077,7 @@ class _PostMergeVerify:
                 'Task %s: the verdict of merge %s did not reach the lane', self.task_id, self.merge_sha,
             )
 
-    def _red_verify_context(self, facts: VerdictFacts | None) -> RedVerifyContext:
+    def _red_verify_context(self, verify: VerifyResult, facts: VerdictFacts | None) -> RedVerifyContext:
         # HOST-AFFINITY (task 2565): recorded, never steered by.  getattr's
         # True default covers a runner-like object that omits is_local.
         return RedVerifyContext(
@@ -1098,16 +1098,16 @@ class _PostMergeVerify:
             # The schedule's Mode has no `on` until leaf C1, so every failing file counts as stale.
             stale_files=None,
             member_task_ids=self._member_task_ids,
-            will_be_scanned=self._will_be_scanned(facts),
+            will_be_scanned=self._will_be_scanned(verify, facts),
         )
 
-    def _will_be_scanned(self, facts: VerdictFacts | None) -> bool:
-        """Whether the culprit scan takes this red: a batch of two or more, a live scan, and no blocker."""
-        failing = None if facts is None else facts.failing
-        return (
-            self.chain_items >= 2 and self.known_red is not None and self.known_red.scanning()
-            and failing is not None and failing.blocker is None
-        )
+    def _will_be_scanned(self, verify: VerifyResult, facts: VerdictFacts | None) -> bool:
+        """Whether the culprit scan takes this red, by its one rule
+        (``merge_lane/scan_lane.py::ScanQueue.would_scan``), over the tree the scan queue is later handed."""
+        if self.known_red is None:
+            return False
+        tree = None if self.schedule_tree is None else self.schedule_tree.tree
+        return self.known_red.would_scan(self.chain_items, facts, tree, verify)
 
     async def _pass_outcome(self, verify: VerifyResult) -> MergeOutcome | None:
         withheld = await self._withheld_partial_pass(verify)
