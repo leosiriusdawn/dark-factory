@@ -32,6 +32,7 @@ from shared.safe_io import atomic_write_text
 __all__ = [
     'FLEET_DEPLOY_CLOCK',
     'FM_DEPLOY_CLOCK',
+    'FM_DRAIN_MAX_WAIT_SECS',
     'FM_ON_MERGE_CLOCK',
     'FM_ON_MERGE_MIN_INTERVAL_SECS',
     'HEARTBEAT_DIR',
@@ -110,6 +111,7 @@ PROTECTED_FILES: Final[tuple[FleetFile, ...]] = (
 HEARTBEAT_DIR: Final = FleetFile('data/fleet', 'ORCH_FLEET_DIR', True)
 
 FM_ON_MERGE_MIN_INTERVAL_SECS: Final[int] = 14400
+FM_DRAIN_MAX_WAIT_SECS: Final[int] = 7200
 
 # Derived from the source and pinned by tests/scripts/test_watched_paths_import_closure.py.
 WATCH_CLOSURE: Final[Mapping[Tier, tuple[str, ...]]] = MappingProxyType({
@@ -142,7 +144,7 @@ _DEPLOY_CLOCKS: Final[Mapping[Tier, FleetFile]] = MappingProxyType({
 
 LEASE_MAX_AGE_SECS: Final[Mapping[Tier, int]] = MappingProxyType({
     Tier.ORCHESTRATOR_FLEET: 14400,
-    Tier.FUSED_MEMORY: 3600,
+    Tier.FUSED_MEMORY: 7800,
 })
 _LEASE_MAX_AGE_ENV: Final[Mapping[Tier, str]] = MappingProxyType({
     Tier.ORCHESTRATOR_FLEET: 'ORCH_FLEET_LEASE_MAX_AGE_SECS',
@@ -574,6 +576,9 @@ def _parser() -> argparse.ArgumentParser:
             verb.add_argument('--units', nargs='*', default=[])
         if name == 'set-units':
             verb.add_argument('units', nargs='*')
+    drain = verbs.add_parser('drain', help="read fused-memory's drain restart bounds")
+    drain_verbs = drain.add_subparsers(dest='drain_verb', required=True)
+    drain_verbs.add_parser('max-wait').set_defaults(handler=_drain_max_wait_verb)
     return parser
 
 
@@ -613,6 +618,11 @@ def _release_verb(_parser: argparse.ArgumentParser, args: argparse.Namespace) ->
 
 def _max_age_verb(_parser: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     print(lease_max_age_secs(args.tier))
+    return 0
+
+
+def _drain_max_wait_verb(_parser: argparse.ArgumentParser, _args: argparse.Namespace) -> int:
+    print(FM_DRAIN_MAX_WAIT_SECS)
     return 0
 
 

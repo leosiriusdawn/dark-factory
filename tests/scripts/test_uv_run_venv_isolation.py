@@ -136,6 +136,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/lock-charter-drift-check.sh",
         "scripts/memory-metadata-coverage-census.sh",
         "scripts/rerun_cap_tainted.sh",
+        "scripts/restart-fused-memory.sh",
         "scripts/return-brief.sh",
         "scripts/timeout-headroom-selfcheck.sh",
         "scripts/transcript-retention-sweep.sh",

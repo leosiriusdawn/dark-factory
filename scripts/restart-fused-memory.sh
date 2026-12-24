@@ -10,8 +10,14 @@ set -euo pipefail
 #                      #   flight, restart between cycles (or after the
 #                      #   ~35-min cap)
 #   --now              # bypass the gate, restart immediately
-#   --drain            # signal SIGUSR1 to drain recon first, wait for the
-#                      #   drained marker, restart
+#   --drain            # signal SIGUSR1 to drain recon first, wait up to the
+#                      #   shared drain bound (`fleet_coordination drain
+#                      #   max-wait`, or DRAIN_TIMEOUT) for the drained
+#                      #   marker, restart; a timed-out drain files one
+#                      #   urgent escalation first, waits at most
+#                      #   DRAIN_ESCALATION_SUBMIT_TIMEOUT for it, and never
+#                      #   lets it block the restart; a SIGUSR1 that cannot
+#                      #   be sent skips the wait and restarts at once
 # HOW to restart:
 #   (no flag)          # `systemctl --user restart fused-memory`
 #   --rebind-socket    # adopt the committed fused-memory.socket template,
@@ -25,6 +31,16 @@ set -euo pipefail
 # installs or restarts anything, unless --lease-wait SECS (default 5, capped
 # at the tier's lease max-age) outlasts the holder. The entry names
 # fused-memory.service only from the restart step on.
+#
+# A DRAIN IS NEVER ABANDONED: once SIGUSR1 is sent, every exit before the
+# restart step (TERM, INT, a set -e error) still issues `systemctl --user
+# restart --no-block fused-memory`, with the exit status unchanged; only
+# SIGKILL skips it. The restart is issued before the abandoned-drain log
+# line, so a stderr that cannot be written (a closed SSH tty, a dead
+# `| tee`) does not skip it. A 75, and a 70 from the bound and lock reads
+# (`path sweep-lock`, `lease max-age`, `lease acquire`, `drain max-wait`),
+# come before the signal and restart nothing; a 70 from `lease set-units`
+# comes after it and still restarts.
 #
 # Exit statuses: 0, 1 (health), 2 (usage), 70 (the fleet_coordination CLI
 # failed; nothing was written), 75 (refused); --rebind-socket otherwise exits
@@ -54,11 +70,9 @@ RECON_GATE_TIMEOUT="${RECON_GATE_TIMEOUT:-2100}"          # 35 min cap
 RECON_GATE_POLL_INTERVAL="${RECON_GATE_POLL_INTERVAL:-15}"
 CURL_MAX_TIME="${CURL_MAX_TIME:-5}"
 
-# --drain: cycle-scale wait for the drained marker (replaces the old 120s,
-# which was sized for the idle fast path; a genuine in-flight cycle runs
-# 9-30+ min — task 2702's drain now converges).
-DRAIN_TIMEOUT="${DRAIN_TIMEOUT:-2100}"
 DRAIN_POLL_INTERVAL="${DRAIN_POLL_INTERVAL:-5}"
+# Matches scripts/_watchdog_crash_loop.py::CRASH_LOOP_SUBMIT_TIMEOUT_SECS; the fm lease max-age counts it (shared/tests/test_fleet_coordination.py).
+DRAIN_ESCALATION_SUBMIT_TIMEOUT="${DRAIN_ESCALATION_SUBMIT_TIMEOUT:-60}"
 
 HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-30}"
 
@@ -125,6 +139,19 @@ fleet_cli() {
     fi
 }
 
+drain_signalled=0
+
+on_exit() {
+    # Restart first, SIGPIPE ignored, every command guarded: an unwritable stderr can neither skip the restart nor replace the earned status.
+    local rc=$?
+    trap '' PIPE
+    if [[ $drain_signalled -eq 1 ]]; then
+        systemctl --user restart --no-block "$SERVICE" || true
+        echo "WARNING: drain abandoned: exiting ${rc} after SIGUSR1, before the restart step; issued systemctl --user restart --no-block ${SERVICE}" >&2 || true
+    fi
+    release_lease
+}
+
 release_lease() {
     # Removes the entry only while it names this pid (C2 L5); `|| true`
     # because this is the EXIT trap and must not replace the earned status.
@@ -142,7 +169,7 @@ if [[ $LEASE_WAIT_SECS -gt $LEASE_MAX_AGE ]]; then
     echo "capping --lease-wait ${LEASE_WAIT_SECS} at the fused-memory lease max-age, ${LEASE_MAX_AGE}s" >&2
     LEASE_WAIT_SECS="$LEASE_MAX_AGE"
 fi
-trap release_lease EXIT
+trap on_exit EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 mkdir -p "$(dirname "$SWEEP_LOCK")"
@@ -167,13 +194,100 @@ publish_restart_unit() {
     fi
 }
 
+read_recon_busy() {
+    # One /health read, classified: the verdict on line 1, then one
+    # recon_busy_cycle line per running run. An unreachable /health reads
+    # as "unreachable", never as a failure.
+    curl -s --max-time "$CURL_MAX_TIME" "$HEALTH_URL" | python3 "$SCRIPT_DIR/recon_busy_check.py" || true
+}
+
+file_drain_timeout_escalation() {
+    # Best-effort: always returns 0, so the restart that follows is never
+    # blocked or skipped.
+    local bound=$1 bound_source=$2 elapsed=$3 busy_runs=$4
+    local task_id="fused-memory-drain-timeout"
+    local UV_RESOLVED queue_dir uv_rc=0 queue_rc=0 submit_rc=0
+    if ! source "$SCRIPT_DIR/lib/resolve_uv.sh"; then
+        echo "WARNING: ${task_id} escalation not filed: cannot load $SCRIPT_DIR/lib/resolve_uv.sh" >&2
+        return 0
+    fi
+    UV_RESOLVED="$(require_uv_bin)" || uv_rc=$?
+    if [[ $uv_rc -ne 0 ]]; then
+        echo "WARNING: ${task_id} escalation not filed: uv did not resolve (status ${uv_rc})" >&2
+        return 0
+    fi
+    queue_dir="$(PYTHONPATH="$REPO_DIR/shared/src${PYTHONPATH:+:$PYTHONPATH}" python3 -c \
+        'import sys; from shared.project_layout import escalation_queue_dir; print(escalation_queue_dir(sys.argv[1]))' \
+        "$REPO_DIR")" || queue_rc=$?
+    if [[ $queue_rc -ne 0 ]]; then
+        echo "WARNING: ${task_id} escalation not filed: the escalation queue dir did not resolve (status ${queue_rc})" >&2
+        return 0
+    fi
+    timeout "$DRAIN_ESCALATION_SUBMIT_TIMEOUT" "$UV_RESOLVED" run --no-sync --project "$REPO_DIR/escalation" \
+        escalation submit \
+        --queue-dir "$queue_dir" \
+        --task "$task_id" \
+        --severity urgent \
+        --category infra_issue \
+        --agent-role harness-fused-memory-restart \
+        --summary "fused-memory drain timed out after ${elapsed}s (bound ${bound}s); restarting fused-memory now, which cuts any reconciliation run still running" \
+        --detail "restart-fused-memory.sh --drain sent SIGUSR1 but saw no '${DRAIN_MARKER}' journal line within the ${bound}s bound (${bound_source}). It is restarting fused-memory now, after ${elapsed}s. Runs the restart cuts, from /health recon_busy: ${busy_runs}" \
+        || submit_rc=$?
+    if [[ $submit_rc -eq 0 ]]; then
+        echo "Filed the ${task_id} escalation."
+        return 0
+    fi
+    local why=""
+    if [[ $submit_rc -eq 124 ]]; then
+        why=" (cut at the ${DRAIN_ESCALATION_SUBMIT_TIMEOUT}s bound)"
+    fi
+    echo "WARNING: ${task_id} escalation not filed: escalation submit exited ${submit_rc}${why}" >&2
+    return 0
+}
+
+wait_for_drain() {
+    # Polls for the drained marker up to DRAIN_TIMEOUT; on a timeout, logs
+    # the runs the restart will cut and files the escalation.
+    local drain_start drain_deadline drained=0 journal elapsed busy_output busy_runs
+    drain_start=$SECONDS
+    drain_deadline=$((drain_start + DRAIN_TIMEOUT))
+    while [[ $SECONDS -lt $drain_deadline ]]; do
+        # Pure-bash substring match (no pipeline): `grep -q` exits the
+        # instant it finds a match, which can lose the SIGPIPE race against
+        # a still-writing journalctl on a burst larger than the pipe
+        # buffer (plausible during an active recon cycle — exactly when
+        # --drain is used). Since this pipeline is an `if` condition,
+        # `set -e` would not abort on that SIGPIPE — the condition would
+        # just silently evaluate false, missing a marker it actually saw
+        # and spinning to the full DRAIN_TIMEOUT (task 3838).
+        journal="$(journalctl --user -u "$SERVICE" --since "10 seconds ago" --no-pager -q || true)"
+        if [[ "$journal" == *"$DRAIN_MARKER"* ]]; then
+            echo "${DRAIN_MARKER}."
+            drained=1
+            break
+        fi
+        sleep "$DRAIN_POLL_INTERVAL"
+    done
+
+    if [[ $drained -eq 0 ]]; then
+        elapsed=$((SECONDS - drain_start))
+        busy_output="$(read_recon_busy)"
+        if [[ "$busy_output" == *$'\n'* ]]; then
+            busy_runs="${busy_output#*$'\n'}"
+        else
+            busy_runs="none listed (recon_busy verdict: ${busy_output})"
+        fi
+        echo "WARNING: Drain timed out after ${elapsed}s (bound ${DRAIN_TIMEOUT}s); restarting anyway, which cuts these runs: ${busy_runs}" >&2
+        file_drain_timeout_escalation "$DRAIN_TIMEOUT" "$drain_bound_source" "$elapsed" "$busy_runs"
+    fi
+}
+
 # 1. DEFAULT: defer while a full recon cycle is in flight.
 if [[ "$gate" == "recon" ]]; then
     echo "recon_gate: polling ${HEALTH_URL} for in-flight reconciliation cycles (cap ${RECON_GATE_TIMEOUT}s)"
     gate_start=$SECONDS
     while true; do
-        body="$(curl -s --max-time "$CURL_MAX_TIME" "$HEALTH_URL" || true)"
-        gate_output="$(printf '%s' "$body" | python3 "$SCRIPT_DIR/recon_busy_check.py" || true)"
+        gate_output="$(read_recon_busy)"
         # Pure-bash first-line extraction (no pipeline): a `head -n1`
         # consumer can lose the SIGPIPE race against a still-writing
         # producer once gate_output exceeds the pipe buffer (many
@@ -207,30 +321,19 @@ fi
 # 2. --drain: signal the harness to stop new cycles and finish current ones,
 #    then wait for the drained marker before restarting.
 if [[ "$gate" == "drain" ]]; then
-    echo "Draining fused-memory recon (SIGUSR1 via systemctl kill)..."
-    systemctl --user kill --kill-who=main --signal=SIGUSR1 "$SERVICE" \
-        || echo "WARNING: failed to signal ${SERVICE}; proceeding to drain wait anyway." >&2
-
-    drain_deadline=$((SECONDS + DRAIN_TIMEOUT))
-    while [[ $SECONDS -lt $drain_deadline ]]; do
-        # Pure-bash substring match (no pipeline): `grep -q` exits the
-        # instant it finds a match, which can lose the SIGPIPE race against
-        # a still-writing journalctl on a burst larger than the pipe
-        # buffer (plausible during an active recon cycle — exactly when
-        # --drain is used). Since this pipeline is an `if` condition,
-        # `set -e` would not abort on that SIGPIPE — the condition would
-        # just silently evaluate false, missing a marker it actually saw
-        # and spinning to the full DRAIN_TIMEOUT (task 3838).
-        journal="$(journalctl --user -u "$SERVICE" --since "10 seconds ago" --no-pager -q || true)"
-        if [[ "$journal" == *"$DRAIN_MARKER"* ]]; then
-            echo "${DRAIN_MARKER}."
-            break
-        fi
-        sleep "$DRAIN_POLL_INTERVAL"
-    done
-
-    if [[ $SECONDS -ge $drain_deadline ]]; then
-        echo "WARNING: Drain timed out after ${DRAIN_TIMEOUT}s, proceeding with restart anyway." >&2
+    # Every measured reconciliation run finishes inside shared/src/shared/fleet_coordination.py::FM_DRAIN_MAX_WAIT_SECS; DRAIN_TIMEOUT overrides it.
+    drain_bound_source="DRAIN_TIMEOUT override"
+    if [[ -z "${DRAIN_TIMEOUT:-}" ]]; then
+        fleet_cli 0 drain max-wait
+        DRAIN_TIMEOUT="$_FLEET_CLI_OUT"
+        drain_bound_source="fleet_coordination FM_DRAIN_MAX_WAIT_SECS"
+    fi
+    echo "Draining fused-memory recon (SIGUSR1 via systemctl kill); waiting up to ${DRAIN_TIMEOUT}s for the drained marker..."
+    drain_signalled=1
+    if systemctl --user kill --kill-who=main --signal=SIGUSR1 "$SERVICE"; then
+        wait_for_drain
+    else
+        echo "WARNING: failed to signal ${SERVICE}; nothing is draining, so restarting now without the drain wait." >&2
     fi
 fi
 
@@ -247,11 +350,13 @@ if [[ "$rebind_socket" == 1 ]]; then
     echo "rebind_socket: installed $SCRIPT_DIR/fused-memory.socket.template as $UNIT_DIR/fused-memory.socket"
     echo "rebind_socket: stopping fused-memory (its ExecStopPost stops fused-memory.socket), then starting both"
     publish_restart_unit
+    drain_signalled=0
     systemctl --user stop fused-memory
     systemctl --user start fused-memory.socket fused-memory
 else
     echo "Restarting fused-memory..."
     publish_restart_unit
+    drain_signalled=0
     systemctl --user restart "$SERVICE"
 fi
 
