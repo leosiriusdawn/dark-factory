@@ -5,8 +5,9 @@ of running scans. The merger hands it each dispatched entry's verdict as an
 ``EntryVerdict``; a red batch it can scan begins a scan in the batch state,
 and the queue runs open scans one at a time through a ``ScanRunner``
 (``CulpritScanRunner`` over ``culprit_scan.run_scan`` in production). A
-scan's verdict is applied to the batch state with no await, a ``merge_scan``
-row records it, and the merger is woken. A supervisor abandons a scan whose
+scan's verdict is first read through the known-red book (an await), then
+applied to the batch state in one step with no await; a ``merge_scan`` row
+records it, and the merger is woken. A supervisor abandons a scan whose
 run dies or outlives twice its trees' budget; an open scan reached while
 ``scan`` is off is abandoned unrun; a scan the lane's shutdown interrupts
 stays open and runs again after the restart (S3); a drain that dies turns
@@ -21,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 import logging
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -541,19 +543,22 @@ class ScanQueue:
         waited = self._waited(scan.observation_id)
         self._running = scan.observation_id
         try:
-            ran: tuple[TreeRun, ...] | _Abandoned = await self._supervised(runner, scan)
+            runs = await self._supervised(runner, scan)
         except _Abandoned as abandoned:
-            ran = abandoned
+            settle = functools.partial(self._settle_abandoned, scan, abandoned.reason, waited)
+            attempted = ScanEnd.ABANDONED
+        else:
+            settle = functools.partial(self._apply, scan, runs, waited)
+            attempted = ScanEnd.APPLIED
         finally:
             self._running = None
-        attempted = ScanEnd.ABANDONED if isinstance(ran, _Abandoned) else ScanEnd.APPLIED
         try:
-            if isinstance(ran, _Abandoned):
-                self._abandon(scan, ran.reason, waited)
-            else:
-                await self._apply(scan, ran, waited)
+            await settle()
         except Exception:
             self._contain_settle_failure(scan, attempted)
+
+    async def _settle_abandoned(self, scan: ScanInput, reason: AbandonReason, waited: float | None) -> None:
+        self._abandon(scan, reason, waited)
 
     def _contain_settle_failure(self, scan: ScanInput, attempted: ScanEnd) -> None:
         """Abandon *scan* if settling it as *attempted* left it open, so the drain moves on; one L1 per start.
