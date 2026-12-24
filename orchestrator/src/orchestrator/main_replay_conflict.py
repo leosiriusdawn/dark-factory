@@ -159,9 +159,8 @@ async def probe_main_replay(
 
     The replay is onto *main_ref* alone, or onto *main_ref* merged with the
     recorded base when the own commits sit on that unlanded base and its
-    edges are recorded: a later start is built on that work again while its
-    task is sealed.  Main and that base not merging, or edges that do not
-    read, is :class:`ProbeUnknown`.
+    edges are recorded.  Main and that base not merging, or edges that do
+    not read, is :class:`ProbeUnknown`.
 
     *main_ref* is pinned once.  A verdict is returned only when the tip, the
     stack-base record and *main_ref* read the same after the replay as before
@@ -220,10 +219,9 @@ async def _replay_target(
     run: GitRunner, repo_root: Path, *,
     main: str, record: StackBaseRead, upstream: str, ledger: StackBaseLedger,
 ) -> str | ProbeUnknown:
-    """The commit the own work after *upstream* replays onto: *main*, merged in
-    the object store with the recorded base when the own work sits on it and
-    its edges are recorded.  A record without edges names no task a start is
-    built on, so it replays onto *main* alone."""
+    """The commit the own work after *upstream* replays onto: *main*, or
+    *main* merged in the object store with the recorded base when the own
+    work sits on it and its edges are recorded."""
     base = record.base
     if base is None or upstream == main:
         return main
@@ -233,9 +231,13 @@ async def _replay_target(
     if edges.state is StackRecordState.ABSENT:
         return main
     merged = await merge_in_object_store(run, repo_root, ours=main, theirs=base)
+    if merged.outcome is TreeMergeOutcome.CONFLICT:
+        conflicted = ', '.join(merged.conflicted_paths)
+        return ProbeUnknown(f'main {main} and the recorded base {base} do not merge: {conflicted}')
     if merged.outcome is not TreeMergeOutcome.CLEAN or merged.tree is None:
-        why = ', '.join(merged.conflicted_paths) or merged.detail
-        return ProbeUnknown(f'main {main} and the recorded base {base} do not merge: {why}')
+        return ProbeUnknown(
+            f'main {main} and the recorded base {base} could not be merged: {merged.detail}',
+        )
     return (await git_out(
         run, repo_root, 'commit-tree', merged.tree, '-p', main, '-p', base,
         '-m', 'replay probe target',

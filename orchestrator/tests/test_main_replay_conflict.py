@@ -212,17 +212,30 @@ class TestProbeMainReplay:
 
         assert isinstance(probed, ProbeUnknown), probed
         assert scene.upstream in probed.detail
+        assert f'do not merge: {P_FILE}' in probed.detail
+
+    async def test_main_and_a_recorded_base_that_git_cannot_merge_is_unknown(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await build_built_base_replay(await make_repo(tmp_path / 'repo'))
+        run = FailingGitRunner('merge-tree')
+
+        probed = await _probe(scene, run=run)
+
+        assert isinstance(probed, ProbeUnknown), probed
+        assert f'{scene.upstream} could not be merged: fatal: injected failure' in probed.detail
+        assert run.count('merge-tree') == 1
 
     async def test_unreadable_edges_of_the_recorded_base_is_unknown(self, tmp_path: Path) -> None:
         scene = await build_built_base_replay(await make_repo(tmp_path / 'repo'))
-        await git(
-            scene.root, 'update-ref',
-            f'{BASE_EDGES_REF_NAMESPACE}{scene.upstream}/edges/bogus/X', scene.upstream,
-        )
+        bogus = f'{BASE_EDGES_REF_NAMESPACE}{scene.upstream}/edges/bogus/X'
+        await git(scene.root, 'update-ref', bogus, scene.upstream)
 
         probed = await _probe(scene)
 
         assert isinstance(probed, ProbeUnknown), probed
+        assert f'the edges of the recorded base {scene.upstream} are unreadable' in probed.detail
+        assert bogus in probed.detail
 
     async def test_clean_own_commits_are_clean(self, tmp_path: Path) -> None:
         scene = await _scene(tmp_path, build_clean_replay)
