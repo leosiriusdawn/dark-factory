@@ -16,6 +16,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from _triage_gate_fixtures import START, CohortSpec, build_ops, with_live_evidence
+from _triage_gate_fixtures import inputs as gate_inputs
 
 from fused_memory.maintenance.link_heal import Verdict
 from fused_memory.maintenance.triage_audit import (
@@ -45,6 +47,7 @@ from fused_memory.maintenance.triage_cohort import (
     reader_answers,
     write_cost,
 )
+from fused_memory.maintenance.triage_gates import GateReason, evaluate_rollout
 from fused_memory.maintenance.triage_readers import Clutter, Question, ReaderId
 from fused_memory.maintenance.triage_sweep_evidence import (
     AdjudicatorFingerprint,
@@ -141,6 +144,7 @@ def _trial(
     measures: TrialMeasures | None = None,
     work: WorkState = WorkState.DONE,
     linked_parent_id: str | None = None,
+    related_earlier_id: str | None = None,
     purged: bool = False,
     erased: bool = False,
 ) -> EvaluatedTrial:
@@ -162,6 +166,7 @@ def _trial(
         parent_sha256=_sha(f'parent text {write_key}'),
         child_sha256=_sha(f'child text {write_key}'),
         linked_parent_id=linked_parent_id or (f'parent-{write_key}' if linked else None),
+        related_earlier_id=related_earlier_id,
     )
     return EvaluatedTrial(
         evidence=TrialEvidence(
@@ -720,6 +725,97 @@ def _reopened(op_id: str, owed_since: datetime) -> CohortOp:
         op_id, parent_id='p1', action=ObservedAction.STANDALONE, owed_since=owed_since,
         last_resolved=ResolvedEvidence(readers=answers),
     )
+
+
+# ---------------------------------------------------------------------------
+# Delivery, derived from the receipt for treated separations
+# ---------------------------------------------------------------------------
+
+
+def _delivered(trial: EvaluatedTrial, arm: Arm = Arm.TREATED) -> bool | None:
+    (op,) = cohort_ops(_snapshot((), ()), [trial], arm_of=lambda _record: arm, now=NOW)
+    return op.delivered
+
+
+@pytest.mark.parametrize(('action', 'reference', 'linked_parent', 'delivered'), [
+    (ObservedAction.STANDALONE, None, None, True),
+    (ObservedAction.STANDALONE_WITH_PREVIEW, 'parent-w', None, True),
+    (ObservedAction.STANDALONE_WITH_PREVIEW, None, None, False),
+    (ObservedAction.STANDALONE_WITH_PREVIEW, 'parent-other', None, False),
+    (ObservedAction.STANDALONE, 'parent-w', None, False),
+    # The write fell back to its baseline amendment: the receipt linked the pair's parent.
+    (ObservedAction.STANDALONE, None, 'parent-w', False),
+    (ObservedAction.STANDALONE_WITH_PREVIEW, 'parent-w', 'parent-w', False),
+])
+def test_a_treated_separation_is_delivered_exactly_as_its_receipt_shows(
+    action: ObservedAction, reference: str | None, linked_parent: str | None, delivered: bool,
+) -> None:
+    trial = _trial(
+        'w', linked=linked_parent is not None, linked_parent_id=linked_parent,
+        action=action, related_earlier_id=reference,
+    )
+    assert _delivered(trial) is delivered
+
+
+@pytest.mark.parametrize(('arm', 'action'), [
+    (Arm.TREATED, ObservedAction.KEEP),
+    (Arm.SHADOW, ObservedAction.STANDALONE),
+    (Arm.CONTROL, ObservedAction.STANDALONE_WITH_PREVIEW),
+])
+def test_delivery_stays_unknown_off_a_treated_separation(arm: Arm, action: ObservedAction) -> None:
+    linked = action is ObservedAction.KEEP
+    assert _delivered(_trial('w', linked=linked, action=action), arm) is None
+
+
+def _derived_canary(undelivered: str | None = None) -> tuple[list[CohortOp], str]:
+    """A canary cohort whose treated changes carry the delivery cohort_ops derives from standalone receipts."""
+    treated = CohortSpec(
+        writes=120, linked=60, matched_wrong=20, matched_useful=40, vetoed_wrong=5, vetoed_useful=1,
+        preview_wrong=2, preview_useful=1, avoided=(5, 4), lost=(1, 1), distracting=(0, 0), arm=Arm.TREATED,
+    )
+    controls = CohortSpec(
+        writes=1000, linked=500, matched_wrong=150, matched_useful=350, vetoed_wrong=0, vetoed_useful=0,
+        arm=Arm.CONTROL,
+    )
+    ops = [
+        *with_live_evidence(build_ops(treated, span=7 * timedelta(days=1), prefix='treated')),
+        *with_live_evidence(build_ops(controls, span=7 * timedelta(days=1), prefix='control')),
+    ]
+    first = ''
+    derived: list[CohortOp] = []
+    for op in ops:
+        if op.arm is Arm.TREATED and op.changed:
+            first = first or op.op_id
+            preview = op.action is ObservedAction.STANDALONE_WITH_PREVIEW
+            reference = f'parent-{op.op_id}' if preview else None
+            if op.op_id == undelivered:
+                reference = 'parent-elsewhere' if preview else 'parent-unasked'
+            trial = _trial(op.op_id, linked=False, action=op.action, related_earlier_id=reference)
+            op = dataclasses.replace(op, delivered=_delivered(trial))
+        derived.append(op)
+    return derived, first
+
+
+def _undelivered_findings(ops: list[CohortOp]) -> list[Any]:
+    decision = evaluate_rollout(gate_inputs(ops, phase=Phase.CANARY, now=START + timedelta(days=7, hours=1)))
+    return [
+        finding for finding in decision.findings
+        if GateReason.UNDELIVERED_CHANGE in (finding.reason, finding.check)
+    ]
+
+
+def test_a_canary_whose_treated_changes_were_delivered_raises_no_delivery_finding() -> None:
+    ops, _ = _derived_canary()
+    assert all(op.delivered is True for op in ops if op.arm is Arm.TREATED and op.changed)
+    assert _undelivered_findings(ops) == []
+
+
+def test_an_undelivered_treated_change_is_harm_naming_its_op() -> None:
+    _, first = _derived_canary()
+    ops, _ = _derived_canary(undelivered=first)
+    (finding,) = _undelivered_findings(ops)
+    assert finding.reason is GateReason.UNDELIVERED_CHANGE
+    assert finding.op_ids == (first,)
 
 
 def test_a_change_without_the_parent_it_separates_from_is_refused() -> None:
