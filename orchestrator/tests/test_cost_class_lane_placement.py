@@ -17,6 +17,7 @@ from pathlib import Path
 
 import df_pytest_cost_class
 import pytest
+from _group_led_probes import ProbeCommand, group_led_probes
 from _orch_helpers import env_resolving_running_interpreter
 from shared.lane_probe import LANE_ROLE_VARIABLE, OFFLINE_LANE_ROLE
 from shared.pytest_mark_grammar import marker_name
@@ -229,25 +230,18 @@ def test_a_ruled_large_test_leaves_every_gate_for_one_lane_entry(
 def test_every_cost_class_lane_entry_collects_something(monkeypatch: pytest.MonkeyPatch) -> None:
     """The entries collect concurrently, so the test costs the slowest one rather than their sum."""
     env = env_resolving_running_interpreter({k: v for k, v in os.environ.items() if k != 'PYTEST_ADDOPTS'})
-    probes: dict[str, subprocess.Popen[str]] = {}
+    commands = {
+        entry.name: ProbeCommand((*shlex.split(entry.command), '--collect-only', '-q'), REPO_ROOT / lane.directory)
+        for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch))
+    }
     failures: list[str] = []
-    try:
-        for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch)):
-            probes[entry.name] = subprocess.Popen(
-                [*shlex.split(entry.command), '--collect-only', '-q'],
-                cwd=REPO_ROOT / lane.directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            )
+    with group_led_probes(commands, env=env) as probes:
         for name, probe in probes.items():
             stdout, stderr = probe.communicate()
             if probe.returncode != 0:
                 failures.append(f'{name}: exit {probe.returncode}\n{stdout}\n{stderr}')
             elif '::' not in stdout:
                 failures.append(f'{name} collected nothing:\n{stdout}')
-    finally:
-        for probe in probes.values():
-            if probe.poll() is None:
-                probe.kill()
-            probe.communicate()
     assert failures == [], '\n\n'.join(failures)
 
 
