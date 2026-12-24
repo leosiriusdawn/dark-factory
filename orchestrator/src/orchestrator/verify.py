@@ -6294,6 +6294,11 @@ class VerifyResult:
         return '\n\n'.join(sections) if sections else self.summary
 
 
+def failing_ids_not_passed_over(result: VerifyResult) -> list[str]:
+    """The failing ids *result*'s test output names, less the known-red checks it passed over."""
+    return not_passed_over(_extract_failing_test_ids(result.test_output), result.over_known_red)
+
+
 def _verify_scope_name(scope_tag: str) -> str:
     """A uuid-unique transient verify-scope unit name for *scope_tag*.
 
@@ -12147,7 +12152,7 @@ async def _wholly_preexisting_after_flake_gate(
     baseline lookup. ``flake_gate_secs`` is set once the re-run worktree was asked for.
     """
     preexisting = ProbeDecision(ProbePath.BASELINE_HIT, ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING)
-    if not _extract_failing_test_ids(failing_result.test_output):
+    if not failing_ids_not_passed_over(failing_result):
         return preexisting
     cache_key = _mu_fork_confirmed_red_key(main_sha, branch_ids)
     cached = _PROBE_CACHE.get(cache_key)
@@ -12423,7 +12428,7 @@ def probed_failure(result: VerifyResult) -> ProbedFailure:
     """*result* as the contagion guard's record names the failure it was asked about (task 12045)."""
     units = None if result.units is None else verify_evidence.units_from_wire(result.units)
     return ProbedFailure.of(
-        result.category or '', result.cause_hint, units, _extract_failing_test_ids(result.test_output),
+        result.category or '', result.cause_hint, units, failing_ids_not_passed_over(result),
     )
 
 
@@ -12490,7 +12495,7 @@ def _entry_shadows(
             return tip_seeded, None
         prefixes = {mc.prefix for mc in module_configs} | config.module_configs_or_empty.keys()
         return tip_seeded, _ids_wholly_in_baseline(
-            _extract_failing_test_ids(failing_result.test_output), known_failing_ids_on_main(main_sha), prefixes,
+            failing_ids_not_passed_over(failing_result), known_failing_ids_on_main(main_sha), prefixes,
         )
     except Exception:
         logger.debug('verify_failure_is_preexisting_on_main: entry shadow facts unreadable', exc_info=True)
@@ -15494,9 +15499,7 @@ async def confirm_isolated_rerun_verdict(
                 reason='other_leg_failed',
             )
 
-        node_ids = not_passed_over(
-            _extract_failing_test_ids(failing_result.test_output), failing_result.over_known_red,
-        )
+        node_ids = failing_ids_not_passed_over(failing_result)
         failing_output = _FailingOutput(failing_result.test_output)
         # PRECONDITION, merge_gate only: a leg that reached no test verdict, or
         # a worker death, means the named failures are not the only unmeasured
