@@ -2116,3 +2116,107 @@ class TestRelatedNoteReference:
         refusal = await _refused(_store(tmp_path))
 
         assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
+
+
+class TestVerdictBeforeSettle:
+    """A live verdict recorded while the trial is OFFERED sticks, and its pair stays where it can be evaluated."""
+
+    _SEPARATED = {'action': ObservedAction.STANDALONE, 'keep_reason': None, 'keep_check': None}
+
+    async def _offered(self, store: TriageStore, write_key: str) -> tuple[EpochState, TrialRecord, TrialPair]:
+        epoch = await _shadow(store)
+        pair = _pair(tag=f' [{write_key}]')
+        trial = await _enrolled(store, _measured_offer(epoch, write_key, _minutes(0), pair=pair))
+        return epoch, trial, pair
+
+    async def _row(self, store: TriageStore, epoch: EpochState) -> EvaluatedTrial:
+        (row,) = await store.evaluated_trials(epoch.epoch_id, limit=10)
+        return row
+
+    @pytest.mark.asyncio
+    async def test_a_verdict_recorded_while_offered_sticks(self, roomy_store: TriageStore):
+        _, trial, _ = await self._offered(roomy_store, 'wk-v')
+        before = await roomy_store.pending_count()
+
+        await roomy_store.finish_work(trial.key, verdict=_verdict())
+
+        evidence = await roomy_store.trial_evidence('op-wk-v')
+        assert evidence is not None
+        assert evidence.verdict == _verdict()
+        assert (evidence.record.state, evidence.record.work) == (TrialState.OFFERED, WorkState.DONE)
+        assert await roomy_store.pending_count() == before - 1
+
+    @pytest.mark.asyncio
+    async def test_a_kept_link_keeps_its_pair_bound_to_the_stored_id(self, roomy_store: TriageStore):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-k')
+        await roomy_store.finish_work(trial.key, verdict=_verdict())
+
+        settled = await roomy_store.settle(_linked('op-wk-k', _minutes(1), pair.parent_id, ids=('m-wk-k',)))
+
+        assert settled.outcome is SettleOutcome.SETTLED
+        row = await self._row(roomy_store, epoch)
+        assert row.pair == pair
+        assert row.evidence.verdict == _verdict()
+        await roomy_store.erase_memory('m-wk-k', at=_minutes(2))
+        row = await self._row(roomy_store, epoch)
+        assert row.pair is None and row.pair_erased
+
+    @pytest.mark.asyncio
+    async def test_a_separation_with_a_standalone_receipt_keeps_its_pair(self, roomy_store: TriageStore):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-s')
+        verdict = _verdict(**self._SEPARATED)
+        await roomy_store.finish_work(trial.key, verdict=verdict)
+
+        await roomy_store.settle(_linked('op-wk-s', _minutes(1), None, ids=('m-wk-s',)))
+
+        row = await self._row(roomy_store, epoch)
+        assert row.pair == pair
+        assert row.evidence.verdict == verdict
+        await roomy_store.erase_memory('m-wk-s', at=_minutes(2))
+        assert (await self._row(roomy_store, epoch)).pair is None
+
+    @pytest.mark.asyncio
+    async def test_work_ended_without_a_verdict_drops_the_pair(self, roomy_store: TriageStore):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-n')
+        await roomy_store.finish_work(trial.key)
+
+        await roomy_store.settle(_linked('op-wk-n', _minutes(1), pair.parent_id, ids=('m-wk-n',)))
+
+        row = await self._row(roomy_store, epoch)
+        assert row.pair is None and not row.pair_erased
+
+    @pytest.mark.asyncio
+    async def test_a_keep_verdict_with_a_standalone_receipt_drops_the_pair(self, roomy_store: TriageStore):
+        epoch, trial, _ = await self._offered(roomy_store, 'wk-ks')
+        await roomy_store.finish_work(trial.key, verdict=_verdict())
+
+        await roomy_store.settle(_linked('op-wk-ks', _minutes(1), None, ids=('m-wk-ks',)))
+
+        assert (await self._row(roomy_store, epoch)).pair is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('separated', [False, True])
+    async def test_an_erased_stored_id_drops_the_pair(self, roomy_store: TriageStore, separated: bool):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-e')
+        verdict = _verdict(**self._SEPARATED) if separated else _verdict()
+        await roomy_store.finish_work(trial.key, verdict=verdict)
+        await roomy_store.erase_memory('m-wk-e', at=_minutes(1))
+
+        parent = None if separated else pair.parent_id
+        await roomy_store.settle(_linked('op-wk-e', _minutes(2), parent, ids=('m-wk-e',)))
+
+        row = await self._row(roomy_store, epoch)
+        assert row.pair is None and row.pair_erased
+        assert row.evidence.verdict == verdict
+
+    @pytest.mark.asyncio
+    async def test_the_shadow_path_is_unchanged(self, roomy_store: TriageStore):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-sh')
+
+        await roomy_store.settle(_linked('op-wk-sh', _minutes(1), pair.parent_id, ids=('m-wk-sh',)))
+        assert (await self._row(roomy_store, epoch)).pair == pair
+        await roomy_store.finish_work(trial.key, verdict=_verdict())
+
+        row = await self._row(roomy_store, epoch)
+        assert row.pair == pair
+        assert row.evidence.verdict == _verdict()
