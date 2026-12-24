@@ -24,6 +24,7 @@ from _triage_controller_fixtures import (
 from _triage_observer_fixtures import (
     CHILD_TEXT,
     PARENT_TEXT,
+    POLICY,
     CandidateTransport,
     journal_write_op,
     live_request,
@@ -41,7 +42,9 @@ from fused_memory.server.triage_candidate_lane import CandidateLane
 from fused_memory.server.triage_worker import StoreLossWatch, TickReport, WorkerPasses
 from fused_memory.services.triage_controls import ControlFault, require_text_free
 from fused_memory.services.triage_evidence import (
+    ArmRequest,
     GapReason,
+    TransitionCause,
     TriageLimits,
     WatermarkSource,
     WorkState,
@@ -249,6 +252,26 @@ class TestSharedLane:
             report = await passes.run_tick(rig.clock())
 
             assert ControlFault.AUTH_LOST in report.faults
+
+    @pytest.mark.asyncio
+    async def test_a_rearmed_epoch_starts_clear_of_the_stopped_ones_auth_loss(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            transport = CandidateTransport({'live-k': refused()})
+            lane = _lane(rig, transport)
+            passes = _passes(rig, transport, lane=lane)
+            await passes.run_tick(rig.clock())
+            await lane.decide_live(live_request('live-k'), budget_seconds=15.0)
+            assert ControlFault.AUTH_LOST in (await passes.run_tick(rig.clock())).faults
+            epoch_id = rig.epoch.epoch_id
+            assert (await rig.store.stop(epoch_id, cause=TransitionCause.OPERATOR_STOP, at=rig.clock())).applied
+            armed = await rig.store.arm_epoch(ArmRequest(
+                release_id='rel-rearmed', policy_digest=POLICY, expected_prior_epoch=epoch_id, at=rig.clock(),
+            ))
+            assert armed.applied, armed.refusal
+
+            report = await passes.run_tick(rig.clock())
+
+            assert ControlFault.AUTH_LOST not in report.faults
 
 
 #: A pending queue of two, handed to the store and the worker alike.

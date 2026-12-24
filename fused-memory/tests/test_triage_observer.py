@@ -1026,9 +1026,10 @@ class TestScorePending:
         ops = await self._settled_pairs(settling, journal, reader, ['u-1', 'u-2'])
         transport = CandidateTransport()
 
-        summary = await settling.score_pending(
-            _lane(transport, clock), limit=50, decided_live=lambda record: True,
-        )
+        async def every_trial(_record: object) -> bool:
+            return True
+
+        summary = await settling.score_pending(_lane(transport, clock), limit=50, decided_live=every_trial)
 
         assert transport.sent == []
         assert summary.live_unrecorded == 2

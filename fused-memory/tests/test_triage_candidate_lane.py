@@ -24,7 +24,12 @@ from _triage_observer_fixtures import (
 
 from fused_memory.config.triage_rollout import TriageRolloutConfig
 from fused_memory.llm.openai_responses import ResponsesReply
-from fused_memory.server.triage_candidate import CandidateAction, CandidateDecision, KeepReason
+from fused_memory.server.triage_candidate import (
+    CallFault,
+    CandidateAction,
+    CandidateDecision,
+    KeepReason,
+)
 from fused_memory.server.triage_candidate_lane import (
     CANDIDATE_REQUESTS_IN_FLIGHT,
     Admission,
@@ -187,8 +192,8 @@ class TestBackoff:
         for offset in (0, 60, 89):
             clock.now = start + timedelta(seconds=offset)
             assert await _live(lane, 'lane-t2') is Admission.BACKING_OFF, offset
-            async with lane.background_pass(clock()) as mode:
-                assert mode is ScoreMode.SHED, offset
+            async with lane.background_pass() as scoring:
+                assert scoring.mode is ScoreMode.SHED, offset
         assert 'lane-t2' not in transport.arrived
         clock.now = start + timedelta(seconds=90)
         assert isinstance(await _live(lane, 'lane-t2'), CandidateDecision)
@@ -221,13 +226,13 @@ class TestBackoff:
         probe = asyncio.create_task(_live(lane, 'lane-p1'))
         await transport.entered('lane-p1')
         assert await _live(lane, 'lane-p2') is Admission.BACKING_OFF
-        async with lane.background_pass(clock()) as mode:
-            assert mode is ScoreMode.SHED
+        async with lane.background_pass() as scoring:
+            assert scoring.mode is ScoreMode.SHED
         transport.release('lane-p1')
         assert isinstance(await probe, CandidateDecision)
 
-        async with lane.background_pass(clock()) as mode:
-            assert mode is ScoreMode.SCORE
+        async with lane.background_pass() as scoring:
+            assert scoring.mode is ScoreMode.SCORE
         transport.release('lane-p2')
         assert isinstance(await _live(lane, 'lane-p2'), CandidateDecision)
 
@@ -237,8 +242,8 @@ class TestBackoff:
         lane = _lane(transport, clock)
         await self._backed_off(lane, transport, clock)
 
-        async with lane.background_pass(clock()) as mode:
-            assert mode is ScoreMode.PROBE
+        async with lane.background_pass() as scoring:
+            assert scoring.mode is ScoreMode.PROBE
             assert await _live(lane, 'lane-p2') is Admission.BACKING_OFF
         transport.release('lane-p2')
         assert isinstance(await _live(lane, 'lane-p2'), CandidateDecision)
@@ -262,8 +267,8 @@ class TestBackoff:
         self, lane: CandidateLane, transport: GatedTransport, clock: SettableClock,
     ) -> None:
         assert await _live(lane, 'lane-c') is Admission.BACKING_OFF
-        async with lane.background_pass(clock()) as mode:
-            assert mode is ScoreMode.SHED
+        async with lane.background_pass() as scoring:
+            assert scoring.mode is ScoreMode.SHED
         assert 'lane-c' not in transport.arrived
 
     @pytest.mark.asyncio
@@ -291,17 +296,19 @@ class TestBackoff:
 
     @pytest.mark.asyncio
     @pytest.mark.defect('review:15174:36f1e3eb8b4a')
-    async def test_a_background_failure_folded_at_an_earlier_tick_keeps_a_live_retry_after(
+    async def test_a_background_failure_folded_after_a_live_throttle_keeps_its_retry_after(
         self, clock: SettableClock,
     ):
         transport = GatedTransport({'lane-a': throttled(300)})
         transport.release('lane-a', 'lane-c')
         lane = _lane(transport, clock)
         start = clock()
-        clock.now = start + timedelta(seconds=10)
-        assert isinstance(await _live(lane, 'lane-a'), CandidateDecision)
+        async with lane.background_pass() as scoring:
+            assert scoring.mode is ScoreMode.SCORE
+            clock.now = start + timedelta(seconds=10)
+            assert isinstance(await _live(lane, 'lane-a'), CandidateDecision)
 
-        lane.record_pass(ScoreResult.FAILURE, start, retry_after_seconds=None)
+            scoring.fold(ScoreResult.FAILURE)
 
         for offset in (61, 309):
             clock.now = start + timedelta(seconds=offset)
@@ -311,6 +318,7 @@ class TestBackoff:
         assert isinstance(await _live(lane, 'lane-c'), CandidateDecision)
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:15174:0fa03c4f00bb')
     async def test_a_background_decision_parked_behind_a_throttled_live_one_makes_no_call(
         self, clock: SettableClock,
     ):
@@ -336,6 +344,7 @@ class TestBackoff:
         assert {await running, await preempted} & {Admission.PREEMPTED}
 
     @pytest.mark.asyncio
+    @pytest.mark.defect('review:15174:0fa03c4f00bb')
     async def test_a_parked_background_decision_needs_the_probe_once_the_lane_reopens(
         self, clock: SettableClock,
     ):
@@ -360,8 +369,8 @@ class TestBackoff:
         lane = _lane(transport, clock)
         await self._backed_off(lane, transport, clock)
 
-        async with lane.background_pass(clock()) as mode:
-            assert mode is ScoreMode.PROBE
+        async with lane.background_pass() as scoring:
+            assert scoring.mode is ScoreMode.PROBE
             assert isinstance(await lane.decide_background(live_request('lane-b1')), CandidateDecision)
 
     @pytest.mark.asyncio
@@ -390,3 +399,89 @@ class TestBackoff:
         await _live(lane, 'lane-k1')
 
         assert lane.auth_lost is True
+
+
+class TestBackgroundFold:
+    @pytest.mark.asyncio
+    async def test_a_pass_folds_once_and_never_after_its_block(self, clock: SettableClock):
+        lane = _lane(GatedTransport(), clock)
+        async with lane.background_pass() as scoring:
+            scoring.fold(ScoreResult.IDLE)
+            with pytest.raises(RuntimeError):
+                scoring.fold(ScoreResult.SUCCESS)
+        async with lane.background_pass() as late:
+            pass
+        with pytest.raises(RuntimeError):
+            late.fold(ScoreResult.FAILURE)
+
+        assert lane.shedding is False
+
+    @pytest.mark.asyncio
+    async def test_a_probe_passes_fold_is_in_before_the_probe_is_released(self, clock: SettableClock):
+        transport = GatedTransport({'lane-t0': throttled(5)})
+        transport.release('lane-t0')
+        lane = _lane(transport, clock)
+        await _live(lane, 'lane-t0')
+        clock.advance(timedelta(seconds=CONFIG.throttle_floor_seconds))
+
+        async with lane.background_pass() as scoring:
+            assert scoring.mode is ScoreMode.PROBE
+            scoring.fold(ScoreResult.FAILURE)
+            assert lane.shedding
+
+        async with lane.background_pass() as after:
+            assert after.mode is ScoreMode.SHED
+
+    @pytest.mark.asyncio
+    async def test_a_background_refused_key_marks_auth_loss_until_a_success(self, clock: SettableClock):
+        transport = GatedTransport()
+        transport.release('lane-s1')
+        lane = _lane(transport, clock)
+
+        async with lane.background_pass() as scoring:
+            scoring.fold(ScoreResult.FAILURE, stopped_by=CallFault.AUTHENTICATION)
+        assert lane.auth_lost is True
+        clock.advance(timedelta(seconds=CONFIG.throttle_floor_seconds))
+        assert isinstance(await _live(lane, 'lane-s1'), CandidateDecision)
+
+        assert lane.auth_lost is False
+
+
+class TestEpochs:
+    async def _faulted(self, lane: CandidateLane, transport: GatedTransport, clock: SettableClock) -> None:
+        for attempt in range(CONFIG.failure_latch):
+            marker = f'lane-k{attempt}'
+            transport.script(marker, refused())
+            transport.release(marker)
+            assert isinstance(await _live(lane, marker), CandidateDecision)
+            clock.advance(timedelta(seconds=CONFIG.throttle_floor_seconds))
+
+    @pytest.mark.asyncio
+    async def test_a_new_epoch_clears_the_failure_latch_and_auth_loss_but_not_the_back_off(
+        self, clock: SettableClock,
+    ):
+        transport = GatedTransport()
+        lane = _lane(transport, clock)
+        lane.enter_epoch('epoch-1')
+        await self._faulted(lane, transport, clock)
+        transport.script('lane-t', throttled(300))
+        transport.release('lane-t')
+        await _live(lane, 'lane-t')
+        assert lane.latched and lane.auth_lost
+
+        lane.enter_epoch('epoch-2')
+
+        assert lane.latched is False
+        assert lane.auth_lost is False
+        assert lane.shedding is True
+
+    @pytest.mark.asyncio
+    async def test_the_same_epoch_and_the_first_one_noted_keep_the_latch(self, clock: SettableClock):
+        transport = GatedTransport()
+        lane = _lane(transport, clock)
+        await self._faulted(lane, transport, clock)
+
+        lane.enter_epoch('epoch-1')
+        lane.enter_epoch('epoch-1')
+
+        assert lane.latched and lane.auth_lost

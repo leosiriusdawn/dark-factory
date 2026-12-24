@@ -15,10 +15,15 @@ fault (throttle, exhausted quota, refused key) sheds every candidate call, live
 and background, for at least ``throttle_floor_seconds`` or the longer
 Retry-After; the lane then admits exactly one probe, live or background, until
 its result folds in. ``failure_latch`` consecutive failures read
-:attr:`CandidateLane.latched`. Live decisions fold one at a time on the lane's
-clock; a background pass folds once, through :meth:`CandidateLane.record_pass`,
-on the worker's tick time. Nothing here latches a fault or touches a store:
-the worker tick (``server/triage_worker.py::WorkerPasses``) reads
+:attr:`CandidateLane.latched`; a refused key, live or background, reads
+:attr:`CandidateLane.auth_lost` until a success folds in. Every admission and
+every fold reads the lane's one clock. Live decisions fold one at a time; a
+background pass folds once, through the :class:`BackgroundPass` it is handed,
+before it releases any probe it holds. A new epoch starts a fresh failure
+count and clears auth loss (:meth:`CandidateLane.enter_epoch`): a fault
+latched for one epoch is that epoch's, while the back-off, which is the
+provider's, stands. Nothing here latches a fault or touches a store: the
+worker tick (``server/triage_worker.py::WorkerPasses``) reads
 :attr:`~CandidateLane.latched` and :attr:`~CandidateLane.auth_lost`. Nor does
 the lane report a decision: the live writer hands each treated write's
 decision to the observer, which records it as that trial's verdict.
@@ -134,6 +139,27 @@ class CandidateBackoff:
         }
 
 
+class BackgroundPass:
+    """One background pass's admission: the *mode* it may score in, and its single fold."""
+
+    def __init__(self, lane: CandidateLane, mode: ScoreMode) -> None:
+        self._lane = lane
+        self.mode = mode
+        self._open = True
+
+    def fold(
+        self, result: ScoreResult, *, retry_after_seconds: float | None = None, stopped_by: CallFault | None = None,
+    ) -> None:
+        """Fold this pass's *result* in, once, before the pass ends; *stopped_by* is the stopping fault that ended it."""
+        if not self._open:
+            raise RuntimeError('a background pass folds once, inside its block')
+        self._open = False
+        self._lane._fold(result, retry_after_seconds=retry_after_seconds, stopped_by=stopped_by)
+
+    def _close(self) -> None:
+        self._open = False
+
+
 class CandidateLane:
     """The shared candidate budget; see the module docstring."""
 
@@ -149,6 +175,8 @@ class CandidateLane:
         self._freed = asyncio.Event()
         self._probe: _ProbeHolder | None = None
         self._auth_lost = False
+        self._epoch_seen = False
+        self._epoch_id: str | None = None
 
     # -- state ---------------------------------------------------------------
 
@@ -167,8 +195,16 @@ class CandidateLane:
         """Whether the back-off sheds every call now, on the lane's clock."""
         return self._backoff.mode(self._clock()) is ScoreMode.SHED
 
-    def as_detail(self, now: datetime) -> dict[str, Any]:
-        return self._backoff.as_detail(now)
+    def as_detail(self) -> dict[str, Any]:
+        return self._backoff.as_detail(self._clock())
+
+    def enter_epoch(self, epoch_id: str | None) -> None:
+        """Note the live epoch; a change from the one last noted clears the failure count and auth loss."""
+        if self._epoch_seen and epoch_id != self._epoch_id:
+            self._backoff.failures = 0
+            self._auth_lost = False
+        self._epoch_seen = True
+        self._epoch_id = epoch_id
 
     def _in_flight(self) -> int:
         return self._live + len(self._background)
@@ -180,14 +216,17 @@ class CandidateLane:
 
     # -- folding -------------------------------------------------------------
 
-    def record_pass(
-        self, result: ScoreResult, now: datetime, *, retry_after_seconds: float | None = None,
+    def _fold(
+        self, result: ScoreResult, *, retry_after_seconds: float | None, stopped_by: CallFault | None,
     ) -> None:
-        """Fold one background pass's *result* in at *now*.
+        """Fold one result in on the lane's clock.
 
-        A success never clears a back-off that live work set while the pass
-        ran: it reopens only a lane not shedding at *now*.
+        A success never clears a back-off that other work set meanwhile: it
+        reopens only a lane not shedding now. A refused key marks auth loss.
         """
+        now = self._clock()
+        if stopped_by is CallFault.AUTHENTICATION:
+            self._auth_lost = True
         if result is ScoreResult.SUCCESS and self._backoff.mode(now) is ScoreMode.SHED:
             return
         self._backoff.record(result, now, retry_after_seconds=retry_after_seconds)
@@ -200,34 +239,38 @@ class CandidateLane:
             return
         stopping = [call for call in decision.calls if call.fault in STOPPING_FAULTS]
         if not stopping:
-            self.record_pass(ScoreResult.SUCCESS, self._clock())
+            self._fold(ScoreResult.SUCCESS, retry_after_seconds=None, stopped_by=None)
             return
-        if any(call.fault is CallFault.AUTHENTICATION for call in stopping):
-            self._auth_lost = True
+        refused = any(call.fault is CallFault.AUTHENTICATION for call in stopping)
         waits = [call.retry_after_seconds for call in stopping if call.retry_after_seconds is not None]
-        self.record_pass(ScoreResult.FAILURE, self._clock(), retry_after_seconds=max(waits) if waits else None)
+        self._fold(
+            ScoreResult.FAILURE, retry_after_seconds=max(waits) if waits else None,
+            stopped_by=CallFault.AUTHENTICATION if refused else stopping[0].fault,
+        )
 
     # -- admission -----------------------------------------------------------
 
     @contextlib.asynccontextmanager
-    async def background_pass(self, now: datetime) -> AsyncIterator[ScoreMode]:
-        """The mode a background pass at *now* may score in; a PROBE pass holds the single probe until it exits.
+    async def background_pass(self) -> AsyncIterator[BackgroundPass]:
+        """A background pass's admission now; a PROBE pass holds the single probe until its block exits.
 
-        A pass whose probe a live decision already holds reads SHED. Fold its
-        result with :meth:`record_pass` before leaving the block.
+        A pass whose probe a live decision already holds reads SHED. Its
+        result folds through the yielded pass, which refuses a fold once the
+        block has exited, so no probe is released before its result is in.
         """
-        mode = self._backoff.mode(now)
-        if mode is not ScoreMode.PROBE:
-            yield mode
-            return
-        if self._probe is not None:
-            yield ScoreMode.SHED
-            return
-        self._probe = _ProbeHolder.BACKGROUND
+        mode = self._backoff.mode(self._clock())
+        if mode is ScoreMode.PROBE and self._probe is not None:
+            mode = ScoreMode.SHED
+        admitted = BackgroundPass(self, mode)
+        holds_probe = mode is ScoreMode.PROBE
+        if holds_probe:
+            self._probe = _ProbeHolder.BACKGROUND
         try:
-            yield ScoreMode.PROBE
+            yield admitted
         finally:
-            self._probe = None
+            admitted._close()
+            if holds_probe:
+                self._probe = None
 
     async def decide_live(
         self, request: CandidateRequest, *, budget_seconds: float,

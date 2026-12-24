@@ -775,7 +775,7 @@ class TriageObserver:
         return AuditSummary(read, MappingProxyType(dict(settled)), result.recorded, applied=result.applied)
 
     async def score_pending(
-        self, lane: CandidateLane, *, limit: int, decided_live: Callable[[TrialRecord], bool] = lambda _record: False,
+        self, lane: CandidateLane, *, limit: int, decided_live: Callable[[TrialRecord], Awaitable[bool]] | None = None,
     ) -> ScoreSummary:
         """Run the candidate on up to *limit* settled, linked trials through *lane*'s background admission.
 
@@ -825,7 +825,7 @@ class TriageObserver:
 
         async with asyncio.TaskGroup() as group:
             for pending in await self._store.pending_work(limit):
-                if decided_live(pending.trial):
+                if decided_live is not None and await decided_live(pending.trial):
                     await self._store.finish_work(pending.trial.key)
                     live_unrecorded += 1
                     continue

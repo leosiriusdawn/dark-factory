@@ -3,9 +3,9 @@
 :class:`WorkerPasses` runs one bounded tick over the γ observer's public
 passes (``server/triage_observer.py::TriageObserver``): settle OFFERED trials
 from the journal, audit one journal page, score pending linked trials (never
-a treated trial of the live epoch, which the live writer decides), and purge
-what retention has expired. Each pass runs under its own deadline, and
-a tick never raises: any other failure is named, by exception class only,
+a treated trial, by the phases of its own epoch, which the live writer
+decides), and purge what retention has expired. Each pass runs under its own
+deadline, and a tick never raises: any other failure is named, by exception class only,
 in the beat detail. :class:`StoreLossWatch` decides when a store that cannot
 answer is the STORE_LOST fault: at once for a closed, unreadable, refused or
 foreign-schema store, and after ``failure_latch`` consecutive ticks for one
@@ -13,10 +13,11 @@ that was only busy or slow.
 
 The candidate's budget and back-off live in the controller's one
 ``server/triage_candidate_lane.py::CandidateLane``, shared with the live
-writer: a live throttle sheds the next scoring pass, and live failures count
-toward PROBE_FAILURES. A scoring pass enters the lane's background admission
-(full, shed, or a single probe) and folds its result once. A candidate failure
-is a scoring pass ended by a stopping fault (throttle, exhausted quota,
+writer: a live throttle sheds the next scoring pass, live failures count
+toward PROBE_FAILURES, and a refused key from either reads AUTH_LOST. Each
+tick notes the current epoch on the lane, which clears both for a new one. A scoring pass enters the lane's background admission (full, shed, or a
+single probe) and folds its result once, through that admission. A candidate
+failure is a scoring pass ended by a stopping fault (throttle, exhausted quota,
 refused key), by an error, or by the pass deadline. A call that times out
 inside the candidate's own budget is the candidate keeping the baseline as
 LATE, not a failed pass: coverage counts
@@ -46,10 +47,11 @@ from fused_memory.maintenance.triage_rollout_status import (
     PRODUCER_JOURNAL_ADDS,
     PRODUCER_RUNNING,
 )
-from fused_memory.server.triage_candidate import CANDIDATE_POLICY, CallFault
+from fused_memory.server.triage_candidate import CANDIDATE_POLICY
 from fused_memory.server.triage_candidate_lane import (
     CANDIDATE_REQUESTS_IN_FLIGHT,
     STOPPING_FAULTS,
+    BackgroundPass,
     CandidateLane,
     ScoreMode,
     ScoreResult,
@@ -156,6 +158,21 @@ def _observer_detail(status: ObserverStatus, journal_adds: int) -> dict[str, Any
     }
 
 
+class _TreatedTrials:
+    """Whether a trial is a treated write by its own epoch's phases; each epoch's history is read once per pass."""
+
+    def __init__(self, store: TriageStore) -> None:
+        self._store = store
+        self._arms: dict[str, Callable[[TrialRecord], Arm]] = {}
+
+    async def __call__(self, record: TrialRecord) -> bool:
+        arm = self._arms.get(record.epoch_id)
+        if arm is None:
+            changes = await self._store.transitions(record.epoch_id)
+            arm = self._arms[record.epoch_id] = trial_arms({change.version: change.to_phase for change in changes})
+        return arm(record) is Arm.TREATED
+
+
 def _score_result(
     summary: ScoreSummary | None, tick: _Tick, before: ObserverStatus, after: ObserverStatus,
 ) -> ScoreResult:
@@ -258,7 +275,7 @@ class WorkerPasses:
         tick = _Tick()
         page, deadline = self._page, self._store_deadline
         await self._settle_and_audit(tick)
-        await self._score(tick, now)
+        await self._score(tick)
         purged = await self._bounded(
             tick, 'purge', deadline, lambda: self._store.purge_expired(now, limit=page),
         )
@@ -271,52 +288,44 @@ class WorkerPasses:
         await self._queue(tick, now)
         self._judge_store_loss(tick)
         tick.detail.update(_observer_detail(self._observer.status(), self._journal_adds))
-        tick.detail['candidate'] = self._lane.as_detail(now)
+        tick.detail['candidate'] = self._lane.as_detail()
         tick.detail['shed'] = tick.shed
         tick.detail['pass_errors'] = dict(tick.errors)
         return TickReport(tick.detail, frozenset(tick.faults), tick.shed)
 
-    async def _score(self, tick: _Tick, now: datetime) -> None:
+    async def _score(self, tick: _Tick) -> None:
         tick.detail['scored'] = {}
-        async with self._lane.background_pass(now) as mode:
-            tick.shed = mode is ScoreMode.SHED
+        await self._enter_epoch(tick)
+        async with self._lane.background_pass() as scoring:
+            tick.shed = scoring.mode is ScoreMode.SHED
             if not tick.shed:
-                await self._score_pass(tick, now, limit=1 if mode is ScoreMode.PROBE else self._page)
+                await self._score_pass(tick, scoring, limit=1 if scoring.mode is ScoreMode.PROBE else self._page)
         if self._lane.latched:
             tick.faults.add(ControlFault.PROBE_FAILURES)
         if self._lane.auth_lost:
             tick.faults.add(ControlFault.AUTH_LOST)
 
-    async def _decided_live(self, tick: _Tick) -> Callable[[TrialRecord], bool] | None:
-        """Whether a trial is a treated write of the live epoch, which the live writer decides; None when unreadable."""
-        deadline = self._store_deadline
-        epoch = await self._bounded(tick, 'arms', deadline, self._store.current_epoch)
-        if epoch is None:
-            return None if 'arms' in tick.errors else (lambda _record: False)
-        changes = await self._bounded(tick, 'arms', deadline, lambda: self._store.transitions(epoch.epoch_id))
-        if changes is None:
-            return None
-        arm = trial_arms({change.version: change.to_phase for change in changes})
-        return lambda record: record.epoch_id == epoch.epoch_id and arm(record) is Arm.TREATED
+    async def _enter_epoch(self, tick: _Tick) -> None:
+        """Note the current epoch on the lane; an unreadable one leaves the lane's note as it was."""
+        epoch = await self._bounded(tick, 'lane_epoch', self._store_deadline, self._store.current_epoch)
+        if 'lane_epoch' not in tick.errors:
+            self._lane.enter_epoch(None if epoch is None else epoch.epoch_id)
 
-    async def _score_pass(self, tick: _Tick, now: datetime, *, limit: int) -> None:
-        decided_live = await self._decided_live(tick)
-        if decided_live is None:
-            return
+    async def _score_pass(self, tick: _Tick, scoring: BackgroundPass, *, limit: int) -> None:
         before = self._observer.status()
         summary = await self._bounded(
             tick, 'score', self._score_bound(limit),
-            lambda: self._observer.score_pending(self._lane, limit=limit, decided_live=decided_live),
+            lambda: self._observer.score_pending(self._lane, limit=limit, decided_live=_TreatedTrials(self._store)),
         )
         result = _score_result(summary, tick, before, self._observer.status())
         if summary is not None:
             tick.detail['scored'] = _counts(summary.counts)
             tick.detail['preempted'] = summary.preempted
             tick.detail['live_unrecorded'] = summary.live_unrecorded
-            if summary.stopped_by is CallFault.AUTHENTICATION:
-                tick.faults.add(ControlFault.AUTH_LOST)
-        self._lane.record_pass(
-            result, now, retry_after_seconds=None if summary is None else summary.retry_after_seconds,
+        scoring.fold(
+            result,
+            retry_after_seconds=None if summary is None else summary.retry_after_seconds,
+            stopped_by=None if summary is None else summary.stopped_by,
         )
 
     async def _queue(self, tick: _Tick, now: datetime) -> None:

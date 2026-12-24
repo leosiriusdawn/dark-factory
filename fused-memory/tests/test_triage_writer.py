@@ -37,7 +37,13 @@ from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.server.triage_candidate import CANDIDATE_POLICY_DIGEST, Check, KeepReason
 from fused_memory.server.triage_writer import LiveKeep, build_triage_writer
 from fused_memory.services.triage_controls import ControlFault, Pulse
-from fused_memory.services.triage_evidence import Phase, TrialEvidence, TrialState, WorkState
+from fused_memory.services.triage_evidence import (
+    ArmRequest,
+    Phase,
+    TrialEvidence,
+    TrialState,
+    WorkState,
+)
 from fused_memory.services.triage_observation import ObservedAction
 from fused_memory.services.write_journal import Mem0IntentStatus
 
@@ -406,6 +412,28 @@ class TestTreatedTrialsAreNeverRescored:
         async with writer_rig(tmp_path, mock_config, build_memory_service, wire_writer=False) as rig:
             await rig.add()
             op = await _last_op(rig)
+
+            evidence = await _ticked_evidence(rig, op)
+
+            assert rig.transport.calls == []
+            assert evidence.record.state is TrialState.SETTLED
+            assert evidence.record.work is WorkState.DONE
+            assert evidence.verdict is None
+
+    @pytest.mark.asyncio
+    async def test_a_stopped_epochs_treated_trial_is_never_rescored_once_another_is_armed(
+        self, tmp_path, mock_config, build_memory_service,
+    ):
+        async with writer_rig(tmp_path, mock_config, build_memory_service, wire_writer=False) as rig:
+            await rig.add()
+            op = await _last_op(rig)
+            await rig.operator_stop()
+            async with rig.second_stores() as (store, _control):
+                armed = await store.arm_epoch(ArmRequest(
+                    release_id='rel-after-stop', policy_digest=CANDIDATE_POLICY_DIGEST,
+                    expected_prior_epoch=rig.epoch.epoch_id, at=datetime.now(UTC),
+                ))
+                assert armed.applied, armed.refusal
 
             evidence = await _ticked_evidence(rig, op)
 
