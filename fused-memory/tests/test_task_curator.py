@@ -56,7 +56,6 @@ from fused_memory.mcp_tools.scheduler_state import (
     clear_lock_depth_cache,
     effective_lock_depth,
 )
-from fused_memory.middleware.candidate_key import compute_candidate_key, normalize_title
 from fused_memory.middleware.curation_deferral import DeferReason
 from fused_memory.middleware.curator_escalator import CuratorEscalator
 from fused_memory.middleware.curator_registry import RegistryHealth, RegistryState
@@ -88,6 +87,7 @@ from fused_memory.middleware.task_curator import (
     _trim_pool,
     flatten_task_tree,
 )
+from fused_memory.utils.candidate_key import compute_candidate_key, normalize_title
 from fused_memory.utils.safe_yaml import YamlListFileError
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]

@@ -126,7 +126,6 @@ from fused_memory.middleware.cancel_children_gate import (
     parse_cancel_request,
     stamped_dispositions,
 )
-from fused_memory.middleware.candidate_key import normalize_title
 from fused_memory.middleware.combine_defects import combine_defect_events
 from fused_memory.middleware.curation_deferral import (
     POOL_UNAVAILABLE_ERRORS,
@@ -301,6 +300,7 @@ from fused_memory.reconciliation.consolidation_gate import (
 from fused_memory.reconciliation.stale_gate_citation_guard import (
     stale_gate_citation_error,
 )
+from fused_memory.utils.candidate_key import normalize_title
 from fused_memory.utils.data_dir import dark_factory_data_dir
 
 if TYPE_CHECKING:

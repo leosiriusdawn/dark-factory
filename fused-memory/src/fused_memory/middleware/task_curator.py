@@ -96,7 +96,6 @@ from fused_memory.middleware.cancelled_premise_blocklist import BlocklistEntry, 
 from fused_memory.middleware.cancelled_premise_blocklist import (
     match_candidate as match_blocklisted_premise,
 )
-from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import (
     CURATION_CAP_WAIT_SANITY_SECS,
     POOL_UNAVAILABLE_ERRORS,
@@ -159,6 +158,7 @@ from fused_memory.middleware.zero_output_breaker import ZeroOutputBreaker
 from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
 from fused_memory.reconciliation.context_assembler import estimate_tokens
 from fused_memory.services.provider_billing import billing_source_of
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
@@ -1075,7 +1075,7 @@ class TaskCurator:
         without depending on embeddings. See plan R3 — pre-LLM
         short-circuit.
 
-        Delegates to :func:`fused_memory.middleware.candidate_key.compute_candidate_key`
+        Delegates to :func:`fused_memory.utils.candidate_key.compute_candidate_key`
         — the single owner of this key definition (fm-task-dedup W8 task A1) — rather
         than keeping its own hash. Returns ``None`` for a candidate whose title
         normalises to empty (see that function's docstring).

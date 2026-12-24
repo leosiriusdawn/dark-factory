@@ -35,7 +35,6 @@ from shared.task_metadata import HUMAN_CURATOR_ADJUDICATED_AT_KEY, HUMAN_CURATOR
 from fused_memory import memory_metadata
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.deterministic_task_guard import deterministic_task_error
 from fused_memory.middleware.execution_class_guard import execution_class_error
 from fused_memory.reconciliation import consolidation_gate
@@ -51,6 +50,7 @@ from fused_memory.reconciliation.consolidation_gate import (
 from fused_memory.reconciliation.curator_gate_resolution_sweep import (
     extract_open_gate_task_ids,
 )
+from fused_memory.utils.candidate_key import compute_candidate_key
 
 pytestmark = pytest.mark.medium
 
