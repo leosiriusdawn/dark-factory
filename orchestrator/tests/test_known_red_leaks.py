@@ -9,6 +9,7 @@ import asyncio
 import contextlib
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,9 @@ from typing import Any
 import pytest
 from _known_red_fakes import BookScene, ByShaRunner, GatedRunner, evidence, file_check, make_book
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
+from shared.run_events import EventType
 
+from orchestrator.event_store import EventStore
 from orchestrator.merge_known_red_config import MergeKnownRedConfig
 from orchestrator.merge_lane.causing_landing import Candidate
 from orchestrator.merge_lane.known_red import ArmSource, ClearReason
@@ -89,12 +92,14 @@ class Rig:
     scene: BookScene = field(init=False)
     tracker: KnownRedLeakTracker = field(init=False)
 
-    def new_tracker(self, runner: ControlRunner | None = None) -> KnownRedLeakTracker:
+    def new_tracker(
+        self, runner: ControlRunner | None = None, event_store: EventStore | None = None,
+    ) -> KnownRedLeakTracker:
         self.tracker = KnownRedLeakTracker(
             book=lambda: self.scene.book,
             settings=lambda: MergeKnownRedConfig(**self.scene.settings),
             store=self.store,
-            event_store=self.scene.event_store,
+            event_store=self.scene.event_store if event_store is None else event_store,
             candidates=self.port,
             search=bind_search(OPAQUE, OPAQUE, {}, run=runner or self.runner),
             last_green=self._no_last_green,
@@ -106,9 +111,9 @@ class Rig:
     async def _no_last_green(file: str) -> str | None:
         return None
 
-    async def restart(self, runner: ControlRunner | None = None) -> None:
+    async def restart(self, runner: ControlRunner | None = None, event_store: EventStore | None = None) -> None:
         """A fresh tracker over a reopened book, as a restart builds them."""
-        self.scene.listener = self.new_tracker(runner)
+        self.scene.listener = self.new_tracker(runner, event_store)
         await self.scene.reopen()
 
     async def arm(self, *checks: FileCheck, sha: str = R, last_green: str | None = L):
@@ -377,3 +382,63 @@ async def test_a_file_with_a_check_still_open_keeps_its_row_open(tmp_path):
     await rig.tracker.run_pass()
 
     assert (await rig.leaks())[(t.episode_id, F)].is_open
+
+
+class GatedEvents(EventStore):
+    """An event store whose first emission of a closed leak row sets :attr:`entered`, then waits on :attr:`release`."""
+
+    def __init__(self, db: Path) -> None:
+        super().__init__(db, run_id='known-red-gated')
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def emit(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+        cost_usd: float | None = None,
+        duration_ms: int | None = None,
+    ) -> int | None:
+        if data is not None and data.get('transition') == 'closed' and not self.entered.is_set():
+            self.entered.set()
+            self.release.wait(MERGE_GATE_BARRIER_TIMEOUT)
+        return super().emit(
+            event_type, task_id=task_id, phase=phase, role=role, data=data, cost_usd=cost_usd, duration_ms=duration_ms,
+        )
+
+
+@pytest.mark.defect('review:12440:b48bb55c1375')
+async def test_an_episode_armed_during_a_pass_is_searched_by_a_later_pass_not_marked_done_unsearched(tmp_path):
+    runner = ByShaRunner(red_from(3, T, W))
+    rig = await rig_of(tmp_path, runner)
+    gate = GatedEvents(rig.scene.db)
+    await rig.restart(event_store=gate)
+    await rig.arm(T)
+    await rig.tracker.run_pass()
+    assert rig.scene.book.searches_pending() == ()
+
+    await rig.scene.book.note_moved('f' * 40, reported_files={F}, still_failing=())
+    gated_pass = asyncio.create_task(rig.tracker.run_pass())
+    try:
+        await wait_responsive(
+            asyncio.to_thread(gate.entered.wait, MERGE_GATE_BARRIER_TIMEOUT),
+            timeout=MERGE_GATE_BARRIER_TIMEOUT, label='the pass emits the closed row',
+        )
+        before = calls_of(runner)
+        (w,) = await rig.arm(W)
+    finally:
+        gate.release.set()
+    await wait_responsive(gated_pass, timeout=MERGE_GATE_BARRIER_TIMEOUT, label='the gated pass ends')
+
+    assert w.episode_id in rig.scene.book.searches_pending()
+    assert calls_of(runner) == before
+
+    await rig.tracker.run_pass()
+
+    assert calls_of(runner) > before
+    assert rig.scene.book.searches_pending() == ()
+    assert (await rig.leaks())[(w.episode_id, G)].leak_class is not LeakClass.PENDING
