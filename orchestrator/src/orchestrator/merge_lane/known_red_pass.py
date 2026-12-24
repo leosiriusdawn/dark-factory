@@ -19,7 +19,7 @@ from orchestrator.merge_lane.known_red import Cover
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.root_control import FileCheck
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_known_red import reported_modules
+from orchestrator.verify_known_red import reported_modules, spellings
 
 logger = logging.getLogger(__name__)
 
@@ -43,17 +43,11 @@ def wire_cover(cover: Cover) -> WireCover:
     return WireCover(root_sha=cover.root_sha, checks=tuple(check.covered for check in cover.checks))
 
 
-def _id_forms(check: FileCheck) -> tuple[str, str]:
-    """*check*'s id as its module reports it and as the repo names it: a main baseline may hold either."""
-    _, sep, name = check.test_id.partition('::')
-    return check.test_id, f'{check.file}{sep}{name}'
-
-
 def unowned_ids(handles: KnownRedHandles | None, ids: frozenset[str]) -> frozenset[str]:
     """*ids* less the checks the book holds open: a red with an owner does not withhold a partial pass."""
     if handles is None:
         return ids
-    owned = {form for entry in handles.book.open() for form in _id_forms(entry.check)}
+    owned = {spelled for entry in handles.book.open() for spelled in spellings(entry.check.covered)}
     return ids - owned
 
 
@@ -107,6 +101,12 @@ def cover_holds(handles: KnownRedHandles | None, verdict: KnownRedVerdict | None
     return handles.book.still_covers(verdict.cover)
 
 
+def _still_failing(check: FileCheck, verdict: KnownRedVerdict) -> bool:
+    """Whether *verdict* still fails *check* under its module, by any spelling of its id."""
+    module = _module_key(check.module)
+    return any((module, spelled) in verdict.failing for spelled in spellings(check.covered))
+
+
 async def _present_files(repo: Path, sha: str, files: Collection[str]) -> frozenset[str]:
     """Which of *files* are in *sha*'s tree: one ``git ls-tree``, off the loop thread."""
     proc = await asyncio.create_subprocess_exec(
@@ -143,10 +143,7 @@ async def clear_at_landing(
         )
         if not reported:
             return
-        still_failing = frozenset(
-            entry.check for entry in open_entries
-            if (_module_key(entry.check.module), entry.check.test_id) in verdict.failing
-        )
+        still_failing = frozenset(entry.check for entry in open_entries if _still_failing(entry.check, verdict))
         absent = reported - await _present_files(repo, moved_sha, reported)
         await book.note_moved(moved_sha, reported_files=reported, still_failing=still_failing, absent_files=absent)
     except asyncio.CancelledError:

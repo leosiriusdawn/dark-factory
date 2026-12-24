@@ -88,8 +88,13 @@ def subtraction_refusal(result: verify.VerifyResult) -> SubtractionRefusal | Non
     return None
 
 
+def spellings(check: CoveredCheck) -> frozenset[str]:
+    """Every id a result may name *check* by: its printed ids, and their junit spellings, module- and repo-rooted."""
+    return check.node_ids | {verify.junit_spelling(node_id) for node_id in check.node_ids}
+
+
 def _matches(check: CoveredCheck, module_prefix: str, test_id: str) -> bool:
-    return '::' in test_id and (check.module or '') == _module(module_prefix) and check.test_id == test_id
+    return '::' in test_id and (check.module or '') == _module(module_prefix) and test_id in spellings(check)
 
 
 def _covered(result: verify.VerifyResult, checks: Iterable[CoveredCheck]) -> tuple[CoveredCheck, ...]:

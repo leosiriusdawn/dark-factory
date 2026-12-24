@@ -1666,7 +1666,7 @@ def _junit_dotted_path(path: str) -> str:
     return path.replace('/', '.').removesuffix('.py')
 
 
-def _junit_spelling(node_id: str) -> str:
+def junit_spelling(node_id: str) -> str:
     """*node_id* as :func:`_junit_testcase_id` spells its testcase, when the rootdir is the id's root.
 
     Mirrors ``_pytest/junitxml.py::mangle_test_address``.
@@ -12500,10 +12500,10 @@ def _ids_wholly_in_baseline(
     prefixes = sorted((p for p in module_prefixes if p), key=len, reverse=True)
     wholly, mapped = True, False
     for node_id in node_ids:
-        if _junit_spelling(node_id) in baseline:
+        if junit_spelling(node_id) in baseline:
             continue
         rest = next((node_id[len(p) + 1:] for p in prefixes if node_id.startswith(f'{p}/')), None)
-        if rest is not None and _junit_spelling(rest) in baseline:
+        if rest is not None and junit_spelling(rest) in baseline:
             mapped = True
             continue
         wholly = False
@@ -13954,7 +13954,7 @@ def _node_id_results(
     results: dict[str, NodeIdResult] = {}
     for node_id, qualified in qualified_by_id.items():
         rooted = (qualified, qualified.removeprefix(f'{prefix}/'))
-        spellings = {_junit_spelling(spelled) for spelled in rooted}
+        spellings = {junit_spelling(spelled) for spelled in rooted}
         containers = {_junit_container(spelled) for spelled in rooted}
         named = [
             result for testcase, result in testcases.items()
