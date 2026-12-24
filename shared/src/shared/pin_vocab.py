@@ -249,7 +249,7 @@ def transition_rows(
     actor: PinActor,
     effective_at: datetime,
     command_id: str | None = None,
-    terminal_statuses: Mapping[str, str] | None = None,
+    terminal_statuses: Mapping[str, str | None] | None = None,
 ) -> tuple[PinTransition, ...]:
     """Diff one project's pin states into journal rows, ordered by task_id.
 

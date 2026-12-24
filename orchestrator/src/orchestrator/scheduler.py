@@ -7448,7 +7448,8 @@ class Scheduler:
         if store is None or not current:
             return current
         if read.terminal_or_missing:
-            for tid in store.clear_terminal(self._project_root, set(read.terminal_or_missing)):
+            terminal_statuses = {tid: status_map.get(tid) for tid in read.terminal_or_missing}
+            for tid in store.clear_terminal(self._project_root, terminal_statuses):
                 current.pop(tid, None)
         for tid in self._release_unpending_watchdog_pins(current, status_map):
             current.pop(tid)
