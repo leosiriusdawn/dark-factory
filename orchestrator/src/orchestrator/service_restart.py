@@ -57,6 +57,7 @@ import asyncio  # noqa: F401
 import enum
 import json
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
@@ -75,6 +76,14 @@ from orchestrator.proc_supervision import RestartDisposition, RestartPlan
 from orchestrator.streaks import StreakCounter
 
 logger = logging.getLogger(__name__)
+
+# Task 4823's clock provenance, mirroring df_pytest_isolation.py's
+# CLOCK_PROVENANCE_SOURCE_KEY, CLOCK_PROVENANCE_SESSION_KEY and
+# PYTEST_SESSION_TOKEN_ENV as scripts/_watchdog_state.py does; pinned together
+# by orchestrator/tests/test_service_restart.py.
+_CLOCK_PROVENANCE_SOURCE_KEY = 'source'
+_CLOCK_PROVENANCE_SESSION_KEY = 'pytest_session'
+_PYTEST_SESSION_TOKEN_ENV = 'DF_PYTEST_SESSION_ID'
 
 
 # ---------------------------------------------------------------------------
@@ -297,11 +306,13 @@ class StaleServiceRestartCoordinator:
         fires — a restart-safe rate cap on top of the (monotonic, single-burst)
         debounce.  ``0.0`` (the default) DISABLES the cap entirely, preserving
         byte-identical behaviour for coordinators that don't need it
-        (fused-memory, dashboard).  When ``> 0`` and the last fire was less
+        (the dashboard).  When ``> 0`` and the last fire was less
         than ``min_interval_secs`` ago, ``maybe_restart`` defers WITHOUT
         clearing pending (it fires as soon as the window elapses).  Used by the
         orchestrator's own self-redeploy coordinator to cap deploy-on-commit
-        churn to ~1 per 8 h.
+        churn to ~1 per 8 h, and by the fused-memory coordinator to cap its
+        on-merge restarts to one per
+        ``config.fused_memory_restart_min_interval_secs`` (4 h by default).
     wall_clock:
         Injectable callable returning a WALL-CLOCK epoch float (default:
         ``time.time``).  This is deliberately SEPARATE from ``clock`` (the
@@ -329,9 +340,9 @@ class StaleServiceRestartCoordinator:
         exit-0 path — so a detached restart that later fails at fire time
         never silences the watchdog backstop for a full
         ``min_interval_secs`` window (closes the "failed-detached-deploy
-        silences the backstop" hole).  Default True keeps the fused-memory
-        and dashboard coordinators (which pass no ``state_path`` anyway)
-        byte-identical.
+        silences the backstop" hole).  The fused-memory coordinator keeps the
+        default True: its persisted clock is FM_ON_MERGE_CLOCK, which it alone
+        writes, on each fire.  The dashboard passes no ``state_path``.
 
         Caveat when False: THIS coordinator's own ``_last_fire_wall`` still
         re-seeds from ``state_path`` at every construction — i.e. on every
@@ -938,6 +949,11 @@ class StaleServiceRestartCoordinator:
     def _persist_last_fire_wall(self, ts: float) -> None:
         """Atomically persist the last-fire epoch to ``state_path`` (non-fatal).
 
+        The body is ``{ts, iso, source, pytest_session}``: ``pytest_session``
+        is always present and empty outside a pytest session, so
+        df_pytest_isolation.py::deploy_clock_change_report reads a genuine fire
+        on a change-detected clock as a redeploy, not a falsification.
+
         Mirrors ``MergeQueueStore._save_raw``: lazy ``mkdir(parents=True)`` +
         tmp-file write + ``os.replace``.  A failure here is swallowed to a
         WARNING — the restart already fired, so a lost timestamp must not block
@@ -950,6 +966,10 @@ class StaleServiceRestartCoordinator:
             payload = {
                 'ts': ts,
                 'iso': datetime.fromtimestamp(ts, tz=UTC).isoformat(),
+                _CLOCK_PROVENANCE_SOURCE_KEY: (
+                    f'orchestrator.service_restart:{self._service_name}'
+                ),
+                _CLOCK_PROVENANCE_SESSION_KEY: os.environ.get(_PYTEST_SESSION_TOKEN_ENV, ''),
             }
             tmp = self._state_path.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(payload), encoding='utf-8')
