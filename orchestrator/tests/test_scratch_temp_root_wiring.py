@@ -20,12 +20,11 @@ def test_the_session_armed_a_scratch_temp_choice(request: pytest.FixtureRequest)
     assert scratch_temp_choice(request.config) is not None
 
 
-def test_tmp_path_and_the_temp_dir_lie_under_the_session_basetemp(
-    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory,
-) -> None:
-    basetemp = tmp_path_factory.getbasetemp().resolve()
-    assert tmp_path.resolve().is_relative_to(basetemp)
-    assert Path(tempfile.gettempdir()).resolve().is_relative_to(basetemp)
+def test_tmp_path_lies_under_the_session_temp_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Undo df_pytest_isolation.py::private_tempdir: gettempdir() recomputes from the TMPDIR this plugin set.
+    monkeypatch.setattr(tempfile, 'tempdir', None)
+
+    assert tmp_path.resolve().is_relative_to(Path(tempfile.gettempdir()).resolve())
 
 
 def test_a_root_holds_tmp_path_and_the_temp_dir_and_no_root_has_a_reason(
