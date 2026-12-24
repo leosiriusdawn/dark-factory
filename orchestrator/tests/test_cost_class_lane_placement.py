@@ -229,17 +229,26 @@ def test_a_ruled_large_test_leaves_every_gate_for_one_lane_entry(
 def test_every_cost_class_lane_entry_collects_something(monkeypatch: pytest.MonkeyPatch) -> None:
     """The entries collect concurrently, so the test costs the slowest one rather than their sum."""
     env = env_resolving_running_interpreter({k: v for k, v in os.environ.items() if k != 'PYTEST_ADDOPTS'})
-    probes = {
-        entry.name: subprocess.Popen(
-            [*shlex.split(entry.command), '--collect-only', '-q'],
-            cwd=REPO_ROOT / lane.directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch))
-    }
-    for name, probe in probes.items():
-        stdout, stderr = probe.communicate()
-        assert probe.returncode == 0, f'{name}: {stdout}\n{stderr}'
-        assert '::' in stdout, f'{name} collected nothing:\n{stdout}'
+    probes: dict[str, subprocess.Popen[str]] = {}
+    failures: list[str] = []
+    try:
+        for entry, lane in _cost_class_lane_entries(_load_committed_config(monkeypatch)):
+            probes[entry.name] = subprocess.Popen(
+                [*shlex.split(entry.command), '--collect-only', '-q'],
+                cwd=REPO_ROOT / lane.directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+        for name, probe in probes.items():
+            stdout, stderr = probe.communicate()
+            if probe.returncode != 0:
+                failures.append(f'{name}: exit {probe.returncode}\n{stdout}\n{stderr}')
+            elif '::' not in stdout:
+                failures.append(f'{name} collected nothing:\n{stdout}')
+    finally:
+        for probe in probes.values():
+            if probe.poll() is None:
+                probe.kill()
+            probe.communicate()
+    assert failures == [], '\n\n'.join(failures)
 
 
 def test_the_plugin_mirrors_the_verify_role_vocabulary() -> None:
