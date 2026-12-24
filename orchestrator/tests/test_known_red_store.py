@@ -224,3 +224,62 @@ def test_a_row_of_an_unknown_source_fails_the_load_naming_it(db):
 def test_every_member_value_is_its_name():
     for enum in (ArmSource, ClearReason):
         assert all(member.value == member.name for member in enum)
+
+
+def test_the_cause_hint_round_trips_through_insert_update_and_load(db):
+    store = KnownRedStore(db)
+    written = store.insert_open(_entry(_check('test_t')), cause_hint='c' * 40)
+    other = store.insert_open(_entry(_check('test_u')))
+    assert written is not None and other is not None
+    assert written.cause_hint == 'c' * 40
+
+    assert store.update_open(other.entry_id, {'cause_hint': 'd' * 40}) is True
+
+    rows = {row.entry.check.test_id: row for row in KnownRedStore(db).load().rows}
+    assert rows['tests/test_x.py::test_t'].cause_hint == 'c' * 40
+    assert rows['tests/test_x.py::test_u'].cause_hint == 'd' * 40
+
+
+#: main_known_red as task 12435 created it, before the cause_hint column.
+_B1_MAIN_KNOWN_RED = """
+CREATE TABLE main_known_red (
+    entry_id        INTEGER PRIMARY KEY,
+    file            TEXT    NOT NULL,
+    test_id         TEXT    NOT NULL,
+    collects        INTEGER NOT NULL,
+    episode_id      TEXT    NOT NULL,
+    first_red_sha   TEXT    NOT NULL,
+    last_green_sha  TEXT,
+    armed_by        TEXT    NOT NULL,
+    armed_at        TEXT    NOT NULL,
+    fix_task_id     TEXT,
+    passed_over     INTEGER NOT NULL DEFAULT 0,
+    expired_at      TEXT,
+    search_done_at  TEXT,
+    brief_note      TEXT,
+    cleared_at      TEXT,
+    cleared_reason  TEXT,
+    cleared_by      TEXT,
+    cleared_note    TEXT,
+    replacements    INTEGER NOT NULL DEFAULT 0
+)
+"""
+
+
+def test_a_table_made_before_the_cause_hint_column_loads_and_takes_one(db):
+    with sqlite3.connect(db) as conn:
+        conn.execute(_B1_MAIN_KNOWN_RED)
+        conn.execute(
+            'INSERT INTO main_known_red (file, test_id, collects, episode_id, first_red_sha, armed_by, armed_at) '
+            "VALUES ('pkg/tests/test_x.py', 'tests/test_x.py::test_t', 1, 'ep1', ?, 'PROBE', ?)",
+            ('a' * 40, NOW.isoformat()),
+        )
+    conn.close()
+    store = KnownRedStore(db)
+
+    (row,) = store.load().rows
+
+    assert row.cause_hint is None
+    assert row.entry.episode_id == 'ep1'
+    assert store.update_open(row.entry_id, {'cause_hint': 'c' * 40}) is True
+    assert store.load().rows[0].cause_hint == 'c' * 40

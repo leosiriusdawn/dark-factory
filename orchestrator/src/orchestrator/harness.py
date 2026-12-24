@@ -232,6 +232,9 @@ from orchestrator.merge_lane import enqueue_merge_request
 from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER
 from orchestrator.merge_lane.known_red import KnownRedBook, task_owner_status
 from orchestrator.merge_lane.known_red_ancestry import GitAncestry
+from orchestrator.merge_lane.known_red_audit_hook import audit_book_owners
+from orchestrator.merge_lane.known_red_brief import compose_brief
+from orchestrator.merge_lane.known_red_leaks import KnownRedLeakTracker, bind_search, git_candidates
 from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
@@ -281,6 +284,12 @@ from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecover
 from orchestrator.merge_rejoin import pending_stamps
 from orchestrator.merge_test_schedule import record as schedule_record
 from orchestrator.merge_test_schedule.fit_service import model_fit_background_service
+from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.state import (
+    ScheduleStore,
+    last_green_main_commit,
+    schedule_db_path,
+)
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -791,6 +800,8 @@ _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 _LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS: float = 10.0
 #: How often the known-red book ticks: expiry, owner liveness, due filings, operator clears (task 12435).
 _KNOWN_RED_TICK_SECS: float = 60.0
+#: How often the known-red search pass runs: leak rows, then at most one causing-landing search (task 12440).
+_KNOWN_RED_SEARCH_SECS: float = 30.0
 _LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS: float = 15.0
 
 _T3_STARTUP_SWEEP_BUDGET_SECS: float = 10.0
@@ -2459,6 +2470,8 @@ class Harness:
         self._merge_worker_task: asyncio.Task | None = None
         # The one known-red book (task 12435), built beside the merge worker and ticked by 'known-red-tick'.
         self._known_red_book: KnownRedBook | None = None
+        # The book's observer and the 'known-red-search' pass (task 12440), built with the book.
+        self._known_red_leaks: KnownRedLeakTracker | None = None
         # The book's ancestry, also the worker's prefetch of it (task 12439).
         self._known_red_ancestry = GitAncestry(lambda ancestor, descendant: self.git_ops.is_ancestor_checked(ancestor, descendant))
         # Built at startup step 1c0a; the rejoin-wait pass reads the holds, and
@@ -2987,6 +3000,14 @@ class Harness:
             name='known-red-tick',
             pass_fn=self._run_known_red_tick_pass,
             interval_secs=_KNOWN_RED_TICK_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+        ))
+        registry.register(BackgroundService(
+            name='known-red-search',
+            pass_fn=self._run_known_red_search_pass,
+            interval_secs=_KNOWN_RED_SEARCH_SECS,
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -13155,10 +13176,17 @@ class Harness:
             await self._shadow_coordinator.settle_observed()
             await self._shadow_coordinator.expire(datetime.now(UTC))
 
-    async def _build_known_red_book(self) -> KnownRedBook:
+    async def _install_known_red_book(self) -> None:
+        """Build the leak tracker and the known-red book it observes, and set both where the merge worker and the
+        'known-red-search' and 'known-red-tick' passes read them."""
+        self._known_red_leaks = tracker = self._build_known_red_leaks()
+        self._known_red_book = await self._build_known_red_book(tracker)
+
+    async def _build_known_red_book(self, observer: KnownRedLeakTracker) -> KnownRedBook:
         """The project's known-red book over runs.db (plans/rotating-merge-test-schedule-prd.md §6.7).
 
-        A book whose tables cannot be read starts empty and files its own L1 (K9).
+        A book whose tables cannot be read starts empty and files its own L1 (K9). *observer* hears its arms and
+        clears, and its fix tasks carry compose_brief's text.
         """
         db = runs_db(self.config.project_root) if self.event_store is None else self.event_store.db_path
         scheduler = self.scheduler
@@ -13174,7 +13202,38 @@ class Harness:
             ),
             project_root=str(self.config.project_root),
             is_ancestor=self._known_red_ancestry,
+            observer=observer,
+            composer=compose_brief,
         )
+
+    def _build_known_red_leaks(self) -> KnownRedLeakTracker:
+        """The book's leak rows in merge_test_schedule.db, and each episode's search over main's git and the root control."""
+        project_root = Path(self.config.project_root)
+        git = self.config.git
+        store = ScheduleStore(schedule_db_path(project_root))
+        main = GitCli(project_root, git.main_branch)
+
+        async def last_green(file: str) -> str | None:
+            return await asyncio.to_thread(last_green_main_commit, store, main, file)
+
+        return KnownRedLeakTracker(
+            book=lambda: self._known_red_book,
+            settings=lambda: self.config.merge_known_red,
+            store=store,
+            event_store=self.event_store,
+            candidates=git_candidates(project_root, branch_prefix=git.branch_prefix, main_branch=git.main_branch),
+            search=bind_search(self.git_ops, self.config, self.config.module_configs_or_empty),
+            last_green=last_green,
+        )
+
+    async def _run_known_red_search_pass(self) -> None:
+        """One 'known-red-search' pass: the book's leak rows, then at most one search; no-op before the book is built.
+
+        A stop cancels a search mid-tree; the next start searches that episode again, as the book still lists it.
+        """
+        tracker = self._known_red_leaks
+        if tracker is not None:
+            await tracker.run_pass()
 
     async def _run_known_red_tick_pass(self) -> None:
         """One 'known-red-tick' pass: the book's expiry, owners, filings and operator clears; no-op before it is built."""
@@ -13279,7 +13338,7 @@ class Harness:
             recovery_emission=self.config.recovery_emission,
         )
 
-        self._known_red_book = await self._build_known_red_book()
+        await self._install_known_red_book()
         self._merge_worker = SpeculativeMergeWorker(
             self.git_ops,
             self._merge_queue,
@@ -13653,7 +13712,10 @@ class Harness:
             lock_path=lock_path,
             task_client=SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root),
             escalation_queue=self._escalation_queue,
-            pass_outcome_hooks=lane_pass_outcome_hooks(self.config, self._escalation_queue),
+            pass_outcome_hooks=lane_pass_outcome_hooks(
+                self.config, self._escalation_queue, book=self._known_red_book,
+            ),
+            book_owners=audit_book_owners(self._known_red_book),
             stopping=lambda: self.draining,
         )
         if not worker.acquire_lock():

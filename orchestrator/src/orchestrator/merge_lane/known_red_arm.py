@@ -531,20 +531,35 @@ def _release_cap_l1(red: RedAtRoot, count: int, settings: MergeKnownRedConfig) -
     )
 
 
+async def arm_confirmed(
+    book: KnownRedBook,
+    checks: Iterable[FileCheck],
+    sha: str,
+    *,
+    source: ArmSource,
+    fix_task_id: str | None = None,
+    last_green_sha: str | None = None,
+) -> None:
+    """Arm *checks*, each already proven to fail twice on main commit *sha* by *source* (K1).
+
+    A check that does not collect is recorded with ``collects=False``: owned, never covered.
+    """
+    listed = tuple(dict.fromkeys(checks))
+    proof = ArmEvidence(sha=sha, failed_twice=frozenset(listed))
+    for collects in (True, False):
+        group = [check for check in listed if _collects(check) is collects]
+        if group:
+            await book.arm(
+                group, first_red_sha=sha, source=source, evidence=proof, collects=collects,
+                fix_task_id=fix_task_id, last_green_sha=last_green_sha,
+            )
+
+
 async def arm_from_probe(
     book: KnownRedBook, checks: Iterable[FileCheck], main_sha: str, fix_task_id: str | None,
 ) -> None:
     """Arm *checks* from a confirmed main probe on *main_sha*, owned by *fix_task_id* (PRD §6.6).
 
-    The signature probe and its isolated confirm re-run on *main_sha* are K1's two failures. A check
-    that does not collect is recorded with ``collects=False``: owned, never covered.
+    The signature probe and its isolated confirm re-run on *main_sha* are K1's two failures.
     """
-    listed = tuple(dict.fromkeys(checks))
-    proof = ArmEvidence(sha=main_sha, failed_twice=frozenset(listed))
-    for collects in (True, False):
-        group = [check for check in listed if _collects(check) is collects]
-        if group:
-            await book.arm(
-                group, first_red_sha=main_sha, source=ArmSource.PROBE, evidence=proof,
-                collects=collects, fix_task_id=fix_task_id,
-            )
+    await arm_confirmed(book, checks, main_sha, source=ArmSource.PROBE, fix_task_id=fix_task_id)

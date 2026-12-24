@@ -22,6 +22,7 @@ pytestmark = pytest.mark.asyncio
 
 T, U = file_check('t'), file_check('u')
 V = file_check('v', 'pkg/tests/test_other.py')
+CAUSE = 'c' * 40
 
 
 def _file(n: int):
@@ -253,6 +254,76 @@ class TestFiling:
         (brk,) = scene.filer.breaks
         assert 'caused by landing x' in brk.reason
 
+    async def test_a_noted_cause_hint_keys_the_break_and_the_note_is_in_its_reason(self, tmp_path):
+        scene = await make_book(tmp_path)
+        (entry,) = await _arm(scene, [T])
+
+        await scene.book.note_search_done(entry.episode_id, brief_note='n', cause_hint=CAUSE)
+        await scene.book.tick(scene.clock.advance(seconds=1))
+
+        (brk,) = scene.filer.breaks
+        assert brk.cause_hint == CAUSE
+        assert 'n' in brk.reason
+
+    async def test_a_noted_cause_hint_survives_a_restart(self, tmp_path):
+        scene = await make_book(tmp_path)
+        (entry,) = await _arm(scene, [T])
+        await scene.book.note_search_done(entry.episode_id, brief_note='the note', cause_hint=CAUSE)
+
+        book = await scene.reopen()
+        await book.tick(scene.clock.advance(seconds=1))
+
+        (brk,) = scene.filer.breaks
+        assert brk.cause_hint == CAUSE
+        assert 'the note' in brk.reason
+
+    async def test_without_a_cause_hint_the_break_is_keyed_by_the_episode(self, tmp_path):
+        scene = await make_book(tmp_path)
+        (entry,) = await _arm(scene, [T])
+
+        await scene.book.note_search_done(entry.episode_id, brief_note='n')
+        await scene.book.tick(scene.clock.advance(seconds=1))
+
+        (brk,) = scene.filer.breaks
+        assert brk.cause_hint == entry.episode_id
+
+    async def test_the_book_files_with_its_composer_s_text(self, tmp_path):
+        composed: list[tuple[tuple[str, ...], str | None]] = []
+
+        def composer(entries, note):
+            composed.append((tuple(entry.check.test_id for entry in entries), note))
+            return 'composed brief'
+
+        scene = await make_book(tmp_path, composer=composer)
+        (entry,) = await _arm(scene, [T])
+
+        await scene.book.note_search_done(entry.episode_id, brief_note='n')
+        await scene.book.tick(scene.clock.advance(seconds=1))
+
+        (brk,) = scene.filer.breaks
+        assert brk.reason == 'composed brief'
+        assert composed == [((T.test_id,), 'n')]
+
+    async def test_a_joined_episode_files_once_with_each_episode_s_note(self, tmp_path):
+        notes: list[str | None] = []
+
+        def composer(entries, note):
+            notes.append(note)
+            return 'composed brief'
+
+        scene = await make_book(tmp_path, composer=composer)
+        (kept,) = await _arm(scene, [T])
+        (absorbed,) = await _arm(scene, [V])
+        await scene.book.note_search_done(kept.episode_id, brief_note='kept note', cause_hint=CAUSE)
+        await scene.book.note_search_done(absorbed.episode_id, brief_note='absorbed note', cause_hint=CAUSE)
+        assert await scene.book.join_episodes(kept.episode_id, absorbed.episode_id) is True
+
+        await scene.book.tick(scene.clock.advance(seconds=1))
+
+        (brk,) = scene.filer.breaks
+        assert brk.cause_hint == CAUSE
+        assert notes == ['kept note\n\nabsorbed note']
+
     async def test_with_the_search_off_the_arm_itself_files(self, tmp_path):
         scene = await make_book(tmp_path, search=False)
 
@@ -325,7 +396,7 @@ async def test_a_clear_made_while_a_tick_reads_the_tables_is_kept_and_told_once(
     assert book.open() == ()
     await book.tick(scene.clock.advance(seconds=1))
     assert book.open() == ()
-    assert [entries[0].check for entries, _ in scene.observer.cleared] == [T]
+    assert [entries[0].check for entries, _, _ in scene.observer.cleared] == [T]
 
 
 class TestTheTickReadsOnlyWhatItUses:
@@ -341,7 +412,7 @@ class TestTheTickReadsOnlyWhatItUses:
         await scene.book.tick(scene.clock.advance(seconds=1))
 
         assert scene.book.open() == ()
-        assert [entries[0].check for entries, _ in scene.observer.cleared] == [U, T]
+        assert [entries[0].check for entries, _, _ in scene.observer.cleared] == [U, T]
 
     async def test_a_calm_book_looks_the_storm_l1_up_once_after_a_load(self, tmp_path):
         scene = await make_book(tmp_path)
@@ -360,8 +431,9 @@ async def test_an_operator_clear_from_the_tables_lands_at_the_next_tick(tmp_path
     await scene.book.tick(scene.clock.advance(seconds=1))
 
     assert scene.book.open() == ()
-    ((entries, reason),) = scene.observer.cleared
+    ((entries, reason, moved_sha),) = scene.observer.cleared
     assert reason is ClearReason.OPERATOR
+    assert moved_sha is None
     assert entries[0].check == T
     # The writer of an outside clear writes its event row (orchestrator known-red clear); the book adds none.
     assert scene.events('cleared') == []

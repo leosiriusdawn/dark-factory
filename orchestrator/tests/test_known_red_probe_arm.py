@@ -29,7 +29,12 @@ from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
 from orchestrator.merge_lane.culprit_scan import TreeProblem
 from orchestrator.merge_lane.known_red import ArmSource, MainRedRelease
-from orchestrator.merge_lane.known_red_arm import KnownRedHandles, LogControls
+from orchestrator.merge_lane.known_red_arm import (
+    KnownRedHandles,
+    LogControls,
+    arm_confirmed,
+    arm_from_probe,
+)
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.root_control import FileCheck
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
@@ -47,6 +52,7 @@ MODULE = 'pkg'
 ROOT = 'c' * 40
 MAIN = 'm' * 40
 FIX_TASK = '1001'
+LAST_GREEN = 'g' * 40
 T = file_check('t')
 NON_COLLECTING = FileCheck(Check(CheckKind.TEST, None, 'tests/test_f.py'), 'pkg/tests/test_f.py')
 
@@ -230,3 +236,32 @@ class TestNothingArmsWithoutAConfirmation:
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert scene.entries() == {}
         assert len(scene.book_scene.filer.breaks) == 1
+
+
+class TestArmConfirmed:
+    """The collects split every confirmed arm shares, called directly on a book (task 12440)."""
+
+    async def test_an_audit_arm_records_its_source_commit_and_last_green(self, tmp_path) -> None:
+        scene = await make_book(tmp_path)
+
+        await arm_confirmed(
+            scene.book, (T, NON_COLLECTING), MAIN, source=ArmSource.AUDIT, last_green_sha=LAST_GREEN,
+        )
+
+        entries = {entry.check: entry for entry in scene.book.open()}
+        assert {check: entry.collects for check, entry in entries.items()} == {T: True, NON_COLLECTING: False}
+        assert all(
+            (entry.armed_by, entry.first_red_sha, entry.last_green_sha, entry.fix_task_id)
+            == (ArmSource.AUDIT, MAIN, LAST_GREEN, None)
+            for entry in entries.values()
+        )
+
+    async def test_arm_from_probe_still_arms_with_probe_and_its_fix_task(self, tmp_path) -> None:
+        scene = await make_book(tmp_path)
+
+        await arm_from_probe(scene.book, (T,), MAIN, FIX_TASK)
+
+        (entry,) = scene.book.open()
+        assert (entry.check, entry.armed_by, entry.fix_task_id, entry.first_red_sha, entry.last_green_sha) == (
+            T, ArmSource.PROBE, FIX_TASK, MAIN, None,
+        )

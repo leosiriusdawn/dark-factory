@@ -130,11 +130,13 @@ from orchestrator.offline_lane_filing import (
     SPAWN_CONTEXT,
     SPAWN_CONTEXT_KEY,
     UNKNOWN,
+    BookOwners,
     CountedPassEvidence,
     TestEvidence,
     build_lane_command_task_arguments,
     build_lane_fix_task_arguments,
     covering_lane_task,
+    no_book_owners,
 )
 from orchestrator.offline_lane_ledger import (
     DebtDecision,
@@ -538,6 +540,7 @@ class LaneEngine:
         now: Callable[[], datetime] | None = None,
         probe_runner: ProbeSeam = run_probe,
         read_psi: Callable[[], PsiSample] = read_psi_sample,
+        book_owners: BookOwners = no_book_owners,
     ) -> None:
         self._config = config
         self._git = git
@@ -546,6 +549,7 @@ class LaneEngine:
         self._now = now or _utc_now
         self._probe_runner = probe_runner
         self._read_psi = read_psi
+        self._book_owners = book_owners
         self._store = EpisodeStore(config.project_root, clock=self._now)
         self._records = RunRecordStore(config.project_root, clock=self._now)
         self._tick_failures = _TickFailures(escalation_queue, self._now)
@@ -1116,15 +1120,17 @@ class LaneEngine:
     async def _adopt_open_tasks(
         self, lookup: _OpenLaneTaskLookup, record: CommandRecord, nodes: tuple[str, ...],
     ) -> tuple[CommandRecord, tuple[str, ...]]:
-        """R13: the saved record with every node an open lane fix task covers bound to it; the nodes left to submit."""
+        """R13: the saved record with every node an open lane fix task, or the book, covers bound to that task;
+        the nodes left to submit."""
         open_tasks, failure = await lookup.answer()
         if failure is not None:
             logger.warning('offline-lane: %s: filing for %s not attempted, still due: %s',
                            record.command, list(nodes), failure)
             return await self._saved(record, _with_episodes(record, nodes, filing_failure=failure)), ()
+        owned = self._book_owners(record.command, nodes)
         adopted = {
             node: task_id for node in nodes
-            if (task_id := covering_lane_task(open_tasks, record.command, node)) is not None
+            if (task_id := covering_lane_task(open_tasks, record.command, node, owned)) is not None
         }
         if adopted:
             logger.warning('offline-lane: %s: adopted the open lane fix tasks covering %s, not filing for them',
