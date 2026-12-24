@@ -1,11 +1,30 @@
-"""Live processes whose command line has a remote verify dispatch's shape, for pgrep-driven tests."""
+"""Live processes whose command line has a remote verify dispatch's shape, for pgrep-driven tests.
+
+A sleeper is returned only once its own code has run and said so on stdout.
+Popen returns when exec closes the child's CLOEXEC pipe, before the kernel
+publishes the new argv, so a pgrep -f in that window reads the child as
+absent. The same handshake: shared/tests/test_proc_group.py::test_snapshot_includes_cmdline.
+"""
 
 import subprocess
 import sys
 
+_READY_THEN_SLEEP = 'import sys, time; sys.stdout.write("ready\\n"); sys.stdout.flush(); time.sleep(60)'
+
 
 def sleeper(*argv: str) -> subprocess.Popen:
-    return subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)', *argv])
+    child = subprocess.Popen(
+        [sys.executable, '-c', _READY_THEN_SLEEP, *argv], stdout=subprocess.PIPE,
+    )
+    assert child.stdout is not None
+    line = child.stdout.readline()
+    if line != b'ready\n':
+        stop(child)
+        raise AssertionError(
+            f'sleeper {argv!r} (pid {child.pid}) exited {child.returncode} '
+            f'before its code ran; read {line!r}'
+        )
+    return child
 
 
 def verify_sleeper(subcommand: str, request_id: str) -> subprocess.Popen:
@@ -20,3 +39,5 @@ def stop(*children: subprocess.Popen) -> None:
     for child in children:
         child.kill()
         child.wait()
+        if child.stdout is not None:
+            child.stdout.close()
