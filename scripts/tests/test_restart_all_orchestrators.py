@@ -4407,6 +4407,97 @@ def test_sigterm_mid_sweep_removes_its_own_requests_and_leaves_another_sweeps(tm
     assert f"{foreign.name} in place" in stderr, stderr
 
 
+def _live_group_members(pgid):
+    """Pids of every non-zombie process whose process group is *pgid*, from /proc."""
+    members = []
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            text = stat.read_text()
+        except OSError:
+            continue
+        state, _ppid, pgrp = text[text.rindex(")") + 2:].split()[:3]
+        if int(pgrp) == pgid and state != "Z":
+            members.append(int(stat.parent.name))
+    return members
+
+
+def _await_group_gone(pgid, *, within_secs):
+    """Poll until no live process is left in *pgid*; return whatever is left at
+    *within_secs* (empty when the group emptied in time)."""
+    deadline = time.monotonic() + within_secs
+    while (members := _live_group_members(pgid)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return members
+
+
+def _two_units_awaited_forever(tmp_path, *, self_unit=None):
+    """UNIT_R and UNIT_S each have a verify in flight that never ends (plus a
+    drained *self_unit*, SELF_UNIT, if given), polled every second. Returns
+    (bin_dir, state_path, fleet_dir, lease_path, trace_path, env)."""
+    units = [UNIT_R, UNIT_S, *([self_unit] if self_unit else [])]
+    fleet_dir = tmp_path / "fleet"
+    lease_path = tmp_path / "lease.json"
+    trace_path = tmp_path / "drain-poll-trace.tsv"
+    bin_dir, state_path = _make_fake_systemctl(
+        tmp_path, running_units=units, units={unit: {"scenario": "fresh"} for unit in units},
+    )
+    _install_fixed_epoch(bin_dir, _REQUESTED_TS)
+    for unit in (UNIT_R, UNIT_S):
+        _write_heartbeat(fleet_dir, unit, **_hb_drain([_verifying_entry(deadline_in=3600)]))
+    if self_unit:
+        _write_heartbeat(fleet_dir, self_unit, **_hb_drain([]))
+    env = {
+        "RESTART_VERIFY_TIMEOUT": "5",
+        "ORCH_DRAIN_POLL_INTERVAL_SECS": str(_DRAIN_POLL_INTERVAL_SECS),
+        "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
+        **({"SELF_UNIT": self_unit} if self_unit else {}),
+    }
+    return bin_dir, state_path, fleet_dir, lease_path, trace_path, env
+
+
+def test_sigterm_to_the_sweep_alone_kills_its_gate_jobs_and_releases_exactly_its_requests(
+    tmp_path,
+):
+    """`kill <sweep pid>` from an operator signals the sweep's shell only, not
+    its gate jobs. The EXIT trap must end every job before it releases
+    anything, so no gate can poll on (or re-write a request) after the sweep
+    is gone, and it removes exactly this sweep's requests."""
+    bin_dir, state_path, fleet_dir, lease_path, trace_path, env = _two_units_awaited_forever(
+        tmp_path, self_unit=UNIT_SELF,
+    )
+    foreign = fleet_dir / f"{UNIT_SELF}.drain.json"
+    foreign.write_text(json.dumps({
+        "unit": UNIT_SELF, "invocation_id": "0" * 32,
+        "sweep_pid": 1, "requested_ts": _REQUESTED_TS,
+    }))
+    foreign_bytes = foreign.read_bytes()
+
+    with _sweep_in_background(
+        bin_dir, state_path, fleet_dir, lease_path, "--drain", env=env,
+    ) as (proc, pgid):
+        _await_gate_poll(proc, trace_path, ("verifying", UNIT_R))
+        _await_gate_poll(proc, trace_path, ("verifying", UNIT_S))
+        os.kill(proc.pid, signal.SIGTERM)
+        returncode = proc.wait(timeout=load_scaled_grace(30))
+        left = _await_group_gone(
+            pgid, within_secs=load_scaled_grace(5 * _DRAIN_POLL_INTERVAL_SECS),
+        )
+        polls_once_gone = read_drain_poll_trace(trace_path)
+        if left:
+            os.killpg(pgid, signal.SIGKILL)
+        stdout, stderr = proc.communicate(timeout=10)
+
+    context = f"stdout={stdout!r} stderr={stderr!r}"
+    assert returncode == 143, context
+    assert left == [], f"the sweep's gate jobs outlived it: pids {left!r} still run. {context}"
+    assert read_drain_poll_trace(trace_path) == polls_once_gone, context
+    assert _restart_calls(state_path) == [], context
+    assert not (fleet_dir / f"{UNIT_R}.drain.json").exists(), context
+    assert not (fleet_dir / f"{UNIT_S}.drain.json").exists(), context
+    assert foreign.read_bytes() == foreign_bytes, "another sweep's request must be left alone"
+    assert f"{foreign.name} in place" in stderr, context
+
+
 def test_a_unit_that_acknowledges_the_request_mid_defer_moves_from_busy_to_verifying_to_idle(
     tmp_path,
 ):
