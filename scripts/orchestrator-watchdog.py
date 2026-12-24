@@ -222,7 +222,7 @@ except (KeyError, ValueError):
 # (orchestrator.service_restart.StaleServiceRestartCoordinator's
 # min_interval_secs, sourced from
 # OrchestratorConfig.orchestrator_restart_min_interval_secs, default 259200.0
-# = 72h). The watchdog is a stdlib-only systemd oneshot that cannot import the
+# = 72h). The watchdog is a systemd oneshot that cannot import the
 # orchestrator package, so this is a hardcoded env-mirror of the config
 # default (drift-tested in tests/scripts/test_orchestrator_watchdog.py
 # against a live OrchestratorConfig, task 2396 Open-Q1) rather than a live
@@ -1245,11 +1245,11 @@ def _within_fleet_deploy_min_interval() -> bool:
 def _pid_alive(pid) -> bool:
     """Return True iff *pid* names a live process.
 
-    A deliberate COPY of shared/src/shared/proc_liveness.py::pid_alive, with
-    parity pinned by tests/scripts/test_watchdog_pid_alive_parity.py. The copy
-    is FORCED, not a second opinion: this script is a stdlib-only systemd
-    oneshot that imports no first-party package — the same constraint that
-    forces the FLEET_LEASE_PATH literal above.
+    A COPY of shared/src/shared/proc_liveness.py::pid_alive, kept for now,
+    with parity pinned by tests/scripts/test_watchdog_pid_alive_parity.py
+    until it is retired. The copy is no longer forced: since S24 alpha this
+    script binds the checkout's shared package through scripts/_checkout.py,
+    and proc_liveness is a stdlib leaf it could import instead.
     """
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return False

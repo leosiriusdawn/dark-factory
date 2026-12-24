@@ -34,6 +34,7 @@ from shared.fleet_coordination import (
     resolve,
 )
 from shared.project_layout import default_project_root
+from shared.testing_git_checkout import add_linked_worktree, git_main_repo
 from shared.testing_own_time import run_on_own_time
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -231,26 +232,9 @@ class TestCliSubprocess:
         assert proc.stdout == f'{resolve(REDEPLOY_LEASE, {REDEPLOY_LEASE.env_var: override})}\n'
 
 
-def _git(cwd: Path, *args: str) -> str:
-    return subprocess.run(
-        ['git', '-C', str(cwd), *args], check=True, capture_output=True, text=True
-    ).stdout
-
-
-@pytest.fixture
-def main_repo(tmp_path: Path) -> Path:
-    main = tmp_path.resolve() / 'main'
-    subprocess.run(['git', 'init', '-q', '-b', 'main', str(main)], check=True, capture_output=True)
-    _git(main, 'config', 'user.email', 'fleet-coordination-test@example.com')
-    _git(main, 'config', 'user.name', 'Fleet Coordination Test')
-    _git(main, 'config', 'commit.gpgsign', 'false')
-    _git(main, 'commit', '-q', '--allow-empty', '--no-verify', '-m', 'seed')
-    return main
-
-
-def test_cli_from_a_linked_worktree_answers_the_main_checkout(main_repo: Path, tmp_path: Path) -> None:
-    linked = main_repo / '.worktrees' / 'wt'
-    _git(main_repo, 'worktree', 'add', '-q', str(linked), '-b', 'wt')
+def test_cli_from_a_linked_worktree_answers_the_main_checkout(tmp_path: Path) -> None:
+    main_repo = git_main_repo(tmp_path.resolve() / 'main')
+    linked = add_linked_worktree(main_repo, main_repo / '.worktrees' / 'wt', 'wt')
     linked_src = linked / 'shared' / 'src'
     shutil.copytree(
         _SHARED_SRC / 'shared', linked_src / 'shared', ignore=shutil.ignore_patterns('__pycache__')

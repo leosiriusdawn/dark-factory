@@ -2,7 +2,8 @@
 
 Pure in its inputs: the caller passes its journal sink, so every line these
 primitives emit lands on the CALLER's log, and nothing here reads a module
-global of scripts/orchestrator-watchdog.py. Stdlib-only, like its importer.
+global of scripts/orchestrator-watchdog.py. Stdlib-only, though its importer
+also binds the checkout's shared package through scripts/_checkout.py.
 
 Import-resolution contract, the same as scripts/_watched_module_removals.py's:
 this stays a flat sibling in scripts/, which a directly executed script finds
