@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -25,7 +25,7 @@ from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import make_placeholder_future
 from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_fix_owner import MainBreak
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -82,7 +82,10 @@ def _facts(*checks: FileCheck) -> VerdictFacts:
 class _Scene:
     """A request whose reds take the deferred probe, a book in *mode*, and an auto-heal over the book's filer."""
 
-    def __init__(self, tmp_path: Path, book: BookScene, mode: KnownRedMode, **config_fields: Any) -> None:
+    def __init__(
+        self, tmp_path: Path, book: BookScene, mode: KnownRedMode, *,
+        module_configs: Sequence[ModuleConfig] = (), **config_fields: Any,
+    ) -> None:
         config = OrchestratorConfig(
             project_root=tmp_path, max_concurrent_tasks=1, escalate_preexisting_main_break=True,
             git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
@@ -93,7 +96,8 @@ class _Scene:
         worktree.mkdir(exist_ok=True)
         self.req = MergeRequest(
             task_id='77', branch=QueuedBranch.parse('task/77', 'task/'), worktree=worktree, pre_rebased=False,
-            task_files=None, module_configs=[], config=config, result=make_placeholder_future(), lane='normal',
+            task_files=None, module_configs=list(module_configs), config=config, result=make_placeholder_future(),
+            lane='normal',
         )
         self.git_ops = MagicMock(spec=GitOps)
         self.git_ops.get_main_sha = AsyncMock(return_value=MAIN)
@@ -145,13 +149,23 @@ class _Scene:
 
     async def red_probed_by_main(
         self, verify: VerifyResult, *checks: FileCheck, main: VerifyResult | None = None,
+        probe_files: Iterable[str] = (), main_ids: Mapping[str, list[str]] | None = None,
+        module_output: Mapping[str, str] | None = None,
     ) -> MergeOutcome | MainRedRelease:
         """One red whose deferred probe is the real ``verify.main_probe_verdict``, bare main answering *main*.
 
-        With *main* None, main's answer comes from whatever the probe cache already holds.
+        With *main* None, main's answer comes from whatever the probe cache already holds. *probe_files* are
+        written in main's probe tree, and each module's isolated confirm re-run on main fails *main_ids* and
+        prints its *module_output*, as ``MainProbeHarness`` documents.
         """
         harness = MainProbeHarness(self.req.config, MAIN, self.tmp_path / 'probe')
         harness.scoped_result = main
+        harness.main_ids.update(main_ids or {})
+        harness.module_output.update(module_output or {})
+        for file in probe_files:
+            path = self.tmp_path / 'probe' / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('def test_x():\n    pass\n')
         with harness.patched():
             outcome = await red_verify_outcome(verify, self.context(*checks, git_ops=harness.git_ops))
             await asyncio.gather(*self.probes.background_tasks, *self.controls)
@@ -170,10 +184,15 @@ class _Scene:
 async def scenes(tmp_path: Path) -> AsyncIterator[Any]:
     built: list[_Scene] = []
 
-    async def build(mode: KnownRedMode = KnownRedMode.ON, **config_fields: Any) -> _Scene:
+    async def build(
+        mode: KnownRedMode = KnownRedMode.ON, *, module_configs: Sequence[ModuleConfig] = (), **config_fields: Any,
+    ) -> _Scene:
         root = tmp_path / f'scene-{len(built)}'
         root.mkdir()
-        scene = _Scene(root, await make_book(root / 'book', mode=mode.value), mode, **config_fields)
+        scene = _Scene(
+            root, await make_book(root / 'book', mode=mode.value), mode, module_configs=module_configs,
+            **config_fields,
+        )
         built.append(scene)
         return scene
 
@@ -266,6 +285,25 @@ MAIN_FAILING_V1 = VerifyResult(
     passed=False, test_output=f'{PRINTED_V1}\n1 failed in 1.00s\n', lint_output='', type_output='',
     summary='Failures: main', cause_hint=PRINTED_V1, category='test_failure',
 )
+PKG_MODULE = ModuleConfig('pkg', 'pytest tests', None, None)
+PROBE_FILE = 'pkg/tests/test_probe.py'
+UNCONFIRMABLE_GATE_DEFECT = 'followup:15254:c1d507939e1153b8'
+CROSS_MODULE_DEFECT = 'followup:15254:3d2f3f4729ba382a'
+
+#: Module a's check, and the line both module a's red and main print for a failure under the same relative id.
+A_CHECK = FileCheck(Check(CheckKind.TEST, None, 'tests/test_x.py::test_y'), 'a/tests/test_x.py')
+PRINTED_RELATIVE = 'FAILED tests/test_x.py::test_y - AssertionError'
+
+
+def _module_a_red() -> VerifyResult:
+    """Module a's test leg red on ``tests/test_x.py::test_y``, printed module-relative with no junit ids."""
+    return VerifyResult(
+        passed=False, test_output=f'{PRINTED_RELATIVE}\n1 failed in 1.00s\n', lint_output='', type_output='',
+        summary='pytest failed', category='test_failure', cause_hint=PRINTED_RELATIVE,
+        failing_test_ids=None, failing_test_ids_by_module=None,
+        failing_leg_categories=['test_failure'], incomplete_causes=[],
+        units=(VerifyUnit(module_leg_name('a', Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+    )
 
 
 @pytest.mark.medium
@@ -277,10 +315,13 @@ class TestAProbeArmsOnlyWhatMainFailed:
 
     @pytest.mark.defect(PROBE_ARM_DEFECT)
     async def test_a_fresh_signature_probe_arms_only_the_check_main_printed_failing(self, scenes) -> None:
-        scene = await scenes(verify_admission_enabled=False)
+        scene = await scenes(verify_admission_enabled=False, module_configs=[PKG_MODULE])
         scene.runner.problem = TreeProblem.OVER_BUDGET
 
-        outcome = await scene.red_probed_by_main(_signature_red(), V1, V2, main=MAIN_FAILING_V1)
+        outcome = await scene.red_probed_by_main(
+            _signature_red(), V1, V2, main=MAIN_FAILING_V1, probe_files=[PROBE_FILE],
+            main_ids={'pkg': [V1.run_check.test_id]}, module_output={'pkg': f'{PRINTED_V1}\n1 failed\n'},
+        )
 
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         entries = scene.entries()
@@ -288,6 +329,57 @@ class TestAProbeArmsOnlyWhatMainFailed:
         assert (entries[V1].armed_by, entries[V1].first_red_sha, entries[V1].fix_task_id) == (
             ArmSource.PROBE, MAIN, FIX_TASK,
         )
+
+    @pytest.mark.defect(UNCONFIRMABLE_GATE_DEFECT)
+    async def test_an_unconfirmable_confirm_gate_confirms_but_arms_nothing(self, scenes, caplog) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
+        scene = await scenes(verify_admission_enabled=False)
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+
+        outcome = await scene.red_probed_by_main(_signature_red(), V1, V2, main=MAIN_FAILING_V1)
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert len(scene.book_scene.filer.breaks) == 1
+        assert scene.entries() == {}
+        assert HOOK_RAISED not in caplog.text, 'the PROBE arm ran and chose to arm nothing'
+
+    async def test_a_mixed_confirm_rerun_arms_only_the_check_that_failed_again(self, scenes) -> None:
+        scene = await scenes(verify_admission_enabled=False, module_configs=[PKG_MODULE])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+        main = replace(MAIN_FAILING_V1, test_output=f'{PRINTED_V1}\n{PRINTED_V2}\n2 failed in 1.00s\n')
+
+        outcome = await scene.red_probed_by_main(
+            _signature_red(), V1, V2, main=main, probe_files=[PROBE_FILE],
+            main_ids={'pkg': [V1.run_check.test_id]}, module_output={'pkg': f'{PRINTED_V1}\n1 failed\n'},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        entries = scene.entries()
+        assert V2 not in entries
+        assert (entries[V1].armed_by, entries[V1].first_red_sha, entries[V1].fix_task_id) == (
+            ArmSource.PROBE, MAIN, FIX_TASK,
+        )
+
+    @pytest.mark.defect(CROSS_MODULE_DEFECT)
+    async def test_another_modules_failure_under_the_same_relative_id_arms_nothing(self, scenes) -> None:
+        scene = await scenes(
+            verify_admission_enabled=False,
+            module_configs=[ModuleConfig('a', 'pytest tests', None, None), ModuleConfig('b', 'pytest tests', None, None)],
+        )
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+        main = replace(
+            MAIN_FAILING_V1, test_output=f'{PRINTED_RELATIVE}\n1 failed in 1.00s\n', cause_hint=PRINTED_RELATIVE,
+        )
+
+        outcome = await scene.red_probed_by_main(
+            _module_a_red(), A_CHECK, main=main, probe_files=['b/tests/test_x.py'],
+            main_ids={'b': ['b/tests/test_x.py::test_y']},
+            module_output={'b': 'FAILED b/tests/test_x.py::test_y - AssertionError\n1 failed\n'},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert len(scene.book_scene.filer.breaks) == 1
+        assert scene.entries() == {}
 
     @pytest.mark.defect(PROBE_ARM_DEFECT)
     async def test_a_signature_cache_hit_confirms_but_arms_nothing(self, scenes, caplog) -> None:

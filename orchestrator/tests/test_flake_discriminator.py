@@ -1675,6 +1675,104 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
         assert any(OTHER_ID in cmd for cmd in commands), commands
 
 
+#: Two failures printed module-relative, both owned by orchestrator/tests/test_x.py.
+RELATIVE_Y = 'tests/test_x.py::test_y'
+RELATIVE_Z = 'tests/test_x.py::test_z'
+RELATIVE_TEST_OUTPUT = f'FAILED {RELATIVE_Y}\nFAILED {RELATIVE_Z}\n2 failed in 1.00s\n'
+
+
+class TestTheMainProbeRerunNamesWhatFailedAgain:
+    """``failed_again``: the ids whose failure the main probe's isolated re-run reproduced (task 15275).
+
+    Spelled worktree-root-relative, as the re-run named them, so a caller can tell modules apart.
+    """
+
+    def _run(self, verify_module, tmp_path, module_configs, failing, rerun):
+        config = _make_config(tmp_path)
+        with patch.object(verify_module, 'run_verification', AsyncMock(side_effect=rerun)):
+            return asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, config, module_configs, failing, call_site='main_probe', role='task',
+                )
+            )
+
+    def test_a_group_rerun_names_only_the_failure_it_reproduced_qualified_by_its_module(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator')],
+            _failing_result(RELATIVE_TEST_OUTPUT),
+            lambda *_a, **_k: _rerun_result(f'FAILED orchestrator/{RELATIVE_Y} - AssertionError\n1 failed\n'),
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s.verdict
+        assert s.failed_again == (f'orchestrator/{RELATIVE_Y}',)
+
+    def test_only_the_failing_groups_reproduced_id_is_named(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py', 'fused-memory/tests/test_q.py')
+
+        def _rerun(_worktree, _config, module_config, **_kwargs):
+            if module_config.prefix == 'orchestrator':
+                return _result(True)
+            return _rerun_result(f'FAILED {OTHER_ID} - AssertionError\n1 failed\n')
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator'), _module_config('fused-memory')],
+            _failing_result(TWO_GROUP_TEST_OUTPUT), _rerun,
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s.verdict
+        assert s.failed_again == (OTHER_ID,)
+
+    def test_a_failed_rerun_naming_no_test_names_nothing(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator')], _failing_result(),
+            lambda *_a, **_k: _rerun_result('1 failed in 1.00s\n'),
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s.verdict
+        assert s.failed_again == ()
+
+    def test_a_rerun_that_passed_names_nothing(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator')], _failing_result(),
+            lambda *_a, **_k: _result(True),
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s.verdict
+        assert s.failed_again == ()
+
+    def test_an_unmapped_failure_that_nothing_reran_names_nothing(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator')], _failing_result(),
+            lambda *_a, **_k: pytest.fail('nothing maps, so nothing re-runs'),
+        )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s.verdict
+        assert s.failed_again == ()
+
+
 # ---------------------------------------------------------------------------
 # Task 5580: a re-run command pytest REFUSED is not a verdict about the code.
 # ---------------------------------------------------------------------------
