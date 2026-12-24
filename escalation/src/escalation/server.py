@@ -5809,21 +5809,28 @@ def create_server(
 
         Through the scheduler's own ``update_task`` with ``metadata_mode='merge'``
         and only that key, so every sibling key is preserved.  Each result is
-        reported, never swallowed: no scheduler counts as a failed write.
+        reported, never swallowed: a refused write (``MetadataWriteFailed``) and
+        no scheduler both count as a failed write.
         """
         from orchestrator.merge_lane.types import (
             LaneMetadataWrite,
         )
+        from orchestrator.task_write import MetadataWriteFailed
 
         scheduler = getattr(harness, 'scheduler', None)
 
         async def _write(tid: str) -> LaneMetadataWrite:
-            written = scheduler is not None and await scheduler.update_task(
-                tid, {'merge_lane': lane}, metadata_mode='merge',
-            )
+            written = False
+            if scheduler is not None:
+                try:
+                    await scheduler.update_task(tid, {'merge_lane': lane}, metadata_mode='merge')
+                except MetadataWriteFailed:
+                    pass
+                else:
+                    written = True
             if not written:
                 logger.warning('merge_relane: metadata.merge_lane=%s not written for task %s', lane, tid)
-            return LaneMetadataWrite(task_id=tid, written=bool(written))
+            return LaneMetadataWrite(task_id=tid, written=written)
 
         return tuple(await asyncio.gather(*(_write(tid) for tid in task_ids)))
 
