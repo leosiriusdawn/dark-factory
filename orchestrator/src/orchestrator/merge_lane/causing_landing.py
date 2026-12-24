@@ -1,7 +1,7 @@
 """The search for the landing that made a known-red file red, and the leak class its findings give.
 
 Contract: plans/rotating-merge-test-schedule-prd.md §6.8, and §6.13 K11 for what proves a SCHEDULE class. This
-module holds no lane state. Every tree, the left end and the bisection alike, is one ``run_control`` call, so a
+module holds no lane state: it reads git and the schedule store. Every tree, the left end and the bisection alike, is one ``run_control`` call, so a
 search takes 1 + ceil(log2(n + 1)) trees for n landings: four for five.
 """
 from __future__ import annotations
@@ -11,6 +11,10 @@ import logging
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
+
+from shared.git_async import run_git
+from shared.merge_subject import MergeSubject, parse_merge_subject
 
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -18,6 +22,7 @@ from orchestrator.merge_lane.culprit_scan import CheckStatus, TreeRun
 from orchestrator.merge_lane.known_red_arm import ControlRunner
 from orchestrator.merge_lane.root_control import ROOT_TREE, FileCheck, failed_twice, run_control
 from orchestrator.merge_test_schedule.leaks import LeakClass
+from orchestrator.merge_test_schedule.state import ScheduleStore, left_out_at
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +35,49 @@ class Candidate:
     task_id: str | None
     via_lane: bool
     file_left_out: bool | None
+
+
+def _landed_task(subject: str, branch_prefix: str, main_branch: str) -> str | None:
+    """The task id of a lane landing's merge subject; None for any other advance of main."""
+    match parse_merge_subject(subject):
+        case MergeSubject(branch=branch, main_branch=target) if target == main_branch and branch.startswith(
+            branch_prefix,
+        ):
+            return branch[len(branch_prefix):] or None
+    return None
+
+
+async def landing_candidates(
+    repo: Path,
+    store: ScheduleStore,
+    *,
+    last_green_sha: str,
+    first_red_sha: str,
+    file: str,
+    branch_prefix: str,
+    main_branch: str,
+) -> tuple[Candidate, ...] | None:
+    """Main's first-parent advances after *last_green_sha* up to *first_red_sha*, oldest first.
+
+    None when *last_green_sha* is not an ancestor of *first_red_sha* or git cannot say.
+    """
+    ancestry = await run_git(['git', 'merge-base', '--is-ancestor', last_green_sha, first_red_sha], cwd=repo)
+    if not ancestry.ok:
+        return None
+    listing = await run_git(
+        ['git', 'log', '--first-parent', '--reverse', '-z', '--format=%H%x1f%s', f'{last_green_sha}..{first_red_sha}'],
+        cwd=repo,
+    )
+    if not listing.ok:
+        logger.warning('known-red search: no range %s..%s: %s', last_green_sha, first_red_sha, listing.stderr.strip())
+        return None
+    landed = [record.partition('\x1f') for record in listing.stdout.split('\0') if record.strip()]
+    advances = [(sha.strip(), _landed_task(subject, branch_prefix, main_branch)) for sha, _, subject in landed]
+    left_out = await asyncio.to_thread(lambda: [left_out_at(store, sha, file) for sha, _ in advances])
+    return tuple(
+        Candidate(sha=sha, task_id=task_id, via_lane=task_id is not None, file_left_out=answer)
+        for (sha, task_id), answer in zip(advances, left_out, strict=True)
+    )
 
 
 def tree_status(run: TreeRun, checks: Collection[FileCheck]) -> CheckStatus:
