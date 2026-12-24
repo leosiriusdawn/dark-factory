@@ -16,6 +16,7 @@ import yaml
 from _packaged_defaults import load_packaged_defaults
 from df_pytest_child_env import workspace_child_env
 from pydantic import ValidationError
+from shared.config_models import AccountConfig, UsageCapConfig
 from shared.project_id import project_id_for_root
 from shared.task_priorities import PINNED, PRIORITY_TIERS
 
@@ -3954,6 +3955,45 @@ class TestApplyReload:
             'old': {},
             'new': {'RUSTC_WRAPPER': 'sccache', 'SCCACHE_REDIS': 'redis://h:6379'},
         }
+
+    @pytest.mark.parametrize(
+        'fresh_overrides',
+        [
+            pytest.param(lambda: {'verify_runners': [_reload_runner('box')]}, id='verify_runners'),
+            pytest.param(
+                lambda: {'usage_cap': UsageCapConfig(
+                    accounts=[AccountConfig(name='a', oauth_token_env='TOK_A')],
+                )},
+                id='usage_cap.accounts',
+            ),
+        ],
+    )
+    def test_a_report_of_model_valued_leaves_is_plain_json(self, fresh_overrides):
+        """The report reaches runs.db and the MCP caller, so every leaf renders to plain JSON."""
+        live = OrchestratorConfig()
+        fresh = OrchestratorConfig(**fresh_overrides())
+
+        report = apply_reload(live, fresh)
+
+        assert report['applied'] or report['restart_required']
+        assert json.loads(json.dumps(report)) == report
+
+    def test_a_secret_env_value_is_still_masked_beside_a_model_valued_leaf(self):
+        live = OrchestratorConfig(verify_env={})
+        fresh = OrchestratorConfig(
+            verify_env={'X_TOKEN': 'tok-test', 'PLAIN': 'shown'},
+            verify_runners=[_reload_runner('box')],
+        )
+
+        report = apply_reload(live, fresh)
+
+        assert json.loads(json.dumps(report)) == report
+        assert report['applied']['verify_env']['new'] == {'X_TOKEN': '<redacted:X_TOKEN>', 'PLAIN': 'shown'}
+        assert 'tok-test' not in json.dumps(report)
+
+
+def _reload_runner(name: str) -> VerifyRunnerConfig:
+    return VerifyRunnerConfig(name=name, ssh_host=f'{name}-ssh', git_remote=name, df_checkout_path='/df')
 
 
 @pytest.mark.usefixtures("code_default_config")
