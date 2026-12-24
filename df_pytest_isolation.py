@@ -65,7 +65,7 @@ watchdog supervision state files (``shared.fleet_coordination.SUPERVISION_STATE`
 get the same redirect-only treatment.
 
 Task 5299 closed an asymmetry the guard's own message used to invite: the
-GUARD above is autoused into all nine conftests that import this module, but
+GUARD above is autoused into every conftest that imports this module, but
 until this task the MITIGATION — redirecting ``ORCH_FLEET_DEPLOY_CLOCK`` and
 ``FM_DEPLOY_CLOCK`` at a tmp file — existed only in
 ``scripts/tests/conftest.py``.  Any other suite (``shared/tests``,
@@ -1279,9 +1279,9 @@ def _df_deploy_clocks_unwritten(
     above ever fires, EVERY entry of :data:`PROTECTED_DEPLOY_CLOCK_ENV_VARS`
     is pointed at a tmp file for the WHOLE session — the same redirect
     ``scripts/tests/conftest.py::_df_fleet_deploy_clock_redirect`` used to apply
-    for that one rootdir only.  The guard above is wired into all NINE
-    conftests that import this module (root plus the eight subproject
-    rootdirs), so a test that spawns ``restart-all-orchestrators.sh`` or
+    for that one rootdir only.  The guard above is wired into EVERY
+    conftest that imports this module (the root plus each subproject
+    rootdir), so a test that spawns ``restart-all-orchestrators.sh`` or
     ``scripts/orchestrator-watchdog.py`` from ANY of them — not just
     ``scripts/tests`` — now inherits a redirected env var instead of falling
     through to the live checkout default. Folding the redirect into this
