@@ -44,7 +44,11 @@ from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence, MergeBlockCategory
+from orchestrator.merge_lane.outcome_facts import (
+    ConflictEvidence,
+    MergeBlockCategory,
+    conflict_event_payload,
+)
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.merge_lane.typecheck_coverage import TypecheckCoverage
@@ -268,6 +272,8 @@ class TerminalOutcomeRecord:
     """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
     lane: MergeLaneName | None = field(default=None, kw_only=True)
     """The lane the request held when it settled (task 10996)."""
+    conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.conflict_evidence`, for the same two-tier reason (task 5733)."""
 
     @classmethod
     def of_outcome(
@@ -295,6 +301,7 @@ class TerminalOutcomeRecord:
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
             lane=lane,
+            conflict_evidence=outcome.conflict_evidence,
         )
 
     def merge_finalized_data(
@@ -315,6 +322,7 @@ class TerminalOutcomeRecord:
             'absorbed_request_ids': absorbed_request_ids,
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),
+            **conflict_event_payload(self.conflict_evidence),
         }
 
 

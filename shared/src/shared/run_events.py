@@ -134,7 +134,11 @@ class EventType(StrEnum):
     # on both arms.  data: {modules: the needed lock set, requested: the
     # additional modules the refused acquire asked for, persisted: whether the
     # metadata.files write landed, repended: whether the pending write landed,
-    # repend_error: 'Type: message' or null}.  repended=false is the
+    # repend_error: 'Type: message' or null, contested: {path: holder} for each
+    # persisted file whose lock key the refusal named (a holder, a sealed
+    # attempt or a parked owner), spelled by
+    # orchestrator/src/orchestrator/module_charter.py::contested_paths, as on
+    # scope_drift (task 5733)}.  repended=false is the
     # store-unavailable arm: the locks are released and the row is left
     # in-progress for the stranded sweep (docs/task-escalation-state-spec.md §8 E6).
     blast_radius_requeue = 'blast_radius_requeue'
@@ -495,6 +499,10 @@ class EventType(StrEnum):
     # readers filter state='done'.  The three vouching_* keys (task 7810) name
     # the verify a request landed on -- its request, verified commit and host
     # -- and are null unless that verify was another request's, not its own.
+    # conflicted_paths, conflicted_paths_total and, when attributed,
+    # counterpart_task_ids are present only when the outcome carries task
+    # 7302's ConflictEvidence, in its spelling: a 'conflict', a train whose tip
+    # merge conflicted, or a needs-rebase bounce (task 5733).
     # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
     # A merge worker stop writes merge_suspended instead (task 6310); rows
     # written before that task record a restart as state 'blocked' with reason

@@ -50,3 +50,10 @@ class ConflictEvidence:
         if self.counterpart_task_ids is not None:
             payload['counterpart_task_ids'] = list(self.counterpart_task_ids)
         return payload
+
+
+def conflict_event_payload(evidence: ConflictEvidence | None) -> dict[str, Any]:
+    """The fields *evidence* adds to a merge event's data; none when the outcome carries no evidence (no conflict probed, or git could not name its paths)."""
+    if evidence is None:
+        return {}
+    return evidence.to_event_payload()

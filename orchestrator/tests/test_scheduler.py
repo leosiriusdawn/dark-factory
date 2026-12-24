@@ -4717,13 +4717,26 @@ class TestBlastRadiusRequeueEmitsRelease:
     docstring.  These tests pin its observable consequences.
     """
 
-    @pytest.fixture
-    def scheduler(self) -> Scheduler:
-        config = OrchestratorConfig(max_per_module=1, lock_depth=4)
+    @staticmethod
+    def _build_scheduler(*, lock_depth: int = 4) -> Scheduler:
+        config = OrchestratorConfig(max_per_module=1, lock_depth=lock_depth)
         event_store = _RecordingEventStore()
         sched = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
         sched.finish_startup()
         return sched
+
+    @pytest.fixture
+    def scheduler(self) -> Scheduler:
+        return self._build_scheduler()
+
+    @staticmethod
+    def _stub_task_store(scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The store reads and writes the requeue makes, mocked for hermeticity (no network I/O)."""
+        monkeypatch.setattr(
+            scheduler, 'get_task', AsyncMock(return_value={'id': '936', 'metadata': {}})
+        )
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(return_value=True))
+        monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock(return_value=None))
 
     # Task '936' holds lib.rs while 'other' holds the conformance.rs it needs,
     # so try_acquire_additional must fail and drive the requeue branch.
@@ -4732,7 +4745,7 @@ class TestBlastRadiusRequeueEmitsRelease:
     NEEDED = 'crates/reify-compiler/src/conformance.rs'
 
     @staticmethod
-    def _arrange_contention(scheduler: Scheduler) -> None:
+    def _arrange_contention(scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch) -> None:
         lt = scheduler.lock_table
         assert lt.try_acquire(
             '936', [TestBlastRadiusRequeueEmitsRelease.HELD]
@@ -4740,12 +4753,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         assert lt.try_acquire(
             'other', [TestBlastRadiusRequeueEmitsRelease.NEEDED]
         )
-        # Mocked for hermeticity (no network I/O), as the sibling class does.
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
-        scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
-        scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        TestBlastRadiusRequeueEmitsRelease._stub_task_store(scheduler, monkeypatch)
 
     @staticmethod
     async def _dispatch_into_contention(
@@ -4767,7 +4775,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         monkeypatch.setattr(scheduler, 'get_tasks', AsyncMock(return_value=[row]))
         assignment = await scheduler.acquire_next()
         assert assignment is not None and assignment.task_id == '936', assignment
-        TestBlastRadiusRequeueEmitsRelease._arrange_contention(scheduler)
+        TestBlastRadiusRequeueEmitsRelease._arrange_contention(scheduler, monkeypatch)
 
     @staticmethod
     async def _requeue(
@@ -4796,7 +4804,7 @@ class TestBlastRadiusRequeueEmitsRelease:
 
     @pytest.mark.asyncio
     async def test_lock_released_payload_carries_held_modules(
-        self, scheduler: Scheduler
+        self, scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch
     ):
         """The requeue emits exactly one lock_released, naming the modules the
         task actually held.
@@ -4804,7 +4812,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         An empty/missing `modules` list is the stuck-lock artifact: a consumer
         pairing lock_acquired with lock_released can never close the hold.
         """
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         depth = scheduler.config.lock_depth
         expected = [normalize_lock(self.HELD, depth)]
 
@@ -4847,7 +4855,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         actual failure mode, where the emptied _held made *both* releases
         silent) not zero.
         """
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         if status_write_error is not None:
             monkeypatch.setattr(
                 scheduler,
@@ -4989,7 +4997,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         ``modules`` (the whole needed set) and ``requested`` (what the
         refused acquire asked for) differ.
         """
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         if status_write_error is not None:
             monkeypatch.setattr(
                 scheduler,
@@ -5010,6 +5018,7 @@ class TestBlastRadiusRequeueEmitsRelease:
             'persisted': True,
             'repended': repended,
             'repend_error': rendered_error,
+            'contested': {self.NEEDED: 'other'},
         }
 
     @pytest.mark.asyncio
@@ -5017,7 +5026,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         self, scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch
     ):
         """``persisted`` is False when the metadata.files write is refused; the requeue still re-pends and releases."""
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         monkeypatch.setattr(
             scheduler,
             'update_task',
@@ -5039,6 +5048,7 @@ class TestBlastRadiusRequeueEmitsRelease:
             'persisted': False,
             'repended': True,
             'repend_error': None,
+            'contested': {self.NEEDED: 'other'},
         }]
 
     @pytest.mark.asyncio
@@ -5072,11 +5082,36 @@ class TestBlastRadiusRequeueEmitsRelease:
             'persisted': True,
             'repended': True,
             'repend_error': None,
+            'contested': {'g.py': 'S'},
         }]
 
     @pytest.mark.asyncio
+    async def test_a_coarse_key_conflict_names_each_requested_file_under_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """``contested`` is keyed by the persisted FILE paths, not by the lock key that refused them."""
+        scheduler = self._build_scheduler(lock_depth=2)
+        assert scheduler.lock_table.try_acquire('936', ['pkg/a/y.py'])
+        assert scheduler.lock_table.try_acquire('other', ['pkg/b/x.py'])
+        self._stub_task_store(scheduler, monkeypatch)
+        files = ['pkg/a/y.py', 'pkg/b/x.py', 'pkg/b/z.py']
+
+        result = await scheduler.handle_blast_radius_expansion(
+            '936', current=['pkg/a/y.py'], needed=files, persist_files=list(files),
+        )
+
+        assert result == BlastRadiusResult(applied=False), result
+        rows = self._events(scheduler, EventType.blast_radius_requeue, task_id='936')
+        assert len(rows) == 1, rows
+        assert rows[0][1]['data']['requested'] == ['pkg/b']
+        assert rows[0][1]['data']['contested'] == {
+            'pkg/b/x.py': 'other',
+            'pkg/b/z.py': 'other',
+        }
+
+    @pytest.mark.asyncio
     async def test_status_write_precedes_lock_release(
-        self, scheduler: Scheduler
+        self, scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch
     ):
         """INV-6: the status write stays AHEAD of the release.
 
@@ -5085,7 +5120,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         above the status write fails here instead of silently letting an
         observer see a freed lock on a still-in-progress task.
         """
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         order: list[str] = []
 
         def _note_status(*_args, **_kwargs) -> None:
@@ -5119,7 +5154,9 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
-    async def test_requeue_clears_dispatch_guard_and_arms_cooldown(self):
+    async def test_requeue_clears_dispatch_guard_and_arms_cooldown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """The reroute also restores the dispatch-guard clear and arms the
         existing anti-hot-loop requeue cooldown.
 
@@ -5134,7 +5171,7 @@ class TestBlastRadiusRequeueEmitsRelease:
             time_source=lambda: clock[0],
         )
         scheduler.finish_startup()
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         # Model a live dispatch that the requeue must retract.
         scheduler._dispatched.add('936')
         scheduler._dispatched_priority['936'] = 'medium'
