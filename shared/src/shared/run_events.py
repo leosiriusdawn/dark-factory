@@ -7,7 +7,11 @@ orchestrator/src/orchestrator/event_store.py::EventStore.emit.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 
 class EventType(StrEnum):
@@ -1018,31 +1022,45 @@ class EventType(StrEnum):
 
     # Scheduler priority overrides
     #
-    # Pin-order observation contract (decided in task 1290):
+    # Pin-event contract (task 1290, rewritten by task 14553):
     #
-    # These events are observability-only and may lag OverrideStore / MCP
-    # writes by one scheduler tick.  ``pin_queue_reordered`` fires ONLY on a
-    # pure reorder (tasks already pinned shifting position via
-    # reorder_pin_queue) and carries the complete new ordering in
-    # ``data['new_order']``.  It is intentionally NOT emitted on pin add
-    # (task_pinned) or remove (task_unpinned), since those events already
-    # fully describe the change.
+    # Every pin transition is journaled once, in the same transaction as the
+    # override write, in scheduler_overrides.db::pin_transitions, and projected
+    # exactly once into runs.db by
+    # orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector,
+    # dedup-keyed by data.mutation_id (the partial UNIQUE index
+    # idx_events_pin_mutation_id).  Each projected row's timestamp is the
+    # transition's effective_at, not the projection time.  The six projected
+    # types are IDEMPOTENT_EVENT_TYPES below; their payloads (schema_version 2)
+    # are built and decoded only by shared/src/shared/pin_vocab.py.  The
+    # authoritative current queue is still OverrideStore.get_pin_queue.
     #
-    # Consumer strategies for current pin order:
-    #   (i)  Event recomposition — task_pinned → append task_id;
-    #        task_unpinned → remove task_id;
-    #        pin_queue_reordered → replace list with new_order.
-    #   (ii) Authoritative snapshot (preferred) — call
-    #        OverrideStore.get_pin_queue(project_root) or read
-    #        snapshot.pin_queue from the scheduler's public API directly.
-    #
-    # See also: _emit_override_diff_events docstring in scheduler.py
-    # (producer side) for full rationale and example consumer code.
+    # priority_override_set / priority_override_cleared: boost and
+    #   reserve-now changes, still diffed per tick by
+    #   scheduler.py::Scheduler._emit_override_diff_events.
+    # task_pinned: a transition of kind pinned.
+    # task_unpinned: kinds unpinned and terminal_gc (terminal_gc carries
+    #   terminal_status).
+    # pin_queue_reordered: kind reordered, one row per moved task.
     priority_override_set = 'priority_override_set'
     priority_override_cleared = 'priority_override_cleared'
     task_pinned = 'task_pinned'
     task_unpinned = 'task_unpinned'
     pin_queue_reordered = 'pin_queue_reordered'
+    # pin_owner_changed: kinds owner_changed (a pin changed source) and
+    #   tombstone_cleared (an automatic source's unpinned row was deleted).
+    #   Producer: PinJournalProjector; payload: pin_vocab.JournalEntry.to_event.
+    pin_owner_changed = 'pin_owner_changed'
+    # pin_journal_checkpoint: the project's whole pin membership as of a
+    #   synced journal seq, written on the projector's first sync per process
+    #   and after a journal gap.  Scheduler-scoped (task_id=None).  Producer:
+    #   PinJournalProjector; payload: pin_vocab.PinCheckpoint.to_event.
+    pin_journal_checkpoint = 'pin_journal_checkpoint'
+    # pin_dispatch_cohort: a task dispatched while holding a pin, with that
+    #   pin's source and order at the dispatch instant.  Producer:
+    #   PinJournalProjector from scheduler_overrides.db::dispatch_pin_cohorts;
+    #   payload: pin_vocab.DispatchCohort.to_event.
+    pin_dispatch_cohort = 'pin_dispatch_cohort'
 
     # Scheduler park-and-stop pause (AFK hardening, task 1322).
     # scheduler_paused: emitted when Harness.pause_scheduler() is called
@@ -1591,3 +1609,46 @@ class EventType(StrEnum):
     # {reason: 'resolved' | 'branch_gone' | 'window_elapsed', tip: sha,
     # main: sha}, the tip and main of the verdict lifted.
     early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'
+
+
+IDEMPOTENT_EVENT_TYPES: frozenset[EventType] = frozenset({
+    EventType.task_pinned,
+    EventType.task_unpinned,
+    EventType.pin_queue_reordered,
+    EventType.pin_owner_changed,
+    EventType.pin_journal_checkpoint,
+    EventType.pin_dispatch_cohort,
+})
+"""The event types written only through EventStore.emit_idempotent, deduplicated by data.mutation_id."""
+
+
+@dataclass(frozen=True)
+class IdempotentEvent:
+    """One row for orchestrator/src/orchestrator/event_store.py::EventStore.emit_idempotent.
+
+    The timestamp is the instant the event describes, stamped on the row as
+    written; data must carry a non-blank ``mutation_id``, the dedup key.
+    """
+
+    event_type: EventType
+    timestamp: datetime
+    task_id: str | None
+    data: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if self.event_type not in IDEMPOTENT_EVENT_TYPES:
+            raise ValueError(
+                f'IdempotentEvent: event type {self.event_type!r} is not one of '
+                f'IDEMPOTENT_EVENT_TYPES'
+            )
+        mutation_id = self.data.get('mutation_id')
+        if not isinstance(mutation_id, str) or not mutation_id.strip():
+            raise ValueError(
+                f'IdempotentEvent: data.mutation_id must be a non-blank string; '
+                f'got {mutation_id!r}'
+            )
+        if self.timestamp.tzinfo is None:
+            raise ValueError(
+                f'IdempotentEvent: timestamp must be timezone-aware; got naive '
+                f'{self.timestamp.isoformat()}'
+            )

@@ -17,6 +17,11 @@ One constructor returns rows and aggregates together:
 - :func:`newest_events_per_type` is the newest rows of each type plus each
   type's window total, in one statement, over the same clause builder.
 
+One constructor returns each task's newest row of one type:
+
+- :func:`newest_event_rows_per_task`, newest first, over the same clause
+  builder (shared/src/shared/runs_read/pin_history.py composes over it).
+
 Three aggregate constructors answer the task-activity reads:
 
 - :func:`latest_event_per_task` maps each task to its newest event of one type;
@@ -317,6 +322,31 @@ def newest_events_per_type(
         )
 
     return RunsQuery(sql=sql, params=(*params, per_type), decode=decode)
+
+
+def newest_event_rows_per_task(
+    event_type: EventType,
+    *,
+    task_ids: Collection[str],
+    since: datetime | None = None,
+    limit: int,
+) -> RunsQuery[list[EventRow]]:
+    """The newest *event_type* row of each of *task_ids*, ``timestamp >= since``, newest first.
+
+    A task's older rows never take a place under *limit*, however many there are.
+    """
+    member = _require_member("newest_event_rows_per_task", event_type)
+    if limit < 1:
+        raise ValueError(f"limit must be at least 1, got {limit!r}")
+    where, params = _where_clause([member.value], since=since, until=None, task_ids=task_ids)
+    sql = (
+        "WITH ranked AS ("
+        "SELECT id, ROW_NUMBER() OVER (PARTITION BY task_id ORDER BY id DESC) AS rn "
+        f"FROM events{where}) "
+        f"SELECT {_JOINED_COLUMNS} FROM ranked JOIN events AS e ON e.id = ranked.id "
+        "WHERE ranked.rn = 1 ORDER BY e.id DESC LIMIT ?"
+    )
+    return RunsQuery(sql=sql, params=(*params, limit), decode=_decode_events)
 
 
 def _decode_latest(rows: Sequence[sqlite3.Row]) -> Mapping[str, datetime]:

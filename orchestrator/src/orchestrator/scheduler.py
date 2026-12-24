@@ -54,11 +54,11 @@ from shared.mcp_envelope import (
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY, carrier_held
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
+from shared.pin_vocab import OverrideSource, PinActor
 from shared.project_layout import scheduler_state_json
 from shared.psi import PsiSample, read_psi_sample
 from shared.scheduler_overrides import (
     OverrideRow,
-    OverrideSource,
     OverrideStore,
     ParkEvictionRequestStore,
 )
@@ -165,6 +165,7 @@ from orchestrator.passed_over import PassedOverCounter
 from orchestrator.pause_holds import ActiveHolds, PauseHold
 from orchestrator.pause_policy import PauseClass, PausePolicy, policy_for
 from orchestrator.pending_age import AnchorReading, read_pending_age
+from orchestrator.pin_journal import PinJournalProjector
 from orchestrator.pin_reservation import (
     Blocker,
     BlockerKind,
@@ -1703,6 +1704,7 @@ class Scheduler:
         # compare correctly after a process restart. Injectable so tests can
         # drive deterministic dated/delayed milestone scenarios.
         self._wall_now: Callable[[], datetime] = resolve_wall_time_source(wall_time_source)
+        self._pin_journal = PinJournalProjector(self._wall_now)
         # Jitter draw for the transient-requeue backoff (task 3317 / PRD C3).
         # NOT a clock: a ``(lo, hi) -> float`` uniform draw, the same seam
         # ``fm_retry_backoffs``'s ``rng`` parameter exposes, so deterministic
@@ -2022,12 +2024,13 @@ class Scheduler:
         # Public alias for shutdown-path callers (harness checkpoint) — read-only.
         self.override_store: OverrideStore | None = override_store
         # Snapshot from the previous tick, used to diff-detect override changes
-        # and emit the priority_override_* / task_pinned / pin_queue_reordered events.
+        # and emit the priority_override_* / reserve_now_armed events. Pin
+        # events come from orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector.
         self._prev_overrides_snapshot: dict[str, OverrideRow] = {}
         # Whether the snapshot has been seeded from the store on the first tick.
         # On scheduler restart, pre-existing overrides must NOT fire spurious
-        # priority_override_set / task_pinned events — they represent state that
-        # was already known, not fresh user actions.  The first tick seeds the
+        # priority_override_set / reserve_now_armed events — they represent state
+        # that was already known, not fresh user actions.  The first tick seeds the
         # snapshot without emitting events; subsequent ticks diff-emit normally.
         self._overrides_initialized: bool = False
         # --- Park-eviction store (task 1871) ---
@@ -4359,6 +4362,21 @@ class Scheduler:
             source=OverrideSource.STARVATION_WATCHDOG,
         )
 
+    async def _settle_dispatch_pin(self, task_id: str) -> None:
+        """Record *task_id*'s dispatch cohort and release its watchdog pin; never raises."""
+        store = self._override_store
+        if store is None:
+            return
+        try:
+            await asyncio.to_thread(
+                store.settle_dispatch, self._project_root, task_id,
+                dispatched_at=self._wall_now(), actor=PinActor.ORCHESTRATOR,
+            )
+        except Exception:
+            logger.warning(
+                'Settling the dispatch pin of %s raised', task_id, exc_info=True,
+            )
+
     def _release_watchdog_pin(self, task_id: str) -> bool:
         """Delete *task_id*'s watchdog-owned pin, if any; never an operator row, never raises.
 
@@ -4584,6 +4602,15 @@ class Scheduler:
         for tid in in_a_row & finished.keys():
             self._later_start_unknowns.forget(tid)
 
+    async def _project_pin_journal(self) -> None:
+        """Project a batch of the pin journal into runs.db; never raises."""
+        if self._override_store is None or self.event_store is None:
+            return
+        await self._pin_journal.tick(
+            self._override_store.journal, self.event_store,
+            self._project_root, self.escalation_queue,
+        )
+
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
 
@@ -4591,12 +4618,13 @@ class Scheduler:
         eligibility anchor and every watchdog fact: a later return to ``pending``
         starts a fresh eligibility age.  Releases its watchdog pin whether or
         not this process escalated it, so a pin a previous process left is
-        released too.  Called at BOTH dispatch sites, each
+        released too, and records the pin the task held as its dispatch cohort
+        (``OverrideStore.settle_dispatch``).  Called at BOTH dispatch sites, each
         of which wraps it so a failure can NEVER abort a dispatch (PROPERTY 1).
         """
         self._eligibility.forget([task_id])
         self._watchdog_state.forget([task_id])
-        self._release_watchdog_pin(task_id)
+        await self._settle_dispatch_pin(task_id)
         in_escalated = self._streak_starvation.is_escalated(task_id)
         if in_escalated and self._callbacks.on_starvation_resolve is not None:
             await self._callbacks.on_starvation_resolve(task_id)
@@ -5813,56 +5841,22 @@ class Scheduler:
         prev: dict[str, OverrideRow],
         cur: dict[str, OverrideRow],
     ) -> None:
-        """Diff prev vs cur override snapshots and emit override change events.
+        """Diff prev vs cur override snapshots and emit boost and reserve-now events.
 
         Called once per tick after all in-memory override mutations are complete.
-        Each change in ``boost_tier`` emits exactly one event per task per tick.
-        Pin-state diffs emit ``task_pinned`` / ``task_unpinned`` per task, and a
-        SINGLE ``pin_queue_reordered`` event per tick when any ``pin_order`` shifts.
-
-        **Pin-order observation contract** (decided in task 1290)
-
-        These pin/override events are **observability-only** and may lag
-        OverrideStore / MCP writes by one tick (they are emitted at the end of
-        the first ``acquire_next()`` call that follows an override mutation).
-
-        ``pin_queue_reordered`` is emitted **only** when a pure reorder occurs
-        — that is, when one or more tasks that were already pinned shift to a
-        different ``pin_order`` via ``reorder_pin_queue()``.  It carries the
-        complete post-change ordering in ``data['new_order']`` (a list of
-        task-ids, ascending by new pin_order).
-
-        ``pin_queue_reordered`` is intentionally **NOT** emitted on pin add
-        (``task_pinned``) or pin remove (``task_unpinned``): the add/remove is
-        already fully described by those events, and emitting a reorder event
-        on top would be redundant noise with no additional information.
-
-        Consumer strategies for determining current pin order:
-
-        (i)  **Event recomposition** — replay events in emission order:
-             ``task_pinned`` → append ``task_id`` to the ordered list;
-             ``task_unpinned`` → remove ``task_id`` from the list;
-             ``pin_queue_reordered`` → replace the list with ``new_order``.
-             This strategy is eventually consistent (lags by at most one tick).
-
-        (ii) **Authoritative snapshot** (preferred for "always-current" needs)
-             — call ``OverrideStore.get_pin_queue(project_root)`` or read
-             ``snapshot.pin_queue`` from the scheduler's public API directly.
-             No event recomposition needed; used by consumers such as MCP
-             ``get_pin_queue`` tools and dashboard scheduler pages.
-
-        See also: ``EventType`` pin-events comment block in ``event_store.py``
-        for the same contract at the taxonomy definition.
+        Each change in ``boost_tier`` emits exactly one event per task per tick,
+        and a ``reserve_now`` arming emits ``reserve_now_armed``.  Pin
+        transitions are not diffed here: they are journaled by
+        shared/src/shared/scheduler_overrides.py in the write that makes them,
+        and projected once by
+        orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector.
         """
         if not self.event_store:
             return
-        all_ids = set(prev) | set(cur)
-        pin_queue_changed = False
-        for tid in all_ids:
+        for tid in set(prev) | set(cur):
             prev_row = prev.get(tid)
             cur_row = cur.get(tid)
 
-            # --- boost_tier diffs ---
             prev_boost = prev_row.boost_tier if prev_row else None
             cur_boost = cur_row.boost_tier if cur_row else None
             if prev_boost != cur_boost:
@@ -5879,42 +5873,8 @@ class Scheduler:
                         data={'previous_boost_tier': prev_boost},
                     )
 
-            # --- pin state diffs ---
-            prev_pinned = prev_row.pinned if prev_row else False
-            cur_pinned = cur_row.pinned if cur_row else False
-            if prev_pinned != cur_pinned:
-                # A task was pinned or unpinned.  Emit task_pinned / task_unpinned
-                # for the individual task but do NOT set pin_queue_changed.
-                # pin_queue_reordered is deliberately withheld on add/remove —
-                # see the "Pin-order observation contract" in the method docstring
-                # for the full rationale and consumer guidance (task 1290).
-                if cur_pinned:
-                    self.event_store.emit(
-                        EventType.task_pinned,
-                        task_id=tid,
-                        data={'pin_order': cur_row.pin_order if cur_row else None},
-                    )
-                else:
-                    self.event_store.emit(
-                        EventType.task_unpinned,
-                        task_id=tid,
-                        data={
-                            'previous_pin_order': (
-                                prev_row.pin_order if prev_row else None
-                            )
-                        },
-                    )
-            elif prev_pinned and cur_pinned:
-                # Both pinned — detect pin_order shift (signals a pure reorder).
-                # Only fires for tasks that were already in the queue and moved
-                # to a different position (via reorder_pin_queue).
-                prev_order = prev_row.pin_order if prev_row else None
-                cur_order = cur_row.pin_order if cur_row else None
-                if prev_order != cur_order:
-                    pin_queue_changed = True
-
-            # --- reserve_now diffs (False→True only; True→False is handled by
-            # --- reserve_now_consumed / reserve_now_refused at the short-circuit)
+            # False→True only; True→False is reported as reserve_now_consumed /
+            # reserve_now_refused at the short-circuit.
             prev_rn = prev_row.reserve_now if prev_row else False
             cur_rn = cur_row.reserve_now if cur_row else False
             if not prev_rn and cur_rn:
@@ -5923,22 +5883,6 @@ class Scheduler:
                     task_id=tid,
                     data={},
                 )
-
-        # One ``pin_queue_reordered`` event per tick for any pin_order change.
-        # Derive the new order from the in-memory ``cur`` snapshot (no second
-        # SQLite round-trip — the post-GC snapshot is already authoritative).
-        if pin_queue_changed:
-            new_order = [
-                tid
-                for tid, _ in sorted(
-                    ((t, r) for t, r in cur.items() if r.pinned),
-                    key=lambda x: (x[1].pin_order if x[1].pin_order is not None else 0),
-                )
-            ]
-            self.event_store.emit(
-                EventType.pin_queue_reordered,
-                data={'new_order': new_order},
-            )
 
     def _drain_park_eviction_requests(self, ctx: TickContext) -> None:
         """Drain queued park-eviction requests and apply force_clear for dead owners.
@@ -7414,8 +7358,28 @@ class Scheduler:
         rest of the tick sees post-GC state. Always continues.
         """
         read = self._read_overrides(ctx.status_map, ctx.tasks_by_id)
-        ctx.overrides = self._apply_override_gc(read, ctx.status_map)
+        ctx.overrides = self._apply_override_gc(
+            read, ctx.status_map, await self._terminal_statuses(read, ctx.status_map),
+        )
         return _CONTINUE
+
+    async def _terminal_statuses(
+        self, read: OverrideRead, status_map: Mapping[str, str],
+    ) -> dict[str, str | None]:
+        """Each terminal-or-missing id's status, which its pin journal row carries.
+
+        A pinned task that just finished is absent from the active task read,
+        so its status is fetched; an id still unknown after that maps to None.
+        """
+        statuses: dict[str, str | None] = {
+            tid: status_map.get(tid) for tid in read.terminal_or_missing
+        }
+        missing = sorted(tid for tid, status in statuses.items() if status is None)
+        if missing:
+            fetched, error = await self.get_statuses(missing)
+            if error is None:
+                statuses.update({tid: fetched.get(tid) for tid in missing})
+        return statuses
 
     def _read_overrides(
         self, status_map: Mapping[str, str], tasks_by_id: Mapping[str, dict],
@@ -7434,7 +7398,10 @@ class Scheduler:
         )
 
     def _apply_override_gc(
-        self, read: OverrideRead, status_map: Mapping[str, str],
+        self,
+        read: OverrideRead,
+        status_map: Mapping[str, str],
+        terminal_statuses: Mapping[str, str | None],
     ) -> dict[str, OverrideRow]:
         """The write part: ``clear_terminal`` on the read's terminal-or-missing ids, then the
         store-side watchdog release, the record of each lapsed watchdog pin
@@ -7448,7 +7415,7 @@ class Scheduler:
         if store is None or not current:
             return current
         if read.terminal_or_missing:
-            for tid in store.clear_terminal(self._project_root, set(read.terminal_or_missing)):
+            for tid in store.clear_terminal(self._project_root, terminal_statuses):
                 current.pop(tid, None)
         for tid in self._release_unpending_watchdog_pins(current, status_map):
             current.pop(tid)
@@ -7545,7 +7512,10 @@ class Scheduler:
                     exc_info=True,
                 )
                 try:
-                    store.set_override(self._project_root, rid, reserve_now=True)
+                    store.set_override(
+                        self._project_root, rid, reserve_now=True,
+                        actor=PinActor.ORCHESTRATOR,
+                    )
                 except Exception:
                     # Restore failed — the store still holds the consumed
                     # flag, and so does ctx.overrides, so the diff-layer
@@ -7566,13 +7536,16 @@ class Scheduler:
         The in-memory mirror keeps this tick's diff-detection from re-emitting
         for the consumed flag.
         """
-        store.clear_override(self._project_root, rid, field='reserve_now')
+        store.clear_override(
+            self._project_root, rid, field='reserve_now', actor=PinActor.ORCHESTRATOR,
+        )
         ctx.overrides[rid] = replace(ctx.overrides[rid], reserve_now=False)
 
     async def _phase_override_diff(self, ctx: TickContext) -> object:
-        """Diff-detect override changes and emit events.
+        """Diff-detect boost and reserve-now override changes and emit events.
 
-        Reads: ``ctx.overrides_for_diff``, ``ctx.overrides``. Writes: none
+        Pin transitions are projected from the journal instead
+        (:meth:`_project_pin_journal`).  Reads: ``ctx.overrides_for_diff``, ``ctx.overrides``. Writes: none
         on ctx (mutates ``self._prev_overrides_snapshot`` /
         ``self._overrides_initialized``). Uses the pre-short-circuit
         override snapshot (``ctx.overrides_for_diff``) so reserve_now
@@ -8992,7 +8965,10 @@ class Scheduler:
         Returns ``None`` immediately when the scheduler is paused.
         The only work while paused is the priority lookup's pin re-read, at
         most once a minute, into a map of its own (not the tick's override
-        snapshot); everything else resumes on the first unpaused tick.
+        snapshot); everything else resumes on the first unpaused tick.  An
+        unpaused tick first projects the pin journal into runs.db
+        (:meth:`_project_pin_journal`), before the task read, so an fm read
+        failure or an empty project still projects.
         """
         assert self._started, (
             'acquire_next() called before finish_startup() — startup '
@@ -9020,6 +8996,8 @@ class Scheduler:
                 'acquire_next() short-circuit: warm-lane base hard-down latch engaged'
             )
             return None
+
+        await self._project_pin_journal()
 
         # Tick clock starts HERE, not at the phase loop: the get_tasks preamble
         # below is a real per-tick cost (an ~11.6MB MCP payload on this repo)
@@ -9207,7 +9185,9 @@ class Scheduler:
         if self._override_store:
             try:
                 for tid, row in self._override_store.get_pin_queue(self._project_root):
-                    pin_queue.append(PinQueueEntry(task_id=tid, order=row.pin_order))
+                    pin_queue.append(
+                        PinQueueEntry(task_id=tid, order=row.pin_order, source=row.source),
+                    )
             except Exception:
                 if not self._override_store_warned:
                     self._override_store_warned = True
@@ -9227,6 +9207,8 @@ class Scheduler:
                         pinned=row.pinned,
                         reserve_now=row.reserve_now,
                         ttl_until=row.ttl_until.isoformat() if row.ttl_until else None,
+                        source=row.source,
+                        pin_order=row.pin_order,
                     )
             except Exception:
                 if not self._override_store_warned:

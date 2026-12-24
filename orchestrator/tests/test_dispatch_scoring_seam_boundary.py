@@ -26,7 +26,8 @@ from _orch_helpers import HermeticMcpSession
 from escalation.queue import EscalationQueue
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
 from fused_memory.config.schema import TaskmasterConfig
-from shared.scheduler_overrides import OverrideSource, OverrideStore
+from shared.pin_vocab import OverrideSource
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_timestamp import format_task_timestamp
 from shared.task_transitions import ActorClass

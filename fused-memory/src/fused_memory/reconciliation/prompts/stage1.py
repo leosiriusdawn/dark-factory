@@ -498,9 +498,13 @@ not find, rewrite, invalidate or re-record it.
 Pin order, pinned status, boost tier, `reserve_now` and TTL are LIVE-QUERIED state. \
 The authoritative source is `scheduler_overrides.db`, read via the `get_pin_queue` \
 MCP tool — that live read is the single source of truth for the current cycle. \
-Structural per-change history already exists in `data/orchestrator/runs.db` \
-(`priority_override_set`, `priority_override_cleared`, `task_pinned`, `task_unpinned`, \
-`pin_queue_reordered`) and is surfaced by the `get_scheduler_events` MCP tool.
+Structural per-change history already exists. Every pin mutation is journaled once \
+in `scheduler_overrides.db::pin_transitions` and projected once into \
+`data/orchestrator/runs.db` as `task_pinned`, `task_unpinned`, `pin_owner_changed` or \
+`pin_queue_reordered` (each carrying its source and reason), alongside \
+`pin_journal_checkpoint` and `pin_dispatch_cohort`; boost changes are \
+`priority_override_set` / `priority_override_cleared`. All are surfaced by the \
+`get_scheduler_events` MCP tool.
 
 **MUST NOT**: write pin-order or priority-override state as durable Graphiti edges \
 — not via `add_memory` under any GRAPHITI_PRIMARY category \

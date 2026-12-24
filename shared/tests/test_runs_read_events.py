@@ -652,3 +652,28 @@ def test_newest_events_per_type_names_a_listed_row_whose_data_is_not_an_object(t
         read_runs_db(db, newest_events_per_type([_STARTED], per_type=1))
 
     assert "events row 2:" in str(excinfo.value)
+
+
+def test_newest_event_rows_per_task_keeps_each_tasks_newest_newest_first(tmp_path):
+    from shared.runs_read.events import newest_event_rows_per_task
+
+    base = datetime(2026, 3, 1, 12, tzinfo=UTC)
+    rows = [
+        {"event_type": _STARTED, "task_id": "A", "timestamp": (base + timedelta(minutes=1)).isoformat()},
+        {"event_type": _STARTED, "task_id": "B", "timestamp": (base + timedelta(minutes=2)).isoformat()},
+        {"event_type": _STARTED, "task_id": "A", "timestamp": (base + timedelta(minutes=3)).isoformat()},
+        {"event_type": _END, "task_id": "A", "timestamp": (base + timedelta(minutes=4)).isoformat()},
+        {"event_type": _STARTED, "task_id": "C", "timestamp": (base + timedelta(minutes=5)).isoformat()},
+        {"event_type": _STARTED, "task_id": "A", "timestamp": (base - timedelta(minutes=1)).isoformat()},
+    ]
+    db = _db(tmp_path, rows)
+
+    newest = _read(db, newest_event_rows_per_task(
+        _STARTED, task_ids=["A", "B", "C"], since=base, limit=2,
+    ))
+
+    assert [(r.task_id, r.timestamp) for r in newest] == [
+        ("C", base + timedelta(minutes=5)), ("A", base + timedelta(minutes=3)),
+    ]
+    only_b = _read(db, newest_event_rows_per_task(_STARTED, task_ids=["B"], since=base, limit=5))
+    assert [r.task_id for r in only_b] == ["B"]
