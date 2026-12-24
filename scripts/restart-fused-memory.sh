@@ -32,8 +32,10 @@ set -euo pipefail
 # A DRAIN IS NEVER ABANDONED: once SIGUSR1 is sent, every exit before the
 # restart step (TERM, INT, a set -e error) still issues `systemctl --user
 # restart --no-block fused-memory`, with the exit status unchanged; only
-# SIGKILL skips it. The 75 and 70 exits come before the signal and restart
-# nothing.
+# SIGKILL skips it. The restart is issued before the abandoned-drain log
+# line, so a stderr that cannot be written (a closed SSH tty, a dead
+# `| tee`) does not skip it. The 75 and 70 exits come before the signal and
+# restart nothing.
 #
 # Exit statuses: 0, 1 (health), 2 (usage), 70 (the fleet_coordination CLI
 # failed; nothing was written), 75 (refused); --rebind-socket otherwise exits
@@ -135,11 +137,12 @@ fleet_cli() {
 drain_signalled=0
 
 on_exit() {
-    # The EXIT trap: every command is guarded, so the earned status stands.
+    # Restart first, SIGPIPE ignored, every command guarded: an unwritable stderr can neither skip the restart nor replace the earned status.
     local rc=$?
+    trap '' PIPE
     if [[ $drain_signalled -eq 1 ]]; then
-        echo "WARNING: drain abandoned: exiting ${rc} after SIGUSR1, before the restart step; restarting fused-memory with --no-block" >&2
         systemctl --user restart --no-block "$SERVICE" || true
+        echo "WARNING: drain abandoned: exiting ${rc} after SIGUSR1, before the restart step; issued systemctl --user restart --no-block ${SERVICE}" >&2 || true
     fi
     release_lease
 }
