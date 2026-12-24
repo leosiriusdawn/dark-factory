@@ -293,7 +293,7 @@ dependency, this is an ordinary start, unchanged.
   operator switches it off and on, or at a restart. Refusals that are expected (tips that do not merge together, an
   attempt no longer sealed, a replay that would conflict) do not count toward the pause.
 - **A conflict with main alone** (task 14698). A task whose own commits are confirmed to conflict when replayed onto
-  main alone (5.5) is offered only ordinary starts. This is the storm escape's restriction, through the same one
+  main, with what that replay carries (5.5), is offered only ordinary starts. This is the storm escape's restriction, through the same one
   mechanism, and the storm escape is named first when both apply. Holder changes do not end it, and it survives a
   restart. It is re-checked in the read step of a pass that has a sealed task, at most once per
   `early_start.settle_poll_secs`, against the task's branch tip, its stack-base record and main's content at the
@@ -330,12 +330,16 @@ before the keys are released, it is a requeue that does not count, and `early_st
 reason and the tips. A refusal about content (tips that do not merge, a replay that would conflict) is remembered
 for those tips, the task's own included, and the scheduler does not offer that start again until one of the
 attempts changes state. A `replay_conflicts` refusal, at the trial of step 4 or at the re-stack of step 5, is first
-followed by a replay of the task's own commits onto main alone, pinned once for that probe (task 14698). The own
-commits are cut as the re-stack cuts them (`orchestrator/src/orchestrator/branch_stack.py::own_work_upstream`: main
-when the branch has no record or its recorded base has landed, otherwise the foreign-commit cut). They are selected
-as `git rebase` selects them, leaving out merges and commits already picked onto the upstream, and replayed one
-commit at a time in the object store (`branch_stack.py::replay_in_object_store`). The probe moves no worktree, index
-or ref and replays no borrowed commit. A conflict there is recorded in the main-replay-conflict ledger and the task
+followed by a replay of the task's own commits onto main, pinned once for that probe (task 14698). The own commits
+are cut as the re-stack cuts them (`orchestrator/src/orchestrator/branch_stack.py::own_work_upstream`: main when the
+branch has no record or its recorded base has landed, otherwise the foreign-commit cut). They are selected as
+`git rebase` selects them, leaving out merges and commits already picked onto the upstream, and replayed one commit
+at a time in the object store (`branch_stack.py::replay_in_object_store`). Own commits that sit on an unlanded
+recorded base whose edges are recorded are replayed onto main merged with that base (task 15310,
+`orchestrator/src/orchestrator/main_replay_conflict.py::probe_main_replay`): a later start is built on that work
+again while its task is sealed (5.3, 5.8), so a conflict only for want of it is not a conflict with main. A record
+without edges names no task a start is built on, and replays onto main alone. Main and that base not merging, or
+edges that cannot be read, is no answer. The probe moves no worktree, index or ref and replays no borrowed commit. A conflict there is recorded in the main-replay-conflict ledger and the task
 is offered only ordinary starts (5.4); any other answer changes nothing. A refusal that can pass by itself (an
 unreadable tip, a dirty worktree) is retried after `early_start.settle_poll_secs`. After a restart every remembered
 refusal is tried once more; a confirmed conflict with main alone is restored (5.8).
@@ -686,6 +690,7 @@ Invariants:
 | 50 | Main reverts the conflict | as 48 or 49, then main's commit puts the file back | at the first pass after `settle_poll_secs`, `early_start_main_conflict_lifted` (`resolved`); N's remembered refusals are forgotten; N starts on queued work again |
 | 51 | A conflict with the holder's tip alone | N's own commits conflict with S's tip and replay cleanly onto main | no suppression; the refusal is remembered as in 41 and a change of S's attempt offers the start again |
 | 52 | A probe that fails | git fails during the probe on main alone | the start is abandoned as in 41; no suppression |
+| 53 | A conflict on main only for want of a dependency's work | D is stacked on a base built on sealed dependency P; D's own commit edits a file P added; D's start built on P and a sealed S is refused as `replay_conflicts` | no `early_start_main_conflict`; the refusal is remembered as in 41; once S lands D starts built on P alone |
 
 ## 9. Decomposition plan
 
@@ -830,7 +835,7 @@ task picture, the narrowed tier condition.
    of 5.6 (`orchestrator/src/orchestrator/queued_work_settle.py::QueuedWorkSettle._restack`) and the later start's
    trial. For such a branch that range also holds main's commits, so the re-stack loses the merge resolutions and
    conflicts. Section 5.6 step 3's carry covers only the move onto main. Follow-up: task 14702. The
-   main-replay-conflict probe of 5.5 (task 14698) replays the same range onto main alone, so it confirms a branch
+   main-replay-conflict probe of 5.5 (task 14698) replays the same range onto main, so it confirms a branch
    that merged main as a conflict on main while the re-stack replays main's commits. Task 14702's change to the
    re-stack must change the probe with it (`orchestrator/src/orchestrator/branch_stack.py::replay_in_object_store`,
    `::own_work_upstream`).
