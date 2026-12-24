@@ -39,7 +39,7 @@ from fused_memory.middleware.task_curator import TaskCurator
 
 _CURATOR_MODULE = 'fused_memory.middleware.task_curator'
 _EVIDENCE_READ = f'{_CURATOR_MODULE}.transcript_evidence_for_session'
-_SWEEP = f'{_CURATOR_MODULE}.sweep_stale_pid_dirs'
+_SWEEP = 'shared.config_dir.sweep_stale_pid_dirs'
 _CURATOR_SWEEP_PREFIX = CONFIG_DIR_PREFIX + 'fm-curator-'
 _SWEEP_HOLD_CEILING_SECONDS = 30.0
 _TRANSCRIPTS = Path(__file__).parent / 'fixtures' / 'curator_transcripts'
@@ -90,7 +90,7 @@ async def _curate_batch(
 
 
 def _gated_curator(
-    config_dir_base: Path, invoke: AsyncMock, config: FusedMemoryConfig | None = None,
+    config_dir_base: Path | None, invoke: AsyncMock, config: FusedMemoryConfig | None = None,
 ) -> tuple[TaskCurator, AsyncMock]:
     """A curator with a UsageGate that calls *invoke*, and the escalator its failures reach."""
     escalator = AsyncMock()
@@ -307,6 +307,20 @@ class TestCuratorStaleConfigDirSweep:
 
         assert returned_while_held
         assert sweep.calls == [(_CURATOR_SWEEP_PREFIX, tmp_path)]
+
+    @pytest.mark.asyncio
+    async def test_a_curator_without_a_config_dir_base_uses_the_default_scratch_root(
+        self, private_tempdir,
+    ):
+        sweep = _HeldSweep()
+
+        with patch(_SWEEP, new=sweep):
+            kwargs = await _single_call_kwargs(lambda invoke: _gated_curator(None, invoke)[0])
+            sweep.release.set()
+            assert await asyncio.to_thread(sweep.finished.wait, _SWEEP_HOLD_CEILING_SECONDS)
+
+        assert sweep.calls == [(_CURATOR_SWEEP_PREFIX, private_tempdir)]
+        assert kwargs['config_dir'].path.parent == private_tempdir
 
 
 def _fixture_lines(name: str) -> list[str]:

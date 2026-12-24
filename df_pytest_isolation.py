@@ -281,18 +281,22 @@ the same mid-session reason as the fifth.  The literal name is pinned to
 shared's resolver behaviourally by
 ``tests/scripts/test_claude_binary_isolation.py``.
 
-SEVENTH DEFENCE — a ``UsageGate`` a test builds in-process never sweeps the real
-tempdir.
+SEVENTH DEFENCE — no in-process scratch-root owner touches the real tempdir.
 
-Its dead-PID probe-dir sweep (task 3086) is confined to a private per-test root
-in the five rootdirs that build gates — ``shared``, ``orchestrator``,
-``fused-memory``, ``scripts/tests`` and ``escalation`` — each armed by
-:func:`arm_usage_gate_sweep_confinement`.  That list is the known coverage
-boundary, and nothing checks it: a sixth rootdir that starts building gates
-sweeps the real tempdir, with no test failing, until its conftest arms the
-plugin too.  The plugin patches this process, so it cannot reach a spawned
-child: a gate built in a child sweeps whatever tempdir the child inherits, and
-that child's spawner must pass a private ``TMPDIR``, as
+Every such owner (``UsageGate``, the fused-memory ``TaskCurator``, the
+legibility ``SessionRunner``, the startup probe) resolves its default root
+through ``shared.config_dir.default_scratch_root()``, which reads
+``tempfile.gettempdir()`` at call time.  :func:`private_tempdir` re-points
+``tempfile.tempdir`` at a fresh per-test dir, so it confines all of their
+scratch config dirs and dead-PID sweeps at once, with no module-name patch.
+It is armed in the five rootdirs that build those owners — ``shared``,
+``orchestrator``, ``fused-memory``, ``scripts/tests`` and ``escalation`` — each
+by :func:`arm_private_tempdir`.  That list is the known coverage boundary, and
+nothing checks it: a sixth rootdir that starts building them sweeps the real
+tempdir, with no test failing, until its conftest arms the fixture too.  The
+fixture patches this process, so it cannot reach a spawned child: an owner
+built in a child sweeps whatever tempdir the child inherits, and that child's
+spawner must pass a private ``TMPDIR``, as
 ``orchestrator/tests/test_sighup.py::_exit_after_hup_then_term`` does.
 
 EIGHTH DEFENCE — a mock can never leave a mock-derived directory in the CWD.
@@ -335,9 +339,8 @@ import time
 import unittest.mock
 import uuid
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
-from types import ModuleType
 from typing import Any, NamedTuple, assert_never
 
 import pytest
@@ -2375,33 +2378,33 @@ def arm_leaked_drain_process_guard(config: pytest.Config) -> None:
 
 
 # ---------------------------------------------------------------------------
-# UsageGate probe-dir sweep confinement (tasks 5328, 6275)
+# Private tempdir per test (D15; tasks 11128, 9882)
 # ---------------------------------------------------------------------------
 
 
 @pytest.fixture(scope='session')
-def _df_usage_gate_sweep_parent(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return tmp_path_factory.mktemp('usage-gate-sweep')
+def _df_private_tempdir_parent(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp('tempdir')
 
 
-@pytest.fixture
-def usage_gate_sweep_root(_df_usage_gate_sweep_parent: Path) -> Path:
-    """The private, initially empty dir every UsageGate probe-dir sweep in this test is confined to.
+@pytest.fixture(autouse=True)
+def private_tempdir(_df_private_tempdir_parent: Path) -> Iterator[Path]:
+    """Re-base ``tempfile.gettempdir()`` onto a fresh, empty, private dir for this test.
 
-    Request it to plant dirs the sweep should see.
+    Every in-process scratch-root owner resolves its default root through
+    ``shared.config_dir.default_scratch_root()`` at call time, so its scratch
+    config dirs and its dead-PID sweep land here, never under the host /tmp
+    (a sweep of a ~300k-entry /tmp blocked for >300s in esc-5296-7). Autouse, so
+    safety never rests on which test first set a sweep's once-per-process mark.
+    Request it by name to plant dirs a default-rooted sweep should see.
+
+    It patches through its own ``MonkeyPatch``, not the test's, so a test that
+    calls ``monkeypatch.undo()`` mid-test cannot lift the confinement.
     """
-    return Path(tempfile.mkdtemp(dir=_df_usage_gate_sweep_parent))
-
-
-@pytest.fixture
-def real_probe_dir_sweep() -> bool:
-    """Opt this test out of :func:`confine_usage_gate_sweep` (task 3086).
-
-    The test must itself redirect ``tempfile.gettempdir`` — e.g.
-    ``patch('shared.config_dir.tempfile.gettempdir', return_value=str(tmp_path))``
-    — because the real sweep deletes under it.
-    """
-    return True
+    root = Path(tempfile.mkdtemp(dir=_df_private_tempdir_parent))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tempfile, 'tempdir', str(root))
+        yield root
 
 
 # Above Linux's PID_MAX_LIMIT (2**22): no process can ever own this PID.
@@ -2428,75 +2431,9 @@ def plant_dead_pid_dir() -> Callable[[Path, str], Path]:
     return plant
 
 
-def confine_usage_gate_sweep(
-    request: pytest.FixtureRequest,
-    monkeypatch: pytest.MonkeyPatch,
-    usage_gate_module: ModuleType,
-) -> None:
-    """Re-base, not stub, the probe-dir sweep of every UsageGate this test builds in-process.
-
-    ``UsageGate.__init__`` sweeps dead-PID probe dirs under the system tempdir.
-    Confining that sweep for every test means safety no longer rests on which
-    test first set the once-per-process mark. ``real_probe_dir_sweep`` is the
-    escape hatch. ``usage_gate_sweep_root`` is resolved on the first sweep, so a
-    test that builds no gate and does not request it creates no directory.
-    *usage_gate_module* is ``shared.usage_gate``, passed in because this module
-    may not import ``shared`` (see the module docstring's import constraint).
-    """
-    if 'real_probe_dir_sweep' in request.fixturenames:
-        return
-    real_sweep = usage_gate_module.sweep_stale_pid_dirs
-
-    def _confined_sweep(prefix: str, **kwargs: Any) -> int:
-        if 'base_dir' not in kwargs:
-            kwargs['base_dir'] = request.getfixturevalue('usage_gate_sweep_root')
-        return real_sweep(prefix, **kwargs)
-
-    monkeypatch.setattr(usage_gate_module, 'sweep_stale_pid_dirs', _confined_sweep, raising=True)
-
-
-_USAGE_GATE_SWEEP_PLUGIN = 'df-usage-gate-sweep-confinement'
-
-
-def arm_usage_gate_sweep_confinement(config: pytest.Config, usage_gate_module: ModuleType) -> None:
-    """Confine every test's UsageGate probe-dir sweep for this session, from ``pytest_configure``.
-
-    Registers :func:`usage_gate_sweep_root`, :func:`real_probe_dir_sweep`,
-    :func:`plant_dead_pid_dir` and an autouse fixture applying
-    :func:`confine_usage_gate_sweep` to
-    *usage_gate_module*. Idempotent, because a session that collects several
-    test roots runs each root's ``pytest_configure``. Only the first arm's
-    module is patched, so a re-arm with a different module object is refused
-    with ``pytest.UsageError`` rather than leaving that module's gates unconfined.
-    """
-    armed = config.pluginmanager.get_plugin(_USAGE_GATE_SWEEP_PLUGIN)
-    if armed is not None:
-        if armed.usage_gate_module is not usage_gate_module:
-            raise pytest.UsageError(
-                f'the UsageGate probe-dir sweep confinement already patches '
-                f'{armed.usage_gate_module!r}, so it cannot also confine '
-                f'{usage_gate_module!r}; every test root must arm it with the '
-                f'one shared.usage_gate module object this session imports'
-            )
-        return
-
-    @pytest.fixture(autouse=True)
-    def confine(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-        confine_usage_gate_sweep(request, monkeypatch, usage_gate_module)
-
-    plugin = type(
-        '_UsageGateSweepConfinementPlugin',
-        (),
-        {
-            'usage_gate_module': usage_gate_module,
-            '_df_usage_gate_sweep_parent': _df_usage_gate_sweep_parent,
-            'usage_gate_sweep_root': usage_gate_sweep_root,
-            'real_probe_dir_sweep': real_probe_dir_sweep,
-            'plant_dead_pid_dir': plant_dead_pid_dir,
-            '_df_confine_usage_gate_sweep': confine,
-        },
-    )
-    config.pluginmanager.register(plugin, _USAGE_GATE_SWEEP_PLUGIN)
+def arm_private_tempdir(config: pytest.Config) -> None:
+    """Arm :func:`private_tempdir` and :func:`plant_dead_pid_dir` for this session, from ``pytest_configure``."""
+    arm_fixtures(config, _df_private_tempdir_parent, private_tempdir, plant_dead_pid_dir)
 
 
 # ---------------------------------------------------------------------------

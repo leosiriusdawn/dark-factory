@@ -95,7 +95,7 @@ from _oauth_accounts import (
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
 from shared.proc_group import read_stat_fields
@@ -1044,13 +1044,7 @@ def _sweep_stale_probe_dirs_once() -> int:
     """
     return sweep_stale_pid_dirs_once(
         _PROBE_DIR_PREFIX,
-        # Passed EXPLICITLY, resolved from this module's globals at call time,
-        # and deliberately not defaulted inside the helper: this name is what
-        # test_startup_completion_probe.py's autouse _confine_stale_dir_sweep
-        # re-binds, and it is the only thing keeping that suite off the real
-        # /tmp (pinned by
-        # test_the_module_level_sweep_name_is_still_the_interception_point).
-        sweep=sweep_stale_pid_dirs,
+        base_dir=default_scratch_root(),
         # Silent on the zero case so the steady state stays quiet; loud when
         # there is something to say, so an operator can see the /tmp population
         # draining rather than rebuilding.

@@ -70,7 +70,7 @@ from shared.cli_invoke import (
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
 from shared.locking import files_to_modules
@@ -228,13 +228,13 @@ def _reclaim_by_archiving(path: Path, *, archive_root: Path) -> None:
 
 
 def _sweep_stale_curator_config_dirs_once(
-    base_dir: Path | None, archive_root: Path | None,
+    base_dir: Path, archive_root: Path | None,
 ) -> None:
     """Archive, then reclaim, curator config dirs whose owning process is dead. Never raises."""
     prefix = CONFIG_DIR_PREFIX + _CONFIG_DIR_TASK_PREFIX
     sweep_stale_pid_dirs_once(
         prefix,
-        sweep=sweep_stale_pid_dirs,
+        base_dir=base_dir,
         on_reclaimed=lambda reclaimed: logger.info(
             'TaskCurator: reclaimed %d stale config dir(s) under %s (dead-PID sweep)',
             reclaimed, prefix,
@@ -243,7 +243,6 @@ def _sweep_stale_curator_config_dirs_once(
             'TaskCurator: dead-PID sweep of %s failed; continuing without it',
             prefix, exc_info=True,
         ),
-        base_dir=base_dir,
         reclaim=None if archive_root is None else partial(
             _reclaim_by_archiving, archive_root=archive_root,
         ),
@@ -2998,14 +2997,15 @@ class TaskCurator:
         if self._usage_gate is None:
             return None
         if self._config_dir is None:
+            root = default_scratch_root() if self._config_dir_base is None else self._config_dir_base
             asyncio.get_running_loop().run_in_executor(
                 None,
                 _sweep_stale_curator_config_dirs_once,
-                self._config_dir_base,
+                root,
                 self._transcript_archive_root(),
             )
             self._config_dir = TaskConfigDir(
-                f'{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}', base_dir=self._config_dir_base,
+                f'{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}', base_dir=root,
             )
         return self._config_dir
 

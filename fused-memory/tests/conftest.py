@@ -48,8 +48,8 @@ if str(REPO_ROOT := Path(__file__).resolve().parents[2]) not in sys.path:
 from df_pytest_cost_class import arm_cost_class_enforcement
 from df_pytest_isolation import (
     arm_leaked_drain_process_guard,
+    arm_private_tempdir,
     arm_test_root_isolation,
-    arm_usage_gate_sweep_confinement,
     reject_unsafe_basetemp,
 )
 from df_pytest_stable_ids import arm_stable_node_id_guard
@@ -114,15 +114,15 @@ from fused_memory.models.scope import KNOWN_PROJECT_ROOTS_ENV  # noqa: E402
 
 
 def pytest_configure(config):
-    """Session-start hooks: basetemp safety, the suite-wide defences, UsageGate sweep confinement, async-httpx leak tracking.
+    """Session-start hooks: basetemp safety, the suite-wide defences, the private per-test tempdir, async-httpx leak tracking.
 
     ``track_async_httpx_clients()`` runs HERE — at session start, before
     collection — rather than lazily from a fixture, so clients constructed at
     module import time are tracked too and can be reaped like any other
     (task 4412).
 
-    ``shared.usage_gate`` here, and ``_fm_httpx_leaks`` here and in the two
-    httpx-reaping fixtures, are imported function-locally because a
+    ``_fm_httpx_leaks``, here and in the two httpx-reaping fixtures, is
+    imported function-locally because a
     module-level import after this file's ``sys.path`` setup would need a new
     ``E402`` suppression, which ``scripts/inline_suppressions.py`` refuses.
 
@@ -138,9 +138,8 @@ def pytest_configure(config):
     arm_test_environment(config)
     arm_leaked_drain_process_guard(config)
     from _fm_httpx_leaks import track_async_httpx_clients
-    from shared import usage_gate
 
-    arm_usage_gate_sweep_confinement(config, usage_gate)
+    arm_private_tempdir(config)
     track_async_httpx_clients()
     _aim_falkordb_at_scratch()
 

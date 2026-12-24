@@ -66,7 +66,7 @@ from shared.cli_result import AgentResult
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
 from shared.config_models import UsageCapConfig
@@ -191,8 +191,8 @@ _SPAWN_FAULT_THRESHOLD = 3
 _PROBE_TASK_ID_PREFIX = 'usage-gate-probe-'
 _PROBE_DIR_PREFIX = CONFIG_DIR_PREFIX + _PROBE_TASK_ID_PREFIX
 
-def _sweep_stale_probe_dirs_once() -> int:
-    """Reclaim dead-PID probe config dirs left by earlier processes.
+def _sweep_stale_probe_dirs_once(base_dir: Path) -> int:
+    """Reclaim dead-PID probe config dirs under *base_dir* left by earlier processes.
 
     Runs at most once per process. Returns the number of dirs removed (0 when
     already swept this process, or on failure).
@@ -216,11 +216,7 @@ def _sweep_stale_probe_dirs_once() -> int:
     """
     return sweep_stale_pid_dirs_once(
         _PROBE_DIR_PREFIX,
-        # Passed EXPLICITLY, resolved from this module's globals at call time,
-        # and deliberately not defaulted inside the helper: this name is the
-        # interception point every patch site in test_usage_gate.py relies on
-        # (pinned by test_the_module_level_sweep_name_is_still_the_interception_point).
-        sweep=sweep_stale_pid_dirs,
+        base_dir=base_dir,
         # Silent on the zero case so the steady state stays quiet; loud when
         # there is something to say, so an operator can see the /tmp population
         # draining rather than rebuilding.
@@ -752,6 +748,7 @@ class UsageGate:
         *,
         cost_store: CostStore | None = None,
         reserve_clock: Callable[[], datetime] | None = None,
+        scratch_root: Path | None = None,
     ):
         self._config: UsageCapConfig = config
         self._reserve_clock = reserve_clock
@@ -773,10 +770,11 @@ class UsageGate:
         self._probe_infra_fault: str | None = None
 
         self._accounts: list[AccountState] = self._init_accounts()
+        root = default_scratch_root() if scratch_root is None else scratch_root
         # Reclaim dead-PID probe dirs left behind by earlier processes BEFORE
         # creating this process's own, so our fresh dirs are never sweep
         # candidates (task 3086).
-        _sweep_stale_probe_dirs_once()
+        _sweep_stale_probe_dirs_once(root)
         # Per-(account, pid) probe config dirs (PRD §6 task θ, finding 5).
         # They hold no credential: each probe authenticates from its own
         # CLAUDE_CODE_OAUTH_TOKEN. The split remains so that concurrent probes
@@ -793,9 +791,11 @@ class UsageGate:
         # that never call shutdown() (orchestrator/evals/runner.py,
         # fused_memory/reconciliation/harness.py) — and the sweep above
         # reclaims whatever a SIGKILL left behind, which no hook can.
+        # The root is the caller's, defaulting to the system tempdir.
         self._probe_config_dirs: dict[str, TaskConfigDir] = {
             acct.name: TaskConfigDir(
                 f'{_PROBE_TASK_ID_PREFIX}{acct.name}-{os.getpid()}',
+                base_dir=root,
                 cleanup_at_exit=True,
             )
             for acct in self._accounts

@@ -82,7 +82,8 @@ AUDITED_SITES: tuple[dict[str, Any], ...] = (
         'qualname': 'UsageGate.__init__',
         'destroyed_by': (
             'cleanup_at_exit=True atexit rmtree (TaskConfigDir.__init__); '
-            'UsageGate.shutdown(); UsageGate.sweep_stale_pid_dirs'
+            'UsageGate.shutdown(); config_dir.py::sweep_stale_pid_dirs_once '
+            "under the gate's scratch root"
         ),
         'disposition': UNARCHIVED_BY_DESIGN,
         'rationale': (

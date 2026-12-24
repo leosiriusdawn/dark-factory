@@ -32,6 +32,7 @@ from shared.account_reserve import WorkKind
 from shared.account_state import AccountPhase
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, REAL_CLI_NEAR_CAP_MESSAGES
 from shared.claude_argv import resolve_claude_binary
+from shared.config_dir import CONFIG_DIR_PREFIX, reset_sweep_once_state
 from shared.config_models import UsageCapConfig
 from shared.testing import drive_to, make_gate_mock
 from shared.testing_reserve import (
@@ -505,3 +506,21 @@ def test_a_census_call_declares_background_work(fake_claude_cli, sentinel_login)
     work_class = admission.kwargs.get('work_class')
     assert work_class is not None, admission
     assert work_class.kind is WorkKind.BACKGROUND
+
+
+def test_a_session_runner_keeps_and_sweeps_its_config_dir_under_its_scratch_root(
+    tmp_path, private_tempdir, plant_dead_pid_dir, pool_roster, sentinel_login,
+):
+    prefix = CONFIG_DIR_PREFIX + 'legibility-session-'
+    scratch = tmp_path / 'scratch'
+    scratch.mkdir()
+    ghost = plant_dead_pid_dir(scratch, prefix)
+    reset_sweep_once_state(prefix)
+    accounts_file, env_file = pool_roster('a')
+    gate = account_pool.build_pool(accounts_file=accounts_file, env_file=env_file)
+
+    with SessionRunner(gate, label='t', scratch_root=scratch):
+        assert (scratch / f'{prefix}{os.getpid()}').is_dir()
+        assert list(private_tempdir.glob(f'{prefix}*')) == []
+
+    assert not ghost.exists()
