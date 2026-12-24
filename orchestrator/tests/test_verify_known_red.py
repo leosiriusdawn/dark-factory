@@ -6,6 +6,7 @@ whose report a landing may clear entries from.
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 import sys
 import textwrap
@@ -16,7 +17,15 @@ from shared.testing_own_time import run_on_own_time
 
 from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.verify import VerifyResult
-from orchestrator.verify_evidence import Leg, UnitOutcome, UnitTier, VerifyUnit, module_leg_name
+from orchestrator.verify_evidence import (
+    Leg,
+    PerTestHit,
+    PerTestTally,
+    UnitOutcome,
+    UnitTier,
+    VerifyUnit,
+    module_leg_name,
+)
 from orchestrator.verify_known_red import (
     SubtractionRefusal,
     reported_modules,
@@ -199,6 +208,16 @@ def test_reported_modules_are_the_test_legs_that_ran_and_wrote_a_report():
 def test_no_module_reported_without_a_junit_report_or_after_a_worker_death():
     assert reported_modules(_red(T_ID, failing_test_ids=None, failing_test_ids_by_module=None)) == frozenset()
     assert reported_modules(_red(T_ID, test_output=WORKER_DEATH_OUTPUT)) == frozenset()
+
+
+def test_a_leg_a_per_test_replay_served_does_not_report():
+    replay = PerTestTally(
+        cache_hit=1, would_hit=0, ran_green=3, ran_red=0, hits=(PerTestHit(T_ID, 7),), leaks=(),
+    )
+    replayed = dataclasses.replace(_unit('shared', Leg.TEST, UnitOutcome.RAN_GREEN), tests=replay)
+    red = _red(T_ID, units=(_unit(MODULE, Leg.TEST), replayed))
+
+    assert reported_modules(red) == frozenset({MODULE})
 
 
 def test_a_red_leg_missing_from_the_by_module_map_wrote_no_report():

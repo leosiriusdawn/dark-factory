@@ -19,6 +19,7 @@ from orchestrator.verify_evidence import (
     Leg,
     UnitOutcome,
     UnitTier,
+    VerifyUnit,
     module_leg_of,
 )
 
@@ -45,11 +46,11 @@ def _module(prefix: str) -> str:
 
 
 def _shows_worker_death(result: verify.VerifyResult) -> bool:
-    return verify._shows_xdist_worker_death(result.test_output)
+    return verify.shows_xdist_worker_death(result.test_output)
 
 
 def _truncated(result: verify.VerifyResult) -> bool:
-    return verify._is_worker_death_truncated_session(result.test_output)
+    return verify.is_worker_death_truncated_session(result.test_output)
 
 
 def _red_units_refusal(result: verify.VerifyResult) -> SubtractionRefusal | None:
@@ -133,15 +134,20 @@ def subtract_known_red(result: verify.VerifyResult, cover: WireCover | None) -> 
     return dataclasses.replace(remaining, passed=not remaining.failing_test_ids, over_known_red=covered)
 
 
+def _ran_every_test(unit: VerifyUnit) -> bool:
+    """Whether *unit* ran on this tree with no test served by a per-test replay (as record.credited reads it)."""
+    return unit.outcome in RAN_OUTCOMES and not unit.replayed_through_tests
+
+
 def reported_modules(result: verify.VerifyResult) -> frozenset[str]:
-    """The modules whose test leg ran (not a replay) and wrote a junit report, with no worker death in the session."""
+    """The modules whose test leg ran every test (no replay, whole or per-test) and wrote a junit report, with no worker death."""
     if result.units is None or result.failing_test_ids is None or _shows_worker_death(result) or _truncated(result):
         return frozenset()
     by_module = {_module(prefix) for prefix in (result.failing_test_ids_by_module or {})}
     reported: set[str] = set()
     for unit in result.units:
         leg = module_leg_of(unit.unit) if unit.tier is UnitTier.MODULE else None
-        if leg is None or leg[1] is not Leg.TEST or leg[0] == GLOBAL_MODULE or unit.outcome not in RAN_OUTCOMES:
+        if leg is None or leg[1] is not Leg.TEST or leg[0] == GLOBAL_MODULE or not _ran_every_test(unit):
             continue
         module = _module(leg[0])
         if unit.outcome is UnitOutcome.RAN_RED and module not in by_module:
