@@ -31,7 +31,6 @@ __all__ = [
     'Binding',
     'BoundTask',
     'FactsUnavailable',
-    'Reading',
     'ResultLink',
     'TaskBindings',
     'bind_tasks',
