@@ -1972,9 +1972,17 @@ def _failed_line_node_id(line: str) -> str | None:
     return None if match is None else strip_xdist_group_suffix(match.group(1))
 
 
-def cause_hint_without(test_output: str, node_ids: Collection[str]) -> str:
-    """The cause hint of *test_output* with the FAILED lines of *node_ids* left out, every other line kept."""
-    kept = [line for line in test_output.splitlines() if _failed_line_node_id(line) not in node_ids]
+def cause_hint_without(test_output: str, passed_over: Collection[CoveredCheck]) -> str:
+    """The cause hint of *test_output* with the FAILED lines of the checks *passed_over* left out, every other line kept.
+
+    Lines split on '\\n' alone, the ladder's own line model. Which printed id names a passed-over check
+    is ``not_passed_over``'s answer, so a FAILED line in another module with the same relative id is
+    left out too: the joined output does not say which module printed it.
+    """
+    lines = test_output.split('\n')
+    node_ids = [_failed_line_node_id(line) for line in lines]
+    still_failing = set(not_passed_over((node_id for node_id in node_ids if node_id is not None), passed_over))
+    kept = [line for line, node_id in zip(lines, node_ids, strict=True) if node_id is None or node_id in still_failing]
     return _extract_cause_hint('\n'.join(kept))
 
 

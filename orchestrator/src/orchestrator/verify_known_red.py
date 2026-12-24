@@ -141,7 +141,7 @@ def _hint_without(result: verify.VerifyResult, covered: tuple[CoveredCheck, ...]
     """*result*'s cause hint naming only the failures it still counts; '' once it passes."""
     if passed:
         return ''
-    return verify.cause_hint_without(result.test_output, frozenset().union(*(spellings(check) for check in covered)))
+    return verify.cause_hint_without(result.test_output, covered)
 
 
 def _ran_every_test(unit: VerifyUnit) -> bool:
