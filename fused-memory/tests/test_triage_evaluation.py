@@ -18,6 +18,7 @@ import dataclasses
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import Path
 
 import pytest
@@ -242,6 +243,14 @@ def by_key(ops: tuple[CohortOp, ...]) -> dict[str, CohortOp]:
     return {op.op_id.split('/')[0]: op for op in ops}
 
 
+def canary_keys(epoch: EpochState, arm: Arm, n: int) -> list[str]:
+    """The first *n* write keys ``w-c<i>`` a CANARY phase of *epoch* routes to *arm*."""
+    candidates = (f'w-c{i}' for i in range(10_000))
+    keys = list(islice((key for key in candidates if arm_of(Phase.CANARY, epoch.bucket(key)) is arm), n))
+    assert len(keys) == n, f'only {len(keys)} of {n} candidate keys route to {arm}'
+    return keys
+
+
 async def unmoved(rig: Rig) -> bool:
     """The rig's epoch still stands at the phase and version it was read at."""
     current = await rig.store.current_epoch()
@@ -345,8 +354,8 @@ class TestCollectedOps:
                 assert moved.applied and moved.state is not None, moved.refusal
                 states[phase] = moved.state
             full = states[Phase.FULL]
-            treated = next(f'w-c{n}' for n in range(10_000) if full.bucket(f'w-c{n}') < CANARY_BUCKETS)
-            control_key = next(f'w-c{n}' for n in range(10_000) if full.bucket(f'w-c{n}') >= CANARY_BUCKETS)
+            [treated] = canary_keys(full, Arm.TREATED, 1)
+            [control_key] = canary_keys(full, Arm.CONTROL, 1)
             enrolled = {
                 'w-base': Phase.BASELINE, 'w-shadow': Phase.SHADOW,
                 treated: Phase.CANARY, control_key: Phase.CANARY, 'w-full': Phase.FULL,
@@ -385,9 +394,8 @@ class TestCollectedOps:
         ))
         assert moved.applied and moved.state is not None, moved.refusal
         canary = moved.state
-        names = [f'w-c{n}' for n in range(10_000)]
-        treated = [name for name in names if canary.bucket(name) < CANARY_BUCKETS][:2]
-        kept = [name for name in names if canary.bucket(name) >= CANARY_BUCKETS][:2]
+        treated = canary_keys(canary, Arm.TREATED, 2)
+        kept = canary_keys(canary, Arm.CONTROL, 2)
         trials = TrialBuilder(rig.store, canary)
         await trials.trial(kept[0], minute=1, action=KEEP)
         await trials.trial(kept[1], minute=1.5, action=KEEP)
