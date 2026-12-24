@@ -777,3 +777,19 @@ class TestARedThatPassedOverKnownReds:
             ProbePath.LEGACY_PROBE, ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH,
         )
         assert record.main_sha == MAIN_SHA
+
+    def test_the_record_names_only_the_ids_not_passed_over(self, config, harness):
+        harness.scoped_result = PASSED
+
+        record = _probed(config, harness, _passed_over_t())
+
+        assert record.failure.tests.ids == (V_ID,)
+        assert record.failure.tests.count == 1
+
+    def test_the_baseline_shadow_ignores_a_passed_over_id(self, config, harness):
+        harness.scoped_result = PASSED
+        verify.seed_main_baseline(MAIN_SHA, {verify.junit_spelling(V_ID)})
+
+        record = _probed(config, harness, _passed_over_t())
+
+        assert record.ids_wholly_in_baseline == BaselineShadow(wholly=True, mapped_root_to_module=False)
