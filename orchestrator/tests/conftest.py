@@ -113,6 +113,7 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 )
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
+from orchestrator.build_canon_config import BuildCanonConfig  # noqa: E402
 from orchestrator.config import (  # noqa: E402
     EscalationConfig,
     FusedMemoryConfig,
@@ -1170,6 +1171,10 @@ def make_steward(tmp_path: Path):
       - ``stamp_stock_routing_config(config)`` — real ``routing.*`` containers, so
         anything NOT patching the invoke seam reaches the real ``resolve_route``
         (which does membership/dict ops a bare ``MagicMock`` cannot satisfy)
+      - ``build_canon`` = ``BuildCanonConfig()``, the real default container
+        (unassigned, its ``shim_dir`` would be a truthy ``MagicMock`` reaching
+        ``build_canon.py::agent_path``); a test sets a shim through
+        ``config_overrides={'build_canon': BuildCanonConfig(shim_dir=...)}``
 
     Collaborator defaults: the mock queue's ``queue_dir`` is derived from the
     fixture-owned worktree (``<worktree.parent>/<worktree.name>-escalations``,
@@ -1246,6 +1251,7 @@ def make_steward(tmp_path: Path):
         # the real resolve_route, which does membership/dict ops a bare MagicMock
         # child cannot satisfy.  Stock values => byte-equivalent role_default routes.
         stamp_stock_routing_config(config)
+        config.build_canon = BuildCanonConfig()
         for k, v in (config_overrides or {}).items():
             setattr(config, k, v)
 
