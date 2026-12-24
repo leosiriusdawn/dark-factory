@@ -80,6 +80,29 @@ class GatedRunner:
         return TreeRun(tree='root', statuses=statuses, confirm=statuses, failure=None, secs=2.0, problem=None)
 
 
+class ByCheckRunner:
+    """A ControlRunner that fails the checks named in *failing* twice and passes the rest, or has *problem*.
+
+    *failing* holds module-relative test ids. :attr:`calls` records ``(sha, checks, budget_secs)``.
+    """
+
+    def __init__(self, failing: Collection[str] = (), problem: TreeProblem | None = None) -> None:
+        self.failing = frozenset(failing)
+        self.problem = problem
+        self.calls: list[tuple[str, tuple[FileCheck, ...], float]] = []
+
+    async def __call__(
+        self, git_ops: Any, config: Any, module_configs: Any, sha: str, checks: Any, *, budget_secs: float,
+    ) -> TreeRun:
+        listed = tuple(checks)
+        self.calls.append((sha, listed, budget_secs))
+        if self.problem is not None:
+            return TreeRun(tree='root', statuses={}, confirm={}, failure=None, secs=9.0, problem=self.problem)
+        failing = [check for check in listed if check.test_id in self.failing]
+        passing = [check for check in listed if check.test_id not in self.failing]
+        return failed_run(failing, passing)
+
+
 class FakeFiler:
     """Records each MainBreak; files task ``'1001'``, ``'1002'``, … in order."""
 

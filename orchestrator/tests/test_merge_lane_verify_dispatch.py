@@ -62,6 +62,8 @@ from orchestrator.merge_lane.git_read import GitReadFailed
 from orchestrator.merge_lane.halt import HaltState
 from orchestrator.merge_lane.inflight_verify import InflightVerifyCall, PlannedChainBuild
 from orchestrator.merge_lane.intake import MERGE_LANES
+from orchestrator.merge_lane.known_red import MainRedRelease
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.observation import skipped_facts
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim
@@ -863,9 +865,12 @@ class _VerdictlessDispatcher(VerifyDispatcher):
     """A dispatcher whose verifies never hand the lane their verdict's facts."""
 
     def post_merge_verify(
-        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, **per_call: Any,
-    ) -> Coroutine[Any, Any, MergeOutcome | None]:
-        return super().post_merge_verify(git_ops, req, merge_wt, **{**per_call, 'verdict_sink': None})
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, *,
+        known_red: KnownRedHandles | None = None, **per_call: Any,
+    ) -> Coroutine[Any, Any, MergeOutcome | MainRedRelease | None]:
+        return super().post_merge_verify(
+            git_ops, req, merge_wt, known_red=known_red, **{**per_call, 'verdict_sink': None},
+        )
 
 
 class _RowlessEventStore(EventStore):

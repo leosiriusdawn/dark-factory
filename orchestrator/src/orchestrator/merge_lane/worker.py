@@ -175,13 +175,16 @@ from orchestrator.merge_lane.intake_buffers import (
 )
 from orchestrator.merge_lane.known_red import KnownRedBook
 from orchestrator.merge_lane.known_red_arm import (
+    AncestryPrefetch,
     ControlRunner,
     KnownRedHandles,
     known_red_handles,
+    no_prefetch,
 )
 from orchestrator.merge_lane.known_red_arm import (
     known_red_status as known_red_block,
 )
+from orchestrator.merge_lane.known_red_pass import clear_at_landing, cover_holds
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.landing_evidence import branch_is_degenerate, patch_content_contained
 from orchestrator.merge_lane.lane_assignment import LaneAssignment
@@ -5194,6 +5197,7 @@ class SpeculativeMergeWorker:
         scan_runner: ScanRunner | None = None,
         known_red_book: KnownRedBook | None = None,
         root_control_run: ControlRunner = run_control,
+        known_red_prefetch: AncestryPrefetch = no_prefetch,
         merge_pool: MergePoolConfig | None = None,
         note_pick: Callable[[TaskPriority], None] = ignore_pick,
         timing: LaneTimingBudgets | None = None,
@@ -5224,6 +5228,7 @@ class SpeculativeMergeWorker:
         # The known-red book (task 12435): its detached controls run in the worker's background set.
         self._known_red: KnownRedHandles | None = known_red_handles(
             known_red_book, self._background_tasks, run=root_control_run,
+            prefetch=known_red_prefetch, scanning=lambda: self._scan_queue.scanning,
         )
         self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(
@@ -6165,6 +6170,17 @@ class SpeculativeMergeWorker:
                 return
             entry.lease = None
         entry.status = status
+
+    async def _requeue_voided_known_red_pass(self, entry: InflightEntry, vr: InflightVerifyResult) -> None:
+        """Give back the worktree of a pass whose known-red cover cleared before its advance,
+        and requeue its request unblamed: no outcome, no status write (K6, task 12439)."""
+        logger.info(
+            'Task %s: a known-red check this pass passed over has cleared; requeuing it unblamed',
+            entry.item.request.task_id,
+        )
+        handed_wt, handed_warm = self._handed_back_worktree(entry, vr)
+        await self._release_or_cleanup(handed_wt, spec_warm=handed_warm)
+        self._requeue_built_item(entry.item)
 
     async def _requeue_from_verify(
         self, item: RealMergeItem, entry_slot: InflightEntrySlot | None,
@@ -13426,7 +13442,7 @@ class SpeculativeMergeWorker:
                             # is freed on a skip path below, or stays with the
                             # parked item, or moves to its replacement's claim
                             # (plans/merge-lane-policy-prd.md D1).
-                            if _entry_status == InflightStatus.REQUEUED:
+                            if _entry_status in (InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE):
                                 await self._discard_entry_merge_wt(_entry)
                                 self._free_entry_permit(_entry)
                                 continue
@@ -14533,8 +14549,8 @@ class SpeculativeMergeWorker:
 
     async def _spawn_main_health_fix_task(
         self, req: MergeRequest, brk: MainBreak, esc_id: str,
-    ) -> None:
-        """Give *brk* its HIGH-lane auto-heal fix task.
+    ) -> str | None:
+        """Give *brk* its HIGH-lane auto-heal fix task; its id, or None on the fire-and-forget fallback.
 
         Worker-side mirror of ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._spawn_main_health_fix_task``.
         With a task store wired, the shared filer adopts an open owner of the
@@ -14543,11 +14559,11 @@ class SpeculativeMergeWorker:
         on shutdown.
         """
         if self.main_fix_filer is not None:
-            await self.main_fix_filer.ensure(
+            owner = await self.main_fix_filer.ensure(
                 brk, project_root=str(req.config.project_root),
                 spawn_context=FixSpawnContext.AUTO_HEAL, escalation_id=esc_id,
             )
-            return
+            return owner.task_id
         arguments = build_main_fix_task_arguments(
             brk,
             project_root=str(req.config.project_root),
@@ -14566,6 +14582,7 @@ class SpeculativeMergeWorker:
                 'Task %s: failed to spawn main-health fix task: %s',
                 req.task_id, exc,
             )
+        return None
 
     async def _escalate_owned_main_break(
         self,
@@ -14574,8 +14591,8 @@ class SpeculativeMergeWorker:
         brk: MainBreak,
         *,
         otherwise: MainHealthNextAction,
-    ) -> None:
-        """Ensure *brk*'s fix-main task, then file the escalation naming it.
+    ) -> str | None:
+        """Ensure *brk*'s fix-main task, file the escalation naming it, and return its id.
 
         *otherwise* is the next action when no task could be ensured.
         """
@@ -14587,11 +14604,15 @@ class SpeculativeMergeWorker:
             suggested_action=owner.next_action(otherwise),
             detail=owner.escalation_detail(outcome.reason),
         )
+        return owner.task_id
 
     async def _auto_heal_main_health_deferred(
         self, outcome: MergeOutcome, req: MergeRequest,
-    ) -> None:
+    ) -> str | None:
         """Worker-side auto-heal for a confirmed deferred main-health break (task 2564).
+
+        Returns the id of the fix task it ensured on every branch, None when none could be
+        ensured; the known-red book's PROBE arm records it as the break's owner (task 12439).
 
         Mirrors ``TaskWorkflow._auto_heal_main_health`` in full: branch (d)
         non-mechanical / no escalation_queue and branch (e) attempt-cap each
@@ -14624,10 +14645,9 @@ class SpeculativeMergeWorker:
         # a halt-owner → unhalt_lanes_owned_by can never match → the 'normal'
         # lane would stay halted permanently → livelock).  No halt/spawn.
         if not is_auto_heal_eligible(brk.category, brk.cause_hint) or self._escalation_queue is None:
-            await self._escalate_owned_main_break(
+            return await self._escalate_owned_main_break(
                 req, outcome, brk, otherwise=MainHealthNextAction.NO_FIX_OWNER,
             )
-            return
 
         sig = brk.signature
 
@@ -14639,10 +14659,9 @@ class SpeculativeMergeWorker:
             self.auto_heal_registry.attempts(sig) >= MAIN_HEALTH_AUTO_HEAL_MAX_ATTEMPTS
             and not self.is_lane_halted('normal')
         ):
-            await self._escalate_owned_main_break(
+            return await self._escalate_owned_main_break(
                 req, outcome, brk, otherwise=MainHealthNextAction.AUTO_HEAL_EXHAUSTED,
             )
-            return
 
         # Branch (idempotency): the lane is already halted.  No second
         # attempt/halt/spawn; the break is owned by whatever task owns its
@@ -14659,7 +14678,7 @@ class SpeculativeMergeWorker:
                 ),
                 detail=owner.escalation_detail(outcome.reason),
             )
-            return
+            return owner.task_id
 
         esc_id = file_main_health_escalation(
             self._escalation_queue, req, outcome,
@@ -14676,7 +14695,7 @@ class SpeculativeMergeWorker:
         if esc_id:
             self.set_lane_halt_owner('normal', esc_id)
 
-        await self._spawn_main_health_fix_task(req, brk, esc_id or '')
+        return await self._spawn_main_health_fix_task(req, brk, esc_id or '')
 
     def _next_contended_lease_cap_out(self) -> int:
         """Count one more terminal contended-lane cap-out and return its ordinal."""
@@ -15488,7 +15507,9 @@ class SpeculativeMergeWorker:
             # REQUEUED -> idempotent bounce to QUEUED, guarded on a non-vacated
             # entry and on VERIFYING so a merger-loop-raced requeue already past
             # QUEUED, or a re-dispatched incarnation, is left alone.
-            if vr is not None and vr.status in (InflightStatus.DROPPED, InflightStatus.REQUEUED):
+            if vr is not None and vr.status in (
+                InflightStatus.DROPPED, InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE,
+            ):
                 _cancel_release = True
                 # abandon / operator-halt / deep-tip non-adoption → chain stale.
                 #
@@ -15535,6 +15556,14 @@ class SpeculativeMergeWorker:
                     and self._lifecycle.current(req.request_id) == ItemLifecycleState.VERIFYING
                 ):
                     self._note_requeue(req.request_id, live_obj=req)
+                return False
+
+            # K6 (task 12439): a pass over a known red lands only while the book still holds
+            # its cover; once an entry cleared it is requeued unblamed, still VERIFYING.
+            if vr is not None and vr.outcome is None and not cover_holds(self._known_red, vr.known_red):
+                await self._requeue_voided_known_red_pass(entry, vr)
+                _cancel_release = True
+                _n_failed_val = True
                 return False
 
             # MQ-reliability lambda (task 2173): the verify await has returned, so
@@ -15930,6 +15959,7 @@ class SpeculativeMergeWorker:
                     chain_vouch=chain_links_vouch(vr, entry.vouch),
                     typecheck_coverage=landing_typecheck_coverage(vr, entry.vouch),
                     schedule_dispatch=vr.schedule_dispatch if vr is not None else None,
+                    known_red=vr.known_red if vr is not None else None,
                 )
                 self._note_rebased_head_cleared(entry, candidate)
                 # ── Step 5: CAS advance_main ──────────────────────────────
@@ -16169,6 +16199,10 @@ class SpeculativeMergeWorker:
                 members=1 + links_landed, task_id=req.task_id,
             ),
             event_store=self._event_store, escalation_queue=self._escalation_queue, now=datetime.now(UTC),
+        )
+        await clear_at_landing(
+            self._known_red, candidate.known_red, repo=req.config.project_root, moved_sha=last_landed,
+            walk_completed=entry.chain is None or links_landed == len(entry.chain.links),
         )
 
     async def _land_rebased_or_park_gate(
@@ -16493,7 +16527,7 @@ class SpeculativeMergeWorker:
         self, entry: InflightEntry, main_sha: str,
     ) -> SpeculativeItem | None:
         status = await self._tear_down_inflight_entry(entry, VerifyCancelCause.GATE_REANCHOR)
-        if entry.vacated or status == InflightStatus.REQUEUED:
+        if entry.vacated or status in (InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE):
             await self._discard_entry_merge_wt(entry)
             self._free_entry_permit(entry)
             return None

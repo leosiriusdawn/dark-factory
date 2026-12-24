@@ -28,6 +28,7 @@ from shared.merge_evidence import (
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.flake_ledger import FlakeCallSite, FlakeSuppression, FlakeVerdict
+from orchestrator.known_red_wire import CoveredCheck
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane import tested_tree
 from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
@@ -191,6 +192,12 @@ class TestChecks:
         red = _result(test_output=_failed_lines(ID_X, ID_OTHER), flake_suppression=suppression)
 
         assert _failing(red).checks == _test_checks(ID_X, ID_OTHER)
+
+    def test_a_check_the_verify_passed_over_is_not_a_failing_check(self) -> None:
+        passed_over = CoveredCheck(module=None, test_id=ID_X, file='orchestrator/tests/test_a.py')
+        red = _result(test_output=_failed_lines(ID_X, ID_OTHER), over_known_red=(passed_over,))
+
+        assert _failing(red).checks == _test_checks(ID_OTHER)
 
     def test_lint_and_type_checks_are_the_module_legs_that_ran_red(self) -> None:
         red = _result(

@@ -122,6 +122,7 @@ from orchestrator.isolated_rerun_reach import (
     isolation_scope,
     require_pytest_rerun_call_sites,
 )
+from orchestrator.known_red_wire import CoveredCheck, WireCover, covered_from_wire, not_passed_over
 from orchestrator.leg_outcomes import LegOutcomes
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -177,6 +178,7 @@ from orchestrator.verify_admission_record import (
     legs_from_wire,
     plan_request,
 )
+from orchestrator.verify_breadth import Breadth, derive_breadth
 from orchestrator.verify_cache import per_test
 from orchestrator.verify_cache.attested_counts import (
     TEST_COUNTS_ENV,
@@ -854,7 +856,7 @@ _XDIST_WORKER_CRASH_RE = re.compile(
 # plugin terminal summaries after its FAILURES section, whose body the own
 # stream drops, so the barred form counts only when no report section
 # precedes it. The unanchored _XDIST_SESSION_ABORTED_RE serves only
-# _shows_xdist_worker_death, which is deliberately wider.
+# shows_xdist_worker_death, which is deliberately wider.
 #
 # Both emissions are gated on ``verbose >= 0``, so under ``-q`` (every
 # module-scoped leg in dark-factory-orchestrator.yaml) the literal is absent;
@@ -1058,7 +1060,7 @@ def _session_truncation_evidence(stream: str) -> str | None:
     return f'run stopped at {stop_percent}% of collected tests'
 
 
-def _is_worker_death_truncated_session(output: str) -> bool:
+def is_worker_death_truncated_session(output: str) -> bool:
     """Return True when *output* shows xdist ABANDONING the rest of the suite.
 
     True means: a worker died, the `--max-worker-restart` cap was exceeded,
@@ -1078,10 +1080,10 @@ def _is_worker_death_truncated_session(output: str) -> bool:
     return _worker_death_truncation_evidence(output) is not None
 
 
-def _shows_xdist_worker_death(output: str) -> bool:
+def shows_xdist_worker_death(output: str) -> bool:
     """Return True when *output* carries ANY xdist worker-death marker.
 
-    Deliberately WIDER than ``_is_worker_death_truncated_session``: under
+    Deliberately WIDER than ``is_worker_death_truncated_session``: under
     ``--max-worker-restart=0`` every worker death aborts the session, and the
     ``-q`` witness reads only the FINAL progress line, which
     ``_aggregate_results``'s per-module join can hand to a later, completed
@@ -1664,7 +1666,7 @@ def _junit_dotted_path(path: str) -> str:
     return path.replace('/', '.').removesuffix('.py')
 
 
-def _junit_spelling(node_id: str) -> str:
+def junit_spelling(node_id: str) -> str:
     """*node_id* as :func:`_junit_testcase_id` spells its testcase, when the rootdir is the id's root.
 
     Mirrors ``_pytest/junitxml.py::mangle_test_address``.
@@ -1891,7 +1893,7 @@ def _extract_cause_hint(output: str) -> str:
         filtered. If only progress lines remain, returns an opaque-exit message.
 
     RUNG 0 (task 5082, ``_worker_death_cause_hint``) fires only when
-    `_is_worker_death_truncated_session` confirms xdist ABANDONED the rest of
+    `is_worker_death_truncated_session` confirms xdist ABANDONED the rest of
     the suite, and it must precede two specific rungs for two specific
     reasons:
 
@@ -3571,7 +3573,7 @@ def _summarize_checks(
         # task 3173's wording for that case must not regress.
         if is_external_kill_rc(rc):
             parts.append(_killed_leg_note(label, rc, duration, module=module))
-        elif label is LegSlot.TEST and _is_worker_death_truncated_session(out):
+        elif label is LegSlot.TEST and is_worker_death_truncated_session(out):
             if _first_surviving_failure_line(out) is not None:
                 parts.append(tool_verdict)
             parts.append(_worker_death_leg_note(
@@ -6115,6 +6117,12 @@ class VerifyResult:
     schedule_report: ScheduleReport | None = field(default=None, compare=False)
     # Task 12427: the dispatcher's own plan for this verify, carried to its landing the way run_key rides.
     schedule_dispatch: ScheduledDispatch | None = remote_gate.off_wire_field(default=None, compare=False)
+    # Task 12439: the known-red checks this verdict passed over (known_red_wire.py, PRD §6.7), on the wire;
+    # () when it subtracted nothing. Set only by verify_known_red.py::subtract_known_red.
+    over_known_red: tuple[CoveredCheck, ...] = ()
+    # Task 12439: the dispatcher's known-red cover for this verify, carried to its landing the way
+    # schedule_dispatch rides; None outside merge_known_red.mode on.
+    known_red_cover: WireCover | None = remote_gate.off_wire_field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         mismatch = _module_attribution_mismatch(
@@ -6131,6 +6139,7 @@ class VerifyResult:
             self.command_resources = command_resources_from_wire(self.command_resources)
         if self.units is not None:
             self.units = verify_evidence.units_from_wire(self.units)
+        self.over_known_red = covered_from_wire(self.over_known_red)
         self.cache_mode = CacheMode(self.cache_mode)
         if self.narrow_gate is not None:
             self.narrow_gate = MergeGateResolution(self.narrow_gate)
@@ -6145,16 +6154,27 @@ class VerifyResult:
         return self.narrow_gate is not None and self.narrow_gate.is_narrow
 
     @property
+    def breadth(self) -> Breadth:
+        """How much of the tree this verdict ran (verify_breadth.py::derive_breadth)."""
+        return derive_breadth(trivial=self.trivial, ran_narrow_gate=self.ran_narrow_gate, plan=self.plan)
+
+    @property
     def is_whole_tree_evidence(self) -> bool:
-        """Whether this verdict ran a gate over the whole tree: not a trivial pass, nor a narrow gate's."""
-        return not self.trivial and not self.ran_narrow_gate
+        """Whether this verdict ran the whole tree and passed over no known red: what may seed a main baseline."""
+        return self.breadth is Breadth.WHOLE_TREE and not self.over_known_red
+
+    @property
+    def ran_a_suite(self) -> bool:
+        """Whether a full-breadth suite ran, over the whole tree or a scheduled subset, known reds passed over or not."""
+        return self.breadth in (Breadth.WHOLE_TREE, Breadth.SUBSET)
 
     @property
     def partial_evidence_label(self) -> str | None:
-        """What this verdict ran short of the whole tree, its narrow gate or 'trivial'; None for whole-tree evidence."""
-        if self.is_whole_tree_evidence:
-            return None
-        return self.narrow_gate.value if self.narrow_gate is not None else 'trivial'
+        """A narrow gate's resolution or 'trivial' for a verdict that ran short of a suite; None otherwise."""
+        breadth = self.breadth
+        if breadth is Breadth.NARROW and self.narrow_gate is not None:
+            return self.narrow_gate.value
+        return 'trivial' if breadth is Breadth.TRIVIAL else None
 
     @property
     def plan_hash(self) -> str | None:
@@ -6184,7 +6204,7 @@ class VerifyResult:
         # generic `asdict`/`VerifyResult(**d)` codec and compared by equality
         # in the CLI transparency tests, so every added field carries codec
         # and `compare=` risk for a fact that is already recoverable here.
-        if self.test_output and _is_worker_death_truncated_session(self.test_output):
+        if self.test_output and is_worker_death_truncated_session(self.test_output):
             sections.append(
                 '## Session Aborted After Worker Death\n\n'
                 'A pytest-xdist worker died and the --max-worker-restart cap '
@@ -8768,7 +8788,7 @@ def _leg_incomplete_cause(
     if cause is not None or slot is not LegSlot.TEST:
         return cause
     output = attempt.test.output
-    if _is_worker_death_truncated_session(output) and _first_surviving_failure_line(output) is None:
+    if is_worker_death_truncated_session(output) and _first_surviving_failure_line(output) is None:
         return IncompleteRunCause.WORKER_DIED
     channel = attempt.test.event_channel
     return channel.incomplete_run_cause() if channel is not None else None
@@ -12480,10 +12500,10 @@ def _ids_wholly_in_baseline(
     prefixes = sorted((p for p in module_prefixes if p), key=len, reverse=True)
     wholly, mapped = True, False
     for node_id in node_ids:
-        if _junit_spelling(node_id) in baseline:
+        if junit_spelling(node_id) in baseline:
             continue
         rest = next((node_id[len(p) + 1:] for p in prefixes if node_id.startswith(f'{p}/')), None)
-        if rest is not None and _junit_spelling(rest) in baseline:
+        if rest is not None and junit_spelling(rest) in baseline:
             mapped = True
             continue
         wholly = False
@@ -13934,7 +13954,7 @@ def _node_id_results(
     results: dict[str, NodeIdResult] = {}
     for node_id, qualified in qualified_by_id.items():
         rooted = (qualified, qualified.removeprefix(f'{prefix}/'))
-        spellings = {_junit_spelling(spelled) for spelled in rooted}
+        spellings = {junit_spelling(spelled) for spelled in rooted}
         containers = {_junit_container(spelled) for spelled in rooted}
         named = [
             result for testcase, result in testcases.items()
@@ -15056,7 +15076,7 @@ def _unmeasured_session_reason(failing_result: VerifyResult) -> str | None:
     )
     if without_verdict is not None:
         return f'leg_without_verdict:{without_verdict}'
-    if _shows_xdist_worker_death(failing_result.test_output):
+    if shows_xdist_worker_death(failing_result.test_output):
         return 'session_truncated'
     if not recorded:
         return 'leg_categories_unrecorded'
@@ -15271,6 +15291,9 @@ async def confirm_isolated_rerun_verdict(
     """THE isolated-rerun discriminator: did *failing_result*'s named failures
     pass when re-run alone (PRD §8.1)?
 
+    The named failures exclude the checks *failing_result* passed over as
+    known reds (``over_known_red``, task 12439).
+
     ONE implementation of "passes in isolation", shared by every gate that
     needs the question answered, so the gates cannot drift into different
     answers (INV-5). Per-site calibration lives in ``_CALL_SITE_POLICY``; the
@@ -15460,7 +15483,9 @@ async def confirm_isolated_rerun_verdict(
                 reason='other_leg_failed',
             )
 
-        node_ids = _extract_failing_test_ids(failing_result.test_output)
+        node_ids = not_passed_over(
+            _extract_failing_test_ids(failing_result.test_output), failing_result.over_known_red,
+        )
         failing_output = _FailingOutput(failing_result.test_output)
         # PRECONDITION, merge_gate only: a leg that reached no test verdict, or
         # a worker death, means the named failures are not the only unmeasured

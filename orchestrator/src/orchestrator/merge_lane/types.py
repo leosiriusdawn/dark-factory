@@ -61,6 +61,7 @@ from orchestrator.verify_budget import derive_lane_timing, derive_registry_lane_
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
+    from orchestrator.merge_lane.known_red_pass import KnownRedVerdict
     from orchestrator.merge_lane.lane_assignment import LaneAssignment
     from orchestrator.merge_test_schedule.record import ScheduledDispatch
     from orchestrator.verify_runner import HostLease
@@ -1906,8 +1907,10 @@ class InflightStatus(StrEnum):
     PREDISPATCH members, or DROPPED / REQUEUED once a verify has vacated the
     entry (see :attr:`InflightEntry.vacated`), or VERIFIED_PENDING_LANDING,
     which the verify stamps on its own entry when its lease is released at
-    the verdict (task 8526); ``InflightVerifyResult.status`` carries only the
-    first three (DROPPED / REQUEUED / RUNNER_UNAVAILABLE).
+    the verdict (task 8526); ``InflightVerifyResult.status`` carries only
+    DROPPED / REQUEUED / RUNNER_UNAVAILABLE / MAIN_RED_RELEASE. MAIN_RED_RELEASE
+    (task 12439) is a red every failing check of which fails on main: the owner
+    is re-queued unblamed, and finalize disposes of it as REQUEUED.
     Members are ``str`` instances (mirrors ``event_store.EventType`` /
     ``verify_runner.DriftVerdict``), so every existing ``==`` / ``in``
     comparison against the raw sentinel strings keeps working unchanged.
@@ -1915,6 +1918,7 @@ class InflightStatus(StrEnum):
 
     DROPPED = 'DROPPED'
     REQUEUED = 'REQUEUED'
+    MAIN_RED_RELEASE = 'MAIN_RED_RELEASE'
     RUNNER_UNAVAILABLE = 'RUNNER_UNAVAILABLE'
     ABANDONED_PREDISPATCH = 'ABANDONED_PREDISPATCH'
     REQUEUED_PREDISPATCH = 'REQUEUED_PREDISPATCH'
@@ -2144,6 +2148,8 @@ class LandingCandidate:
     ``schedule_dispatch`` is the rotating merge test schedule's plan of the
     verdict this landing rests on, which records the landing as one move of
     main (task 12427); ``None`` in mode off and when no verdict carried one.
+    ``known_red`` is the verdict's known-red facts, which the landing clears the
+    book by (task 12439); ``None`` outside merge_known_red.mode on.
     """
 
     item: RealMergeItem
@@ -2157,6 +2163,7 @@ class LandingCandidate:
     chain_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
     schedule_dispatch: ScheduledDispatch | None = None
+    known_red: KnownRedVerdict | None = None
 
     def __post_init__(self) -> None:
         if self.item.base_sha != self.cursor.expected_main:
@@ -2919,6 +2926,9 @@ class InflightVerifyResult:
                   special cases (see __post_init__ for the enforced subset):
                   InflightStatus.DROPPED             — sole-waiter abandoned; merge_wt cleaned
                   InflightStatus.REQUEUED             — operator halt; req re-queued on _queue
+                  InflightStatus.MAIN_RED_RELEASE     — every failing check fails on main
+                                        (merge_lane/known_red_arm.py::Release); req re-queued
+                                        unblamed on _queue, disposed of as REQUEUED (task 12439)
                   InflightStatus.RUNNER_UNAVAILABLE — remote runner raised RunnerUnavailable;
                                         merge_wt NOT cleaned at the raise site — it is carried
                                         to _finalize_inflight, which disposes of it via
@@ -2939,12 +2949,15 @@ class InflightVerifyResult:
     schedule_dispatch: the rotating merge test schedule's plan of the delivered
                   verdict, which its landing records as one move (task 12427);
                   ``None`` in mode off or when no verdict was delivered.
+    known_red   : a passed verdict's known-red facts (merge_lane/known_red_pass.py::KnownRedVerdict),
+                  re-read before its advance and cleared by at its landing (task 12439);
+                  ``None`` outside merge_known_red.mode on.
     """
 
     outcome: MergeOutcome | None
     merge_wt: Path | None
     warm_results: dict[str, str] = dataclasses.field(default_factory=dict)
-    status: InflightStatus | None = None  # None | DROPPED | REQUEUED | RUNNER_UNAVAILABLE
+    status: InflightStatus | None = None  # None | DROPPED | REQUEUED | RUNNER_UNAVAILABLE | MAIN_RED_RELEASE
     reason: str | None = None  # str(RunnerUnavailable exc) when status=RUNNER_UNAVAILABLE
     spec_warm: bool = False   # True when merge_wt is a warm _spec- lane (not an ephemeral wt)
     kind: RunnerUnavailableKind = 'transport'
@@ -2952,10 +2965,11 @@ class InflightVerifyResult:
     tip_vouch: VouchingVerdict | None = None
     typecheck_coverage: TypecheckCoverage | None = None
     schedule_dispatch: ScheduledDispatch | None = None
+    known_red: KnownRedVerdict | None = None
 
     def __post_init__(self) -> None:
-        """Enforce status is restricted to the 3 verify-result sentinels (task
-        1990 review parity with SpeculativeItem / InflightEntry).
+        """Enforce status is restricted to the 4 verify-result sentinels (task
+        1990 review parity with SpeculativeItem / InflightEntry; MAIN_RED_RELEASE, task 12439).
 
         InflightVerifyResult is a verify-outcome message; ABANDONED_PREDISPATCH
         and REQUEUED_PREDISPATCH are InflightEntry-only predispatch sentinels
@@ -2967,11 +2981,12 @@ class InflightVerifyResult:
             InflightStatus.DROPPED,
             InflightStatus.REQUEUED,
             InflightStatus.RUNNER_UNAVAILABLE,
+            InflightStatus.MAIN_RED_RELEASE,
         ):
             raise ValueError(
                 'InflightVerifyResult.status must be one of None, '
-                'InflightStatus.DROPPED, InflightStatus.REQUEUED, or '
-                'InflightStatus.RUNNER_UNAVAILABLE (ABANDONED_PREDISPATCH / '
+                'InflightStatus.DROPPED, InflightStatus.REQUEUED, '
+                'InflightStatus.RUNNER_UNAVAILABLE, or InflightStatus.MAIN_RED_RELEASE (ABANDONED_PREDISPATCH / '
                 f'REQUEUED_PREDISPATCH are InflightEntry-only); got {self.status!r}',
             )
 

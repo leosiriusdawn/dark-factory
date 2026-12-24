@@ -492,6 +492,10 @@ class KnownRedBook:
         """Distinct files the root control armed in the trailing window, cleared rows included."""
         return frozenset(row.entry.check.file for row in self._rows.values() if self._in_storm_window(row.entry, now))
 
+    def storming_now(self) -> bool:
+        """:meth:`storming` at the book's own clock."""
+        return self.storming(self._clock())
+
     def storming(self, now: datetime) -> bool:
         """True while more than ``arm_storm_files`` files were armed by the control in 24 hours (D8, INV-4)."""
         return len(self._storm_files(now)) > self._settings().arm_storm_files
@@ -672,13 +676,19 @@ class KnownRedBook:
         return tuple(cleared)
 
     async def note_moved(
-        self, moved_sha: str, *, reported_files: Collection[str], still_failing: Collection[FileCheck],
+        self,
+        moved_sha: str,
+        *,
+        reported_files: Collection[str],
+        still_failing: Collection[FileCheck],
+        absent_files: Collection[str] = (),
     ) -> tuple[KnownRed, ...]:
         """Clear by evidence of a move of main (K7); the entries cleared.
 
         *reported_files* are the files the move's verify did not exclude and whose module
         test leg wrote a report; *still_failing* are the checks among its failing ids. An
-        entry that does not collect clears at any move reporting its file.
+        entry that does not collect clears at any move reporting its file. An entry of one
+        of *absent_files*, gone from *moved_sha*'s tree, clears as ABSENT_AT_LANDING.
         """
         async with self._lock:
             targets = [
@@ -686,8 +696,13 @@ class KnownRedBook:
                 if row.entry.check.file in reported_files
                 and (not row.entry.collects or row.entry.check not in still_failing)
             ]
-            return await self._clear_rows(
-                targets, reason=ClearReason.PASSED_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
+            gone = [row for row in targets if row.entry.check.file in absent_files]
+            passed = [row for row in targets if row.entry.check.file not in absent_files]
+            absent = await self._clear_rows(
+                gone, reason=ClearReason.ABSENT_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
+            )
+            return absent + await self._clear_rows(
+                passed, reason=ClearReason.PASSED_AT_LANDING, by=LANE, note=None, moved_sha=moved_sha,
             )
 
     async def clear(self, check: FileCheck, *, reason: ClearReason, by: str, note: str | None = None) -> None:

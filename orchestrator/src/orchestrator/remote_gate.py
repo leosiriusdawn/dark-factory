@@ -212,6 +212,7 @@ def wire_classes() -> tuple[type, ...]:
     from orchestrator.build_cache_facts import BuildCacheFacts
     from orchestrator.flake_ledger import FailureEvidence, FlakeSuppression
     from orchestrator.host_disk import HostDiskReading
+    from orchestrator.known_red_wire import CoveredCheck, WireCover
     from orchestrator.leg_outcomes import LegOutcomes
     from orchestrator.leg_timings import LegCaseTimings
     from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
@@ -267,6 +268,8 @@ def wire_classes() -> tuple[type, ...]:
         PlannedRun,
         ScreenNote,
         VerifyCmd,
+        CoveredCheck,
+        WireCover,
     )
 
 

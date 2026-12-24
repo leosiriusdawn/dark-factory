@@ -31,9 +31,11 @@ from shared.merge_evidence import (
 )
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.known_red_wire import not_passed_over
 from orchestrator.merge_lane import wire
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.culprit_scan import LEG_OF_CHECK_KIND
+from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
 from orchestrator.merge_lane.types import (
     ChainPlan,
@@ -117,7 +119,7 @@ def _failing_checks(result: VerifyResult) -> FailingChecks:
 
 def _test_checks(result: VerifyResult) -> tuple[Check, ...]:
     observed = result.flake_suppression.test_ids if result.flake_suppression is not None else ()
-    ids = observed or _extract_failing_test_ids(result.test_output)
+    ids = observed or not_passed_over(_extract_failing_test_ids(result.test_output), result.over_known_red)
     return tuple(Check(CheckKind.TEST, None, test_id) for test_id in ids)
 
 
@@ -203,11 +205,11 @@ class VerdictCapture:
     def delivered(self) -> tuple[VerdictFacts, VerifyResult] | None:
         return self._delivered
 
-    def verdict_of(self, out: MergeOutcome | None, *, host: str) -> VerdictFacts | None:
-        """The delivered facts; else SKIPPED for the low-disk skip *out*; else None."""
+    def verdict_of(self, out: MergeOutcome | MainRedRelease | None, *, host: str) -> VerdictFacts | None:
+        """The delivered facts; else SKIPPED for the low-disk skip *out*; else None (a release always delivered)."""
         if self._delivered is not None:
             return self._delivered[0]
-        if out is not None and out.verify_skipped:
+        if isinstance(out, MergeOutcome) and out.verify_skipped:
             return skipped_facts(host=host)
         return None
 

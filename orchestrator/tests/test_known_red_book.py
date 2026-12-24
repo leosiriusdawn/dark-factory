@@ -210,6 +210,18 @@ class TestNoteMoved:
         assert scene.book.open() == ()
 
 
+    async def test_a_reported_file_absent_from_the_moved_tree_clears_absent(self, tmp_path):
+        scene = await make_book(tmp_path)
+        await _arm(scene, [T, V])
+
+        await scene.book.note_moved(
+            OTHER, reported_files=frozenset({T.file, V.file}), still_failing=frozenset(), absent_files={T.file},
+        )
+
+        assert scene.book.open() == ()
+        reasons = {data['file']: data['reason'] for _, data in scene.events('cleared')}
+        assert reasons == {T.file: 'ABSENT_AT_LANDING', V.file: 'PASSED_AT_LANDING'}
+
 class TestOperatorClear:
     async def test_an_operator_clear_needs_a_reason_text(self, tmp_path):
         scene = await make_book(tmp_path)

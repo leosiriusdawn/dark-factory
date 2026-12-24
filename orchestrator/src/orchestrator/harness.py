@@ -230,7 +230,8 @@ from orchestrator.merge_halt_rehydration import rehydrate_merge_halt
 from orchestrator.merge_hold_intake import MergeHoldIntake
 from orchestrator.merge_lane import enqueue_merge_request
 from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER
-from orchestrator.merge_lane.known_red import KnownRedBook, task_owner_status, unknown_ancestry
+from orchestrator.merge_lane.known_red import KnownRedBook, task_owner_status
+from orchestrator.merge_lane.known_red_ancestry import GitAncestry
 from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
@@ -2458,6 +2459,8 @@ class Harness:
         self._merge_worker_task: asyncio.Task | None = None
         # The one known-red book (task 12435), built beside the merge worker and ticked by 'known-red-tick'.
         self._known_red_book: KnownRedBook | None = None
+        # The book's ancestry, also the worker's prefetch of it (task 12439).
+        self._known_red_ancestry = GitAncestry(lambda ancestor, descendant: self.git_ops.is_ancestor_checked(ancestor, descendant))
         # Built at startup step 1c0a; the rejoin-wait pass reads the holds, and
         # merge_request and the stranded reaper take merge holds through the intake.
         self._recovered_merge_holds: RecoveredMergeHolds | None = None
@@ -13165,7 +13168,7 @@ class Harness:
                 else task_owner_status(SchedulerChronicFlakeTaskClient(scheduler, self.config.project_root))
             ),
             project_root=str(self.config.project_root),
-            is_ancestor=unknown_ancestry,
+            is_ancestor=self._known_red_ancestry,
         )
 
     async def _run_known_red_tick_pass(self) -> None:
@@ -13307,6 +13310,7 @@ class Harness:
             merge_evidence=self.config.merge_evidence,
             scan_runner=CulpritScanRunner(self.git_ops, self.config),
             known_red_book=self._known_red_book,
+            known_red_prefetch=self._known_red_ancestry.prefetch,
             merge_pool=self.config.merge_pool,
             note_pick=self._unknown_tier_streak(PriorityGate.MERGE_POOL).note_pick,
             timing=timing,
