@@ -4,7 +4,6 @@ dashboard-prd-lanes §4.1–§4.3)."""
 
 from __future__ import annotations
 
-import subprocess
 import sys
 
 import pytest
@@ -26,9 +25,14 @@ from shared.prd_attribution_core import (
     normalise_prd_key,
     parse_link,
 )
+from shared.testing_own_time import run_on_own_time
 
 # The layering probe spawns one interpreter (docs/test-cost-classes.md).
 pytestmark = pytest.mark.medium
+
+#: A fresh-interpreter import of a stdlib-only leaf costs well under a second
+#: of CPU; bounded by the child's own time, as in test_usage_gate_layering.py.
+_PROBE_OWN_TIME_BUDGET_SECS = 60.0
 
 ROOT = '/home/leo/src/dark-factory'
 
@@ -300,7 +304,6 @@ def test_importing_the_core_loads_no_dashboard_module():
         'import sys, shared.prd_attribution_core; '
         "print(sorted(m for m in sys.modules if m.split('.')[0] == 'dashboard'))"
     )
-    result = subprocess.run(
-        [sys.executable, '-c', probe], capture_output=True, text=True, check=True, timeout=60,
-    )
+    result = run_on_own_time([sys.executable, '-c', probe], budget=_PROBE_OWN_TIME_BUDGET_SECS)
+    assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == '[]'
