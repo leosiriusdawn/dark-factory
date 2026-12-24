@@ -1266,32 +1266,67 @@ def test_the_poll_ledger_records_idle_on_the_gate_fast_path(tmp_path):
     )
 
 
-def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(tmp_path):
+_DRAIN_CHECK_STUB_MARKER = "drain_check.py stubbed by the test's python3 shim"
+
+
+def _install_drain_check_stub(bin_dir, *, stdout, exit_code):
+    """Shadow `python3` so `drain_check.py` prints *stdout* and exits *exit_code*.
+
+    Modelled on `_install_spawn_latency`: the real interpreter is resolved
+    here, before bin_dir is ever on PATH, and every start that is not
+    drain_check.py is exec'd into it unchanged, so the fake systemctl's
+    `#!/usr/bin/env python3` shebang and `python3 -m shared.fleet_coordination`
+    still run for real. The stub announces itself on stderr with
+    _DRAIN_CHECK_STUB_MARKER, which is how a test sees that the script left the
+    subprocess's stderr unsuppressed.
+    """
+    real = shutil.which("python3")
+    if real is None:
+        pytest.fail("no python3 on PATH to delegate the drain_check stub to")
+    shim = bin_dir / "python3"
+    shim.write_text(
+        '#!/bin/sh\n'
+        'case "$1" in\n'
+        '    */drain_check.py)\n'
+        f'        echo {shlex.quote(_DRAIN_CHECK_STUB_MARKER)} >&2\n'
+        f'        printf %s {shlex.quote(stdout)}\n'
+        f'        exit {int(exit_code)}\n'
+        '        ;;\n'
+        'esac\n'
+        f'exec {shlex.quote(real)} "$@"\n'
+    )
+    shim.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    ("stub_stdout", "stub_exit_code"),
+    [
+        pytest.param("", 2, id="nonzero-exit-takes-the-or-absent-arm"),
+        pytest.param("not-a-verdict", 0, id="unrecognised-token-takes-the-whitelist-arm"),
+    ],
+)
+def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(
+    tmp_path, stub_stdout, stub_exit_code,
+):
     """The ledger records what the GATE acted on, not what drain_check.py said.
 
-    Here drain_check.py says nothing at all: ORCH_DRAIN_FRESH_WINDOW_SECS is
-    passed straight through to its --fresh-window, so a non-numeric value
-    makes argparse exit 2 with an empty stdout and drain_check_verdict's
-    `|| raw="absent"` fail-toward-convergence fallback supplies the verdict.
-    The heartbeat on disk is fresh and IDLE, so an "absent" in the ledger can
-    only have come from that coercion -- and the run must still complete and
-    restart, since an unreadable verdict is exactly the case the gate is
-    built to fail forward through.
-
-    This is the REACHABLE half of the coercion. The other arm -- exit 0 with
-    an unrecognized token -- cannot be driven from the script's public
-    surface: drain_check.py's main() prints one of four literals and returns
-    0, and this harness deliberately does not shim `python3` (a fake first on
-    bin_dir would also shadow the fake systemctl's own `#!/usr/bin/env
-    python3` shebang, see _rewrites_on_gate_polls). It stays a defensive backstop
-    against a future drain_check.py change.
+    A python3 shim stands in for drain_check.py (`_install_drain_check_stub`),
+    because the script now refuses a malformed numeric drain knob before any
+    poll, so a bad ORCH_DRAIN_FRESH_WINDOW_SECS can no longer make the real one
+    fail. The stub drives both arms of drain_check_verdict's coercion: a
+    non-zero exit, which the `|| raw="absent"` fail-toward-convergence fallback
+    replaces, and an exit 0 with a token outside the seven verdicts, which the
+    whitelist replaces. The heartbeat on disk is fresh and IDLE, so an "absent"
+    in the ledger can only have come from that coercion -- and the run must
+    still complete and restart, since an unreadable verdict is exactly the case
+    the gate is built to fail forward through.
     """
     fleet_dir = tmp_path / "fleet"
     trace_path = tmp_path / "drain-poll-trace.tsv"
-    bad_window = "not-a-number"
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
     )
+    _install_drain_check_stub(bin_dir, stdout=stub_stdout, exit_code=stub_exit_code)
     _write_heartbeat(fleet_dir, UNIT_R, merge_idle=True)
 
     result = _run_script(
@@ -1300,7 +1335,6 @@ def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(tmp_path)
             "RESTART_VERIFY_TIMEOUT": "5",
             # 0, so the grace breaks on its first elapsed-check: one poll.
             "ORCH_DRAIN_UNKNOWN_GRACE_SECS": "0",
-            "ORCH_DRAIN_FRESH_WINDOW_SECS": bad_window,
             "ORCH_DRAIN_POLL_TRACE_FILE": str(trace_path),
         },
     )
@@ -1317,9 +1351,9 @@ def test_a_drain_check_that_cannot_run_is_traced_as_the_coerced_absent(tmp_path)
         f"ledger is recording drain_check.py's raw reading instead. got "
         f"{polls!r} stdout={result.stdout!r} stderr={result.stderr!r}"
     )
-    assert bad_window in result.stderr, (
+    assert _DRAIN_CHECK_STUB_MARKER in result.stderr, (
         f"drain_check_verdict leaves the subprocess's stderr unsuppressed so "
-        f"an unreadable verdict is not silent; expected {bad_window!r} in "
+        f"an unreadable verdict is not silent; expected the stub's marker in "
         f"stderr. got stderr={result.stderr!r}"
     )
     state = _load_state(state_path)
