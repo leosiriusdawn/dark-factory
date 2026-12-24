@@ -374,7 +374,7 @@ class TestRow41OwnCommitsThatDoNotReplay:
         assert await git(rig.repo, 'worktree', 'list', '--porcelain') == worktrees
         rig.past_the_requeue_cooldown()
         assert await rig.claim(pending('N', 'f.py')) is None
-        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.REMEMBERED_REFUSAL
+        assert rig.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
 
     async def test_the_trial_cuts_at_the_recorded_base_so_own_commits_alone_replay(
         self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
