@@ -1,5 +1,6 @@
-"""A vacated in-flight entry is invisible to the lane's census (task 4582),
-driven through public submission over a real tmp git repo (task 6342).
+"""A vacated in-flight entry is invisible to the lane's census (task 4582)
+and is never re-parked by the head-failure cascade (task 4151), driven
+through public submission over a real tmp git repo (task 6342).
 """
 
 from __future__ import annotations
@@ -14,15 +15,21 @@ from typing import Any, Literal, assert_never
 import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import (
-    FakeRemoteRunner,
     FakeVerifier,
+    LaneRun,
+    RecordingEscalations,
+    TreeKeyedRemote,
+    TreeVerdict,
     VerifyScript,
+    commit_tree,
+    fails,
     hangs_until,
     healthy_verify_clock,
     lane_entry,
     lane_scene_config,
     lane_state,
     make_lane,
+    passes,
     raises_after,
     running_lane,
     slot_states,
@@ -51,6 +58,7 @@ _SETTLE_POLLS = 200
 class _Scene:
     git_ops: GitOps
     config: OrchestratorConfig
+    repo: Path
 
 
 @pytest.fixture
@@ -59,7 +67,7 @@ def scene(tmp_path: Path) -> _Scene:
     config = lane_scene_config(
         repo, _GIT, verify_host_policy='prefer_remote', verify_cross_check_remote_green=False,
     )
-    return _Scene(git_ops=GitOps(_GIT, repo), config=config)
+    return _Scene(git_ops=GitOps(_GIT, repo), config=config, repo=repo)
 
 
 async def _request(scene: _Scene, name: str) -> MergeRequest:
@@ -100,9 +108,18 @@ class _VacatedScene:
     """A running lane whose head H still verifies, after R's verify exited."""
 
     lane: MergeLane
+    run: LaneRun
+    queue: asyncio.Queue[Any]
+    verifier: FakeVerifier
+    escalations: RecordingEscalations
+    head_release: asyncio.Event
     head: MergeRequest
     req: MergeRequest
     main_sha: str
+
+
+def _all_green(files: frozenset[str]) -> Any:
+    return passes().result
 
 
 def _r_script(trigger: _VerifyExit, release: asyncio.Event, entered: asyncio.Event) -> VerifyScript:
@@ -117,8 +134,13 @@ def _r_script(trigger: _VerifyExit, release: asyncio.Event, entered: asyncio.Eve
 
 
 @contextlib.asynccontextmanager
-async def _vacated_scene(scene: _Scene, trigger: _VerifyExit) -> AsyncIterator[_VacatedScene]:
+async def _vacated_scene(
+    scene: _Scene, trigger: _VerifyExit, *, head_verdict: TreeVerdict = _all_green,
+) -> AsyncIterator[_VacatedScene]:
     """Run a lane until R's verify has exited through *trigger*.
+
+    H's remote verify is held until the scene's ``head_release`` is set, and
+    then answers with *head_verdict* of the merge commit's tree.
 
     'lane_contended' and 'no_progress' requeue R, and ``halt_admission()``
     (taken before R's verify exits) holds it in its lane buffer; 'abandon'
@@ -135,17 +157,23 @@ async def _vacated_scene(scene: _Scene, trigger: _VerifyExit) -> AsyncIterator[_
     main_sha = await scene.git_ops.get_main_sha()
     clock = healthy_verify_clock()
     head_entered = asyncio.Event()
-    remote = FakeRemoteRunner(_HEAD_HOST, release=asyncio.Event(), entered=head_entered)
+    head_release = asyncio.Event()
+    remote = TreeKeyedRemote(
+        _HEAD_HOST, scene.repo, verdict=head_verdict, hold=lambda files: True,
+        release=head_release, entered=head_entered,
+    )
     r_release = asyncio.Event()
     r_entered = asyncio.Event()
     verifier = FakeVerifier(scripts={req.task_id: _r_script(trigger, r_release, r_entered)})
     queue: asyncio.Queue[Any] = asyncio.Queue()
+    escalations = RecordingEscalations()
     lane = make_lane(
         scene.git_ops, queue,
-        verifier=verifier, clock=clock, speculation_depth=2, remote_runners=[remote],
+        verifier=verifier, clock=clock, escalation_queue=escalations,
+        speculation_depth=2, remote_runners=[remote],
     )
 
-    async with running_lane(lane):
+    async with running_lane(lane) as run:
         await queue.put(head)
         await wait_responsive(head_entered.wait(), label='head verify under way on the remote')
         await queue.put(req)
@@ -170,7 +198,10 @@ async def _vacated_scene(scene: _Scene, trigger: _VerifyExit) -> AsyncIterator[_
                 _until(lambda: req.request_id in lane.unfrozen_suffix()),
                 label=f'R requeued by {trigger} into its lane buffer',
             )
-        yield _VacatedScene(lane=lane, head=head, req=req, main_sha=main_sha)
+        yield _VacatedScene(
+            lane=lane, run=run, queue=queue, verifier=verifier, escalations=escalations,
+            head_release=head_release, head=head, req=req, main_sha=main_sha,
+        )
 
 
 class TestVacatedInflightEntryRendersAtMostOnce:
@@ -260,3 +291,49 @@ class TestVacatedInflightEntryRendersAtMostOnce:
             assert lane.check_frozen_prefix_invariant(vacated.main_sha) == [], (
                 f'{lane.check_frozen_prefix_invariant(vacated.main_sha)!r} {entries!r}'
             )
+
+
+def _red_iff_head(files: frozenset[str]) -> Any:
+    if 'head.txt' in files:
+        return fails(category='test_failure', summary='red head').result
+    return passes().result
+
+
+class TestDroppedEntryStaysDroppedThroughHeadFailure:
+    """R's verify dropped R (sole-waiter abandon), and its vacated entry still
+    sits behind H. When H then fails, the head-failure cascade must dispose
+    of that entry, not re-park or re-merge a request already retired to
+    TERMINAL (task 4151).
+
+    A third request landing is the barrier: its verify can only be
+    dispatched once the cascade iteration has ended, whereas H's outcome
+    resolves before the cascade runs and the lane's stop drains in-flight
+    entries.
+    """
+
+    async def test_a_dropped_request_is_not_reparked_when_the_head_fails(
+        self, scene: _Scene,
+    ) -> None:
+        async with _vacated_scene(scene, 'abandon', head_verdict=_red_iff_head) as vacated:
+            vacated.head_release.set()
+            head_outcome = await vacated.run.outcome(vacated.head)
+            zed = await _request(scene, 'zed')
+            await vacated.queue.put(zed)
+            zed_outcome = await vacated.run.outcome(zed)
+
+            rejected = [
+                e for e in vacated.escalations.filed
+                if e.category == 'merge_lifecycle_transition_rejected'
+            ]
+            assert rejected == [], (
+                f'the cascade re-entered the dropped request from TERMINAL: '
+                f'{[e.summary for e in rejected]!r}'
+            )
+            assert vacated.verifier.verified.count(vacated.req.task_id) == 1, (
+                f'the dropped request must never be re-verified: {vacated.verifier.verified!r}'
+            )
+            on_main = await commit_tree(scene.repo, 'main')
+            assert 'req.txt' not in on_main, f'{sorted(on_main)!r}'
+            assert 'head.txt' not in on_main, f'{sorted(on_main)!r}'
+            assert head_outcome.status != 'done', f'{head_outcome!r}'
+            assert zed_outcome.status == 'done', f'{zed_outcome!r}'
