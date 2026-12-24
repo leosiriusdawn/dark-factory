@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _merge_lane_fakes import drive_merge
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _scope_reconcile_persist import persist_files_backend_only
 from _workflow_helpers import (
     FakeMetadataBackend,
     assert_escalated_naming_the_lost_counter,
@@ -37,7 +38,6 @@ from _workflow_helpers import (
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane import POST_MERGE_PYRIGHT_BROKEN_REASON_PREFIX
 from orchestrator.merge_lane.worker import DROPPED_PLAN_TARGETS_REASON_PREFIX, MergeOutcome
-from orchestrator.module_charter import derive_modules
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -728,11 +728,8 @@ async def test_counter_write_leaves_backend_only_keys_intact():
     })
     backend = FakeMetadataBackend()
     wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
-    await backend.handle_blast_radius_expansion(
-        f.wf.task_id,
-        derive_modules(['other/b.py'], backend.lock_depth),
-        derive_modules(['pkg/a.py'], backend.lock_depth),
-        persist_files=['pkg/a.py'],
+    await persist_files_backend_only(
+        backend, f.wf.task_id, dispatch_files=['other/b.py'], persisted_files=['pkg/a.py'],
     )
     backend.blob['memory_hints'] = ['hint-A']
     before = copy.deepcopy(backend.blob)

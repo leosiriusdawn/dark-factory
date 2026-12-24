@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -29,11 +30,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _scope_reconcile_persist import persist_files_backend_only
 from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
 from shared.task_metadata import parse_metadata
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.module_charter import derive_modules
 from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.verify import VerifyResult
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -140,13 +141,29 @@ async def _wire_backend_with_files_persisted_backend_only(
     ``files`` in memory."""
     backend = FakeMetadataBackend()
     wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
-    await backend.handle_blast_radius_expansion(
-        f.wf.task_id,
-        derive_modules(dispatch_files, backend.lock_depth),
-        derive_modules(persisted_files, backend.lock_depth),
-        persist_files=persisted_files,
+    await persist_files_backend_only(
+        backend, f.wf.task_id,
+        dispatch_files=dispatch_files, persisted_files=persisted_files,
     )
     return backend
+
+
+def _first_read_fails_then(
+    read: Callable[[str], Awaitable[dict | None]],
+) -> Callable[[str], Awaitable[dict | None]]:
+    """A ``get_task`` side effect whose first call reports the task unreadable
+    (``None``, as ``Scheduler.get_task`` does on any failure) and whose later
+    calls delegate to *read*."""
+    calls = 0
+
+    async def _get_task(task_id: str) -> dict | None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return None
+        return await read(task_id)
+
+    return _get_task
 
 
 def _fake_run(*, head: str = 'HEAD-SHA', rc: int = 0):
@@ -242,35 +259,27 @@ class TestStampHelper:
         assert backend.blob['merge_phase_liveness']['entered_at']
 
     @pytest.mark.asyncio
-    async def test_unreadable_stamp_read_does_not_revert_files_into_the_scope_check(
-        self, monkeypatch,
-    ):
+    async def test_unreadable_stamp_read_does_not_revert_files_into_the_scope_check(self):
         # The merge-entry pair as _run_merge_phase runs it: the stamp's read
         # fails, so the scope check does its own read. That read must see the
         # backend-persisted files, not a revert the stamp just wrote.
+        # TestEntryReadCoalescing drives the same pair through the real
+        # _run_merge_phase.
         f = _make(metadata={'files': ['other/b.py'], 'retry_ledger': {'x': 1}})
         backend = await _wire_backend_with_files_persisted_backend_only(
             f, dispatch_files=['other/b.py'], persisted_files=['pkg/a.py'],
         )
         f.wf.plan = {'files': ['pkg/a.py']}
-        reads = 0
-
-        async def _get_task(task_id: str) -> dict | None:
-            nonlocal reads
-            reads += 1
-            if reads == 1:
-                return None
-            return await backend.get_task(task_id)
-
-        f.scheduler.get_task = AsyncMock(side_effect=_get_task)
-        spy = MagicMock()
-        monkeypatch.setattr(f.wf, '_escalate_scope_invariant_violation', spy)
+        f.scheduler.get_task = AsyncMock(
+            side_effect=_first_read_fails_then(backend.get_task),
+        )
+        f.queue.make_id = MagicMock(return_value='esc-77-1')
 
         returned = await f.wf._stamp_merge_phase_entered()
         await f.wf._check_scope_invariant(backend_metadata=returned)
 
-        assert reads == 2
-        spy.assert_not_called()
+        assert f.scheduler.get_task.await_count == 2
+        f.queue.submit.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_stamp_returns_the_raw_backend_read(self):
@@ -564,6 +573,32 @@ _PASSING_VERIFY_RESULT = VerifyResult(
 )
 
 
+def _stub_past_merge_entry(wf: TaskWorkflow, monkeypatch) -> None:
+    """Stub what ``_run_merge_phase`` calls besides the merge-entry stamp and
+    scope check, so one attempt reaches a stubbed DONE submission."""
+    wf.event_store = None
+    wf.config.max_merge_retries = 1
+    wf.config.max_pre_merge_retries = 1
+
+    async def fake_run(cmd, **kwargs):
+        return 0, 'branch_head_sha\n', ''
+
+    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr(
+        'orchestrator.workflow.run_scoped_verification',
+        AsyncMock(return_value=_PASSING_VERIFY_RESULT),
+    )
+    wf._enter_phase = MagicMock()  # type: ignore[method-assign]
+    wf._maybe_defer_as_train_member = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
+    wf._recover_before_merge = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    wf.git_ops.get_main_sha = AsyncMock(return_value='main_sha')
+    wf.git_ops.rebase_onto_main = AsyncMock(return_value=True)
+    wf._submit_to_merge_queue = AsyncMock(  # type: ignore[method-assign]
+        return_value=WorkflowOutcome.DONE,
+    )
+
+
 class TestEntryOrdering:
     @pytest.mark.asyncio
     async def test_stamp_written_before_scope_invariant_at_merge_entry(
@@ -590,18 +625,7 @@ class TestEntryOrdering:
         f = _make()
         wf = f.wf
         wf.plan = {'files': ['a.py']}
-        wf.event_store = None
-        wf.config.max_merge_retries = 1
-        wf.config.max_pre_merge_retries = 1
-
-        async def fake_run(cmd, **kwargs):
-            return 0, 'branch_head_sha\n', ''
-
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=_PASSING_VERIFY_RESULT),
-        )
+        _stub_past_merge_entry(wf, monkeypatch)
 
         # One parent mock records the global order of the three entry calls.
         parent = MagicMock()
@@ -614,17 +638,6 @@ class TestEntryOrdering:
         wf._enter_phase = enter                # type: ignore[method-assign]
         wf._stamp_merge_phase_entered = stamp  # type: ignore[method-assign]
         wf._check_scope_invariant = scope      # type: ignore[method-assign]
-
-        # Stub the rest of the merge internals so the phase reaches Phase 2 and
-        # the stubbed _submit_to_merge_queue returns DONE (loop breaks → None).
-        wf._maybe_defer_as_train_member = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
-        wf._recover_before_merge = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        wf.git_ops.get_main_sha = AsyncMock(return_value='main_sha')
-        wf.git_ops.rebase_onto_main = AsyncMock(return_value=True)
-        wf._submit_to_merge_queue = AsyncMock(  # type: ignore[method-assign]
-            return_value=WorkflowOutcome.DONE,
-        )
 
         result = await wf._run_merge_phase('task/77')
 
@@ -717,18 +730,7 @@ class TestEntryReadCoalescing:
         f = _make(backend_metadata={'files': ['other/b.py']})
         wf = f.wf
         wf.plan = {'files': ['pkg/a.py']}
-        wf.event_store = None
-        wf.config.max_merge_retries = 1
-        wf.config.max_pre_merge_retries = 1
-
-        async def fake_run(cmd, **kwargs):
-            return 0, 'branch_head_sha\n', ''
-
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
-        monkeypatch.setattr(
-            'orchestrator.workflow.run_scoped_verification',
-            AsyncMock(return_value=_PASSING_VERIFY_RESULT),
-        )
+        _stub_past_merge_entry(wf, monkeypatch)
 
         reads_at_scope_check: list[int] = []
         real_scope = wf._check_scope_invariant
@@ -741,16 +743,6 @@ class TestEntryReadCoalescing:
         escalate = MagicMock()
         wf._escalate_scope_invariant_violation = escalate  # type: ignore[method-assign]
 
-        wf._enter_phase = MagicMock()  # type: ignore[method-assign]
-        wf._maybe_defer_as_train_member = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        wf._check_escalations = MagicMock(return_value=[])  # type: ignore[method-assign]
-        wf._recover_before_merge = AsyncMock(return_value=None)  # type: ignore[method-assign]
-        wf.git_ops.get_main_sha = AsyncMock(return_value='main_sha')
-        wf.git_ops.rebase_onto_main = AsyncMock(return_value=True)
-        wf._submit_to_merge_queue = AsyncMock(  # type: ignore[method-assign]
-            return_value=WorkflowOutcome.DONE,
-        )
-
         assert await wf._run_merge_phase('task/77') is None
 
         assert reads_at_scope_check == [1], (
@@ -762,6 +754,33 @@ class TestEntryReadCoalescing:
         escalate.assert_called_once_with(
             ['pkg/a.py'], ['other/b.py'], ['pkg/a.py'],
         )
+
+    @pytest.mark.asyncio
+    async def test_unreadable_entry_read_files_no_scope_escalation_over_backend_files(
+        self, monkeypatch,
+    ):
+        """The same real merge entry with the stamp's read failing.
+
+        The scope reconcile persisted ``pkg/a.py`` on the backend only, and
+        memory still holds the dispatch-time ``other/b.py``. The scope check
+        then does its own read, which must find the backend's files rather
+        than a stamp write that reverted them, so no divergence is filed.
+        """
+        f = _make(metadata={'files': ['other/b.py'], 'retry_ledger': {'x': 1}})
+        backend = await _wire_backend_with_files_persisted_backend_only(
+            f, dispatch_files=['other/b.py'], persisted_files=['pkg/a.py'],
+        )
+        f.scheduler.get_task = AsyncMock(
+            side_effect=_first_read_fails_then(backend.get_task),
+        )
+        f.queue.make_id = MagicMock(return_value='esc-77-1')
+        f.wf.plan = {'files': ['pkg/a.py']}
+        _stub_past_merge_entry(f.wf, monkeypatch)
+
+        assert await f.wf._run_merge_phase('task/77') is None
+
+        f.queue.submit.assert_not_called()
+        assert backend.blob['files'] == ['pkg/a.py']
 
 
 # ---------------------------------------------------------------------------
