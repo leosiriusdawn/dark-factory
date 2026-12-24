@@ -5003,6 +5003,8 @@ RESTART_ALL_SCRIPT = REPO_ROOT / "scripts" / "restart-all-orchestrators.sh"
 # scripts/tests/test_restart_all_orchestrators.py's FAKE_SYSTEMCTL_SRC.
 _BOUNDARY_FAKE_SYSTEMCTL_SRC = '''#!/usr/bin/env python3
 """Fake multi-unit `systemctl` for ε's --drain boundary scenarios."""
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
@@ -5011,11 +5013,28 @@ import tempfile
 import time
 
 STATE_PATH = os.environ["FAKE_SYSTEMCTL_STATE"]
+BARRIER_POLL_SECS = 0.05
 
 
 def _load():
     with open(STATE_PATH) as f:
         return json.load(f)
+
+
+@contextlib.contextmanager
+def _state_lock():
+    with open(f"{STATE_PATH}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def _locked_state():
+    """The state, loaded under the lock and saved before it is dropped."""
+    with _state_lock():
+        state = _load()
+        yield state
+        _save(state)
 
 
 def _save(state):
@@ -5111,29 +5130,55 @@ def _observe_drain_requests():
     return seen
 
 
-def main(argv):
-    args = [a for a in argv[1:] if a != "--user"]
-    if not args:
-        return 1
-    verb, rest = args[0], args[1:]
-
-    state = _load()
+def _record_call(state, argv, args):
     state.setdefault("calls", []).append(argv[1:])
     state.setdefault("lease_observations", []).append(_observe_lease(args))
     state.setdefault("drain_request_observations", []).append(
         {"args": args, "requests": _observe_drain_requests()}
     )
 
-    if verb == "list-units":
-        for unit in state.get("running_units", []):
-            print(f"{unit} loaded active running Orchestrator")
-        _save(state)
-        return 0
 
-    if verb == "restart":
-        unit = rest[0] if rest else ""
-        units = state.setdefault("units", {})
-        ustate = units.setdefault(unit, {})
+def _restart_event(state, event, unit, delta):
+    state["restarts_in_flight"] = state.get("restarts_in_flight", 0) + delta
+    state.setdefault("restart_events", []).append(
+        {"event": event, "unit": unit, "in_flight": state["restarts_in_flight"]}
+    )
+
+
+def _await_restart_barrier(barrier, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        with _state_lock():
+            if _load().get("restarts_in_flight", 0) >= barrier:
+                return
+        time.sleep(BARRIER_POLL_SECS)
+
+
+def _await_line(path, line, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        with contextlib.suppress(OSError), open(path) as f:
+            if line in f.read().splitlines():
+                return
+        time.sleep(BARRIER_POLL_SECS)
+
+
+def _restart(argv, args, unit):
+    with _locked_state() as state:
+        _record_call(state, argv, args)
+        ustate = state.setdefault("units", {}).setdefault(unit, {})
+        barrier = ustate.get("restart_barrier")
+        barrier_timeout_secs = ustate.get("restart_barrier_timeout_secs", 20)
+        hold_until_line = ustate.get("restart_hold_until_line")
+        hold_secs = ustate.get("restart_hold_secs", 0)
+        _restart_event(state, "begin", unit, +1)
+    if barrier:
+        _await_restart_barrier(barrier, barrier_timeout_secs)
+    if hold_until_line:
+        _await_line(*hold_until_line, barrier_timeout_secs)
+    time.sleep(hold_secs)
+    with _locked_state() as state:
+        ustate = state.setdefault("units", {}).setdefault(unit, {})
         scenario = ustate.get("scenario", "stale")
         if scenario == "fresh":
             ustate["MainPID"] = ustate.get("MainPID", 1000) + 1
@@ -5145,7 +5190,28 @@ def main(argv):
         elif scenario == "delayed-fresh":
             ustate["restarted"] = True
             ustate["post_restart_shows"] = 0
-        _save(state)
+        _restart_event(state, "end", unit, -1)
+    return 0
+
+
+def main(argv):
+    args = [a for a in argv[1:] if a != "--user"]
+    if not args:
+        return 1
+    verb, rest = args[0], args[1:]
+
+    if verb == "restart":
+        return _restart(argv, args, rest[0] if rest else "")
+
+    with _locked_state() as state:
+        _record_call(state, argv, args)
+        return _answer(state, verb, rest)
+
+
+def _answer(state, verb, rest):
+    if verb == "list-units":
+        for unit in state.get("running_units", []):
+            print(f"{unit} loaded active running Orchestrator")
         return 0
 
     if verb == "show":
@@ -5189,7 +5255,6 @@ def main(argv):
         keys = fields.split(",") if fields else list(current.keys())
         for k in keys:
             print(current.get(k, "") if value_only else f"{k}={current.get(k, '')}")
-        _save(state)
         return 0
 
     return 1
@@ -5782,9 +5847,9 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
     """Scenario 4 (I3) -- drain-defer: a unit R with a fresh
     merge_idle:false heartbeat is withheld from restart while its force-fire
     grace is in effect, mirroring scripts/tests/test_restart_all_orchestrators.py::
-    test_defer_withholds_restart_while_busy. R is ordered AFTER a plain idle
-    unit, so the idle unit's restart being recorded while R defers shows
-    other units proceed.
+    test_defer_withholds_restart_while_busy. Beside it a plain idle unit is
+    gated concurrently (task 7314), so the idle unit's restart being recorded
+    while R defers shows other units proceed.
 
     The run is stopped on the gate's own poll ledger, not by a wall-clock
     kill. Once R has polled busy twice -- the opening read that produced the
@@ -5813,7 +5878,8 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
 
     def r_polled_busy_enough() -> bool:
         polls_so_far = read_drain_poll_trace(trace_path, complete_only=True)
-        return polls_so_far.count(("busy", unit_r)) >= busy_polls_needed
+        idle_restarted = ["--user", "restart", unit_idle] in _boundary_load_state(state_path)["calls"]
+        return idle_restarted and polls_so_far.count(("busy", unit_r)) >= busy_polls_needed
 
     try:
         outcome = _boundary_run_drain_script_until(
@@ -5843,16 +5909,16 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
         f"{busy_polls_needed} times, i.e. it stopped deferring (force-fired or "
         f"restarted {unit_r}) instead of still polling; {context}"
     )
-    assert polls[:1] == [("idle", unit_idle)], (
-        f"the gate's first poll must read {unit_idle} idle: it is ordered "
-        f"first and passes the gate transparently, before {unit_r}'s; {context}"
+    assert polls.count(("idle", unit_idle)) == 1, (
+        f"{unit_idle}'s gate must poll once and pass transparently; {context}"
     )
-    assert len(polls[1:]) >= busy_polls_needed, (
-        f"expected at least {busy_polls_needed} polls of {unit_r} after "
-        f"{unit_idle}'s; a short ledger means the run was stopped early; {context}"
+    r_polls = [poll for poll in polls if poll != ("idle", unit_idle)]
+    assert len(r_polls) >= busy_polls_needed, (
+        f"expected at least {busy_polls_needed} polls of {unit_r}; a short "
+        f"ledger means the run was stopped early; {context}"
     )
-    assert all(poll == ("busy", unit_r) for poll in polls[1:]), (
-        f"every poll after {unit_idle}'s must read {unit_r} busy; a different "
+    assert all(poll == ("busy", unit_r) for poll in r_polls), (
+        f"every poll but {unit_idle}'s must read {unit_r} busy; a different "
         f"record means drain_check_verdict wrote the wrong thing; {context}"
     )
     assert f"deferring restart of {unit_r}: mid-merge" in stdout, context
@@ -5862,7 +5928,7 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
         f"{unit_r}'s restart must NOT have been recorded; got calls={state['calls']!r}"
     )
     assert ["--user", "restart", unit_idle] in state["calls"], (
-        f"the idle unit ordered before {unit_r} must already be restarted "
+        f"the idle unit gated beside {unit_r} must already be restarted "
         f"while {unit_r} defers; got calls={state['calls']!r}"
     )
 

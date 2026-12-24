@@ -506,8 +506,10 @@ column reference, and the soak signal to watch:
 Each tier's restart sweep holds a kernel lock for its whole run, so a second
 sweep of the same tier exits 75 (a deliberate deploy passes `--lease-wait
 SECS`) and a broken lease CLI exits 70; `--report` prints one `FLEET-LEASE:`
-line per tier, so read those rather than assuming. `--drain` mechanics:
-`OPERATIONS.md` §"Reading a drain".
+line per tier, so read those rather than assuming. A `--drain` sweep gates
+every unit concurrently and restarts at most `ORCH_RESTART_CONCURRENCY`
+(default 2) at a time, dark-factory last; mechanics in `OPERATIONS.md`
+§"Reading a drain".
 
 ## Working in the main checkout
 

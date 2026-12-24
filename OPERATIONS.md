@@ -5692,11 +5692,13 @@ restart:
   the correction below for why that cap does not currently hold,
   delegating the actual restart to
   `scripts/restart-all-orchestrators.sh --drain` — a two-stage drain (task
-  5371, see [Reading a drain](#reading-a-drain)) that, unit by unit as the
-  sweep reaches it, halts that unit's merge admission and holds its restart
-  while one of its merge verifies is in flight on any host, until it ends or
-  passes its own deadline (a per-unit cap and a sweep-wide ceiling bound the
-  wait). Units still on pre-5371 code, and units that refuse the request, keep
+  5371, see [Reading a drain](#reading-a-drain)) that, for every unit but
+  dark-factory at once from sweep start (task 7314), halts that unit's merge
+  admission and holds its restart while one of its merge verifies is in
+  flight on any host, until it ends or passes its own deadline (a per-unit
+  cap and a sweep-wide ceiling bound the wait); restarts run at most
+  `ORCH_RESTART_CONCURRENCY` (default 2) at a time, and dark-factory is gated
+  and restarted last. Units still on pre-5371 code, and units that refuse the request, keep
   the legacy merge-idle gate: defer while busy, then force-restart after
   `ORCH_RESTART_FORCE_FIRE_AFTER_SECS` (10 minutes, the settled default of
   that legacy gate; it was 75 minutes until 2026-08-26, and the script's
@@ -5877,10 +5879,18 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
 
 ### Reading a drain
 
-`--drain` (task 5371) runs in two stages, both per unit, when the sweep
-reaches that unit (task 7297; until then every unit was halted up front, and
-on 2026-10-20 dark-factory, restarted last, sat with its lane halted for
-2 h 13 m while the sweep awaited reify). **Stage A**: the script writes
+`--drain` (task 5371) runs in two stages per unit. Since task 7314 both
+stages run concurrently, from sweep start, for every unit but dark-factory
+(`SELF_UNIT`), each in its own background gate job; a unit is restarted as
+soon as its own gate clears and a restart slot is free. At most
+`ORCH_RESTART_CONCURRENCY` restarts (default 2; every sweep, plain or
+`--drain`) run at once, because each restart runs crash recovery, warm-lane
+prewarm and a first scheduler tick; a value that is not a whole number from 1
+to 999 refuses the sweep with exit 2. dark-factory is gated and restarted
+only after every other unit has completed, so its lane keeps admitting merges
+while another unit is awaited (task 7297: on 2026-10-20 dark-factory sat with
+its lane halted for 2 h 13 m while the sweep awaited reify). **Stage A**: the
+script writes
 `data/fleet/<unit>.drain.json`. The unit's 15 s merge-heartbeat service
 honours the request only for its own systemd `INVOCATION_ID`, a live sweep
 pid, and an age within the orchestrator-fleet lease max-age
@@ -5888,8 +5898,8 @@ pid, and an age within the orchestrator-fleet lease max-age
 `python3 -m shared.fleet_coordination lease max-age --tier orchestrator-fleet`,
 overridden by `ORCH_FLEET_LEASE_MAX_AGE_SECS`); it then
 halts merge *admission* (no new merges or verify dispatches) without aborting
-in-flight verifies. Every unit later in the order keeps admitting merges
-meanwhile. **Stage B**: the script classifies the heartbeat
+in-flight verifies. dark-factory keeps admitting merges until every other
+unit is done. **Stage B**: the script classifies the heartbeat
 (`scripts/drain_check.py::classify`) as one of
 
 - `idle` — acknowledged, halted, nothing in flight: restart.
@@ -5897,13 +5907,13 @@ meanwhile. **Stage B**: the script classifies the heartbeat
   grace, until it finishes, goes `overdue`, or the per-unit cap
   `ORCH_DRAIN_VERIFY_MAX_WAIT_SECS` (counted from this unit's own request)
   expires, or the sweep-wide ceiling `ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`
-  (counted from sweep start) is spent, whichever comes first. The ceiling
-  trips once per sweep, with the line
-  `sweep-wide drain verify-wait ceiling of …s spent after …s, at <unit>; this
-  and later units are force-restarted at their first acknowledged poll`. From
-  then on every unit still gets its drain request, so its lane halts while the
-  sweep is on it, and is restarted as soon as it acknowledges: at once if
-  `verifying`, instead of awaited.
+  (counted from sweep start) is spent, whichever comes first. Each unit whose
+  gate finds the ceiling spent prints its own line,
+  `sweep-wide drain verify-wait ceiling of …s spent after …s, at <unit>;
+  <unit> is restarted at its first acknowledged poll`. A unit whose gate opens
+  after that (dark-factory, typically) still gets its drain request, so its
+  lane halts until its restart, and is restarted as soon as it acknowledges:
+  at once if `verifying`, instead of awaited.
 - `overdue` — every in-flight verify is past its own command timeout: restart
   at once.
 - `busy` / `refused` — not acknowledged yet, or the unit declined the request:
@@ -5917,8 +5927,9 @@ meanwhile. **Stage B**: the script classifies the heartbeat
 When `ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS` is unset, the sweep derives the
 ceiling at sweep start from the number of units it is restarting and the
 orchestrator-fleet lease max-age, and prints `sweep-wide drain verify-wait
-ceiling: <C>s, derived for <N> unit(s) under the <L>s orchestrator-fleet
-lease`. Adding an orchestrator unit therefore lowers the ceiling. A set value
+ceiling: <C>s, derived for <N> unit(s) restarted at most <K> at a time under
+the <L>s orchestrator-fleet lease`. Adding an orchestrator unit can therefore
+lower the ceiling, and a higher `ORCH_RESTART_CONCURRENCY` raises it. A set value
 above the derived one still governs, but prints a `WARNING:` line naming the
 knob, its value and the derived value, because that sweep can outlast its
 lease. The arithmetic lives at the knob's assignment in
@@ -5937,7 +5948,11 @@ verifies. No unit's restart waits on another unit's verify on a shared host
 (the laptop), before task 7297 or since. In a unit's journal, `Merge
 admission halted: fleet restart drain requested_ts=…` comes shortly before its
 own `Stopping` line, and its `fleet_drain` event's `waited_secs` covers only
-its own wait.
+its own wait, which no longer grows with the unit's position in the sweep.
+While gates run, `--report`'s `FLEET-LEASE:` line lists every unit in flight
+(from its gate entry to the end of its restart), not one unit. If the sweep
+itself is SIGKILLed, each gate job notices at its next poll, removes its own
+request and stops; it never restarts anything.
 
 **Where to read it:**
 

@@ -22,17 +22,22 @@ set -euo pipefail
 # restart-orchestrator.sh, extended here to every unit in the list.
 #
 # Defensive ordering: the invoking orchestrator's own unit (default
-# orchestrator-dark-factory.service, override via SELF_UNIT) is restarted
-# LAST, so if this script is ever mistakenly run blocking from inside that
-# unit, every other orchestrator still gets restarted before the caller dies.
+# orchestrator-dark-factory.service, override via SELF_UNIT) is gated and
+# restarted LAST, in a batch of its own that starts only once every other
+# unit has completed, so if this script is ever mistakenly run blocking from
+# inside that unit, every other orchestrator still gets restarted before the
+# caller dies. Every restart, SELF's included, runs as a background restart
+# job, at most ORCH_RESTART_CONCURRENCY at a time, on every sweep; SELF's is
+# the one restart job of its own batch.
 #
 # Usage:
 #   restart-all-orchestrators.sh [--drain] [--only UNIT] [--lease-wait SECS]
 #
 # Exit codes: 0 = every selected unit verified fresh, or nothing to restart;
 # 1 = an unknown argument, a failed verify or an unreadable monotonic clock;
-# 2 = --only or --lease-wait usage error, or a --drain knob that is not a
-# whole number of seconds; 70 = the fleet_coordination CLI
+# 2 = --only or --lease-wait usage error, an ORCH_RESTART_CONCURRENCY that is
+# not a whole number from 1 to 999, or a --drain knob that is not a whole
+# number of seconds; 70 = the fleet_coordination CLI
 # failed while resolving the fleet paths (nothing was written or locked);
 # 75 = another orchestrator-fleet sweep holds the sweep lock, or a live
 # pre-S24-gamma lease names a running sweep.
@@ -75,20 +80,24 @@ set -euo pipefail
 #     grace elapses, the restart proceeds anyway. Fails toward CONVERGENCE
 #     (the opposite direction from busy — a not-reporting unit must not block
 #     the fleet restart forever).
-# Without --drain, the script behaves exactly as before: an immediate,
-# uncapped restart-all with zero heartbeat reads.
+# Without --drain there is no gate and zero heartbeat reads: every unit is
+# ready at once and restarted at most ORCH_RESTART_CONCURRENCY at a time,
+# SELF last.
 #
-# TWO-STAGE DRAIN (task 5371), PER UNIT (task 7297): "busy" above only says
-# the merge QUEUE is non-empty, which on a permanently-loaded unit is always, so
-# the gate used to wait out the whole busy grace and then kill whatever merge
-# verify was running. Under --drain the sweep therefore also asks each unit to
-# stop STARTING merge verifies, and waits for the ones already running to
-# finish. Both stages run for one unit at a time, when the restart loop reaches
-# it (drain_gate):
+# TWO-STAGE DRAIN (task 5371), PER UNIT (task 7297), CONCURRENT (task 7314):
+# "busy" above only says the merge QUEUE is non-empty, which on a
+# permanently-loaded unit is always, so the gate used to wait out the whole
+# busy grace and then kill whatever merge verify was running. Under --drain
+# the sweep therefore also asks each unit to stop STARTING merge verifies, and
+# waits for the ones already running to finish. Both stages (drain_gate) run
+# for every non-SELF unit concurrently from sweep start, each in a background
+# gate job of the main shell's job table (sweep_batch); a unit is restarted as
+# soon as its own gate clears and a restart slot is free. Its lane is halted
+# from its own request to its own restart, and SELF keeps admitting merges
+# until every other unit is done:
 #   - Stage A: write the unit's drain request <fleet_dir>/<unit>.drain.json.
 #     The orchestrator's 15 s merge-heartbeat service reads its own request,
-#     halts merge admission and acknowledges it in its heartbeat. Every later
-#     unit keeps admitting merges meanwhile.
+#     halts merge admission and acknowledges it in its heartbeat.
 #   - Stage B: poll the heartbeat with the unit's requested_ts. verifying (a
 #     merge verify is still inside its own deadline) is awaited WITHOUT the busy
 #     grace, up to ORCH_DRAIN_VERIFY_MAX_WAIT_SECS counted from this unit's own
@@ -102,27 +111,42 @@ set -euo pipefail
 #     request reads busy, so each unit's first poll usually defers once.
 # SWEEP-WIDE CEILING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS, counted from
 # sweep start, bounds verify-awaiting across the whole sweep so that it ends
-# inside the fleet lease max-age; its derivation is at its assignment below. Once it is
-# spent, the unit being awaited is restarted at once, and every later unit
+# inside the fleet lease max-age; its derivation is at its assignment below.
+# Each gate that finds it spent prints its own line naming its unit: a unit
+# being awaited is restarted at once, and a unit whose gate opens later (SELF)
 # still gets its drain request but is restarted at its first acknowledged
 # poll: idle as usual, verifying at once instead of awaited (busy keeps its
 # own bound). Unset, the ceiling is derived at sweep start from the number of
-# units the sweep restarts and the lease max-age, so a fleet that grows a unit
-# gets a lower ceiling. A killed verify is the accepted price; an overrun
-# lease only reads OVERRUN and never lets a second sweep start.
+# units the sweep restarts, ORCH_RESTART_CONCURRENCY and the lease max-age, so
+# a fleet that grows a unit gets a lower ceiling and a higher cap a higher
+# one. A killed verify is the accepted price; an overrun lease only reads
+# OVERRUN and never lets a second sweep start.
 # What the halt protects is per unit by construction: no new merge starts on a
 # unit between its request and its restart. drain_check.py classifies one
 # unit's OWN verifies, wherever they run, and a restart kills only that unit's
-# verifies; no unit's restart ever waited on another unit's verify, on a shared
-# host or otherwise, so halting every unit up front (5371's first shape) bought
-# a late unit nothing but a halted lane for the whole sweep -- 2 h 13 m for
-# dark-factory on 2026-10-20.
-# A unit's request is removed right after its restart, success or failure, and
-# the EXIT trap removes any still carrying this sweep's pid -- never another
+# verifies; no unit's restart ever waits on another unit's verify. Concurrent
+# gates therefore differ from 5371's first shape, which halted every unit up
+# front and restarted them in order: each unit is restarted when its own gate
+# clears, so its halt never spans another unit's wait (that first shape halted
+# dark-factory for 2 h 13 m on 2026-10-20).
+# A unit's request is removed right after its restart, success or failure.
+# The EXIT trap first ends every gate and restart job still running, then
+# removes any request still carrying this sweep's pid -- never another
 # sweep's. An orchestrator also drops a request whose sweep pid is dead, so a
-# SIGKILLed sweep cannot leave a merge lane halted.
+# SIGKILLed sweep cannot leave a merge lane halted. A SIGKILLed sweep's jobs
+# keep the sweep lock (an inherited fd 9): each gate job until it notices the
+# sweep is gone and abandons, removing its own request, at most one poll
+# interval later; each restart job in flight until its verify ends, at most
+# VERIFY_TIMEOUT + VERIFY_GRACE after the stop.
 #
 # Env knobs (all optional, ${VAR:-default} style):
+#   ORCH_RESTART_CONCURRENCY              the most restart jobs in flight at
+#                                         once, on every sweep, a whole number
+#                                         from 1 to 999 (default: 2:
+#                                         each restart runs crash recovery,
+#                                         warm-lane prewarm and a first
+#                                         scheduler tick, so cold starts are
+#                                         not stacked)
 #   ORCH_FLEET_DIR, ORCH_FLEET_DEPLOY_CLOCK, ORCH_FLEET_LEASE
 #                                         the fleet heartbeat dir, the deploy
 #                                         clock and the lease (whose sibling
@@ -156,7 +180,8 @@ set -euo pipefail
 #   ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS sweep-wide ceiling on verify-awaiting,
 #                                         counted from sweep start (default:
 #                                         derived at sweep start from the unit
-#                                         count and the lease max-age, see its
+#                                         count, ORCH_RESTART_CONCURRENCY and
+#                                         the lease max-age, see its
 #                                         assignment below)
 #   ORCH_RESTART_MONOTONIC_CLOCK          file whose first field is seconds on a
 #                                         monotonic clock; every deadline in
@@ -174,11 +199,12 @@ VERIFY_TIMEOUT="${RESTART_VERIFY_TIMEOUT:-30}"
 # is still not fresh at the VERIFY_TIMEOUT deadline this many additional
 # seconds to re-probe into before genuinely declaring it failed.
 #
-# Serial-latency tradeoff (amend, task 2961): restart_and_verify() runs once
-# per unit in series, so a genuinely-dead unit now costs VERIFY_TIMEOUT +
-# VERIFY_GRACE (default 30s + 120s) to surface as a failure, and a whole-fleet
-# outage (e.g. a host reboot with every unit down) adds ~VERIFY_GRACE per dead
-# unit before the caller can escalate. Confirmed acceptable against the
+# Latency tradeoff (amend, task 2961): restart_and_verify() runs once per
+# unit, in waves of at most RESTART_CONCURRENCY (task 7314), so a
+# genuinely-dead unit now costs VERIFY_TIMEOUT + VERIFY_GRACE (default 30s +
+# 120s) to surface as a failure, and a whole-fleet outage (e.g. a host reboot
+# with every unit down) adds ~VERIFY_GRACE per wave of dead units before the
+# caller can escalate. Confirmed acceptable against the
 # fleet-deploy cadence, so the 120s default is deliberately kept:
 #   1. The escalating callers (deploy task before_done.script, merge-landed
 #      coordinator, watchdog backstop) fire this script DETACHED via
@@ -194,13 +220,15 @@ VERIFY_TIMEOUT="${RESTART_VERIFY_TIMEOUT:-30}"
 #      DELAYS a genuine FAILED verdict either way.
 #   3. The fleet redeploy re-fires at most once per
 #      orchestrator_restart_min_interval_secs (default 28800s = 8h), so even a
-#      ~7-unit outage's ~14m of added serial latency is <4% of one interval and
+#      ~7-unit outage's added latency, ~VERIFY_GRACE per wave (~8m in 4 waves
+#      at the default cap of 2, ~14m at a cap of 1), is <4% of one interval and
 #      only postpones an escalation that is not time-critical (a dead fleet
 #      stays dead until repaired regardless).
 # A cumulative per-run grace cap was considered and deliberately NOT added: it
 # could starve a legitimately slow-draining unit restarted late in the run of
 # its full grace, reintroducing the exact false-FAILED escalation this fixes.
 VERIFY_GRACE="${RESTART_VERIFY_GRACE_SECS:-120}"
+RESTART_CONCURRENCY="${ORCH_RESTART_CONCURRENCY:-2}"
 SELF_UNIT="${SELF_UNIT:-orchestrator-dark-factory.service}"
 MONOTONIC_CLOCK_FILE="${ORCH_RESTART_MONOTONIC_CLOCK:-/proc/uptime}"
 
@@ -219,8 +247,8 @@ LEASE_WAIT_SECS=5
 # fire) is history: the backstop head start (task 4754) and the in-flight fleet
 # lease (task 4755) are live. The value is load-bearing for the sweep-wide
 # ceiling's derivation below: DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS counts this
-# 600s, so raising it means raising that term with it, or a sweep can outlast
-# the fleet lease max-age.
+# 600s inside its 840s gate share, so raising it means raising that term with
+# it, or a sweep can outlast the fleet lease max-age.
 # TRADE-OFF: a genuinely mid-merge legacy-gate unit gets 10m before it is
 # force-restarted. I9 keeps that crash-safe (recover_pending_merges), but a
 # long verify can lose more work.
@@ -235,21 +263,31 @@ DRAIN_VERIFY_MAX_WAIT_SECS="${ORCH_DRAIN_VERIFY_MAX_WAIT_SECS:-11400}"
 # orchestrator-fleet` after argument parsing (its default lives in
 # shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS) -- this is the
 # one home of that arithmetic. A sweep that outlasts the lease only reads
-# OVERRUN; the sweep lock, not the age, keeps a second sweep out. Past the
-# ceiling a sweep can still spend, at worst:
-#   - on the unit in progress when it elapses, DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS
-#     = 1080s: one that never acknowledges spends a 120s opening stale grace,
-#     its 600s busy grace and a final 120s stale re-probe, then a restart of
-#     TimeoutStopSec 90 + VERIFY_TIMEOUT 30 + VERIFY_GRACE 120 = 240s. A
-#     verifying unit is caught sooner: within one poll + one stale re-probe,
-#     150s, before the same restart.
-#   - on each later unit, DRAIN_SWEEP_LATER_UNIT_SECS = 420s: two 30s polls to
-#     see its acknowledgement, one 120s stale re-probe and the 240s restart.
-# When the knob is unset, drain_sweep_safe_ceiling computes the ceiling at
-# sweep start for the n units this sweep restarts:
+# OVERRUN; the sweep lock, not the age, keeps a second sweep out. Two
+# per-unit costs, with a restart of TimeoutStopSec 90 + VERIFY_TIMEOUT 30 +
+# VERIFY_GRACE 120 = 240s:
+#   - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS = 1080s for a unit whose gate is
+#     running when the ceiling elapses: one that never acknowledges spends a
+#     120s opening stale grace, its 600s busy grace and a final 120s stale
+#     re-probe, 840s of gate, then its 240s restart. A verifying unit is
+#     caught sooner: within one poll + one stale re-probe, 150s.
+#   - DRAIN_SWEEP_LATER_UNIT_SECS = 420s for a unit whose gate opens after the
+#     ceiling elapsed: two 30s polls to see its acknowledgement, one 120s
+#     stale re-probe and the 240s restart.
+# Past the ceiling, with c = RESTART_CONCURRENCY and k = n - 1 for the n units
+# this sweep restarts: every non-SELF unit's gate is already running (they
+# all start at sweep start), so those gates overlap and each ends within the
+# 840s gate share; their restarts then queue in waves of at most c, ceil(k/c)
+# x 240s; SELF, whose gate opens only after every other unit, is a later unit
+# at 420s. That worst case, 840 + ceil(k/c) x 240 + 420 (or 840 + ceil(n/c) x
+# 240 with no SELF), never exceeds 1080 + ceil(k/c) x 420, because
+# ceil(k/c) >= 1 whenever k >= 1. When the knob is unset,
+# drain_sweep_safe_ceiling computes that closed form at sweep start:
 #   LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS
-#     - (n - 1) x DRAIN_SWEEP_LATER_UNIT_SECS, clamped at 0;
-# 14400 - 1080 - 7 x 420 = 10380 at 8 units. A set knob above the derived
+#     - ceil((n - 1) / c) x DRAIN_SWEEP_LATER_UNIT_SECS, clamped at 0;
+# 14400 - 1080 - 4 x 420 = 11640 at 8 units with c = 2; c = 1 gives back the
+# serial 14400 - 1080 - 7 x 420 = 10380. The lease max-age stays 14400: this
+# derivation is what keeps a sweep inside it. A set knob above the derived
 # value draws a WARNING and still governs.
 # Residual: a later unit that never acknowledges while merge-busy (pre-5371
 # code, a refused request, or an unwritable request) waits out its busy grace
@@ -274,19 +312,49 @@ readonly DRAIN_WHOLE_SECONDS_KNOBS=(
 # the requested_ts this sweep wrote for each unit (cleared for a unit that
 # refuses it).
 declare -A DRAIN_REQUESTED_TS=()
-# The sweep-wide ceiling's clock, stamped once just before the restart loop,
-# and whether drain_sweep_ceiling_announce has already printed its one line.
+# The sweep-wide ceiling's clock, stamped once before the first batch and
+# inherited by every gate job, and whether drain_sweep_ceiling_announce has
+# already printed its line -- per gate job, since each job has its own copy.
 DRAIN_SWEEP_STARTED_AT=0
 DRAIN_SWEEP_CEILING_ANNOUNCED=0
+# The main shell's job table: the unit and kind (gate | restart) of every
+# background job sweep_batch has launched and not yet reaped, keyed by pid.
+# Global so that the EXIT trap can reach it.
+declare -A JOB_UNIT=()
+declare -A JOB_KIND=()
+# A restart job's exit status for "restarted, but not verified fresh", which
+# the sweep records as a failure. Any other non-zero status (monotonic_secs's
+# exit 1, a signal) ends the sweep.
+readonly RESTART_JOB_UNVERIFIED=3
+# The BASH_SUBSHELL depth of the gate job's own shell, set by gate_job; the
+# one depth at which drain_await_fresh may run.
+_DRAIN_GATE_SHELL_DEPTH=-1
+# The job-exit report pipe, opened read-write before the first batch: each job
+# writes its pid to it as it exits, and sweep_batch blocks reading it. Not
+# `wait -n`: measured on bash 5.2.21, a job that exits before `wait -n` is
+# called has already left the job table, so `wait -n` returns 127 without it
+# (with or without pid arguments), while `wait PID` still reports its status.
+JOB_DONE_FD=""
+# How often reap_next_job also probes every job for liveness, the backstop for
+# a job killed by a signal from outside, which exits without reporting.
+readonly JOB_LIVENESS_POLL_SECS=5
+# The current batch's units in flight, in ordered_units order: each from its
+# gate entry to the end of its restart job. Set by sweep_batch, shrunk by
+# restart_job_done, published to the lease by both.
+SWEEP_IN_FLIGHT=()
+# reap_next_job's return channel, never captured through `$(...)`.
+_REAPED_PID=""
+_REAPED_STATUS=0
 # Return channel for drain_await_fresh -- never declare 'local' anywhere
 # (full contract and incident rationale live in drain_await_fresh's own
 # docstring, task 3852).
 _DRAIN_VERDICT=""
 
-# The lease, CLI and knob helpers are defined HERE, above the argument parser,
+# The lease, CLI, knob and trap helpers are defined HERE, above the argument parser,
 # while every other function is defined below it: the path resolution right
 # after parsing needs fleet_cli, the EXIT trap armed after it needs
-# lease_release, and the knob check under that trap needs drain_knobs_valid.
+# lease_release, and the knob checks under that trap need
+# restart_concurrency_valid and drain_knobs_valid.
 # scripts/tests/test_restart_all_orchestrators.py pins the order
 # parse -> resolve -> trap -> knob check -> flock -> lease acquire -> enumerate.
 
@@ -310,6 +378,17 @@ drain_knobs_valid() {
         fi
     done
     return "$valid"
+}
+
+restart_concurrency_valid() {
+    # A decimal count from 1 to 999: no sign, fraction, whitespace or leading
+    # zero, and never past what bash arithmetic can compare (a 19-digit value
+    # wraps negative, so no restart would ever be dispatched). Returns rather
+    # than exits, like drain_knobs_valid.
+    if [[ ! "$RESTART_CONCURRENCY" =~ ^[1-9][0-9]{0,2}$ ]]; then
+        echo "ERROR: ORCH_RESTART_CONCURRENCY='${RESTART_CONCURRENCY}' is not a whole number from 1 to 999; refusing the sweep" >&2
+        return 1
+    fi
 }
 
 # Return channel for fleet_cli -- set as module globals, never captured
@@ -413,9 +492,27 @@ drain_requests_release_all() {
     return 0
 }
 
+sweep_jobs_kill() {
+    # Ends every job sweep_batch launched and has not reaped.  Each job's
+    # children (a `sleep`, a `python3`) first, while they can still be found
+    # by parent pid, then the job, then a wait for it.  A job's traps are the
+    # defaults, so TERM ends it at once, mid-`sleep` included.  `pkill -P`
+    # matches by parent pid, not by a -f pattern, so it cannot match itself.
+    # Never fails: it runs in the EXIT trap.
+    local pid
+    for pid in "${!JOB_UNIT[@]}"; do
+        pkill -TERM -P "$pid" 2>/dev/null || true
+        kill -TERM "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    return 0
+}
+
 release_sweep_state() {
-    # The EXIT trap.  Requests first, so no halt outlives the lease entry that
-    # says a sweep is running.
+    # The EXIT trap.  Jobs first, so no gate can re-write a request after the
+    # release; requests before the lease, so no halt outlives the lease entry
+    # that says a sweep is running.
+    sweep_jobs_kill
     drain_requests_release_all
     lease_release
 }
@@ -478,11 +575,14 @@ fi
 # trapped so a signalled sweep runs the EXIT trap at all. SIGKILL strands the
 # entry, but the kernel drops the lock with the last descriptor, so the next
 # sweep proceeds and displaces it.
-# The drain-knob refusal sits under the traps and before the lock: nothing is
+# The knob refusals sit under the traps and before the lock: nothing is
 # locked or written yet, so the trap's release is a no-op there.
 trap release_sweep_state EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+if ! restart_concurrency_valid; then
+    exit 2
+fi
 if [[ $DRAIN_ENABLED -eq 1 ]] && ! drain_knobs_valid; then
     exit 2
 fi
@@ -530,6 +630,8 @@ get_state() {
 
 restart_and_verify() {
     # $1 = unit name.  Returns 0 on verified-fresh restart, 1 otherwise.
+    # Every line names the unit and is printed whole: two restart jobs share
+    # stdout, so partial lines would interleave.
     local unit="$1"
     local baseline baseline_pid baseline_mono state pid active mono deadline now
     baseline="$(get_state "$unit")"
@@ -539,7 +641,7 @@ restart_and_verify() {
     echo "Restarting ${unit} (baseline MainPID=${baseline_pid})..."
     systemctl --user restart "$unit"
 
-    echo -n "Verifying fresh start for ${unit}..."
+    echo "Verifying fresh start for ${unit}..."
     now="$(monotonic_secs)" || exit 1
     deadline=$(( now + VERIFY_TIMEOUT ))
     while [[ $now -lt $deadline ]]; do
@@ -552,7 +654,7 @@ restart_and_verify() {
         # the kernel can reuse the old MainPID for the new process, which
         # would make a clean restart look spuriously stale.
         if [[ "$pid" -gt 0 && "$active" == "active" && "$mono" -gt "$baseline_mono" ]]; then
-            echo " OK (new MainPID=${pid})"
+            echo "${unit}: OK (new MainPID=${pid})"
             return 0
         fi
         sleep 1
@@ -566,7 +668,7 @@ restart_and_verify() {
     # had a chance to land, produces a false failure/escalation for a unit
     # that verifies fresh moments later. Re-probe on the same cadence for up
     # to VERIFY_GRACE more seconds before giving up for real.
-    echo -n " not yet fresh after ${VERIFY_TIMEOUT}s, re-probing for up to ${VERIFY_GRACE}s more..."
+    echo "${unit}: not yet fresh after ${VERIFY_TIMEOUT}s, re-probing for up to ${VERIFY_GRACE}s more..."
     deadline=$(( now + VERIFY_GRACE ))
     while [[ $now -lt $deadline ]]; do
         state="$(get_state "$unit")"
@@ -574,13 +676,13 @@ restart_and_verify() {
         active="$(read_field "$state" ActiveState)"
         mono="$(read_field "$state" ActiveEnterTimestampMonotonic)"
         if [[ "$pid" -gt 0 && "$active" == "active" && "$mono" -gt "$baseline_mono" ]]; then
-            echo " OK (new MainPID=${pid}, verified fresh during grace re-probe)"
+            echo "${unit}: OK (new MainPID=${pid}, verified fresh during grace re-probe)"
             return 0
         fi
         sleep 1
         now="$(monotonic_secs)" || exit 1
     done
-    echo " FAILED"
+    echo "${unit}: FAILED"
     return 1
 }
 
@@ -636,6 +738,25 @@ drain_check_verdict() {
     printf '%s\n' "$verdict"
 }
 
+drain_poll_sleep() {
+    # $1 = unit name.  One poll interval, through the PATH `sleep` (so a
+    # virtual clock still drives it), then a check that this gate job's
+    # parent is still the sweep, read from /proc without forking.  A job
+    # reparented away from $$ has outlived its sweep (a SIGKILL no trap can
+    # catch): it removes its own request, whose sweep_pid is $$, and stops.
+    # Gates never restart a unit, so an orphan's harm is bounded by one poll.
+    local stat
+    local -a fields=()
+    sleep "$DRAIN_POLL_INTERVAL_SECS"
+    read -r stat < "/proc/$BASHPID/stat" || stat=""
+    read -r -a fields <<< "${stat##*) }"
+    if [[ "${fields[1]:-}" =~ ^[0-9]+$ && "${fields[1]}" -ne $$ ]]; then
+        echo "the sweep (pid $$) is gone; abandoning the drain gate of ${1}" >&2
+        drain_request_release "$(drain_request_path "$1")"
+        exit 1
+    fi
+}
+
 drain_await_fresh() {
     # $1 = unit name.  Waits up to DRAIN_UNKNOWN_GRACE_SECS for a stale or
     # absent heartbeat to become fresh (idle or busy), re-polling every
@@ -652,25 +773,31 @@ drain_await_fresh() {
     # ORCH_DRAIN_POLL_TRACE_FILE ledger, a FILE precisely so seeing the loop
     # iterate costs this contract nothing.
     #
-    # MUST be invoked as a plain command, e.g. `drain_await_fresh "$unit"`
-    # then read `$_DRAIN_VERDICT` -- and MUST NEVER be called via command
-    # substitution (`verdict="$(drain_await_fresh "$unit")"`). Command
-    # substitution runs this function's poll loop inside a forked
-    # subshell; a SIGKILL of the top-level script pid does not reach that
-    # subshell, so it survives, reparents to systemd --user, and keeps
-    # forking one `python3 drain_check.py` per DRAIN_POLL_INTERVAL_SECS
-    # for up to DRAIN_UNKNOWN_GRACE_SECS more -- an orphan observed
-    # running for ~27.8h in the wild before being manually reaped (task
-    # 3852).
+    # MUST be invoked as a plain command from the gate job's own shell
+    # (gate_job), e.g. `drain_await_fresh "$unit"` then read
+    # `$_DRAIN_VERDICT` -- and MUST NEVER be called via command substitution
+    # (`verdict="$(drain_await_fresh "$unit")"`). Command substitution runs
+    # this function's poll loop inside a further forked subshell; a SIGKILL
+    # of the top-level script pid does not reach that subshell, so it
+    # survives, reparents to systemd --user, and keeps forking one `python3
+    # drain_check.py` per DRAIN_POLL_INTERVAL_SECS for up to
+    # DRAIN_UNKNOWN_GRACE_SECS more -- an orphan observed running for ~27.8h
+    # in the wild before being manually reaped (task 3852).
     #
     # The reset below (before anything else, including the BASH_SUBSHELL
     # check) and that check itself are this function's own two-part guard
-    # of the contract above; drain_gate's _drain_validate_verdict is a
-    # further, independent backstop -- see that function for why it is
-    # still needed even with this guard in place (task 3852).
+    # of the contract above: it runs only at _DRAIN_GATE_SHELL_DEPTH, the
+    # depth gate_job recorded, so a command substitution inside the job is
+    # refused, and so is a call from the main shell, where no gate job set
+    # the depth. The gate job is the one sanctioned subshell because three
+    # things bound it that a command substitution lacks: main's job table
+    # tracks it, the EXIT trap kills it, and drain_poll_sleep abandons it at
+    # its next poll once the sweep is gone. drain_gate's _drain_validate_verdict is a further,
+    # independent backstop -- see that function for why it is still needed
+    # even with this guard in place (task 3852).
     _DRAIN_VERDICT=""
-    if [[ ${BASH_SUBSHELL:-0} -ne 0 ]]; then
-        echo "BUG(task 3852): drain_await_fresh must run in the main shell, not a subshell (BASH_SUBSHELL=$BASH_SUBSHELL); its poll loop would survive a kill of the top-level script pid" >&2
+    if [[ ${BASH_SUBSHELL:-0} -ne $_DRAIN_GATE_SHELL_DEPTH ]]; then
+        echo "BUG(task 3852): drain_await_fresh must run in its gate job's own shell (BASH_SUBSHELL=$BASH_SUBSHELL, gate job depth $_DRAIN_GATE_SHELL_DEPTH); its poll loop would survive a kill of the top-level script pid" >&2
         return 1
     fi
     local unit="$1"
@@ -682,7 +809,7 @@ drain_await_fresh() {
         if [[ $(( now - grace_start )) -ge $DRAIN_UNKNOWN_GRACE_SECS ]]; then
             break
         fi
-        sleep "$DRAIN_POLL_INTERVAL_SECS"
+        drain_poll_sleep "$unit"
         _DRAIN_VERDICT="$(drain_check_verdict "$unit")"
     done
     return 0
@@ -718,7 +845,8 @@ drain_sweep_safe_ceiling() {
     # $1 = the number of units this sweep restarts.  Prints the sweep-wide
     # ceiling that keeps the sweep inside LEASE_MAX_AGE; derived at the
     # assignment of DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS.
-    local ceiling=$(( LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS - ($1 - 1) * DRAIN_SWEEP_LATER_UNIT_SECS ))
+    local later_waves=$(( ($1 - 1 + RESTART_CONCURRENCY - 1) / RESTART_CONCURRENCY ))
+    local ceiling=$(( LEASE_MAX_AGE - DRAIN_SWEEP_IN_PROGRESS_UNIT_SECS - later_waves * DRAIN_SWEEP_LATER_UNIT_SECS ))
     printf '%s\n' "$(( ceiling > 0 ? ceiling : 0 ))"
 }
 
@@ -728,11 +856,13 @@ drain_sweep_ceiling_spent() {
 }
 
 drain_sweep_ceiling_announce() {
-    # $1 = the unit the sweep is on when it first finds the ceiling spent,
-    # $2 = the monotonic_secs reading it found it spent at.
+    # $1 = the unit whose gate finds the ceiling spent, $2 = the
+    # monotonic_secs reading it found it spent at.  Once per unit's gate:
+    # gates run concurrently, so which of them finds it first is a race, and
+    # each line speaks only for the unit it names.
     if [[ $DRAIN_SWEEP_CEILING_ANNOUNCED -eq 0 ]]; then
         DRAIN_SWEEP_CEILING_ANNOUNCED=1
-        echo "sweep-wide drain verify-wait ceiling of ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s spent after $(( $2 - DRAIN_SWEEP_STARTED_AT ))s, at ${1}; this and later units are force-restarted at their first acknowledged poll"
+        echo "sweep-wide drain verify-wait ceiling of ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s spent after $(( $2 - DRAIN_SWEEP_STARTED_AT ))s, at ${1}; ${1} is restarted at its first acknowledged poll"
     fi
 }
 
@@ -844,7 +974,7 @@ drain_gate() {
                 fi
                 ;;
         esac
-        sleep "$DRAIN_POLL_INTERVAL_SECS"
+        drain_poll_sleep "$unit"
         verdict="$(drain_check_verdict "$unit")"
         if [[ "$verdict" == "stale" || "$verdict" == "absent" ]]; then
             # Stopped heartbeating mid-wait -- apply the shorter bounded grace
@@ -854,6 +984,146 @@ drain_gate() {
             announced="stale"
             drain_await_fresh "$unit"
             verdict="$_DRAIN_VERDICT"
+        fi
+    done
+}
+
+publish_in_flight_units() {
+    # $@ = the units in flight, in ordered_units order: each from its gate
+    # entry to the end of its restart job.  The liveness probe scopes its
+    # stand-down on exactly this set.  Losing the entry (status 1) costs only
+    # that scoping: the sweep lock, not the entry, is the exclusion.
+    fleet_cli "0|1" lease set-units --tier orchestrator-fleet --pid "$$" "$@"
+    if [[ $_FLEET_CLI_STATUS -eq 1 ]]; then
+        echo "WARNING: the orchestrator-fleet lease entry no longer names pid $$; continuing under the sweep lock" >&2
+    fi
+}
+
+job_report_exit() {
+    # A job's EXIT trap: report this job's pid on the job-exit pipe.  Its
+    # status is read by `wait PID` in reap_next_job, not reported here.
+    printf '%s\n' "$BASHPID" >&"$JOB_DONE_FD" || true
+}
+
+gate_job() {
+    # $1 = unit name.  A background job of the main shell, under --drain:
+    # the unit's drain gate and nothing else.  It never restarts the unit;
+    # main does, once this job exits 0.
+    trap job_report_exit EXIT
+    _DRAIN_GATE_SHELL_DEPTH=$BASH_SUBSHELL
+    drain_gate "$1"
+    exit 0
+}
+
+restart_job() {
+    # $1 = unit name.  A background job of the main shell.  The `||` keeps
+    # set -e off inside restart_and_verify, as the serial loop's `if !` did,
+    # and still lets monotonic_secs's `exit 1` read as fatal.
+    trap job_report_exit EXIT
+    restart_and_verify "$1" || exit "$RESTART_JOB_UNVERIFIED"
+    exit 0
+}
+
+reap_next_job() {
+    # Blocks until one job in JOB_UNIT has exited, then sets _REAPED_PID and
+    # _REAPED_STATUS from `wait PID`, which reports a job however long ago it
+    # exited.  A reported pid is waited for at once (its EXIT trap runs just
+    # before it exits); every JOB_LIVENESS_POLL_SECS without a report, any job
+    # no longer alive is reaped instead.  A trapped TERM or INT interrupts
+    # the blocking read, so the sweep reacts at once.
+    local pid
+    while true; do
+        pid=""
+        if read -r -t "$JOB_LIVENESS_POLL_SECS" -u "$JOB_DONE_FD" pid && [[ -n "${JOB_UNIT[$pid]:-}" ]]; then
+            _REAPED_PID="$pid"
+            _REAPED_STATUS=0
+            wait "$pid" || _REAPED_STATUS=$?
+            return 0
+        fi
+        for pid in "${!JOB_UNIT[@]}"; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                _REAPED_PID="$pid"
+                _REAPED_STATUS=0
+                wait "$pid" || _REAPED_STATUS=$?
+                return 0
+            fi
+        done
+    done
+}
+
+restart_job_done() {
+    # $1 = unit, $2 = its restart job's status, 0 or RESTART_JOB_UNVERIFIED.
+    # Records an unverified restart, releases the unit's drain request (as
+    # the serial loop did, success or failure) and republishes the in-flight
+    # set without the unit.
+    local unit="$1" other
+    local -a remaining=()
+    if [[ $2 -ne 0 ]]; then
+        failures+=("$unit")
+    fi
+    if [[ $DRAIN_ENABLED -eq 1 ]]; then
+        drain_request_release "$(drain_request_path "$unit")"
+    fi
+    for other in "${SWEEP_IN_FLIGHT[@]}"; do
+        if [[ "$other" != "$unit" ]]; then
+            remaining+=("$other")
+        fi
+    done
+    SWEEP_IN_FLIGHT=(${remaining[@]+"${remaining[@]}"})
+    if [[ ${#SWEEP_IN_FLIGHT[@]} -gt 0 ]]; then
+        publish_in_flight_units "${SWEEP_IN_FLIGHT[@]}"
+    fi
+}
+
+sweep_batch() {
+    # $@ = one batch's units, in ordered_units order.  The main shell owns
+    # dispatch: under --drain every unit's gate starts at once as a gate job
+    # (on a plain sweep every unit is ready at once), and a unit whose gate
+    # has cleared takes a restart slot first-ready, first-served, while fewer
+    # than RESTART_CONCURRENCY restart jobs run.  Each job's status is read
+    # in an `||` context, so set -e never fires on it: a gate job's 0 is
+    # ready, a restart job's 0 is verified and RESTART_JOB_UNVERIFIED a
+    # recorded failure; anything else ends the sweep.
+    local -a ready=()
+    local unit kind status restarts=0
+    SWEEP_IN_FLIGHT=("$@")
+    publish_in_flight_units "${SWEEP_IN_FLIGHT[@]}"
+    for unit in "$@"; do
+        if [[ $DRAIN_ENABLED -eq 1 ]]; then
+            gate_job "$unit" &
+            JOB_UNIT[$!]="$unit"
+            JOB_KIND[$!]=gate
+        else
+            ready+=("$unit")
+        fi
+    done
+    while [[ ${#JOB_UNIT[@]} -gt 0 || ${#ready[@]} -gt 0 ]]; do
+        while [[ ${#ready[@]} -gt 0 && $restarts -lt $RESTART_CONCURRENCY ]]; do
+            restart_job "${ready[0]}" &
+            JOB_UNIT[$!]="${ready[0]}"
+            JOB_KIND[$!]=restart
+            ready=("${ready[@]:1}")
+            restarts=$(( restarts + 1 ))
+        done
+        # Ready units with no job left to free a slot would block the reap
+        # forever, holding the sweep lock; end the sweep through the trap.
+        if [[ ${#JOB_UNIT[@]} -eq 0 ]]; then
+            echo "BUG: ${ready[*]} ready to restart with no job in flight (ORCH_RESTART_CONCURRENCY=${RESTART_CONCURRENCY}); ending the sweep" >&2
+            exit 1
+        fi
+        reap_next_job
+        status="$_REAPED_STATUS"
+        unit="${JOB_UNIT[$_REAPED_PID]}"
+        kind="${JOB_KIND[$_REAPED_PID]}"
+        unset 'JOB_UNIT[$_REAPED_PID]' 'JOB_KIND[$_REAPED_PID]'
+        if [[ "$kind" == "gate" && $status -eq 0 ]]; then
+            ready+=("$unit")
+        elif [[ "$kind" == "restart" && ( $status -eq 0 || $status -eq $RESTART_JOB_UNVERIFIED ) ]]; then
+            restarts=$(( restarts - 1 ))
+            restart_job_done "$unit" "$status"
+        else
+            echo "ERROR: the ${kind} job of ${unit} exited ${status}; ending the sweep" >&2
+            exit 1
         fi
     done
 }
@@ -922,32 +1192,32 @@ require_running_orchestrator_unit() {
 }
 
 # Enumerate running orchestrator units at run time (robust to which projects
-# are enabled on this host), deferring SELF_UNIT to the end.
+# are enabled on this host), deferring SELF_UNIT to the end: it is its own
+# second batch, gated and restarted only once every other unit has completed,
+# so dark-factory's merge lane is never halted while another unit is awaited.
 mapfile -t running_units < <(
     systemctl --user list-units 'orchestrator-*.service' \
         --state=running --no-legend --plain 2>/dev/null | awk '{print $1}'
 )
 
-ordered_units=()
+first_batch=()
+self_batch=()
 if [[ -n "$ONLY_UNIT" ]]; then
     require_running_orchestrator_unit "$ONLY_UNIT"
-    ordered_units=("$ONLY_UNIT")
+    first_batch=("$ONLY_UNIT")
 elif [[ ${#running_units[@]} -eq 0 ]]; then
     echo "No running orchestrator-*.service units found; nothing to restart."
     exit 0
 else
-    self_present=0
     for unit in "${running_units[@]}"; do
         if [[ "$unit" == "$SELF_UNIT" ]]; then
-            self_present=1
+            self_batch=("$SELF_UNIT")
         else
-            ordered_units+=("$unit")
+            first_batch+=("$unit")
         fi
     done
-    if [[ $self_present -eq 1 ]]; then
-        ordered_units+=("$SELF_UNIT")
-    fi
 fi
+ordered_units=(${first_batch[@]+"${first_batch[@]}"} ${self_batch[@]+"${self_batch[@]}"})
 
 echo "Restarting ${#ordered_units[@]} orchestrator unit(s): ${ordered_units[*]}"
 
@@ -955,35 +1225,27 @@ if [[ $DRAIN_ENABLED -eq 1 ]]; then
     drain_sweep_safe_ceiling_secs="$(drain_sweep_safe_ceiling "${#ordered_units[@]}")"
     if [[ -z "$DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS" ]]; then
         DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS="$drain_sweep_safe_ceiling_secs"
-        echo "sweep-wide drain verify-wait ceiling: ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s, derived for ${#ordered_units[@]} unit(s) under the ${LEASE_MAX_AGE}s orchestrator-fleet lease"
+        echo "sweep-wide drain verify-wait ceiling: ${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS}s, derived for ${#ordered_units[@]} unit(s) restarted at most ${RESTART_CONCURRENCY} at a time under the ${LEASE_MAX_AGE}s orchestrator-fleet lease"
     elif [[ $DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS -gt $drain_sweep_safe_ceiling_secs ]]; then
-        echo "WARNING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS=${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS} exceeds the ${drain_sweep_safe_ceiling_secs}s derived for ${#ordered_units[@]} unit(s) under the ${LEASE_MAX_AGE}s orchestrator-fleet lease; this sweep can outlast the lease" >&2
+        echo "WARNING: ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS=${DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS} exceeds the ${drain_sweep_safe_ceiling_secs}s derived for ${#ordered_units[@]} unit(s) restarted at most ${RESTART_CONCURRENCY} at a time under the ${LEASE_MAX_AGE}s orchestrator-fleet lease; this sweep can outlast the lease" >&2
     fi
 fi
 
 # The sweep's first clock read, so a clock monotonic_secs refuses ends the
 # sweep before any unit is gated or restarted.
 DRAIN_SWEEP_STARTED_AT="$(monotonic_secs)" || exit 1
+# Every unit restarted but not verified fresh, appended by sweep_batch.
 failures=()
-for unit in "${ordered_units[@]}"; do
-    # Before the gate, not after it: a unit deferred for its whole busy grace
-    # is still the unit this sweep is working on, and the liveness probe scopes
-    # its stand-down on exactly this field. Losing the entry (status 1) costs
-    # only that scoping: the sweep lock, not the entry, is the exclusion.
-    fleet_cli "0|1" lease set-units --tier orchestrator-fleet --pid "$$" "$unit"
-    if [[ $_FLEET_CLI_STATUS -eq 1 ]]; then
-        echo "WARNING: the orchestrator-fleet lease entry no longer names pid $$; continuing under the sweep lock" >&2
-    fi
-    if [[ $DRAIN_ENABLED -eq 1 ]]; then
-        drain_gate "$unit"
-    fi
-    if ! restart_and_verify "$unit"; then
-        failures+=("$unit")
-    fi
-    if [[ $DRAIN_ENABLED -eq 1 ]]; then
-        drain_request_release "$(drain_request_path "$unit")"
-    fi
-done
+# The job-exit report pipe: a pipe opened read-write, so it never sees EOF.
+exec {JOB_DONE_FD}<> <(:)
+# Each batch publishes its units to the lease before any gate starts: a unit
+# deferred for its whole busy grace is still one this sweep is working on.
+if [[ ${#first_batch[@]} -gt 0 ]]; then
+    sweep_batch "${first_batch[@]}"
+fi
+if [[ ${#self_batch[@]} -gt 0 ]]; then
+    sweep_batch "${self_batch[@]}"
+fi
 
 if [[ ${#failures[@]} -gt 0 ]]; then
     echo "ERROR: restart did not verify fresh for: ${failures[*]}" >&2
