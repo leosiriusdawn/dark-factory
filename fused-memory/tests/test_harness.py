@@ -585,9 +585,9 @@ async def test_harness_construction_has_no_vestigial_stages(
 ):
     """ReconciliationHarness.__init__ must not pre-build a `stages` list (task 2146 β).
 
-    Every real cycle builds fresh stage instances via `_make_stages(scope)`
-    (run_full_cycle, _run_remediation_pass), so a __init__-time pre-build is
-    vestigial. Constructed directly here — NOT via `_make_test_harness`, which
+    Every run builds fresh stage instances through the harness's stage
+    factory, with that run's collaborators and inputs (run_full_cycle,
+    _run_remediation_pass), so a __init__-time pre-build is vestigial. Constructed directly here — NOT via `_make_test_harness`, which
     (as a test convenience, per step-8) re-populates `.stages` itself so the
     ~150 existing `harness.stages[N]` call sites elsewhere in this file keep
     working unchanged.
@@ -607,7 +607,7 @@ async def test_harness_construction_has_no_vestigial_stages(
 
     assert not hasattr(harness, 'stages'), (
         'ReconciliationHarness.__init__ must not pre-build a stages list — every '
-        'cycle builds fresh stages via _make_stages(scope) instead'
+        'run builds fresh stages through its stage factory instead'
     )
 
     with (
@@ -11841,9 +11841,9 @@ def _make_harness_with_known_projects(
 ):
     """Build a harness and monkeypatch _known_projects for task-1143 tests."""
     harness = _make_test_harness(journal, event_buffer, mock_memory_service)
-    # Mutate in place (not reassign) so the stages _make_test_harness already
-    # pinned — which hold known_projects= by reference (task 2146 β: baked in
-    # once at construction, no longer re-injected per cycle) — see the update too.
+    # Each run's stages read known_projects from that run's collaborators,
+    # a snapshot of harness._known_projects taken when the run builds them,
+    # so updating the map before any run reaches every stage.
     harness._known_projects.clear()
     harness._known_projects.update(known_projects)
     return harness
