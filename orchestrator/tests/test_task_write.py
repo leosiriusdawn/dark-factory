@@ -6,7 +6,7 @@ every case here is a hand-built body.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from shared.mcp_envelope import EnvelopeShape
@@ -64,7 +64,7 @@ def test_a_refusal_is_a_failure_carrying_the_reply_verbatim(wrap):
     assert 'DoneProvenanceWriteAuthorityError' in failure.reason
     assert failure.rejection is not None
     with pytest.raises(TypeError):
-        failure.rejection['error'] = 'rewritten'  # type: ignore[index]
+        cast(Any, failure.rejection)['error'] = 'rewritten'
 
 
 @pytest.mark.parametrize('payload', [

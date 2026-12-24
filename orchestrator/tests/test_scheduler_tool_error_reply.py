@@ -36,6 +36,7 @@ from orchestrator.scheduler import (
     SchedulerCallbacks,
     SetTaskStatusRejected,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 SCHEDULER_LOGGER = 'orchestrator.scheduler'
 
@@ -338,27 +339,24 @@ async def test_landed_claimant_write_logs_no_warning(
 
 
 @pytest.mark.asyncio
-async def test_json_rpc_error_metadata_update_fails_and_logs_code_and_message(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+async def test_json_rpc_error_metadata_update_raises_naming_code_and_message(
+    tmp_path: Path,
 ) -> None:
-    caplog.set_level(logging.ERROR, logger=SCHEDULER_LOGGER)
     session = _ScriptedReplySession({'update_task': [JSONRPC_ERROR_BODY]})
     scheduler = _scheduler(tmp_path, session)
 
-    updated = await scheduler.update_task('42', {'k': 'v'}, metadata_mode='merge')
+    with pytest.raises(MetadataWriteFailed) as excinfo:
+        await scheduler.update_task('42', {'k': 'v'}, metadata_mode='merge')
 
-    assert updated is False
     assert len(session.calls_to('update_task')) == 1
-    message = ' '.join(r.getMessage() for r in _scheduler_warnings(caplog))
-    assert '-32602' in message
-    assert 'Invalid params' in message
+    assert '-32602' in str(excinfo.value)
+    assert 'Invalid params' in str(excinfo.value)
 
 
 @pytest.mark.asyncio
-async def test_refused_metadata_update_logs_the_error_type_beside_the_hint(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture,
+async def test_refused_metadata_update_raises_carrying_the_error_type_and_the_hint(
+    tmp_path: Path,
 ) -> None:
-    caplog.set_level(logging.ERROR, logger=SCHEDULER_LOGGER)
     session = _ScriptedReplySession({'update_task': [json_text_result({
         'error': 'orchestrator/x.py is outside the lock charter',
         'error_type': 'LockCharterViolation',
@@ -366,9 +364,9 @@ async def test_refused_metadata_update_logs_the_error_type_beside_the_hint(
     })]})
     scheduler = _scheduler(tmp_path, session)
 
-    updated = await scheduler.update_task('42', {'k': 'v'}, metadata_mode='merge')
+    with pytest.raises(MetadataWriteFailed) as excinfo:
+        await scheduler.update_task('42', {'k': 'v'}, metadata_mode='merge')
 
-    assert updated is False
-    message = ' '.join(r.getMessage() for r in _scheduler_warnings(caplog))
-    assert 'LockCharterViolation' in message
-    assert 'add the module to metadata.modules' in message
+    assert excinfo.value.error_type == 'LockCharterViolation'
+    assert excinfo.value.rejection is not None
+    assert excinfo.value.rejection['hint'] == 'add the module to metadata.modules'

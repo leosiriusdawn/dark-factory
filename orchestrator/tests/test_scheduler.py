@@ -1881,16 +1881,16 @@ class TestLandingScopedResetSurvivesARefusal:
     """mark_done's landing-scoped metadata reset is best-effort: a refusal is logged, never raised."""
 
     @pytest.mark.asyncio
-    async def test_a_refused_reset_warns_naming_the_task_and_keys(self, caplog):
+    async def test_a_refused_reset_warns_naming_the_task_and_keys(self, caplog, monkeypatch):
         scheduler = Scheduler(OrchestratorConfig())
         scheduler.finish_startup()
-        scheduler.set_task_status = AsyncMock()  # type: ignore[method-assign]
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
+        monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock())
+        monkeypatch.setattr(scheduler, 'get_task', AsyncMock(
             return_value={'id': '42', 'metadata': {MERGE_CARRIER_HOLD_KEY: True}},
-        )
-        scheduler.update_task = AsyncMock(  # type: ignore[method-assign]
+        ))
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
             side_effect=MetadataWriteFailed.refused('42', {'error': 'no', 'error_type': 'X'}),
-        )
+        ))
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
             await scheduler.mark_done('42', kind='merged', sha='abc123')
@@ -4532,7 +4532,7 @@ class TestBlastRadiusRefinement:
         }, f'set_to_plan event payload mismatch; got {ev[1]["data"]}'
 
     @pytest.mark.asyncio
-    async def test_persist_failure_marks_event_not_persisted(self, scheduler: Scheduler):
+    async def test_persist_failure_marks_event_not_persisted(self, scheduler: Scheduler, monkeypatch):
         """When update_task refuses the write, handle_blast_radius_expansion must still
         return True (in-memory narrowing applied) and emit set_to_plan with persisted=False.
         """
@@ -4541,9 +4541,9 @@ class TestBlastRadiusRefinement:
         scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
             return_value={'id': '936', 'metadata': {}}
         )
-        scheduler.update_task = AsyncMock(  # type: ignore[method-assign]
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
             side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
-        )
+        ))
 
         ok = await scheduler.handle_blast_radius_expansion(
             '936',
