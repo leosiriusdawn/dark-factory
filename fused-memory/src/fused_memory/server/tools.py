@@ -4449,47 +4449,43 @@ def create_mcp_server(
                 write_meta[CONTESTED_METADATA_KEY] = True
                 # Read by link-heal's H1 row 2: a contest triage made is healable.
                 write_meta[TRIAGE_CONTESTED_METADATA_KEY] = True
+        # Bound once: the override, the baseline and C1's fallback differ only
+        # in their metadata.
+        write = functools.partial(
+            memory_service.add_memory,
+            content=content,
+            category=category,
+            project_id=project_id,
+            agent_id=agent_id,
+            session_id=session_id,
+            dual_write=dual_write,
+            causation_id=causation_id,
+            _source=source,
+            # Forwarded VERBATIM, unparsed: `entities_gate` above has already
+            # proved this list parses (a malformed one cannot reach here), and
+            # `MemoryService` is the single site that resolves and encodes it.
+            # Parsing twice would fork what `declared` means between this
+            # boundary and the producer. C1's fallback KEEPS it, unlike the
+            # failed parent link it deliberately drops, for the same reason it
+            # keeps the full content: the retry reproduces the exact pre-triage
+            # outcome. A silently downgraded referent source is content loss in
+            # the telemetry dimension: the write would land stamped `derived`
+            # while the agent believes it declared, and nothing would say so.
+            declared_referents=entities,
+            write_op_id=write_op_id,
+            # Kept on every path for the same reason: the pre-triage write
+            # carried the tag.
+            **claim_kwargs,
+        )
         result = None
         if override is not None and triage_writer is not None:
-            result = await triage_writer.finalize_triage(override, functools.partial(
-                memory_service.add_memory,
-                content=content,
-                category=category,
-                project_id=project_id,
-                agent_id=agent_id,
-                session_id=session_id,
-                metadata=cleaned_meta,
-                dual_write=dual_write,
-                causation_id=causation_id,
-                _source=source,
-                declared_referents=entities,
-                write_op_id=write_op_id,
-                **claim_kwargs,
-            ))
+            result = await triage_writer.finalize_triage(override, functools.partial(write, metadata=cleaned_meta))
         if result is not None:
             # The authorized veto landed standalone: no attach to report.
             attached_to = None
         else:
             try:
-                result = await memory_service.add_memory(
-                    content=content,
-                    category=category,
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    metadata=write_meta,
-                    dual_write=dual_write,
-                    causation_id=causation_id,
-                    _source=source,
-                    # Forwarded VERBATIM, unparsed: `entities_gate` above has
-                    # already proved this list parses (a malformed one cannot reach
-                    # here), and `MemoryService` is the single site that resolves
-                    # and encodes it. Parsing twice would fork what `declared` means
-                    # between this boundary and the producer.
-                    declared_referents=entities,
-                    write_op_id=write_op_id,
-                    **claim_kwargs,
-                )
+                result = await write(metadata=write_meta)
             except Exception:
                 if attached_to is None:
                     # Not an attach — this is the ordinary write failing, exactly
@@ -4513,27 +4509,7 @@ def create_mcp_server(
                 _triage_fail_open_counter.record(project=project_id)
                 fail_open_stage = FailOpenStage.ATTACH_WRITE
                 attached_to = None
-                result = await memory_service.add_memory(
-                    content=content,
-                    category=category,
-                    project_id=project_id,
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    metadata=cleaned_meta,
-                    dual_write=dual_write,
-                    causation_id=causation_id,
-                    _source=source,
-                    # KEPT, unlike the failed parent link this fallback deliberately
-                    # drops — and for the same reason it keeps the full content: the
-                    # retry is meant to reproduce the exact pre-triage outcome. A
-                    # silently downgraded referent source is content loss in the
-                    # telemetry dimension: the write would land stamped `derived`
-                    # while the agent believes it declared, and nothing would say so.
-                    declared_referents=entities,
-                    write_op_id=write_op_id,
-                    # Kept for the same reason: the pre-triage write carried the tag.
-                    **claim_kwargs,
-                )
+                result = await write(metadata=cleaned_meta)
         if attached_to is not None and not attach_write_durable(result):
             # A RAISE IS ONLY HALF THE FAILURE SURFACE — and the smaller half,
             # the same asymmetry `triage_write` handles for retrieval.
