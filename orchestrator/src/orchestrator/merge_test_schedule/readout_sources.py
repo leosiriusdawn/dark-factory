@@ -29,6 +29,7 @@ from shared.runs_read.query import Absent, RunsQuery, Unreadable, producer_times
 
 from orchestrator.config import LOCAL_VERIFY_HOST_NAME
 from orchestrator.flake_ledger import FlakeOccurrenceRow
+from orchestrator.merge_test_schedule.leaks import LeakRow
 from orchestrator.merge_test_schedule.model import ModelFit, RunReason, require_aware
 from orchestrator.merge_test_schedule.negative_value import NegativeValueLists, negative_value_lists
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, ScheduleUnavailableReason
@@ -39,7 +40,6 @@ from orchestrator.merge_test_schedule.replay import (
     replay_records,
 )
 from orchestrator.merge_test_schedule.state import (
-    LeakRow,
     MainMove,
     ModeState,
     ScheduleStore,
