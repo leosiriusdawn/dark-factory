@@ -7,9 +7,8 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
-from _curator_helpers import batch_create_result, prepared
+from _curator_helpers import batch_create_result, make_config, prepared
 
-from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig
 from fused_memory.middleware.curator_types import CandidateTask
 from fused_memory.middleware.task_curator import TaskCurator
 
@@ -32,10 +31,8 @@ async def test_attributed_claim_is_decided_without_a_git_lookup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     calls_log = _install_recording_git(tmp_path, monkeypatch)
-    config = FusedMemoryConfig()
-    config.curator = CuratorConfig.model_validate({'recon_claim_verification_enabled': True})
     curator = TaskCurator(
-        config=config,
+        config=make_config(),
         taskmaster=None,
         cwd=tmp_path,
         invoke=AsyncMock(return_value=batch_create_result(1)),
