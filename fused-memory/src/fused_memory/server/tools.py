@@ -4450,33 +4450,38 @@ def create_mcp_server(
                 # Read by link-heal's H1 row 2: a contest triage made is healable.
                 write_meta[TRIAGE_CONTESTED_METADATA_KEY] = True
         # Bound once: the override, the baseline and C1's fallback differ only
-        # in their metadata.
-        write = functools.partial(
-            memory_service.add_memory,
-            content=content,
-            category=category,
-            project_id=project_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            dual_write=dual_write,
-            causation_id=causation_id,
-            _source=source,
-            # Forwarded VERBATIM, unparsed: `entities_gate` above has already
-            # proved this list parses (a malformed one cannot reach here), and
-            # `MemoryService` is the single site that resolves and encodes it.
-            # Parsing twice would fork what `declared` means between this
-            # boundary and the producer. C1's fallback KEEPS it, unlike the
-            # failed parent link it deliberately drops, for the same reason it
-            # keeps the full content: the retry reproduces the exact pre-triage
-            # outcome. A silently downgraded referent source is content loss in
-            # the telemetry dimension: the write would land stamped `derived`
-            # while the agent believes it declared, and nothing would say so.
-            declared_referents=entities,
-            write_op_id=write_op_id,
-            # Kept on every path for the same reason: the pre-triage write
-            # carried the tag.
-            **claim_kwargs,
-        )
+        # in their metadata. A direct call, not a functools.partial, so the
+        # write-site census (tests/test_memory_write_census.py) still sees it.
+        async def write(*, metadata: dict[str, Any] | None, **override: Any) -> Any:
+            return await memory_service.add_memory(
+                metadata=metadata,
+                content=content,
+                category=category,
+                project_id=project_id,
+                agent_id=agent_id,
+                session_id=session_id,
+                dual_write=dual_write,
+                causation_id=causation_id,
+                _source=source,
+                # Forwarded VERBATIM, unparsed: `entities_gate` above has already
+                # proved this list parses (a malformed one cannot reach here), and
+                # `MemoryService` is the single site that resolves and encodes it.
+                # Parsing twice would fork what `declared` means between this
+                # boundary and the producer. C1's fallback KEEPS it, unlike the
+                # failed parent link it deliberately drops, for the same reason it
+                # keeps the full content: the retry reproduces the exact pre-triage
+                # outcome. A silently downgraded referent source is content loss in
+                # the telemetry dimension: the write would land stamped `derived`
+                # while the agent believes it declared, and nothing would say so.
+                declared_referents=entities,
+                write_op_id=write_op_id,
+                # Kept on every path for the same reason: the pre-triage write
+                # carried the tag.
+                **claim_kwargs,
+                # The override's related_note and intent gate, on its path only.
+                **override,
+            )
+
         result = None
         if override is not None and triage_writer is not None:
             result = await triage_writer.finalize_triage(override, functools.partial(write, metadata=cleaned_meta))
