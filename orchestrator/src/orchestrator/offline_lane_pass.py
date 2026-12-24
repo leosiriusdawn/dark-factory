@@ -23,8 +23,8 @@ from escalation.queue import EscalationQueue
 from shared.lane_probe import NO_VERDICT_EXIT_STATUS
 from shared.project_layout import escalation_queue_dir
 
+from orchestrator.git_tree_files import present_files
 from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook
-from orchestrator.merge_lane.known_red_pass import present_files
 from orchestrator.offline_lane_confirm import (
     Confirmed,
     ConfirmTarget,
