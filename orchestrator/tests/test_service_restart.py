@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -2041,6 +2042,45 @@ async def test_force_fire_still_honors_min_interval_clock() -> None:
     assert coord.is_pending is True
     # Deferred (not fired) — the owed-age anchor must be untouched.
     assert coord._first_pending_monotonic == 0.0
+
+
+@pytest.mark.asyncio
+async def test_refusing_min_interval_logs_force_fire_and_skip_once(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Defect (task 7278): consecutive ticks under a refusing min-interval
+    clock logged FORCE-FIRING + skip redeploy on every tick. Each is now
+    logged once per pending episode / refusal reason.
+    """
+    coord, current_time, wall_now, executor = _make_force_fire_coordinator(
+        force_fire_after_secs=4500.0,
+        min_interval_secs=259200.0,
+        wall_now=[1_000_000.0],
+    )
+    coord._last_fire_wall = wall_now[0] - 3600.0
+    await coord.note_merge('task-1', 'base', 'head')
+
+    with caplog.at_level(logging.INFO, logger='orchestrator.service_restart'):
+        for tick in range(3):
+            current_time[0] = 4500.0 + 15.0 * tick
+            assert await coord.maybe_restart(agents_idle=False) is False
+
+    messages = [r.message for r in caplog.records]
+    assert sum('FORCE-FIRING' in m for m in messages) == 1, messages
+    assert sum('skip redeploy' in m for m in messages) == 1, messages
+    executor.assert_not_awaited()
+
+    # A new pending episode announces itself again.
+    coord._pending = False
+    coord._first_pending_monotonic = None
+    await coord.note_merge('task-2', 'base', 'head')
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger='orchestrator.service_restart'):
+        current_time[0] += 4500.0
+        await coord.maybe_restart(agents_idle=False)
+    messages = [r.message for r in caplog.records]
+    assert sum('FORCE-FIRING' in m for m in messages) == 1, messages
+    assert sum('skip redeploy' in m for m in messages) == 1, messages
 
 
 @pytest.mark.asyncio

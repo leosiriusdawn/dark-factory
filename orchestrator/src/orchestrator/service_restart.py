@@ -483,6 +483,13 @@ class StaleServiceRestartCoordinator:
         # exhausted-transient, successful-fire) in maybe_restart, so
         # pending=True iff _first_pending_monotonic is not None.
         self._first_pending_monotonic: float | None = None
+        # Log de-duplication for the per-tick maybe_restart path: a refusing
+        # min-interval clock or in-flight sweep can hold a pending restart for
+        # days, and maybe_restart runs every tick. The FORCE-FIRING warning is
+        # announced once per pending episode; a skip line is logged only when
+        # the refusal reason changes. Both reset when a new episode arms.
+        self._force_fire_announced: bool = False
+        self._last_refusal: str | None = None
 
     # ------------------------------------------------------------------
     # Properties
@@ -547,6 +554,8 @@ class StaleServiceRestartCoordinator:
         now = self._clock()
         if not self._pending:
             self._first_pending_monotonic = now
+            self._force_fire_announced = False
+            self._last_refusal = None
         self._pending = True
         self._last_request_monotonic = now
         self._trigger_task_ids.append(task_id)
@@ -670,14 +679,16 @@ class StaleServiceRestartCoordinator:
                         self._merge_phase_grace_secs,
                     )
                     return False
-            logger.warning(
-                f'{self._service_name} restart FORCE-FIRING: pending restart owed'
-                ' %.0fs (>= %.0fs bound) — bypassing agents_idle, the debounce, and'
-                ' the merge-drain preference; the min_interval clock is still'
-                ' honored.',
-                now - first_pending,
-                self._force_fire_after_secs,
-            )
+            if not self._force_fire_announced:
+                self._force_fire_announced = True
+                logger.warning(
+                    f'{self._service_name} restart FORCE-FIRING: pending restart owed'
+                    ' %.0fs (>= %.0fs bound) — bypassing agents_idle, the debounce, and'
+                    ' the merge-drain preference; the min_interval clock is still'
+                    ' honored.',
+                    now - first_pending,
+                    self._force_fire_after_secs,
+                )
 
         # Restart-safe minimum-interval rate cap (wall-clock). Enforced AFTER
         # every other gate so it only ever gates an otherwise-ready fire. When
@@ -689,12 +700,14 @@ class StaleServiceRestartCoordinator:
         ):
             elapsed = self._wall_clock() - self._last_fire_wall
             if elapsed < self._min_interval_secs:
-                logger.info(
-                    f'{self._service_name} skip redeploy: %.0fs since last,'
-                    ' %.0fs cap (pending retained).',
-                    elapsed,
-                    self._min_interval_secs,
-                )
+                if self._last_refusal != 'min_interval':
+                    self._last_refusal = 'min_interval'
+                    logger.info(
+                        f'{self._service_name} skip redeploy: %.0fs since last,'
+                        ' %.0fs cap (pending retained).',
+                        elapsed,
+                        self._min_interval_secs,
+                    )
                 return False
 
         # In-flight restart sweep (task 4755, S24 C2). Sited HERE — after the
@@ -713,15 +726,19 @@ class StaleServiceRestartCoordinator:
             now = self._wall_clock()
             reading = classify(self._lease_tier, now=now, log=logger.warning)
             if reading.held:
-                logger.info(
-                    '%s skip redeploy: a %s restart sweep is already in flight'
-                    ' (%s, %s); pending retained.',
-                    self._service_name,
-                    self._lease_tier.value,
-                    reading.state.value,
-                    describe(reading.lease, now=now),
-                )
+                if self._last_refusal != 'sweep_in_flight':
+                    self._last_refusal = 'sweep_in_flight'
+                    logger.info(
+                        '%s skip redeploy: a %s restart sweep is already in flight'
+                        ' (%s, %s); pending retained.',
+                        self._service_name,
+                        self._lease_tier.value,
+                        reading.state.value,
+                        describe(reading.lease, now=now),
+                    )
                 return False
+
+        self._last_refusal = None
 
         # Snapshot trigger metadata before clearing
         trigger_task_ids = list(self._trigger_task_ids)
