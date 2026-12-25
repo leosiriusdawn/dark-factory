@@ -224,6 +224,7 @@ from orchestrator.grant_edits import scope_grants
 from orchestrator.idle_workflow_reaper import IDLE_REAPER_INTERVAL_SECS, IdleWorkflowReaper
 from orchestrator.isolated_rerun_reach import rerun_unreachable_by_call_site
 from orchestrator.l0_promotion import promote_l0_to_l1
+from orchestrator.landing_probe.probe import run_landing_probe_pass
 from orchestrator.landing_reject_emission import LandingRejectRecorder, LandingRejectSite
 from orchestrator.lane_detach_refusal import LaneDetachRefusal, file_lane_detach_refusal
 from orchestrator.lane_lifecycle import LaneRecord
@@ -2822,12 +2823,12 @@ class Harness:
         orphan-l0-reaper, stale-l0-surface, terminal-status-watcher,
         watcher-supervisor, stranded-reconcile, rejoin-wait, main-tip-sweep,
         no-landings-breaker, deterministic-recon-sweep, scheduled-deploy-settle,
-        warm-lane-gc, ptodo-liveness-sweep, deferred-suggestion-recovery,
-        task-meta-gc, stale-service-restart, merge-heartbeat,
-        verify-admission-watch, flake-debt-drain, flake-debt-resolution,
-        flake-ledger-health, progress-age, idle-workflow-reaper,
-        merge-test-schedule-fit, known-red-tick, known-red-search,
-        agent-cgroup-sweep, shadow-settle.
+        warm-lane-gc, ptodo-liveness-sweep, landing-test-probe,
+        deferred-suggestion-recovery, task-meta-gc, stale-service-restart,
+        merge-heartbeat, verify-admission-watch, flake-debt-drain,
+        flake-debt-resolution, flake-ledger-health, progress-age,
+        idle-workflow-reaper, merge-test-schedule-fit, known-red-tick,
+        known-red-search, agent-cgroup-sweep, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2839,7 +2840,8 @@ class Harness:
         merge-worker so it stops first and freezes the claims of the merge
         requests still queued at shutdown (task 10941). Each sweep
         that has a config enable gate is registered only when that gate is
-        on (ptodo-liveness-sweep's defaults off, task 5796) — ``BackgroundService`` itself has no
+        on (ptodo-liveness-sweep's defaults off, task 5796; so does
+        landing-test-probe's, task 12338) — ``BackgroundService`` itself has no
         ``enabled`` field (PRD §5.3 shape); a disabled sweep is simply
         absent from the registry. deferred-suggestion-recovery always runs,
         with no enable gate (task 12181). The last eight always run: they must keep
@@ -2999,6 +3001,16 @@ class Harness:
                 name='ptodo-liveness-sweep',
                 pass_fn=self._run_ptodo_liveness_sweep_pass,
                 interval_secs=self.config.ptodo_liveness_sweep_interval_secs,
+                backoff=sweep_backoff,
+                stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+                max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
+            ))
+        if self.config.landing_test_probe.enabled:
+            registry.register(BackgroundService(
+                name='landing-test-probe',
+                pass_fn=self._run_landing_test_probe_pass,
+                interval_secs=self.config.landing_test_probe.interval_secs,
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
@@ -3272,6 +3284,16 @@ class Harness:
             escalation_queue=self._escalation_queue,
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
+
+    async def _run_landing_test_probe_pass(self) -> None:
+        """One landing-test-probe pass (task 12338; docs/landing-test-probe.md)."""
+        report = await run_landing_probe_pass(
+            Path(self.config.project_root),
+            self.config.landing_test_probe,
+            main_branch=self.config.git.main_branch,
+            now=datetime.now(UTC),
+        )
+        logger.info('landing-test-probe pass: %s', report)
 
     async def _run_flake_debt_resolution_pass(
         self, task_client: SchedulerChronicFlakeTaskClient, sweep: DebtResolutionSweep,

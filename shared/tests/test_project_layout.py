@@ -29,6 +29,7 @@ from shared.project_layout import (
     default_project_root,
     escalation_queue_dir,
     known_project_roots,
+    landing_test_probe_db,
     main_checkout_of,
     markup_guard_journal_dir,
     offline_lane_dir,
@@ -61,6 +62,7 @@ _ORCHESTRATOR_STORES = (
     (scheduler_eligibility_db, 'scheduler_eligibility.db'),
     (resume_record_db, 'resume_record.db'),
     (verify_outcomes_db, 'verify_outcomes.db'),
+    (landing_test_probe_db, 'landing_test_probe.db'),
     (startup_failures_json, 'startup_failures.json'),
     (offline_lane_dir, 'offline-lane'),
     (markup_guard_journal_dir, 'markup-guard'),
@@ -109,6 +111,9 @@ class TestStoreLocators:
 
     def test_verify_outcomes_db_is_exported(self) -> None:
         assert 'verify_outcomes_db' in shared.project_layout.__all__
+
+    def test_landing_test_probe_db_is_exported(self) -> None:
+        assert 'landing_test_probe_db' in shared.project_layout.__all__
 
     def test_markup_guard_journal_dir_is_exported(self) -> None:
         assert 'markup_guard_journal_dir' in shared.project_layout.__all__

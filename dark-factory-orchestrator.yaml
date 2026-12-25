@@ -2225,3 +2225,12 @@ shadow_eval:
     - architect-codex-gpt6.3-astra
   control: implementer-opus-xhigh-control
   daily_budget_usd: 300.0
+
+# The landing test probe (task 12338): after each landing, run the pre-edit
+# versions of the tests it edited against the landed source and record which
+# fail, in data/orchestrator/landing_test_probe.db. Never gates a merge. Restart
+# tier. What it does and what a row means: docs/landing-test-probe.md.
+landing_test_probe:
+  enabled: true
+  provision_command: "uv sync --all-packages --frozen --quiet"
+  pytest_command: [uv, run, --no-sync, python, -m, pytest, -n, "0", --timeout=300]

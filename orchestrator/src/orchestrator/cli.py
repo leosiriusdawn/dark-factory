@@ -32,6 +32,7 @@ from orchestrator.cli_known_red import known_red_group
 from orchestrator.config import RELOADABLE_FIELDS, GitConfig, OrchestratorConfig, census_config_keys
 from orchestrator.config_census_ignore import HARD_KINDS, audit_census_ignore_entries
 from orchestrator.evals.cli import eval_cli
+from orchestrator.landing_probe.cli import landing_probe_cli
 from orchestrator.open_file_limit import raise_open_file_soft_limit
 from orchestrator.verify_cache.plain_every import PLAIN_EVERY_DEFAULT, checked_plain_every
 from orchestrator.verify_cache.stage1_report_limits import (
@@ -2014,6 +2015,7 @@ def reap_verify_worktrees(config: OrchestratorConfig):
 
 for command in eval_cli.commands.values():
     main.add_command(command)
+main.add_command(landing_probe_cli)
 
 # The known-red book's operator commands (task 12435).
 main.add_command(known_red_group)

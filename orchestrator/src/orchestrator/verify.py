@@ -61,7 +61,7 @@ if TYPE_CHECKING:
 
 from shared.asyncio_tasks import gather_unwound
 from shared.cgroup_slice import project_slice_name
-from shared.defect_plugin_location import DEFECT_PLUGIN_DIR
+from shared.defect_plugin_location import pythonpath_with_defect_plugin
 from shared.git_async import run_git
 from shared.proc_group import terminate_process_group
 from shared.project_layout import verify_outcomes_db
@@ -6764,17 +6764,8 @@ def _target_subprocess_env(
     if extra:
         env.update(extra)
     if defect_plugin:
-        env['PYTHONPATH'] = _pythonpath_with_plugin_dir(env.get('PYTHONPATH'))
+        env['PYTHONPATH'] = pythonpath_with_defect_plugin(env.get('PYTHONPATH'))
     return env
-
-
-def _pythonpath_with_plugin_dir(pythonpath: str | None) -> str:
-    plugin_dir = str(DEFECT_PLUGIN_DIR)
-    if not pythonpath:
-        return plugin_dir
-    if plugin_dir in pythonpath.split(os.pathsep):
-        return pythonpath
-    return f'{pythonpath}{os.pathsep}{plugin_dir}'
 
 
 # ``ruff check --show-settings`` prints ``Settings path: "<abs path>"`` as its

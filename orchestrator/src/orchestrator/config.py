@@ -77,6 +77,7 @@ from orchestrator.config_census_ignore import (  # noqa: F401 (re-exported for t
 from orchestrator.defect_tests_config import DefectTestsConfig
 from orchestrator.env_probe_seam import require_project_root
 from orchestrator.implementer_brief_variant import ImplementerBriefVariant
+from orchestrator.landing_probe.settings import LandingTestProbeConfig
 from orchestrator.leaf_owner_path_config import LeafOwnerPathConfig
 from orchestrator.mcp_connect_limit import (
     MCP_CONNECT_LIMIT_DEFAULT_ROUTE,
@@ -6874,6 +6875,10 @@ class OrchestratorConfig(BaseSettings):
 
     # Defect-test gates and the verify-leg plugin injection (plans/defect-tests-prd.md).
     defect_tests: DefectTestsConfig = Field(default_factory=DefectTestsConfig)
+
+    # The landing test probe (task 12338, docs/landing-test-probe.md). Restart
+    # tier: enabled and interval_secs are read when the lifecycle registry is built.
+    landing_test_probe: LandingTestProbeConfig = Field(default_factory=LandingTestProbeConfig)
 
     # Provider-degradation breaker and its open-state consumer rules
     # (plans/server-side-api-error-handling-prd.md C4, task 3327).

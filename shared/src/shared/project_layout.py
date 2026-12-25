@@ -26,6 +26,7 @@ __all__ = [
     'default_project_root',
     'escalation_queue_dir',
     'known_project_roots',
+    'landing_test_probe_db',
     'main_checkout_of',
     'markup_guard_journal_dir',
     'offline_lane_dir',
@@ -114,6 +115,10 @@ def resume_record_db(root: StrPath) -> Path:
 
 def verify_outcomes_db(root: StrPath) -> Path:
     return orchestrator_data_dir(root) / 'verify_outcomes.db'
+
+
+def landing_test_probe_db(root: StrPath) -> Path:
+    return orchestrator_data_dir(root) / 'landing_test_probe.db'
 
 
 def usage_accounts_file(root: StrPath) -> Path:

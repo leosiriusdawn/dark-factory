@@ -174,10 +174,7 @@ class TestLifecycleRegistrationOrder:
         config.warm_lane_gc_enabled = False
         harness = Harness(config)
 
-        harness._build_lifecycle_registry()
-
-        assert harness._lifecycle is not None
-        names = [s.name for s in harness._lifecycle.services]
+        names = _registered_names(harness)
         assert 'warm-lane-gc' not in names
         assert names == [n for n in _CANONICAL_ORDER if n != 'warm-lane-gc']
 
@@ -303,6 +300,41 @@ class TestLifecycleRegistrationOrder:
         [sweep] = [s for s in harness._lifecycle.services if s.name == 'ptodo-liveness-sweep']
         assert isinstance(sweep, BackgroundService)
         assert sweep.interval_secs == config.ptodo_liveness_sweep_interval_secs
+
+    def test_the_landing_test_probe_is_absent_by_default(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+
+        assert 'landing-test-probe' not in _registered_names(harness)
+
+    def test_an_enabled_landing_test_probe_registers_after_warm_lane_gc(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.landing_test_probe.enabled = True
+        config.landing_test_probe.interval_secs = 1234.0
+        harness = Harness(config)
+
+        after_gc = _CANONICAL_ORDER.index('warm-lane-gc') + 1
+        assert _registered_names(harness) == [
+            *_CANONICAL_ORDER[:after_gc], 'landing-test-probe', *_CANONICAL_ORDER[after_gc:],
+        ]
+        assert _sweep(harness, 'landing-test-probe').interval_secs == 1234.0
+
+    def test_the_landing_test_probe_follows_an_enabled_ptodo_liveness_sweep(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.ptodo_liveness_sweep_enabled = True
+        config.landing_test_probe.enabled = True
+        harness = Harness(config)
+
+        names = _registered_names(harness)
+        assert names.index('landing-test-probe') == names.index('ptodo-liveness-sweep') + 1
+        assert names.index('deferred-suggestion-recovery') == names.index('landing-test-probe') + 1
+
+    @pytest.mark.asyncio
+    async def test_a_landing_test_probe_pass_without_a_runs_db_returns(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.landing_test_probe.enabled = True
+        probe = _sweep(Harness(config), 'landing-test-probe')
+
+        await probe.pass_fn()
 
     @pytest.mark.asyncio
     async def test_a_ptodo_liveness_sweep_pass_without_a_binary_warns(
@@ -1146,6 +1178,13 @@ def _registered(harness: Harness, name: str) -> LifecycleService:
     assert harness._lifecycle is not None
     [service] = [s for s in harness._lifecycle.services if s.name == name]
     return service
+
+
+def _registered_names(harness: Harness) -> list[str]:
+    """The service names of the harness's freshly built lifecycle registry, in registration order."""
+    harness._build_lifecycle_registry()
+    assert harness._lifecycle is not None
+    return [s.name for s in harness._lifecycle.services]
 
 
 def _sweep(harness: Harness, name: str) -> BackgroundService:

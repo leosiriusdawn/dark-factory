@@ -36,14 +36,17 @@ collector's node id; a consumer resolves a test to it through the test's
 enclosing collector::
 
     {"<nodeid>": {"side_outcome": "<SideOutcome value>", "exc_type": "<module.qualname>" | null,
-                  "module": str | null, "symbol": str | null, "owner_type": "<module.qualname>" | null}}
+                  "module": str | null, "symbol": str | null, "owner_type": "<module.qualname>" | null,
+                  "message": str | null}}
 
 ``side_outcome`` takes the values of ``shared.defects.SideOutcome`` (never
 ``not_collected``, which only a consumer can observe). The first phase whose
 report is not passed decides it: a failed setup or teardown is an error, a failed
 call is ``failed``, a skip in any phase (an xfail included) is ``skipped``, and
-all phases passing is ``passed``. ``exc_type`` is set for failed and error
-records only. The names are read from the exception's attributes, never its
+all phases passing is ``passed``. ``exc_type`` and ``message`` are set for
+failed and error records only. ``message`` is the first line of the exception's
+text, stripped and cut to ``MESSAGE_MAX_CHARS``, or null when that line is
+empty; it is for a reader, and nothing decides an outcome from it. The names are read from the exception's attributes, never its
 text: ``ModuleNotFoundError`` gives ``module``; any other ``ImportError`` gives
 ``module`` and ``symbol`` (``name_from``); ``AttributeError`` gives ``symbol``,
 ``owner_type`` (the type of the object it was raised on) and, when that object
@@ -93,6 +96,11 @@ CRITERION_MARKER = 'criterion'
 COLLECTION_MAP_SUFFIX = '.tests.json'
 
 _WORKEROUTPUT_PREFIX = '_df_defect_plugin.'
+
+#: The cap on a record's ``message``. It mirrors
+#: orchestrator/src/orchestrator/junit_executions.py::MESSAGE_MAX_CHARS, which this
+#: plugin cannot import, so the two per-test stores' messages stay comparable.
+MESSAGE_MAX_CHARS = 500
 
 
 @runtime_checkable
@@ -202,7 +210,13 @@ def _error_record(exc: BaseException | None, *, failed: bool) -> dict[str, Any]:
         side_outcome = 'error_attributed'
     else:
         side_outcome = 'error_unattributed'
-    return _record(side_outcome, _qualified(type(exc)), module, symbol, owner_type)
+    return _record(side_outcome, _qualified(type(exc)), module, symbol, owner_type, _first_line(exc))
+
+
+def _first_line(exc: BaseException) -> str | None:
+    lines = str(exc).strip().splitlines()
+    line = lines[0].strip() if lines else ''
+    return line[:MESSAGE_MAX_CHARS] or None
 
 
 def _structural_names(exc: BaseException) -> tuple[str | None, str | None, str | None]:
@@ -236,6 +250,7 @@ def _record(
     module: str | None = None,
     symbol: str | None = None,
     owner_type: str | None = None,
+    message: str | None = None,
 ) -> dict[str, Any]:
     return {
         'side_outcome': side_outcome,
@@ -243,6 +258,7 @@ def _record(
         'module': module,
         'symbol': symbol,
         'owner_type': owner_type,
+        'message': message,
     }
 
 

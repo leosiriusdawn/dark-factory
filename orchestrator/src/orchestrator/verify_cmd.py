@@ -48,6 +48,8 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 
+from shared.defect_plugin_location import DEFECT_PLUGIN_MODULE
+
 
 class ToolKind(StrEnum):
     """The verify tools ``parse_config_command`` recognises, plus OPAQUE."""
@@ -2403,10 +2405,6 @@ def with_junitxml(cmd: VerifyCmd, junit_path: str) -> VerifyCmd:
     if cmd.tool is not ToolKind.PYTEST or cmd.raw is not None:
         return cmd
     return _append_value_flag(cmd, '--junitxml', junit_path)
-
-
-#: The injected pytest plugin's module name (plans/defect-tests-prd.md decision 19).
-DEFECT_PLUGIN_MODULE = '_df_defect_plugin'
 
 
 def with_defect_plugin(cmd: VerifyCmd) -> VerifyCmd:

@@ -645,6 +645,17 @@ with remote runners recording. Nothing prunes the store yet: the verify-logs
 cap and `verify.py::_prune_archive` do not touch it, and its retention policy
 is task 13392.
 
+### The landing test probe (`data/orchestrator/landing_test_probe.db`)
+
+After each landing, the `landing-test-probe` background service runs the
+pre-edit versions of the test functions the landing edited against the landed
+source, and records each one's outcome beside `verify_outcomes.db` (task 12338).
+It never gates or delays a merge. Read it with
+`orchestrator landing-probe landing <sha>` and its `tests`, `files` and
+`exceptions` siblings, and run a pass by hand with `orchestrator landing-probe run`.
+The off switch is `landing_test_probe.enabled: false` plus a restart. What a
+row means and what it does not: `docs/landing-test-probe.md`.
+
 ### Red task verifies and the green that follows
 
 `workflow_verify` stays green-only at the implement site. An implement-phase
