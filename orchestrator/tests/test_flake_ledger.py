@@ -988,6 +988,25 @@ class TestFlakeSuppressionFromWire:
             _oversized_report(), FAILURE_REPORT_MAX_CHARS,
         )
 
+    def test_the_ids_a_rerun_failed_again_round_trip_as_a_tuple(self) -> None:
+        from orchestrator.flake_ledger import FlakeVerdict, flake_suppression_from_wire
+
+        s = _suppression(verdict=FlakeVerdict.fails_in_isolation, failed_again=('a/tests/test_a.py::t',))
+
+        rt = flake_suppression_from_wire(self._wire(s))
+
+        assert rt == s
+        assert rt is not None and isinstance(rt.failed_again, tuple)
+
+    def test_an_old_producer_with_no_failed_again_key_rebuilds_with_it_empty(self) -> None:
+        from orchestrator.flake_ledger import flake_suppression_from_wire
+
+        d = self._wire(_suppression())
+        d.pop('failed_again', None)
+
+        rt = flake_suppression_from_wire(d)
+        assert rt is not None and rt.failed_again == ()
+
     def test_the_reconstruction_is_frozen_like_the_original(self) -> None:
         """A wire-built suppression is a value too — the recorder must not be able to
         amend an observation it merely transports."""

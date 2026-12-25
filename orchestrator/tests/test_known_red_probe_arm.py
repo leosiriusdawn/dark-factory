@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -25,7 +25,7 @@ from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import make_placeholder_future
 from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
 
-from orchestrator.config import GitConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_fix_owner import MainBreak
 from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
@@ -60,6 +60,13 @@ T = file_check('t')
 NON_COLLECTING = FileCheck(Check(CheckKind.TEST, None, 'tests/test_f.py'), 'pkg/tests/test_f.py')
 
 
+def _run_id(check: FileCheck) -> str:
+    """The repo-relative id main's confirm re-run names *check* by."""
+    run_id = check.run_check.test_id
+    assert run_id is not None
+    return run_id
+
+
 def _red(*checks: FileCheck) -> VerifyResult:
     ids = [check.test_id for check in checks]
     return VerifyResult(
@@ -79,10 +86,31 @@ def _facts(*checks: FileCheck) -> VerdictFacts:
     )
 
 
+class _MainPrintingInTurn(MainProbeHarness):
+    """``MainProbeHarness`` at ``MAIN`` whose modules print *prints* one main-side run at a time, the last repeating.
+
+    So a module's successive isolated confirm attempts can reproduce different failures.
+    """
+
+    def __init__(self, config: OrchestratorConfig, probe_dir: Path, prints: Mapping[str, tuple[str, ...]]) -> None:
+        super().__init__(config, MAIN, probe_dir)
+        self._prints = {prefix: list(outputs) for prefix, outputs in prints.items()}
+
+    async def run_verification(self, worktree, config, module_config: ModuleConfig | None = None, **kwargs):
+        assert module_config is not None
+        outputs = self._prints.get(module_config.prefix, [])
+        if outputs:
+            self.module_output[module_config.prefix] = outputs.pop(0) if len(outputs) > 1 else outputs[0]
+        return await super().run_verification(worktree, config, module_config, **kwargs)
+
+
 class _Scene:
     """A request whose reds take the deferred probe, a book in *mode*, and an auto-heal over the book's filer."""
 
-    def __init__(self, tmp_path: Path, book: BookScene, mode: KnownRedMode, **config_fields: Any) -> None:
+    def __init__(
+        self, tmp_path: Path, book: BookScene, mode: KnownRedMode, *,
+        module_configs: Sequence[ModuleConfig] = (), **config_fields: Any,
+    ) -> None:
         config = OrchestratorConfig(
             project_root=tmp_path, max_concurrent_tasks=1, escalate_preexisting_main_break=True,
             git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
@@ -93,7 +121,8 @@ class _Scene:
         worktree.mkdir(exist_ok=True)
         self.req = MergeRequest(
             task_id='77', branch=QueuedBranch.parse('task/77', 'task/'), worktree=worktree, pre_rebased=False,
-            task_files=None, module_configs=[], config=config, result=make_placeholder_future(), lane='normal',
+            task_files=None, module_configs=list(module_configs), config=config, result=make_placeholder_future(),
+            lane='normal',
         )
         self.git_ops = MagicMock(spec=GitOps)
         self.git_ops.get_main_sha = AsyncMock(return_value=MAIN)
@@ -128,12 +157,12 @@ class _Scene:
     ) -> MergeOutcome | MainRedRelease:
         """One red, and every probe and control it spawned run to the end with main answering *answer*.
 
-        A PREEXISTING answer says main was seen failing every one of *checks*.
+        A PREEXISTING answer says main failed every one of *checks* twice.
         """
         preexisting = answer is MainProbeAnswer.PREEXISTING
         verdict = MainProbeVerdict(
             answer, MAIN if preexisting else '',
-            failing_on_main=frozenset().union(*(c.covered.node_ids for c in checks)) if preexisting else frozenset(),
+            failed_twice_on_main=frozenset(_run_id(c) for c in checks) if preexisting else frozenset(),
         )
         with patch(
             'orchestrator.merge_lane.main_health_probe.main_probe_verdict', new=AsyncMock(return_value=verdict),
@@ -145,13 +174,22 @@ class _Scene:
 
     async def red_probed_by_main(
         self, verify: VerifyResult, *checks: FileCheck, main: VerifyResult | None = None,
+        probe_files: Iterable[str] = (), main_ids: Mapping[str, list[str]] | None = None,
+        module_prints: Mapping[str, tuple[str, ...]] | None = None,
     ) -> MergeOutcome | MainRedRelease:
         """One red whose deferred probe is the real ``verify.main_probe_verdict``, bare main answering *main*.
 
-        With *main* None, main's answer comes from whatever the probe cache already holds.
+        With *main* None, main's answer comes from whatever the probe cache already holds. *probe_files* are
+        written in main's probe tree, and each module's isolated confirm re-runs on main fail *main_ids* and
+        print its *module_prints* in turn, as ``_MainPrintingInTurn`` documents.
         """
-        harness = MainProbeHarness(self.req.config, MAIN, self.tmp_path / 'probe')
+        harness = _MainPrintingInTurn(self.req.config, self.tmp_path / 'probe', module_prints or {})
         harness.scoped_result = main
+        harness.main_ids.update(main_ids or {})
+        for file in probe_files:
+            path = self.tmp_path / 'probe' / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text('def test_x():\n    pass\n')
         with harness.patched():
             outcome = await red_verify_outcome(verify, self.context(*checks, git_ops=harness.git_ops))
             await asyncio.gather(*self.probes.background_tasks, *self.controls)
@@ -170,10 +208,15 @@ class _Scene:
 async def scenes(tmp_path: Path) -> AsyncIterator[Any]:
     built: list[_Scene] = []
 
-    async def build(mode: KnownRedMode = KnownRedMode.ON, **config_fields: Any) -> _Scene:
+    async def build(
+        mode: KnownRedMode = KnownRedMode.ON, *, module_configs: Sequence[ModuleConfig] = (), **config_fields: Any,
+    ) -> _Scene:
         root = tmp_path / f'scene-{len(built)}'
         root.mkdir()
-        scene = _Scene(root, await make_book(root / 'book', mode=mode.value), mode, **config_fields)
+        scene = _Scene(
+            root, await make_book(root / 'book', mode=mode.value), mode, module_configs=module_configs,
+            **config_fields,
+        )
         built.append(scene)
         return scene
 
@@ -266,6 +309,33 @@ MAIN_FAILING_V1 = VerifyResult(
     passed=False, test_output=f'{PRINTED_V1}\n1 failed in 1.00s\n', lint_output='', type_output='',
     summary='Failures: main', cause_hint=PRINTED_V1, category='test_failure',
 )
+PKG_MODULE = ModuleConfig('pkg', 'pytest tests', None, None)
+PROBE_FILE = 'pkg/tests/test_probe.py'
+UNCONFIRMABLE_GATE_DEFECT = 'followup:15254:c1d507939e1153b8'
+CROSS_MODULE_DEFECT = 'followup:15254:3d2f3f4729ba382a'
+
+#: Module a's check, and the line both module a's red and main print for a failure under the same relative id.
+A_CHECK = FileCheck(Check(CheckKind.TEST, None, 'tests/test_x.py::test_y'), 'a/tests/test_x.py')
+PRINTED_RELATIVE = 'FAILED tests/test_x.py::test_y - AssertionError'
+MAIN_FAILING_RELATIVE = replace(
+    MAIN_FAILING_V1, test_output=f'{PRINTED_RELATIVE}\n1 failed in 1.00s\n', cause_hint=PRINTED_RELATIVE,
+)
+MODULE_A = ModuleConfig('a', 'pytest tests', None, None)
+MODULE_B = ModuleConfig('b', 'pytest tests', None, None)
+B_TEST_Y = 'b/tests/test_x.py::test_y'
+#: The relative path ``tests/test_x.py`` under both modules, so the confirm gate's attribution is ambiguous.
+TEST_X_IN_BOTH = ('a/tests/test_x.py', 'b/tests/test_x.py')
+
+
+def _module_a_red() -> VerifyResult:
+    """Module a's test leg red on ``tests/test_x.py::test_y``, printed module-relative with no junit ids."""
+    return VerifyResult(
+        passed=False, test_output=f'{PRINTED_RELATIVE}\n1 failed in 1.00s\n', lint_output='', type_output='',
+        summary='pytest failed', category='test_failure', cause_hint=PRINTED_RELATIVE,
+        failing_test_ids=None, failing_test_ids_by_module=None,
+        failing_leg_categories=['test_failure'], incomplete_causes=[],
+        units=(VerifyUnit(module_leg_name('a', Leg.TEST), UnitTier.MODULE, None, UnitOutcome.RAN_RED),),
+    )
 
 
 @pytest.mark.medium
@@ -277,10 +347,13 @@ class TestAProbeArmsOnlyWhatMainFailed:
 
     @pytest.mark.defect(PROBE_ARM_DEFECT)
     async def test_a_fresh_signature_probe_arms_only_the_check_main_printed_failing(self, scenes) -> None:
-        scene = await scenes(verify_admission_enabled=False)
+        scene = await scenes(verify_admission_enabled=False, module_configs=[PKG_MODULE])
         scene.runner.problem = TreeProblem.OVER_BUDGET
 
-        outcome = await scene.red_probed_by_main(_signature_red(), V1, V2, main=MAIN_FAILING_V1)
+        outcome = await scene.red_probed_by_main(
+            _signature_red(), V1, V2, main=MAIN_FAILING_V1, probe_files=[PROBE_FILE],
+            main_ids={'pkg': [V1.run_check.test_id]}, module_prints={'pkg': (f'{PRINTED_V1}\n1 failed\n',)},
+        )
 
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         entries = scene.entries()
@@ -288,6 +361,97 @@ class TestAProbeArmsOnlyWhatMainFailed:
         assert (entries[V1].armed_by, entries[V1].first_red_sha, entries[V1].fix_task_id) == (
             ArmSource.PROBE, MAIN, FIX_TASK,
         )
+
+    @pytest.mark.defect(UNCONFIRMABLE_GATE_DEFECT)
+    async def test_an_unconfirmable_confirm_gate_confirms_but_arms_nothing(self, scenes, caplog) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
+        scene = await scenes(verify_admission_enabled=False)
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+
+        outcome = await scene.red_probed_by_main(_signature_red(), V1, V2, main=MAIN_FAILING_V1)
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert len(scene.book_scene.filer.breaks) == 1
+        assert scene.entries() == {}
+        assert HOOK_RAISED not in caplog.text, 'the PROBE arm ran and chose to arm nothing'
+
+    async def test_a_mixed_confirm_rerun_arms_only_the_check_that_failed_again(self, scenes) -> None:
+        scene = await scenes(verify_admission_enabled=False, module_configs=[PKG_MODULE])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+        main = replace(MAIN_FAILING_V1, test_output=f'{PRINTED_V1}\n{PRINTED_V2}\n2 failed in 1.00s\n')
+
+        outcome = await scene.red_probed_by_main(
+            _signature_red(), V1, V2, main=main, probe_files=[PROBE_FILE],
+            main_ids={'pkg': [V1.run_check.test_id]}, module_prints={'pkg': (f'{PRINTED_V1}\n1 failed\n',)},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        entries = scene.entries()
+        assert V2 not in entries
+        assert (entries[V1].armed_by, entries[V1].first_red_sha, entries[V1].fix_task_id) == (
+            ArmSource.PROBE, MAIN, FIX_TASK,
+        )
+
+    async def test_a_check_failed_again_on_either_confirm_attempt_is_armed(self, scenes) -> None:
+        scene = await scenes(verify_admission_enabled=False, module_configs=[PKG_MODULE])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+        main = replace(MAIN_FAILING_V1, test_output=f'{PRINTED_V1}\n{PRINTED_V2}\n2 failed in 1.00s\n')
+
+        outcome = await scene.red_probed_by_main(
+            _signature_red(), V1, V2, main=main, probe_files=[PROBE_FILE],
+            main_ids={'pkg': [_run_id(V1), _run_id(V2)]},
+            module_prints={'pkg': (f'{PRINTED_V1}\n{PRINTED_V2}\n2 failed\n', f'{PRINTED_V1}\n1 failed\n')},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert {check: entry.armed_by for check, entry in scene.entries().items()} == {
+            V1: ArmSource.PROBE, V2: ArmSource.PROBE,
+        }
+
+    @pytest.mark.defect(CROSS_MODULE_DEFECT)
+    async def test_another_modules_failure_under_the_same_relative_id_arms_nothing(self, scenes) -> None:
+        scene = await scenes(verify_admission_enabled=False, module_configs=[MODULE_A, MODULE_B])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+
+        outcome = await scene.red_probed_by_main(
+            _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=['b/tests/test_x.py'],
+            main_ids={'b': [B_TEST_Y]}, module_prints={'b': (f'FAILED {B_TEST_Y} - AssertionError\n1 failed\n',)},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert len(scene.book_scene.filer.breaks) == 1
+        assert scene.entries() == {}
+
+    async def test_an_id_under_two_modules_rerun_in_the_other_module_arms_nothing(self, scenes, caplog) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.verify')
+        scene = await scenes(verify_admission_enabled=False, module_configs=[MODULE_B, MODULE_A])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+
+        outcome = await scene.red_probed_by_main(
+            _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=TEST_X_IN_BOTH,
+            main_ids={'b': [B_TEST_Y]}, module_prints={'b': (f'FAILED {B_TEST_Y} - AssertionError\n1 failed\n',)},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert len(scene.book_scene.filer.breaks) == 1
+        assert scene.entries() == {}
+        assert "using 'b'" in caplog.text
+
+    async def test_an_id_under_two_modules_arms_the_check_of_the_module_rerun_first(self, scenes, caplog) -> None:
+        """``verify.py::_group_node_ids_by_subproject``'s first candidate picks the module, not main's output."""
+        caplog.set_level(logging.WARNING, logger='orchestrator.verify')
+        scene = await scenes(verify_admission_enabled=False, module_configs=[MODULE_A, MODULE_B])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+        a_test_y = _run_id(A_CHECK)
+
+        outcome = await scene.red_probed_by_main(
+            _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=TEST_X_IN_BOTH,
+            main_ids={'a': [a_test_y]}, module_prints={'a': (f'FAILED {a_test_y} - AssertionError\n1 failed\n',)},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert scene.entries()[A_CHECK].armed_by is ArmSource.PROBE
+        assert "using 'a'" in caplog.text
 
     @pytest.mark.defect(PROBE_ARM_DEFECT)
     async def test_a_signature_cache_hit_confirms_but_arms_nothing(self, scenes, caplog) -> None:
@@ -347,7 +511,9 @@ class TestArmConfirmed:
     async def test_arm_from_probe_still_arms_with_probe_and_its_fix_task(self, tmp_path) -> None:
         scene = await make_book(tmp_path)
 
-        verdict = MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN, failing_on_main=T.covered.node_ids)
+        verdict = MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN, failed_twice_on_main=frozenset({_run_id(T)}),
+        )
 
         await arm_from_probe(scene.book, (T,), verdict, FIX_TASK)
 
@@ -356,12 +522,20 @@ class TestArmConfirmed:
             T, ArmSource.PROBE, FIX_TASK, MAIN, None,
         )
 
-    async def test_arm_from_probe_arms_nothing_main_was_not_seen_failing(self, tmp_path) -> None:
+    async def test_arm_from_probe_arms_nothing_main_did_not_fail_twice(self, tmp_path) -> None:
         scene = await make_book(tmp_path)
         verdict = MainProbeVerdict(
-            MainProbeAnswer.PREEXISTING, MAIN, failing_on_main=frozenset({'pkg/tests/test_other.py::test_x'}),
+            MainProbeAnswer.PREEXISTING, MAIN, failed_twice_on_main=frozenset({'pkg/tests/test_other.py::test_x'}),
         )
 
         await arm_from_probe(scene.book, (T, NON_COLLECTING), verdict, FIX_TASK)
+
+        assert scene.book.open() == ()
+
+    async def test_arm_from_probe_ignores_a_module_relative_spelling(self, tmp_path) -> None:
+        scene = await make_book(tmp_path)
+        verdict = MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN, failed_twice_on_main=frozenset({T.test_id}))
+
+        await arm_from_probe(scene.book, (T,), verdict, FIX_TASK)
 
         assert scene.book.open() == ()

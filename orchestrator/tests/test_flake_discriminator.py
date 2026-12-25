@@ -1675,6 +1675,104 @@ class TestConfirmIsolatedRerunVerdictMainProbe:
         assert any(OTHER_ID in cmd for cmd in commands), commands
 
 
+#: Two failures printed module-relative, both owned by orchestrator/tests/test_x.py.
+RELATIVE_Y = 'tests/test_x.py::test_y'
+RELATIVE_Z = 'tests/test_x.py::test_z'
+RELATIVE_TEST_OUTPUT = f'FAILED {RELATIVE_Y}\nFAILED {RELATIVE_Z}\n2 failed in 1.00s\n'
+
+
+class TestTheMainProbeRerunNamesWhatFailedAgain:
+    """``failed_again``: the ids whose failure the main probe's isolated re-run reproduced (task 15275).
+
+    Spelled worktree-root-relative, as the re-run named them, so a caller can tell modules apart.
+    """
+
+    def _run(self, verify_module, tmp_path, module_configs, failing, rerun):
+        config = _make_config(tmp_path)
+        with patch.object(verify_module, 'run_verification', AsyncMock(side_effect=rerun)):
+            return asyncio.run(
+                verify_module.confirm_isolated_rerun_verdict(
+                    tmp_path, config, module_configs, failing, call_site='main_probe', role='task',
+                )
+            )
+
+    def test_a_group_rerun_names_only_the_failure_it_reproduced_qualified_by_its_module(
+        self, tmp_path: Path,
+    ) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator')],
+            _failing_result(RELATIVE_TEST_OUTPUT),
+            lambda *_a, **_k: _rerun_result(f'FAILED orchestrator/{RELATIVE_Y} - AssertionError\n1 failed\n'),
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s.verdict
+        assert s.failed_again == (f'orchestrator/{RELATIVE_Y}',)
+
+    def test_only_the_failing_groups_reproduced_id_is_named(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py', 'fused-memory/tests/test_q.py')
+
+        def _rerun(_worktree, _config, module_config, **_kwargs):
+            if module_config.prefix == 'orchestrator':
+                return _result(True)
+            return _rerun_result(f'FAILED {OTHER_ID} - AssertionError\n1 failed\n')
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator'), _module_config('fused-memory')],
+            _failing_result(TWO_GROUP_TEST_OUTPUT), _rerun,
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s.verdict
+        assert s.failed_again == (OTHER_ID,)
+
+    def test_a_failed_rerun_naming_no_test_names_nothing(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator')], _failing_result(),
+            lambda *_a, **_k: _rerun_result('1 failed in 1.00s\n'),
+        )
+
+        assert s.verdict is FlakeVerdict.fails_in_isolation, s.verdict
+        assert s.failed_again == ()
+
+    def test_a_rerun_that_passed_names_nothing(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        _materialize(tmp_path, 'orchestrator/tests/test_x.py')
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator')], _failing_result(),
+            lambda *_a, **_k: _result(True),
+        )
+
+        assert s.verdict is FlakeVerdict.passes_in_isolation, s.verdict
+        assert s.failed_again == ()
+
+    def test_an_unmapped_failure_that_nothing_reran_names_nothing(self, tmp_path: Path) -> None:
+        from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
+
+        s = self._run(
+            verify_module, tmp_path, [_module_config('orchestrator')], _failing_result(),
+            lambda *_a, **_k: pytest.fail('nothing maps, so nothing re-runs'),
+        )
+
+        assert s.verdict is FlakeVerdict.unconfirmable, s.verdict
+        assert s.failed_again == ()
+
+
 # ---------------------------------------------------------------------------
 # Task 5580: a re-run command pytest REFUSED is not a verdict about the code.
 # ---------------------------------------------------------------------------
@@ -2190,18 +2288,21 @@ class TestMainProbeStillJudgesCrashCoOccurringFailures:
         self, tmp_path: Path,
     ) -> None:
         from orchestrator import verify as verify_module
+        from orchestrator.flake_ledger import FlakeVerdict
 
         _materialize(tmp_path, 'orchestrator/tests/test_config.py')
         rerun = AsyncMock(return_value=_result(True))
         with patch.object(verify_module, 'run_verification', rerun):
-            downgrade_ids = asyncio.run(
+            downgrade = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(
                     tmp_path, _make_config(tmp_path), [_module_config('orchestrator')],
                     _failing_result(XDIST_Q_TRUNCATED_OUTPUT), role='task',
                 )
             )
 
-        assert downgrade_ids == [XDIST_IN_FLIGHT_NODEID], downgrade_ids
+        assert (downgrade.verdict, downgrade.test_ids) == (
+            FlakeVerdict.passes_in_isolation, (XDIST_IN_FLIGHT_NODEID,),
+        ), downgrade
         rerun.assert_awaited()
 
 
@@ -3117,10 +3218,8 @@ class TestEvidenceCarriesTheFailingRunsPytestReport:
 # INV-5's no-lockstep-duplication property expressed as behaviour: the gates
 # cannot drift into different notions of "passes in isolation" because there is
 # only ONE implementation left to drift from. Each wrapper keeps its exact
-# existing signature and its `list[str] | None` return type — every non-pass
-# verdict (both `fails_in_isolation` AND both flavours of `unconfirmable`) maps
-# to None, which is precisely today's fail-closed / keep-today's-verdict
-# behaviour. Widening either return type is tasks γ/δ/ε's work.
+# existing signature and returns the discriminator's observation UNCHANGED:
+# the merge gate since task ε, the main probe since task 15275.
 # ---------------------------------------------------------------------------
 
 _WRAPPER_TEST_IDS = ('a/tests/test_a.py::t1', 'b/tests/test_b.py::t2')
@@ -3335,42 +3434,25 @@ class TestMainProbeWrapperDelegates:
             call.kwargs
         )
 
-    def test_passes_in_isolation_returns_a_list_of_node_ids(
-        self, tmp_path: Path,
-    ) -> None:
+    @pytest.mark.parametrize('verdict', ['passes_in_isolation', 'fails_in_isolation'])
+    def test_a_verdict_is_returned_as_the_observation_unchanged(self, tmp_path: Path, verdict: str) -> None:
+        """Task 15275 widened the return: the caller reads which ids failed again from the observation."""
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeVerdict
 
-        spy = AsyncMock(
-            return_value=_suppression(
-                FlakeVerdict.passes_in_isolation, call_site='main_probe',
-            ),
-        )
+        expected = _suppression(FlakeVerdict(verdict), call_site='main_probe')
+        spy = AsyncMock(return_value=expected)
         with patch.object(verify_module, 'confirm_isolated_rerun_verdict', spy):
             out = self._call(verify_module, _make_config(tmp_path), tmp_path)
 
-        assert out == list(_WRAPPER_TEST_IDS), out
-        assert isinstance(out, list), type(out)
+        assert out is expected, out
 
-    def test_fails_in_isolation_returns_none(self, tmp_path: Path) -> None:
-        from orchestrator import verify as verify_module
-        from orchestrator.flake_ledger import FlakeVerdict
-
-        spy = AsyncMock(
-            return_value=_suppression(
-                FlakeVerdict.fails_in_isolation, call_site='main_probe',
-            ),
-        )
-        with patch.object(verify_module, 'confirm_isolated_rerun_verdict', spy):
-            out = self._call(verify_module, _make_config(tmp_path), tmp_path)
-
-        assert out is None, out
-
-    def test_every_unconfirmable_reason_keeps_todays_verdict(
+    def test_every_unconfirmable_reason_is_returned_with_it(
         self, tmp_path: Path,
     ) -> None:
         """ONE-WAY RATCHET: only a POSITIVE `passes_in_isolation` may downgrade
-        a red-main verdict; every unconfirmable flavour keeps today's."""
+        a red-main verdict; every unconfirmable flavour reaches the caller as
+        itself, which keeps today's."""
         from orchestrator import verify as verify_module
         from orchestrator.flake_ledger import FlakeVerdict
 
@@ -3390,7 +3472,7 @@ class TestMainProbeWrapperDelegates:
             with patch.object(verify_module, 'confirm_isolated_rerun_verdict', spy):
                 out = self._call(verify_module, _make_config(tmp_path), tmp_path)
 
-            assert out is None, (reason, out)
+            assert out is spy.return_value, (reason, out)
 
     def test_wrapper_holds_no_second_rerun_path(self, tmp_path: Path) -> None:
         from orchestrator import verify as verify_module
@@ -3449,14 +3531,8 @@ class TestBothGatesShareOneDiscriminator:
             FlakeCallSite(c.kwargs['call_site']) for c in spy.await_args_list
         ]
         assert sites == [FlakeCallSite.merge_gate, FlakeCallSite.main_probe], sites
-        # Same discriminator, same verdict -> the same node-ids at both gates.
-        # The SHAPES now differ by design: task ε widened the merge gate to
-        # return the observation itself, while the main probe still collapses to
-        # `list[str] | None` (task δ's territory, deliberately untouched here).
-        assert merge_out.verdict is FlakeVerdict.passes_in_isolation, merge_out
-        assert list(merge_out.test_ids) == probe_out == list(_WRAPPER_TEST_IDS), (
-            merge_out, probe_out,
-        )
+        # Same discriminator, same observation at both gates (tasks ε, 15275).
+        assert merge_out is probe_out is spy.return_value, (merge_out, probe_out)
 
 
 class TestRegisteredModuleWithUvSyncFlagsIsRerunScoped:
