@@ -35,7 +35,7 @@ from orchestrator.verify_cache.units.documents import (
     RecordedOutput,
     RecordedRun,
     TestUnitClass,
-    UnitCommand,
+    TestUnitCommand,
     require_aware,
     require_program_name,
     require_test_unit,
@@ -126,8 +126,10 @@ def _utc_now() -> datetime:
 
 
 @dataclass(frozen=True)
-class UnitRecording:
+class TestUnitRecording:
     """A recording admitted to the registry: its id, and the host, verify event and run that made it."""
+
+    __test__ = False
 
     recording_id: int
     run: RecordedRun
@@ -275,7 +277,7 @@ class HostRecord:
             raise ValueError(f'host_record.unusable_streak must be >= 0, got {self.unusable_streak}')
 
 
-class PrunedUnits(NamedTuple):
+class PrunedTestUnits(NamedTuple):
     recordings: int
     builds: int
 
@@ -338,7 +340,7 @@ class TestUnitStore:
 
     async def record_runs(
         self, runs: Iterable[RecordedRun], *, host: str, evidence_event_id: int, run_id: str,
-    ) -> tuple[UnitRecording, ...]:
+    ) -> tuple[TestUnitRecording, ...]:
         """Admit *runs*, made on *host* by the verify event *evidence_event_id*, in one transaction
         that first deletes every expired recording; their recordings in input order. No runs opens no store."""
         batch = tuple(runs)
@@ -357,7 +359,7 @@ class TestUnitStore:
         now = self._clock()
         return await self._call(lambda conn: _record_builds(conn, batch, host, evidence_event_id, run_id, now))
 
-    async def recordings(self, test_units: Iterable[str]) -> Mapping[str, tuple[UnitRecording, ...]]:
+    async def recordings(self, test_units: Iterable[str]) -> Mapping[str, tuple[TestUnitRecording, ...]]:
         """The live recordings of each of *test_units* that has one, most recent run first, in one batched read."""
         wanted, cutoff = tuple(test_units), self._clock() - RECORDING_MAX_AGE
         return await self._call(lambda conn: _recordings(conn, wanted, cutoff))
@@ -367,7 +369,7 @@ class TestUnitStore:
         wanted, cutoff = tuple(programs), self._clock() - RECORDING_MAX_AGE
         return await self._call(lambda conn: _build_recordings(conn, wanted, cutoff))
 
-    async def evict_units(self, test_units: Iterable[str], reason: str) -> int:
+    async def evict_test_units(self, test_units: Iterable[str], reason: str) -> int:
         """Delete every recording of *test_units*; the count deleted."""
         wanted = tuple(test_units)
         evicted = await self._call(lambda conn: _delete_where_in(conn, 'test_unit_recordings', 'test_unit', wanted))
@@ -381,7 +383,7 @@ class TestUnitStore:
         logger.warning('verify_cache.units.evict programs=%d builds=%d reason=%s', len(wanted), evicted, reason)
         return evicted
 
-    async def prune(self) -> PrunedUnits:
+    async def prune(self) -> PrunedTestUnits:
         """Delete every recording and build recording that has expired."""
         cutoff = self._clock() - RECORDING_MAX_AGE
         pruned = await self._call(lambda conn: _prune(conn, cutoff))
@@ -485,7 +487,7 @@ def _inserted_id(cursor: sqlite3.Cursor) -> int:
 def _record_runs(
     conn: sqlite3.Connection, runs: tuple[RecordedRun, ...], host: str, evidence_event_id: int, run_id: str,
     now: datetime,
-) -> tuple[UnitRecording, ...]:
+) -> tuple[TestUnitRecording, ...]:
     _prune(conn, now - RECORDING_MAX_AGE)
     recorded = []
     for run in runs:
@@ -501,7 +503,7 @@ def _record_runs(
                 run.ran_at.isoformat(), host, evidence_event_id, run_id, now.isoformat(),
             ),
         )
-        recorded.append(UnitRecording(_inserted_id(cursor), run, host, evidence_event_id, run_id, now))
+        recorded.append(TestUnitRecording(_inserted_id(cursor), run, host, evidence_event_id, run_id, now))
     return tuple(recorded)
 
 
@@ -517,8 +519,8 @@ _RECORDING_SELECT = (
 
 def _recordings(
     conn: sqlite3.Connection, test_units: tuple[str, ...], cutoff: datetime,
-) -> Mapping[str, tuple[UnitRecording, ...]]:
-    found: dict[str, list[UnitRecording]] = {}
+) -> Mapping[str, tuple[TestUnitRecording, ...]]:
+    found: dict[str, list[TestUnitRecording]] = {}
     for chunk in _chunks(test_units):
         rows = conn.execute(
             f'{_RECORDING_SELECT} WHERE r.test_unit IN ({_placeholders(chunk)}) '
@@ -526,12 +528,12 @@ def _recordings(
             (*chunk, cutoff.isoformat()),
         )
         for row in rows:
-            recording = _unit_recording(row)
+            recording = _test_unit_recording(row)
             found.setdefault(recording.run.test_unit, []).append(recording)
     return MappingProxyType({unit: tuple(found[unit]) for unit in dict.fromkeys(test_units) if unit in found})
 
 
-def _unit_recording(row: tuple[Any, ...]) -> UnitRecording:
+def _test_unit_recording(row: tuple[Any, ...]) -> TestUnitRecording:
     (
         recording_id, test_unit, unit_class, code, command, launch, observations, outputs,
         cpu_seconds, wall_seconds, ran_at, host, evidence_event_id, run_id, recorded_at,
@@ -543,7 +545,7 @@ def _unit_recording(row: tuple[Any, ...]) -> UnitRecording:
         test_unit=test_unit,
         unit_class=TestUnitClass(unit_class),
         code=tuple(str(identity) for identity in json.loads(code)),
-        command=UnitCommand.from_wire(json.loads(command), f'{where}.command'),
+        command=TestUnitCommand.from_wire(json.loads(command), f'{where}.command'),
         launch=RecordedLaunch.from_wire(json.loads(launch), f'{where}.launch'),
         observations=_observations(json.loads(observations), f'{where}.observations'),
         outputs=tuple(RecordedOutput.from_wire(output, f'{where}.outputs') for output in json.loads(outputs)),
@@ -551,7 +553,7 @@ def _unit_recording(row: tuple[Any, ...]) -> UnitRecording:
         wall_seconds=float(wall_seconds),
         ran_at=datetime.fromisoformat(ran_at),
     )
-    return UnitRecording(recording_id, run, host, evidence_event_id, run_id, datetime.fromisoformat(recorded_at))
+    return TestUnitRecording(recording_id, run, host, evidence_event_id, run_id, datetime.fromisoformat(recorded_at))
 
 
 # --- build recordings ----------------------------------------------------------------------------
@@ -632,7 +634,7 @@ def _delete_where_in(conn: sqlite3.Connection, table: str, column: str, values: 
     return deleted
 
 
-def _prune(conn: sqlite3.Connection, cutoff: datetime) -> PrunedUnits:
+def _prune(conn: sqlite3.Connection, cutoff: datetime) -> PrunedTestUnits:
     recordings = conn.execute(
         'DELETE FROM test_unit_recordings WHERE julianday(ran_at) < julianday(?)', (cutoff.isoformat(),),
     ).rowcount
@@ -640,7 +642,7 @@ def _prune(conn: sqlite3.Connection, cutoff: datetime) -> PrunedUnits:
         'DELETE FROM test_unit_builds WHERE julianday(built_at) < julianday(?)', (cutoff.isoformat(),),
     ).rowcount
     _drop_unreferenced_contents(conn)
-    return PrunedUnits(recordings, builds)
+    return PrunedTestUnits(recordings, builds)
 
 
 # --- pins and the loop's records -----------------------------------------------------------------

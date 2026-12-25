@@ -110,8 +110,10 @@ class DecisionReason(StrEnum):
     FAULT = 'fault'
 
 
-class UnitEnding(StrEnum):
+class TestUnitEnding(StrEnum):
     """How a unit ended; ``stopped`` is a stop by the runner."""
+
+    __test__ = False
 
     PASSED = 'passed'
     FAILED = 'failed'
@@ -378,8 +380,10 @@ def _limit_pair(raw: object, where: str) -> tuple[int | None, int | None]:
 
 
 @dataclass(frozen=True)
-class UnitCommand:
+class TestUnitCommand:
     """The command ``run`` started a unit with, outputs as placeholders (A8.4 Environment, Outputs)."""
+
+    __test__ = False
 
     argv: tuple[str, ...]
     start: ProcessStart
@@ -392,7 +396,7 @@ class UnitCommand:
         return {'argv': list(self.argv), 'start': self.start.to_wire()}
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'command') -> UnitCommand:
+    def from_wire(cls, raw: object, where: str = 'command') -> TestUnitCommand:
         fields = _Fields(raw, where, ('argv', 'start'))
         argv = fields.items('argv')
         if not all(isinstance(arg, str) for arg in argv):
@@ -450,7 +454,7 @@ class RecordedRun:
     test_unit: str
     unit_class: TestUnitClass
     code: tuple[str, ...]
-    command: UnitCommand
+    command: TestUnitCommand
     launch: RecordedLaunch
     observations: tuple[Observation, ...]
     outputs: tuple[RecordedOutput, ...]
@@ -484,7 +488,7 @@ class RecordedRun:
             test_unit=fields.text('test_unit'),
             unit_class=fields.choice('class', TestUnitClass),
             code=fields.texts('code'),
-            command=UnitCommand.from_wire(fields.mapping('command'), fields.at('command')),
+            command=TestUnitCommand.from_wire(fields.mapping('command'), fields.at('command')),
             launch=RecordedLaunch.from_wire(fields.mapping('launch'), fields.at('launch')),
             observations=fields.objects('observations', Observation.from_wire),
             outputs=fields.objects('outputs', RecordedOutput.from_wire),
@@ -945,16 +949,18 @@ _HOLDING: Final = frozenset({TestUnitDecision.REPLAY, TestUnitDecision.WOULD_REP
 
 
 @dataclass(frozen=True)
-class UnitReport:
+class TestUnitReport:
     """One unit of a session: what was decided and why, how it ended, its CPU and the tracer's,
     the recording that held (required for a replay or would-be replay; a unit that ran anyway,
     such as a drawn one, may cite it too), and the variables that differed from its recording's."""
+
+    __test__ = False
 
     test_unit: str
     unit_class: TestUnitClass
     decision: TestUnitDecision
     reason: DecisionReason
-    ended: UnitEnding
+    ended: TestUnitEnding
     cpu_seconds: float | None
     tracer_cpu_seconds: float | None
     cites: Citation | None
@@ -963,14 +969,14 @@ class UnitReport:
     def __post_init__(self) -> None:
         where = f'unit {self.test_unit!r}'
         require_test_unit(self.unit_class, self.test_unit, 'unit.test_unit')
-        if (self.decision is TestUnitDecision.REPLAY) != (self.ended is UnitEnding.REPLAYED):
+        if (self.decision is TestUnitDecision.REPLAY) != (self.ended is TestUnitEnding.REPLAYED):
             raise ValueError(f'{where}: decision {self.decision} with ended {self.ended}; only a replay ends replayed')
         if (self.decision in _HOLDING) != (self.reason is DecisionReason.HELD):
             raise ValueError(f'{where}: decision {self.decision} with reason {self.reason}; held is the reason of '
                              'a replay or a would-be replay alone')
         if self.decision in _HOLDING and self.cites is None:
             raise ValueError(f'{where}: decision {self.decision} cites no recording')
-        if self.ended is UnitEnding.REPLAYED and (self.cpu_seconds, self.tracer_cpu_seconds) != (None, None):
+        if self.ended is TestUnitEnding.REPLAYED and (self.cpu_seconds, self.tracer_cpu_seconds) != (None, None):
             raise ValueError(f'{where}: a replayed unit ran nothing, yet has cpu_seconds or tracer_cpu_seconds')
         _require_seconds(f'{where} cpu_seconds', self.cpu_seconds)
         _require_seconds(f'{where} tracer_cpu_seconds', self.tracer_cpu_seconds)
@@ -985,7 +991,7 @@ class UnitReport:
         }
 
     @classmethod
-    def from_wire(cls, raw: object, where: str = 'unit') -> UnitReport:
+    def from_wire(cls, raw: object, where: str = 'unit') -> TestUnitReport:
         fields = _Fields(raw, where, (
             'test_unit', 'class', 'decision', 'reason', 'ended', 'cpu_seconds', 'tracer_cpu_seconds',
             'cites', 'differed',
@@ -996,7 +1002,7 @@ class UnitReport:
             unit_class=fields.choice('class', TestUnitClass),
             decision=fields.choice('decision', TestUnitDecision),
             reason=fields.choice('reason', DecisionReason),
-            ended=fields.choice('ended', UnitEnding),
+            ended=fields.choice('ended', TestUnitEnding),
             cpu_seconds=fields.optional_number('cpu_seconds'),
             tracer_cpu_seconds=fields.optional_number('tracer_cpu_seconds'),
             cites=None if cites is None else Citation.from_wire(cites, fields.at('cites')),
@@ -1044,7 +1050,7 @@ class SessionReport:
     ending: SessionEnding
     built: tuple[ProgramTests, ...]
     left_out: tuple[ProgramTests, ...]
-    units: tuple[UnitReport, ...]
+    units: tuple[TestUnitReport, ...]
     recordings: tuple[RecordedRun, ...]
     builds: tuple[RecordedBuild, ...]
     not_recorded: Mapping[NotRecordedReason, int]
@@ -1105,7 +1111,7 @@ class SessionReport:
             ending=fields.choice('ending', SessionEnding),
             built=fields.objects('built', ProgramTests.from_wire),
             left_out=fields.objects('left_out', ProgramTests.from_wire),
-            units=fields.objects('units', UnitReport.from_wire),
+            units=fields.objects('units', TestUnitReport.from_wire),
             recordings=fields.objects('recordings', RecordedRun.from_wire),
             builds=fields.objects('builds', RecordedBuild.from_wire),
             not_recorded=MappingProxyType(not_recorded),

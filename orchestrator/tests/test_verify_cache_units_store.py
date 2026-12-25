@@ -35,7 +35,7 @@ def store(db_path: Path) -> units.TestUnitStore:
     return _store(db_path)
 
 
-async def _record(store: units.TestUnitStore, *runs: docs.RecordedRun, event: int = 7) -> tuple[units.UnitRecording, ...]:
+async def _record(store: units.TestUnitStore, *runs: docs.RecordedRun, event: int = 7) -> tuple[units.TestUnitRecording, ...]:
     return await store.record_runs(runs, host='runner-1', evidence_event_id=event, run_id='run-1')
 
 
@@ -95,7 +95,7 @@ class TestRecordings:
         unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
         await _record(store, run(unit), run(other))
 
-        await store.evict_units([unit], reason='missed_input')
+        await store.evict_test_units([unit], reason='missed_input')
 
         assert [recording.run.observations for recording in (await store.recordings([other]))[other]] == [OBSERVATIONS]
 
@@ -150,7 +150,7 @@ class TestExpiry:
 
         pruned = await _store(db_path, NOW + RECORDING_MAX_AGE + timedelta(days=1)).prune()
 
-        assert pruned == units.PrunedUnits(recordings=1, builds=1)
+        assert pruned == units.PrunedTestUnits(recordings=1, builds=1)
         assert await _store(db_path).recordings([rust_unit('beam::cantilever')]) == {}
         assert await _store(db_path).recordings([rust_unit('beam::plate')]) != {}
 
@@ -195,7 +195,7 @@ class TestEviction:
         unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
         await _record(store, run(unit), run(unit, ran_at=NOW - timedelta(hours=1)), run(other))
 
-        evicted = await store.evict_units([unit], reason='missed_input')
+        evicted = await store.evict_test_units([unit], reason='missed_input')
 
         assert evicted == 2
         assert list(await store.recordings([unit, other])) == [other]
@@ -204,7 +204,7 @@ class TestEviction:
     async def test_evicting_an_unrecorded_unit_removes_nothing(self, store):
         await _record(store, run())
 
-        assert await store.evict_units(['scripts/never.sh'], reason='missed_input') == 0
+        assert await store.evict_test_units(['scripts/never.sh'], reason='missed_input') == 0
 
 
 class TestPins:
