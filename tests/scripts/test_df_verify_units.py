@@ -15,13 +15,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import NoReturn
 
-import df_verify_units
 import pytest
 from orchestrator.verify_cache.units import client_setup, collector, journal
 from orchestrator.verify_cache.units import documents as docs
 from orchestrator.verify_cache.units.observations import Live, LiveCause, UnitWrite
 from orchestrator.verify_cache.units.store import Pin, PinSubject, TestUnitStore
 
+import df_verify_units
 from df_child_trace import Tracer
 
 pytestmark = pytest.mark.medium
