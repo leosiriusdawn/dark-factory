@@ -302,6 +302,9 @@ def repairing_steward(scene: MovedMainScene, log: StewardLog) -> type:
         def set_wip_probe(self, _probe: Any) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             rig = scene.rejoin
             pending = rig.escalations.get_by_task(TASK_ID, status='pending', level=0)

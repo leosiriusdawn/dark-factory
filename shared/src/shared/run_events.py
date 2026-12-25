@@ -29,6 +29,9 @@ class EventType(StrEnum):
     #   transcript_turns: the assistant records in the session transcript,
     #     several per round-trip and cumulative across resumes.
     # Definition: shared/src/shared/agentic_turns.py::count_agentic_turns.
+    # data['trigger'] records what caused the session; its shape and
+    # vocabulary are shared/src/shared/session_trigger.py::SessionTrigger, and
+    # a row without it predates task 12339.
     invocation_end = 'invocation_end'
     # Emitted by TaskWorkflow._invoke once per session that lost a required
     # per-invocation MCP server (plan-tools / verdict-tools; tasks 4175, 14083).

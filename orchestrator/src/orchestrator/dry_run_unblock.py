@@ -38,6 +38,7 @@ from shared.config_dir import TaskConfigDir
 from shared.git_async import GitResult, run_git
 from shared.git_read_rules import git_read_rules
 from shared.roles import RoleName
+from shared.session_trigger import SessionCause, SpawnSite, TriggerKind
 from shared.transcript_archive import archive_task_transcripts
 
 from orchestrator.agents.briefing import caller_agent_id
@@ -91,6 +92,8 @@ DRY_RUN_PROPOSAL_SCHEMA: dict[str, Any] = {
 }
 
 _ROLE: str = RoleName.UNBLOCK_AUTO.value
+_INVESTIGATION_TRIGGER = SessionCause(TriggerKind.UNCLASSIFIED).at(SpawnSite.DRY_RUN_UNBLOCK)
+"""An investigation names no vocabulary record as its cause: its spawners pass none."""
 
 _RISK_LABELS: frozenset[str] = frozenset({'low', 'medium', 'human-review-required'})
 _HUMAN_REVIEW_REQUIRED: str = 'human-review-required'
@@ -1154,6 +1157,11 @@ async def run_dry_run_unblock(
                     'status': entry.get('status', 'ok'),
                     'cost_basis': str(getattr(result, 'cost_basis', 'reported')),
                     'cost_delta_clamped': bool(getattr(result, 'cost_delta_clamped', False)),
+                    'input_tokens': result.input_tokens,
+                    'output_tokens': result.output_tokens,
+                    'cache_read_tokens': result.cache_read_tokens,
+                    'cache_create_tokens': result.cache_create_tokens,
+                    'trigger': _INVESTIGATION_TRIGGER.to_event_data(),
                 },
             )
         except Exception as exc:

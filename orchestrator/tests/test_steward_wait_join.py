@@ -110,6 +110,9 @@ def _gated_steward_class(
         def set_wip_probe(self, probe) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             pending = queue.get_by_task(TASK_ID, status='pending', level=0)
             if pending:

@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _session_trigger_doubles import DIRECT_REVIEW_CAUSE
 from shared.cli_result import AgentResult
 from shared.testing_elision import ends_in_elided
 
@@ -253,7 +254,7 @@ class TestReplanDispatch:
         reviews = MagicMock()
         reviews.format_for_replan.return_value = 'FEEDBACK'
 
-        await f.wf._replan(reviews)
+        await f.wf._replan(reviews, cause=DIRECT_REVIEW_CAUSE)
 
         f.briefing.build_replan_prompt.assert_awaited_once()
         assert f.briefing.build_replan_prompt.await_args.args == (f.wf.task, 'FEEDBACK')

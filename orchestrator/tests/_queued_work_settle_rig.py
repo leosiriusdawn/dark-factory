@@ -810,6 +810,9 @@ class _ResolvingSteward:
     def set_wip_probe(self, probe: object) -> None:
         pass
 
+    def set_cause_resolver(self, resolver) -> None:
+        pass
+
     async def start(self) -> None:
         for esc in self._queue.get_by_task(self._task_id, status='pending', level=0):
             self._queue.resolve(esc.id, 'Resolved by the scripted steward', resolved_by='scripted-steward')

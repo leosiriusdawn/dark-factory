@@ -69,6 +69,7 @@ from shared.cli_invoke import (
 )
 from shared.proc_group import terminate_process_group
 from shared.process_cost import next_resume_prior
+from shared.session_trigger import SessionCause, SessionTrigger, SpawnSite, TriggerKind
 from shared.wait_ledger import TimeLedger, bound_ledger
 
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
@@ -266,6 +267,7 @@ class TaskSteward:
         # and the wip-gated guards below default to wip=False in that case.
         self._outcome_channel: asyncio.Queue[PublishedStewardOutcome] | None = None
         self._wip_probe: Callable[[], Awaitable[bool]] | None = None
+        self._cause_resolver: Callable[[str], SessionTrigger | None] | None = None
         # The L0s this instance concluded, oldest first.
         self._handled: tuple[HandledL0, ...] = ()
 
@@ -307,6 +309,22 @@ class TaskSteward:
         via one shared primitive (``git_ops.worktree_has_unsaved_work``).
         """
         self._wip_probe = probe
+
+    def set_cause_resolver(self, resolver: Callable[[str], SessionTrigger | None]) -> None:
+        """Register the lookup, by escalation id, of the trigger a session answering an escalation the workflow filed records.
+
+        Wired by :meth:`TaskWorkflow._ensure_steward_started`, whose
+        triggers are already built at :attr:`SpawnSite.STEWARD`.  A session
+        answering an escalation the resolver does not know records the
+        escalation itself as its cause.
+        """
+        self._cause_resolver = resolver
+
+    def _session_trigger(self, escalation: Escalation) -> SessionTrigger:
+        known = self._cause_resolver(escalation.id) if self._cause_resolver else None
+        return known or SessionCause(
+            TriggerKind.ESCALATION, escalation_ids=(escalation.id,),
+        ).at(SpawnSite.STEWARD)
 
     def _publish_outcome(self, escalation: Escalation, outcome: StewardOutcome) -> None:
         """Record *escalation*'s conclusion and put *outcome*, tagged with its id, on the channel.
@@ -743,6 +761,8 @@ class TaskSteward:
             self.config.budgets.steward, self._remaining_lifetime_budget(),
         )
 
+        trigger = self._session_trigger(escalation)
+
         # Invoke with session persistence and cap-hit recovery
         result = await self._invoke_with_session(
             prompt=prompt,
@@ -789,6 +809,11 @@ class TaskSteward:
                     'cost_delta_clamped': result.cost_delta_clamped,
                     'budget_killed': result.subtype == BUDGET_EXHAUSTED_SUBTYPE,
                     'resume_fallbacks': result.resume_fallbacks,
+                    'input_tokens': result.input_tokens,
+                    'output_tokens': result.output_tokens,
+                    'cache_read_tokens': result.cache_read_tokens,
+                    'cache_create_tokens': result.cache_create_tokens,
+                    'trigger': trigger.to_event_data(),
                     # orchestrator/src/orchestrator/invocation_provenance.py
                     **invocation_provenance_data(result),
                 },

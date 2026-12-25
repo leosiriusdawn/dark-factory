@@ -31,6 +31,7 @@ from _lane_test_helpers import (
     wire_recovery_scheduler,
 )
 from _orch_helpers import wait_responsive
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import fixed_prompt
 from escalation.queue import EscalationQueue
 from shared.config_dir import TaskConfigDir
@@ -668,7 +669,7 @@ class TestWorkflowSpawnSitesHoldTheSpan:
         monkeypatch.setattr(
             'orchestrator.workflow.invoke_with_cap_retry', AsyncMock(side_effect=_agent),
         )
-        await TaskWorkflow._invoke(workflow, SIMPLE_TASK, fixed_prompt('p'), lane)
+        await TaskWorkflow._invoke(workflow, SIMPLE_TASK, fixed_prompt('p'), lane, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert seen == ['in_use'], 'AGENT site: _invoke must spawn inside lane_in_use'
         assert _lane_state(git_ops, lane) == 'assigned'

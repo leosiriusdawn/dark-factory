@@ -50,6 +50,7 @@ from types import MappingProxyType
 from typing import Any
 
 from shared.execution_path import ExecutionPath, declares_leaf_owner
+from shared.session_trigger import SpawnSite
 from shared.task_metadata import RoutingState
 
 from orchestrator.agents import roles
@@ -99,15 +100,20 @@ class PathSelection:
 
 @dataclass(frozen=True)
 class SingleSessionSpec:
-    """The role a single-session path dispatches and the plan-check site its plan is checked at."""
+    """The role a single-session path dispatches, the plan-check site its plan is checked at, and the spawn site its session records."""
 
     role: AgentRole
     plan_check_site: PlanCheckSite
+    spawn_site: SpawnSite
 
 
 _SINGLE_SESSION_SPECS: MappingProxyType[ExecutionPath, SingleSessionSpec] = MappingProxyType({
-    ExecutionPath.SIMPLE_TASK: SingleSessionSpec(roles.SIMPLE_TASK, PlanCheckSite.SIMPLE_TASK),
-    ExecutionPath.LEAF_OWNER: SingleSessionSpec(roles.LEAF_OWNER, PlanCheckSite.LEAF_OWNER),
+    ExecutionPath.SIMPLE_TASK: SingleSessionSpec(
+        roles.SIMPLE_TASK, PlanCheckSite.SIMPLE_TASK, SpawnSite.SIMPLE_TASK,
+    ),
+    ExecutionPath.LEAF_OWNER: SingleSessionSpec(
+        roles.LEAF_OWNER, PlanCheckSite.LEAF_OWNER, SpawnSite.LEAF_OWNER,
+    ),
 })
 
 

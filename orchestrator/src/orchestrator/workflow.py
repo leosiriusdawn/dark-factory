@@ -77,6 +77,13 @@ from shared.prompt_artifact import PromptArtifactStore, default_artifacts_root
 from shared.quality_series.rows import CharterClass
 from shared.route_rejection import RouteRejection
 from shared.session.records import build_session_slug
+from shared.session_trigger import (
+    CARRIED_KINDS,
+    SessionCause,
+    SessionTrigger,
+    SpawnSite,
+    TriggerKind,
+)
 from shared.task_claimant import compose_claimant_run_id
 from shared.task_fields import dependency_ids
 from shared.task_metadata import RetryLedger, RoutingDecisionMirror, RoutingState
@@ -1484,6 +1491,14 @@ def evaluate_merge_thrash(
 
 
 @dataclass(frozen=True)
+class RecordedMergeBlock:
+    """The blocked outcome a merge request recorded, which a rejoin's first merge attempt replays."""
+
+    outcome: MergeOutcome
+    request_id: str
+
+
+@dataclass(frozen=True)
 class FailedInvocation:
     """An agent invocation that returned without success: the role, the backend it
     ran on, what it returned, and the index of the same returned invocation in
@@ -1789,6 +1804,8 @@ class RanSession:
     result: AgentResult
     session_id: str
     resume_count: int
+    trigger: SessionTrigger
+    """The trigger this session recorded: a resume's names the session it resumed."""
 
 
 class TaskWorkflow:
@@ -1936,6 +1953,10 @@ class TaskWorkflow:
         # set_outcome_channel — replaces the escalation-queue forensic re-read
         # that _mark_blocked used to perform.
         self._steward_outcome_channel: asyncio.Queue[PublishedStewardOutcome] | None = None
+        # The trigger the steward session answering each escalation this
+        # dispatch filed with a known cause records, in place of the bare
+        # escalation (TaskSteward.set_cause_resolver).
+        self._steward_triggers: dict[str, SessionTrigger] = {}
         self._config_dir: TaskConfigDir | None = None
         # The prior dispatch's metadata.json fork point: Layer-B's discriminator,
         # and _plan()'s revalidation fallback for a plan with no trusted _base_commit.
@@ -1993,6 +2014,8 @@ class TaskWorkflow:
         self._verify_green_runner: str = LOCAL_RUNNER
         # The workflow_verify row that green emitted (task 5653), with the same lifetime.
         self._verify_green_event_id: int | None = None
+        # The task_verify_red row of the red the debugger is about to answer.
+        self._verify_red_event_id: int | None = None
         # Set by _verify_debugfix_loop when a failure is classified as inherited
         # from main (preexisting break).  Read at the call site (run()) to route
         # _mark_blocked with dedupe_fingerprint instead of the generic reason.
@@ -2148,12 +2171,19 @@ class TaskWorkflow:
         # The resume_count _invoke wrote to that session's sidecar, carried by
         # the γ progress-resume arm so the count never regresses mid-run.
         self._last_invoke_resume_count: int = 0
+        # The trigger that session recorded, which the γ progress-resume arm
+        # carries so the resumed session records it again.
+        self._last_invoke_trigger: SessionTrigger | None = None
+        # The trigger the pending resume's session recorded; None when it
+        # recorded none (a sidecar from before v3).
+        self._pending_resume_trigger: SessionTrigger | None = None
         if resume_session_id:
             self._arm_pending_resume(
                 resume_session_id.get('session_id'),
                 resume_session_id.get('role'),
                 resume_count=int(resume_session_id.get('resume_count', 0) or 0),
                 prompt=None,
+                trigger=self._recorded_resume_trigger(resume_session_id),
             )
 
         # Architect's Claude session_id (the --session-id UUID), stashed in
@@ -3381,7 +3411,7 @@ class TaskWorkflow:
         """Record the red verdict *result* of verify attempt *attempt_id* as a task_verify_red row."""
         if self.event_store is None:
             return
-        await record_task_verify_red(
+        self._verify_red_event_id = await record_task_verify_red(
             self.event_store, self.git_ops,
             task_id=self.task_id,
             attempt=attempt_id,
@@ -4458,9 +4488,8 @@ class TaskWorkflow:
                 # implementer's briefing/_task_files never reflect the
                 # expanded scope. granted_files is read from resolved
                 # escalation records, not from the prose in `carried`.
-                grants = await self._collect_granted_files(
-                    answering=ended_round | {item.escalation_id for item in carried if item.answered_this_round},
-                )
+                answering = ended_round | {item.escalation_id for item in carried if item.answered_this_round}
+                grants = await self._collect_granted_files(answering=answering)
                 if grants.granted:
                     plan = self._adopt_live_plan()
                     current_files = plan.get('files', [])
@@ -4524,12 +4553,15 @@ class TaskWorkflow:
                     IMPLEMENTER, build_resume_prompt,
                     boundary=ScopeBoundary.ESCALATION_RESUME,
                     iteration=self.metrics.execute_iterations,
+                    trigger=self._carry_pass_cause(
+                        self._escalation_resume_cause(answering, carried),
+                    ).at(SpawnSite.IMPLEMENTER_ESCALATION_RESUME),
                 )
                 continue
             return outcome
 
     async def _merge_and_finalise(
-        self, branch_name: str, *, repair_first: MergeOutcome | None = None,
+        self, branch_name: str, *, repair_first: RecordedMergeBlock | None = None,
     ) -> WorkflowOutcome:
         """Run the MERGE phase and, on success, the SUCCESS/finalise tail.
 
@@ -4898,7 +4930,13 @@ class TaskWorkflow:
             self.event_store, task_id=self.task_id, stamp=record.stamp, step=entry.step,
         )
         self.plan = plan
-        return await self._merge_and_finalise(branch_name, repair_first=entry.repair_first)
+        return await self._merge_and_finalise(
+            branch_name,
+            repair_first=(
+                None if entry.repair_first is None
+                else RecordedMergeBlock(entry.repair_first, record.stamp.request_id)
+            ),
+        )
 
     def _merge_rejoin_record(self) -> MergeRejoinRecord | None:
         try:
@@ -5043,7 +5081,7 @@ class TaskWorkflow:
         return verify.passed
 
     async def _run_merge_phase(
-        self, branch_name: str, *, repair_first: MergeOutcome | None = None,
+        self, branch_name: str, *, repair_first: RecordedMergeBlock | None = None,
     ) -> WorkflowOutcome | None:
         """Execute the MERGE phase. Returns None to fall through to SUCCESS.
 
@@ -5274,7 +5312,7 @@ class TaskWorkflow:
         )
 
     async def _merge_attempt(
-        self, branch_name: str, replay: MergeOutcome | None,
+        self, branch_name: str, replay: RecordedMergeBlock | None,
     ) -> WorkflowOutcome:
         """One attempt of the merge phase: replay a recorded blocked outcome, or rebase and submit."""
         self._backstop_refusal = None
@@ -5284,7 +5322,9 @@ class TaskWorkflow:
             # pre-enqueue stamps cleared as at the enqueue boundary, so a long
             # steward repair does not age them into the merge-phase strand sweep.
             await self._leave_pre_enqueue_window()
-            return await self._handle_blocked_merge_outcome(replay, merge_phase=True)
+            return await self._handle_blocked_merge_outcome(
+                replay.outcome, merge_phase=True, request_id=replay.request_id,
+            )
         # task 2753: re-stamp the in-memory pre-enqueue MERGE-phase stamp
         # (first written at merge entry, task 4589) at the top of every
         # attempt: each REQUEUED retry opens a new pre-enqueue window
@@ -5489,6 +5529,7 @@ class TaskWorkflow:
         """The settle's merger port: the merge-conflict agent resolves a paused replay in place and stages it."""
         return await self._merger_disposition_on(
             partial(self.briefing.build_paused_replay_prompt, paused.conflicted_paths, paused.onto or 'main'),
+            trigger=SessionCause(TriggerKind.CONFLICT).at(SpawnSite.MERGER_SETTLE),
         )
 
     async def _leave_pre_enqueue_window(self) -> None:
@@ -6104,6 +6145,7 @@ class TaskWorkflow:
         *,
         boundary: ScopeBoundary,
         iteration: int,
+        trigger: SessionTrigger,
     ) -> AgentResult:
         """Run one session of a writer *role* that holds ``report_missing_plan_file``.
 
@@ -6118,7 +6160,9 @@ class TaskWorkflow:
         assert self.worktree is not None
         waiting = self._scope_drift_waiting
         fresh = self._pending_resume_for(role) is None
-        result = await self._invoke(role, partial(build_prompt, waiting), self.worktree)
+        result = await self._invoke(
+            role, partial(build_prompt, waiting), self.worktree, trigger=trigger,
+        )
         if waiting is not None and fresh and _session_took_turn(result):
             self._hold_scope_drift_brief(None)
         await self._apply_scope_requests(role=role.name, boundary=boundary, iteration=iteration)
@@ -6202,6 +6246,37 @@ class TaskWorkflow:
             return None
         return self._pending_resume_session_id or None
 
+    def _escalation_resume_cause(
+        self, answering: set[str], carried: tuple[CarriedResolution, ...],
+    ) -> SessionCause:
+        """What an escalation resume answers: the round's escalations, else those it carries.
+
+        With neither, the resume is recorded unclassified and logged, never refused.
+        """
+        ids = sorted(answering) or sorted({item.escalation_id for item in carried})
+        if ids:
+            return SessionCause(TriggerKind.ESCALATION, escalation_ids=tuple(ids))
+        logger.warning(
+            'Task %s: an escalation resume names no escalation it answers; '
+            'its session is recorded unclassified',
+            self.task_id,
+        )
+        return SessionCause(TriggerKind.UNCLASSIFIED)
+
+    def _pass_cause(self) -> SessionCause:
+        """The task's current pass cause: the persisted one, first_attempt until a rework cause replaces it."""
+        persisted = self.artifacts.read_session_cause() if self.artifacts is not None else None
+        return persisted or SessionCause(TriggerKind.FIRST_ATTEMPT)
+
+    def _carry_pass_cause(self, cause: SessionCause) -> SessionCause:
+        """Make *cause* the pass cause the task's later sessions record, persisted across dispatches; returns it.
+
+        A cause no carried site may record (unclassified) leaves the pass cause as it was.
+        """
+        if cause.kind in CARRIED_KINDS and self.artifacts is not None:
+            self.artifacts.write_session_cause(cause)
+        return cause
+
     def _arm_pending_resume(
         self,
         session_id: str | None,
@@ -6209,17 +6284,39 @@ class TaskWorkflow:
         *,
         resume_count: int,
         prompt: str | None,
+        trigger: SessionTrigger | None,
     ) -> None:
         self._pending_resume_session_id = session_id
         self._pending_resume_role = role
         self._pending_resume_count = resume_count
         self._pending_resume_prompt = prompt
+        self._pending_resume_trigger = trigger
 
     def _clear_pending_resume(self) -> None:
         self._pending_resume_session_id = None
         self._pending_resume_role = None
         self._pending_resume_count = 0
         self._pending_resume_prompt = None
+        self._pending_resume_trigger = None
+
+    def _recorded_resume_trigger(self, sidecar: Mapping[str, Any]) -> SessionTrigger | None:
+        """The trigger the recovered *sidecar*'s session recorded, or None, with a WARNING, when it recorded none readable."""
+        payload = sidecar.get('trigger')
+        if payload is None:
+            reason = 'it recorded no trigger'
+        elif not isinstance(payload, Mapping):
+            reason = f'its trigger is not a mapping: {payload!r}'
+        else:
+            try:
+                return SessionTrigger.from_event_data(payload)
+            except ValueError as exc:
+                reason = f'its trigger is malformed: {exc}'
+        logger.warning(
+            'Task %s: the recovered session %s has no readable trigger (%s); '
+            'an adopted resume records unclassified',
+            self.task_id, sidecar.get('session_id'), reason,
+        )
+        return None
 
     async def _brief_contested_scope_drift(self) -> bool:
         """Run a fresh session to deliver a contested report no writer received; True when one ran.
@@ -6254,6 +6351,7 @@ class TaskWorkflow:
         await self._invoke_writer(
             IMPLEMENTER, build_prompt,
             boundary=ScopeBoundary.FOLLOWUP, iteration=self.metrics.execute_iterations,
+            trigger=SessionCause(TriggerKind.UNCLASSIFIED).at(SpawnSite.IMPLEMENTER_SCOPE_DRIFT_FOLLOWUP),
         )
         assert self.artifacts is not None
         provenance = await self._iteration_commit_provenance(pre_head)
@@ -6794,7 +6892,10 @@ class TaskWorkflow:
         if before_plan is None:
             assert build_prompt is not None
             check = partial(self._validate_prerequisites_or_block, 'initial plan')
-            if outcome := await self._run_architect_for_plan(build_prompt, completion_spent=completion_spent):
+            if outcome := await self._run_architect_for_plan(
+                build_prompt, completion_spent=completion_spent,
+                trigger=self._pass_cause().at(SpawnSite.ARCHITECT_PLAN),
+            ):
                 return outcome
             if outcome := await check():
                 return outcome
@@ -6945,6 +7046,7 @@ class TaskWorkflow:
 
     async def _run_architect_for_plan(
         self, build_prompt: PromptBuilder, *, completion_spent: bool = False,
+        trigger: SessionTrigger,
     ) -> WorkflowOutcome | None:
         """Invoke the architect; ``None`` once a confirmed plan with steps is in ``self.plan``.
 
@@ -6981,6 +7083,7 @@ class TaskWorkflow:
                         self.artifacts.peek_plan_model(),
                     ),
                     self.worktree,
+                    trigger=trigger,
                 )
 
                 if not result.success:
@@ -7191,7 +7294,7 @@ class TaskWorkflow:
                 'attempting repair prompt',
                 self.task_id,
             )
-            repaired = await self._repair_plan_schema()
+            repaired = await self._repair_plan_schema(cause=trigger.cause)
             if repaired:
                 self.plan = self.artifacts.read_plan()
 
@@ -7262,6 +7365,7 @@ class TaskWorkflow:
             )
             return await self._run_architect_for_plan(
                 self._completion_prompt_builder(), completion_spent=True,
+                trigger=self._pass_cause().at(SpawnSite.ARCHITECT_PLAN_COMPLETION),
             )
         return await self._handle_no_plan_failure(
             'Planning stalled: the plan is still partial after its completion pass '
@@ -7298,7 +7402,10 @@ class TaskWorkflow:
                 growth=growth, branch_touched=await self._branch_touched(),
             )
 
-        return await self._revise_plan_keeping_done_steps(existing_plan, build)
+        site = SpawnSite.ARCHITECT_PLAN_REVISION if growth is None else SpawnSite.ARCHITECT_GROWTH_REVALIDATION
+        return await self._revise_plan_keeping_done_steps(
+            existing_plan, build, trigger=self._pass_cause().at(site),
+        )
 
     async def _own_commit_count(self) -> int | None:
         """How many commits the task's own work carries (``_own_work_base()..HEAD``); None when HEAD or the count is unreadable."""
@@ -7439,13 +7546,13 @@ class TaskWorkflow:
         )
 
     async def _revise_plan_keeping_done_steps(
-        self, before: dict, build: RevalidationPromptBuilder,
+        self, before: dict, build: RevalidationPromptBuilder, *, trigger: SessionTrigger,
     ) -> WorkflowOutcome | None:
         """Until β, the prerequisite check and the declared-defect plan check pass, every exit puts *before* back, so the next dispatch revalidates under β instead of taking the completion pass or fresh-plan branch."""
-        check = partial(self._check_revised_plan, before, build)
+        check = partial(self._check_revised_plan, before, build, trigger=trigger)
         try:
             outcome = (
-                await self._run_architect_for_plan(partial(build, None))
+                await self._run_architect_for_plan(partial(build, None), trigger=trigger)
                 or await check()
                 or await self._gate_plan_on_declared_defects(PlanCheckSite.PLAN, 'initial plan', revalidate=check)
             )
@@ -7457,11 +7564,11 @@ class TaskWorkflow:
         return outcome
 
     async def _check_revised_plan(
-        self, before: dict, build: RevalidationPromptBuilder,
+        self, before: dict, build: RevalidationPromptBuilder, *, trigger: SessionTrigger,
     ) -> WorkflowOutcome | None:
         """β, then the prerequisite check, over the plan an architect pass left on the revalidation branch."""
         return (
-            await self._enforce_done_step_integrity(before, build)
+            await self._enforce_done_step_integrity(before, build, trigger=trigger)
             or await self._validate_prerequisites_or_block('initial plan')
         )
 
@@ -7477,7 +7584,7 @@ class TaskWorkflow:
             )
 
     async def _enforce_done_step_integrity(
-        self, before: dict, build: RevalidationPromptBuilder,
+        self, before: dict, build: RevalidationPromptBuilder, *, trigger: SessionTrigger,
     ) -> WorkflowOutcome | None:
         """The revalidation β check (``plans/task-amendment-delivery-prd.md`` C5).
 
@@ -7489,7 +7596,7 @@ class TaskWorkflow:
         verdict = check_done_step_integrity(before, await self._reconciled_plan())
         if verdict.passed:
             return None
-        if outcome := await self._run_architect_for_plan(partial(build, verdict)):
+        if outcome := await self._run_architect_for_plan(partial(build, verdict), trigger=trigger):
             return outcome
         verdict = check_done_step_integrity(before, await self._reconciled_plan())
         if verdict.passed:
@@ -8043,7 +8150,9 @@ class TaskWorkflow:
         build_prompt = self._single_session_prompt_builder(path, role)
 
         try:
-            result = await self._invoke(role, build_prompt, self.worktree)
+            result = await self._invoke(
+                role, build_prompt, self.worktree, trigger=self._pass_cause().at(spec.spawn_site),
+            )
         except Exception as exc:  # fall through to architect
             logger.warning(
                 'Task %s: %s invocation failed (%s) — '
@@ -8351,7 +8460,7 @@ class TaskWorkflow:
             )
         return None
 
-    async def _repair_plan_schema(self) -> bool:
+    async def _repair_plan_schema(self, *, cause: SessionCause) -> bool:
         """One-shot architect pass that restructures a plan missing ``steps``.
 
         The architect reads the plan from ``.task/plan.json``. Completeness is
@@ -8366,7 +8475,10 @@ class TaskWorkflow:
 
         build_prompt = partial(self.briefing.build_plan_schema_repair_prompt, self.task)
         try:
-            await self._invoke(ARCHITECT, build_prompt, self.worktree)
+            await self._invoke(
+                ARCHITECT, build_prompt, self.worktree,
+                trigger=cause.at(SpawnSite.ARCHITECT_SCHEMA_REPAIR),
+            )
         except Exception as e:
             logger.warning(
                 'Task %s: repair prompt invocation failed: %s',
@@ -8491,7 +8603,9 @@ class TaskWorkflow:
         self.artifacts.reopen_plan()
         live_task = await self._task_with_live_defect_records()
         build_prompt = partial(self.briefing.build_defect_plan_repair_prompt, live_task, check)
-        outcome = await self._run_architect_for_plan(build_prompt)
+        outcome = await self._run_architect_for_plan(
+            build_prompt, trigger=self._pass_cause().at(SpawnSite.ARCHITECT_DEFECT_PLAN_REPAIR),
+        )
         if outcome is WorkflowOutcome.REQUEUED:
             self.artifacts.set_review_counters(defect_plan_repairs_total=spent)
         return outcome
@@ -10752,10 +10866,11 @@ class TaskWorkflow:
             self.config, self.task.get('metadata'), task_id=self.task_id,
         )
 
-    def _emit_review_completed(self, cycle: int, reviews: ReviewAggregation) -> None:
+    def _emit_review_completed(self, cycle: int, reviews: ReviewAggregation) -> int | None:
+        """Emit cycle *cycle*'s review_completed row; its id, or None when no row was written."""
         if self.event_store is None:
-            return
-        self.event_store.emit(
+            return None
+        return self.event_store.emit(
             EventType.review_completed,
             task_id=self.task_id,
             phase='review',
@@ -11113,7 +11228,13 @@ class TaskWorkflow:
                     # the next REVIEW is scoped to (task 2750).  Co-located with
                     # the reviews-amend archive + set_review_counters above.
                     pre_amendment_head = await self._get_head_commit()
-                    amend_ok = await self._amend(in_scope, amendment_round)
+                    # The cycle the closing review_completed row will carry.
+                    amend_ok = await self._amend(
+                        in_scope, amendment_round,
+                        cause=self._carry_pass_cause(
+                            SessionCause(TriggerKind.REVIEW_ISSUES, review_cycle=review_cycle + 1),
+                        ),
+                    )
                     if not amend_ok and self.escalation_queue is None:
                         return await self._mark_blocked(
                             'The suggestion amendment overwrote the plan, and '
@@ -11175,7 +11296,10 @@ class TaskWorkflow:
                 self.artifacts.set_review_counters(
                     review_cycles_total=review_cycle
                 )
-            self._emit_review_completed(review_cycle, reviews)
+            review_cause = SessionCause(
+                TriggerKind.REVIEW_ISSUES, review_cycle=review_cycle,
+                event_id=self._emit_review_completed(review_cycle, reviews),
+            )
 
             # Archive reviews from this cycle before re-plan overwrites them
             if self.artifacts:
@@ -11193,7 +11317,7 @@ class TaskWorkflow:
                         reviews, used_ctx, amendment_round,
                     )
                 if (capped := await self._amend_or_block_at_review_cap(
-                    reviews, used_ctx, amendment_round,
+                    reviews, used_ctx, amendment_round, cause=review_cause,
                 )) is not None:
                     return capped
                 amendment_round += 1
@@ -11204,7 +11328,9 @@ class TaskWorkflow:
                 f'Task {self.task_id}: review cycle {review_cycle}, '
                 f'{len(reviews.blocking_issues)} blocking issues'
             )
-            if outcome := await self._apply_review_replan(reviews):
+            if outcome := await self._apply_review_replan(
+                reviews, cause=self._carry_pass_cause(review_cause),
+            ):
                 return outcome
             # Task 2874: the architect may have WIDENED plan.files while
             # addressing review feedback ("you may add new steps"), so route
@@ -11237,7 +11363,7 @@ class TaskWorkflow:
                 )
             self.metrics.review_cycles += 1
 
-    async def _apply_review_replan(self, reviews) -> WorkflowOutcome | None:
+    async def _apply_review_replan(self, reviews, *, cause: SessionCause) -> WorkflowOutcome | None:
         """Re-plan from *reviews*; an outcome when the replan blocks, None once its plan is stamped.
 
         The replan is a step-set pass like any other: a plan it leaves PARTIAL
@@ -11249,7 +11375,7 @@ class TaskWorkflow:
         """
         assert self.artifacts is not None
         pre = self.artifacts.read_plan_model()
-        await self._replan(reviews)
+        await self._replan(reviews, cause=cause)
         plan = self.artifacts.read_plan_model()
         if (
             plan is not None and plan.state is PlanState.PARTIAL
@@ -11672,6 +11798,7 @@ class TaskWorkflow:
                 partial(self._build_implementer_prompt, rebase_notice),
                 boundary=ScopeBoundary.EXECUTE,
                 iteration=self.metrics.execute_iterations + 1,
+                trigger=self._pass_cause().at(SpawnSite.IMPLEMENTER_ITERATION),
             )
             self.metrics.execute_iterations += 1
 
@@ -11873,6 +12000,7 @@ class TaskWorkflow:
                     IMPLEMENTER.name,
                     resume_count=self._last_invoke_resume_count,
                     prompt=PROGRESS_TIMEOUT_RESUME_PROMPT,
+                    trigger=self._last_invoke_trigger,
                 )
                 logger.info(
                     'Task %s: implementer timed out with progress '
@@ -12197,7 +12325,10 @@ class TaskWorkflow:
 
         pre_cost = self.metrics.total_cost_usd
         try:
-            result = await self._invoke(JUDGE, build_prompt, self.worktree)
+            result = await self._invoke(
+                JUDGE, build_prompt, self.worktree,
+                trigger=self._pass_cause().at(SpawnSite.COMPLETION_JUDGE),
+            )
         except Exception as exc:
             logger.warning(
                 f'Task {self.task_id}: judge invocation raised '
@@ -13134,6 +13265,7 @@ class TaskWorkflow:
         footprint on resume (see Task-1883 A1 root-cause analysis).
         """
         assert self.worktree is not None
+        self._verify_red_event_id = None
 
         max_attempts = self.config.verify_infra_retry_max_attempts
         backoff_base = self.config.verify_infra_retry_backoff_secs
@@ -13497,6 +13629,9 @@ class TaskWorkflow:
             debug_result = await self._invoke_writer(
                 DEBUGGER, build_prompt,
                 boundary=ScopeBoundary.DEBUG_FIX, iteration=verify_attempt,
+                trigger=SessionCause(
+                    TriggerKind.TASK_VERIFY_RED, event_id=self._verify_red_event_id,
+                ).at(SpawnSite.DEBUGGER),
             )
 
             # Write debugger iteration log entry
@@ -13559,6 +13694,7 @@ class TaskWorkflow:
                 return prompt
             return await self._invoke(
                 BLOCKER_SEVERITY_CHECKER, build_prompt, worktree, output_schema=schema,
+                trigger=self._pass_cause().at(SpawnSite.BLOCKER_SEVERITY_CHECK),
             )
 
         outcome = await check_blocker_severity(
@@ -13739,6 +13875,7 @@ class TaskWorkflow:
             result = await self._invoke(
                 RESETTLED_ADJUDICATOR, build_prompt, self.worktree,
                 output_schema=schema,
+                trigger=self._pass_cause().at(SpawnSite.RESETTLED_ADJUDICATOR),
             )
         except Exception as exc:
             logger.warning(
@@ -14158,7 +14295,9 @@ class TaskWorkflow:
         # verdicts/ artifact and an ERROR reviews/ mirror seconds later.
         # Salvage must therefore run here, BEFORE any respawn.
         try:
-            result = await self._invoke(role, build_prompt, self.worktree)
+            result = await self._invoke(
+                role, build_prompt, self.worktree, trigger=self._pass_cause().at(SpawnSite.REVIEWER),
+            )
         except (
             TimeoutError,
             AllAccountsCappedException,
@@ -14351,7 +14490,7 @@ class TaskWorkflow:
                 in_scope.append(s)
         return in_scope
 
-    async def _replan(self, reviews) -> None:
+    async def _replan(self, reviews, *, cause: SessionCause) -> None:
         """Feed review feedback back to architect for re-planning.
 
         The architect answers reviewer findings, which are judged against every
@@ -14369,7 +14508,9 @@ class TaskWorkflow:
                 rulings=await self._escalation_rulings(ARCHITECT.name, since=None),
             )
 
-        await self._invoke(ARCHITECT, build_prompt, self.worktree)
+        await self._invoke(
+            ARCHITECT, build_prompt, self.worktree, trigger=cause.at(SpawnSite.ARCHITECT_REPLAN),
+        )
         self.plan = self.artifacts.read_plan()
 
     async def _commit_amendment_wip(self, amendment_round: int) -> str | None:
@@ -14425,6 +14566,7 @@ class TaskWorkflow:
     async def _amend(
         self, issues: list[dict], amendment_round: int,
         *, findings: AmendmentFindings = AmendmentFindings.SUGGESTIONS,
+        cause: SessionCause,
     ) -> bool:
         """Invoke the implementer to address *issues*, the review findings *findings* names.
 
@@ -14470,6 +14612,7 @@ class TaskWorkflow:
         await self._invoke_writer(
             IMPLEMENTER, build_prompt,
             boundary=ScopeBoundary.AMENDMENT, iteration=self.metrics.execute_iterations,
+            trigger=cause.at(SpawnSite.IMPLEMENTER_AMEND),
         )
 
         provenance = await self._iteration_commit_provenance(pre_head)
@@ -14579,7 +14722,10 @@ class TaskWorkflow:
         assert self.artifacts is not None
         pre_narrow_plan = self.artifacts.read_plan()
         try:
-            result = await self._invoke(ARCHITECT, build_prompt, self.worktree)
+            result = await self._invoke(
+                ARCHITECT, build_prompt, self.worktree,
+                trigger=self._pass_cause().at(SpawnSite.ARCHITECT_PLAN_NARROWING),
+            )
             candidate = self._narrowing_candidate(result, before)
         except BaseException:
             self.artifacts.write_plan(pre_narrow_plan)
@@ -15198,8 +15344,11 @@ class TaskWorkflow:
             return await self._resolve_and_resubmit(
                 branch_name, result.conflict_details,
                 merge_phase=merge_phase, may_skip_merger=not after_merger_skip,
+                request_id=merge_request.request_id,
             )
-        return await self._handle_blocked_merge_outcome(result, merge_phase=merge_phase)
+        return await self._handle_blocked_merge_outcome(
+            result, merge_phase=merge_phase, request_id=merge_request.request_id,
+        )
 
     async def _route_main_health_red(
         self, result: MergeOutcome, *, merge_phase: bool,
@@ -15214,9 +15363,13 @@ class TaskWorkflow:
         return await self._auto_heal_main_health(result, merge_phase=merge_phase)
 
     async def _handle_blocked_merge_outcome(
-        self, result: MergeOutcome, *, merge_phase: bool,
+        self, result: MergeOutcome, *, merge_phase: bool, request_id: str | None,
     ) -> WorkflowOutcome:
-        """Route a ``blocked`` merge outcome: the live submit's and a red-verify rejoin's one handling."""
+        """Route a ``blocked`` merge outcome: the live submit's and a red-verify rejoin's one handling.
+
+        *request_id* names the merge request the outcome answers, when known;
+        the steward session that fixes a generic block records it.
+        """
         # ``blocked`` — but first check for the worktree-missing race: if a
         # human resolved the task out-of-band (``done`` OR ``cancelled``) and
         # removed the worktree while the merge was in flight, the merge worker
@@ -15375,6 +15528,7 @@ class TaskWorkflow:
         # L1 suppresses the escalation at either has_open_l1 gate.  Threading the
         # real review-category into _mark_blocked (not the default 'task_failure')
         # also makes the signature-aware L1 dedup meaningful.
+        merge_blocked_id: int | None = None
         if self.event_store:
             data = {
                 'reason': result.reason[:500],
@@ -15384,13 +15538,17 @@ class TaskWorkflow:
             }
             if result.conflict_evidence is not None:
                 data.update(result.conflict_evidence.to_event_payload())
-            self.event_store.emit(
+            merge_blocked_id = self.event_store.emit(
                 EventType.merge_blocked,
                 task_id=self.task_id, phase=self.state.value, data=data,
             )
+        merge_red = self._carry_pass_cause(SessionCause(
+            TriggerKind.MERGE_RED, merge_request_id=request_id, event_id=merge_blocked_id,
+        ))
         return await self._mark_blocked(
             result.reason, merge_phase=merge_phase, category=category,
             verify_failure=verify_failure_key(result.failure_category, result.failure_cause_hint),
+            steward_cause=merge_red,
         )
 
     async def _spawn_main_health_fix_task(self, brk: MainBreak, escalation_id: str) -> None:
@@ -15660,6 +15818,7 @@ class TaskWorkflow:
     async def _resolve_and_resubmit(
         self, branch_name: str, conflict_details: str,
         *, merge_phase: bool = False, may_skip_merger: bool = True,
+        request_id: str | None = None,
     ) -> WorkflowOutcome:
         """Resolve merge conflicts in the task worktree, then re-submit.
 
@@ -15682,6 +15841,9 @@ class TaskWorkflow:
             return skipped
         merger_result, verdict = await self._invoke_merger(
             partial(self.briefing.build_merger_prompt, conflict_details),
+            trigger=SessionCause(TriggerKind.CONFLICT, merge_request_id=request_id).at(
+                SpawnSite.MERGER_CONFLICT,
+            ),
         )
 
         if not merger_result.success or verdict is None:
@@ -15783,7 +15945,7 @@ class TaskWorkflow:
         )
 
     async def _invoke_merger(
-        self, build_brief: Callable[[str], Awaitable[str]],
+        self, build_brief: Callable[[str], Awaitable[str]], *, trigger: SessionTrigger,
     ) -> tuple[AgentResult, dict | None]:
         """Run MERGER on the brief *build_brief* writes from the task's intent: its result, and its disposition when trustworthy.
 
@@ -15799,7 +15961,7 @@ class TaskWorkflow:
         # I-FRESH: never consume a stale verdict from a prior invocation on
         # this same worktree.
         self.artifacts.clear_verdict('merger')
-        merger_result = await self._invoke(MERGER, build_prompt, self.worktree)
+        merger_result = await self._invoke(MERGER, build_prompt, self.worktree, trigger=trigger)
 
         # Read the merger's structured disposition instead of grepping its
         # free-text output for "BLOCKED" (task 2483 / PRD task γ). Defensive
@@ -15838,13 +16000,17 @@ class TaskWorkflow:
         """A blocked verdict's reason, else the merger's output in its place."""
         return verdict.get('reason') or f'Merger blocked: {clip_cause(merger_result.output)}'
 
-    async def _merger_disposition(self, brief: str) -> MergerDisposition:
+    async def _merger_disposition(self, brief: str, *, trigger: SessionTrigger) -> MergerDisposition:
         """The dispatch_base MergerCall: MERGER on *brief*, read fail-safe."""
-        return await self._merger_disposition_on(partial(self.briefing.build_merger_prompt, brief))
+        return await self._merger_disposition_on(
+            partial(self.briefing.build_merger_prompt, brief), trigger=trigger,
+        )
 
-    async def _merger_disposition_on(self, build_brief: Callable[[str], Awaitable[str]]) -> MergerDisposition:
+    async def _merger_disposition_on(
+        self, build_brief: Callable[[str], Awaitable[str]], *, trigger: SessionTrigger,
+    ) -> MergerDisposition:
         """MERGER on the brief *build_brief* writes, its disposition read fail-safe."""
-        merger_result, verdict = await self._invoke_merger(build_brief)
+        merger_result, verdict = await self._invoke_merger(build_brief, trigger=trigger)
         if not merger_result.success or verdict is None:
             report = merger_failure_report(
                 merger_result, observed_at=datetime.now(UTC).isoformat(),
@@ -15877,8 +16043,9 @@ class TaskWorkflow:
             return None
         if conflict is None:
             return None
+        conflict_row_id: int | None = None
         if self.event_store:
-            self.event_store.emit(
+            conflict_row_id = self.event_store.emit(
                 EventType.dispatch_base_conflict,
                 task_id=self.task_id,
                 phase=self.state.value,
@@ -15887,7 +16054,12 @@ class TaskWorkflow:
         settlement = await settle_base_conflict(
             self.git_ops, self.worktree, conflict,
             branch=branch,
-            merger=self._merger_disposition,
+            merger=partial(
+                self._merger_disposition,
+                trigger=SessionCause(TriggerKind.CONFLICT, event_id=conflict_row_id).at(
+                    SpawnSite.MERGER_SETTLE,
+                ),
+            ),
         )
         if not settlement.settled:
             return await self._mark_blocked(
@@ -17200,6 +17372,8 @@ class TaskWorkflow:
         build_prompt: PromptBuilder,
         cwd: Path,
         output_schema: dict | None = None,
+        *,
+        trigger: SessionTrigger,
     ) -> AgentResult:
         """Invoke an agent with role-specific configuration.
 
@@ -17220,7 +17394,7 @@ class TaskWorkflow:
         """
         build_prompt = self._with_queued_work_brief(build_prompt)
         first_started = datetime.now(UTC)
-        ran = await self._invoke_session(role, build_prompt, cwd, output_schema)
+        ran = await self._invoke_session(role, build_prompt, cwd, output_schema, trigger=trigger)
         lost: set[str] = set()
         for attempt in range(1, MCP_RECOVERY_MAX_ATTEMPTS + 1):
             loss = await session_mcp_loss(
@@ -17248,6 +17422,7 @@ class TaskWorkflow:
                     prompt=mcp_reconnect_resume_prompt(loss.servers),
                     prior_resume_count=ran.resume_count,
                 ),
+                trigger=ran.trigger,
             )
         if lost:
             self._dismiss_mcp_loss_escalations(role, frozenset(lost), since=first_started)
@@ -17346,6 +17521,7 @@ class TaskWorkflow:
         output_schema: dict | None = None,
         *,
         resume: SessionResume | None = None,
+        trigger: SessionTrigger,
     ) -> RanSession:
         """Run one agent session; *build_prompt* briefs every dispatch
         ``invoke_with_cap_retry`` makes within it, the first included.
@@ -17353,6 +17529,9 @@ class TaskWorkflow:
         *resume*, when given, resumes that session with its prompt, in
         preference to a pending crash-recovery resume; *build_prompt* then
         briefs any fresh fallback should the CLI reject the resume.
+
+        *trigger* is what caused the session; an explicit *resume* records it
+        as resuming that session (shared/src/shared/session_trigger.py).
         """
         timeouts_cfg = self.config.timeouts
 
@@ -17510,6 +17689,7 @@ class TaskWorkflow:
             # An explicit resume (MCP recovery): the transcript was just written
             # under this config dir, so there is nothing to rehydrate.
             session_id_val = resume_session_id = resume.session_id
+            trigger = trigger.resumed(resume.session_id)
             resume_prompt = resume.prompt
             resume_count_to_write = resume.prior_resume_count + 1
             logger.info(
@@ -17690,10 +17870,15 @@ class TaskWorkflow:
             # subsequent invocation of this role.
             pending_count = self._pending_resume_count
             pending_prompt = self._pending_resume_prompt
+            pending_trigger = self._pending_resume_trigger
             self._clear_pending_resume()
             if corroborated:
                 resume_session_id = session_id_val
                 resume_prompt = pending_prompt
+                trigger = (
+                    pending_trigger
+                    or SessionCause(TriggerKind.UNCLASSIFIED).at(SpawnSite.RESUME_WITHOUT_RECORDED_TRIGGER)
+                ).resumed(session_id_val)
                 # Adopted resume: bump the cumulative count off the recovered
                 # base (it was reset above, consumed-on-first-use).
                 resume_count_to_write = pending_count + 1
@@ -17760,6 +17945,7 @@ class TaskWorkflow:
         # hard SIGKILL, so we capture the effective id here before the invocation.
         self._last_invoke_session_id = session_id_val
         self._last_invoke_resume_count = resume_count_to_write
+        self._last_invoke_trigger = trigger
 
         # Stash the architect's own --session-id UUID so _build_spawn_env can
         # reconstruct its SessionStart-hook registry slug as the
@@ -17781,6 +17967,7 @@ class TaskWorkflow:
             planned_session_id=session_id_val,
             planned_resume_count=resume_count_to_write,
             resuming=resume_session_id is not None,
+            trigger=trigger,
         )
 
         started_at = datetime.now(UTC).isoformat()
@@ -18103,6 +18290,7 @@ class TaskWorkflow:
                     'billing_mode': billing.value if billing else None,
                     # orchestrator/src/orchestrator/invocation_provenance.py
                     **invocation_provenance_data(result),
+                    'trigger': trigger.to_event_data(),
                 },
             )
             cap_hit_resume = cap_hit_resume_data(
@@ -18159,7 +18347,7 @@ class TaskWorkflow:
             except Exception:
                 logger.warning('Failed to save invocation cost', exc_info=True)
 
-        return RanSession(result, ran_session_id, ran_resume_count)
+        return RanSession(result, ran_session_id, ran_resume_count, trigger)
 
     async def _record_routing_decision(
         self,
@@ -20415,6 +20603,7 @@ class TaskWorkflow:
         verify_failure: VerifyFailure | None = None,
         api_error_status: int | None = None,
         cap_patience_spent: bool = False,
+        steward_cause: SessionCause | None = None,
     ) -> WorkflowOutcome:
         """Mark task as blocked and optionally create an escalation entry.
 
@@ -20431,6 +20620,10 @@ class TaskWorkflow:
         call files.
         *api_error_status* and *cap_patience_spent* are written to the
         TerminalReport only (``TerminalReport`` states their meaning).
+        *steward_cause* is what the steward session answering the L0 this
+        call files, or reuses, records as its trigger; without it that
+        session records the escalation itself.  It must be a kind the
+        steward site records, and a ``ValueError`` here says it is not.
         *block_status* (task 2200 / ω4) is the task-row status written when
         *merge_phase* is False — defaults to the generic ``'blocked'``.  Pass
         ``'infra-hold'`` to land the row on the first-class infra-hold status
@@ -20503,6 +20696,7 @@ class TaskWorkflow:
                 'would be silently ignored. File the L1 first, then pass '
                 'skip_escalation alone.'
             )
+        steward_trigger = None if steward_cause is None else steward_cause.at(SpawnSite.STEWARD)
         if self.machine.is_terminal():
             logger.warning(
                 'Task %s: already %s, ignoring late blocked transition: %s',
@@ -20718,6 +20912,8 @@ class TaskWorkflow:
                                   'severity': 'blocking', 'summary': clip_summary(reason)},
                         )
 
+            if steward_trigger is not None and awaited_escalation_id is not None:
+                self._steward_triggers[awaited_escalation_id] = steward_trigger
             # Give the steward a chance to resolve the escalation
             await self._defer_steward_during_api_outage(api_error_status)
             await self._ensure_steward_started()
@@ -21795,6 +21991,8 @@ class TaskWorkflow:
         reviews: ReviewAggregation,
         amendment_ctx: AmendmentReviewContext | None,
         amendment_round: int,
+        *,
+        cause: SessionCause,
     ) -> WorkflowOutcome | None:
         """The review-cap arm with no escalation queue: defer the suggestions, then amend the blockers.
 
@@ -21821,7 +22019,7 @@ class TaskWorkflow:
                 self.task_id, len(scoped.suggestions),
             )
         if not await self._amend_review_blockers(
-            reviews.blocking_issues, amendment_round + 1,
+            reviews.blocking_issues, amendment_round + 1, cause=cause,
         ):
             return await self._mark_blocked(
                 'The blocker amendment at the review cap overwrote the plan, and '
@@ -21831,12 +22029,13 @@ class TaskWorkflow:
         return None
 
     async def _amend_review_blockers(
-        self, blocking_issues: list[dict], amendment_round: int,
+        self, blocking_issues: list[dict], amendment_round: int, *, cause: SessionCause,
     ) -> bool:
         """With no escalation queue nobody can resolve a ``review_issues``
-        escalation, so the implementer gets the blockers directly."""
+        escalation, so the implementer gets the blockers directly, under *cause*."""
         if self.artifacts:
             self.artifacts.set_review_counters(amendment_rounds_total=amendment_round)
+        self._carry_pass_cause(cause)
         logger.info(
             'Task %s: amendment round %d, %d blocking issue(s) at the review cap '
             'with no escalation queue',
@@ -21844,6 +22043,7 @@ class TaskWorkflow:
         )
         if not await self._amend(
             blocking_issues, amendment_round, findings=AmendmentFindings.BLOCKING_ISSUES,
+            cause=cause,
         ):
             return False
         self.metrics.amendment_rounds += 1
@@ -22001,6 +22201,7 @@ class TaskWorkflow:
             self._steward_outcome_channel = asyncio.Queue()
         steward.set_outcome_channel(self._steward_outcome_channel)
         steward.set_wip_probe(self._worktree_has_wip_commits)
+        steward.set_cause_resolver(self._steward_triggers.get)
         await steward.start()
 
     async def _stop_and_clear_steward(self) -> None:

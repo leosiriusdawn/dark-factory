@@ -34,6 +34,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import fixed_prompt
 from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
 
@@ -179,7 +180,7 @@ async def _invoke_role(
         ),
         patch.object(wf, '_build_agent_env', return_value=None),
     ):
-        await wf._invoke(role, build_prompt=fixed_prompt(prompt), cwd=cwd)
+        await wf._invoke(role, build_prompt=fixed_prompt(prompt), cwd=cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 async def _invoke_implementer(
@@ -403,7 +404,7 @@ class TestInvokeAdoptsResolveRoute:
             ) as mock_invoke,
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         mock_resolve.assert_called_once()
         route_inputs = mock_resolve.call_args.args[0]
@@ -441,7 +442,7 @@ class TestInvokeThreadsConfigPrices:
             ) as mock_invoke,
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert mock_invoke.call_args.kwargs.get('prices') is wf.config.prices
 
@@ -478,7 +479,7 @@ class TestInvokeRoutingDecisionRejectedField:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         entries = _routing_decision_entries(rec)
         assert len(entries) == 1
@@ -569,7 +570,7 @@ class TestInvokeThreadsScopeCapacity:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         route_inputs = mock_resolve.call_args.args[0]
         assert route_inputs.scope_capacity == {'claude-fable-5': False}
@@ -599,7 +600,7 @@ class TestInvokeThreadsScopeCapacity:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         route_inputs = mock_resolve.call_args.args[0]
         assert route_inputs.scope_capacity is None
@@ -625,7 +626,7 @@ class TestInvokeThreadsScopeCapacity:
             ) as mock_invoke,
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         entries = _routing_decision_entries(rec)
         assert len(entries) == 1
@@ -726,7 +727,7 @@ class TestInvokeRecordsPlanShape:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert seen_shapes == [PlanShape(7, ('a', 'b'))]
         (entry,) = _routing_decision_entries(rec)

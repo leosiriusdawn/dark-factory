@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 import pytest
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import AgentStub, _build_workflow, fixed_prompt
 from shared.python_env import without_python_env_selection
 
@@ -140,6 +141,6 @@ class TestCanonRootWiring:
             tmp_path, agent_stub=stub, build_canon=BuildCanonConfig(root=_CANON),
         )
 
-        await workflow._invoke(ARCHITECT, fixed_prompt('plan the task'), tmp_path)
+        await workflow._invoke(ARCHITECT, fixed_prompt('plan the task'), tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert stub.canon_root_by_role['architect'] == _CANON

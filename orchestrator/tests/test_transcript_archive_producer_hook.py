@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     ENC,
     _archive_root,
@@ -96,7 +97,7 @@ class TestProducerHook:
             new_callable=AsyncMock,
             side_effect=_side_effect,
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         sid = workflow._last_invoke_session_id
         assert sid is not None
@@ -113,7 +114,7 @@ class TestProducerHook:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         mock_helper.assert_not_called()
 
@@ -126,7 +127,7 @@ class TestProducerHook:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert workflow._config_dir is not None
         mock_helper.assert_called_once_with(
@@ -159,7 +160,7 @@ class TestProducerHook:
         ):
             # Must NOT raise RuntimeError out of the finally — _invoke returns
             # its result normally and the hook logs+swallows the archival error.
-            result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            result = await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert result.success is True
         mock_helper.assert_called_once()
@@ -185,7 +186,7 @@ class TestProducerHook:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ), pytest.raises(asyncio.CancelledError):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 @pytest.mark.asyncio
@@ -412,7 +413,7 @@ class TestProducerHookIsUncancellable:
             new_callable=AsyncMock,
             side_effect=self._writes_then(workflow, payload, _boom),
         ), pytest.raises(asyncio.CancelledError):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         sid = workflow._last_invoke_session_id
         assert sid is not None
@@ -450,7 +451,7 @@ class TestProducerHookIsUncancellable:
             side_effect=self._writes_then(workflow, payload, lambda: AgentResult(
                 success=True, output='')),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         sid = workflow._last_invoke_session_id
         assert sid is not None
@@ -477,7 +478,7 @@ class TestProducerHookIsUncancellable:
             side_effect=self._writes_then(workflow, payload, lambda: AgentResult(
                 success=True, output='')),
         ):
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert workflow._config_dir is not None
         sid = workflow._last_invoke_session_id

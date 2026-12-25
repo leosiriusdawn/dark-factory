@@ -2982,6 +2982,7 @@
     "orchestrator/tests/_scan_scene.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_screen_fixtures.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_seed_script_stubs.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/_session_trigger_scene.py": {"patch_targets": [], "private_reads": 8},
     "orchestrator/tests/_shadow_live_rig.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_spec_lane_scene.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/_stacked_holder_scene.py": {"patch_targets": [], "private_reads": 0},

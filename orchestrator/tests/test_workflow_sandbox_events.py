@@ -23,6 +23,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import FakeBriefing, FakeScheduler, _init_git_repo, fixed_prompt
 from _write_set_helpers import make_write_set
 
@@ -308,7 +309,7 @@ async def _invoke_unconfined(workflow: TaskWorkflow, role, cwd: Path) -> AsyncMo
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ) as mock_cap_retry:
-            await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+            await workflow._invoke(role, fixed_prompt('PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
     finally:
         sandbox_dispatch.set_backend(saved_backend)
     return mock_cap_retry

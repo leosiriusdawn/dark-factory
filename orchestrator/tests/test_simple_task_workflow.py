@@ -161,7 +161,7 @@ def _make(
     invocation_count = [0]
     invoked_roles: list[AgentRole] = []
 
-    async def _fake_invoke(role, prompt, worktree_arg):
+    async def _fake_invoke(role, prompt, worktree_arg, **_kwargs):
         invocation_count[0] += 1
         invoked_roles.append(role)
         await prompt()

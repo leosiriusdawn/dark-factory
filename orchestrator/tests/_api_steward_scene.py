@@ -80,6 +80,9 @@ def steward_spy(queue: EscalationQueue, task_id: str) -> type:
         def set_wip_probe(self, probe: object) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             assert self._channel is not None
             for esc in queue.get_by_task(task_id, status='pending', level=0):

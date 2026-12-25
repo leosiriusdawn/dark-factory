@@ -27,6 +27,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import seed_repo
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import FakeBriefing, FakeScheduler, fixed_prompt
 from shared.claude_argv import build_claude_argv
 from shared.cli_result import AgentResult
@@ -312,7 +313,7 @@ async def _invoke_probe(tmp_path: Path, role: AgentRole, *, strict: bool) -> dic
 
     with patch('orchestrator.workflow.invoke_with_cap_retry', new_callable=AsyncMock,
                return_value=AgentResult(success=True, output='')) as mock_cap_retry:
-        await workflow._invoke(role, fixed_prompt('P'), cwd)
+        await workflow._invoke(role, fixed_prompt('P'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
     assert mock_cap_retry.await_args is not None, '_invoke never reached invoke_with_cap_retry'
     return dict(mock_cap_retry.await_args.kwargs)
