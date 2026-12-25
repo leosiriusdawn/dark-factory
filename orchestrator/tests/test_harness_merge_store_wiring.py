@@ -32,6 +32,7 @@ from orchestrator.merge_lane.intake import enqueue_merge_request
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.queue_store import MergeQueueStore, PersistedMergeRequest
 from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
+from orchestrator.task_priority import TaskPriority
 
 # ---------------------------------------------------------------------------
 # Shared harness builder — mirrors test_harness_merge_registry_wiring
@@ -292,6 +293,21 @@ class TestRecoverPendingMergesDelegates:
         kw = (await _recover_through_spy(h)).call_args.kwargs
 
         assert kw.get('pipeline_depth') == worker.pipeline_depth
+
+    async def test_recovery_reads_tiers_through_the_scheduler(
+        self, mock_orch_config, tmp_path: Path
+    ):
+        """Recovered requests are queued at the tier the scheduler last wrote
+        (task 10118)."""
+        h = _build_harness(mock_orch_config)
+        h.event_store = None
+        answer = TaskPriority(tier='high', pinned=False, base_tier='high')
+        h.scheduler.task_priority = lambda task_id: answer
+
+        lookup = (await _recover_through_spy(h)).call_args.kwargs.get('task_priority')
+
+        assert callable(lookup)
+        assert lookup('7') == answer
 
     async def test_recovery_without_a_worker_forwards_no_depth(
         self, mock_orch_config, tmp_path: Path
