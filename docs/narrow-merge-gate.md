@@ -677,3 +677,46 @@ on task 11763. A dark-factory branch cannot commit to the reify repo.
 - **`merge_verify_workspace: true` no longer hides the decision.** Reify keeps
   that setting; the narrow plan now runs ahead of it (see
   [Where it sits in the merge lane](#where-it-sits-in-the-merge-lane)).
+
+## The harness gate's log mode (task 5417)
+
+Ruling R13-D10 asks whether reify merges that change only its test harness
+could take a cheaper "harness gate". Before any such gate exists, the lane
+records evidence in log mode only. Milestone 5418 reads that evidence and
+decides whether to deploy. Nothing here changes a verdict, a gate or a config
+flag: the full gate runs as before, and its verdict is written on the row.
+
+`orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py::classify_harness_delta`
+reads the merge's real tree delta, `narrow_gate_base..merge_sha`, the one the
+docs gate classifies. It records a row only when every check holds, cheapest
+first, and stops at the first that fails:
+
+1. The delta is not empty.
+2. No path is one `narrow_gate_class.py::shape_miss` rejects (deleted,
+   mode-changed, unnormalised), and every path is admitted by the manifest.
+   The manifest is reify's own `scripts/harness-lane-paths.txt` (reify:9057):
+   fnmatch globs, `#` comments, `!` exclusions. With no manifest, nothing is
+   recorded.
+3. Every path is a file on disk.
+4. `scripts/verify-pipeline-guard.sh --list` runs cleanly and names none of
+   the paths.
+
+Check 4 reads "the guard says no" as "no changed path is in `--list`". The
+literal `requires-full-gate` answer also applies #5256's `tests/infra/*`
+glob, and that would exclude every harness test change, which is the rule
+this lane exists to override. The literal answer and the path it matched are
+still recorded on every row (`classifier.guard_requires_full_gate`,
+`guard_match`), so 5418 can apply the strict reading.
+
+The row is recorded on the dispatcher, beside `merge_gate_resolution`, by
+`merge_lane/post_merge_verify.py::_PostMergeVerify._record_harness_would_take`.
+Remote verdicts therefore count. Only verifies that carry a `narrow_gate_base`
+and no history leg are recorded. Any failure is logged and the row dropped,
+because it must never cost a merge.
+
+`full_gate.red_class` is `green`, `skipped_class` (any nextest or libtest
+failure), `run_class` (only `run_all` members failed) or `undetermined`
+(lint-only, timeout, `(partial)`). The adoption bar is zero skipped-class
+reds, so attribution errs toward `skipped_class` and `undetermined`, never
+toward `run_class`. Read-out: `event_type='merge_gate_would_take' AND
+data.would_take='harness_gate'`, deduped by `merge_sha`.
