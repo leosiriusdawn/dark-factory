@@ -9,9 +9,11 @@ A7 in hashing host files rather than ignoring them.
 :class:`Asker` asks one question per stored kind, the whole question whatever the program itself
 asked, and writes its answer as canonical JSON, so two answers are compared by equality alone and no
 answer is ever parsed back. Leaf C2 re-asks a recorded observation through this same
-:meth:`Asker.ask` before it replays. Each answer comes with the newest change time of every inode
-it was read from: the final one and each symlink met on the way, so a caller can tell whether
-anything changed after a unit started. PROGRAM is leaf C2's, with a test program's content identity.
+:meth:`Asker.ask` before it replays, with the :class:`CheckoutRoots` of the checkout it replays in:
+no answer names the checkout's own location, so the same content answers alike in every checkout.
+Each answer comes with the newest change time of every inode it was read from: the final one and
+each symlink met on the way, so a caller can tell whether anything changed after a unit started.
+PROGRAM is leaf C2's, with a test program's content identity.
 """
 from __future__ import annotations
 
@@ -53,6 +55,8 @@ from orchestrator.verify_cache.wire import typed_field, wire_fields
 ABSENCE = '{"absent":true}'
 _PRESENCE = '{"absent":false}'
 _SYMLINK_LIMIT = 40
+_GIT_REGULAR = '100644'
+_GIT_EXECUTABLE = '100755'
 _CHUNK_BYTES = 1 << 20
 _TYPES = (
     (stat.S_ISREG, 'file'), (stat.S_ISDIR, 'directory'), (stat.S_ISLNK, 'symlink'), (stat.S_ISFIFO, 'fifo'),
@@ -67,6 +71,37 @@ class _Hash(Protocol):
 
 
 _Digest = Callable[[str, os.stat_result], str]
+
+
+@dataclass(frozen=True)
+class CheckoutRoots:
+    """Where one checkout lies: its root, and its second roots, beneath each of which a path names
+    what the same path names beneath the root."""
+
+    root: PurePosixPath
+    second_roots: tuple[PurePosixPath, ...]
+
+    def onto_root(self, path: str) -> str:
+        """*path* with the second root it starts at, if any, replaced by the root."""
+        for second in self.second_roots:
+            beneath = _beneath(path, str(second))
+            if beneath is not None:
+                return str(self.root / beneath)
+        return path
+
+    def stored(self, path: str) -> str:
+        """*path* as it is stored: onto the root, then relative to it ('.' for the root itself);
+        a path outside the checkout is kept as it is."""
+        on_root = self.onto_root(path)
+        beneath = _beneath(on_root, str(self.root))
+        return on_root if beneath is None else beneath
+
+
+def _beneath(path: str, top: str) -> str | None:
+    """*path* relative to *top* by text, '.' for *top* itself; None when it does not start there."""
+    if path == top:
+        return '.'
+    return path[len(top) + 1:] if path.startswith(f'{top}/') else None
 
 
 @dataclass(frozen=True)
@@ -95,6 +130,17 @@ class _Walked:
     link_ctimes: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class _Content:
+    """What a content question read: the real path, its stat, its digest (None unless it is a
+    regular file) and the newest change time of every inode on the way."""
+
+    real: str
+    found: os.stat_result
+    digest: str | None
+    changed_at_ns: int
+
+
 class Asker:
     """Asks the questions of every stored kind but PROGRAM. Content digests are kept for this
     instance's life, by the inode, change time and size they were read at: a changed file changes
@@ -104,13 +150,13 @@ class Asker:
         self._object_format = object_format
         self._digests: dict[tuple[int, int, int, int, str], str] = {}
 
-    def ask(self, kind: ObservationKind, path: str) -> Asked | NotAskable:
-        """The answer *kind*'s question about the absolute *path* gets now."""
+    def ask(self, kind: ObservationKind, path: str, roots: CheckoutRoots) -> Asked | NotAskable:
+        """The answer *kind*'s question about the absolute *path* gets now, in the checkout at *roots*."""
         match kind:
             case ObservationKind.TRACKED:
-                return self._content(path, self._blob_id)
+                return self._tracked(path)
             case ObservationKind.FILE:
-                return self._content(path, self._sha256)
+                return self._file(path, roots)
             case ObservationKind.ASKED:
                 return _asked(path)
             case ObservationKind.ABSENT:
@@ -118,33 +164,51 @@ class Asker:
             case ObservationKind.DIRECTORY:
                 return _directory(path)
             case ObservationKind.BYTECODE:
-                return self._bytecode(path)
+                return self._bytecode(path, roots)
             case ObservationKind.DEVICE:
                 return _device(path)
             case ObservationKind.PROGRAM:
                 raise ValueError("a test program is asked by its content identity, which is leaf C2's")
 
-    def _content(self, path: str, digest: _Digest) -> Asked:
-        """A file's content digest, type, bits and real path; only a regular file's content is
-        read, so a pipe is never opened."""
+    def _tracked(self, path: str) -> Asked:
+        """What git would store for the file: its blob id, and its mode as git records it."""
         try:
-            walked = _walk(path)
-            found = os.stat(walked.real)
-            content = digest(walked.real, found) if stat.S_ISREG(found.st_mode) else None
+            read = self._content(path, self._blob_id)
         except OSError as exc:
             return _error_answer(exc)
-        fields = {'content': content, 'type': _type(found), 'mode': stat.S_IMODE(found.st_mode), 'real': walked.real}
-        return Asked(_canonical(fields), max((*walked.link_ctimes, found.st_ctime_ns)))
+        fields = {'content': read.digest, 'type': _type(read.found), 'mode': _git_mode(read.found)}
+        return Asked(_canonical(fields), read.changed_at_ns)
 
-    def _bytecode(self, path: str) -> Asked | NotAskable:
+    def _file(self, path: str, roots: CheckoutRoots) -> Asked:
+        """The file's content digest, type, permission bits and real path, relative to the checkout
+        when it lies there."""
+        try:
+            read = self._content(path, self._sha256)
+        except OSError as exc:
+            return _error_answer(exc)
+        fields = {
+            'content': read.digest, 'type': _type(read.found), 'mode': stat.S_IMODE(read.found.st_mode),
+            'real': roots.stored(read.real),
+        }
+        return Asked(_canonical(fields), read.changed_at_ns)
+
+    def _content(self, path: str, digest: _Digest) -> _Content:
+        """*path* followed to its real path and stat'ed; only a regular file's content is read, so
+        a pipe is never opened."""
+        walked = _walk(path)
+        found = os.stat(walked.real)
+        content = digest(walked.real, found) if stat.S_ISREG(found.st_mode) else None
+        return _Content(walked.real, found, content, max((*walked.link_ctimes, found.st_ctime_ns)))
+
+    def _bytecode(self, path: str, roots: CheckoutRoots) -> Asked | NotAskable:
         try:
             source = importlib.util.source_from_cache(path)
         except ValueError as exc:
             return NotAskable(NotRecordedReason.NO_BYTECODE_SOURCE, f'{path} names no source: {exc}')
         if not os.path.exists(source):
             return NotAskable(NotRecordedReason.NO_BYTECODE_SOURCE, f'the source {source} of {path} is absent')
-        cached = self._content(path, self._sha256)
-        compiled_from = self._content(source, self._sha256)
+        cached = self._file(path, roots)
+        compiled_from = self._file(source, roots)
         answer = _canonical({'bytecode': cached.answer, 'source': compiled_from.answer})
         if cached.changed_at_ns is None or compiled_from.changed_at_ns is None:
             return Asked(answer, None)
@@ -266,6 +330,13 @@ def _type(found: os.stat_result) -> str:
     return next((name for test, name in _TYPES if test(found.st_mode)), 'unknown')
 
 
+def _git_mode(found: os.stat_result) -> str | None:
+    """The mode git records for a regular file, by its owner's exec bit alone; None for anything else."""
+    if not stat.S_ISREG(found.st_mode):
+        return None
+    return _GIT_EXECUTABLE if found.st_mode & stat.S_IXUSR else _GIT_REGULAR
+
+
 def _entry_type(entry: os.DirEntry[str]) -> str:
     """An entry's type from the directory itself where it says, and from an lstat otherwise."""
     if entry.is_symlink():
@@ -360,6 +431,10 @@ class UnitContext:
     ignore: tuple[str, ...]
     second_roots: tuple[PurePosixPath, ...]
 
+    @property
+    def roots(self) -> CheckoutRoots:
+        return CheckoutRoots(self.root, self.second_roots)
+
 
 @dataclass(frozen=True)
 class ObservedUnit:
@@ -402,6 +477,7 @@ class _Observing:
 
     def __init__(self, trace: UnitTrace, context: UnitContext, asker: Asker) -> None:
         self._context = context
+        self._roots = context.roots
         self._asker = asker
         self._pids = trace.pids
         self._layout = Layout(
@@ -461,7 +537,7 @@ class _Observing:
     def observed(self, *, unreadable: bool) -> ObservedUnit:
         stored: set[Observation] = set()
         for kind, path, asked_at in self._wanted:
-            asked = self._asker.ask(kind, asked_at)
+            asked = self._asker.ask(kind, asked_at, self._roots)
             if isinstance(asked, NotAskable):
                 self._reasons.add(asked.reason)
                 continue
@@ -489,8 +565,9 @@ class _Observing:
         if certain is None:
             self._reasons.add(NotRecordedReason.UNRESOLVED_PATH)
             return None
-        asked = self._onto_root(given)
-        return _Placed(self._stored(asked), asked, PurePosixPath(self._onto_root(certain)))
+        return _Placed(
+            self._roots.stored(given), self._roots.onto_root(given), PurePosixPath(self._roots.onto_root(certain)),
+        )
 
     def _set_aside(self, placed: _Placed) -> bool:
         """Whether nothing is stored for a path: it is ignored, or it is another process's /proc
@@ -503,24 +580,6 @@ class _Observing:
         if pid not in self._pids:
             self._live.add(Live(LiveCause.OTHER_PROCESS, placed.stored))
         return True
-
-    def _onto_root(self, path: str) -> str:
-        for second in self._context.second_roots:
-            beneath = _beneath(path, str(second))
-            if beneath is not None:
-                return str(self._context.root / beneath)
-        return path
-
-    def _stored(self, path: str) -> str:
-        beneath = _beneath(path, str(self._context.root))
-        return path if beneath is None else beneath
-
-
-def _beneath(path: str, top: str) -> str | None:
-    """*path* relative to *top* by text, '.' for *top* itself; None when it does not start there."""
-    if path == top:
-        return '.'
-    return path[len(top) + 1:] if path.startswith(f'{top}/') else None
 
 
 def _certain_path(given: str, started_ns: int) -> str | None:
