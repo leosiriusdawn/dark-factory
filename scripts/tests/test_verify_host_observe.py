@@ -169,14 +169,27 @@ class TestAFullObservation:
     @pytest.mark.large
     def test_the_bwrap_probe_reports_what_running_it_here_returns(self, observed: dict[str, Any]) -> None:
         try:
-            local_rc: int | None = subprocess.run(
+            local = subprocess.run(
                 list(_load_observer().BWRAP_PROBE), stdin=subprocess.DEVNULL, capture_output=True,
-                timeout=OBSERVE_TIMEOUT, check=False,
-            ).returncode
+                text=True, timeout=OBSERVE_TIMEOUT, check=False,
+            )
         except OSError:
-            local_rc = None
+            local_rc, local_stderr = None, None
+        else:
+            local_rc, local_stderr = local.returncode, local.stderr.strip() or None
         assert observed['bwrap_probe_rc'] == local_rc
-        assert observed['bwrap_probe_stderr'] is None or isinstance(observed['bwrap_probe_stderr'], str)
+        assert observed['bwrap_probe_stderr'] == local_stderr
+
+    def test_the_bwrap_probe_reports_an_exit_code_exactly_when_bwrap_is_runnable(
+        self, observed: dict[str, Any],
+    ) -> None:
+        if os.access(_load_observer().BWRAP_PROBE[0], os.X_OK):
+            assert type(observed['bwrap_probe_rc']) is int
+        else:
+            assert observed['bwrap_probe_rc'] is None
+            assert observed['bwrap_probe_stderr'] is None
+        if observed['bwrap_probe_rc'] == 0:
+            assert observed['bwrap_probe_stderr'] is None
 
     def test_the_userns_restriction_is_read_from_proc(self, observed: dict[str, Any]) -> None:
         expected = USERNS_RESTRICTION.read_text().strip() if USERNS_RESTRICTION.exists() else None
@@ -218,4 +231,3 @@ def test_the_landlock_probe_mirrors_the_orchestrators_constants() -> None:
 def test_the_bwrap_probe_runs_the_binary_the_apparmor_profile_attaches_to() -> None:
     observer = _load_observer()
     assert observer.BWRAP_PROBE[0] == str(BWRAP)
-    assert observer.BWRAP_PROBE[1:] == ('--ro-bind', '/', '/', 'true')

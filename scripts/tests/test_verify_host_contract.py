@@ -408,7 +408,7 @@ class TestPins:
         assert git_key in OrchestratorConfig.model_fields
         assert main_branch_key in GitConfig.model_fields
 
-    def test_the_setup_bwrap_script_is_a_tracked_executable(self) -> None:
+    def test_the_setup_bwrap_script_is_an_executable_file(self) -> None:
         script = REPO_ROOT / _contract().SETUP_BWRAP
         assert script.is_file()
         assert os.access(script, os.X_OK)
