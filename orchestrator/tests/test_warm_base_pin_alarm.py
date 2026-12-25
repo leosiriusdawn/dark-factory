@@ -28,6 +28,8 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
 _FAILED = PromoteDecision(PromoteReason.PIN_FAILED, None)
 _PINNED = PromoteDecision(PromoteReason.WITHIN_LAG, None)
 N = WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE
+_HOLD_TRIPWIRE_SECS = 30.0
+_UNSERIALISED_SUCCESS_PROBE_SECS = 0.2
 
 
 def _alarms(queue: EscalationQueue) -> list:
@@ -88,7 +90,7 @@ class _QueueThatHoldsWrites(EscalationQueue):
 
     def submit(self, *args: Any, **kwargs: Any) -> str:
         self.writing.set()
-        self.release.wait(timeout=30)
+        self.release.wait(timeout=_HOLD_TRIPWIRE_SECS)
         return super().submit(*args, **kwargs)
 
 
@@ -291,9 +293,9 @@ async def test_a_success_observed_during_a_filing_resolves_what_that_filing_wrot
         await alarm.observe(_FAILED, f'c{i}')
     filing = asyncio.create_task(alarm.observe(_FAILED, 'c-last'))
     try:
-        assert await asyncio.to_thread(queue.writing.wait, 30)
+        assert await asyncio.to_thread(queue.writing.wait, _HOLD_TRIPWIRE_SECS)
         success = asyncio.create_task(alarm.observe(_PINNED, 'c-ok'))
-        done, _ = await asyncio.wait({success}, timeout=0.2)
+        done, _ = await asyncio.wait({success}, timeout=_UNSERIALISED_SUCCESS_PROBE_SECS)
         assert done == set()
     finally:
         queue.release.set()
