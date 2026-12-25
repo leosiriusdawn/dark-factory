@@ -394,7 +394,13 @@ _SILENT_ROWS: tuple[tuple[str, str], ...] = (
     ('store-path-in-prose', f'msg = {"queue at " + _ESCALATIONS + " is full"!r}'),
     ('sidecar-suffix-in-help-prose', f'parser.add_argument("--all", help={"the tracked *" + SIDECAR_SUFFIX + " sidecars"!r})'),
     ('md-twin-suffix-in-help-prose', f'parser.add_argument("--twins", help={"each " + MD_TWIN_SUFFIX + " twin"!r})'),
-    ('fleet-like-path-built-from-parts', "p = home / '.claude' / 'fleet' / 'x'"),
+    (
+        'fleet-dir-built-from-parts',
+        'p = root / ' + ' / '.join(repr(part) for part in PurePosixPath(HEARTBEAT_DIR.relpath).parts) + ' / unit',
+    ),
+    ('fleet-dir-inside-another-component', f'P = {"old" + HEARTBEAT_DIR.relpath + "/x"!r}'),
+    ('fleet-dir-continued-as-another-name', f'P = {HEARTBEAT_DIR.relpath + "_archive/x.json"!r}'),
+    ('fleet-lease-continued-as-a-temp-file', f'P = {REDEPLOY_LEASE.relpath + ".tmp"!r}'),
     ('fleet-deploy-clock-temp-stem', "tmp = 'mktemp .last_redeploy_orchestrator.XXXXXX'"),
     ('fleet-lease-in-prose', f'msg = {"the fleet lease at " + REDEPLOY_LEASE.relpath + " is held"!r}'),
 )
