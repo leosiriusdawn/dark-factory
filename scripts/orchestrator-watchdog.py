@@ -1,40 +1,13 @@
 #!/usr/bin/env python3
-"""Orchestrator escalation-MCP watchdog.
+"""Orchestrator watchdog: the FLEET_TIER and FM_TIER supervision rows, and the CLI that runs them.
 
-Liveness is the FLEET_TIER row, run by scripts/_supervision.py's liveness
-pass over every installed ``orchestrator-*.socket`` unit's service: a new
-project's orchestrator is supervised once its socket is installed and
-enabled, with no list to edit here. Each unit is probed on its socket's
-port and revived through scripts/_systemd.py::Systemd.revive when the port
-is not listening, or when the port listens (socket activation holds it
-across a dead service) but the unit's ActiveState is in
-scripts/_supervision.py::DEAD_ACTIVE_STATES. That covers a lost socket and a
-dead-but-enabled service, such as the 2026-05-27 powercut's boot-race
-dependency-cancel. A hung service behind a held socket keeps the port
-listening and stays ActiveState=active, so the probe reads it healthy; the
-third signal catches it: a fleet heartbeat (data/fleet/<unit>.json) older
-than 900 s on 3 consecutive healthy-probe checks restarts the unit and files
-one orchestrator-liveness-heartbeat-<unit> escalation (task 9854, S24 ε).
-3 revives of one unit inside an hour page orchestrator-liveness-ceiling and
-stop reviving it until a healthy check. A unit in Result=start-limit-hit is
-left down and paged (task 8270). Disabled units are skipped, since disabling is explicit operator
-intent. Runs as a oneshot systemd service on a 60-second timer.
+systemd runs it every 60 s (scripts/orchestrator-watchdog.service, launched by
+scripts/orchestrator-watchdog.timer). Each tick runs both rows' liveness then
+staleness passes on scripts/_supervision.py, then the dashboard unit-parity and
+write-triage tiers; ``--report`` prints the same state read-only instead.
 
-Each tick also runs FLEET_TIER's staleness row on scripts/_supervision.py's
-staleness pass, the backstop that redeploys the fleet once a running installed
-unit started before the newest watched commit; its gate order is in
-OPERATIONS.md §8 "Fleet redeploy & watchdog". Pass ``--report`` for a
-read-only doctor mode that prints a per-unit staleness table and performs no
-mutating systemctl calls.
-
-Each tick also runs scripts/check_dashboard_unit_parity.py, read-only and at
-most hourly, and logs a WARNING when the checker reports the installed
-dashboard units drifted, overridden by a drop-in, or missing a committed
-counterpart. That tier lives in scripts/_watchdog_dashboard_parity.py
-(unit_parity_pass() and its --report row, print_unit_parity()).
-
-Invoked by scripts/orchestrator-watchdog.service (launched via
-scripts/orchestrator-watchdog.timer).
+Behaviour: OPERATIONS.md §8 "Fleet redeploy & watchdog" and its "Supervision
+invariants", and "Dashboard unit-parity check".
 """
 
 import os
@@ -88,16 +61,16 @@ STARTUP_GRACE_SECS = 120
 # is supervised by the FM_TIER row below, run by scripts/_supervision.py's
 # passes, as the orchestrator fleet is by FLEET_TIER. Its liveness probe fetches /alive, a
 # zero-I/O route served by the same asyncio loop as /health, so a hung loop
-# still fails it while a slow backing store does not (task 3765). /health
+# still fails it while a slow backing store does not. /health
 # stays the readiness signal behind --report's recon-busy line.
 FUSED_MEMORY_UNIT = "fused-memory.service"
 # Port value matches fused-memory/config/config.yaml's server.port (guarded
 # by the drift test in tests/scripts/test_orchestrator_watchdog.py).
 FUSED_MEMORY_PORT = 8002
 FUSED_MEMORY_HEALTH_URL = f"http://127.0.0.1:{FUSED_MEMORY_PORT}/health"
-# /health (fused_memory/server/tools.py:701) runs two sequential backing-store
-# probes (FalkorDB, Qdrant), each wrapped in asyncio.timeout(5), so a
-# degraded-but-alive server can take ~10s to return its 503. 15s clears that
+# /health (the route in fused-memory/src/fused_memory/server/tools.py::create_mcp_server)
+# runs two sequential backing-store probes (FalkorDB, Qdrant), each bounded at
+# 5 s, so a degraded-but-alive server can take ~10s to return its 503. 15s clears that
 # ~10s worst case with margin, so only a genuinely wedged loop (no response
 # at all) times out here.
 FUSED_MEMORY_HEALTH_TIMEOUT_SECS = 15
@@ -116,32 +89,22 @@ FUSED_MEMORY_ALIVE_TIMEOUT_SECS = 15
 # staleness passes diff against, each over its tier's WATCH_CLOSURE row.
 REPO_DIR = "/home/leo/src/dark-factory"
 
-# Fleet-wide head start for the polite event-driven restart coordinator
-# (PRD: orchestrator-fleet-staleness) before the backstop staleness pass acts
-# on the same commit. Env-overridable, mirroring restart-all-orchestrators.sh's
-# RESTART_VERIFY_TIMEOUT env-with-default pattern (PRD Open Question 1). A
-# missing or malformed value falls back to the default — a typo'd env var
-# must not crash the oneshot watchdog.
+# Every env knob below falls back to its default when unset or not an
+# integer: a typo'd env var must not crash the oneshot watchdog.
+
+# Fleet-wide head start for the event-driven restart coordinator before the
+# backstop staleness pass acts on the same commit.
 try:
     STALENESS_GRACE_SECS = int(os.environ["STALENESS_GRACE_SECS"])
 except (KeyError, ValueError):
     STALENESS_GRACE_SECS = 1800
 
-# Minimum wall-clock seconds between successive FLEET-WIDE redeploys, shared
-# with the event-driven restart coordinator
-# (orchestrator.service_restart.StaleServiceRestartCoordinator's
-# min_interval_secs, sourced from
-# OrchestratorConfig.orchestrator_restart_min_interval_secs, default 259200.0
-# = 72h). The watchdog is a systemd oneshot that cannot import the
-# orchestrator package, so this is a hardcoded env-mirror of the config
-# default (drift-tested in tests/scripts/test_orchestrator_watchdog.py
-# against a live OrchestratorConfig, task 2396 Open-Q1) rather than a live
-# read of it. 0 disables the cap entirely — but since task 4754 that no longer
-# removes EVERY deploy-clock gate from the staleness backstop: the head start
-# is measured from the same clock with a summed cap, so a 0 here still leaves
-# a STALENESS_GRACE_SECS hold after each verified deploy. Mirrors STALENESS_GRACE_SECS's env-with-default try/except
-# pattern immediately above — a typo'd env var must not crash the oneshot
-# watchdog.
+# Minimum seconds between fleet-wide redeploys, shared with the event-driven
+# coordinator's OrchestratorConfig.orchestrator_restart_min_interval_secs. The
+# oneshot cannot import the orchestrator package, so this mirrors that default
+# (drift-tested in tests/scripts/test_orchestrator_watchdog.py). 0 disables
+# the cap, but the head start is measured from the same clock, so a
+# STALENESS_GRACE_SECS hold still follows each verified deploy.
 try:
     ORCH_RESTART_MIN_INTERVAL_SECS = int(os.environ["ORCH_RESTART_MIN_INTERVAL_SECS"])
 except (KeyError, ValueError):
@@ -149,8 +112,7 @@ except (KeyError, ValueError):
 
 # Bounds how long a removal of one of those modules may wait, after it first
 # lands on main, before the staleness backstop redeploys the fleet ahead of
-# the clock gates above (task 7198; rationale in OPERATIONS.md section 8).
-# Same env-with-default idiom as STALENESS_GRACE_SECS.
+# the clock gates above (rationale in OPERATIONS.md §8).
 try:
     MODULE_REMOVAL_GRACE_SECS = int(os.environ["ORCH_MODULE_REMOVAL_GRACE_SECS"])
 except (KeyError, ValueError):
@@ -159,10 +121,7 @@ except (KeyError, ValueError):
 
 # Freshness window for report()'s MERGE-IDLE column (_classify_unit_heartbeat
 # below), mirroring restart-all-orchestrators.sh's ORCH_DRAIN_FRESH_WINDOW_SECS
-# default so the report's classification matches the drain gate exactly. A
-# missing/malformed value falls back to the default — mirrors
-# STALENESS_GRACE_SECS's try/except pattern above: a typo'd env var must not
-# crash the oneshot watchdog (or report()).
+# default so the report's classification matches the drain gate.
 try:
     DRAIN_FRESH_WINDOW_SECS = int(os.environ["ORCH_DRAIN_FRESH_WINDOW_SECS"])
 except (KeyError, ValueError):
@@ -225,8 +184,8 @@ def _revive_cap_secs(name: str, default: int, ceiling: supervision.StormEscape) 
     return default
 
 
-# fused-memory's dead-unit streak and revive cap (task 3764; sizing in
-# OPERATIONS.md §8 "fused-memory liveness revive"). The threshold is clamped
+# fused-memory's dead-unit streak and revive cap (sizing in OPERATIONS.md §8
+# "fused-memory liveness revive"). The threshold is clamped
 # to at least 1: a non-positive one would revive on every failing check, the
 # behaviour the streak exists to remove. A max age or revive interval <= 0
 # disables that restriction alone; the instance boundary always applies.
@@ -245,7 +204,7 @@ FM_LIVENESS_RESTART_MIN_INTERVAL_SECS = _revive_cap_secs(
     "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600, FM_STORM_ESCAPE
 )
 
-# The orchestrator liveness revive cap (task 8270): the per-unit sibling of
+# The orchestrator liveness revive cap: the per-unit sibling of
 # FM_LIVENESS_RESTART_MIN_INTERVAL_SECS, so a wedged unit is still revived
 # within this interval while a crash-looping one is revived at most once per
 # it. Sizing: OPERATIONS.md §8. <=0 disables the cap; env-with-fallback, a cap
@@ -365,12 +324,7 @@ def _stamp_fm_deploy_clock() -> None:
     by atomic_write_json (the temp file, if created, is unlinked) rather than
     raised — a stamp failure must not crash the detached unit. The backstop
     still self-heals via ActiveEnterTimestamp next tick, so the clock is only a
-    secondary flap-guard.
-
-    Thin wrapper over the shared stamp_clock helper (task 3764), which owns
-    the ``{ts, iso, source, pytest_session}`` payload schema and the
-    atomic-write dance. Reads FM_DEPLOY_CLOCK_PATH at CALL time, not at def
-    time, so tests that monkeypatch the module global still work.
+    secondary flap-guard. The payload schema is scripts/_watchdog_state.py::stamp_clock's.
     """
     stamp_clock(FM_DEPLOY_CLOCK_PATH, log)
 
@@ -386,9 +340,8 @@ def _classify_unit_heartbeat(unit: str, now: float) -> str:
     """Classify *unit*'s merge-idle heartbeat for report()'s MERGE-IDLE column.
 
     Classifies _unit_heartbeat's reading with scripts/drain_check.py's
-    classify() (task 2397, γ) via a lazy import, so this column predicts
-    restart-all-orchestrators.sh's drain gate exactly rather than risking a
-    reimplementation drifting from it. report() (doctor mode) is the only
+    classify() via a lazy import, so this column predicts
+    restart-all-orchestrators.sh's drain gate. report() (doctor mode) is the only
     caller of classify; the timer path imports drain_check only for
     heartbeat_path and _read_heartbeat, through
     scripts/_watchdog_host.py::WatchdogHost.heartbeat_epoch.
@@ -425,10 +378,10 @@ def _import_drain_check() -> ModuleType:
 def _render_code_sha(deployed_sha: object) -> str:
     """Render a heartbeat's ``deployed_sha`` block for report()'s CODE-SHA column.
 
-    The first 12 hex digits of the sha the unit's wire path was imported from
-    (task 6565), suffixed ``?`` when indeterminate and ``*`` when a tracked
+    The first 12 hex digits of the sha the unit's wire path was imported from,
+    suffixed ``?`` when indeterminate and ``*`` when a tracked
     wire-path file was dirty, so either flag is visible without hand-reading
-    JSON.  ``none`` when the block is absent or null: a pre-6565 unit, or one
+    JSON.  ``none`` when the block is absent or null: a unit older than the block, or one
     that could not read its own checkout.
     """
     if not isinstance(deployed_sha, dict) or not isinstance(deployed_sha.get("sha"), str):
@@ -467,9 +420,9 @@ def _unit_code_sha(unit: str) -> str:
 
 
 def _unit_verify_host_benches(unit: str) -> list[dict]:
-    """The benched verify hosts *unit*'s fleet heartbeat reports (task 9050); [] when unknown.
+    """The benched verify hosts *unit*'s fleet heartbeat reports; [] when unknown.
 
-    A heartbeat without the field (a pre-9050 unit), and a heartbeat file
+    A heartbeat without the field (a unit older than it), and a heartbeat file
     that is missing, unreadable or corrupt (:func:`_unit_heartbeat` reads
     all three as None), report no benches, unlogged, as CODE-SHA reads
     'none' for them.  An error resolving the heartbeat, or a field that is
@@ -536,7 +489,7 @@ def report(host: supervision.Host) -> int:
     scripts/drain_check.py. FLEET-LEASE and VERIFY-HOST-BENCHES are lines above
     the table.
 
-    Read-only (I7, I8): systemd, git and the clocks are read through *host*
+    Read-only (I7): systemd, git and the clocks are read through *host*
     alone, and no clock, lease, lock or state file is written.
     """
     now = host.now()
@@ -587,12 +540,9 @@ def report(host: supervision.Host) -> int:
 def _fused_memory_recon_busy_verdict() -> str:
     """Classify fused-memory's in-flight reconciliation state for ``--report``.
 
-    Reuses scripts/recon_busy_check.py's parse_health()/classify() (task 2703
-    δ) via a lazy import — the SAME busy/idle/unreachable classifier
-    restart-fused-memory.sh reads, for its hand-run default gate and for the
-    runs a timed-out drain names — rather than risking a reimplementation
-    drifting from it. Mirrors
-    _classify_unit_heartbeat's lazy-reuse-of-a-sibling-script pattern.
+    Reuses scripts/recon_busy_check.py's parse_health()/classify() via a lazy
+    import: the busy/idle/unreachable classifier restart-fused-memory.sh reads,
+    for its hand-run default gate and for the runs a timed-out drain names.
 
     Fetches FUSED_MEMORY_HEALTH_URL's body and runs it through
     parse_health()+classify():

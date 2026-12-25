@@ -1,11 +1,7 @@
 #!/usr/bin/env python3
-"""The dashboard tier's supervision row: DASHBOARD_TIER, run by scripts/_supervision.py's liveness pass.
+"""The dashboard tier's supervision row, DASHBOARD_TIER, which its unit's ExecStart runs directly every 30 s, so it stays mode 100755.
 
-The policy values are plans/dashboard-availability-prd.md §Contract; the
-engine's gate order and invariants are OPERATIONS.md §8 "Supervision
-invariants". dashboard/dark-factory-dashboard-watchdog.service's ExecStart
-runs this file directly every 30 s (dark-factory-dashboard-watchdog.timer),
-so it must stay mode 100755.
+Policy values: plans/dashboard-availability-prd.md §Contract. Engine invariants: OPERATIONS.md §8 "Supervision invariants".
 """
 
 import os
@@ -45,11 +41,11 @@ def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
 
 #: Repo checkout the watchdog supervises. Hardcoded rather than derived from
 #: __file__ so a stray copy of this script cannot silently supervise a
-#: different tree; mirrors orchestrator-watchdog.py:REPO_DIR.
+#: different tree; mirrors scripts/orchestrator-watchdog.py::REPO_DIR.
 REPO_DIR = "/home/leo/src/dark-factory"
 
 #: §Contract "target": the unit this watchdog restarts. Its drain is bounded by
-#: task 3306 (--timeout-graceful-shutdown 8 under TimeoutStopSec=15).
+#: its unit's --timeout-graceful-shutdown 8 under TimeoutStopSec=15.
 DASHBOARD_UNIT = "dark-factory-dashboard.service"
 
 #: §Contract "probe": the SHALLOW liveness endpoint — dashboard/src/dashboard/
@@ -67,7 +63,7 @@ PROBE_URL = os.environ.get(
 PROBE_TIMEOUT = _env_int("DASHBOARD_WATCHDOG_PROBE_TIMEOUT", 5)
 
 #: §Contract "grace": a unit that activated less than this many seconds ago is
-#: not probed at all (invariant I5 — never act on a probe that was not run),
+#: not probed at all (plans/dashboard-availability-prd.md I5: never act on a probe that was not run),
 #: and its streak is reset. Covers uvicorn startup plus the SPA mount.
 GRACE_SECS = _env_int("DASHBOARD_WATCHDOG_GRACE_SECS", 60, minimum=0)
 

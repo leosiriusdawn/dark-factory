@@ -255,12 +255,9 @@ class StalenessPolicy:
 
 @dataclass(frozen=True)
 class TierSpec:
-    """One supervised tier: which units, how they are probed and revived, and when they are redeployed.
+    """One supervised tier: which units, how they are probed and revived, and when they are redeployed; a policy left None is a gate the passes skip.
 
-    A policy left None is a gate the passes skip. The invariants the passes
-    keep (I5 liveness is not a deploy, I6 no state outlives a tick but the
-    tier's own, I7 report mutates nothing) are stated in OPERATIONS.md §8
-    "Supervision invariants".
+    Invariants: OPERATIONS.md §8 "Supervision invariants".
     """
 
     name: str

@@ -5727,8 +5727,9 @@ restart:
   `scripts/_supervision.py`'s liveness pass) walks the service of **every
   installed `orchestrator-*.socket` unit**, so a new project's orchestrator
   is supervised once its socket is installed and enabled, with no watchdog
-  edit. A tick whose enumeration finds no socket journals one WARNING naming
-  the glob (`orchestrator-fleet: no installed socket matches
+  edit. A unit that is not enabled is skipped (`skipped-disabled`), since
+  disabling it is explicit operator intent. A tick whose enumeration finds
+  no socket journals one WARNING naming the glob (`orchestrator-fleet: no installed socket matches
   orchestrator-*.socket, ...`), since that is also how a failed
   `list-unit-files` arrives. Each unit is probed on its socket's port and revived on the first
   dead tick (streak 1) on either of two signals: the port is not listening,

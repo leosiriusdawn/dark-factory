@@ -1011,9 +1011,9 @@ def test_a_delegation_journals_one_line_naming_every_stale_unit_and_the_commit(l
             ),
             1,
         ),
-        (LeaseReading(LeaseState.EXPIRED, None, False), 1),
+        (LeaseReading(LeaseState.UNREADABLE, None, False), 1),
     ],
-    ids=["live", "overrun", "none", "holder-gone", "expired"],
+    ids=["live", "overrun", "none", "holder-gone", "unreadable"],
 )
 def test_only_a_held_fleet_lease_defers_the_redeploy(
     reading: LeaseReading, registrations: int, load_orchestrator_watchdog: Callable[[], types.ModuleType]
