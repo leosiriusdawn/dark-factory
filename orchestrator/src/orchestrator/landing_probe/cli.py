@@ -4,7 +4,8 @@
 is set; it takes the same single-flight lock as the harness's service, so it
 skips while a pass is running. The read commands print the store at
 ``shared/src/shared/project_layout.py::landing_test_probe_db``: one JSON object
-for ``landing``, one JSON line per row for the rest. Enums print as their
+for ``landing``, one JSON line per row for the rest. They never create it: with
+no store, ``landing`` exits 1 and the rest print nothing. Enums print as their
 values and datetimes as ISO 8601 with their offset. What the rows mean is
 docs/landing-test-probe.md.
 """
@@ -57,7 +58,8 @@ def run_command(limit: int | None, config: OrchestratorConfig) -> None:
 @pass_config()
 def landing_command(merge_sha: str, config: OrchestratorConfig) -> None:
     """Print the landing recorded for MERGE_SHA and its per-function results."""
-    probed = _store(config).landing(merge_sha)
+    store = _existing_store(config)
+    probed = store.landing(merge_sha) if store is not None else None
     if probed is None:
         click.echo(f'No landing recorded for {merge_sha} in {_store_path(config)}', err=True)
         sys.exit(1)
@@ -69,32 +71,37 @@ def landing_command(merge_sha: str, config: OrchestratorConfig) -> None:
 @pass_config()
 def tests_command(file_path: str | None, config: OrchestratorConfig) -> None:
     """One line per test function: landings probed, landings broken, broken ones by exception type."""
-    for summary in _store(config).test_function_summary(file_path):
-        _echo(summary)
+    if (store := _existing_store(config)) is not None:
+        for summary in store.test_function_summary(file_path):
+            _echo(summary)
 
 
 @landing_probe_cli.command('files')
 @pass_config()
 def files_command(config: OrchestratorConfig) -> None:
     """One line per test file: landings probed, landings broken, broken results by exception type."""
-    for summary in _store(config).test_file_summary():
-        _echo(summary)
+    if (store := _existing_store(config)) is not None:
+        for summary in store.test_file_summary():
+            _echo(summary)
 
 
 @landing_probe_cli.command('exceptions')
 @pass_config()
 def exceptions_command(config: OrchestratorConfig) -> None:
     """One line per exception type with its count of broken results."""
-    for exc_type, count in _store(config).exception_type_counts().items():
-        _echo({'exc_type': exc_type, 'count': count})
+    if (store := _existing_store(config)) is not None:
+        for exc_type, count in store.exception_type_counts().items():
+            _echo({'exc_type': exc_type, 'count': count})
 
 
 def _store_path(config: OrchestratorConfig) -> Path:
     return landing_test_probe_db(Path(config.project_root))
 
 
-def _store(config: OrchestratorConfig) -> LandingProbeStore:
-    return LandingProbeStore(_store_path(config))
+def _existing_store(config: OrchestratorConfig) -> LandingProbeStore | None:
+    """The project's store, or None when no pass has made it; a read never creates one."""
+    path = _store_path(config)
+    return LandingProbeStore(path) if path.is_file() else None
 
 
 def _echo(value: Any) -> None:

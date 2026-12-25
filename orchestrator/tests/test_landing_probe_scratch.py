@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from _landing_probe_repo import TEST_MOD, ProbeRepo
 from _orch_helpers import git_env_with_ceiling, wait_responsive
+from shared.secret_env import POOL_TOKEN_PREFIX
 
 from orchestrator.landing_probe.landing_diff import ModifiedTestFile
 from orchestrator.landing_probe.scratch import ProvisionFailed, scratch_checkout
@@ -31,9 +32,19 @@ def parent(tmp_path) -> Path:
     return path
 
 
-def _scratch(repo: ProbeRepo, parent: Path, provision_command: str = '', timeout_s: float = _TIMEOUT_S):
+def _scratch(
+    repo: ProbeRepo,
+    parent: Path,
+    provision_command: str = '',
+    timeout_s: float = _TIMEOUT_S,
+    env: dict[str, str] | None = None,
+):
     return scratch_checkout(
-        repo.root, parent=parent, provision_command=provision_command, env=dict(os.environ), timeout_s=timeout_s,
+        repo.root,
+        parent=parent,
+        provision_command=provision_command,
+        env=env if env is not None else dict(os.environ),
+        timeout_s=timeout_s,
     )
 
 
@@ -68,6 +79,26 @@ class TestCheckOut:
             await checkout.check_out(repo.head())
             lines = (checkout.root / '.venv/provisioned').read_text().splitlines()
         assert [Path(line).resolve() for line in lines] == [checkout.root.resolve()] * 2
+
+    async def test_the_provision_command_sees_no_venv_selection_and_no_pool_token(self, repo, parent, tmp_path):
+        planted_venv = tmp_path / 'orchestrator-venv'
+        pool_token = f'{POOL_TOKEN_PREFIX}PLANTED'
+        env = {
+            **os.environ,
+            'VIRTUAL_ENV': str(planted_venv),
+            'PATH': f'{planted_venv / "bin"}{os.pathsep}{os.environ["PATH"]}',
+            pool_token: 'planted-secret',
+        }
+        observed = tmp_path / 'observed.txt'
+        command = (
+            f'printf "%s\\n" "${{VIRTUAL_ENV:-unset}}" "${{PATH%%:*}}" "${{{pool_token}:-unset}}" > {observed}'
+        )
+        async with _scratch(repo, parent, command, env=env) as checkout:
+            await checkout.check_out(repo.head())
+        virtual_env, first_path_entry, token = observed.read_text().splitlines()
+        assert virtual_env == 'unset'
+        assert first_path_entry != str(planted_venv / 'bin')
+        assert token == 'unset'
 
     async def test_a_failing_provision_command_raises_with_its_status_and_output(self, repo, parent):
         async with _scratch(repo, parent, 'echo boom-from-provision; exit 3') as checkout:

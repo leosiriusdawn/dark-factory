@@ -10,8 +10,11 @@ provision command. A provision command that fails or overruns raises
 ``ProvisionFailed``: fail-closed, unlike
 ``orchestrator/src/orchestrator/offline_lane_runs.py::provision_worktree``,
 because a landing probed in an unprovisioned tree would record environment
-errors as test outcomes. On exit, however the body ends, cancellation
-included, the directory is removed.
+errors as test outcomes. The provision command runs with *env* less the
+interpreter selection and account pool (``shared/src/shared/python_env.py``,
+``shared/src/shared/secret_env.py``), so a command such as ``uv pip install``
+or a bare ``pip`` cannot reach the caller's own venv. On exit, however the body
+ends, cancellation included, the directory is removed, ``work_dir`` with it.
 """
 
 from __future__ import annotations
@@ -26,13 +29,15 @@ from pathlib import Path
 from shared.asyncio_tasks import await_all_through_cancels
 from shared.git_async import run_git
 from shared.proc_group import spawn_group_leader, terminate_process_group
+from shared.python_env import without_python_env_selection
 from shared.quality_series.git_lines import git_output
+from shared.secret_env import without_account_pool
 from shared.verify_admission import nice_prefix
 
 from orchestrator.landing_probe.landing_diff import ModifiedTestFile
 from orchestrator.tree_removal import remove_tree
 
-__all__ = ['ProvisionFailed', 'ScratchCheckout', 'ScratchGitFailed', 'scratch_checkout']
+__all__ = ['ProvisionFailed', 'ScratchCheckout', 'ScratchGitFailed', 'remove_tree_through_cancels', 'scratch_checkout']
 
 _OUTPUT_TAIL_CHARS = 2000
 _DRAIN_AFTER_KILL_S = 5.0
@@ -54,12 +59,19 @@ class ProvisionFailed(Exception):
 
 
 class ScratchCheckout:
-    """The scratch repository at ``root``; build it with ``scratch_checkout``."""
+    """The scratch repository at ``root``; build it with ``scratch_checkout``.
 
-    def __init__(self, root: Path, *, provision_command: str, env: Mapping[str, str], timeout_s: float) -> None:
+    ``work_dir`` holds the repository and is the place for a caller's private
+    files: it is removed with the checkout.
+    """
+
+    def __init__(
+        self, root: Path, *, work_dir: Path, provision_command: str, env: Mapping[str, str], timeout_s: float,
+    ) -> None:
         self.root = root
+        self.work_dir = work_dir
         self._provision_command = provision_command
-        self._env = dict(env)
+        self._env = without_account_pool(without_python_env_selection(env))
         self._timeout_s = timeout_s
 
     async def check_out(self, sha: str) -> None:
@@ -97,7 +109,7 @@ async def scratch_checkout(
         await await_all_through_cancels([made])
     except asyncio.CancelledError:
         if made.exception() is None:
-            await _remove_through_cancels(made.result())
+            await remove_tree_through_cancels(made.result())
         raise
     scratch_dir = made.result()
     try:
@@ -107,9 +119,11 @@ async def scratch_checkout(
             ('clone', '--quiet', '--shared', '--no-checkout', str(project_root), str(root)),
             timeout_s,
         )
-        yield ScratchCheckout(root, provision_command=provision_command, env=env, timeout_s=timeout_s)
+        yield ScratchCheckout(
+            root, work_dir=scratch_dir, provision_command=provision_command, env=env, timeout_s=timeout_s,
+        )
     finally:
-        await _remove_through_cancels(scratch_dir)
+        await remove_tree_through_cancels(scratch_dir)
 
 
 def _make_dir(parent: Path) -> Path:
@@ -117,7 +131,8 @@ def _make_dir(parent: Path) -> Path:
     return Path(tempfile.mkdtemp(prefix='landing-probe-', dir=parent))
 
 
-async def _remove_through_cancels(path: Path) -> None:
+async def remove_tree_through_cancels(path: Path) -> None:
+    """Remove *path* (ignoring errors); a cancel of the caller waits for the removal to finish, then re-raises."""
     removal = asyncio.ensure_future(remove_tree(path, ignore_errors=True))
     await await_all_through_cancels([removal])
 

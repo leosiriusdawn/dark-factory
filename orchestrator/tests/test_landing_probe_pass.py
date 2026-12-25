@@ -10,8 +10,10 @@ A test whose pass spawns a nested pytest is ``large`` and runs off the gate
 
 from __future__ import annotations
 
+import asyncio
 import fcntl
 import sys
+import tempfile
 import textwrap
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +24,7 @@ from shared.project_layout import landing_test_probe_db, runs_db
 
 from orchestrator.landing_probe.outcomes import ProbeOutcome
 from orchestrator.landing_probe.probe import (
+    PassSkip,
     ProbePassReport,
     default_scratch_parent,
     probe_lock_path,
@@ -71,7 +74,7 @@ class _History:
     async def run_pass(self, **kwargs) -> ProbePassReport:
         settings = kwargs.pop('settings', None) or _settings()
         return await run_landing_probe_pass(
-            self.root, settings, main_branch='main', scratch_parent=self.scratch_parent,
+            self.root, settings, main_branch='main', scratch_parent=kwargs.pop('scratch_parent', self.scratch_parent),
             now=kwargs.pop('now', _NOW), **kwargs,
         )
 
@@ -331,6 +334,53 @@ class TestPassBookkeeping:
         assert report.no_modified_tests == 1
         assert history.landing(sha).landing.task_ids == ('20', '21')
 
+    async def test_a_late_claim_is_not_a_landing_of_its_own_and_is_not_named_on_the_row(self, tmp_path):
+        history = _History(tmp_path)
+        sha = history.land('22', _SRC_EDIT)
+        history.record('23', sha)
+        report = await history.run_pass()
+
+        assert (report.no_modified_tests, report.unmeasurable) == (1, 0)
+        recorded = history.landing(sha).landing
+        assert recorded.task_ids == ('22',)
+        assert recorded.base_sha == history.repo.git('rev-parse', f'{sha}^1')
+
+    async def test_a_sha_off_mains_first_parent_line_is_unmeasurable(self, tmp_path):
+        history = _History(tmp_path)
+        off_line = history.repo.git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'never merged')
+        history.record('24', off_line)
+        report = await history.run_pass()
+
+        assert report.unmeasurable == 1
+        probed = history.landing(off_line)
+        assert probed.landing.status is LandingProbeStatus.UNMEASURABLE
+        assert probed.landing.base_sha is None
+        assert probed.results == ()
+
+    async def test_an_unparsable_test_file_is_named_in_the_detail(self, tmp_path):
+        history = _History(tmp_path)
+        sha = history.land('25', {'tests/test_mod.py': 'def test_value(:\n'})
+        await history.run_pass()
+
+        recorded = history.landing(sha).landing
+        assert recorded.status is LandingProbeStatus.NO_MODIFIED_TESTS
+        assert recorded.detail == 'unparsable test files: tests/test_mod.py'
+
+    @pytest.mark.timing(reason='a nested run outliving run_timeout_secs is the behaviour under test')
+    async def test_a_nested_run_that_times_out_is_an_error(self, tmp_path):
+        history = _History(tmp_path)
+        sha = history.land('26', _TEST_EDIT)
+        settings = _settings(pytest_command=[sys.executable, '-c', 'import time; time.sleep(120)'], run_timeout_secs=10.0)
+        report = await history.run_pass(settings=settings)
+
+        recorded = history.landing(sha)
+        assert report.errors == 1
+        assert recorded.landing.status is LandingProbeStatus.ERROR
+        assert recorded.landing.detail is not None
+        assert recorded.landing.detail.startswith('ProbeRunFailed: pytest in')
+        assert 'timed out' in recorded.landing.detail
+        assert recorded.results == ()
+
 
 class TestAPassThatDoesNotRun:
     async def test_a_held_lock_skips_the_pass(self, tmp_path):
@@ -342,16 +392,27 @@ class TestAPassThatDoesNotRun:
             fcntl.flock(held.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             report = await history.run_pass()
 
-        assert report == ProbePassReport(skipped_reason='in_flight')
+        assert report == ProbePassReport(skipped_reason=PassSkip.IN_FLIGHT)
         assert history.store.landing(sha) is None
 
     async def test_a_project_without_a_runs_db_is_skipped_without_raising(self, tmp_path):
         history = _History(tmp_path)
         report = await history.run_pass()
 
-        assert report.skipped_reason is not None
-        assert 'runs.db' in report.skipped_reason
+        assert report.skipped_reason is PassSkip.LANDINGS_UNREADABLE
+        assert report.skipped_detail is not None and 'runs.db' in report.skipped_detail
         assert (report.probed, report.errors) == (0, 0)
+
+    async def test_a_pass_cancelled_while_taking_the_lock_leaves_it_free(self, tmp_path):
+        history = _History(tmp_path)
+        cancelled = asyncio.create_task(history.run_pass())
+        await asyncio.sleep(0)
+        cancelled.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await cancelled
+
+        report = await history.run_pass()
+        assert report.skipped_reason is PassSkip.LANDINGS_UNREADABLE
 
 
 class TestTheDefaultScratchParent:
@@ -367,3 +428,23 @@ class TestTheDefaultScratchParent:
 
     async def test_one_project_always_gets_the_same_default_parent(self, tmp_path):
         assert default_scratch_parent(tmp_path / 'one') == default_scratch_parent(tmp_path / 'one')
+
+    async def test_a_pass_clears_its_own_default_parent_and_no_other_projects(self, tmp_path, monkeypatch):
+        system_tmp = tmp_path / 'system-tmp'
+        system_tmp.mkdir()
+        monkeypatch.setenv('TMPDIR', str(system_tmp))
+        monkeypatch.setattr(tempfile, 'tempdir', None)
+        history = _History(tmp_path)
+        history.land('27', _TEST_EDIT)
+        own_leftover = default_scratch_parent(history.root) / 'landing-probe-killed'
+        other_leftover = default_scratch_parent(tmp_path / 'other-project') / 'landing-probe-running'
+        for leftover in (own_leftover, other_leftover):
+            (leftover / 'repo').mkdir(parents=True)
+            (leftover / 'repo' / 'file').write_text('left')
+
+        report = await history.run_pass(settings=_settings(provision_command='exit 3'), scratch_parent=None)
+
+        assert report.errors == 1
+        assert own_leftover.parent.is_relative_to(system_tmp)
+        assert list(own_leftover.parent.iterdir()) == []
+        assert (other_leftover / 'repo' / 'file').read_text() == 'left'

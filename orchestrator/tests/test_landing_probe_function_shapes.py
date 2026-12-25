@@ -12,11 +12,9 @@ import pytest
 
 from orchestrator.landing_probe.function_shapes import (
     UnparsableTestSource,
+    collected_test_qualnames,
     is_test_file,
     modified_test_functions,
-)
-from orchestrator.landing_probe.function_shapes import (
-    test_function_qualnames as qualnames_of,  # aliased: pytest would collect the bare name
 )
 
 
@@ -195,7 +193,7 @@ _COLLECTION = _src(
 
 class TestQualnamesFollowPytestsDefaultCollection:
     def test_the_collected_names(self):
-        assert qualnames_of(_COLLECTION) == frozenset(
+        assert collected_test_qualnames(_COLLECTION) == frozenset(
             {
                 'test_module_level',
                 'test_async',
@@ -247,7 +245,7 @@ class TestUnparsableSource:
 
     def test_either_side_can_be_the_broken_one(self):
         with pytest.raises(UnparsableTestSource):
-            qualnames_of('def test_x(:\n')
+            collected_test_qualnames('def test_x(:\n')
 
 
 class TestIsTestFile:

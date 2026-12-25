@@ -6,16 +6,16 @@ cancel kills its whole process group), under a private pytest temp root
 scrubbed of the parent's interpreter selection, account pool, ``ORCH_*`` and
 ``PYTEST_*`` settings and git repository overrides. The defect plugin
 (``shared/src/shared/_pytest_inject/_df_defect_plugin.py``) writes one record per
-node id to a file in a private directory, which ``outcomes.read_plugin_outcomes``
-parses. ``--continue-on-collection-errors`` keeps an unimportable test file from
+node id to a file in a private directory made under the caller's *work_parent*
+(the scratch checkout's ``work_dir``, so a pass killed mid-run leaves nothing
+outside it), which ``outcomes.read_plugin_outcomes`` parses. ``--continue-on-collection-errors`` keeps an unimportable test file from
 stopping the others in the same run, and when pytest aborts the run anyway (a
 node id naming a test inside that file), the remaining node ids run again
 without it, so one broken file costs one rerun, not every other result.
 
 Node ids are relative to the run root, the nearest directory above a test file
 holding ``pyproject.toml`` or ``pytest.ini`` (else the checkout root);
-``nodeid_for`` and ``repo_function_id`` translate between those and the
-repo-relative function ids the store keeps.
+``nodeid_for`` spells a repo-relative test function as one.
 """
 
 from __future__ import annotations
@@ -37,10 +37,10 @@ from shared.secret_env import without_account_pool
 from shared.verify_admission import nice_prefix
 
 from orchestrator.landing_probe.outcomes import PluginRecord, read_plugin_outcomes
+from orchestrator.landing_probe.scratch import remove_tree_through_cancels
 from orchestrator.pytest_temp_root import private_pytest_temp_root
-from orchestrator.tree_removal import remove_tree
 
-__all__ = ['PytestRun', 'nodeid_for', 'repo_function_id', 'run_root_for', 'run_test_functions']
+__all__ = ['PytestRun', 'nodeid_for', 'run_root_for', 'run_test_functions']
 
 _RUN_ROOT_MARKERS = ('pyproject.toml', 'pytest.ini')
 _SCRUBBED_PREFIXES = ('ORCH_', 'PYTEST_')
@@ -75,12 +75,6 @@ def nodeid_for(run_root_rel: str, file_path: str, qualname: str) -> str:
     return f'{relative}::{qualname}'
 
 
-def repo_function_id(run_root_rel: str, nodeid: str) -> str:
-    """The repo-relative id of *nodeid*, a node id of a run rooted at repo-relative *run_root_rel*."""
-    path, separator, rest = nodeid.partition('::')
-    return (PurePosixPath(run_root_rel) / path).as_posix() + separator + rest
-
-
 async def run_test_functions(
     run_root: Path,
     nodeids: Sequence[str],
@@ -88,9 +82,10 @@ async def run_test_functions(
     pytest_command: Sequence[str],
     timeout_s: float,
     base_env: Mapping[str, str],
+    work_parent: Path,
 ) -> PytestRun:
     """Run *nodeids* with ``pytest_command`` in *run_root*, bounded by *timeout_s*; never raises for the child's failure."""
-    private = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix='landing-probe-run-'))
+    private = Path(await asyncio.to_thread(tempfile.mkdtemp, prefix='landing-probe-run-', dir=work_parent))
     try:
         async with private_pytest_temp_root() as temp_root:
             env = temp_root.export_into(_scrubbed(base_env))
@@ -103,7 +98,7 @@ async def run_test_functions(
                 nodeids = rerun
             return run
     finally:
-        await remove_tree(private, ignore_errors=True)
+        await remove_tree_through_cancels(private)
 
 
 def _rerun_without_uncollectable(nodeids: Sequence[str], records: Mapping[str, PluginRecord]) -> list[str]:

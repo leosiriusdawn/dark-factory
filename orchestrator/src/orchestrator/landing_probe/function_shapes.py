@@ -17,7 +17,7 @@ import ast
 import copy
 import posixpath
 
-__all__ = ['UnparsableTestSource', 'is_test_file', 'modified_test_functions', 'test_function_qualnames']
+__all__ = ['UnparsableTestSource', 'is_test_file', 'modified_test_functions', 'collected_test_qualnames']
 
 _FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -38,7 +38,7 @@ def is_test_file(path: str) -> bool:
     return name.startswith('test_') or name.endswith('_test.py')
 
 
-def test_function_qualnames(source: str) -> frozenset[str]:
+def collected_test_qualnames(source: str) -> frozenset[str]:
     """The qualnames of every test function pytest's default collection finds in *source*."""
     return frozenset(_shapes(source))
 

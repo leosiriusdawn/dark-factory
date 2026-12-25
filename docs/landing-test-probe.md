@@ -14,7 +14,10 @@ pass is `landing_probe/probe.py::run_landing_probe_pass`). Config: the
 
 1. It reads the project's landings from runs.db through
    `shared/src/shared/quality_series/landings.py::landings`. Train members that
-   share a merge sha become one landing.
+   share a merge sha (`Landing.unit_id`) become one landing. A late claim, a
+   task whose done event names a sha an earlier landing already claimed, is
+   dropped: the sha's change and its row belong to that earlier landing, and
+   the late task id is not added to the row's `task_ids`.
 2. It keeps the landings within `lookback_days` that the store has not settled.
    A settled landing has any row whose status is not `error`, or an `error` row
    with `max_attempts` attempts. It takes the oldest `max_landings_per_pass` of
@@ -45,7 +48,10 @@ priority (`nice 19` and `ionice` idle, via
 `shared/src/shared/verify_admission.py::nice_prefix`) under a private pytest
 temp root. Each pass holds a non-blocking `flock` on
 `data/orchestrator/landing_test_probe.lock`, so a second pass, the CLI's
-included, skips with `skipped_reason: in_flight` rather than waiting.
+included, skips with `skipped_reason: in_flight` rather than waiting. A pass
+that cannot read the landings skips with `skipped_reason: landings_unreadable`,
+the error in `skipped_detail`, and logs it at WARNING. The values are
+`probe.py::PassSkip`.
 
 ## Missed landings are caught up
 
@@ -77,8 +83,9 @@ outcome across its cases.
 - `probed`: the pre-edit functions ran. The results are its rows.
 - `no_modified_tests`: the pass ran and the landing edited no test function.
   Nothing to run.
-- `unmeasurable`: the landing has no base sha (a late claim, or a sha off
-  main's first-parent line).
+- `unmeasurable`: the landing has no base sha, because its sha is off main's
+  first-parent line. (A late claim gets no row of its own; see "What one pass
+  does".)
 - `error`: git, the provision command, a pytest run that left no outcome
   file, or a file error. `detail` names it and `attempts` counts it. Later
   passes retry it until it reaches `max_attempts`.
@@ -127,16 +134,21 @@ backfill, under the same lock as the service.
 
 ## Knobs (`landing_test_probe:`)
 
-| Key | Default | Meaning |
-|---|---|---|
-| `enabled` | `false` | register the service; restart tier |
-| `interval_secs` | `1800` | seconds between passes; restart tier |
-| `lookback_days` | `7` | older landings are never probed |
-| `max_landings_per_pass` | `20` | landings one pass probes |
-| `max_attempts` | `3` | attempts before an `error` landing is settled |
-| `provision_command` | `''` | shell command run in the scratch checkout after each checkout |
-| `pytest_command` | `[python, -m, pytest]` | argv prefix of the nested pytest |
-| `run_timeout_secs` | `900` | per nested pytest; its process group is killed past it |
+Each key's default is its `Field` in
+`landing_probe/settings.py::LandingTestProbeConfig`; its type and reload tier
+come from
+`uv run --project orchestrator orchestrator describe-config-key landing_test_probe.<key>`.
+
+| Key | Meaning |
+|---|---|
+| `enabled` | register the service |
+| `interval_secs` | seconds between passes |
+| `lookback_days` | older landings are never probed |
+| `max_landings_per_pass` | landings one pass probes |
+| `max_attempts` | attempts before an `error` landing is settled |
+| `provision_command` | shell command run in the scratch checkout after each checkout, without the orchestrator's venv selection or account-pool tokens |
+| `pytest_command` | argv prefix of the nested pytest |
+| `run_timeout_secs` | per nested pytest; its process group is killed past it |
 
 The off switch is `enabled: false` plus a restart. The store is kept, and
 probing resumes from the window when it is turned back on.

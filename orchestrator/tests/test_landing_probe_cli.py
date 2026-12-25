@@ -175,11 +175,26 @@ class TestSummaries:
             {'exc_type': 'ImportError', 'count': 2},
         ]
 
-    def test_an_empty_store_prints_nothing(self, tmp_path):
+    @pytest.mark.parametrize('command', ['tests', 'files', 'exceptions'])
+    def test_a_project_without_a_store_prints_nothing_and_gets_no_store(self, tmp_path, command):
         root = tmp_path / 'empty'
         root.mkdir()
 
-        assert _json_lines(_invoke(root, 'tests')) == []
+        result = _invoke(root, command)
+
+        assert result.exit_code == 0, result.output
+        assert _json_lines(result) == []
+        assert not landing_test_probe_db(root).parent.exists()
+
+    def test_landing_on_a_project_without_a_store_exits_1_and_gets_no_store(self, tmp_path):
+        root = tmp_path / 'empty'
+        root.mkdir()
+
+        result = _invoke(root, 'landing', 'abc123')
+
+        assert result.exit_code == 1
+        assert 'abc123' in result.output
+        assert not landing_test_probe_db(root).parent.exists()
 
 
 class TestRun:
@@ -199,6 +214,7 @@ class TestRun:
             'errors': 0,
             'deferred_over_limit': 0,
             'skipped_reason': None,
+            'skipped_detail': None,
         }
         recorded = LandingProbeStore(landing_test_probe_db(repo.root)).landing(sha)
         assert recorded is not None
