@@ -62,6 +62,7 @@ def _make_workflow(
 
     _spec = pydantic_spec(OrchestratorConfig)
     config = MagicMock(spec_set=_spec)
+    config.plan_growth_revalidation_commits = 0  # the growth trigger (task 5732) stays off
     config.fused_memory.project_id = 'dark_factory'
     config.fused_memory.url = 'http://localhost:8002'
     config.max_review_cycles = 2

@@ -696,6 +696,7 @@ class FakeBriefing:
         worktree=None, context: str | None = None, *, text_drift=None,
         integrity_refusal=None, rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        growth=None, branch_touched=None,
     ) -> str:
         return f'Revalidate: {task.get("title", "")}'
 
