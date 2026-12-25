@@ -538,7 +538,8 @@ class _RecordingObserver:
 
 def _observed_policy(**leaves: object) -> tuple[ApiHealthPolicy, ApiHealthGate, _Config, _FakeWall, _RecordingObserver]:
     observer = _RecordingObserver()
-    policy, gate, config, wall = _policy(on_report=observer, **leaves)
+    policy, gate, config, wall = _policy(on_report=observer)
+    config.set(**leaves)
     return policy, gate, config, wall, observer
 
 

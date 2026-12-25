@@ -242,6 +242,7 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
                 api_degraded_id = open_id
     assert isinstance(gate.state(), Open), f'the storm must trip the gate; state={gate.state()!r}'
     assert policy.throttles_dispatch() is True
+    assert api_degraded_id is not None, 'the tripped storm must file the api_degraded L1'
     assert api_degraded_id == _the_one_open_api_degraded_l1(queue)
 
     # (3) THROTTLE: the harness bundle's throttle admits one probe at a time.
