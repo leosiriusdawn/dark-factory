@@ -7,11 +7,11 @@ plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from types import MappingProxyType
-from typing import Protocol
+from typing import Protocol, TextIO, TypeVar
 from urllib.parse import urlsplit
 
 import _checkout as _checkout
@@ -383,6 +383,13 @@ def probe_verdict(probe: PortAndHttp, host: Host) -> Verdict:
     return Verdict.HEALTHY
 
 
+def _http_probe(policy: LivenessPolicy) -> PortAndHttp:
+    probe = policy.probe
+    if not isinstance(probe, PortAndHttp):
+        raise TypeError(f"unsupported probe {type(probe).__name__}")
+    return probe
+
+
 def _instance_of(show: UnitShow | None) -> int | None:
     return (show.integer(_START_MONOTONIC) or None) if show is not None else None
 
@@ -441,17 +448,11 @@ class _UnitCheck:
         if leased is not None:
             return leased
         self.gate = "probe"
-        verdict = probe_verdict(self._probe(), self.host)
+        verdict = probe_verdict(_http_probe(self.policy), self.host)
         if verdict is Verdict.HEALTHY:
             self.state = _cleared(self.state)
             return self.decision(UnitOutcome.HEALTHY, "probe answered")
         return self._unhealthy(verdict, _instance_of(show))
-
-    def _probe(self) -> PortAndHttp:
-        probe = self.policy.probe
-        if not isinstance(probe, PortAndHttp):
-            raise TypeError(f"unsupported probe {type(probe).__name__}")
-        return probe
 
     def _leased(self) -> UnitDecision | None:
         reading = self.lease.reading()
@@ -804,3 +805,100 @@ def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
     if after != state:
         host.write_state(spec, after)
     return decision
+
+
+_T = TypeVar("_T")
+_UNKNOWN = "unknown"
+
+
+def _guarded(host: Host, label: str, read: Callable[[], _T]) -> _T | None:
+    try:
+        return read()
+    except Exception as exc:
+        host.log(f"report: could not read {label} ({type(exc).__name__}: {exc}); showing unknown")
+        return None
+
+
+def _hours(epoch: float | None, now: float) -> str:
+    return _UNKNOWN if epoch is None else f"{(now - epoch) / 3600:.1f}h"
+
+
+def _probe_label(probe: Probe) -> str:
+    if isinstance(probe, PortAndHttp):
+        return f"port {probe.port} + {urlsplit(probe.url).path}"
+    return type(probe).__name__
+
+
+def _streak_label(state: TierState | None, unit: str, streak: Streak) -> str:
+    if state is None:
+        return _UNKNOWN
+    count = state.units.get(unit, UnitState()).streak
+    return f"{count}/{streak.threshold}" if count > 0 else "none"
+
+
+def _revive_age(state: TierState | None, unit: str, now: float) -> str:
+    if state is None:
+        return _UNKNOWN
+    return _hours(state.units.get(unit, UnitState()).last_revive, now)
+
+
+def _raw_staleness(
+    host: Host, unit: str, policy: StalenessPolicy | None, commit: int | None
+) -> str:
+    if policy is None or commit is None:
+        return _UNKNOWN
+    prop = policy.start_property.value
+
+    def start_epoch() -> int | None:
+        show = host.systemd.show(unit, prop)
+        return None if show is None else show.epoch(prop)
+
+    start = _guarded(host, f"{unit}'s {prop}", start_epoch)
+    if start is None:
+        return _UNKNOWN
+    return "stale" if start < commit else "fresh"
+
+
+def _report_tier(spec: TierSpec, policy: LivenessPolicy, host: Host, out: TextIO) -> bool:
+    now = host.now()
+    staleness = spec.staleness
+    state = _guarded(host, f"the {spec.name} state", lambda: host.read_state(spec))
+    deploy = commit = None
+    if staleness is not None:
+        deploy = _guarded(
+            host, f"the {spec.name} deploy clock", lambda: host.read_clock(staleness.clock)
+        )
+        commit = _guarded(
+            host,
+            f"the {spec.name} newest watched commit",
+            lambda: host.newest_commit_epoch(staleness.watched_paths),
+        )
+    any_stale = False
+    for unit in _units_of(spec):
+        verdict = _guarded(
+            host, f"{unit}'s probe", lambda: probe_verdict(_http_probe(policy), host)
+        )
+        raw = _raw_staleness(host, unit, staleness, commit)
+        any_stale = any_stale or raw == "stale"
+        print(
+            f"{spec.name}: {unit} liveness ({_probe_label(policy.probe)}): "
+            f"{_UNKNOWN if verdict is None else verdict.value} "
+            f"| streak: {_streak_label(state, unit, policy.streak)} "
+            f"| LIVENESS-RESTART-AGE: {_revive_age(state, unit, now)} "
+            f"| DEPLOY-AGE: {_hours(deploy, now)} | staleness: {raw}",
+            file=out,
+        )
+    return any_stale
+
+
+def report(specs: Sequence[TierSpec], host: Host, out: TextIO) -> int:
+    """Print one line per supervised unit; 1 when any unit's raw staleness verdict is stale, else 0.
+
+    Read-only: only Host's read methods are called. The staleness verdict is
+    the start property against the newest watched commit, with no gate
+    applied.
+    """
+    stale = [
+        _report_tier(spec, spec.liveness, host, out) for spec in specs if spec.liveness is not None
+    ]
+    return 1 if any(stale) else 0

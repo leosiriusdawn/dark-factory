@@ -973,7 +973,9 @@ class TestReport:
         self, raising: str, degraded: str
     ) -> None:
         host = stale_host()
-        host.states[TIER] = TierState(units={FM_UNIT: UnitState(streak=1, streak_updated=host.now())})
+        host.states[TIER] = TierState(
+            units={FM_UNIT: UnitState(streak=1, streak_updated=host.now(), last_revive=host.now() - 60)}
+        )
         host.clocks[FM_DEPLOY_CLOCK] = host.now() - 3600
         host.raising[raising] = OSError(f"{raising} broke")
 
