@@ -16,6 +16,7 @@ from orchestrator.event_store import EventType
 from orchestrator.merge_lane.harness_gate_would_take import (
     LIST_CAP,
     MANIFEST_PATH,
+    EventSink,
     HarnessAllowlist,
     HarnessOnlyDiff,
     RedClass,
@@ -325,7 +326,7 @@ class _Repo:
 
 
 async def _record_on(
-    store: object, scene: _Repo, merge_sha: str, verdict: VerifyResult, *, base_sha: str | None = None,
+    store: EventSink | None, scene: _Repo, merge_sha: str, verdict: VerifyResult, *, base_sha: str | None = None,
 ) -> None:
     await record_would_take(
         store,

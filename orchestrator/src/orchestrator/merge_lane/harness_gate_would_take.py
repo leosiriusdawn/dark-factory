@@ -5,23 +5,40 @@ shared/src/shared/run_events.py::EventType.merge_gate_would_take.
 """
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Final
+from typing import Final, Protocol
 
 from shared.git_async import GitResult, run_git
 
+from orchestrator import narrow_gate_delta
+from orchestrator.event_store import EventType
 from orchestrator.merge_lane.shadow import parse_per_test_results, select_failed_run_all_members
 from orchestrator.narrow_gate_class import ChangedPath, shape_miss
 from orchestrator.verify import PIPELINE_GUARD_SCRIPT, VerifyResult
+
+logger = logging.getLogger(__name__)
 
 MANIFEST_PATH: Final = Path('scripts/harness-lane-paths.txt')
 WOULD_TAKE_HARNESS_GATE: Final = 'harness_gate'
 LIST_CAP: Final = 100
 GUARD_TIMEOUT_SECS: Final = 60.0
+
+
+class EventSink(Protocol):
+    def emit(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+    ) -> int | None: ...
 
 
 class RedClass(StrEnum):
@@ -167,3 +184,56 @@ async def _run_guard(root: Path, args: Sequence[str], timeout: float) -> GitResu
         return await run_git([str(script), *args], cwd=root, timeout=timeout, bounded=False, input_text='')
     except OSError:
         return None
+
+
+async def record_would_take(
+    event_store: EventSink | None,
+    *,
+    task_id: str,
+    merge_wt: Path,
+    base_sha: str,
+    merge_sha: str,
+    verdict: VerifyResult,
+    runner: str,
+    duration_ms: int,
+    guard_timeout_secs: float = GUARD_TIMEOUT_SECS,
+) -> None:
+    """Emit one merge_gate_would_take row when the full gate ran over a harness-only delta; never raises."""
+    if event_store is None or not verdict.ran_a_suite:
+        return
+    try:
+        diff = await _harness_only_merge(merge_wt, base_sha, merge_sha, guard_timeout_secs)
+        if diff is None:
+            return
+        full_gate = full_gate_record(verdict, runner=runner, duration_ms=duration_ms)
+        event_store.emit(
+            EventType.merge_gate_would_take, task_id=task_id, role='merge',
+            data=_would_take_data(diff, base_sha, merge_sha, full_gate),
+        )
+    except Exception:
+        logger.warning('harness-gate would-take record failed for task %s at %s', task_id, merge_sha, exc_info=True)
+
+
+async def _harness_only_merge(
+    merge_wt: Path, base_sha: str, merge_sha: str, guard_timeout_secs: float,
+) -> HarnessOnlyDiff | None:
+    allowlist = load_allowlist(merge_wt)
+    if allowlist is None or await narrow_gate_delta.read_head(merge_wt) != merge_sha:
+        return None
+    delta = await narrow_gate_delta.read_tree_delta(merge_wt, base_sha, merge_sha)
+    if delta is None:
+        return None
+    return await classify_harness_delta(merge_wt, delta, allowlist, guard_timeout_secs=guard_timeout_secs)
+
+
+def _would_take_data(
+    diff: HarnessOnlyDiff, base_sha: str, merge_sha: str, full_gate: dict[str, object],
+) -> dict[str, object]:
+    return {
+        'would_take': WOULD_TAKE_HARNESS_GATE,
+        'base_sha': base_sha,
+        'merge_sha': merge_sha,
+        'measured_at': datetime.now(UTC).isoformat(),
+        'classifier': diff.event_data(),
+        'full_gate': full_gate,
+    }
