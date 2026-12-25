@@ -2,11 +2,11 @@
 
 Stage 8 — **optional**, and a deliberate operational commitment: it puts the project into the always-on autonomous workload (it will consume API budget and change code without a human in the loop). Only do this when the user explicitly wants unattended operation, and **only after the project has `pending` tasks** (see the hazard below).
 
-A supervised unit is three independent layers. Layer 1 is what makes the project run unattended; Layer 2 makes that durable; Layer 3 is optional extra liveness.
+A supervised unit is three layers. Layer 1 is what makes the project run unattended; Layer 2 makes that durable; Layer 3, the watchdog's liveness probe, follows from Layer 2's installed socket with nothing to do.
 
 ## The cold-start hazard (why timing matters)
 
-An orchestrator started against a task tree with **no `pending` task** exits with "No pending tasks found." If the unit is enabled and the watchdog is probing it, that becomes a 60s crash-loop. So:
+An orchestrator started against a task tree with **no `pending` task** exits with "No pending tasks found." If the unit is enabled, the watchdog revives it, and that becomes a crash-loop. So:
 
 - Create + enable + start the unit **only after** Stage 7 has queued tasks (a `/prd` batch landed, or `/review` filed work). Confirm `orchestrator status --config <CONFIG>` shows ≥1 `pending`.
 - The watchdog **skips disabled units**, so if you must install the unit before tasks exist, leave it `disabled` and enable it later.
@@ -100,14 +100,6 @@ The live unit alone is lost if `setup-host.sh` re-provisions the host. Persist i
 4. Run `cd <DF> && uv run --project orchestrator pytest tests/scripts/test_check_orchestrator_unit_parity.py tests/scripts/test_orchestrator_socket_units.py` before committing.
 5. Commit all of the above to dark-factory.
 
-## Layer 3 — watchdog port-probe (optional)
+## Layer 3 — watchdog port-probe (nothing to do)
 
-The `orchestrator-watchdog` actively probes each orchestrator's escalation port and restarts a unit that's wedged-but-not-crashed. Its `WATCHED` list is **hardcoded** in `<DF>/scripts/orchestrator-watchdog.py`, and a drift test (`tests/scripts/test_orchestrator_watchdog.py`) asserts those ports match each orchestrator's `escalation.port`.
-
-This layer is **optional** — `autopilot-video` runs enabled *without* watchdog coverage, relying on `Restart=on-failure` alone. Add it only if you want active liveness probing:
-
-1. Add `(<escalation_port>, "orchestrator-<NAME>.service")` to `WATCHED` in `orchestrator-watchdog.py`.
-2. Update the drift test so it stays green (it cross-checks `WATCHED` ports against the configs).
-3. Run `cd <DF> && uv run --project orchestrator pytest tests/scripts/test_orchestrator_watchdog.py` before committing.
-
-Skipping Layer 3 is fine and common; `Restart=on-failure` covers crashes, just not silent wedges.
+The `orchestrator-watchdog` probes the escalation port of every installed `orchestrator-*.socket` unit's service, and revives one that is wedged or dead while enabled. Installing and enabling `orchestrator-<NAME>.socket` in Layer 2 is therefore all the coverage needs: there is no list to edit. `tests/scripts/test_orchestrator_socket_units.py::test_socket_port_matches_configured_escalation_port` pins the socket's `ListenStream` port against `escalation.port` in the yaml the unit's `--config` names; Layer 2's step 4 runs it.

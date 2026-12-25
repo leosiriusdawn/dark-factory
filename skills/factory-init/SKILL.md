@@ -123,9 +123,9 @@ Only if the user wants the project in the **always-on autonomous workload** — 
 
 1. **The unit** — `orchestrator-<name>.service` (modelled on `scripts/orchestrator-reify.service`): `WorkingDirectory=<dark-factory>`, `ExecStartPre` waits for port 8002, `ExecStart=… orchestrator run --config <target>/dark-factory-orchestrator.yaml`, `Wants=fused-memory`, `Restart=on-failure`, StartLimit guard. `enable --now` makes it run.
 2. **Persistence** — copy the unit into `<dark-factory>/scripts/` and add `cp` + `enable` lines to `setup-host.sh` so a host re-provision keeps it. Commit both.
-3. **Watchdog** (optional) — add `(<escalation_port>, unit)` to `WATCHED` in `orchestrator-watchdog.py` *and* update its drift test. Skippable: `autopilot-video` runs without it, relying on `Restart=on-failure`.
+3. **Watchdog** — nothing to do. Installing and enabling `orchestrator-<name>.socket` (layer 2) is enough: the watchdog walks every installed `orchestrator-*.socket`, and `tests/scripts/test_orchestrator_socket_units.py::test_socket_port_matches_configured_escalation_port` pins the socket's port against the yaml's `escalation.port`.
 
-⚠️ **Timing is load-bearing:** only `enable --now` (and only add to the watchdog) **after the project has `pending` tasks**. An orchestrator started against an empty/all-done tree exits "No pending tasks found"; under the watchdog that becomes a 60s crash-loop. Confirm `orchestrator status --config <target>/dark-factory-orchestrator.yaml` shows ≥1 `pending` first. The watchdog skips disabled units, so installing-but-leaving-disabled before queueing is the safe fallback.
+⚠️ **Timing is load-bearing:** only `enable --now` **after the project has `pending` tasks**. An orchestrator started against an empty/all-done tree exits "No pending tasks found"; once the unit is enabled, the watchdog revives it, which becomes a crash-loop. Confirm `orchestrator status --config <target>/dark-factory-orchestrator.yaml` shows ≥1 `pending` first. The watchdog skips disabled units, so installing-but-leaving-disabled before queueing is the safe fallback.
 
 ## Offer anything else
 
