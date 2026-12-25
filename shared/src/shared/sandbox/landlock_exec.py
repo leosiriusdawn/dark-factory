@@ -55,6 +55,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
+import shutil
 import sys
 
 # x86_64 syscall numbers — landlock landed in 5.13 on this arch
@@ -209,7 +210,15 @@ def _parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str]]:
 
 def _command_not_found_message(command: str) -> str:
     """Explain an ``os.execvp`` FileNotFoundError by what execvp searched."""
+    if os.path.dirname(command):
+        return f'landlock_exec: inner command not found: {command} (no such file)'
     searched = os.pathsep.join(os.get_exec_path())
+    found = shutil.which(command, path=searched)
+    if found is not None:
+        return (
+            f'landlock_exec: inner command {command} resolved to {found}, but exec '
+            'failed with ENOENT: its interpreter (shebang) or dynamic loader is missing'
+        )
     prefix = f'landlock_exec: inner command not found: {command}'
     if 'PATH' not in os.environ:
         return f'{prefix} (PATH is unset; searched the default {searched})'
