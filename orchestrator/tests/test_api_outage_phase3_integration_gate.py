@@ -37,6 +37,7 @@ async def test_full_storm_rows_11_to_13_hold_in_one_harness_run(
     _assert_storm_reports(ledger)
     _assert_row_11_record(ledger)
     _assert_row_11_throttle(ledger)
+    _assert_row_11_steward(ledger)
     _assert_row_12_park_stop_never_trips(ledger)
     _assert_no_per_task_l1_storm(ledger)
     _assert_recovery(ledger)
@@ -121,6 +122,46 @@ def _assert_row_11_throttle(ledger: StormLedger) -> None:
         f'{first_after_close.admitted}'
     )
     assert ledger.gate_state_at_end == 'Closed', f'row 11: the gate ends {ledger.gate_state_at_end}'
+
+
+def _assert_row_11_steward(ledger: StormLedger) -> None:
+    steward_member = ledger.cast.steward
+    iterations = ledger.config.max_execute_iterations
+    assert iterations >= 10, f'premise: max_execute_iterations is {iterations}'
+    down = [d for d in ledger.dispatches_of(steward_member) if not d.provider_up_at_start]
+    assert down, 'row 11: the steward-eligible member was never dispatched while the provider was down'
+    exhausted = down[0]
+    assert exhausted.agent_calls.get('implementer') == iterations, (
+        f'row 11: the 5xx member ran {exhausted.agent_calls} before exhausting, not {iterations} '
+        'implementer iterations'
+    )
+    l0s = [esc for esc in ledger.escalations_by_task[steward_member] if esc.level == 0]
+    assert [(esc.summary, esc.category) for esc in l0s] == [
+        ('Execution iterations exhausted', 'task_failure'),
+    ], f'row 11: the 5xx member files one iterations-exhausted L0, got {[(e.summary, e.category) for e in l0s]}'
+    assert l0s[0].status == 'resolved', f'row 11: the 5xx L0 ends {l0s[0].status}'
+
+    deferring_at = [i for i, s in enumerate(ledger.settles) if steward_member in s.deferring]
+    assert deferring_at, 'row 11: the 5xx member never deferred its steward'
+    first = ledger.settles[deferring_at[0]]
+    assert first.gate_degraded, 'row 11: the 5xx member deferred its steward with the gate Closed'
+    assert all(ledger.settles[i].gate_degraded for i in deferring_at), (
+        'row 11: the 5xx member was still deferring once the gate had closed'
+    )
+    freed = [
+        w for w in ledger.waves[first.wave_index + 1:]
+        if w.started_degraded and w.admitted and steward_member not in w.admitted
+    ]
+    assert freed, 'row 11: no degraded wave admitted a probe while the 5xx member deferred'
+
+    calls = ledger.steward_calls[steward_member]
+    assert len(calls) == 1, f'row 11: the 5xx steward started {len(calls)} times, not once'
+    assert not calls[0].gate_degraded, 'row 11: the 5xx steward started while the gate was degraded'
+    report = exhausted.report
+    assert (report.outcome, report.api_error_status) == (WorkflowOutcome.REQUEUED, 529), (
+        f'row 11: the 5xx block ends REQUEUED 529, got {(report.outcome, report.api_error_status)}'
+    )
+    assert ledger.final_status[steward_member] == 'done', 'row 11: the 5xx member did not finish done'
 
 
 def _assert_row_12_park_stop_never_trips(ledger: StormLedger) -> None:
