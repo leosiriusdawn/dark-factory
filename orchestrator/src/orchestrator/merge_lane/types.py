@@ -1314,11 +1314,14 @@ class GroupMergeRequest(MergeRequest):
     declared train, whose tip workflow re-fires it."""
 
 
+MergeOutcomeStatus: TypeAlias = Literal['done', 'conflict', 'blocked', 'already_merged', 'wip_halted', 'done_wip_recovery', 'wip_recovery_no_advance', 'unmerged_state', 'stash_failed', 'unknown_branch', 'superseded', 'error']
+
+
 @dataclass
 class MergeOutcome:
     """Result delivered to the caller via the Future."""
 
-    status: Literal['done', 'conflict', 'blocked', 'already_merged', 'wip_halted', 'done_wip_recovery', 'wip_recovery_no_advance', 'unmerged_state', 'stash_failed', 'unknown_branch', 'superseded', 'error']
+    status: MergeOutcomeStatus
     reason: str = ''
     conflict_details: str = ''
     recovery_branch: str | None = None

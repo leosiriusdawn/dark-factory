@@ -23,11 +23,13 @@ import sqlite3
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard, get_args
 
 import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
+from escalation.merge_status_answer import map_terminal_state
+from shared.merge_state import SUBMIT_TERMINAL, MergeState, MergeSubmitStatus
 
 import orchestrator.merge_lane as facade
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -51,6 +53,7 @@ from orchestrator.merge_lane.types import (
     MergeDispatchResult,
     MergeHold,
     MergeOutcome,
+    MergeOutcomeStatus,
     MergeRequest,
     MergeRoute,
     OperatorMergeCancel,
@@ -1377,3 +1380,82 @@ async def test_the_finalized_sink_hears_the_same_cause(
     [payload] = sink.payloads
     assert payload['reason'] == the_finalized_row(events)['reason']
     assert payload['reason']
+
+
+def is_outcome_status(value: str) -> TypeGuard[MergeOutcomeStatus]:
+    return value in get_args(MergeOutcomeStatus)
+
+
+def bare_outcome(status: MergeSubmitStatus) -> MergeOutcome:
+    """An outcome of *status* that states nothing else: no reason, no superseding id."""
+    value = status.value
+    assert is_outcome_status(value), f'{value!r} is terminal but no MergeOutcome status'
+    return MergeOutcome(value)
+
+
+def terminal_statuses(*, landed: bool) -> list[MergeSubmitStatus]:
+    """The terminal submit statuses merge_status shows as done (*landed*) or as not done."""
+    return sorted(
+        status for status in SUBMIT_TERMINAL
+        if (map_terminal_state(status) is MergeState.done) is landed
+    )
+
+
+Settle = Callable[[asyncio.Future], object]
+
+
+def resolved_bare(status: MergeSubmitStatus) -> Settle:
+    return lambda result: result.set_result(bare_outcome(status))
+
+
+NON_LANDED_SETTLEMENTS: dict[str, Settle] = {
+    **{status.value: resolved_bare(status) for status in terminal_statuses(landed=False)},
+    'cancelled': lambda result: result.cancel(),
+    'raised': lambda result: result.set_exception(RuntimeError('x')),
+}
+
+
+async def finalized_and_sunk(
+    config: OrchestratorConfig, events: RecordingEvents, settle_with: Settle,
+) -> tuple[dict, Mapping[str, Any]]:
+    """The merge_finalized row and the finalized-sink payload of one request settled by *settle_with*."""
+    req = merge_request(config, request_id='mr-settled')
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+    settle_with(req.result)
+    await settle()
+    sink = RecordingFinalizedSink()
+    intake.notify_merge_finalized(sink, req, req.result)
+    [payload] = sink.payloads
+    return the_finalized_row(events), payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('settlement', sorted(NON_LANDED_SETTLEMENTS))
+async def test_no_non_landed_terminal_record_has_a_null_reason(
+    config: OrchestratorConfig, events: RecordingEvents, settlement: str,
+) -> None:
+    row, payload = await finalized_and_sunk(config, events, NON_LANDED_SETTLEMENTS[settlement])
+
+    assert isinstance(row['reason'], str) and row['reason'], row
+    assert payload['reason'] == row['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_record_names_what_superseded_it(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    row = await finalized_row(
+        config, events, MergeOutcome('superseded', superseded_by='mr-next'), 'mr-superseded',
+    )
+
+    assert 'mr-next' in row['reason']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', terminal_statuses(landed=True))
+async def test_a_landed_record_without_a_stated_reason_keeps_it_null(
+    config: OrchestratorConfig, events: RecordingEvents, status: MergeSubmitStatus,
+) -> None:
+    row = await finalized_row(config, events, bare_outcome(status), 'mr-landed')
+
+    assert row['reason'] is None
