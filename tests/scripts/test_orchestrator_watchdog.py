@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from fake_uv import argv_flag, recorded_argvs, write_fake_uv
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
+    FM_DRAIN_MAX_WAIT_SECS,
     REDEPLOY_LEASE,
     WATCH_CLOSURE,
     FleetFile,
@@ -8061,19 +8063,17 @@ def test_cli_stamp_fm_deploy_clock_subcommand(monkeypatch: pytest.MonkeyPatch) -
 # Part C: _delegate_fm_restart() (step 9)
 #
 # fm sibling of _delegate_fleet_restart: detached systemd-run with a fixed
-# transient unit name (overlap guard) + fail-soft registration. Diverges from
-# the orchestrator path in TWO ways: (1) it invokes restart-fused-memory.sh in
-# its DEFAULT defer-if-busy mode (no --now/--drain), and (2) it chains
-# `&& <self> --stamp-fm-deploy-clock` so the fm clock is stamped only on the
-# restart script's verified exit-0 (restart-fused-memory.sh, unlike
+# transient unit name (overlap guard) + fail-soft registration. It runs
+# restart-fused-memory.sh --drain, as the on-merge coordinator does (task 9951),
+# and chains `&& <self> --stamp-fm-deploy-clock` so the fm clock is stamped only
+# on the restart script's verified exit-0 (restart-fused-memory.sh, unlike
 # restart-all-orchestrators.sh, does not self-stamp).
 # ---------------------------------------------------------------------------
 
 
 def test_delegate_fm_restart_argv_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     """_delegate_fm_restart fires a detached, named systemd-run that runs
-    restart-fused-memory.sh (default defer-if-busy mode) and chains the stamp
-    on its verified exit-0."""
+    restart-fused-memory.sh --drain and chains the stamp on its verified exit-0."""
     wdog = _load_watchdog()
     calls: list[list[str]] = []
 
@@ -8101,27 +8101,126 @@ def test_delegate_fm_restart_argv_shape(monkeypatch: pytest.MonkeyPatch) -> None
         f"--setenv so the detached stamp writes the same file the reader reads: {argv}"
     )
 
-    # The bash -c payload chains restart-fused-memory.sh && <self> --stamp.
+    # The bash -c payload drains, then chains the stamp on the drain's exit-0.
     payload = next(
         (a for a in argv if "restart-fused-memory.sh" in a), None
     )
     assert payload is not None, f"argv must carry a restart-fused-memory.sh payload: {argv}"
-    assert "&&" in payload, (
-        f"payload must chain the stamp with `&&` so it runs only on exit-0: {payload!r}"
-    )
-    assert "--stamp-fm-deploy-clock" in payload, (
-        f"payload must chain the fm-clock stamp subcommand: {payload!r}"
-    )
-    assert "--now" not in payload, (
-        f"payload must NOT pass --now (uses the default defer-if-busy path): {payload!r}"
-    )
-    assert "--drain" not in payload, (
-        f"payload must NOT pass --drain (that is the orchestrator path): {payload!r}"
-    )
+    assert shlex.split(payload) == [
+        os.path.join(wdog.REPO_DIR, "scripts", "restart-fused-memory.sh"),
+        "--drain",
+        "&&",
+        sys.executable,
+        os.path.abspath(wdog.__file__),
+        "--stamp-fm-deploy-clock",
+    ], f"payload must be `restart-fused-memory.sh --drain && <self> --stamp-fm-deploy-clock`: {payload!r}"
 
     # The referenced restart script must actually exist on disk.
     assert (REPO_ROOT / "scripts" / "restart-fused-memory.sh").exists(), (
         "scripts/restart-fused-memory.sh must exist on disk (task 2703 δ dependency)"
+    )
+
+
+_FM_DRAIN_FAKE_SYSTEMCTL = """#!/usr/bin/env bash
+polls=$(cat "$FAKE_STATE_DIR/journal_polls" 2>/dev/null || echo 0)
+echo "$* polls=$polls" >> "$FAKE_STATE_DIR/systemctl.log"
+"""
+
+# The running run finishes on the third poll: only then does the drained marker appear.
+_FM_DRAIN_FAKE_JOURNALCTL = """#!/usr/bin/env bash
+polls=$(( $(cat "$FAKE_STATE_DIR/journal_polls" 2>/dev/null || echo 0) + 1 ))
+echo "$polls" > "$FAKE_STATE_DIR/journal_polls"
+if [[ $polls -ge 3 ]]; then
+    echo "Harness fully drained — safe to restart"
+fi
+"""
+
+_FM_DRAIN_FAKE_CURL = "#!/usr/bin/env bash\nexit 0\n"
+
+
+def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_then_stamps(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The registered `bash -c` payload, run for real against fake systemctl,
+    journalctl and curl, drains under the shared bound and stamps the fm clock.
+
+    REPO_DIR is pointed at this tree so the payload runs the restart script
+    under test, not the live checkout's copy.
+    """
+    clock_path = tmp_path / "fm_clock.json"
+    monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock_path))
+    wdog = _load_watchdog()
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with monkeypatch.context() as m:
+        m.setattr(wdog, "REPO_DIR", str(REPO_ROOT))
+        m.setattr(subprocess, "run", fake_run)
+        wdog._delegate_fm_restart()
+    assert len(calls) == 1, f"Expected exactly one subprocess.run call, got {calls}"
+    argv = calls[0]
+    cmd = argv[argv.index("/bin/bash"):]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    for name, body in (
+        ("systemctl", _FM_DRAIN_FAKE_SYSTEMCTL),
+        ("journalctl", _FM_DRAIN_FAKE_JOURNALCTL),
+        ("curl", _FM_DRAIN_FAKE_CURL),
+    ):
+        fake = bin_dir / name
+        fake.write_text(body)
+        fake.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["FAKE_STATE_DIR"] = str(state_dir)
+    env["ORCH_FLEET_LEASE"] = str(tmp_path / "lease.json")
+    env["FM_DEPLOY_CLOCK"] = str(clock_path)
+    env["DRAIN_POLL_INTERVAL"] = "0"
+    env["HEALTH_TIMEOUT"] = "5"
+    env.pop("DRAIN_TIMEOUT", None)
+
+    result = run_in_new_session(cmd, env=env, timeout=_boundary_drain_run_budget())
+
+    assert result.returncode == 0, (
+        f"payload must exit 0: rc={result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    systemctl_log = (state_dir / "systemctl.log").read_text().splitlines()
+    signal_idx = next(
+        (i for i, line in enumerate(systemctl_log)
+         if line.startswith("--user kill --kill-who=main --signal=SIGUSR1 fused-memory ")),
+        None,
+    )
+    restart_idx = next(
+        (i for i, line in enumerate(systemctl_log)
+         if line.startswith("--user restart fused-memory ")),
+        None,
+    )
+    assert signal_idx is not None and restart_idx is not None and signal_idx < restart_idx, (
+        f"the payload must send SIGUSR1 before it restarts fused-memory: {systemctl_log}"
+    )
+    restart_polls = int(systemctl_log[restart_idx].rsplit("polls=", 1)[1])
+    assert restart_polls >= 3, (
+        "the restart must wait for the drained marker (the running run finishing on "
+        f"the third journal poll): {systemctl_log}"
+    )
+    draining = [line for line in result.stdout.splitlines() if line.startswith("Draining")]
+    assert draining and f"{FM_DRAIN_MAX_WAIT_SECS}s" in draining[0], (
+        f"the drain must announce the shared bound FM_DRAIN_MAX_WAIT_SECS: {result.stdout}"
+    )
+    assert "recon_gate:" not in result.stdout, (
+        f"the backstop must not take the default recon gate: {result.stdout}"
+    )
+    assert "Drain timed out" not in result.stderr, result.stderr
+    stamped = json.loads(clock_path.read_text())
+    assert isinstance(stamped.get("ts"), int), (
+        f"the chained stamp must write the fm clock after the verified restart: {stamped}"
     )
 
 
