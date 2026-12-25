@@ -27,6 +27,8 @@ from typing import Any
 from escalation.models import Escalation
 from shared.asyncio_tasks import abandon_task
 
+from orchestrator.git_run import run_in_worktree_triple
+from orchestrator.ref_ledger import GitRunner as TripleGitRunner
 from orchestrator.task_write import TaskMetadataWriter
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -118,21 +120,24 @@ async def _run_load_bearing_oracle(
     changed_files: list[str],
     *,
     timeout_secs: float = DEFAULT_ORACLE_TIMEOUT_SECS,
+    runner: TripleGitRunner = run_in_worktree_triple,
 ) -> bool:
     """Return True iff the project-configured load-bearing oracle says
     *changed_files* are load-bearing.
 
     Shells out to ``[*oracle_cmd, *changed_files]`` in *project_root* and
     returns True when the command exits 0 (conventional Unix predicate: exit
-    0 ⟹ condition is true ⟹ load-bearing). The subprocess is bounded by
-    *timeout_secs* — ``git_ops._run`` has no built-in timeout (its docstring
+    0 ⟹ condition is true ⟹ load-bearing). It spawns through *runner*,
+    by default ``orchestrator/src/orchestrator/git_run.py::run_in_worktree_triple``,
+    which stays unbounded by the shared spawn queue. The subprocess is bounded by
+    *timeout_secs* — the runner has no built-in timeout (its docstring
     requires callers to wrap it), and this call sits synchronously in the
     merge-landed hot path ahead of the service-restart coordinator fan-out,
     so an unbounded wait on a hung operator-supplied oracle script would
     violate I6 (never block/delay the advance).
 
-    Deliberately NOT a plain ``asyncio.wait_for(_run(...), timeout=...)``:
-    ``_run``'s own cancellation cleanup (``proc.kill()`` + ``await
+    Deliberately NOT a plain ``asyncio.wait_for(runner(...), timeout=...)``:
+    the runner's own cancellation cleanup (``proc.kill()`` + ``await
     proc.wait()``, task 2608) reaps the DIRECT child, but if the oracle
     command itself spawns a grandchild that inherits the stdout/stderr
     pipes (e.g. a script that shells out further — a realistic shape for an
@@ -144,7 +149,7 @@ async def _run_load_bearing_oracle(
     run is a genuine ``asyncio.Task`` bounded via ``asyncio.wait(...,
     timeout=timeout_secs)``: on timeout the task is cancelled and
     *abandoned* (not awaited) — this function returns False immediately —
-    while ``_run``'s kill+reap cleanup completes independently in the
+    while the runner's kill+reap cleanup completes independently in the
     background (logged via :func:`_log_abandoned_oracle_cleanup`, never
     blocking a caller).
 
@@ -180,9 +185,7 @@ async def _run_load_bearing_oracle(
     try:
         if not oracle_cmd or not changed_files:
             return False
-        from orchestrator.git_ops import _run  # lazy, mirrors verify's pipeline-guard check
-
-        task = asyncio.ensure_future(_run([*oracle_cmd, *changed_files], cwd=project_root))
+        task = asyncio.ensure_future(runner([*oracle_cmd, *changed_files], cwd=project_root))
         try:
             _done, pending = await asyncio.wait({task}, timeout=timeout_secs)
         except BaseException:
