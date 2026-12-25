@@ -20,19 +20,11 @@ from resource_report_costs import (
     RootCosts,
     SourceRead,
     SourceState,
-    VerifyKey,
 )
 from resource_report_holds import RootStatus
 from resource_report_holds_render import format_utc
 
 __all__ = ['render_text', 'report_json']
-
-_LABELS = {'verify': 'verify runs', 'agents': 'agent attempts'}
-
-
-def _sources(root: RootCosts) -> tuple[tuple[str, SourceRead[VerifyKey] | None], ...]:
-    """Each source of *root* under its JSON key, in report order."""
-    return (('verify', root.verify), ('agents', root.agents))
 
 
 def _root_line(root: RootCosts) -> str:
@@ -141,9 +133,10 @@ def _source_lines(label: str, source: SourceRead[CostKey], since: datetime) -> l
 
 def _project_lines(root: RootCosts, since: datetime) -> list[str]:
     lines = ['', str(root.root)]
-    for name, source in _sources(root):
-        if source is not None:
-            lines += _source_lines(_LABELS[name], source, since)
+    if root.verify is not None:
+        lines += _source_lines('verify runs', root.verify, since)
+    if root.agents is not None:
+        lines += _source_lines('agent attempts', root.agents, since)
     return lines
 
 
@@ -200,7 +193,7 @@ def _source_json(source: SourceRead[CostKey] | None) -> dict[str, Any] | None:
 
 
 def _project_json(root: RootCosts) -> dict[str, Any]:
-    return {'root': str(root.root), **{name: _source_json(source) for name, source in _sources(root)}}
+    return {'root': str(root.root), 'verify': _source_json(root.verify), 'agents': _source_json(root.agents)}
 
 
 def report_json(report: CostsReport) -> dict[str, Any]:

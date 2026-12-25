@@ -10,6 +10,9 @@ never written to this runs.db, so it has no figures rather than zero ones.
 ``quiet``: it has written, but nothing since the report's start. ``rows``: what
 it wrote since then. The event type comes from ``shared.run_events`` and the
 attempt reading columns from ``shared.cgroup_placement``; neither is spelled here.
+
+Every agent attempt counts, returned or discarded: each ran in its own cgroup
+and was spent (the summing readers' rule in shared/src/shared/invocation_attempts.py).
 """
 from __future__ import annotations
 
@@ -26,13 +29,14 @@ from typing import Generic, NamedTuple, TypeVar
 
 import _checkout as _checkout
 from _report_stats import nearest_rank_percentile, parse_instant
-from orchestrator.verify_command_resources import CommandResources
+from orchestrator.verify_command_resources import Capture, CommandResources
 from resource_report_holds import RootStatus
-from shared.cgroup_placement import RESOURCE_COLUMNS
+from shared.cgroup_placement import RESOURCE_COLUMNS, AttemptResources, CgroupCapture
 from shared.project_layout import runs_db
 from shared.run_events import EventType
 
 __all__ = [
+    'AgentKey',
     'CostKey',
     'CostRow',
     'CostsReport',
@@ -71,7 +75,14 @@ class VerifyKey(NamedTuple):
     host: str | None
 
 
-CostKey = TypeVar('CostKey', bound=VerifyKey)
+class AgentKey(NamedTuple):
+    """An agent attempt's group: its role and its routing model alias."""
+
+    role: str | None
+    model: str | None
+
+
+CostKey = TypeVar('CostKey', VerifyKey, AgentKey)
 _Figure = TypeVar('_Figure', int, float)
 _Row = TypeVar('_Row')
 
@@ -81,7 +92,7 @@ class Reading(Generic[CostKey]):
     """One run's measured cost; a figure the producer did not measure is None, never 0."""
 
     key: CostKey
-    capture: StrEnum
+    capture: Capture | CgroupCapture
     cpu_usec: int | None
     memory_peak_bytes: int | None
 
@@ -181,7 +192,7 @@ class RootCosts:
     status: RootStatus
     detail: str | None
     verify: SourceRead[VerifyKey] | None = None
-    agents: SourceRead[VerifyKey] | None = None
+    agents: SourceRead[AgentKey] | None = None
 
 
 @dataclass(frozen=True)
@@ -246,7 +257,20 @@ def _read_verify(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -
     return _produced(latest, readings, skipped=skipped)
 
 
-def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -> SourceRead[VerifyKey]:
+_ATTEMPTS_SQL = f'SELECT role, model, {", ".join(_RESOURCE_NAMES)} FROM invocations WHERE completed_at >= ?'
+
+
+def _agent_reading(row: sqlite3.Row) -> Reading[AgentKey]:
+    """The reading one attempt's columns carry, rebuilt so AttemptResources' invariant runs again."""
+    fields = {name: row[name] for name in _RESOURCE_NAMES}
+    resources = AttemptResources(**{**fields, _CAPTURE: CgroupCapture(fields[_CAPTURE])})
+    return Reading(
+        AgentKey(row['role'], row['model']),
+        resources.cgroup_capture, resources.cpu_usec, resources.memory_peak_bytes,
+    )
+
+
+def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -> SourceRead[AgentKey]:
     if 'invocations' not in tables:
         return SourceRead(SourceState.NO_PRODUCER, 'runs.db has no invocations table', None)
     columns = {name for (name,) in conn.execute("SELECT name FROM pragma_table_info('invocations')")}
@@ -254,21 +278,20 @@ def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -
         return SourceRead(
             SourceState.NO_PRODUCER, 'the invocations table predates the cgroup reading columns', None
         )
-    (unplaced,) = conn.execute(
-        f'SELECT COUNT(*) FROM invocations WHERE completed_at >= ? AND {_CAPTURE} IS NULL', (bound,)
-    ).fetchone()
     (latest,) = conn.execute(
         f'SELECT MAX(completed_at) FROM invocations WHERE {_CAPTURE} IS NOT NULL'
     ).fetchone()
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    window = cursor.execute(_ATTEMPTS_SQL, (bound,)).fetchall()
+    placed = [row for row in window if row[_CAPTURE] is not None]
+    unplaced = len(window) - len(placed)
     if latest is None:
         return SourceRead(
             SourceState.NO_PRODUCER, 'no attempt carries a cgroup reading', None, unplaced=unplaced
         )
-    (window_rows,) = conn.execute(
-        f'SELECT COUNT(*) FROM invocations WHERE completed_at >= ? AND {_CAPTURE} IS NOT NULL', (bound,)
-    ).fetchone()
-    state = SourceState.ROWS if window_rows else SourceState.QUIET
-    return SourceRead(state, None, parse_instant(latest), unplaced=unplaced)
+    readings, skipped = _decoded(placed, _agent_reading)
+    return _produced(latest, readings, skipped=skipped, unplaced=unplaced)
 
 
 def _read_root(root: Path, since: datetime) -> RootCosts:
