@@ -13,6 +13,8 @@ answer is ever parsed back. Leaf C2 re-asks a recorded observation through this 
 no answer names the checkout's own location, so the same content answers alike in every checkout.
 Each answer comes with the newest change time of every inode it was read from: the final one and
 each symlink met on the way, so a caller can tell whether anything changed after a unit started.
+Every read is made between two lstats of what it reads, and an answer whose stats disagree has no
+change time, so a change made while it was read is caught whatever the clock's granularity.
 PROGRAM is leaf C2's, with a test program's content identity.
 """
 from __future__ import annotations
@@ -24,11 +26,11 @@ import json
 import os
 import posixpath
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import PurePosixPath
-from typing import Any, BinaryIO, Final, Protocol
+from typing import Any, BinaryIO, Final, Generic, Protocol, TypeVar
 
 from df_access_classes import (
     Connection,
@@ -58,6 +60,7 @@ _SYMLINK_LIMIT = 40
 _GIT_REGULAR = '100644'
 _GIT_EXECUTABLE = '100755'
 _CHUNK_BYTES = 1 << 20
+_OPEN_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _TYPES = (
     (stat.S_ISREG, 'file'), (stat.S_ISDIR, 'directory'), (stat.S_ISLNK, 'symlink'), (stat.S_ISFIFO, 'fifo'),
     (stat.S_ISSOCK, 'socket'), (stat.S_ISCHR, 'character-device'), (stat.S_ISBLK, 'block-device'),
@@ -70,7 +73,8 @@ class _Hash(Protocol):
     def hexdigest(self) -> str: ...
 
 
-_Digest = Callable[[str, os.stat_result], str]
+_Digest = Callable[[BinaryIO, os.stat_result], str]
+_T = TypeVar('_T')
 
 
 @dataclass(frozen=True)
@@ -106,7 +110,8 @@ def _beneath(path: str, top: str) -> str | None:
 
 @dataclass(frozen=True)
 class Asked:
-    """One answer, and the newest st_ctime_ns of every inode it was read from (None: none was)."""
+    """One answer, and the newest st_ctime_ns of every inode it was read from. None means that no
+    inode was read, or that one changed while it was read."""
 
     answer: str
     changed_at_ns: int | None
@@ -122,32 +127,93 @@ class NotAskable:
 
 
 @dataclass(frozen=True)
+class Reads:
+    """The reads an answer is made of, besides its stats: a file's bytes, a directory's sorted
+    (name, type) entries and a symlink's target."""
+
+    open_bytes: Callable[[str], BinaryIO]
+    list_entries: Callable[[str], list[tuple[str, str]]]
+    read_link: Callable[[str], str]
+
+
+def _open_bytes(path: str) -> BinaryIO:
+    """*path* opened to read; a path swapped for a symlink or a pipe after its stat is neither
+    followed nor blocked on."""
+    return open(path, 'rb', opener=lambda name, _flags: os.open(name, _OPEN_FLAGS))
+
+
+def _list_entries(path: str) -> list[tuple[str, str]]:
+    with os.scandir(path) as entries:
+        return sorted((entry.name, _entry_type(entry)) for entry in entries)
+
+
+def _entry_type(entry: os.DirEntry[str]) -> str:
+    """An entry's type from the directory itself where it says, and from an lstat otherwise."""
+    if entry.is_symlink():
+        return 'symlink'
+    if entry.is_dir(follow_symlinks=False):
+        return 'directory'
+    if entry.is_file(follow_symlinks=False):
+        return 'file'
+    return _type(entry.stat(follow_symlinks=False))
+
+
+REAL_READS: Final = Reads(_open_bytes, _list_entries, os.readlink)
+
+
+@dataclass(frozen=True)
+class _Read(Generic[_T]):
+    """What one read returned, the path's lstat before it, and whether it settled: the path was
+    the same inode, unchanged, after it."""
+
+    value: _T
+    found: os.stat_result
+    settled: bool
+
+
+def _bracketed(path: str, read: Callable[[os.stat_result], _T]) -> _Read[_T]:
+    """*read*, given the first of two lstats of *path* it runs between. It settled when both agree
+    on the inode, its type, its change time and its size, so a change made while it read shows
+    whatever the clock's granularity."""
+    before = os.lstat(path)
+    value = read(before)
+    return _Read(value, before, _identity(before) == _identity(os.lstat(path)))
+
+
+def _identity(found: os.stat_result) -> tuple[int, int, int, int, int]:
+    return found.st_dev, found.st_ino, found.st_mode, found.st_ctime_ns, found.st_size
+
+
+@dataclass(frozen=True)
 class _Walked:
-    """A path with every symlink resolved, as the kernel resolves it, and the change time of
-    each symlink met on the way."""
+    """A path with every symlink resolved, as the kernel resolves it, the change time of each
+    symlink met on the way, and whether every link's target was read settled."""
 
     real: str
     link_ctimes: tuple[int, ...]
+    settled: bool
 
 
 @dataclass(frozen=True)
 class _Content:
-    """What a content question read: the real path, its stat, its digest (None unless it is a
-    regular file) and the newest change time of every inode on the way."""
+    """What a content question read: the real path, its lstat, its digest (None unless it is a
+    regular file) and the newest change time of every inode on the way, None if a read did not
+    settle."""
 
     real: str
     found: os.stat_result
     digest: str | None
-    changed_at_ns: int
+    changed_at_ns: int | None
 
 
 class Asker:
-    """Asks the questions of every stored kind but PROGRAM. Content digests are kept for this
-    instance's life, by the inode, change time and size they were read at: a changed file changes
-    its change time, so a kept digest is never stale."""
+    """Asks the questions of every stored kind but PROGRAM, each read between two lstats of what it
+    reads. Content digests are kept for this instance's life, by the inode, change time and size a
+    settled read began at: a changed file changes its change time, so a kept digest is never stale."""
 
-    def __init__(self, *, object_format: str) -> None:
+    def __init__(self, *, object_format: str, reads: Reads = REAL_READS) -> None:
         self._object_format = object_format
+        self._reads = reads
         self._digests: dict[tuple[int, int, int, int, str], str] = {}
 
     def ask(self, kind: ObservationKind, path: str, roots: CheckoutRoots) -> Asked | NotAskable:
@@ -158,22 +224,22 @@ class Asker:
             case ObservationKind.FILE:
                 return self._file(path, roots)
             case ObservationKind.ASKED:
-                return _asked(path)
+                return self._asked(path)
             case ObservationKind.ABSENT:
                 return _absent(path)
             case ObservationKind.DIRECTORY:
-                return _directory(path)
+                return self._directory(path)
             case ObservationKind.BYTECODE:
                 return self._bytecode(path, roots)
             case ObservationKind.DEVICE:
-                return _device(path)
+                return self._device(path)
             case ObservationKind.PROGRAM:
                 raise ValueError("a test program is asked by its content identity, which is leaf C2's")
 
     def _tracked(self, path: str) -> Asked:
         """What git would store for the file: its blob id, and its mode as git records it."""
         try:
-            read = self._content(path, self._blob_id)
+            read = self._content(path, f'blob-{self._object_format}', self._blob_id)
         except OSError as exc:
             return _error_answer(exc)
         fields = {'content': read.digest, 'type': _type(read.found), 'mode': _git_mode(read.found)}
@@ -183,7 +249,7 @@ class Asker:
         """The file's content digest, type, permission bits and real path, relative to the checkout
         when it lies there."""
         try:
-            read = self._content(path, self._sha256)
+            read = self._content(path, 'sha256', _sha256)
         except OSError as exc:
             return _error_answer(exc)
         fields = {
@@ -192,13 +258,32 @@ class Asker:
         }
         return Asked(_canonical(fields), read.changed_at_ns)
 
-    def _content(self, path: str, digest: _Digest) -> _Content:
-        """*path* followed to its real path and stat'ed; only a regular file's content is read, so
-        a pipe is never opened."""
-        walked = _walk(path)
-        found = os.stat(walked.real)
-        content = digest(walked.real, found) if stat.S_ISREG(found.st_mode) else None
-        return _Content(walked.real, found, content, max((*walked.link_ctimes, found.st_ctime_ns)))
+    def _content(self, path: str, what: str, digest: _Digest) -> _Content:
+        """*path* followed to its real path, and its *what* digest read there; only a regular file's
+        content is read, so a pipe is never opened. A digest is kept only from a settled read."""
+        walked = self._walk(path)
+        read = _bracketed(walked.real, lambda found: self._digest(walked.real, found, what, digest))
+        if read.settled and read.value is not None:
+            self._digests[_digest_key(read.found, what)] = read.value
+        changed_at_ns = _newest((*walked.link_ctimes, read.found.st_ctime_ns), settled=walked.settled and read.settled)
+        return _Content(walked.real, read.found, read.value, changed_at_ns)
+
+    def _digest(self, real: str, found: os.stat_result, what: str, digest: _Digest) -> str | None:
+        """The *what* digest of the regular file *real* as *found*: the kept one, or one read now."""
+        if not stat.S_ISREG(found.st_mode):
+            return None
+        kept = self._digests.get(_digest_key(found, what))
+        if kept is not None:
+            return kept
+        with self._reads.open_bytes(real) as handle:
+            return digest(handle, found)
+
+    def _blob_id(self, handle: BinaryIO, found: os.stat_result) -> str:
+        """The id git gives the file's bytes as a blob, in this repository's object format; the
+        header's size is the first stat's, so bytes of another size leave the read unsettled."""
+        hashed = hashlib.new(self._object_format)
+        hashed.update(b'blob %d\0' % found.st_size)
+        return _hashed(hashed, handle)
 
     def _bytecode(self, path: str, roots: CheckoutRoots) -> Asked | NotAskable:
         try:
@@ -214,53 +299,98 @@ class Asker:
             return Asked(answer, None)
         return Asked(answer, max(cached.changed_at_ns, compiled_from.changed_at_ns))
 
-    def _sha256(self, real: str, found: os.stat_result) -> str:
-        return self._kept(real, found, 'sha256', lambda handle: _hashed(hashlib.sha256(), handle))
+    def _asked(self, path: str) -> Asked:
+        """The whole question a probe can ask: the path's own type, bits and link target, and what
+        following it finds, its error included."""
+        try:
+            own = _bracketed(path, lambda found: self._reads.read_link(path) if stat.S_ISLNK(found.st_mode) else None)
+        except OSError as exc:
+            return _error_answer(exc)
+        fields: dict[str, Any] = {'type': _type(own.found), 'mode': stat.S_IMODE(own.found.st_mode), 'link': own.value}
+        ctimes = [own.found.st_ctime_ns]
+        settled = own.settled
+        if own.value is not None:
+            try:
+                walked = self._walk(path)
+                followed = os.stat(walked.real)
+            except OSError as exc:
+                fields['followed'] = {'error': _error_name(exc)}
+            else:
+                fields['followed'] = {'type': _type(followed), 'mode': stat.S_IMODE(followed.st_mode)}
+                ctimes.extend((*walked.link_ctimes, followed.st_ctime_ns))
+                settled = settled and walked.settled
+        return Asked(_canonical(fields), _newest(ctimes, settled=settled))
 
-    def _blob_id(self, real: str, found: os.stat_result) -> str:
-        """The id git gives the file's bytes as a blob, in this repository's object format."""
-        def blob(handle: BinaryIO) -> str:
-            hashed = hashlib.new(self._object_format)
-            hashed.update(b'blob %d\0' % found.st_size)
-            return _hashed(hashed, handle)
-        return self._kept(real, found, f'blob-{self._object_format}', blob)
+    def _directory(self, path: str) -> Asked:
+        try:
+            walked = self._walk(path)
+            listed = _bracketed(walked.real, lambda _found: self._reads.list_entries(walked.real))
+        except OSError as exc:
+            return _error_answer(exc)
+        entries_digest = hashlib.sha256(_canonical(listed.value).encode()).hexdigest()
+        changed_at_ns = _newest(
+            (*walked.link_ctimes, listed.found.st_ctime_ns), settled=walked.settled and listed.settled,
+        )
+        return Asked(_canonical({'entries': entries_digest}), changed_at_ns)
 
-    def _kept(self, real: str, found: os.stat_result, what: str, read: Callable[[BinaryIO], str]) -> str:
-        key = (found.st_dev, found.st_ino, found.st_ctime_ns, found.st_size, what)
-        kept = self._digests.get(key)
-        if kept is None:
-            with open(real, 'rb') as handle:
-                kept = read(handle)
-            self._digests[key] = kept
-        return kept
+    def _device(self, path: str) -> Asked:
+        try:
+            walked = self._walk(path)
+            found = os.stat(walked.real)
+        except OSError as exc:
+            return _error_answer(exc)
+        changed_at_ns = _newest((*walked.link_ctimes, found.st_ctime_ns), settled=walked.settled)
+        return Asked(_canonical({'type': _type(found)}), changed_at_ns)
+
+    def _walk(self, path: str) -> _Walked:
+        """*path* resolved as the kernel resolves it: each component lstat'ed, each symlink replaced
+        by its target, read between two lstats, and '..' taken from the directory reached so far. A
+        component that is not there ends the walk with the rest kept as it is."""
+        resolved = '/'
+        pending = list(reversed(path.split('/')))
+        link_ctimes: list[int] = []
+        settled = True
+        while pending:
+            name = pending.pop()
+            if name in ('', '.'):
+                continue
+            if name == '..':
+                resolved = posixpath.dirname(resolved)
+                continue
+            candidate = posixpath.join(resolved, name)
+            try:
+                found = os.lstat(candidate)
+            except (FileNotFoundError, NotADirectoryError):
+                return _Walked(posixpath.join(candidate, *reversed(pending)), tuple(link_ctimes), settled)
+            if not stat.S_ISLNK(found.st_mode):
+                resolved = candidate
+                continue
+            if len(link_ctimes) >= _SYMLINK_LIMIT:
+                raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
+            link = self._read_link(candidate)
+            link_ctimes.append(link.found.st_ctime_ns)
+            settled = settled and link.settled
+            if link.value.startswith('/'):
+                resolved = '/'
+            pending.extend(reversed(link.value.split('/')))
+        return _Walked(resolved, tuple(link_ctimes), settled)
+
+    def _read_link(self, path: str) -> _Read[str]:
+        return _bracketed(path, lambda _found: self._reads.read_link(path))
+
+
+def _digest_key(found: os.stat_result, what: str) -> tuple[int, int, int, int, str]:
+    return found.st_dev, found.st_ino, found.st_ctime_ns, found.st_size, what
+
+
+def _sha256(handle: BinaryIO, _found: os.stat_result) -> str:
+    return _hashed(hashlib.sha256(), handle)
 
 
 def _hashed(hashed: _Hash, handle: BinaryIO) -> str:
     while chunk := handle.read(_CHUNK_BYTES):
         hashed.update(chunk)
     return hashed.hexdigest()
-
-
-def _asked(path: str) -> Asked:
-    """The whole question a probe can ask: the path's own type, bits and link target, and what
-    following it finds, its error included."""
-    try:
-        own = os.lstat(path)
-    except OSError as exc:
-        return _error_answer(exc)
-    fields: dict[str, Any] = {'type': _type(own), 'mode': stat.S_IMODE(own.st_mode), 'link': None}
-    ctimes = [own.st_ctime_ns]
-    if stat.S_ISLNK(own.st_mode):
-        try:
-            fields['link'] = os.readlink(path)
-            walked = _walk(path)
-            followed = os.stat(walked.real)
-        except OSError as exc:
-            fields['followed'] = {'error': _error_name(exc)}
-        else:
-            fields['followed'] = {'type': _type(followed), 'mode': stat.S_IMODE(followed.st_mode)}
-            ctimes.extend((*walked.link_ctimes, followed.st_ctime_ns))
-    return Asked(_canonical(fields), max(ctimes))
 
 
 def _absent(path: str) -> Asked:
@@ -273,57 +403,8 @@ def _absent(path: str) -> Asked:
     return Asked(_PRESENCE, found.st_ctime_ns)
 
 
-def _directory(path: str) -> Asked:
-    try:
-        walked = _walk(path)
-        found = os.stat(walked.real)
-        with os.scandir(walked.real) as entries:
-            listed = sorted((entry.name, _entry_type(entry)) for entry in entries)
-    except OSError as exc:
-        return _error_answer(exc)
-    entries_digest = hashlib.sha256(_canonical(listed).encode()).hexdigest()
-    return Asked(_canonical({'entries': entries_digest}), max((*walked.link_ctimes, found.st_ctime_ns)))
-
-
-def _device(path: str) -> Asked:
-    try:
-        walked = _walk(path)
-        found = os.stat(walked.real)
-    except OSError as exc:
-        return _error_answer(exc)
-    return Asked(_canonical({'type': _type(found)}), max((*walked.link_ctimes, found.st_ctime_ns)))
-
-
-def _walk(path: str) -> _Walked:
-    """*path* resolved as the kernel resolves it: each component lstat'ed, each symlink replaced
-    by its target, and '..' taken from the directory reached so far. A component that is not
-    there ends the walk with the rest kept as it is."""
-    resolved = '/'
-    pending = list(reversed(path.split('/')))
-    link_ctimes: list[int] = []
-    while pending:
-        name = pending.pop()
-        if name in ('', '.'):
-            continue
-        if name == '..':
-            resolved = posixpath.dirname(resolved)
-            continue
-        candidate = posixpath.join(resolved, name)
-        try:
-            found = os.lstat(candidate)
-        except (FileNotFoundError, NotADirectoryError):
-            return _Walked(posixpath.join(candidate, *reversed(pending)), tuple(link_ctimes))
-        if not stat.S_ISLNK(found.st_mode):
-            resolved = candidate
-            continue
-        if len(link_ctimes) >= _SYMLINK_LIMIT:
-            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), path)
-        link_ctimes.append(found.st_ctime_ns)
-        target = os.readlink(candidate)
-        if target.startswith('/'):
-            resolved = '/'
-        pending.extend(reversed(target.split('/')))
-    return _Walked(resolved, tuple(link_ctimes))
+def _newest(ctimes: Iterable[int], *, settled: bool) -> int | None:
+    return max(ctimes) if settled else None
 
 
 def _type(found: os.stat_result) -> str:
@@ -335,17 +416,6 @@ def _git_mode(found: os.stat_result) -> str | None:
     if not stat.S_ISREG(found.st_mode):
         return None
     return _GIT_EXECUTABLE if found.st_mode & stat.S_IXUSR else _GIT_REGULAR
-
-
-def _entry_type(entry: os.DirEntry[str]) -> str:
-    """An entry's type from the directory itself where it says, and from an lstat otherwise."""
-    if entry.is_symlink():
-        return 'symlink'
-    if entry.is_dir(follow_symlinks=False):
-        return 'directory'
-    if entry.is_file(follow_symlinks=False):
-        return 'file'
-    return _type(entry.stat(follow_symlinks=False))
 
 
 def _error_answer(exc: OSError) -> Asked:
