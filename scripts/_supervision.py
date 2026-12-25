@@ -1655,6 +1655,20 @@ def _revive_age(state: TierState | None, unit: str, now: float) -> str:
     return render_age_hours(state.units.get(unit, UnitState()).last_revive, now)
 
 
+def heartbeat_age_label(host: Host, unit: str) -> str:
+    """The unit's heartbeat age as the wedge signal reads it: '<n>s', 'absent' without a stamp, 'unknown' when a read raises.
+
+    Read-only: one systemctl show and one heartbeat read through *host*.
+    """
+
+    def label() -> str:
+        show = host.systemd.show(unit, _START_MONOTONIC)
+        age = _heartbeat_age(host, unit, show, host.now())
+        return "absent" if age is None else f"{age:.0f}s"
+
+    return _guarded(host, f"{unit}'s heartbeat", label) or _UNKNOWN
+
+
 class RawStaleness(StrEnum):
     STALE = "stale"
     FRESH = "fresh"
