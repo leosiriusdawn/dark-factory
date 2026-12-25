@@ -457,12 +457,13 @@ class TestWrites:
 
 class TestPaths:
     def test_a_dotdot_path_resolves_through_its_decoration_and_keeps_the_given_path(self, scene: _Scene) -> None:
-        given = f'{scene.root}/nowhere/../data.txt'
+        (scene.root / 'sub' / 'link').symlink_to(scene.root / 'listed')
+        given = f'{scene.root}/sub/link/../data.txt'
 
-        observed = _observe(scene, _trace(_read(given, resolved=scene.root / 'data.txt')))
+        observed = _observe(scene, _trace(_read(given, resolved=scene.root / 'data.txt')), started_ns=time.time_ns())
 
         _recordable(observed)
-        assert _stored(observed) == [(K.TRACKED, 'nowhere/../data.txt')]
+        assert _stored(observed) == [(K.TRACKED, 'sub/link/../data.txt')]
 
     def test_a_dotdot_path_resolves_over_real_directories_older_than_the_start(self, scene: _Scene) -> None:
         observed = _observe(scene, _trace(_read(f'{scene.root}/sub/../data.txt')))

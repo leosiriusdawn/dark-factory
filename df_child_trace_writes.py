@@ -71,6 +71,11 @@ class Write:
     resolved: str | None
     pid: int
 
+    @property
+    def opened(self) -> bool:
+        """Whether the call opened the path for writing, rather than changing it by name."""
+        return self.call in _OPEN_CALLS
+
 
 @dataclass(frozen=True)
 class UnitTrace:
