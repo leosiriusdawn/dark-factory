@@ -553,9 +553,7 @@ class TestRunnerScriptKind:
                 )
             finally:
                 spawn.released.set()
-                results = await asyncio.wait_for(
-                    asyncio.gather(*checks, return_exceptions=True), timeout=5,
-                )
+                results = await asyncio.gather(*checks, return_exceptions=True)
 
         assert results == [DeliveredCheckResult.DELIVERED] * check_count
 

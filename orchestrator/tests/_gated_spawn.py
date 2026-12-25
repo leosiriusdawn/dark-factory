@@ -11,6 +11,9 @@ from __future__ import annotations
 
 import asyncio
 
+from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT
+from _poll_responsive import poll_responsive
+
 
 class GatedSpawn:
     def __init__(self) -> None:
@@ -20,12 +23,14 @@ class GatedSpawn:
     async def __call__(self, *args: object, **kwargs: object) -> _GatedChild:
         return _GatedChild(str(args[0]) if args else '', self)
 
-    async def wait_for_spawns(self, count: int, *, within_s: float = 2.0) -> None:
-        """Yield to the loop until *count* children have spawned or *within_s* elapses."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + within_s
-        while len(self.spawned) < count and loop.time() < deadline:
-            await asyncio.sleep(0)
+    async def wait_for_spawns(self, count: int) -> None:
+        """Return once *count* children have spawned; fail loudly if they never do."""
+        await poll_responsive(
+            lambda: len(self.spawned) >= count,
+            timeout=MERGE_GATE_BARRIER_TIMEOUT,
+            label=f'{count} concurrent children to spawn (a bounded spawn path queues them)',
+            interval=0,
+        )
 
 
 class _GatedChild:

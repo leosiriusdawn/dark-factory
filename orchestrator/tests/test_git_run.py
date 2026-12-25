@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from _gated_spawn import GatedSpawn
+from df_pytest_child_env import workspace_child_env
 from shared.git_async import MAX_CONCURRENT_SPAWNS, GitResult
 
 from orchestrator.git_run import (
@@ -130,10 +131,7 @@ class TestRunInWorktreeIsUnbounded:
                 )
             finally:
                 spawn.released.set()
-                await asyncio.wait_for(
-                    asyncio.gather(git_call, *scripts, return_exceptions=True),
-                    timeout=5,
-                )
+                await asyncio.gather(git_call, *scripts, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -202,6 +200,7 @@ def test_git_run_is_a_leaf_of_the_orchestrator_package() -> None:
     )
     completed = subprocess.run(
         [sys.executable, '-c', probe], capture_output=True, text=True, check=True,
+        env=workspace_child_env(),
     )
 
     assert json.loads(completed.stdout) == ['orchestrator', 'orchestrator.git_run']
