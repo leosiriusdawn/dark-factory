@@ -1018,6 +1018,8 @@ class TestHeartbeatWedgeRow22:
             "900s",
             f"journalctl --user -u {FLEET_A}",
             "loop_stall",
+            "merge heartbeat write failed",
+            "data/fleet write path (ORCH_FLEET_DIR overrides it)",
             ReviveOutcome(unit=FLEET_A, timed_out=(), failed=()).describe(),
         ):
             assert named in page.detail
@@ -1048,6 +1050,7 @@ class TestHeartbeatWedgeRow22:
         for line in host.lines:
             assert line.startswith("WARNING:")
             assert FLEET_A in line and "heartbeat" in line
+            assert "data/fleet (ORCH_FLEET_DIR overrides)" in line
 
     def test_a_previous_instances_stamp_is_aged_from_the_instance_start(self) -> None:
         spec, host = wedge_spec(), answering_host()

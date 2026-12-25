@@ -745,8 +745,9 @@ class _UnitCheck:
         self.state = replace(self.state, quiet_logged=quiet_logged)
         self.host.warning(
             f"{self.spec.name}: {self.unit} has no readable heartbeat file under "
-            f"{HEARTBEAT_DIR.relpath}, so the wedge signal cannot judge it and reads it as "
-            f"not wedged; repeated at most once per {SKIP_LOG_INTERVAL_SECS}s"
+            f"{HEARTBEAT_DIR.relpath} ({HEARTBEAT_DIR.env_var} overrides), so the wedge "
+            "signal cannot judge it and reads it as not wedged; repeated at most once "
+            f"per {SKIP_LOG_INTERVAL_SECS}s"
         )
 
     def _wedged(self, wedge: HeartbeatProbe, age: float) -> UnitDecision:
@@ -985,7 +986,7 @@ def _wedge_page(
         category=PAGE_CATEGORY,
         agent_role=probe.agent_role,
         summary=(
-            f"{spec.name} watchdog: {unit}'s event loop is wedged ({stale}); "
+            f"{spec.name} watchdog: {unit}'s event loop looks wedged ({stale}); "
             "the watchdog attempted a restart"
         ),
         detail=(
@@ -997,8 +998,11 @@ def _wedge_page(
             "(TimeoutStopSec) expires, and its in-flight merge verifies and agent sessions die "
             f"with it. To see where the loop was stuck, read `journalctl --user -u {unit} "
             f"--since @{last_alive - 60:.0f} --until @{now:.0f}` and its 'loop_stall' lines, "
-            "which carry the loop thread's stack. OPERATIONS.md section 8, 'Fleet redeploy & "
-            "watchdog', describes this escalation."
+            "which carry the loop thread's stack. If that window holds no 'loop_stall' line, "
+            "the loop was not wedged: look for 'merge heartbeat write failed' in the unit's "
+            "journal, and if every unit escalated together, suspect the shared "
+            f"{HEARTBEAT_DIR.relpath} write path ({HEARTBEAT_DIR.env_var} overrides it). "
+            "OPERATIONS.md section 8, 'Fleet redeploy & watchdog', describes this escalation."
         ),
     )
 

@@ -5889,10 +5889,10 @@ both streaks.
 
 A missing or unreadable heartbeat file is never stale. The unit is read as
 not wedged, and one WARNING per unit per `SKIP_LOG_INTERVAL_SECS` (1800 s)
-says so: `<unit> has no readable heartbeat file under data/fleet, so the
-wedge signal cannot judge it`. `--report` shows it as `absent` in
-HEARTBEAT-AGE. A WARNING that keeps recurring for one unit means its
-producer is not writing, not that the unit is healthy.
+says so: `<unit> has no readable heartbeat file under data/fleet
+(ORCH_FLEET_DIR overrides), so the wedge signal cannot judge it`. `--report`
+shows it as `absent` in HEARTBEAT-AGE. A WARNING that keeps recurring for one
+unit means its producer is not writing, not that the unit is healthy.
 
 Each wedge restart files one escalation, task
 `orchestrator-liveness-heartbeat-<unit>` (`critical`, `infra_issue`, agent
@@ -5912,6 +5912,15 @@ shows where the loop was stuck. A wedge restart is a hard kill. The wedged
 loop cannot run its SIGTERM handler, so systemd SIGKILLs the unit once
 `TimeoutStopSec=90` expires, and its in-flight merge verifies and agent
 sessions die with it.
+
+If that window holds no `loop_stall` line, the loop was not wedged and the
+restart was graceful. The producer is fail-open and writes through
+`asyncio.to_thread`, so a failing write or a saturated default executor stops
+refreshing the stamp while the loop keeps running. Look for `merge heartbeat
+write failed` in the unit's journal. If every unit escalated together,
+suspect the shared `data/fleet` write path (`ORCH_FLEET_DIR` overrides it),
+such as a full disk or an unwritable directory, which stales every unit at
+once and restarts each of them up to its ceiling.
 
 The 900 s threshold sits above the longest legitimate loop stall measured:
 635.7 s on `orchestrator-reify.service` (its loop-stall log, 2026-10-29 to
