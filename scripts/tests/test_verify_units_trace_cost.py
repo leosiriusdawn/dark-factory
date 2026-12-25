@@ -24,6 +24,8 @@ import verify_units_trace_cost as harness
 from orchestrator.verify_cache.units.content_identity import ContentIdentity, SectionDigest
 from orchestrator.verify_cache.units.documents import DocumentError, TestUnitClass
 
+pytestmark = pytest.mark.whole_tree_guard
+
 NEXTEST_LIST = {
     'rust-build-meta': {'target-directory': '/w/target'},
     'test-count': 3,
