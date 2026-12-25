@@ -1746,15 +1746,16 @@ class TestMainProbeIsolatedFlakeConfirmGate:
 
         rv = AsyncMock(return_value=PASSING_RESULT)
 
-        def _fail_if_called(cmd, **kwargs):
+        def _fail_if_called(cmd, *args, **kwargs):
             raise AssertionError(
-                f'orchestrator.git_ops._run should not be called (same-tree '
-                f'gate, no second worktree) — got {cmd!r}'
+                f'no git runner should be called (same-tree gate, no second '
+                f'worktree) — got {cmd!r}'
             )
 
         with (
             patch.object(verify_module, 'run_verification', rv),
             patch('orchestrator.git_ops._run', side_effect=_fail_if_called),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=_fail_if_called),
         ):
             result = asyncio.run(
                 verify_module._main_probe_failure_is_isolated_flake(

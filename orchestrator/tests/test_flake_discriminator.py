@@ -2651,7 +2651,7 @@ class TestConfirmIsolatedRerunVerdictIsPure:
         config = _make_config(tmp_path)
         git_calls: list = []
 
-        def _record_git(cmd, **kwargs):
+        def _record_git(cmd, *args, **kwargs):
             git_calls.append(cmd)
             raise AssertionError(f'no git call expected, got {cmd!r}')
 
@@ -2659,6 +2659,7 @@ class TestConfirmIsolatedRerunVerdictIsPure:
         with (
             patch.object(verify_module, 'run_verification', rv),
             patch('orchestrator.git_ops._run', side_effect=_record_git),
+            patch('orchestrator.verify.run_in_worktree_triple', side_effect=_record_git),
         ):
             self._drive_both_sites(verify_module, config, tmp_path, _result(True))
 
