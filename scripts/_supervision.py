@@ -15,11 +15,13 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 import _checkout as _checkout
-from _systemd import ReviveOutcome, SocketUnit, TransientOutcome, UnitShow
+from _systemd import Registration, ReviveOutcome, SocketUnit, TransientOutcome, UnitShow
 from _watchdog_state import min_interval_remaining_secs
-from shared.fleet_coordination import FleetFile, LeaseReading, Tier, describe
+from shared.fleet_coordination import FleetFile, LeaseReading, LeaseState, Tier, describe
 
 SKIP_LOG_INTERVAL_SECS = 1800
+LEASE_OVERRUN_PAGE_INTERVAL_SECS = 3600
+LEASE_OVERRUN_AGENT_ROLE = "orchestrator-watchdog"
 
 _START_MONOTONIC = "ExecMainStartTimestampMonotonic"
 
@@ -578,3 +580,227 @@ def _write_if_changed(
             f"({spec.state_file.relpath}) could not be written, so the next failing "
             "checks can revive it again at once"
         )
+
+
+def _age(epoch: float, now: float) -> str:
+    return f"{now - epoch:.0f}s"
+
+
+class _StalenessCheck:
+    """One tier's staleness evaluation: the gate it has reached and the state it leaves behind."""
+
+    def __init__(
+        self, spec: TierSpec, policy: StalenessPolicy, host: Host, prior: TierState, now: float
+    ) -> None:
+        self.spec, self.policy, self.host = spec, policy, host
+        self.state, self.now = prior, now
+        self.gate = "lease-overrun"
+
+    def decision(
+        self, kind: StalenessOutcome, detail: str, stale_units: tuple[str, ...] = ()
+    ) -> TierDecision:
+        return TierDecision(self.spec.name, kind, stale_units, False, detail)
+
+    def run(self) -> TierDecision:
+        try:
+            return self._gates()
+        except Exception as exc:
+            return self.decision(
+                StalenessOutcome.ERROR, f"at gate {self.gate}: {type(exc).__name__}: {exc}"
+            )
+
+    def _lease(self) -> LeaseReading | None:
+        tier = self.spec.lease_tier
+        return None if tier is None else self.host.lease_reading(tier)
+
+    def _gates(self) -> TierDecision:
+        reading = self._lease()
+        if reading is not None and reading.state is LeaseState.OVERRUN:
+            self._page_overrun(reading)
+        self.gate = "min-interval"
+        hold = self._clock_hold(self.host.read_clock(self.policy.clock))
+        if hold is not None:
+            return hold
+        self.gate = "lease"
+        if reading is not None and reading.held:
+            return self.decision(
+                StalenessOutcome.LEASED,
+                f"a restart is in flight ({self._holder(reading)}); not redeploying",
+            )
+        self.gate = "commit"
+        commit = self.host.newest_commit_epoch(self.policy.watched_paths)
+        if commit is None:
+            return self.decision(
+                StalenessOutcome.NO_COMMIT, "no commit touches the watched paths"
+            )
+        if self.now - commit < self.policy.head_start_secs:
+            return self.decision(
+                StalenessOutcome.HEAD_START,
+                f"newest watched commit {commit} is {_age(commit, self.now)} old, inside the "
+                f"{self.policy.head_start_secs}s commit grace",
+            )
+        self.gate = "units"
+        stale = self._stale_units(commit)
+        if not stale:
+            return self.decision(
+                StalenessOutcome.FRESH, f"no enabled unit started before commit {commit}"
+            )
+        self.gate = "recheck"
+        names = tuple(unit for unit, _start in stale)
+        held = self._recheck(names)
+        if held is not None:
+            return held
+        self.gate = "delegate"
+        return self._delegate(stale, commit)
+
+    def _holder(self, reading: LeaseReading) -> str:
+        return f"lease {reading.state.value}: {describe(reading.lease, now=self.now)}"
+
+    def _clock_hold(self, last_deploy: float | None) -> TierDecision | None:
+        policy = self.policy
+        remaining = min_interval_remaining_secs(
+            policy.min_interval_secs, lambda: last_deploy, now=self.now
+        )
+        if remaining > 0 and last_deploy is not None:
+            return self.decision(
+                StalenessOutcome.MIN_INTERVAL,
+                f"deploy clock {_age(last_deploy, self.now)} old, inside the "
+                f"{policy.min_interval_secs}s min interval; {remaining:.0f}s remain",
+            )
+        self.gate = "head-start"
+        remaining = min_interval_remaining_secs(
+            policy.min_interval_secs + policy.head_start_secs, lambda: last_deploy, now=self.now
+        )
+        if remaining > 0 and last_deploy is not None:
+            return self.decision(
+                StalenessOutcome.HEAD_START,
+                f"deploy clock {_age(last_deploy, self.now)} old, inside the "
+                f"{policy.min_interval_secs}s min interval plus the {policy.head_start_secs}s "
+                f"head start; {remaining:.0f}s remain",
+            )
+        return None
+
+    def _stale_units(self, commit: int) -> tuple[tuple[str, int], ...]:
+        prop = self.policy.start_property.value
+        stale: list[tuple[str, int]] = []
+        for unit in _units_of(self.spec):
+            if not self.host.systemd.is_enabled(unit):
+                continue
+            show = self.host.systemd.show(unit, _START_MONOTONIC, prop)
+            if show is None:
+                continue
+            started = show.monotonic_secs(_START_MONOTONIC)
+            if started is not None and self.host.monotonic() - started < self.spec.startup_grace_secs:
+                continue
+            start = show.epoch(prop)
+            if start is not None and start < commit:
+                stale.append((unit, start))
+        return tuple(stale)
+
+    def _recheck(self, stale_units: tuple[str, ...]) -> TierDecision | None:
+        now = self.host.now()
+        last_deploy = self.host.read_clock(self.policy.clock)
+        remaining = min_interval_remaining_secs(
+            self.policy.min_interval_secs, lambda: last_deploy, now=now
+        )
+        if remaining > 0 and last_deploy is not None:
+            return self.decision(
+                StalenessOutcome.RECHECK_HELD,
+                f"the deploy clock was stamped while this pass probed units: "
+                f"{_age(last_deploy, now)} old, inside the {self.policy.min_interval_secs}s "
+                "min interval",
+                stale_units,
+            )
+        reading = self._lease()
+        if reading is not None and reading.held:
+            return self.decision(
+                StalenessOutcome.RECHECK_HELD,
+                f"a restart took the lease while this pass probed units ({self._holder(reading)})",
+                stale_units,
+            )
+        return None
+
+    def _delegate(self, stale: tuple[tuple[str, int], ...], commit: int) -> TierDecision:
+        redeploy = self.policy.redeploy
+        prop = self.policy.start_property.value
+        evidence = "; ".join(
+            f"{unit} {prop} {start} precedes the newest watched commit {commit}"
+            for unit, start in stale
+        )
+        names = tuple(unit for unit, _start in stale)
+        outcome = self.host.systemd.register_transient(
+            redeploy.transient_unit, redeploy.argv, setenv=redeploy.setenv
+        )
+        if outcome.registration is Registration.FAILED:
+            return self.decision(
+                StalenessOutcome.DELEGATE_FAILED,
+                f"{evidence}; registering {redeploy.transient_unit} failed: {outcome.detail}",
+                names,
+            )
+        if outcome.registration is Registration.ALREADY_RUNNING:
+            registered = f"{redeploy.transient_unit} is already in flight; this tick's registration is a no-op"
+        else:
+            banner = f": {outcome.detail}" if outcome.detail else ""
+            registered = f"registered {redeploy.transient_unit}{banner}"
+        return self.decision(StalenessOutcome.DELEGATED, f"{evidence}; {registered}", names)
+
+    def _page_overrun(self, reading: LeaseReading) -> None:
+        sentinel = f"{self.spec.name}-lease-overrun"
+        last = self.state.last_page.get(sentinel)
+        if last is not None and self.now - last < LEASE_OVERRUN_PAGE_INTERVAL_SECS:
+            return
+        self.state = replace(self.state, last_page={**self.state.last_page, sentinel: self.now})
+        holder = describe(reading.lease, now=self.now)
+        filed = self.host.file_page(
+            Page(
+                sentinel=sentinel,
+                severity="critical",
+                category="infra_issue",
+                agent_role=LEASE_OVERRUN_AGENT_ROLE,
+                summary=f"the {self.spec.name} restart sweep has held its lease past the tier's max age",
+                detail=(
+                    f"The {self.spec.name} sweep lock is still held and its lease is past the "
+                    f"tier's max age ({holder}). Every reader keeps treating the tier as in "
+                    f"flight, so no {self.spec.name} staleness redeploy runs until the holder "
+                    "exits. OPERATIONS.md section 8, 'Fleet redeploy & watchdog', says how to "
+                    "read the lease."
+                ),
+            )
+        )
+        verdict = "filed" if filed else "NOT filed"
+        self.host.log(
+            f"{self.spec.name}: lease overrun page {sentinel} {verdict} "
+            f"(lease {reading.state.value}: {holder}); next attempt in at most "
+            f"{LEASE_OVERRUN_PAGE_INTERVAL_SECS}s"
+        )
+
+
+def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
+    """Redeploy the tier once when an enabled unit started before the newest watched commit.
+
+    Gate order: lease overrun page (the pass continues), min interval on the
+    tier clock, head start, held lease, newest commit and its grace, per-unit
+    enabled / startup grace / start property, then a re-check of the min
+    interval and the lease immediately before the one registration.
+    """
+    policy = spec.staleness
+    if policy is None:
+        return TierDecision(spec.name, StalenessOutcome.FRESH, (), False, "no staleness policy")
+    refused = unsupported(spec)
+    if refused:
+        refusal = TierDecision(
+            spec.name, StalenessOutcome.ERROR, (), False, _refusal_detail(refused)
+        )
+        host.log(render_tier_decision(refusal))
+        return refusal
+    state = host.read_state(spec)
+    now = host.now()
+    check = _StalenessCheck(spec, policy, host, state, now)
+    decision = check.run()
+    due, quiet_logged = _journal_due(decision.kind, QUIET_STALENESS, check.state.quiet_logged, now)
+    if due:
+        host.log(render_tier_decision(decision))
+    after = replace(check.state, quiet_logged=quiet_logged)
+    if after != state:
+        host.write_state(spec, after)
+    return decision

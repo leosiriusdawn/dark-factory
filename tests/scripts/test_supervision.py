@@ -13,10 +13,10 @@ import pytest
 from _supervision import (
     SKIP_LOG_INTERVAL_SECS,
     CrashLoopPolicy,
-    Page,
     HttpOk,
     InstalledSockets,
     LivenessPolicy,
+    Page,
     PortAndActiveState,
     PortAndHttp,
     Probe,
