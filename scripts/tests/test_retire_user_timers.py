@@ -79,7 +79,35 @@ def test_a_second_run_is_a_no_op_that_still_succeeds(fake_timer_systemctl, tmp_p
     second = _run(fake_timer_systemctl, tmp_path, *_RETIRE_ARGS)
 
     assert second.returncode == 0, _diag(second)
+    assert "disable --now A.timer: rc=1" in second.stdout, _diag(second)
+    assert "disable --now B@x.timer: rc=1" in second.stdout, _diag(second)
     assert sorted(p.name for p in unit_dir.iterdir()) == ["keep.timer"]
+
+
+@pytest.mark.parametrize(
+    ("fault", "verb"),
+    [
+        ("FAKE_SYSTEMCTL_FAIL_DAEMON_RELOAD", "daemon-reload"),
+        ("FAKE_SYSTEMCTL_FAIL_LIST_TIMERS", "list-timers"),
+    ],
+    ids=["daemon-reload-fails", "list-timers-fails"],
+)
+def test_a_failed_reload_or_listing_fails_the_run(
+    fake_timer_systemctl, tmp_path, unit_dir, fault, verb
+):
+    fake_timer_systemctl.reset(enabled_timers=("A.timer",))
+
+    result = _run(
+        fake_timer_systemctl, tmp_path, "--timer", "A.timer", "--unit-file", "A.timer",
+        extra_env={fault: "1"},
+    )
+
+    assert result.returncode == 1, _diag(result)
+    assert any(
+        line.startswith("retire-user-timers.sh: ERROR") and verb in line
+        for line in result.stderr.splitlines()
+    ), _diag(result)
+    assert "retired" not in result.stdout, _diag(result)
 
 
 def test_a_timer_that_survives_its_disable_fails_the_run(fake_timer_systemctl, tmp_path, unit_dir):

@@ -1167,6 +1167,9 @@ def main(argv):
     with open(STATE_PATH, 'w') as f:
         json.dump(state, f)
 
+    if verb == 'daemon-reload' and os.environ.get('FAKE_SYSTEMCTL_FAIL_DAEMON_RELOAD') == '1':
+        print('Failed to reload daemon: Access denied', file=sys.stderr)
+        return 1
     if verb in ('daemon-reload', 'enable'):
         return 0
     if verb == 'disable':
@@ -1184,6 +1187,9 @@ def main(argv):
         print(os.environ.get('FAKE_SYSTEMCTL_WORKDIR', ''))
         return 0
     if verb == 'list-timers':
+        if os.environ.get('FAKE_SYSTEMCTL_FAIL_LIST_TIMERS') == '1':
+            print('Failed to connect to bus: No medium found', file=sys.stderr)
+            return 1
         enabled = state['enabled_timers']
         if os.environ.get('FAKE_SYSTEMCTL_OMIT_LIST_TIMERS') == '1':
             enabled = []
@@ -1211,13 +1217,16 @@ class FakeTimerSystemctl:
     for a unit already removed. Any other verb exits 1, so an installer that
     starts calling a new verb fails loudly.
 
-    Three env vars, read per call, inject faults. FAKE_SYSTEMCTL_OMIT_LIST_TIMERS=1
+    Five env vars, read per call, inject faults. FAKE_SYSTEMCTL_OMIT_LIST_TIMERS=1
     makes ``list-timers`` list nothing. FAKE_SYSTEMCTL_FAIL_START=1 makes
     ``start`` print systemd's own ``Job for <unit> failed.`` wording and exit 1.
     That text shares a stream with the script under test's own stderr, so a
     test must assert on a token only that script prints.
     FAKE_SYSTEMCTL_IGNORE_DISABLE=1 makes ``disable`` record the call and exit
     as usual but leave the unit listed, a timer that survived its disable.
+    FAKE_SYSTEMCTL_FAIL_DAEMON_RELOAD=1 and FAKE_SYSTEMCTL_FAIL_LIST_TIMERS=1
+    make ``daemon-reload`` and ``list-timers`` print a systemd-style error and
+    exit 1.
 
     State persists across calls until ``reset()``, which can start with
     *enabled_timers* already listed.
