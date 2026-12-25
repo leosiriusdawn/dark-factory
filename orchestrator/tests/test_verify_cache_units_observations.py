@@ -12,9 +12,9 @@ import os
 import py_compile
 import stat
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, BinaryIO
 
 import pytest
 from df_access_classes import Connection, PathAccessKind, TrackedTree
@@ -281,6 +281,71 @@ class TestNoAnswerNamesTheCheckoutsLocation:
         assert str(host) in _answer(K.FILE, host, _roots(tmp_path / 'w1'))
 
 
+def _appending_first(path: str) -> BinaryIO:
+    """An open_bytes that grows the file through another handle before it reads it."""
+    with open(path, 'ab') as other:
+        other.write(b'more')
+    return observations.REAL_READS.open_bytes(path)
+
+
+def _asker_reading(**reads: Any) -> observations.Asker:
+    return observations.Asker(object_format='sha1', reads=replace(observations.REAL_READS, **reads))
+
+
+class TestAChangeWhileReading:
+    """Each read an answer is made of is bracketed by its stats, so a change that falls between them
+    leaves the answer without a change time, whatever the clock's granularity."""
+
+    @pytest.mark.defect('review:15445:1bf45ae5872d')
+    @pytest.mark.parametrize('kind', [K.FILE, K.TRACKED])
+    def test_a_file_grown_while_its_content_is_read_has_no_change_time(self, tmp_path: Path, kind: ObservationKind) -> None:
+        grown = _file(tmp_path / 'data.txt', b'same\n')
+
+        asked = _asked(kind, grown, _roots(tmp_path), _asker_reading(open_bytes=_appending_first))
+
+        assert asked.changed_at_ns is None
+
+    @pytest.mark.defect('review:15445:1bf45ae5872d')
+    def test_a_directory_replaced_while_it_is_listed_has_no_change_time(self, tmp_path: Path) -> None:
+        listed = _file(tmp_path / 'dir' / 'a', b'').parent
+
+        def replacing_first(path: str) -> list[tuple[str, str]]:
+            fresh = tmp_path / 'fresh'
+            _file(fresh / 'a', b'')
+            _file(fresh / 'b', b'')
+            os.rename(path, tmp_path / 'aside')
+            os.rename(fresh, path)
+            return observations.REAL_READS.list_entries(path)
+
+        asked = _asked(K.DIRECTORY, listed, _roots(tmp_path), _asker_reading(list_entries=replacing_first))
+
+        assert asked.changed_at_ns is None
+
+    @pytest.mark.defect('review:15445:1bf45ae5872d')
+    @pytest.mark.parametrize('kind', [K.FILE, K.ASKED])
+    def test_a_link_replaced_while_it_is_read_has_no_change_time(self, tmp_path: Path, kind: ObservationKind) -> None:
+        _file(tmp_path / 'a.so', b'same')
+        link = tmp_path / 'lib.so'
+        link.symlink_to('a.so')
+
+        def replacing_first(path: str) -> str:
+            replacement = f'{path}.new'
+            os.symlink(os.readlink(path), replacement)
+            os.rename(replacement, path)
+            return observations.REAL_READS.read_link(path)
+
+        asked = _asked(kind, link, _roots(tmp_path), _asker_reading(read_link=replacing_first))
+
+        assert asked.changed_at_ns is None
+
+    @pytest.mark.defect('review:15445:1bf45ae5872d')
+    def test_an_unchanged_directory_keeps_its_change_time(self, tmp_path: Path) -> None:
+        listed = _file(tmp_path / 'dir' / 'a', b'').parent
+        asker = observations.Asker(object_format='sha1', reads=observations.REAL_READS)
+
+        assert _asked(K.DIRECTORY, listed, _roots(tmp_path), asker).changed_at_ns == os.stat(listed).st_ctime_ns
+
+
 # --- the observation table: observe() over one unit's trace ----------------------------------------
 
 R = NotRecordedReason
@@ -345,14 +410,17 @@ def _trace(*accesses: GivenAccess, connections: tuple[GivenConnection, ...] = ()
     return UnitTrace(accesses, connections, writes, bound_ports, pids, pids, unparsed)
 
 
-def _observe(scene: _Scene, trace: UnitTrace, **context: Any) -> observations.ObservedUnit:
+def _observe(scene: _Scene, trace: UnitTrace, *, asker: observations.Asker | None = None,
+             **context: Any) -> observations.ObservedUnit:
     fields: dict[str, Any] = {
         'root': PurePosixPath(scene.root), 'git_common_dir': PurePosixPath(scene.git_store), 'tree': scene.tree,
         'unit_temp': PurePosixPath(scene.unit_temp), 'started_ns': scene.started_ns, 'outputs': frozenset(),
         'ignore': (), 'second_roots': (),
     }
     fields.update(context)
-    return observations.observe(trace, observations.UnitContext(**fields), observations.Asker(object_format='sha1'))
+    return observations.observe(
+        trace, observations.UnitContext(**fields), asker or observations.Asker(object_format='sha1'),
+    )
 
 
 def _stored(observed: observations.ObservedUnit) -> list[tuple[ObservationKind, str]]:
@@ -591,6 +659,18 @@ class TestChangeTime:
         started = os.stat(scene.host / 'tool').st_ctime_ns
 
         observed = _observe(scene, _trace(_read(scene.host / 'tool')), started_ns=started)
+
+        assert observed.reasons == {R.CHANGED_SINCE_START}
+
+    @pytest.mark.defect('review:15445:1bf45ae5872d')
+    @pytest.mark.parametrize('read', ['data.txt', 'untracked.txt'])
+    def test_a_file_grown_while_its_answer_is_read_is_changed_since_start(self, scene: _Scene, read: str) -> None:
+        grown = scene.root / read
+        started = os.stat(grown).st_ctime_ns + 1
+
+        observed = _observe(
+            scene, _trace(_read(grown)), started_ns=started, asker=_asker_reading(open_bytes=_appending_first),
+        )
 
         assert observed.reasons == {R.CHANGED_SINCE_START}
 
