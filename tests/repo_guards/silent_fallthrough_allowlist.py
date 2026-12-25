@@ -134,13 +134,6 @@ ALLOWLIST_ENTRIES: list[tuple[str, str, str, str]] = [
         "sweep entirely (background probe, non-critical)",
     ),
     (
-        "scripts/orchestrator-watchdog.py",
-        "_unit_start_elapsed_secs",
-        "92b98f5b67f9",
-        "pre-existing watchdog helper: systemctl timestamp parse error returns "
-        "None; watchdog handles None as 'no elapsed time' (marked noqa:BLE001 in source)",
-    ),
-    (
         "shared/src/shared/transcript.py",
         "transcript_path",
         "a8d1e062d1a7",

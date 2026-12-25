@@ -23,6 +23,7 @@ import pytest
 from _watched_module_removals import ModuleRemovals, removals_since
 from shared.fleet_coordination import WATCH_CLOSURE, Tier
 from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
+from systemd_doubles import recording_journal
 
 from df_pytest_isolation import synthetic_unit
 
@@ -311,7 +312,7 @@ def _point_at(
     monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 259200)
     _set_now(wdog, monkeypatch, now)
     lines: list[str] = []
-    monkeypatch.setattr(wdog, "log", lines.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(lines))
     return lines
 
 

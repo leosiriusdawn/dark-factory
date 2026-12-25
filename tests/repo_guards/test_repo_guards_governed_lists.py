@@ -46,7 +46,7 @@ SILENT_FALLTHROUGH_ALLOWLIST = governed_exceptions(
     'error slot, tolerated by the silent-fallthrough gate until it is fixed.',
     occurrence_keys(entry[:3] for entry in silent_fallthrough_allowlist.ALLOWLIST_ENTRIES),
     default=Debt(TaskRef(7139)),
-    default_covers=11,
+    default_covers=10,
 )
 
 _UNARCHIVED_CONFIG_DIR_SITES = tuple(

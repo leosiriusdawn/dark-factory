@@ -956,7 +956,10 @@ def _load_dashboard_watchdog() -> types.ModuleType:
     spec = importlib.util.spec_from_file_location('dashboard_watchdog', _DASHBOARD_WATCHDOG_PATH)
     assert spec is not None and spec.loader is not None, _DASHBOARD_WATCHDOG_PATH
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with pytest.MonkeyPatch.context() as mp:
+        # sys.path[0] when ExecStart runs the watchdog directly, so `from _systemd import` resolves.
+        mp.syspath_prepend(str(_DASHBOARD_WATCHDOG_PATH.parent))
+        spec.loader.exec_module(module)
     return module
 
 
