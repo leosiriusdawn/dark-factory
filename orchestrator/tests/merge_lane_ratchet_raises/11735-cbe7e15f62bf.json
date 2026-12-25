@@ -1,0 +1,18 @@
+{
+  "task_id": "11735",
+  "reason": "esc-11735-2 review fix: _reap_host re-checks after the reaper launch that a retire did not drop the host, so a retired host gets no gate-reaper L1 (one guard, +1 cognitive)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 152,
+      "current": 153
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7320,
+      "current": 7321
+    }
+  ]
+}

@@ -4025,7 +4025,7 @@ readmitted. A draining host's row goes when it leaves.
 **Events** (runs.db; every payload carries `host`): `verify_host_admitted`
 (`action` `admit` or `undrain`), `verify_host_retiring` (a busy host began
 draining), `verify_host_retired` (`drained_secs`, `parked_at_retire`, and
-`resolved_alarms`: its open unreachable, skew and low-disk alarms are resolved
+`resolved_alarms`: its open unreachable, skew, low-disk and gate-reaper alarms are resolved
 on evidence `host_retired`), `verify_host_retuned` (`changed_fields`) and
 `verify_host_bench_ignored` (a bench requested for a draining host, or for one
 the lane no longer manages, recorded nothing). Every reload also writes a

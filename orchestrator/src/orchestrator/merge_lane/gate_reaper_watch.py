@@ -82,6 +82,10 @@ class GateReaperWatch:
                 self._alarm, host=host, reading=reading, misses=track.misses, ssh_target=ssh_target,
             ))
 
+    def forget(self, host: str) -> None:
+        """Drop *host*'s track: it left the pool, so its next reading, if any, starts afresh."""
+        self._tracks.pop(host, None)
+
     def _on_queue(self, host: str, act: Callable[[Any], None]) -> None:
         """Run *act* on the escalation queue, if there is one, logging any failure rather than raising it.
 

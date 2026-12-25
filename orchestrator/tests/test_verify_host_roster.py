@@ -191,13 +191,6 @@ class TestRunnersToWrite:
         }
         assert plan.runners_to_write == tuple(fresh)
 
-    def test_the_by_action_accessor_returns_the_changes_of_one_action(self):
-        plan = _plan([_runner('laptop'), _runner('old')], [_runner('laptop'), _runner('box')])
-
-        assert [change.name for change in plan.by_action('admit')] == ['box']
-        assert [change.name for change in plan.by_action('retire')] == ['old']
-        assert plan.by_action('retune') == ()
-
 
 class TestReportRows:
     def _plan_of_every_action(self) -> HostPlan:

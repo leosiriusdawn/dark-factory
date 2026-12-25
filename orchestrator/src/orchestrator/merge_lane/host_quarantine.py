@@ -33,7 +33,7 @@ from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.deployed_sha import DeployedSha, resolve_code_checkout
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
-from orchestrator.merge_lane.gate_reaper_watch import GateReaperWatch
+from orchestrator.merge_lane.gate_reaper_watch import GateReaperWatch, gate_reaper_stale_sentinel
 from orchestrator.merge_lane.liveness import (
     _alarm_verify_host_skew,
     _alarm_verify_host_unreachable,
@@ -368,9 +368,9 @@ class HostQuarantine:
         """The allocator's ``on_dropped`` hook: forget every lane record of *name* and close its alarms.
 
         A dropped host is no longer managed, so its tracker entry, divergence
-        bench, skew count, floor-0 disk probe and still-down throttle would
-        describe nothing; it leaves the shared quarantine set too.  Its open
-        bench alarms are resolved on evidence ``host_retired``.
+        bench, skew count, floor-0 disk probe, still-down throttle and gate-reaper
+        track would describe nothing; it leaves the shared quarantine set too.
+        Its open bench and gate-reaper alarms are resolved on evidence ``host_retired``.
         """
         since = self._draining_since.pop(name, None)
         self._runner_unavailable.pop(name, None)
@@ -382,6 +382,7 @@ class HostQuarantine:
         self._disk_probes_without_a_floor -= {
             key for key in self._disk_probes_without_a_floor if key[0] == name
         }
+        self._gate_reaper_watch.forget(name)
         self._emit_host_event(
             EventType.verify_host_retired, name,
             drained_secs=0.0 if since is None else max(0.0, self._clock.now() - since),
@@ -397,7 +398,8 @@ class HostQuarantine:
         """
         try:
             return resolve_bench_alarms_on_retire(
-                self._escalation_queue(), name, other_sentinels=(low_disk_sentinel(name),),
+                self._escalation_queue(), name,
+                other_sentinels=(low_disk_sentinel(name), gate_reaper_stale_sentinel(name)),
             )
         except Exception:
             logger.exception('could not resolve the bench alarms of retired verify host %r', name)
@@ -1490,11 +1492,17 @@ class HostQuarantine:
         for name in allocator.host_names:
             runner = allocator.remote_runner(name)
             if runner is not None and self._is_admitted(allocator, name):
-                probe = allocator.health_probe(name)
-                self._gate_reaper_watch.observe(
-                    name, await runner.launch_remote_reapers(),
-                    launched_at=now, ssh_target=probe.ssh_target if probe is not None else None,
-                )
+                await self._reap_host(allocator, name, runner, now)
+
+    async def _reap_host(self, allocator: HostAllocator, name: str, runner: Any, now: float) -> None:
+        """Launch *name*'s reapers and judge the reading, unless a retire dropped *runner* during the launch."""
+        reading = await runner.launch_remote_reapers()
+        if allocator.remote_runner(name) is not runner:
+            return
+        probe = allocator.health_probe(name)
+        self._gate_reaper_watch.observe(
+            name, reading, launched_at=now, ssh_target=probe.ssh_target if probe is not None else None,
+        )
 
 
 async def _admission_refusal_if_reached(gate: HostPowerGate, name: str, runner: Any) -> str | None:

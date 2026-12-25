@@ -63,9 +63,6 @@ class HostPlan:
     changes: tuple[HostChange, ...]
     runners_to_write: tuple[VerifyRunnerConfig, ...]
 
-    def by_action(self, action: HostAction) -> tuple[HostChange, ...]:
-        return tuple(change for change in self.changes if change.action == action)
-
 
 def plan_host_changes(
     live: Sequence[VerifyRunnerConfig],

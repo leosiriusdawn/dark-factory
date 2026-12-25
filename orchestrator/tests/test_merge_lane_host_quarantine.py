@@ -1146,6 +1146,44 @@ async def test_the_gate_reaper_l1_names_the_ssh_target_of_the_held_remote_runner
     assert f'SSH target: {_SSH_TARGET}\n' in alarm.detail
 
 
+@pytest.mark.asyncio
+async def test_retiring_a_host_resolves_its_gate_reaper_alarm(scene: _Scene) -> None:
+    _over_a_remote_runner(scene)
+    await scene.sweep()
+    for _ in range(2):
+        await scene.sweep(advance=HostQuarantine.GATE_REAP_INTERVAL_SECS)
+    [alarm] = scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending')
+
+    scene.reload([_disabled()])
+
+    assert scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending') == []
+    [resolved] = [esc for esc in scene.escalations.get_by_task(alarm.task_id) if esc.id == alarm.id]
+    assert 'host_retired' in (resolved.resolution or '')
+    [retired] = scene.events.of(EventType.verify_host_retired)
+    assert retired['resolved_alarms'] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_retire_during_a_reaper_launch_files_no_gate_reaper_alarm(
+    scene: _Scene, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _over_a_remote_runner(scene)
+    await scene.sweep()
+    await scene.sweep(advance=HostQuarantine.GATE_REAP_INTERVAL_SECS)
+    launch = runner.launch_remote_reapers
+
+    async def launch_then_retire() -> Any:
+        reading = await launch()
+        scene.reload([_disabled()])
+        return reading
+
+    monkeypatch.setattr(runner, 'launch_remote_reapers', launch_then_retire)
+    await scene.sweep(advance=HostQuarantine.GATE_REAP_INTERVAL_SECS)
+
+    assert _names(scene) == ['local']
+    assert scene.escalations.get_by_task('__gate_reaper_stale__laptop', status='pending') == []
+
+
 # ---------------------------------------------------------------------------
 # (l) The live roster: a config reload admits, drains and retires hosts (task 11735)
 # ---------------------------------------------------------------------------
