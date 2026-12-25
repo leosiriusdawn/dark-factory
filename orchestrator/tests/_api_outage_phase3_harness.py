@@ -58,7 +58,11 @@ Departures from production, beyond the substrate's:
 - the api_error forensics store is attached to the policy directly, as
   ``Harness.run`` attaches it, while ``harness.cost_store`` stays None, so no
   invocation rows are written;
-- ``harness.usage_gate`` is None, so the executor runs ungated.
+- ``harness.usage_gate`` is None, so the executor runs ungated;
+- the provider-health gate runs on the real monotonic and wall clocks, not on
+  ``SimClock``: advancing the simulated clock past ``api_health.window_secs``
+  evicts no sample, so its window never slides inside a run, and its
+  ``Open.since`` and api_error rows carry real timestamps.
 """
 
 from __future__ import annotations
@@ -67,7 +71,7 @@ import asyncio
 import json
 import subprocess
 from collections import Counter
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
@@ -102,11 +106,12 @@ from _poll_responsive import poll_responsive
 from _scaled_watchdog_cli import CliChild, ScaledWatchdogCli, WatchdogRun
 from _workflow_helpers import _make_resolving_steward, agent_side_artifacts
 from escalation.actionable_l1 import actionable_l1s
+from escalation.categories import EscalationCategory
 from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from shared import escalation_layout
+from shared.api_health import Closed
 from shared.cost_store import API_ERROR_EVENT_TYPE, CostStore
-from shared.scheduler_state import RequeueCooldown
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.invoke import invoke_agent as real_invoke_agent
@@ -143,6 +148,8 @@ _MAX_TICKS = 120
 # expires_at is rounded to the microsecond and the scheduler's deadline is not, so a
 # jump lands clear of the latest expiry rather than on it.
 _JUMP_MARGIN_SECS = 1.0
+# A tick that keeps admitting past this many waves per member is re-admitting someone.
+_WAVES_PER_TICK_PER_MEMBER = 4
 
 _EXECUTE_IDS = ('9401', '9402', '9403', '9404')
 _REVIEW_ID = '9405'
@@ -179,7 +186,6 @@ class Wave:
 
     started_at: float
     started_degraded: bool
-    gate_state: str
     due: tuple[str, ...]
     admitted: tuple[str, ...]
     paused: bool
@@ -232,14 +238,11 @@ class StormDispatch:
     """One dispatch's report; ``agent_calls`` counts this dispatch's own calls per role."""
 
     task_id: str
-    started_at: float
     provider_up_at_start: bool
     agent_calls: Mapping[str, int]
     watchdog_runs: tuple[WatchdogInvocation, ...]
     report: TaskReport
     transient_requeue_count: int
-    cooldown: RequeueCooldown | None
-    paused: bool
 
 
 @dataclass(frozen=True)
@@ -269,7 +272,7 @@ class StormLedger:
     status_writes: Mapping[str, tuple[str, ...]]
     final_status: Mapping[str, str]
     paused_at_end: bool
-    gate_state_at_end: str
+    gate_closed_at_end: bool
     seeded_l1_id: str | None
     seeded_l1_at_start: Escalation | None
     seeded_l1_at_end: Escalation | None
@@ -413,20 +416,10 @@ class _ProviderBoundary:
         task_id, role = str(spawn_env['CLAUDE_SPAWN_TASK_ID']), str(spawn_env['CLAUDE_SPAWN_ROLE'])
         member = self.members[task_id]
         self.calls[task_id, role] += 1
-        if member.kind is _MemberKind.EXECUTE and role == 'implementer':
-            return self._implementer(task_id, incident_529_result)
-        if member.kind is _MemberKind.STEWARD and role == 'implementer':
-            return self._implementer(task_id, _mid_session_529_result)
-        if member.kind is _MemberKind.WATCHDOG_WEDGED and role == 'implementer':
-            if self.dispatch_counts[task_id] == 1:
-                return await self._supervised(task_id, CliChild.PRE_STARTUP_WEDGE, kwargs)
-            return self._implementer(task_id, incident_529_result)
-        if member.kind is _MemberKind.WATCHDOG_STARTED and role == 'implementer':
-            if self.provider is _Provider.DOWN:
-                return await self._supervised(task_id, CliChild.STARTED_THEN_SILENT_529, kwargs)
-            return self._implementer(task_id, incident_529_result)
         if member.kind is _MemberKind.REVIEW and role in self.reviewers:
             return self._reviewer(role, Path(str(kwargs['cwd'])), str(kwargs['session_id']))
+        if member.kind is not _MemberKind.REVIEW and role == 'implementer':
+            return await self._implementer(member, kwargs)
         self.unexpected.append((task_id, role))
         raise AssertionError(f'task {task_id}: unexpected {role} invocation for a {member.kind} member')
 
@@ -446,11 +439,24 @@ class _ProviderBoundary:
         self.watchdog_runs.append(WatchdogInvocation(run=runs[0], result=result))
         return result
 
-    def _implementer(self, task_id: str, down: Callable[[], AgentResult]) -> AgentResult:
-        if self.provider is _Provider.DOWN:
-            return down()
-        self.artifacts[task_id].update_step_status('step-1', 'done')
-        return healthy_implementer_result()
+    async def _implementer(self, member: _Member, kwargs: dict[str, Any]) -> AgentResult:
+        """The wedging member wedges on its first dispatch whatever the provider; otherwise
+        every implementer works while UP and meets its kind's 529 while DOWN."""
+        task_id = member.task_id
+        if member.kind is _MemberKind.WATCHDOG_WEDGED and self.dispatch_counts[task_id] == 1:
+            return await self._supervised(task_id, CliChild.PRE_STARTUP_WEDGE, kwargs)
+        if self.provider is _Provider.UP:
+            self.artifacts[task_id].update_step_status('step-1', 'done')
+            return healthy_implementer_result()
+        match member.kind:
+            case _MemberKind.EXECUTE | _MemberKind.WATCHDOG_WEDGED:
+                return incident_529_result()
+            case _MemberKind.STEWARD:
+                return _mid_session_529_result()
+            case _MemberKind.WATCHDOG_STARTED:
+                return await self._supervised(task_id, CliChild.STARTED_THEN_SILENT_529, kwargs)
+            case _MemberKind.REVIEW:
+                raise AssertionError(f'task {task_id}: a review member has no implementer')
 
     def _reviewer(self, role: str, cwd: Path, session_id: str) -> AgentResult:
         if self.provider is _Provider.DOWN:
@@ -618,11 +624,12 @@ class _Simulation:
         return not self.in_flight and all(s == 'done' for s in self.store.statuses().values())
 
     async def _waves(self) -> None:
-        while True:
+        max_waves = _WAVES_PER_TICK_PER_MEMBER * len(self.members)
+        recent: list[tuple[str, ...]] = []
+        for _ in range(max_waves):
             due = self._due()
             started_at = self.clock.now
             degraded = self.policy.throttles_dispatch()
-            gate_state = type(self.policy.gate.state()).__name__
             paused = self.scheduler.is_paused
             pending_record = tuple(
                 esc.id for esc in self.queue.get_by_task(Sentinel.API_DEGRADED, status='pending')
@@ -633,12 +640,13 @@ class _Simulation:
                 self.in_flight[assignment.task_id] = asyncio.create_task(self._dispatch(assignment))
             if due or admitted:
                 self.waves.append(Wave(
-                    started_at=started_at, started_degraded=degraded, gate_state=gate_state,
+                    started_at=started_at, started_degraded=degraded,
                     due=due, admitted=tuple(admitted), paused=paused,
                     api_degraded_pending=pending_record,
                 ))
             if not admitted:
                 return
+            recent = [*recent[-2:], tuple(admitted)]
             await self._settle()
             self.tripped = self.tripped or self.policy.gate.is_degraded
             if self.tripped and not self.jumped and not self.policy.gate.is_degraded:
@@ -646,6 +654,10 @@ class _Simulation:
                 self.clock.advance_to(
                     max(self.clock.now, self._latest_cooldown_expiry() + _JUMP_MARGIN_SECS),
                 )
+        raise AssertionError(
+            f'the tick at t={self.clock.now}s ran {max_waves} waves without one admitting nothing; '
+            f'the last waves admitted {recent}'
+        )
 
     async def _settle(self) -> None:
         await poll_responsive(
@@ -675,7 +687,7 @@ class _Simulation:
             task_id=_SEEDED_L1_TASK_ID,
             agent_role='scheduler',
             severity='blocking',
-            category='retry_cap_exhausted',
+            category=EscalationCategory.RETRY_CAP_EXHAUSTED,
             summary='transient requeue cap spent on provider 5xx in an earlier run',
             level=1,
             retry_cap_trip={
@@ -694,6 +706,11 @@ class _Simulation:
         checkpoint: the only coroutine then in flight is a deferring steward,
         which waits on an event and never sleeps.
         """
+        not_deferring = sorted(set(self.in_flight) - self.policy.deferring_task_ids())
+        assert not not_deferring, (
+            f'watcher pass {label!r}: the global asyncio.sleep patch is safe only while every '
+            f'in-flight dispatch defers its steward, but {not_deferring} do not'
+        )
         calls_before = len(self.boundary.watcher_calls)
         gate_degraded = self.policy.gate.is_degraded
         deferring = self.policy.deferring_task_ids()
@@ -723,7 +740,6 @@ class _Simulation:
 
     async def _dispatch(self, assignment: TaskAssignment) -> StormDispatch:
         task_id = assignment.task_id
-        started_at = self.clock.now
         provider_up = self.boundary.provider is _Provider.UP
         calls_before = self.boundary.calls_by_role(task_id)
         watchdog_before = len(self.boundary.watchdog_runs_of(task_id))
@@ -731,7 +747,6 @@ class _Simulation:
         calls_after = self.boundary.calls_by_role(task_id)
         return StormDispatch(
             task_id=task_id,
-            started_at=started_at,
             provider_up_at_start=provider_up,
             agent_calls=MappingProxyType({
                 role: n - calls_before.get(role, 0)
@@ -740,8 +755,6 @@ class _Simulation:
             watchdog_runs=self.boundary.watchdog_runs_of(task_id)[watchdog_before:],
             report=report,
             transient_requeue_count=self.scheduler.transient_requeue_count(task_id),
-            cooldown=self.scheduler.get_state_snapshot().requeue_cooldowns.get(task_id),
-            paused=self.scheduler.is_paused,
         )
 
     def _cooldown_expiries(self) -> dict[str, float]:
@@ -787,17 +800,17 @@ class _Simulation:
             settles=tuple(self.settles),
             dispatches=tuple(self.dispatches),
             watchdog_runs=tuple(self.boundary.watchdog_runs),
-            steward_calls={tid: tuple(f.calls) for tid, f in self.stewards.items()},
+            steward_calls=MappingProxyType({tid: tuple(f.calls) for tid, f in self.stewards.items()}),
             api_errors=api_errors,
             api_degraded=tuple(self.queue.get_by_task(Sentinel.API_DEGRADED)),
             escalations=self._all_escalations(),
-            escalations_by_task={
+            escalations_by_task=MappingProxyType({
                 tid: tuple(self.queue.get_by_task(tid)) for tid in self.cast.all_ids
-            },
-            status_writes=self.store.writes(),
-            final_status=self.store.statuses(),
+            }),
+            status_writes=MappingProxyType(self.store.writes()),
+            final_status=MappingProxyType(self.store.statuses()),
             paused_at_end=self.scheduler.is_paused,
-            gate_state_at_end=type(self.policy.gate.state()).__name__,
+            gate_closed_at_end=isinstance(self.policy.gate.state(), Closed),
             seeded_l1_id=self.seeded_l1_id,
             seeded_l1_at_start=self.seeded_l1_at_start,
             seeded_l1_at_end=self.queue.get(self.seeded_l1_id),

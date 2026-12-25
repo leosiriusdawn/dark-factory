@@ -3,9 +3,11 @@
 PRD plans/server-side-api-error-handling-prd.md task π, boundary rows 11-13.
 One run of ``_api_outage_phase3_harness.run_full_storm`` drives a cast through
 the real harness scheduler, the real workflow, the real cap-retry executor and
-the harness's provider-health gate on one simulated clock, while the provider
-is down and after it recovers. The helpers below each judge one row from the
-run's ledger; every message names its row.
+the harness's provider-health gate, while the provider is down and after it
+recovers. The scheduler runs on a simulated clock; the gate keeps its real
+monotonic and wall clocks, so its trip and close are judged by counts, never
+by its window. The helpers below each judge one row from the run's ledger;
+every message names its row.
 
 Row 12 is asserted only in its surviving arm: park-stop never trips. Its
 auto-resume arm was retired with the scheduler pause (task 4688).
@@ -154,7 +156,7 @@ def _assert_row_11_throttle(ledger: StormLedger) -> None:
         f'row 11: full dispatch resumes after the close, but the first wave admitted '
         f'{first_after_close.admitted}'
     )
-    assert ledger.gate_state_at_end == 'Closed', f'row 11: the gate ends {ledger.gate_state_at_end}'
+    assert ledger.gate_closed_at_end, 'row 11: the gate does not end Closed'
 
 
 def _assert_row_11_steward(ledger: StormLedger) -> None:
@@ -170,7 +172,7 @@ def _assert_row_11_steward(ledger: StormLedger) -> None:
     )
     l0s = [esc for esc in ledger.escalations_by_task[steward_member] if esc.level == 0]
     assert [(esc.summary, esc.category) for esc in l0s] == [
-        ('Execution iterations exhausted', 'task_failure'),
+        ('Execution iterations exhausted', EscalationCategory.TASK_FAILURE),
     ], f'row 11: the 5xx member files one iterations-exhausted L0, got {[(e.summary, e.category) for e in l0s]}'
     assert l0s[0].status == 'resolved', f'row 11: the 5xx L0 ends {l0s[0].status}'
 
@@ -306,7 +308,7 @@ def _assert_row_13b(ledger: StormLedger) -> None:
     l0s = [esc for esc in ledger.escalations_by_task[member] if esc.level == 0]
     assert len(l0s) == 1, f'row 13(b): the wedge filed {len(l0s)} L0s, not one'
     [l0] = l0s
-    assert l0.category == 'infra_issue' and ZERO_OUTPUT_HANG_REASON in l0.summary, (
+    assert l0.category == EscalationCategory.INFRA_ISSUE and ZERO_OUTPUT_HANG_REASON in l0.summary, (
         f'row 13(b): the wedge files a zero-output-hang infra_issue L0, got {(l0.category, l0.summary)}'
     )
     assert l0.status == 'resolved', f'row 13(b): the wedge L0 ends {l0.status}'
@@ -326,7 +328,7 @@ def _assert_row_12_park_stop_never_trips(ledger: StormLedger) -> None:
         if 'blocked' in writes and tid not in ledger.cast.expected_blocks
     )
     assert not wrongly_blocked, f'row 12: a requeued storm member was written blocked: {wrongly_blocked}'
-    park_stop = [esc.id for esc in ledger.escalations if esc.category == 'park_stop_exceeded']
+    park_stop = [esc.id for esc in ledger.escalations if esc.category == EscalationCategory.PARK_STOP_EXCEEDED]
     assert not park_stop, f'row 12: park-stop tripped: {park_stop}'
 
 

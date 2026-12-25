@@ -81,7 +81,6 @@ class WatchdogRun:
     """One supervised run: the bounds as received, the compression, and what the watchdog did."""
 
     task_id: str
-    child: CliChild
     startup_grace_secs: float
     server_error_startup_grace_secs: float | None
     timeout_seconds: float | None
@@ -140,7 +139,6 @@ class ScaledWatchdogCli:
             )
             self.runs.append(WatchdogRun(
                 task_id=task_id,
-                child=child,
                 startup_grace_secs=transcript.startup_grace_secs,
                 server_error_startup_grace_secs=transcript.server_error_startup_grace_secs,
                 timeout_seconds=timeout_seconds,
