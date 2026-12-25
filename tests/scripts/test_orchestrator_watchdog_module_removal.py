@@ -16,10 +16,11 @@ import os
 import pathlib
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from types import ModuleType
 
 import pytest
+from _systemd import RunResult, default_runner
 from _watched_module_removals import ModuleRemovals, removals_since
 from shared.fleet_coordination import WATCH_CLOSURE, Tier
 from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
@@ -231,6 +232,35 @@ def test_removal_before_the_baseline_is_not_reported(tmp_path: pathlib.Path) -> 
     repo = _build_repo(tmp_path)
     _delete(repo, T0 + 50)
     assert _probe(repo) is None
+
+
+def test_a_later_removal_does_not_defer_the_first(tmp_path: pathlib.Path) -> None:
+    repo = _build_repo(tmp_path)
+    _delete(repo, CHANGE)
+    _delete(repo, CHANGE + 570, HELPER)
+    assert _probe(repo) == ModuleRemovals((GONE, HELPER), CHANGE)
+
+
+def test_the_probe_runs_git_through_the_injected_runner(tmp_path: pathlib.Path) -> None:
+    repo = _build_repo(tmp_path)
+    _delete(repo, CHANGE)
+    argvs: list[list[str]] = []
+
+    def recording_runner(
+        argv: Sequence[str], timeout: float, *, stdin: str | None = None
+    ) -> RunResult:
+        argvs.append(list(argv))
+        return default_runner(argv, timeout, stdin=stdin)
+
+    removals = removals_since(
+        str(repo), STARTED, WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], _RecordingLog(),
+        run=recording_runner,
+    )
+
+    assert removals == ModuleRemovals((GONE,), CHANGE)
+    assert [argv[:4] for argv in argvs] == [
+        ["git", "-C", str(repo), command] for command in ("rev-list", "diff", "log")
+    ]
 
 
 ProbeBreaker = Callable[[pytest.MonkeyPatch, pathlib.Path, pathlib.Path], tuple[pathlib.Path, float]]
