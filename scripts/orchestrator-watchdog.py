@@ -1084,7 +1084,7 @@ def _format_verify_host_benches(units: list[str]) -> list[str]:
 
 
 def report(host: supervision.Host) -> int:
-    """Print a per-unit staleness table for the fleet; return 1 iff any unit is stale.
+    """Print a per-unit staleness table for the fleet; return 1 iff any running unit is stale.
 
     Read-only doctor mode (I7): performs zero mutating systemctl calls, only
     the same reads staleness_pass uses (list-units / show / git log) via
@@ -1094,7 +1094,11 @@ def report(host: supervision.Host) -> int:
 
     A unit's verdict is 'unknown' (not 'stale') when either epoch is
     undeterminable; an 'unknown' verdict does not force a non-zero exit —
-    only a confirmed-stale unit does.
+    only a confirmed-stale unit does. An installed unit that is not running
+    reads 'not-running' and never moves the exit code: systemd keeps its last
+    start timestamp, so comparing it would call a dead unit 'stale', yet
+    staleness_pass only restarts running units, and a dead one is the
+    liveness pass's to revive.
 
     IMPORTANT: the verdict reflects raw start_epoch-vs-commit_epoch staleness
     only. It does NOT evaluate the is_unit_enabled, STARTUP_GRACE_SECS,
@@ -1179,7 +1183,7 @@ def report(host: supervision.Host) -> int:
         print(line)
     print(
         f"{'UNIT':<50} {'START':<24} {'CODE-SHA':<14} {'NEWEST WATCHED COMMIT':<24} "
-        f"{'RESTARTS':<20} {'LIVENESS':<16} {'VERDICT':<10} {'DEPLOY-AGE':<12} "
+        f"{'RESTARTS':<20} {'LIVENESS':<16} {'VERDICT':<12} {'DEPLOY-AGE':<12} "
         f"{'MERGE-IDLE':<12} WOULD-DEFER"
     )
 
@@ -1187,7 +1191,9 @@ def report(host: supervision.Host) -> int:
     for unit in units:
         start_epoch = _unit_start_epoch(unit)
         start_str = _format_epoch(start_epoch)
-        if start_epoch is None or commit_epoch is None:
+        if unit not in running:
+            verdict = "not-running"
+        elif start_epoch is None or commit_epoch is None:
             verdict = "unknown"
         elif start_epoch < commit_epoch:
             verdict = "stale"
@@ -1201,7 +1207,7 @@ def report(host: supervision.Host) -> int:
         liveness = coverage.get(unit, "unwatched")
         print(
             f"{unit:<50} {start_str:<24} {code_sha:<14} {commit_str:<24} "
-            f"{restarts:<20} {liveness:<16} {verdict:<10} {deploy_age_str:<12} "
+            f"{restarts:<20} {liveness:<16} {verdict:<12} {deploy_age_str:<12} "
             f"{merge_verdict:<12} {would_defer}"
         )
 

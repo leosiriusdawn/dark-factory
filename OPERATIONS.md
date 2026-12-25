@@ -7403,7 +7403,10 @@ newest-watched-commit / verdict columns, per unit:
   never probes it. It comes from the same installed-socket enumeration and
   gates the liveness pass walks. An installed unit that is not running still
   gets a row, after the running ones, because an enabled-but-dead unit is the
-  one liveness revives.
+  one liveness revives. Its VERDICT is `not-running`, never `stale`, and it
+  never makes `--report` exit 1: systemd keeps a stopped unit's last start
+  time, so comparing it would point at a redeploy when the unit needs a
+  revive.
 - **MERGE-IDLE** — the unit's current heartbeat classification
   (`idle` / `busy` / `stale` / `absent`) — the same classification the
   drain gate itself uses.
@@ -7417,7 +7420,7 @@ The fused-memory section follows the unit table, one line printed by
     fused-memory: fused-memory.service liveness (port 8002 + /alive): healthy | streak: none | LIVENESS-RESTART-AGE: unknown | DEPLOY-AGE: 3.1h | staleness: fresh
 
 It is **informational only and never alters `--report`'s exit code**, which
-stays the fleet table's (0 = all fresh, 1 = at least one stale unit), even
+stays the fleet table's (0 = no running unit is stale, 1 = at least one is), even
 when fm reads raw-stale, as it does for up to 8 h after most closure merges.
 Every field degrades independently to `unknown`, and the failed read is
 journaled:

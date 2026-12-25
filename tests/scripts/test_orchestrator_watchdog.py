@@ -3251,7 +3251,11 @@ def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
 
 
 def _report_run(running: Sequence[str], recorded_calls: list[list[str]], commit_epoch: int):
-    """A report()-shaped subprocess.run: *running* are listed and started after *commit_epoch*; any other unit never started."""
+    """A report()-shaped subprocess.run: *running* are listed and started after *commit_epoch*.
+
+    Any other unit is stopped and, as systemd keeps it on an inactive unit,
+    still reports its last ExecMainStartTimestamp, from before *commit_epoch*.
+    """
 
     def fake_run(cmd, **_kwargs):
         recorded_calls.append(list(cmd))
@@ -3261,9 +3265,9 @@ def _report_run(running: Sequence[str], recorded_calls: list[list[str]], commit_
         if cmd[:3] == ["systemctl", "--user", "show"] and _RESTARTS_PROP in cmd:
             return subprocess.CompletedProcess(cmd, 0, stdout="Result=success\nNRestarts=0\n", stderr="")
         if cmd[:3] == ["systemctl", "--user", "show"]:
-            started = f"@{commit_epoch + 100}" if cmd[3] in running else ""
+            started = commit_epoch + 100 if cmd[3] in running else commit_epoch - 1000
             return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp={started}\n", stderr=""
+                cmd, 0, stdout=f"ExecMainStartTimestamp=@{started}\n", stderr=""
             )
         if cmd[0] == "git":
             return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
@@ -3324,7 +3328,10 @@ def test_report_liveness_column_walks_the_installed_sockets_and_stays_read_only(
     assert {unit: tokens[-5] for unit, tokens in rows.items()} == {
         a: "probed", b: "probed", c: "disabled", d: "unwatched"
     }
-    assert rows[c][-4] == "unknown", "a stopped unit has no start epoch to compare"
+    assert rows[c][-4] == "not-running", (
+        "a stopped unit's retained start predates the commit, yet it is a revive "
+        "candidate, not a redeploy one, and leaves the exit code at 0"
+    )
     assert host.mutating_calls == 0
     assert not host.called("read_state")
     assert not host.called("port_listening")
