@@ -185,6 +185,7 @@ def _build_workflow(
     queue: EscalationQueue,
     worktree: Path,
     event_store: _RecordingEventStore | None = None,
+    steward_factory=None,
 ) -> tuple[TaskWorkflow, FakeScheduler]:
     """Wire a TaskWorkflow with all fakes for these tests.
 
@@ -212,6 +213,7 @@ def _build_workflow(
         escalation_event=asyncio.Event(),
         initial_plan=dict(PLAN),
         event_store=event_store,  # type: ignore[arg-type]
+        steward_factory=steward_factory,
     )
     workflow.worktree = worktree
     return workflow, scheduler
@@ -972,6 +974,19 @@ def _make_marking_invoke(markers: list[str]) -> AsyncMock:
     return AsyncMock(side_effect=_invoke)
 
 
+def _escalate_once_then_resume(workflow: TaskWorkflow, markers: list[str]) -> None:
+    """Make *workflow*'s loop return ESCALATED once, then DONE once resumed.
+
+    The resumed implementer is the :func:`_make_marking_invoke` double, so
+    ``'implementer-resumed'`` lands in *markers* when the wait releases it.
+    """
+    evrl_mock, _state = _make_evrl_returner(
+        [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
+    )
+    workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
+    workflow._invoke = _make_marking_invoke(markers)  # type: ignore[method-assign]
+
+
 @pytest.mark.asyncio
 class TestHealthyStewardIsNotForceDismissed:
     """Fix D1: the ESCALATED-wait backstop must not fire on a HEALTHY steward.
@@ -1241,11 +1256,7 @@ class TestObservableProgressRefreshesTheWait:
             queue, task_assignment.task_id,
             tick=_PROGRESS_TICK, duration=_PROGRESS_DURATION, markers=markers,
         )
-        evrl_mock, _state = _make_evrl_returner(
-            [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
-        )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        workflow._invoke = _make_marking_invoke(markers)  # type: ignore[method-assign]
+        _escalate_once_then_resume(workflow, markers)
 
         await asyncio.wait_for(workflow.run(), 10)
 
@@ -1314,11 +1325,7 @@ class TestObservableProgressRefreshesTheWait:
             tick=_PROGRESS_TICK, duration=_PROGRESS_DURATION, markers=markers,
             counter='subprocess_attempts',
         )
-        evrl_mock, _state = _make_evrl_returner(
-            [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
-        )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        workflow._invoke = _make_marking_invoke(markers)  # type: ignore[method-assign]
+        _escalate_once_then_resume(workflow, markers)
 
         await asyncio.wait_for(workflow.run(), 10)
 
@@ -1372,11 +1379,7 @@ class TestObservableProgressRefreshesTheWait:
             tick=_PROGRESS_TICK, duration=_PROGRESS_DURATION, markers=markers,
             advance=False,
         )
-        evrl_mock, _state = _make_evrl_returner(
-            [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
-        )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        workflow._invoke = _make_marking_invoke(markers)  # type: ignore[method-assign]
+        _escalate_once_then_resume(workflow, markers)
 
         timing = _time_the_wait(workflow)
 
@@ -1402,6 +1405,10 @@ class TestObservableProgressRefreshesTheWait:
         )
 
 
+@pytest.mark.timing(reason=(
+    "the ESCALATED wait's idle window is the behaviour under test: a limit "
+    'wait must outlast it, and silence after the wait must not'
+))
 def _make_limit_waiting_steward(
     queue: EscalationQueue,
     task_id: str,
@@ -1470,6 +1477,10 @@ def _make_limit_waiting_steward(
 
 
 @pytest.mark.asyncio
+@pytest.mark.timing(reason=(
+    "the ESCALATED wait's idle window is the behaviour under test: a limit "
+    'wait must outlast it, and silence after the wait must not'
+))
 class TestALimitWaitingStewardKeepsItsL0:
     """A steward parked in a usage-limit wait is waiting out a cap, not silent.
 
@@ -1492,20 +1503,16 @@ class TestALimitWaitingStewardKeepsItsL0:
         queue = EscalationQueue(tmp_path / 'queue')
         esc = _submit_l0(queue, task_assignment.task_id)
         store = _RecordingEventStore()
+        markers: list[str] = []
         workflow, _scheduler = _build_workflow(
             local_config, git_ops, task_assignment, queue, wt, event_store=store,
+            steward_factory=_make_limit_waiting_steward(
+                queue, task_assignment.task_id,
+                wait=wait, then_silent=then_silent, markers=markers,
+            ),
         )
         _wire_resolve_callback(queue, workflow)
-        markers: list[str] = []
-        workflow._steward_factory = _make_limit_waiting_steward(
-            queue, task_assignment.task_id,
-            wait=wait, then_silent=then_silent, markers=markers,
-        )
-        evrl_mock, _state = _make_evrl_returner(
-            [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
-        )
-        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
-        workflow._invoke = _make_marking_invoke(markers)  # type: ignore[method-assign]
+        _escalate_once_then_resume(workflow, markers)
         timing = _time_the_wait(workflow)
 
         await asyncio.wait_for(workflow.run(), 10)
