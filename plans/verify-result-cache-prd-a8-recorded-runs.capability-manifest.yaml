@@ -1,0 +1,427 @@
+prd: plans/verify-result-cache-prd-a8-recorded-runs.md
+schema_version: 1
+signal_leaves:
+- I
+tasks:
+- label: A
+  task_id: 15444
+  title: 'Test-unit cache: registry tables, typed documents and the status command (A8 leaf A)'
+  capabilities:
+  - name: registry-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/registry.py::Registry` `grep:orchestrator/src/orchestrator/verify_cache/registry.py::Registry.prune` the one registry file and its uncalled pruner'
+    verdict: PASS
+  - name: status-command-on-main
+    binding: '`grep:orchestrator/src/orchestrator/cli.py::verify_cache_status_cmd` `grep:orchestrator/src/orchestrator/verify_cache/status.py::render_status` the command group and renderer the new subcommand joins'
+    verdict: PASS
+  - name: expiry-constant-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/recording.py::RECORDING_MAX_AGE` the thirty days R6 names'
+    verdict: PASS
+  - name: units-store
+    binding: 'built here: the tables, expiry, eviction and pruning'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/store.py
+  - name: units-documents
+    binding: 'built here: the typed loaders of A8.4'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/documents.py
+- label: B
+  task_id: 15445
+  title: 'Test-unit cache: observed execution of one test process, writes included (A8 leaf B)'
+  capabilities:
+  - name: tracer-on-main
+    binding: '`grep:df_child_trace.py::wrapped_spawn` `grep:df_child_trace.py::parse_trace` `grep:df_child_trace.py::resolve` the strace options, the parser and the probe a start outside pytest reuses'
+    verdict: PASS
+  - name: access-classes-on-main
+    binding: '`grep:df_access_classes.py::classify` the table of path kinds'
+    verdict: PASS
+  - name: documents-upstream
+    binding: 'producer:A upstream: session and policy loaders, and the store for `session --store`'
+    verdict: PASS
+  - name: run-entry
+    binding: 'built here: the root entry of the executable'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - df_verify_units.py
+  - name: write-parsing
+    binding: 'built here: writes, renames, removals and metadata changes from a trace'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - df_child_trace_writes.py
+  - name: observation-table
+    binding: 'built here: A8.4''s table and the change-time rule'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/observations.py
+- label: P
+  task_id: 15446
+  title: 'Test-unit cache: harness comparing traced with untraced runs and two builds of one tree (A8 leaf P)'
+  capabilities:
+  - name: observed-run-upstream
+    binding: 'producer:B upstream: `run` with production tracing options'
+    verdict: PASS
+  - name: trace-cost-harness
+    binding: 'built here: the harness'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - scripts/verify_units_trace_cost.py
+  - name: content-identity
+    binding: 'built here: the ELF section hash'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/content_identity.py
+  - name: fixture-project
+    binding: 'built here: the fixture workspace'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/tests/_verify_units_fixture/Cargo.toml
+- label: C2
+  task_id: 15447
+  title: 'Test-unit cache: open, the decision per unit, close and the session report (A8 leaf C2)'
+  capabilities:
+  - name: run-upstream
+    binding: 'producer:B upstream: `run`, its observations and the collector'
+    verdict: PASS
+  - name: identity-upstream
+    binding: 'producer:P upstream: the content identity of a program'
+    verdict: PASS
+  - name: decision-shape-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/decisions.py::UnitDecision` how the module tier states a decision and its reason'
+    verdict: PASS
+  - name: unit-decision
+    binding: 'built here: one decision per unit, with its reason'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/decide.py
+  - name: session-report
+    binding: 'built here: the session and its report'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/session.py
+- label: C1
+  task_id: 15448
+  title: 'Test-unit cache: begin, which programs a pass has to build (A8 leaf C1)'
+  capabilities:
+  - name: build-recordings-upstream
+    binding: 'producer:C2 upstream: build recordings made after a build, and unit decisions'
+    verdict: PASS
+  - name: begin-call
+    binding: 'built here: the call'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/begin.py
+- label: D1
+  task_id: 15449
+  title: 'Test-unit cache: use it in local verifies and count it on the events (A8 leaf D1)'
+  capabilities:
+  - name: begin-open-upstream
+    binding: 'producer:C1 upstream: the four calls and the report'
+    verdict: PASS
+  - name: verify-environment-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify.py::_resolve_verify_env` where a local verify command gets its environment'
+    verdict: PASS
+  - name: events-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_evidence.py::verify_event_fields` `grep:orchestrator/src/orchestrator/workflow.py::TaskWorkflow._emit_workflow_verify` the slice both events share, and one of its two emitters'
+    verdict: PASS
+  - name: tree-admission-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/recorder.py::_tree_admission` the rule R7 tightens'
+    verdict: PASS
+  - name: flake-debt-on-main
+    binding: '`grep:orchestrator/src/orchestrator/flake_ledger.py::read_open_debt` the reader that tells unreadable from empty'
+    verdict: PASS
+  - name: config-model-on-main
+    binding: '`grep:orchestrator/src/orchestrator/config.py::VerifyCacheConfig` `grep:orchestrator/src/orchestrator/config.py::RELOADABLE_FIELDS` the model the keys join, which refuses unknown ones, and the reload table'
+    verdict: PASS
+  - name: class-switch-keys
+    binding: 'built here: the per-class keys'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: '^\s+units_rust\s*:'
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/config.py
+  - name: local-dispatch
+    binding: 'built here: session preparation, admission and backing'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/dispatch.py
+- label: D2
+  task_id: 15450
+  title: 'Test-unit cache: use it in remote verifies, over a file channel (A8 leaf D2)'
+  capabilities:
+  - name: local-dispatch-upstream
+    binding: 'producer:D1 upstream: session preparation, admission and event fields'
+    verdict: PASS
+  - name: remote-runner-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_runner.py::RemoteRunner._run_gate_verify` `grep:orchestrator/src/orchestrator/verify_runner.py::RemoteRunner.ensure_gate` the one remote command, and where a gate checkout is prepared'
+    verdict: PASS
+  - name: spec-environment-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_spec_shared.py::apply_spec_to_host_config` how a shipped environment is applied on the host'
+    verdict: PASS
+  - name: file-channel
+    binding: 'built here: the channel both ways'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/remote_channel.py
+- label: E1
+  task_id: 15451
+  title: 'Test-unit cache: classify divergences, run a failure again, evict and pin (A8 leaf E1)'
+  capabilities:
+  - name: report-and-admission-upstream
+    binding: 'producer:D1 upstream: reports admitted into the registry'
+    verdict: PASS
+  - name: leak-rule-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/audit.py::apply` how the module tier evicts and records a leak'
+    verdict: PASS
+  - name: divergence-classes
+    binding: 'built here: the classifier'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/divergence.py
+  - name: later-runs
+    binding: 'built here: the later runs'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/later_runs.py
+  - name: pins
+    binding: 'built here: pins and their lifting'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/pins.py
+- label: E2
+  task_id: 15452
+  title: 'Test-unit cache: file a task per divergence, in the right project, with a storm cap (A8 leaf E2)'
+  capabilities:
+  - name: pins-upstream
+    binding: 'producer:E1 upstream: classified divergences and pins'
+    verdict: PASS
+  - name: filing-on-main
+    binding: '`grep:orchestrator/src/orchestrator/verify_cache/defect_filing.py::file_rows` `grep:orchestrator/src/orchestrator/curator_submit.py::submit_task_batch` `grep:shared/src/shared/project_layout.py::known_project_roots` filing with a cap, submitting per project, and finding another project''s root'
+    verdict: PASS
+  - name: units-filing
+    binding: 'built here: routing, cap, summary and retry'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/filing.py
+- label: E3
+  task_id: 15453
+  title: 'Test-unit cache: the switch from log to on and back, and the daily canary (A8 leaf E3)'
+  capabilities:
+  - name: storm-state-upstream
+    binding: 'producer:E2 upstream: the filing cap and its history'
+    verdict: PASS
+  - name: level-two-filing-on-main
+    binding: '`grep:escalation/src/escalation/filing.py::FilingPolicy.born_at_l2` `grep:escalation/src/escalation/categories.py::EscalationCategory` the one level that reaches Leo, and the closed list of categories'
+    verdict: PASS
+  - name: state-function
+    binding: 'built here: the one state function'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/state.py
+  - name: canary
+    binding: 'built here: the canary'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/canary.py
+- label: G
+  task_id: 15454
+  title: 'Test-unit cache: leave programs out of the build, and check the ones that were built anyway (A8 leaf G)'
+  capabilities:
+  - name: switch-upstream
+    binding: 'producer:E3 upstream: a class that can be on'
+    verdict: PASS
+  - name: begin-upstream
+    binding: 'producer:C1 upstream: `begin` and its prediction'
+    verdict: PASS
+  - name: leave-out
+    binding: 'built here: acting on the prediction, and the wrong-build check'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/leave_out.py
+- label: F
+  task_id: 15455
+  title: 'Test-unit cache: the permanent spot check and its guard (A8 leaf F)'
+  capabilities:
+  - name: leave-out-upstream
+    binding: 'producer:G upstream: programs left out, and the comparison of contents'
+    verdict: PASS
+  - name: guard-test-on-main
+    binding: '`grep:orchestrator/tests/test_verify_cache_audit_run.py::TestCommittedLaneEntry.test_no_cache_mode_is_on_while_the_audit_entry_is_disabled_or_absent` the guard that gains the rule'
+    verdict: PASS
+  - name: spot-check
+    binding: 'built here: the draw'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/spot_check.py
+  - name: spot-check-guard
+    binding: 'built here: the guard names the share'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: units_spot_check_share
+      expect: present
+      paths:
+      - orchestrator/tests/test_verify_cache_audit_run.py
+- label: H1
+  task_id: 15456
+  title: 'Test-unit cache: a class must save more than it costs (A8 leaf H1)'
+  capabilities:
+  - name: state-upstream
+    binding: 'producer:E3 upstream: inhibitions of a class'
+    verdict: PASS
+  - name: report-fields-upstream
+    binding: 'producer:C2 upstream: CPU of tests and tracer in the session report'
+    verdict: PASS
+  - name: economics
+    binding: 'built here: the rule'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/economics.py
+- label: H2
+  task_id: 15457
+  title: 'Test-unit cache: record outside the verify, for a class that is expensive to trace (A8 leaf H2)'
+  capabilities:
+  - name: economics-upstream
+    binding: 'producer:H1 upstream: the cost figures that say a class needs this'
+    verdict: PASS
+  - name: lane-command-on-main
+    binding: '`grep:orchestrator/src/orchestrator/config.py::LaneCommand` `grep:orchestrator/src/orchestrator/cli.py::verify_cache_observe_run_cmd` the lane''s command entry and a command that never turns the lane red'
+    verdict: PASS
+  - name: offline-record
+    binding: 'built here: the command'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/src/orchestrator/verify_cache/units/offline_record.py
+- label: I
+  task_id: 15458
+  title: 'Test-unit cache: integration gate, the boundary rows of A8.8 on the fixture project (A8 leaf I)'
+  capabilities:
+  - name: remote-upstream
+    binding: 'producer:D2 upstream: remote verifies'
+    verdict: PASS
+  - name: spot-check-upstream
+    binding: 'producer:F upstream: the spot check'
+    verdict: PASS
+  - name: offline-upstream
+    binding: 'producer:H2 upstream: recording outside the verify'
+    verdict: PASS
+  - name: gate-pattern-on-main
+    binding: '`grep:orchestrator/tests/test_verify_cache_integration_gate.py` `grep:orchestrator/tests/_verify_cache_remote_host.py` how the module tier''s gate drives the real entry and a simulated host'
+    verdict: PASS
+  - name: units-gate
+    binding: 'built here: the rows'
+    verdict: PASS
+    delivered_check:
+      kind: path
+      expect: present
+      paths:
+      - orchestrator/tests/test_verify_units_gate.py
+- label: J
+  task_id: 15459
+  title: 'Test-unit cache: operator documentation and the base plan''s pointer (A8 leaf J)'
+  capabilities:
+  - name: states-upstream
+    binding: 'producer:F upstream: every state and condition an operator can see'
+    verdict: PASS
+  - name: offline-upstream
+    binding: 'producer:H2 upstream: the offline command'
+    verdict: PASS
+  - name: operations-page
+    binding: 'built here: the operator''s page'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: units_offline_recording
+      expect: present
+      paths:
+      - OPERATIONS.md
+- label: K
+  task_id: 15460
+  title: 'Close amendment A8: status header and manifest (A8 leaf K)'
+  capabilities:
+  - name: gate-upstream
+    binding: 'producer:I upstream: all rows pass'
+    verdict: PASS
+  - name: docs-upstream
+    binding: 'producer:J upstream: the documentation'
+    verdict: PASS
+  - name: closed-header
+    binding: 'built here: the status line'
+    verdict: PASS
+    delivered_check:
+      kind: grep
+      pattern: ^\*\*Status:\*\* built
+      expect: present
+      paths:
+      - plans/verify-result-cache-prd-a8-recorded-runs.md
