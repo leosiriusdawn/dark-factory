@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import io
 from functools import partial
+from itertools import pairwise
 
 import pytest
 from _supervision import (
@@ -1188,6 +1189,110 @@ class TestWedgeEscalationRow22b:
         assert fleet_state(host).last_revive == revive_epoch
         (line,) = [line for line in host.lines[lines_before:] if "NOT filed" in line]
         assert WEDGE_SENTINEL_A in line
+
+
+FLEET_CEILING_SENTINEL = FLEET_CEILING.page_sentinel
+FM_CEILING = StormEscape(3, 21600, False, "fused-memory-liveness-ceiling", WATCHDOG_ROLE)
+
+
+def restart_fresh(host: FakeHost, unit: str) -> ReviveOutcome:
+    """A clean revive that starts a new instance of *unit* now."""
+    host.start_unit(unit, ago_secs=0)
+    return ReviveOutcome(unit=unit, timed_out=(), failed=())
+
+
+@dataclasses.dataclass
+class Run:
+    """Each check's decision and start time, the times of the checks that revived, and of those that paged *sentinel*."""
+
+    decisions: list[UnitDecision] = dataclasses.field(default_factory=list)
+    times: list[float] = dataclasses.field(default_factory=list)
+    revive_times: list[float] = dataclasses.field(default_factory=list)
+    page_times: list[float] = dataclasses.field(default_factory=list)
+
+
+def run_checks(spec: TierSpec, host: FakeHost, checks: int, sentinel: str) -> Run:
+    run = Run()
+    for _ in range(checks):
+        revives = len(host.systemd.revives)
+        pages = sum(1 for page in host.pages if page.sentinel == sentinel)
+        run.times.append(host.now())
+        run.decisions.append(tick(spec, host))
+        if len(host.systemd.revives) > revives:
+            run.revive_times.append(run.times[-1])
+        if sum(1 for page in host.pages if page.sentinel == sentinel) > pages:
+            run.page_times.append(run.times[-1])
+    return run
+
+
+def stay_wedged(host: FakeHost, checks: int) -> Run:
+    """*checks* one-minute fleet checks of FLEET_A whose heartbeat stays frozen 950 s old at check 1, each revive starting a fresh instance."""
+    stall(host)
+    host.systemd.revive_result = partial(restart_fresh, host)
+    return run_checks(wedge_spec(), host, checks, FLEET_CEILING_SENTINEL)
+
+
+def ceiling_pages(host: FakeHost, sentinel: str = FLEET_CEILING_SENTINEL) -> list[Page]:
+    return [page for page in host.pages if page.sentinel == sentinel]
+
+
+class TestStormCeilingsRow22c:
+    def test_a_unit_that_stays_wedged_is_escalated_once_per_revive_and_stops_at_the_ceiling(
+        self,
+    ) -> None:
+        host = answering_host()
+
+        run = stay_wedged(host, 60)
+
+        assert len(run.revive_times) == 3
+        assert all(b - a >= 900 for a, b in pairwise(run.revive_times))
+        assert len(wedge_pages(host)) == 3
+        assert len(ceiling_pages(host)) == 1
+        (paged_at,) = run.page_times
+        opened = run.times.index(paged_at)
+        assert paged_at > run.revive_times[-1]
+        before = run.decisions[opened - 2 : opened]
+        assert [(d.kind, d.gate) for d in before] == [
+            (UnitOutcome.STREAK_PENDING, Gate.HEARTBEAT)
+        ] * 2
+        assert {d.kind for d in run.decisions[opened:]} == {UnitOutcome.ESCAPE_OPEN}
+        assert run.decisions[opened].gate is Gate.STORM_ESCAPE
+
+    def test_a_ceiling_opened_by_the_wedge_signal_names_the_stale_heartbeat(self) -> None:
+        host = answering_host()
+
+        run = stay_wedged(host, 60)
+
+        (page,) = ceiling_pages(host)
+        (paged_at,) = run.page_times
+        age = paged_at - run.revive_times[-1]
+        assert "heartbeat" in page.detail
+        assert f"{age:.0f}s" in page.detail and "900s" in page.detail
+        assert "consecutive checks again" not in page.detail
+        assert "failed" not in page.detail
+        assert FLEET_A in page.detail
+
+    def test_a_dead_path_ceiling_names_the_probe_verdict_and_the_url(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+
+        open_episode(spec, host)
+
+        (page,) = host.pages
+        assert "verdict not-ok" in page.detail
+        assert "streak 3/3" in page.detail
+        assert DASH_URL in page.detail
+
+    def test_the_fm_ceiling_pages_once_and_revives_continue_under_the_cap(self) -> None:
+        spec, host = liveness_spec(storm_escape=FM_CEILING), running_host()
+        wedge(host)
+
+        run = run_checks(spec, host, 5 * 3600 // TICK_SECS, FM_CEILING.page_sentinel)
+
+        assert len(ceiling_pages(host, FM_CEILING.page_sentinel)) == 1
+        (paged_at,) = run.page_times
+        assert any(revived > paged_at for revived in run.revive_times)
+        assert all(b - a >= 3600 for a, b in pairwise(run.revive_times))
+        assert len(run.revive_times) >= 4
 
 
 CRASH_LOOP = CrashLoopPolicy(
