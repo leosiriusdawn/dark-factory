@@ -15,7 +15,11 @@
 #      counted in the summary line but do not fail it.
 #   1  some root counted a failed removal, was refused as not a repository
 #      root, or raised. The last stdout line is the JSON summary naming it.
+#      Exception: with no roots listed and no resolvable main checkout, the
+#      script exits 1 with a traceback before any sweep, and prints no summary.
 #   2  usage error.
+#   any other non-zero (127 and the like): the launcher, the wrapper or its
+#      roots lib could not start. There is no summary line.
 # Any non-zero exit surfaces as a born-at-L2 milestone_check_failed on the link.
 #
 # Arguments are forwarded after --predicate (--repo, --check, --min-age-hours).

@@ -15,6 +15,9 @@
 #   1  a finding the detector could not post, or a crash. The last stdout line
 #      is the JSON verdict counts when the detector got that far.
 #   2  usage error: anything but exactly one <project_id>.
+#   any other non-zero (127 and the like): the launcher could not load
+#      resolve_uv.sh or resolve uv, or uv could not start the detector. There
+#      is no JSON line.
 # Any non-zero exit surfaces as a born-at-L2 milestone_check_failed on the link.
 #
 # uv is resolved through scripts/lib/resolve_uv.sh (UV_BIN pins it). --no-sync,

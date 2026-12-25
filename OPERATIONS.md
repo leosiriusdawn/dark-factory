@@ -8335,7 +8335,8 @@ instead of a one-line unit edit and a re-run of the installer.
 
 Slots are staggered deliberately: these jobs share one machine and, in two
 cases, the same backing stores. **Check this table before adding a job** —
-04:00 is held by two recurrence chains, named below the table.
+three recurrence chains, for two jobs, start at 04:00 and drift later each
+night, as described below the table.
 
 **A row here is a claim about the host, not about `scripts/`.** An installer
 committed to main installs nothing; only running it does. So a timer job is
@@ -8383,9 +8384,16 @@ All ladder timers carry `Persistent=true` (a night missed to a sleeping laptop i
 caught up on next boot/login rather than silently skipped) and
 `RandomizedDelaySec=300`.
 
-The 04:00 orphaned-worktree reclaim and legibility transcript check run as
-recurrence chains since task 4681, with no timer: each run is a deterministic
-predicate task in dark_factory's task store. See
+The orphaned-worktree reclaim and the legibility transcript check have run as
+three recurrence chains since task 4681, with no timer: each run is a
+deterministic predicate task in dark_factory's task store. Their first links
+fire at 04:00, but no chain holds that slot. Each link's `at` is its
+predecessor's terminal time plus 86400 s
+(`fused-memory/src/fused_memory/middleware/recurrence_mint.py::_build_successor`),
+so every night starts later, by that run's dispatch latency plus its
+duration. Within weeks the chains reach the 04:30 and 05:00 slots. A chain's
+current `at` is in the `chains` section of `/api/v2/dashboard/invariants`;
+read it before placing a job near them. See
 [Orphaned-worktree reclaim (04:00)](#orphaned-worktree-reclaim-0400),
 [Nightly legibility transcript check (04:00)](#nightly-legibility-transcript-check-0400)
 and [Retiring a user timer for a recurrence chain](#retiring-a-user-timer-for-a-recurrence-chain).
@@ -10062,8 +10070,11 @@ a day, since task 4681 retired its timer.
   `error_roots`, `reclaimed`, `skipped`
   (`scripts/reclaim_orphaned_worktrees.py::RunVerdict`). The run exits 1 when
   any root has `failed > 0`, `refused_target` or an `error` line, 0 otherwise,
-  and 2 on a usage error. `skipped` is counted, not gated. A skip is the
-  data-loss guard doing its job (a detached branch, or a dirty parking that
+  and 2 on a usage error. `skipped` is counted, not gated. It also counts
+  every eligible parking of a refused root, because that root's sweep was
+  declined (`scripts/reclaim_orphaned_worktrees.py::build_report`), so a
+  rise in `skipped` beside a `refused_roots` entry is the refusal, not the
+  guard. A skip is the data-loss guard doing its job (a detached branch, or a dirty parking that
   cannot be park-committed), and failing on it would hold the chain at L2
   every night until someone hand-cleans a parking the sweep deliberately
   refuses to touch. The summary comes last because the runner keeps only the
@@ -10095,9 +10106,17 @@ is the summary naming the roots:
   again. Fix the cause.
 - `error_roots`: the sweep raised in that root, a defect in the script. The
   WARNING with its traceback names it.
+- No JSON last line: the run stopped before any summary. Exit 1 with a
+  traceback means no roots were listed and the main checkout could not be
+  resolved (`CheckoutRootError`), so nothing was swept. Exit 127, or another
+  code with an `ERROR:` line, means the launcher, the wrapper or
+  `scripts/lib/known_project_roots.sh` could not start. Fix the checkout or
+  the scripts.
 
 Then resolve the escalation. That re-runs the predicate, and the chain moves
-on only when it passes.
+on only when it passes. Until then the link is held and no successor is
+minted, so no root, healthy or not, is swept on the nights in between. Do not
+leave a failed link waiting on one bad root.
 
 **The seed link** is filed by task 4681's seeding follow-up, which records its
 id here. It could only be filed once the predicate was on main, because
@@ -10118,7 +10137,8 @@ recurrence:  {key: orphaned-worktree-reclaim, interval_secs: 86400}
 ```
 
 The interval runs from each link's terminal time (`docs/task-authoring.md`
-§6.1), so the slot drifts later by each run's duration. The timer's last runs
+§6.1), so the slot drifts later each night, by the run's dispatch latency
+plus its duration ([The nightly ladder](#the-nightly-ladder)). The timer's last runs
 took seconds. 900 s leaves room for a night with many parkings, each removal a
 `git worktree remove`.
 
