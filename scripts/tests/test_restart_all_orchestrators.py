@@ -2805,16 +2805,15 @@ def test_a_broken_lease_cli_exits_70_having_written_nothing(tmp_path):
     assert _load_state(state_path)["calls"] == [], context
 
 
-def test_a_live_pre_gamma_lease_refuses_the_sweep_75(tmp_path):
-    """Transition (decision 3): a live legacy single-tier body is a sweep still
-    running pre-gamma code; the new sweep exits 75 and leaves it byte-identical."""
+def test_a_pre_gamma_lease_body_does_not_refuse_the_sweep(tmp_path):
+    """A single-tier body left from before S24 gamma, naming a live pid, is no
+    lease: the sweep restarts its unit and releases the entry it recorded."""
     fleet_dir = tmp_path / "fleet"
     lease_path = tmp_path / "lease.json"
     write_lease_body(
         {"ORCH_FLEET_LEASE": str(lease_path)},
         {"pid": os.getpid(), "started_ts": time.time(), "current_unit": UNIT_S},
     )
-    before = lease_path.read_bytes()
     bin_dir, state_path = _make_fake_systemctl(
         tmp_path, running_units=[UNIT_R], units={UNIT_R: {"scenario": "fresh"}},
     )
@@ -2822,10 +2821,9 @@ def test_a_live_pre_gamma_lease_refuses_the_sweep_75(tmp_path):
     result = _run_script(bin_dir, state_path, fleet_dir, env={"RESTART_VERIFY_TIMEOUT": "5"})
 
     context = f"stdout={result.stdout!r} stderr={result.stderr!r}"
-    assert result.returncode == 75, context
-    assert "REFUSED" in result.stderr, context
-    assert _load_state(state_path)["calls"] == [], context
-    assert lease_path.read_bytes() == before, context
+    assert result.returncode == 0, context
+    assert _restart_calls(state_path) == [["--user", "restart", UNIT_R]], context
+    assert not lease_path.exists(), context
 
 
 def test_lease_wait_above_the_max_age_is_capped(tmp_path):
