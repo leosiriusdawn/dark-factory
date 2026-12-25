@@ -13,6 +13,7 @@ Covers:
 from __future__ import annotations
 
 import asyncio
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,6 +21,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _merge_lane_fakes import DrivenMerge, drive_merge
 from _orch_helpers import MOCK_WORKFLOW_PROJECT_ROOT, pydantic_spec
+from _workflow_helpers import FakeMetadataBackend, wire_metadata_backend
+from _write_authority_floor import metadata_with_write_authority_records
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.types import QueuedBranch
@@ -317,6 +320,23 @@ async def test_persistence_failure_is_non_fatal():
     assert result == 1000.0
     assert f.wf.task['metadata']['retry_ledger']['merge_first_enqueued_at'] == str(1000.0)
     f.mark_blocked.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_first_stamp_on_a_task_carrying_defect_records_lands():
+    """The stamp write must not carry the write-authority records the store refuses."""
+    f = _make(metadata=metadata_with_write_authority_records())
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    before = copy.deepcopy(backend.blob)
+
+    with patch('orchestrator.workflow.time') as mock_time:
+        mock_time.time.return_value = 1000.0
+        result = await f.wf._stamp_first_merge_enqueue()
+
+    assert result == 1000.0
+    assert backend.blob['retry_ledger']['merge_first_enqueued_at'] == str(1000.0)
+    assert {k: v for k, v in backend.blob.items() if k != 'retry_ledger'} == before
 
 
 # ---------------------------------------------------------------------------
