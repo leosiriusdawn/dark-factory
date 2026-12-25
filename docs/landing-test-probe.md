@@ -21,8 +21,11 @@ pass is `landing_probe/probe.py::run_landing_probe_pass`). Config: the
    them; the rest count as `deferred_over_limit` and wait for the next pass.
 3. Per landing, `landing_probe/landing_diff.py` diffs the landing's merge
    against its base (`Landing.base_sha`). It follows renames, and
-   `landing_probe/function_shapes.py` names each test function whose body
-   changed. Moving a function, or editing only its docstring, is not a change.
+   `landing_probe/function_shapes.py` names each test function present on both
+   sides whose decorators, arguments or body changed. Editing only its
+   docstring, comments or layout is not a change. A function moved into another
+   class, or into another file that git does not pair as a rename, is a delete
+   plus an add, and is not run.
 4. With modified functions, it checks the merged tree out in the pass's one
    scratch checkout, a `git clone --shared --no-checkout` of the project,
    reset per landing and removed when the pass ends. It runs `provision_command`
