@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
 import time
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -17879,6 +17880,41 @@ class TestMaybeAutoChainGeneration:
         assert result.superseded_by == chained.request_id
         # counts incremented
         assert counts[req.branch.bare_id] == 1
+
+    async def test_the_chained_request_is_queued_at_its_tasks_tier(
+        self, tmp_path: Path, git_repo: Path, git_ops: GitOps, config: OrchestratorConfig,
+    ) -> None:
+        """The gen-(n+1) request's merge_queued row carries the task's tier
+        (task 10118), driven by real git: HEAD advanced past the merged tip."""
+        from orchestrator.merge_lane.worker import _maybe_auto_chain_generation
+
+        req = self._make_req(git_repo, config, branch='task/t1', generation=1)
+        merged_tip = subprocess.run(
+            ['git', 'rev-parse', 'HEAD'], cwd=git_repo, check=True,
+            capture_output=True, text=True,
+        ).stdout.strip()
+        subprocess.run(
+            ['git', 'commit', '--allow-empty', '-m', 'advance'], cwd=git_repo, check=True,
+            capture_output=True,
+        )
+        store = EventStore(tmp_path / 'events.db', 'run-10118')
+
+        outcome = await _maybe_auto_chain_generation(
+            req, 'sha-adv', git_ops, store,
+            merged_branch_tip=merged_tip,
+            counts={},
+            queue=asyncio.Queue(),
+            max_auto_generations=2,
+            task_priority=lambda task_id: TaskPriority(tier='high', pinned=False, base_tier='high'),
+        )
+
+        assert outcome is not None and outcome.status == 'superseded'
+        [row] = [
+            r.get('data') or {}
+            for r in store.fetch_events_by_type_all_runs(EventType.merge_queued)
+            if (r.get('data') or {}).get('request_id') == outcome.superseded_by
+        ]
+        assert (row.get('tier'), row.get('pinned')) == ('high', False)
 
     async def test_divergent_resolves_to_superset_chains(
         self, tmp_path: Path, config: OrchestratorConfig,

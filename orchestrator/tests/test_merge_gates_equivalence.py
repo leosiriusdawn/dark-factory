@@ -36,6 +36,7 @@ from orchestrator.merge_lane.gates import (
     _GenerationChainContext,
 )
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, OutcomeKind, QueuedBranch
+from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
 pytestmark = pytest.mark.medium
 
@@ -508,13 +509,14 @@ class Chain(NamedTuple):
     counts: dict[str, int]
 
 
-def _chain() -> Chain:
+def _chain(task_priority: TaskPriorityLookup | None = None) -> Chain:
     chained = MergeOutcome('superseded', superseded_by='gen-2-request')
     step = AsyncMock(return_value=chained)
     queue: asyncio.Queue = asyncio.Queue()
     counts: dict[str, int] = {}
     context = _GenerationChainContext(
         queue=queue, counts=counts, max_auto_generations=2, maybe_auto_chain_generation=step,
+        task_priority=task_priority,
     )
     return Chain(context=context, step=step, chained=chained, queue=queue, counts=counts)
 
@@ -567,7 +569,31 @@ async def test_an_enabled_chain_is_handed_the_landing(
         counts=chain.counts,
         queue=chain.queue,
         max_auto_generations=2,
+        task_priority=None,
     )
+
+
+@pytest.mark.asyncio
+async def test_an_enabled_chain_is_handed_its_tier_lookup(
+    repo: Path, tmp_path: Path, git_ops: GitOps, lane_config: OrchestratorConfig,
+    event_store: EventStore, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The chain hands its tier lookup to the chained enqueue (task 10118)."""
+    monkeypatch.setattr(gates, 'AUTO_CHAIN_GENERATIONS_ENABLED', True)
+    scene = _landing_that_drops_the_branch(repo, tmp_path, {'feature.txt': 'branch work\n'})
+
+    def lookup(task_id: str) -> TaskPriority:
+        return TaskPriority(tier='high', pinned=False)
+
+    chain = _chain(lookup)
+
+    await _finalize(
+        git_ops, _request(lane_config, scene.worktree), landed=scene.landed, base=scene.base,
+        event_store=event_store, chain_ctx=chain.context, merged_branch_tip=scene.branch_tip,
+    )
+
+    assert chain.step.await_args is not None
+    assert chain.step.await_args.kwargs['task_priority'] is lookup
 
 
 @pytest.mark.asyncio
