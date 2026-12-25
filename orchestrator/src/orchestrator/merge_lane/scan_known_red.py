@@ -4,6 +4,8 @@ plans/rotating-merge-test-schedule-prd.md §6.12 rows 1-2 and §7 row 23: in
 ``merge_known_red`` mode on, the checks the scan's root failed twice are armed
 in the known-red book (source SCAN), no main-health probe runs for them, and a
 release only those armed checks explain is not counted toward "released twice".
+A check whose open entry a task of the scanned tree owns is never armed (K2, as
+the control path refuses it).
 Every other mode leaves the scan as task 11052 wrote it: the probe on a failing
 root, and every release counted.
 """
@@ -58,11 +60,15 @@ class ScanBookOutcome:
 
     *armed*: the scan's main_failed checks open in the book as collecting entries, the only kind a
     dispatch may cover (a file that does not collect is owned, never covered); *releases*: the members
-    whose release those checks alone explain, within the release cap, in member order.
+    whose release those checks alone explain, within the release cap, in member order; *owned*: the
+    scan's main_failed checks whose open entry a task of the scanned tree owns (KnownRedBook.owned_by).
+    They are never armed, so a release they explain is counted, and they get no probe, as the control
+    path gives an owned check none.
     """
 
     armed: frozenset[Check]
     releases: tuple[ScanRelease, ...]
+    owned: frozenset[Check] = frozenset()
 
     @property
     def uncounted(self) -> frozenset[str]:
@@ -70,8 +76,9 @@ class ScanBookOutcome:
         return frozenset(release.request_id for release in self.releases)
 
     def probes(self, verdict: ScanVerdict) -> bool:
-        """The main-health probe runs when the root failed a check the book does not hold."""
-        return any(check not in self.armed for check in verdict.main_failed)
+        """The main-health probe runs when the root failed a check the book neither arms nor has an owner
+        in the tree for."""
+        return any(check not in self.armed and check not in self.owned for check in verdict.main_failed)
 
 
 UNCHANGED = ScanBookOutcome(frozenset(), ())
@@ -100,10 +107,12 @@ async def _outcome(
     proven = _failed_twice_on_root(mapped, runs)
     if proven:
         await arm_confirmed(book, proven, scan.root_commit, source=ArmSource.SCAN)
-    open_checks = {entry.check: entry for entry in book.open() if entry.collects}
+    owned_files = book.owned_by(scan.tree_task_ids)
+    open_checks = {entry.check: entry for entry in book.open() if entry.collects and entry.check not in owned_files}
     armed = {check: file_check for check, file_check in mapped.items() if file_check in open_checks}
+    owned = frozenset(check for check, file_check in mapped.items() if file_check in owned_files)
     if not armed:
-        return UNCHANGED
+        return ScanBookOutcome(frozenset(), (), owned)
     first_red = open_checks[next(iter(armed.values()))].first_red_sha
     releases: list[ScanRelease] = []
     for rid in _in_member_order(scan, released_by_armed_only(scan, runs, verdict, frozenset(armed))):
@@ -113,7 +122,7 @@ async def _outcome(
                 request_id=rid, release_count=count, checks=tuple(armed.values()), first_red_sha=first_red,
                 root_sha=scan.root_commit,
             ))
-    return ScanBookOutcome(frozenset(armed), tuple(releases))
+    return ScanBookOutcome(frozenset(armed), tuple(releases), owned)
 
 
 def _mapped_main_checks(scan: ScanInput, verdict: ScanVerdict) -> dict[Check, FileCheck]:
