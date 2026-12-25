@@ -4,10 +4,10 @@ transcript scope (task 3986).
 
 A rotation is a stateless triage loop over a queue it re-reads every cycle,
 so a capped rotation must retry FRESH: its own prompt and charter, never a
-``--resume`` carrying only a continuation prompt.  The retry loop is also
-count-bounded, so a pathological cap storm surfaces as
-``AllAccountsCappedException`` to the supervisor rather than spinning
-invisibly inside one call.  Every dispatched attempt, superseded or raising,
+``--resume`` carrying only a continuation prompt.  The rotation takes the
+shared default cap patience: a cap storm is waited out inside one call, and
+the supervisor sees ``AllAccountsCappedException`` only once that patience is
+spent.  Every dispatched attempt, superseded or raising,
 reaches the cost total the watcher daily ceiling reads.  Driven through
 ``Harness._run_watcher_rotation`` with the real ``invoke_with_cap_retry``.
 """
@@ -24,7 +24,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import _init_harness_state_for_test
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AllAccountsCappedException
 from shared.cli_result import AgentResult
 from shared.config_dir import CONFIG_DIR_PREFIX
 from shared.cost_store import CostStore
@@ -33,7 +32,7 @@ from shared.testing import make_gate_mock
 from shared.usage_gate import AccountVerdict
 
 from orchestrator.config import OrchestratorConfig
-from orchestrator.harness import _WATCHER_MAX_CAP_RETRIES, Harness
+from orchestrator.harness import Harness
 
 _INVOKE_PATCH = 'orchestrator.harness.invoke_agent'
 _SLEEP_PATCH = 'shared.cli_invoke.asyncio.sleep'
@@ -83,30 +82,34 @@ class TestWatcherRotationCapPolicy:
         assert retry['system_prompt'] == first['system_prompt']
 
     @pytest.mark.asyncio
-    async def test_cap_retry_loop_is_bounded(self, tmp_path: Path) -> None:
+    async def test_a_cap_storm_past_sixteen_hits_is_waited_out(self, tmp_path: Path) -> None:
         gate = make_gate_mock(
             account_count=2,
-            verdicts=[AccountVerdict.CAPPED] * _WATCHER_MAX_CAP_RETRIES,
+            verdicts=[AccountVerdict.CAPPED] * 17 + [AccountVerdict.SERVED],
         )
         h = _rotation_harness(tmp_path, gate)
+        digest = AgentResult(
+            success=True, output='digest', cost_usd=0.5, turns=3, duration_ms=9000,
+        )
 
         with (
             patch(_INVOKE_PATCH, new_callable=AsyncMock,
-                  side_effect=[_capped(f'sess-{i}') for i in range(100)]) as invoke_agent,
+                  side_effect=[_capped(f'sess-{i}') for i in range(17)] + [digest],
+                  ) as invoke_agent,
             patch(_SLEEP_PATCH, new_callable=AsyncMock),
-            pytest.raises(AllAccountsCappedException) as ei,
         ):
-            await h._run_watcher_rotation()
+            result = await h._run_watcher_rotation()
 
-        assert ei.value.retries == invoke_agent.await_count
-        assert ei.value.retries == _WATCHER_MAX_CAP_RETRIES
+        assert result.success
+        assert result.output == 'digest'
+        assert invoke_agent.await_count == 18
 
 
 
 async def _watcher_spend(
     tmp_path: Path,
     gate: MagicMock,
-    results: list[AgentResult],
+    results: list[AgentResult | BaseException],
     *,
     raises: type[BaseException] | None = None,
 ) -> float:
@@ -151,18 +154,23 @@ class TestWatcherRotationCostCapture:
         assert watcher == pytest.approx(1.0)
 
     @pytest.mark.asyncio
-    async def test_cap_storm_that_raises_counts_every_attempt(self, tmp_path: Path) -> None:
+    async def test_a_rotation_that_raises_after_capped_attempts_counts_each_of_them(
+        self, tmp_path: Path,
+    ) -> None:
+        """Every capped attempt's row is written before its wait, so a rotation
+        that later raises still counts them toward the watcher ceiling."""
         gate = make_gate_mock(
             account_count=2,
-            verdicts=[AccountVerdict.CAPPED] * _WATCHER_MAX_CAP_RETRIES,
+            verdicts=[AccountVerdict.CAPPED] * 3,
         )
-        storm = [_capped(f'sess-{i}') for i in range(100)]
+        results = [
+            _capped('sess-0'), _capped('sess-1'), _capped('sess-2'),
+            RuntimeError('subprocess crashed'),
+        ]
 
-        watcher = await _watcher_spend(
-            tmp_path, gate, storm, raises=AllAccountsCappedException,
-        )
+        watcher = await _watcher_spend(tmp_path, gate, results, raises=RuntimeError)
 
-        assert watcher == pytest.approx(0.5 * _WATCHER_MAX_CAP_RETRIES)
+        assert watcher == pytest.approx(1.5)
 
 
 class TestWatcherRotationTranscriptScope:
