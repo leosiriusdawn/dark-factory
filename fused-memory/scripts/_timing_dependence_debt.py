@@ -215,7 +215,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_deterministic_runner_default_script_runner.py': 1,
     'orchestrator/tests/test_deterministic_task.py': 1,
     'orchestrator/tests/test_digest.py': 1,
-    'orchestrator/tests/test_dry_run_unblock.py': 1,
     'orchestrator/tests/test_ephemeral_worktree.py': 1,
     'orchestrator/tests/test_eval_architect_steps.py': 1,
     'orchestrator/tests/test_eval_cli_layering.py': 1,
