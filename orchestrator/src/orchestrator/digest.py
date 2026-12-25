@@ -52,7 +52,12 @@ if TYPE_CHECKING:
 from escalation.models import CategoryShareFacts, Escalation, EwaRateTripFacts
 from escalation.scan import iter_all_escalation_paths
 from shared.billing_mode import BillingMode
-from shared.chain_telemetry import ChainTelemetry
+from shared.chain_telemetry import (
+    ChainLandingSources,
+    ChainShare,
+    ChainTelemetry,
+    RedMainAttribution,
+)
 from shared.invocation_attempts import returned_attempt_sql_sync
 from shared.quality_series.landings import landings, parse_utc
 from shared.runs_read import merge_lane as merge_lane_reads
@@ -62,6 +67,7 @@ from shared.task_statuses import TaskStatus
 
 from orchestrator.event_store import EventType
 from orchestrator.lane_record_divergence import LANE_RECORD_DIVERGENCE, LaneDivergence
+from orchestrator.merge_lane import MergeRoute
 from orchestrator.park_stop_trip import PARK_STOP_TRIP_ROLE
 from orchestrator.run_store import task_results_completed_between
 from orchestrator.starvation_watchdog import STARVATION_WATCHDOG_ROLE
@@ -1416,8 +1422,43 @@ def _render_chain_telemetry_section(telemetry: ChainTelemetry) -> list[str]:
         if fail_rate is not None else '- Deep-fail rate: n/a'
     )
     lines.append(f'- Excluded legacy depth>=2 events: {telemetry.excluded_legacy_depth}')
+    lines.append(_chain_share_line(telemetry.share))
+    lines.append(_chain_landing_sources_line(telemetry.chain_landing_sources))
+    lines.append(_red_mains_line(telemetry.red_mains))
     lines.append('')
     return lines
+
+
+def _chain_share_line(share: ChainShare) -> str:
+    rate = share.share
+    rate_str = (
+        f'{rate * 100:.1f}% ({share.chain_builds}/{share.eligible_dispatches})'
+        if rate is not None else 'n/a'
+    )
+    return (
+        f'- Chain share of eligible dispatches: {rate_str}; '
+        f'planned but fell back: {share.build_fallbacks}; '
+        f'unreadable observations: {share.unreadable}'
+    )
+
+
+def _chain_landing_sources_line(sources: ChainLandingSources) -> str:
+    by_source = ', '.join([
+        f'workflow {sources.no_route}',
+        *(f'{route} {count}' for route, count in sorted(sources.by_route.items())),
+    ])
+    return (
+        f'- MCP singles landed via a chain: {sources.by_route.get(MergeRoute.MCP, 0)} '
+        f'(chain landings by source: {by_source}; source unrecorded: {sources.unrecorded})'
+    )
+
+
+def _red_mains_line(red_mains: RedMainAttribution) -> str:
+    return (
+        f'- Chain-attributed red mains: {red_mains.chain_attributed} of '
+        f'{red_mains.red_mains} red main SHAs '
+        f'(red-main rows with no SHA: {red_mains.unrecorded_sha_rows})'
+    )
 
 
 # ---------------------------------------------------------------------------

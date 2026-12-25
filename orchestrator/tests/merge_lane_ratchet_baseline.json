@@ -3005,6 +3005,7 @@
     "orchestrator/tests/test_culprit_scan_attribute.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_culprit_scan_legs.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_debugfix_server_error_requeue.py": {"patch_targets": [], "private_reads": 0},
+    "orchestrator/tests/test_digest_chain_telemetry.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_dispatch_base.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_done_phase_wedge.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_drift_state.py": {"patch_targets": [], "private_reads": 0},
