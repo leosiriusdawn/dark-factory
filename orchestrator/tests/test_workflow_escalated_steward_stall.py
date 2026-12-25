@@ -36,7 +36,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -56,7 +55,7 @@ from _workflow_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
-from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger, waiting
+from shared.wait_ledger import SpanKind, bound_ledger, waiting
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
@@ -64,7 +63,7 @@ from orchestrator.config import GitConfig, OrchestratorConfig, TimeoutsConfig
 from orchestrator.git_ops import GitOps, _run
 from orchestrator.resume_resolution import CarriedResolution
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.steward import TaskSteward
+from orchestrator.steward import StewardMetrics, TaskSteward
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import (
     PublishedStewardOutcome,
@@ -332,6 +331,36 @@ def _make_evrl_returner(returns: list[WorkflowOutcome]):
     return AsyncMock(side_effect=fake_evrl), state
 
 
+def _dismiss_pending_l0s(
+    queue: EscalationQueue,
+    task_id: str,
+    channel: asyncio.Queue[PublishedStewardOutcome] | None,
+    *,
+    resolved_by: str,
+) -> None:
+    """Settle every pending L0 the way a giving-up steward does.
+
+    Dismiss through ``EscalationQueue.resolve`` (which fires the resolve
+    callback and wakes ``_wait_for_resolution``), then publish the typed
+    ``StewardInterrupted('attempt_cap', wip_commits_present=True)`` with no
+    await between the two, as ``TaskSteward._dismiss_capped_l0`` →
+    ``_publish_outcome`` does.
+    """
+    for esc in queue.get_by_task(task_id, status='pending', level=0):
+        queue.resolve(
+            esc.id,
+            'Auto-dismissed: steward interrupted (attempt_cap) with WIP '
+            'present — resuming plan, not escalating',
+            dismiss=True,
+            resolved_by=resolved_by,
+        )
+        if channel is not None:
+            channel.put_nowait(PublishedStewardOutcome(
+                esc.id,
+                StewardInterrupted('attempt_cap', wip_commits_present=True),
+            ))
+
+
 def _make_silent_steward() -> type:
     """A steward that publishes NOTHING and leaves its L0 pending.
 
@@ -399,19 +428,9 @@ def _make_dismiss_and_publish_steward(
 
         async def _give_up(self) -> None:
             await asyncio.sleep(delay)
-            for esc in queue.get_by_task(task_id, status='pending', level=0):
-                queue.resolve(
-                    esc.id,
-                    'Auto-dismissed: steward interrupted (attempt_cap) with WIP '
-                    'present — resuming plan, not escalating',
-                    dismiss=True,
-                    resolved_by='auto-dismissed',
-                )
-                if self._outcome_channel is not None:
-                    self._outcome_channel.put_nowait(PublishedStewardOutcome(
-                        esc.id,
-                        StewardInterrupted('attempt_cap', wip_commits_present=True),
-                    ))
+            _dismiss_pending_l0s(
+                queue, task_id, self._outcome_channel, resolved_by='auto-dismissed',
+            )
 
         async def start(self) -> None:
             self.give_up_task = asyncio.create_task(self._give_up())
@@ -929,19 +948,9 @@ def _make_slow_healthy_steward(
 
         async def _give_up(self) -> None:
             await asyncio.sleep(delay)
-            for esc in queue.get_by_task(task_id, status='pending', level=0):
-                queue.resolve(
-                    esc.id,
-                    'Auto-dismissed: steward interrupted (attempt_cap) with WIP '
-                    'present — resuming plan, not escalating',
-                    dismiss=True,
-                    resolved_by=resolved_by,
-                )
-                if self._outcome_channel is not None:
-                    self._outcome_channel.put_nowait(PublishedStewardOutcome(
-                        esc.id,
-                        StewardInterrupted('attempt_cap', wip_commits_present=True),
-                    ))
+            _dismiss_pending_l0s(
+                queue, task_id, self._outcome_channel, resolved_by=resolved_by,
+            )
 
         async def start(self) -> None:
             self.give_up_task = asyncio.create_task(self._give_up())
@@ -1168,19 +1177,9 @@ def _make_progressing_steward(
                         self.metrics, counter,
                         getattr(self.metrics, counter) + 1,
                     )
-            for esc in queue.get_by_task(task_id, status='pending', level=0):
-                queue.resolve(
-                    esc.id,
-                    'Auto-dismissed: steward interrupted (attempt_cap) with WIP '
-                    'present — resuming plan, not escalating',
-                    dismiss=True,
-                    resolved_by=resolved_by,
-                )
-                if self._outcome_channel is not None:
-                    self._outcome_channel.put_nowait(PublishedStewardOutcome(
-                        esc.id,
-                        StewardInterrupted('attempt_cap', wip_commits_present=True),
-                    ))
+            _dismiss_pending_l0s(
+                queue, task_id, self._outcome_channel, resolved_by=resolved_by,
+            )
 
         async def start(self) -> None:
             self.work_task = asyncio.create_task(self._work())
@@ -1426,17 +1425,11 @@ def _make_limit_waiting_steward(
     *then_silent* seconds before dismissing its L0.
     """
 
-    class _Metrics:
-        def __init__(self) -> None:
-            self.invocations = 0
-            self.subprocess_attempts = 0
-            self.limit_waits = TimeLedger(time.monotonic)
-
     class _FakeSteward:
         def __init__(self, wt_path, cfg_dir):
             self._outcome_channel = None
             self._wip_probe = None
-            self.metrics = _Metrics()
+            self.metrics = StewardMetrics()
             self.work_task: asyncio.Task | None = None
 
         def set_outcome_channel(self, channel) -> None:
@@ -1449,19 +1442,9 @@ def _make_limit_waiting_steward(
             with bound_ledger(self.metrics.limit_waits), waiting(SpanKind.LIMIT_WAIT):
                 await asyncio.sleep(wait)
             await asyncio.sleep(then_silent)
-            for esc in queue.get_by_task(task_id, status='pending', level=0):
-                queue.resolve(
-                    esc.id,
-                    'Auto-dismissed: steward interrupted (attempt_cap) with WIP '
-                    'present — resuming plan, not escalating',
-                    dismiss=True,
-                    resolved_by='steward-auto-dismissed',
-                )
-                if self._outcome_channel is not None:
-                    self._outcome_channel.put_nowait(PublishedStewardOutcome(
-                        esc.id,
-                        StewardInterrupted('attempt_cap', wip_commits_present=True),
-                    ))
+            _dismiss_pending_l0s(
+                queue, task_id, self._outcome_channel, resolved_by='steward-auto-dismissed',
+            )
 
         async def start(self) -> None:
             self.work_task = asyncio.create_task(self._work())
