@@ -32,6 +32,8 @@ from fused_memory.maintenance.triage_rollout_status import RendererVerdict as St
 from orchestrator.agents.related_notes import RELATED_NOTES_KEY
 from orchestrator.fleet_heartbeat import RendererWitnessVerdict
 from orchestrator.fleet_heartbeat import renderer_verdict as producer_verdict
+from shared.fleet_coordination import FLEET_DEPLOY_CLOCK
+from systemd_doubles import recording_journal
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -455,26 +457,33 @@ def test_print_triage_status_with_no_watch_recorded_says_so(tmp_path, capsys):
 # (g) wiring into orchestrator-watchdog.py
 # ---------------------------------------------------------------------------
 
-TIMER_PASSES = ("staleness_pass",)
-
-
 def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
+    """The supervision passes run on the injected host first, so no subprocess runs outside it."""
     wdog = _load_watchdog()
-    calls: list[str] = []
-    for name in TIMER_PASSES:
-        monkeypatch.setattr(wdog, name, lambda name=name: calls.append(name))
-    monkeypatch.setattr(wdog, "unit_parity_pass", lambda *_: calls.append("unit_parity_pass"))
+    monkeypatch.setattr(
+        subprocess, "run", lambda argv, *_a, **_k: pytest.fail(f"a pass ran {argv} outside the host")
+    )
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
+    host = FakeHost()
+    monkeypatch.setattr(
+        wdog, "unit_parity_pass", lambda *_: host.calls.append(("unit_parity_pass", ()))
+    )
     triage_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     def record(*args: object, **kwargs: object) -> None:
-        calls.append("triage_watchdog_pass")
+        host.calls.append(("triage_watchdog_pass", ()))
         triage_calls.append((args, kwargs))
 
     monkeypatch.setattr(wdog, "triage_watchdog_pass", record)
 
-    assert wdog._cli([], host=FakeHost()) == 0
+    assert wdog._cli([], host=host) == 0
 
-    assert calls == [*TIMER_PASSES, "unit_parity_pass", "triage_watchdog_pass"]
+    names = [name for name, _args in host.calls]
+    assert names[-2:] == ["unit_parity_pass", "triage_watchdog_pass"]
+    before_observers = host.calls[: names.index("unit_parity_pass")]
+    assert ("read_clock", (FLEET_DEPLOY_CLOCK,)) in before_observers, (
+        "the fleet staleness pass ran before the observers"
+    )
     assert triage_calls == [((wdog.REPO_DIR, wdog.log), {"uv_bin": wdog.watchdog_uv_bin()})]
 
 

@@ -5759,6 +5759,33 @@ restart:
   AFTER the 8h window opens before it will act, so the event-driven
   coordinator gets first refusal at each boundary (task 4754). Neither
   force-fire setting above is that head start.
+
+  The pass is the fleet tier's staleness row
+  (`scripts/orchestrator-watchdog.py::FLEET_TIER`), run by
+  `scripts/_supervision.py::staleness_pass` in this order. First, every
+  tick and before any clock gate, the lease-overrun page
+  (`orchestrator-fleet-lease-overrun`, critical, `infra_issue`, at most
+  hourly, its spacing recorded in the tier's state file). Then the min
+  interval on the fleet clock, the head start, the module-removal waiver
+  below, the held lease, and the newest watched commit with its grace. Then,
+  for each installed socket's service that is running, the enabled gate, the
+  startup grace, and whether its `ExecMainStartTimestamp` predates that
+  commit. Last, a re-check of the min interval and the lease immediately
+  before one `--drain` delegation, registered as
+  `orch-fleet-staleness-redeploy.service`. The watchdog's own unit has no
+  socket, so it is never walked. Hold lines are journaled at most once per
+  `SKIP_LOG_INTERVAL_SECS` (1800s) per gate, bucketed through the tier's
+  state file. A lease skip journals every tick, and a delegation names the
+  tier, every stale unit, its start epoch and the commit epoch.
+
+  `scripts/orchestrator-watchdog.py --report` prints the fleet table from
+  the same engine through the same host, read-only. Its rows are the running
+  `orchestrator-*.service` units, then each installed socket's unit that is
+  not running, which reads `not-running`. VERDICT is raw start-versus-commit
+  staleness with no gate applied, and the exit code is 1 iff a running unit
+  reads `stale`. The columns are unchanged: START, CODE-SHA, NEWEST WATCHED
+  COMMIT, RESTARTS, LIVENESS (`unwatched` for a unit with no socket), VERDICT,
+  DEPLOY-AGE, MERGE-IDLE and WOULD-DEFER.
 - **Coordinator = the polite, event-driven trigger for that same deploy.**
   It fires on a clean idle window, or force-fires after
   `orchestrator_restart_force_fire_after_secs` (default 4500s / 75 min) of
@@ -5830,13 +5857,18 @@ min-interval, head start and commit grace and delegates the same
 `restart-all-orchestrators.sh --drain` sweep. The anchor is that unit's start,
 not the deploy clock: the clock is stamped when a sweep finishes, so a removal
 landing mid-sweep would predate it while units restarted earlier still run the
-old callers. A held fleet lease still blocks it, and a failed probe logs a
-WARNING (throttled like the skip lines) and waives nothing. Turning a module
+old callers. The probe runs only on a tick a clock gate holds, and at the
+pre-delegation re-check a held min interval is crossed only while a fresh
+probe still finds the removal due. A held fleet lease still blocks it, and a
+failed probe logs a WARNING, bucketed once per `SKIP_LOG_INTERVAL_SECS`
+through the tier's state file, and waives nothing. Turning a module
 into a package (`foo.py` to `foo/__init__.py`) also reads as a removal and
-costs one early redeploy. Journal signature: `delegating fleet-wide
-module-removal redeploy`. Code:
-`scripts/orchestrator-watchdog.py::_due_module_removals`; the git probe is
-`scripts/_watched_module_removals.py::removals_since`.
+costs one early redeploy. Journal signature: an `orchestrator-fleet:
+staleness delegated:` line that says `the module-removal waiver crossed the
+clock gates` and names the removed paths. Code: the RemovalWaiver gate in
+`scripts/_supervision.py`, probing through
+`scripts/_watchdog_host.py::WatchdogHost.removed_modules_since`; the git probe
+is `scripts/_watched_module_removals.py::removals_since`.
 
 **Startup residency (task 7098).** The fast path bounds how long a unit runs
 old code; a separate gate keeps the merge path, and every other path, from
@@ -5920,13 +5952,13 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   (`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`: 14400 s
   orchestrator-fleet, 7800 s fused-memory, which covers the 7200 s drain
   bound plus the 60 s escalation submit, the 90 s stop and the 30 s health
-  wait) a held sweep reads `overrun` and stays in flight. The fused-memory
-  tier's staleness pass then pages `fused-memory-lease-overrun` (critical,
+  wait) a held sweep reads `overrun` and stays in flight. Each tier's staleness
+  pass then pages `<tier>-lease-overrun` (`orchestrator-fleet-lease-overrun`,
+  `fused-memory-lease-overrun`; critical,
   `infra_issue`, role `orchestrator-watchdog`, naming the holder) at most once
   an hour, and redeploys nothing while the sweep holds. If its state file
   cannot be written after a page, one line says the page spacing is unarmed,
-  because the next tick could page again at once. The orchestrator-fleet
-  tier's page arrives when its staleness pass moves onto the engine (S24 δ2b).
+  because the next tick could page again at once.
   A `--drain` sweep is kept inside the max-age by the sweep-wide verify-wait
   ceiling, `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
   So "one deploy per 8h" is now the normal case rather than merely the intent,
@@ -6087,7 +6119,8 @@ loud case by design.
 
 Classification lives in `scripts/_systemd.py::Systemd.register_transient`;
 the state probe is `scripts/_systemd.py::Systemd.is_in_flight`. The journal
-lines are written by `scripts/orchestrator-watchdog.py::_register_transient_unit`.
+lines are the staleness pass's delegation lines, written by
+`scripts/_supervision.py::staleness_pass`.
 
 ### Socket activation (MCP ports survive restarts)
 
@@ -6204,9 +6237,8 @@ address. What each kind means and how to clear it is in the
 The fused-memory tier is supervised by `scripts/_supervision.py`: one
 liveness pass and one staleness pass over a frozen `TierSpec` row, run on an
 injected host (`scripts/_watchdog_host.py::WatchdogHost` in production).
-The orchestrator fleet's liveness runs on the same liveness pass, as the
-`FLEET_TIER` row; its staleness and the dashboard watchdog move onto the
-passes in later S24 tasks. The passes keep three invariants:
+The orchestrator fleet's liveness and staleness run on the same passes, as the
+`FLEET_TIER` row; the dashboard watchdog moves onto them in a later S24 task. The passes keep three invariants:
 
 - **I5 — liveness is not a deploy.** `liveness_pass` never reads or stamps a
   deploy clock and never registers a redeploy; `staleness_pass` never

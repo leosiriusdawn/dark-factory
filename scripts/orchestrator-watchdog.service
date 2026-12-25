@@ -11,7 +11,7 @@ Environment=ORCH_UNIT=orchestrator-watchdog.service
 Environment=ORCH_RESTART_MIN_INTERVAL_SECS=86400
 # Promoted from /home/leo/bin/orchestrator-watchdog.sh to the repo-tracked
 # Python implementation 2026-05-28: ss-based probe, startup-grace window,
-# is_unit_enabled skip, tested in tests/scripts/test_orchestrator_watchdog.py.
+# the passes' enabled gate, tested in tests/scripts/test_orchestrator_watchdog.py.
 ExecStart=/home/leo/src/dark-factory/scripts/orchestrator-watchdog.py
 # Belt-and-braces bound on the WHOLE tick. systemd disables TimeoutStartSec for
 # Type=oneshot by default, and orchestrator-watchdog.timer's OnUnitActiveSec=60
@@ -29,21 +29,28 @@ ExecStart=/home/leo/src/dark-factory/scripts/orchestrator-watchdog.py
 # unit that pages and is revived costs ~165s on its own
 # (restart-status show, the page, is-enabled, start show, ss, ActiveState
 # show, then the revive's LoadState show, reset-failed and restart, plus four
-# journal lines). Absolute worst case in one tick, for N installed sockets —
-# every unit paging and revived, their enumeration, fused-memory wedged and
-# revived, both staleness passes walking every running unit, then the
-# observers — is roughly N*165 + (5 + N*5) + 100 + 195 + 150 = 170N + 450,
-# which is ≈ 2320s at N=11. 2700 clears that by ~16%, so this can only ever
-# fire on a genuine wedge (stuck journald, uninterruptible I/O), never on a
+# journal lines). The fleet staleness pass's worst tick is one a clock gate
+# holds and a due module removal waives: it reads the units twice, for the
+# removal probe's anchor and for the fresh probe at the pre-delegation
+# re-check, each time the socket enumeration (5 + N*5), list-units (5), an
+# is-enabled and a start show per running unit (N*10) and the probe's three
+# git calls (15), then git log, systemd-run plus its is-active probe and ~4
+# journal lines: 30N + 90. The fused-memory staleness pass is ~35. Absolute
+# worst case in one tick, for N installed sockets — every unit paging and
+# revived, their enumeration, fused-memory wedged and revived, both staleness
+# passes, then the observers — is roughly
+# N*165 + (5 + N*5) + 100 + (30N + 90) + 35 + 150 = 200N + 380, which is
+# ≈ 2580s at N=11. 3000 clears that by ~16%, so this can only ever fire on a
+# genuine wedge (stuck journald, uninterruptible I/O), never on a
 # legitimately slow multi-unit revive tick. It stops clearing it at N=14
-# (≈ 2830s), and at N=13 (≈ 2660s) the margin is gone: installing a new
+# (≈ 3180s), and at N=13 (≈ 2980s) the margin is gone: installing a new
 # orchestrator socket needs no watchdog edit, so nothing else prompts this
 # re-check, and skills/factory-init/references/supervised-unit.md's Layer 3
 # says to re-derive this before the 13th socket is installed.
 #
-# Why 2700 and not the 300 the sibling orchestrator-*.service / dashboard-
-# watchdog units use, given that a wedge then goes unsupervised for up to 45min:
-#   1. A bound BELOW the ~2320s worst case does not just abort one slow tick,
+# Why 3000 and not the 300 the sibling orchestrator-*.service / dashboard-
+# watchdog units use, given that a wedge then goes unsupervised for up to 50min:
+#   1. A bound BELOW the ~2580s worst case does not just abort one slow tick,
 #      it starves the tail. The fleet liveness pass walks the installed
 #      sockets in the same order, so a kill at, say, 600s lands mid-recovery
 #      every time and the last units are never reached — a permanent hole in
@@ -51,14 +58,14 @@ ExecStart=/home/leo/src/dark-factory/scripts/orchestrator-watchdog.py
 #      exists to cap. The revive work being idempotent makes the retry safe,
 #      not productive.
 #   2. This is the SECOND bound, not the first. Every child is individually
-#      bounded (max 120s), so reaching 2700s at all requires a child that
+#      bounded (max 120s), so reaching 3000s at all requires a child that
 #      outlives its own timeout — a D-state/uninterruptible wait, which neither
 #      SIGTERM nor SIGKILL clears, so a tighter number would not shorten the
 #      real outage either. It is a last-resort unwedge, not the working bound.
 # If the installed socket count grows or the per-child bounds rise, re-derive
-# the ~2320s figure above and keep this comfortably clear of it rather than
+# the ~2580s figure above and keep this comfortably clear of it rather than
 # tuning it downward.
-TimeoutStartSec=2700
+TimeoutStartSec=3000
 StandardOutput=journal
 # The script logs its decisions via systemd-cat -t orchestrator-watchdog; this
 # routes anything else it prints (e.g. the stderr fallback in log() when

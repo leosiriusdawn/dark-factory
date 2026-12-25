@@ -26,6 +26,7 @@ from _watchdog_crash_loop import (
     restart_status,
 )
 from _watchdog_state import min_interval_remaining_secs
+from _watched_module_removals import ModuleRemovals
 from shared.fleet_coordination import FleetFile, Lease, LeaseReading, LeaseState, Tier, describe
 
 SKIP_LOG_INTERVAL_SECS = 1800
@@ -50,6 +51,14 @@ class StaticUnits:
 @dataclass(frozen=True)
 class InstalledSockets:
     glob: str
+
+    def __post_init__(self) -> None:
+        if not self.glob.endswith(".socket"):
+            raise ValueError(f"InstalledSockets glob {self.glob!r} must end in .socket")
+
+    @property
+    def service_glob(self) -> str:
+        return self.glob.removesuffix(".socket") + ".service"
 
 
 UnitSource = StaticUnits | InstalledSockets
@@ -160,6 +169,14 @@ class RemovalWaiver:
 
 
 @dataclass(frozen=True)
+class RemovalProbe:
+    """What a module-removal probe found; *warnings* are its failures, which the pass journals."""
+
+    removals: ModuleRemovals | None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class StalenessPolicy:
     start_property: StartProperty
     watched_paths: tuple[str, ...]
@@ -228,6 +245,7 @@ class Gate(StrEnum):
     LEASE_OVERRUN = "lease-overrun"
     MIN_INTERVAL = "min-interval"
     HEAD_START = "head-start"
+    REMOVAL_WAIVER = "removal-waiver"
     COMMIT = "commit"
     UNITS = "units"
     RECHECK = "recheck"
@@ -266,6 +284,7 @@ QUIET_STALENESS: frozenset[StalenessOutcome] = frozenset(
 
 class _QuietLine(StrEnum):
     CRASH_LOOP_HELD = "crash-loop-held"
+    REMOVAL_PROBE_WARNING = "removal-probe-warning"
 
 
 _BUCKETED: frozenset[str] = frozenset(
@@ -275,6 +294,7 @@ _BUCKETED: frozenset[str] = frozenset(
         StalenessOutcome.MIN_INTERVAL,
         StalenessOutcome.HEAD_START,
         _QuietLine.CRASH_LOOP_HELD,
+        _QuietLine.REMOVAL_PROBE_WARNING,
     }
 )
 
@@ -357,6 +377,7 @@ class Host(Protocol):
     def port_listening(self, port: int) -> bool | None: ...
     def http_status(self, url: str, timeout_secs: float) -> int | None: ...
     def newest_commit_epoch(self, paths: Sequence[str]) -> int | None: ...
+    def removed_modules_since(self, epoch: float, paths: Sequence[str]) -> RemovalProbe: ...
     def now(self) -> float: ...
     def monotonic(self) -> float: ...
     def read_clock(self, file: FleetFile) -> float | None: ...
@@ -371,8 +392,6 @@ class Host(Protocol):
 def unsupported(spec: TierSpec) -> tuple[str, ...]:
     """The spec elements this engine cannot honour yet; a pass over such a spec acts on nothing."""
     found: list[str] = []
-    if isinstance(spec.units, InstalledSockets) and spec.staleness is not None:
-        found.append("InstalledSockets")
     if spec.liveness is not None:
         probe = spec.liveness.probe
         if not isinstance(probe, PortAndHttp | PortAndActiveState):
@@ -381,8 +400,6 @@ def unsupported(spec: TierSpec) -> tuple[str, ...]:
             found.append("PortAndActiveState over StaticUnits, which carry no socket port")
         if spec.liveness.storm_escape is not None:
             found.append("StormEscape")
-    if spec.staleness is not None and spec.staleness.removal_waiver is not None:
-        found.append("RemovalWaiver")
     return tuple(found)
 
 
@@ -443,6 +460,14 @@ def _targets(spec: TierSpec, host: Host) -> tuple[UnitTarget, ...]:
         UnitTarget(socket.service, socket.port)
         for socket in host.systemd.installed_sockets(spec.units.glob)
     )
+
+
+def _staleness_units(spec: TierSpec, host: Host) -> tuple[str, ...]:
+    """The units a staleness pass walks: every static unit, or the installed sockets' services that are running."""
+    if isinstance(spec.units, StaticUnits):
+        return spec.units.units
+    running = set(host.systemd.running_units(spec.units.service_glob))
+    return tuple(target.unit for target in _targets(spec, host) if target.unit in running)
 
 
 def _warn_if_none_installed(spec: TierSpec, host: Host, targets: tuple[UnitTarget, ...]) -> None:
@@ -961,6 +986,23 @@ class _StalenessResult:
     page_attempted: bool
 
 
+def _describe_removed(paths: tuple[str, ...], shown: int = 5) -> str:
+    rest = len(paths) - shown
+    return ", ".join(paths[:shown]) + (f" (+{rest} more)" if rest > 0 else "")
+
+
+@dataclass(frozen=True)
+class _UnitReading:
+    """One walked unit's start properties.
+
+    *show* is None when the unit is disabled or systemd printed nothing for it:
+    such a unit anchors no removal probe and is never stale.
+    """
+
+    unit: str
+    show: UnitShow | None
+
+
 class _StalenessCheck:
     """One tier's staleness evaluation: the gate it reaches, the state it leaves behind, and whether it paged."""
 
@@ -971,11 +1013,14 @@ class _StalenessCheck:
         self.state, self.now = prior, now
         self.gate = Gate.LEASE_OVERRUN
         self.page_attempted = False
+        self.waiver: ModuleRemovals | None = None
+        self._readings: tuple[_UnitReading, ...] | None = None
+        self._unreadable: set[str] = set()
 
     def decision(
         self, kind: StalenessOutcome, detail: str, stale_units: tuple[str, ...] = ()
     ) -> TierDecision:
-        return TierDecision(self.spec.name, kind, stale_units, False, detail)
+        return TierDecision(self.spec.name, kind, stale_units, self.waiver is not None, detail)
 
     def run(self) -> _StalenessResult:
         try:
@@ -997,7 +1042,10 @@ class _StalenessCheck:
         self.gate = Gate.MIN_INTERVAL
         clock_decision = self._deploy_clock_gates(self.host.read_clock(self.policy.clock))
         if clock_decision is not None:
-            return clock_decision
+            self.gate = Gate.REMOVAL_WAIVER
+            self.waiver = self._due_removals(self._unit_readings(), self.now)
+            if self.waiver is None:
+                return clock_decision
         self.gate = Gate.LEASE
         if reading is not None and reading.held:
             return self.decision(
@@ -1010,7 +1058,7 @@ class _StalenessCheck:
             return self.decision(
                 StalenessOutcome.NO_COMMIT, "no commit touches the watched paths"
             )
-        if self.now - commit < self.policy.head_start_secs:
+        if self.waiver is None and self.now - commit < self.policy.head_start_secs:
             return self.decision(
                 StalenessOutcome.HEAD_START,
                 f"newest watched commit {commit} is {_age(commit, self.now)} old, inside the "
@@ -1053,32 +1101,95 @@ class _StalenessCheck:
             )
         return None
 
+    def _due_removals(
+        self, readings: tuple[_UnitReading, ...], now: float
+    ) -> ModuleRemovals | None:
+        """The removals that waive the clock gates: probed from the oldest enabled unit's start, due once their grace passed."""
+        waiver = self.policy.removal_waiver
+        if waiver is None:
+            return None
+        anchor = self._oldest_enabled_start(readings)
+        if anchor is None:
+            return None
+        probe = self.host.removed_modules_since(anchor, waiver.watched_paths)
+        self._journal_probe_warnings(probe.warnings)
+        removals = probe.removals
+        if removals is None or now - removals.first_landed < waiver.grace_secs:
+            return None
+        return removals
+
+    def _oldest_enabled_start(self, readings: tuple[_UnitReading, ...]) -> int | None:
+        prop = self.policy.start_property.value
+        starts = (reading.show.epoch(prop) for reading in readings if reading.show is not None)
+        return min((start for start in starts if start is not None), default=None)
+
+    def _journal_probe_warnings(self, warnings: tuple[str, ...]) -> None:
+        if not warnings:
+            return
+        due, quiet_logged = _journal_due(
+            _QuietLine.REMOVAL_PROBE_WARNING, _BUCKETED, self.state.quiet_logged, self.now
+        )
+        if not due:
+            return
+        self.state = replace(self.state, quiet_logged=quiet_logged)
+        for warning in warnings:
+            self.host.warning(f"{self.spec.name}: {warning}")
+
+    def _unit_readings(self) -> tuple[_UnitReading, ...]:
+        if self._readings is None:
+            self._readings = self._read_units()
+        return self._readings
+
+    def _read_units(self) -> tuple[_UnitReading, ...]:
+        readings = (self._read_unit(unit) for unit in _staleness_units(self.spec, self.host))
+        return tuple(reading for reading in readings if reading is not None)
+
+    def _read_unit(self, unit: str) -> _UnitReading | None:
+        """The unit's reading; None, with one line naming the gate, when a read raises."""
+        gate = Gate.ENABLED
+        try:
+            if not self.host.systemd.is_enabled(unit):
+                return _UnitReading(unit, None)
+            gate = Gate.STARTUP_GRACE
+            show = self.host.systemd.show(unit, _START_MONOTONIC, self.policy.start_property.value)
+        except Exception as exc:
+            if unit not in self._unreadable:
+                self._unreadable.add(unit)
+                self.host.warning(
+                    render_unit_decision(
+                        UnitDecision(
+                            self.spec.name, unit, UnitOutcome.ERROR, gate,
+                            f"{_exception_text(exc)}; left out of this staleness pass",
+                        )
+                    )
+                )
+            return None
+        return _UnitReading(unit, show)
+
     def _stale_units(self, commit: int) -> tuple[tuple[str, int], ...]:
         prop = self.policy.start_property.value
         stale: list[tuple[str, int]] = []
-        for target in _targets(self.spec, self.host):
-            unit = target.unit
-            if not self.host.systemd.is_enabled(unit):
-                continue
-            show = self.host.systemd.show(unit, _START_MONOTONIC, prop)
+        for reading in self._unit_readings():
+            show = reading.show
             if show is None or _elapsed_in_startup_grace(show, self.spec, self.host) is not None:
                 continue
             start = show.epoch(prop)
             if start is not None and start < commit:
-                stale.append((unit, start))
+                stale.append((reading.unit, start))
         return tuple(stale)
 
     def _recheck(self, stale_units: tuple[str, ...]) -> TierDecision | None:
         now = self.host.now()
         hold = _clock_hold(self.policy.min_interval_secs, self.host.read_clock(self.policy.clock), now)
-        if hold is not None:
-            return self.decision(
-                StalenessOutcome.RECHECK_HELD,
-                f"the deploy clock was stamped while this pass probed units: "
-                f"{hold.age_secs:.0f}s old, inside the {self.policy.min_interval_secs}s "
-                "min interval",
-                stale_units,
+        if hold is not None and not self._waiver_still_due(now):
+            clock = (
+                f"{hold.age_secs:.0f}s old, inside the {self.policy.min_interval_secs}s min interval"
             )
+            if self.waiver is not None:
+                held = f"the deploy clock is {clock}, and a fresh probe no longer finds the removal due"
+            else:
+                held = f"the deploy clock was stamped while this pass probed units: {clock}"
+            return self.decision(StalenessOutcome.RECHECK_HELD, held, stale_units)
         reading = self._lease()
         if reading is not None and reading.held:
             return self.decision(
@@ -1088,6 +1199,9 @@ class _StalenessCheck:
             )
         return None
 
+    def _waiver_still_due(self, now: float) -> bool:
+        return self.waiver is not None and self._due_removals(self._read_units(), now) is not None
+
     def _delegate(self, stale: tuple[tuple[str, int], ...], commit: int) -> TierDecision:
         redeploy = self.policy.redeploy
         prop = self.policy.start_property.value
@@ -1095,6 +1209,11 @@ class _StalenessCheck:
             f"{unit} {prop} {start} precedes the newest watched commit {commit}"
             for unit, start in stale
         )
+        if self.waiver is not None:
+            evidence += (
+                "; the module-removal waiver crossed the clock gates, removed since the oldest "
+                f"running unit started: {_describe_removed(self.waiver.paths)}"
+            )
         names = tuple(unit for unit, _start in stale)
         outcome = self.host.systemd.register_transient(
             redeploy.transient_unit, redeploy.argv, setenv=redeploy.setenv
@@ -1148,10 +1267,15 @@ def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
     """Redeploy the tier once when an enabled unit started before the newest watched commit.
 
     Gate order: lease overrun page (the pass continues), min interval on the
-    tier clock, head start, held lease, newest commit and its grace, per-unit
-    enabled / startup grace / start property, then a re-check of the min
-    interval and the lease immediately before the one registration. A state
-    read that raises is an error at gate state and acts on nothing.
+    tier clock, head start, the removal waiver (probed only while a clock gate
+    holds; a due removal crosses both clock gates and the commit grace, never
+    the lease), held lease, newest commit and its grace, per-unit enabled /
+    startup grace / start property, then a re-check of the min interval (crossed
+    only while a fresh probe still finds the removal due) and the lease
+    immediately before the one registration. The units
+    are the static ones, or the installed sockets' services that are running;
+    a unit whose reads raise is journaled once and left out. A state read that
+    raises is an error at gate state and acts on nothing.
     """
     policy = spec.staleness
     if policy is None:
@@ -1201,7 +1325,7 @@ def _guarded(host: Host, label: str, read: Callable[[], _T]) -> _T | None:
         return None
 
 
-def _hours(epoch: float | None, now: float) -> str:
+def render_age_hours(epoch: float | None, now: float) -> str:
     return _UNKNOWN if epoch is None else f"{(now - epoch) / 3600:.1f}h"
 
 
@@ -1223,65 +1347,129 @@ def _streak_label(state: TierState | None, unit: str, streak: Streak) -> str:
 def _revive_age(state: TierState | None, unit: str, now: float) -> str:
     if state is None:
         return _UNKNOWN
-    return _hours(state.units.get(unit, UnitState()).last_revive, now)
+    return render_age_hours(state.units.get(unit, UnitState()).last_revive, now)
 
 
-def _raw_staleness(
-    host: Host, unit: str, policy: StalenessPolicy | None, commit: int | None
-) -> str:
-    if policy is None or commit is None:
-        return _UNKNOWN
+class RawStaleness(StrEnum):
+    STALE = "stale"
+    FRESH = "fresh"
+    UNKNOWN = "unknown"
+    NOT_RUNNING = "not-running"
+
+
+@dataclass(frozen=True)
+class UnitStaleness:
+    unit: str
+    start_epoch: int | None
+    verdict: RawStaleness
+    supervised: bool
+
+
+@dataclass(frozen=True)
+class StalenessView:
+    """Each covered unit's start against the newest watched commit, with no gate applied."""
+
+    newest_commit: int | None
+    last_deploy: float | None
+    units: tuple[UnitStaleness, ...]
+
+    @property
+    def any_stale(self) -> bool:
+        return any(row.verdict is RawStaleness.STALE for row in self.units)
+
+
+@dataclass(frozen=True)
+class _ViewRow:
+    """A unit the view lists; a static unit counts as running, as its report always has."""
+
+    unit: str
+    running: bool
+    supervised: bool
+
+
+def staleness_view(spec: TierSpec, host: Host) -> StalenessView | None:
+    """The tier's raw staleness, read-only; a read that raises degrades its own field with one WARNING.
+
+    The rows are the static units, or the running units of the socket glob's
+    services (supervised when a socket is installed) then the installed units
+    that are not running. None when the spec has no staleness policy.
+    """
+    policy = spec.staleness
+    if policy is None:
+        return None
+    last_deploy = _guarded(
+        host, f"the {spec.name} deploy clock", lambda: host.read_clock(policy.clock)
+    )
+    commit = _guarded(
+        host,
+        f"the {spec.name} newest watched commit",
+        lambda: host.newest_commit_epoch(policy.watched_paths),
+    )
+    rows = _guarded(host, f"the {spec.name} units", lambda: _view_rows(spec, host)) or ()
+    return StalenessView(
+        commit, last_deploy, tuple(_unit_staleness(host, policy, row, commit) for row in rows)
+    )
+
+
+def _view_rows(spec: TierSpec, host: Host) -> tuple[_ViewRow, ...]:
+    if isinstance(spec.units, StaticUnits):
+        return tuple(_ViewRow(unit, True, True) for unit in spec.units.units)
+    installed = tuple(target.unit for target in _targets(spec, host))
+    running = host.systemd.running_units(spec.units.service_glob)
+    return (
+        *(_ViewRow(unit, True, unit in installed) for unit in running),
+        *(_ViewRow(unit, False, True) for unit in installed if unit not in running),
+    )
+
+
+def _unit_staleness(
+    host: Host, policy: StalenessPolicy, row: _ViewRow, commit: int | None
+) -> UnitStaleness:
     prop = policy.start_property.value
 
     def start_epoch() -> int | None:
-        show = host.systemd.show(unit, prop)
+        show = host.systemd.show(row.unit, prop)
         return None if show is None else show.epoch(prop)
 
-    start = _guarded(host, f"{unit}'s {prop}", start_epoch)
-    if start is None:
-        return _UNKNOWN
-    return "stale" if start < commit else "fresh"
+    start = _guarded(host, f"{row.unit}'s {prop}", start_epoch)
+    return UnitStaleness(row.unit, start, _raw_verdict(row.running, start, commit), row.supervised)
+
+
+def _raw_verdict(running: bool, start: int | None, commit: int | None) -> RawStaleness:
+    if not running:
+        return RawStaleness.NOT_RUNNING
+    if start is None or commit is None:
+        return RawStaleness.UNKNOWN
+    return RawStaleness.STALE if start < commit else RawStaleness.FRESH
 
 
 def _report_tier(spec: TierSpec, policy: LivenessPolicy, host: Host, out: TextIO) -> bool:
     now = host.now()
-    staleness = spec.staleness
     state = _guarded(host, f"the {spec.name} state", lambda: host.read_state(spec))
-    deploy = commit = None
-    if staleness is not None:
-        deploy = _guarded(
-            host, f"the {spec.name} deploy clock", lambda: host.read_clock(staleness.clock)
-        )
-        commit = _guarded(
-            host,
-            f"the {spec.name} newest watched commit",
-            lambda: host.newest_commit_epoch(staleness.watched_paths),
-        )
-    any_stale = False
+    view = staleness_view(spec, host)
+    verdicts = {} if view is None else {row.unit: row.verdict.value for row in view.units}
+    deploy = None if view is None else view.last_deploy
     for target in _guarded(host, f"the {spec.name} units", lambda: _targets(spec, host)) or ():
         unit = target.unit
         reading = _guarded(
             host, f"{unit}'s probe", partial(read_probe, policy.probe, target, host)
         )
-        raw = _raw_staleness(host, unit, staleness, commit)
-        any_stale = any_stale or raw == "stale"
         print(
             f"{spec.name}: {unit} liveness ({_probe_label(policy.probe, target)}): "
             f"{_UNKNOWN if reading is None else reading.verdict.value} "
             f"| streak: {_streak_label(state, unit, policy.streak)} "
             f"| LIVENESS-RESTART-AGE: {_revive_age(state, unit, now)} "
-            f"| DEPLOY-AGE: {_hours(deploy, now)} | staleness: {raw}",
+            f"| DEPLOY-AGE: {render_age_hours(deploy, now)} | staleness: {verdicts.get(unit, _UNKNOWN)}",
             file=out,
         )
-    return any_stale
+    return view is not None and view.any_stale
 
 
 def report(specs: Sequence[TierSpec], host: Host, out: TextIO) -> int:
     """Print one line per supervised unit; 1 when any unit's raw staleness verdict is stale, else 0.
 
     Read-only: only Host's read methods are called. The staleness verdict is
-    the start property against the newest watched commit, with no gate
-    applied.
+    staleness_view's, with no gate applied.
     """
     stale = [
         _report_tier(spec, spec.liveness, host, out) for spec in specs if spec.liveness is not None

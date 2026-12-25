@@ -21,6 +21,7 @@ from _supervision import (
     LivenessPolicy,
     Page,
     PortAndHttp,
+    RemovalProbe,
     Revive,
     StaticUnits,
     Streak,
@@ -32,6 +33,7 @@ from _systemd import RunResult, Systemd, default_runner
 from _watchdog_crash_loop import UnitRestartHistory
 from _watchdog_host import WatchdogHost
 from _watchdog_state import stamp_clock
+from _watched_module_removals import ModuleRemovals
 from fake_uv import recorded_argvs, write_fake_uv
 from shared.fleet_coordination import FM_DEPLOY_CLOCK, SUPERVISION_STATE, LeaseState, Tier
 from shared.testing_fleet_lease import hold_sweep_lock
@@ -131,7 +133,7 @@ class TestHttpStatus:
         assert len(lines) == 1 and url in lines[0]
 
 
-def ss_runner(result: RunResult, calls: list[Sequence[str]]):
+def answering_runner(result: RunResult, calls: list[Sequence[str]]):
     def run(argv: Sequence[str], timeout: float, *, stdin: str | None = None) -> RunResult:
         calls.append(list(argv))
         return result
@@ -160,7 +162,7 @@ class TestPortListening:
         calls: list[Sequence[str]] = []
         result = RunResult(rc=0, stdout=stdout, stderr="", failure=None)
 
-        assert host_for(lines, run=ss_runner(result, calls)).port_listening(8002) is listening
+        assert host_for(lines, run=answering_runner(result, calls)).port_listening(8002) is listening
         assert calls == [["ss", "-ltn", "sport = :8002"]]
         assert lines == []
 
@@ -175,7 +177,7 @@ class TestPortListening:
     def test_a_probe_that_cannot_run_is_unknown_with_one_line(self, result: RunResult) -> None:
         lines: list[str] = []
 
-        assert host_for(lines, run=ss_runner(result, [])).port_listening(8002) is None
+        assert host_for(lines, run=answering_runner(result, [])).port_listening(8002) is None
         (line,) = lines
         assert line.startswith("WARNING:") and "8002" in line
 
@@ -407,11 +409,94 @@ class TestNewestCommitEpoch:
         assert host.newest_commit_epoch(("watched/", "other/")) == 1_700_000_500
         assert host.newest_commit_epoch(("absent/",)) is None
 
+    @pytest.mark.parametrize(
+        ("result", "warnings"),
+        [
+            (RunResult(rc=128, stdout="", stderr="fatal: not a git repository", failure=None), 1),
+            (RunResult(rc=0, stdout="", stderr="", failure=None), 0),
+            (RunResult(rc=0, stdout="not-an-epoch\n", stderr="", failure=None), 0),
+            (RunResult(rc=None, stdout="", stderr="", failure="not-found"), 1),
+            (RunResult(rc=None, stdout="", stderr="", failure="timeout"), 1),
+        ],
+        ids=["git-error", "no-commit", "unparseable", "git-missing", "git-timeout"],
+    )
+    def test_a_git_log_that_gives_no_epoch_is_none(self, result: RunResult, warnings: int) -> None:
+        lines: list[str] = []
+        host = host_for(lines, run=answering_runner(result, []))
+
+        assert host.newest_commit_epoch(("watched/",)) is None
+        assert len(lines) == warnings
+        assert all(line.startswith("WARNING:") for line in lines)
+
+
+REMOVED_AT = 1_700_001_000
+
+
+def repo_changing(tmp_path: Path, *, remove: bool) -> Path:
+    """A repo whose second commit, at REMOVED_AT, removes pkg/gone.py or only edits pkg/kept.py."""
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    git(repo, "init", "-q", when=0)
+    for name in ("gone.py", "kept.py"):
+        (repo / "pkg" / name).write_text(name)
+    git(repo, "add", "pkg", when=REMOVED_AT - 1000)
+    git(repo, "commit", "-q", "-m", "initial", when=REMOVED_AT - 1000)
+    if remove:
+        git(repo, "rm", "-q", "pkg/gone.py", when=REMOVED_AT)
+    else:
+        (repo / "pkg" / "kept.py").write_text("edited")
+        git(repo, "add", "pkg", when=REMOVED_AT)
+    git(repo, "commit", "-q", "-m", "change", when=REMOVED_AT)
+    return repo
+
+
+@pytest.mark.medium
+class TestRemovedModulesSince:
+    def test_a_removed_watched_module_is_found_with_its_landing_time(
+        self, tmp_path: Path
+    ) -> None:
+        lines: list[str] = []
+        host = host_for(lines, repo_dir=repo_changing(tmp_path, remove=True))
+
+        assert host.removed_modules_since(REMOVED_AT - 100, ("pkg/",)) == RemovalProbe(
+            ModuleRemovals(("pkg/gone.py",), REMOVED_AT), ()
+        )
+        assert lines == []
+
+    def test_nothing_removed_is_no_removals(self, tmp_path: Path) -> None:
+        host = host_for([], repo_dir=repo_changing(tmp_path, remove=False))
+
+        assert host.removed_modules_since(REMOVED_AT - 100, ("pkg/",)) == RemovalProbe(None, ())
+
+    def test_a_failed_probe_returns_its_warnings_without_journaling_them(
+        self, tmp_path: Path
+    ) -> None:
+        not_a_repo = tmp_path / "not-a-repo"
+        not_a_repo.mkdir()
+        lines: list[str] = []
+
+        probe = host_for(lines, repo_dir=not_a_repo).removed_modules_since(REMOVED_AT, ("pkg/",))
+
+        assert probe.removals is None and probe.warnings
+        assert lines == []
+
+    def test_the_probe_runs_git_through_the_injected_runner(self) -> None:
+        calls: list[Sequence[str]] = []
+        timed_out = RunResult(rc=None, stdout="", stderr="", failure="timeout")
+        lines: list[str] = []
+        host = host_for(lines, run=answering_runner(timed_out, calls))
+
+        probe = host.removed_modules_since(REMOVED_AT, ("pkg/",))
+
+        assert probe.removals is None and probe.warnings
+        assert calls and all(list(argv[:3]) == ["git", "-C", str(REPO_ROOT)] for argv in calls)
+        assert lines == []
+
 
 def test_systemd_is_driven_by_the_injected_runner() -> None:
     calls: list[Sequence[str]] = []
     result = RunResult(rc=0, stdout="", stderr="", failure=None)
-    host = host_for([], run=ss_runner(result, calls))
+    host = host_for([], run=answering_runner(result, calls))
 
     assert isinstance(host.systemd, Systemd)
     assert host.systemd.is_enabled("fused-memory.service") is True

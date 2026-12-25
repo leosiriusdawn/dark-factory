@@ -30,8 +30,10 @@ import _watchdog_crash_loop as crash_loop
 import pytest
 import shared.fleet_coordination as fleet_coordination
 from _systemd import Phase, ReviveOutcome, RunResult, Systemd
+from _watchdog_host import WatchdogHost
 from _watchdog_state import read_clock_epoch
-from fake_watchdog_host import FakeHost, held_lease, offline_urlopen
+from _watched_module_removals import ModuleRemovals
+from fake_watchdog_host import NO_LEASE, Answers, FakeHost, held_lease, offline_urlopen
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
@@ -39,7 +41,8 @@ from shared.fleet_coordination import (
     REDEPLOY_LEASE,
     SUPERVISION_STATE,
     WATCH_CLOSURE,
-    FleetFile,
+    Lease,
+    LeaseReading,
     LeaseState,
     Tier,
     resolve,
@@ -111,53 +114,6 @@ def _stale_fm_host(now: float = 2_000_000_000.0) -> FakeHost:
     return host
 
 
-def _neutralize_fleet_clock_gates(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Stub staleness_pass's fleet clock gates and module-removal waiver to "not blocking".
-
-    For the many staleness_pass tests that are about something else entirely
-    (enumeration, per-unit probes, delegation, exception isolation) and just
-    need the clock gates out of the way.
-
-    WHY A HELPER RATHER THAN TWO setattr LINES PER TEST: this is the read-side
-    isolation boundary, and it is easy to under-apply. REPO_DIR is a hardcoded
-    "/home/leo/src/dark-factory" literal in the watchdog, NOT derived from
-    __file__, so FLEET_DEPLOY_CLOCK_PATH resolves to the LIVE deploy clock even
-    when the suite runs from a worktree — a test that forgets one of these
-    stubs silently reads real machine state, and (because the resulting failure
-    is a hollow pass or a machine-state-dependent flake rather than a hard
-    error) nothing flags it. Each gate added to the pass has so far meant
-    another sweep across every such test — task 2396 added the min-interval
-    stub, task 4754 the head-start stub, task 7198 the module-removal waiver
-    stub — so the list lives in ONE place and the next gate is a one-line edit
-    here. The in-flight lease gate is not stubbed: it reads
-    shared.fleet_coordination at call time through ORCH_FLEET_LEASE, which the
-    session points at a tmp file that no test locks, and the lease tests point
-    it at their own.
-
-    Scoped to staleness_pass's OWN gate prefix: _count_head_start_skip_lines and _head_start_skip_line_emitted_at
-    hold the head-start gate OPEN, so the pass returns before ever reaching the
-    lease read and neither needs this helper's third line (they stub the
-    waiver themselves, since a held gate is exactly when it is probed).
-
-    Deliberately NOT used by the acceptance tests that must exercise the real
-    file reads — test_staleness_head_start_anchored_on_fleet_min_interval_
-    expiry_real_clock_file, test_staleness_pass_head_start_fails_open_on_
-    unreadable_fleet_clock, test_staleness_head_start_gates_read_separate_
-    clocks, and the boundary-scenario clock-file tests — which point
-    FLEET_DEPLOY_CLOCK_PATH at a tmp file instead and monkeypatch neither
-    gate. Nor by tests that hold a gate OPEN (lambda: True) on purpose.
-
-    """
-    monkeypatch.setattr(wdog, "_within_fleet_deploy_min_interval", lambda: False)
-    monkeypatch.setattr(wdog, "_within_fleet_staleness_head_start", lambda: False)
-    # task 7198: the module-removal waiver probes live systemd unit start times
-    # and runs git against the hardcoded REPO_DIR, on any tick where a clock
-    # gate holds.
-    monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-
-
 # Verbatim `ss -ltn "sport = :<port>"` output from systemd 255 / iproute2-6.1.0.
 # Note: NO leading Netid column in this version — fields are:
 #   State  Recv-Q  Send-Q  Local Address:Port  Peer Address:Port
@@ -170,52 +126,6 @@ _SS_HEADER = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port\n"
 
 def _both_phases_timed_out(unit: str) -> ReviveOutcome:
     return revive_outcome(unit, timed_out=(Phase.RESET_FAILED, Phase.RESTART))
-
-
-# ---------------------------------------------------------------------------
-# Host-reader wiring (S24 β): the helpers read systemd through
-# scripts/_systemd.py::Systemd, whose parsing and failure rules are pinned in
-# tests/scripts/test_systemd_host.py. These drive the watchdog's real code path
-# through a patched subprocess.run.
-# ---------------------------------------------------------------------------
-
-
-def test_a_timed_out_start_probe_is_journalled_not_swallowed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """INV-11: the probe's None is no longer silent (its allowlist entry is retired)."""
-    wdog = _load_watchdog()
-    lines: list[str] = []
-    unit = "orchestrator-dark-factory.service"
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", recording_journal(lines))
-
-    assert wdog._unit_start_elapsed_secs(unit) is None
-    assert len(lines) == 1, lines
-    assert lines[0].startswith("WARNING: ")
-    assert f"systemctl --user show {unit}" in lines[0]
-    assert "ExecMainStartTimestampMonotonic" in lines[0]
-    assert "timeout" in lines[0]
-
-
-def _registered_argv(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, delegate: str
-) -> list[str]:
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    getattr(wdog, delegate)()
-    assert len(calls) == 1, calls
-    return calls[0]
 
 
 def _expected_fm_redeploy_argv() -> tuple[str, ...]:
@@ -347,73 +257,6 @@ def test_the_fm_deploy_clock_override_reaches_the_clock_and_the_redeploy(
     assert staleness.redeploy.setenv == {"FM_DEPLOY_CLOCK": str(clock)}
 
 
-def test_the_fleet_delegate_registers_a_byte_identical_systemd_run_argv(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    wdog = _load_watchdog()
-    assert _registered_argv(wdog, monkeypatch, "_delegate_fleet_restart") == [
-        "systemd-run",
-        "--user",
-        "--collect",
-        "--no-block",
-        "--unit=orch-fleet-staleness-redeploy.service",
-        os.path.join(wdog.REPO_DIR, "scripts", "restart-all-orchestrators.sh"),
-        "--drain",
-    ]
-
-
-# ---------------------------------------------------------------------------
-# _unit_start_elapsed_secs direct tests
-# ---------------------------------------------------------------------------
-
-
-def _make_systemctl_show_result(value: str, rc: int = 0) -> subprocess.CompletedProcess:
-    """Build a fake systemctl show CompletedProcess with the given property value."""
-    stdout = f"ExecMainStartTimestampMonotonic={value}\n"
-    return subprocess.CompletedProcess(["systemctl"], rc, stdout=stdout, stderr="")
-
-
-def test_elapsed_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs returns correct elapsed seconds on the happy path.
-
-    start=5_000_000 us (= 5.0 s), clock_gettime→305.0 s → elapsed = 300.0 s.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_systemctl_show_result("5000000", rc=0)
-
-    def fake_clock_gettime(clk_id):
-        assert clk_id == wdog.time.CLOCK_MONOTONIC
-        return 305.0
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "clock_gettime", fake_clock_gettime)
-
-    result = wdog._unit_start_elapsed_secs("some.service")
-    assert result == pytest.approx(300.0)
-
-
-def test_elapsed_clamp_future_start_returns_zero(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs clamps to 0.0 when start_us/1e6 > now (max(0,…))."""
-    wdog = _load_watchdog()
-
-    # start is in the future relative to now (clock drift or negative elapsed)
-    start_us = int(310.0 * 1_000_000)  # 310 s
-
-    def fake_run(cmd, **kwargs):
-        return _make_systemctl_show_result(str(start_us), rc=0)
-
-    def fake_clock_gettime(clk_id):
-        return 305.0  # now is BEFORE start → elapsed would be negative
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "clock_gettime", fake_clock_gettime)
-
-    result = wdog._unit_start_elapsed_secs("some.service")
-    assert result == pytest.approx(0.0)
-
-
 # ---------------------------------------------------------------------------
 # The orchestrator fleet's liveness row: FLEET_TIER, run by
 # scripts/_supervision.py over every installed orchestrator-*.socket unit.
@@ -471,8 +314,87 @@ def test_the_fleet_tier_is_one_supervision_row() -> None:
                 category=crash_loop.CRASH_LOOP_CATEGORY,
             ),
         ),
-        staleness=None,
+        staleness=supervision.StalenessPolicy(
+            start_property=supervision.StartProperty.EXEC_MAIN_START,
+            watched_paths=WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
+            clock=FLEET_DEPLOY_CLOCK,
+            min_interval_secs=wdog.ORCH_RESTART_MIN_INTERVAL_SECS,
+            head_start_secs=wdog.STALENESS_GRACE_SECS,
+            redeploy=supervision.Redeploy(
+                "orch-fleet-staleness-redeploy.service",
+                (os.path.join(wdog.REPO_DIR, "scripts", "restart-all-orchestrators.sh"), "--drain"),
+            ),
+            removal_waiver=supervision.RemovalWaiver(
+                WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], wdog.MODULE_REMOVAL_GRACE_SECS
+            ),
+        ),
     ) == wdog.FLEET_TIER
+
+
+FLEET_STALENESS_KNOBS = {
+    "ORCH_RESTART_MIN_INTERVAL_SECS": 259200,
+    "STALENESS_GRACE_SECS": 1800,
+    "ORCH_MODULE_REMOVAL_GRACE_SECS": 600,
+}
+
+
+def _fleet_staleness_knobs(tier: supervision.TierSpec) -> dict[str, int]:
+    staleness = tier.staleness
+    assert staleness is not None and staleness.removal_waiver is not None
+    return {
+        "ORCH_RESTART_MIN_INTERVAL_SECS": staleness.min_interval_secs,
+        "STALENESS_GRACE_SECS": staleness.head_start_secs,
+        "ORCH_MODULE_REMOVAL_GRACE_SECS": staleness.removal_waiver.grace_secs,
+    }
+
+
+@pytest.mark.parametrize(
+    ("knob", "raw", "value"),
+    [
+        ("ORCH_RESTART_MIN_INTERVAL_SECS", "60", 60),
+        ("ORCH_RESTART_MIN_INTERVAL_SECS", "72h", 259200),
+        ("STALENESS_GRACE_SECS", "900", 900),
+        ("STALENESS_GRACE_SECS", "half-an-hour", 1800),
+        ("ORCH_MODULE_REMOVAL_GRACE_SECS", "42", 42),
+        ("ORCH_MODULE_REMOVAL_GRACE_SECS", "ten-minutes", 600),
+    ],
+)
+def test_the_env_knobs_feed_the_fleet_staleness_row(
+    monkeypatch: pytest.MonkeyPatch, knob: str, raw: str, value: int
+) -> None:
+    for name in FLEET_STALENESS_KNOBS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(knob, raw)
+
+    assert _fleet_staleness_knobs(_load_watchdog().FLEET_TIER) == {
+        **FLEET_STALENESS_KNOBS, knob: value
+    }
+
+
+def test_the_fleet_delegate_registers_a_byte_identical_systemd_run_argv() -> None:
+    wdog = _load_watchdog()
+    redeploy = wdog.FLEET_TIER.staleness.redeploy
+    recorded: list[list[str]] = []
+
+    def run(argv: Sequence[str], timeout: float, *, stdin: str | None = None) -> RunResult:
+        recorded.append(list(argv))
+        return RunResult(rc=0, stdout="", stderr="", failure=None)
+
+    Systemd(run=run, warn=print).register_transient(
+        redeploy.transient_unit, redeploy.argv, setenv=redeploy.setenv
+    )
+
+    assert recorded == [
+        [
+            "systemd-run",
+            "--user",
+            "--collect",
+            "--no-block",
+            "--unit=orch-fleet-staleness-redeploy.service",
+            os.path.join(wdog.REPO_DIR, "scripts", "restart-all-orchestrators.sh"),
+            "--drain",
+        ]
+    ]
 
 
 @pytest.mark.parametrize(
@@ -760,207 +682,571 @@ def test_a_socket_no_hand_kept_list_ever_named_is_probed_and_revived() -> None:
 
 
 # ---------------------------------------------------------------------------
-# _unit_restart_status: the --report RESTARTS column's NRestarts/Result read
+# The orchestrator fleet's staleness row: FLEET_TIER's staleness policy, run by
+# scripts/_supervision.py::staleness_pass over the installed sockets' running
+# services. Driven on FakeHost; the WatchdogHost scenes further down run the
+# same pass through a fake Runner with every file it touches under tmp_path.
 # ---------------------------------------------------------------------------
 
-# The property a restart-status show requests; fakes dispatch on it.
-_RESTARTS_PROP = "NRestarts"
+_Outcome = supervision.StalenessOutcome
+_GONE = "orchestrator/src/orchestrator/gone.py"
+START_MONOTONIC = "ExecMainStartTimestampMonotonic"
+_FLEET_UNITS = tuple(unit for unit, _port in _FLEET_PAIRS)
 
 
-def _fake_show(stdout: str = "", returncode: int = 0, raises: BaseException | None = None):
-    calls: list[list[str]] = []
+def _fleet_stale_host(
+    wdog: types.ModuleType, *pairs: tuple[str, int], now: float = 2_000_000_000.0
+) -> FakeHost:
+    """Each (unit, port) installed and running, started before a watched commit that is past its grace."""
+    host = FakeHost(now=now)
+    for unit, port in pairs or _FLEET_PAIRS:
+        host.install_socket(unit, port, ago_secs=wdog.STALENESS_GRACE_SECS + 3600)
+    host.commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
+    return host
 
-    def fake_run(argv, **_kwargs):
-        calls.append(list(argv))
-        if raises is not None:
-            raise raises
-        return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr="")
 
-    return fake_run, calls
+def _stale_tick(
+    wdog: types.ModuleType, host: FakeHost, *, advance: float = 60
+) -> supervision.TierDecision:
+    decision = supervision.staleness_pass(wdog.FLEET_TIER, host)
+    host.advance(advance)
+    return decision
+
+
+def _fleet_lines(host: FakeHost, kind: _Outcome) -> list[str]:
+    return [line for line in host.lines if line.startswith(f"{_FLEET}: staleness {kind}:")]
+
+
+def _freshen(host: FakeHost, *units: str) -> None:
+    """Restart *units* 600s ago: after the watched commit, past their startup grace."""
+    for unit in units:
+        host.start_unit(unit, ago_secs=600)
+
+
+def _restart_on_the_monotonic_clock(host: FakeHost, unit: str, *, ago_secs: float) -> None:
+    """Move *unit*'s instance start alone, as a realtime clock step leaves its two start stamps disagreeing."""
+    host.systemd.props[unit][START_MONOTONIC] = str(int((host.mono - ago_secs) * 1_000_000))
+
+
+def _due_removal(wdog: types.ModuleType, host: FakeHost) -> supervision.RemovalProbe:
+    landed = int(host.now()) - wdog.MODULE_REMOVAL_GRACE_SECS
+    return supervision.RemovalProbe(ModuleRemovals((_GONE,), landed))
+
+
+def _scene_one_stale(host: FakeHost) -> None:
+    _freshen(host, _REIFY_UNIT, _KNOW_LIVE_UNIT)
+
+
+def _scene_disabled(host: FakeHost) -> None:
+    _scene_one_stale(host)
+    host.systemd.enabled.discard(_DF_UNIT)
+
+
+def _scene_in_startup_grace(host: FakeHost) -> None:
+    _scene_one_stale(host)
+    _restart_on_the_monotonic_clock(host, _DF_UNIT, ago_secs=60)
+
+
+def _scene_future_dated_start(host: FakeHost) -> None:
+    _scene_one_stale(host)
+    _restart_on_the_monotonic_clock(host, _DF_UNIT, ago_secs=-300)
+
+
+def _scene_no_monotonic_start(host: FakeHost) -> None:
+    _scene_one_stale(host)
+    del host.systemd.props[_DF_UNIT][START_MONOTONIC]
+
+
+def _scene_commit_inside_grace(host: FakeHost) -> None:
+    host.commit_epoch = int(host.now()) - 60
+
+
+def _scene_no_commit(host: FakeHost) -> None:
+    host.commit_epoch = None
 
 
 @pytest.mark.parametrize(
-    "stdout",
-    ["Result=start-limit-hit\nNRestarts=7\n", "NRestarts=7\nResult=start-limit-hit\n"],
+    ("scene", "kind", "stale_units"),
+    [
+        (lambda host: None, _Outcome.DELEGATED, _FLEET_UNITS),
+        (_scene_one_stale, _Outcome.DELEGATED, (_DF_UNIT,)),
+        (lambda host: _freshen(host, *_FLEET_UNITS), _Outcome.FRESH, ()),
+        (_scene_disabled, _Outcome.FRESH, ()),
+        (_scene_in_startup_grace, _Outcome.FRESH, ()),
+        (_scene_future_dated_start, _Outcome.FRESH, ()),
+        (_scene_no_monotonic_start, _Outcome.DELEGATED, (_DF_UNIT,)),
+        (_scene_commit_inside_grace, _Outcome.HEAD_START, ()),
+        (_scene_no_commit, _Outcome.NO_COMMIT, ()),
+    ],
+    ids=[
+        "all-stale", "one-stale", "all-fresh", "disabled", "in-startup-grace",
+        "future-dated-start", "no-monotonic-start", "commit-inside-grace", "no-commit",
+    ],
 )
-def test_unit_restart_status_parses_by_key_in_either_order(
-    monkeypatch: pytest.MonkeyPatch, stdout: str
+def test_the_fleet_staleness_row_redeploys_once_for_its_stale_enabled_units(
+    scene: Callable[[FakeHost], None], kind: _Outcome, stale_units: tuple[str, ...]
 ) -> None:
-    """systemd prints Result before NRestarts whatever the --property order."""
     wdog = _load_watchdog()
-    fake_run, calls = _fake_show(stdout)
-    monkeypatch.setattr(wdog.subprocess, "run", fake_run)
+    host = _fleet_stale_host(wdog)
+    scene(host)
 
-    status = wdog._unit_restart_status(_DF_UNIT)
+    decision = _stale_tick(wdog, host)
 
-    assert status == wdog.UnitRestartStatus(n_restarts=7, result="start-limit-hit")
-    assert calls == [
-        [
-            "systemctl", "--user", "show", _DF_UNIT, "--timestamp=unix",
-            "-p", "NRestarts", "-p", "Result",
-        ]
-    ]
+    assert (decision.kind, decision.stale_units) == (kind, stale_units)
+    expected = 1 if kind is _Outcome.DELEGATED else 0
+    assert [unit for unit, _argv, _env in host.systemd.registrations] == [
+        wdog.FLEET_STALENESS_REDEPLOY_UNIT
+    ] * expected
 
 
-# ---------------------------------------------------------------------------
-# _enumerate_running_units tests
-# ---------------------------------------------------------------------------
+def test_a_unit_whose_reads_raise_is_left_out_and_the_rest_still_redeploy() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    host.systemd.failing_units[_DF_UNIT] = RuntimeError("systemctl exploded")
 
-_LIST_UNITS_SIX = (
-    "orchestrator-dark-factory.service             loaded active running Dark Factory Orchestrator\n"
-    "orchestrator-reify.service                    loaded active running Reify Orchestrator\n"
-    "orchestrator-my-solar-challenge.service        loaded active running My Solar Challenge Orchestrator\n"
-    "orchestrator-know-live.service                 loaded active running Know Live Orchestrator\n"
-    "orchestrator-autopilot-video.service           loaded active running Autopilot Video Orchestrator\n"
-    "orchestrator-solar-challenge-platform.service  loaded active running Solar Challenge Platform Orchestrator\n"
+    decision = _stale_tick(wdog, host)
+
+    assert decision.kind is _Outcome.DELEGATED
+    assert decision.stale_units == (_REIFY_UNIT, _KNOW_LIVE_UNIT)
+    (error,) = [line for line in host.lines if "systemctl exploded" in line]
+    assert error.startswith(f"WARNING: {_FLEET}: {_DF_UNIT} error at gate enabled: "), error
+
+
+def test_the_watchdogs_own_unit_is_never_a_fleet_member_to_redeploy() -> None:
+    """It matches orchestrator-*.service, but no socket is installed for it."""
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    _freshen(host, *_FLEET_UNITS)
+    host.start_unit("orchestrator-watchdog.service", ago_secs=wdog.STALENESS_GRACE_SECS + 3600)
+
+    decision = _stale_tick(wdog, host)
+
+    assert decision.kind is _Outcome.FRESH
+    assert host.systemd.registrations == []
+    assert ("orchestrator-watchdog.service",) not in host.called("is_enabled")
+    assert host.called("running_units") == [("orchestrator-*.service",)]
+
+
+@pytest.mark.parametrize(
+    ("env", "clock_age", "kind"),
+    [
+        ({}, lambda min_interval, head_start: 100, _Outcome.MIN_INTERVAL),
+        ({}, lambda min_interval, head_start: min_interval + 300, _Outcome.HEAD_START),
+        ({}, lambda min_interval, head_start: min_interval + head_start + 60, _Outcome.DELEGATED),
+        ({}, None, _Outcome.DELEGATED),
+        ({"ORCH_RESTART_MIN_INTERVAL_SECS": "0"}, lambda m, h: 300, _Outcome.HEAD_START),
+        ({"ORCH_RESTART_MIN_INTERVAL_SECS": "0"}, lambda m, h: h + 60, _Outcome.DELEGATED),
+        (
+            {"ORCH_RESTART_MIN_INTERVAL_SECS": "0", "STALENESS_GRACE_SECS": "0"},
+            lambda m, h: 1,
+            _Outcome.DELEGATED,
+        ),
+    ],
+    ids=[
+        "inside-min-interval", "head-start-after-window-opens", "head-start-elapsed",
+        "clock-absent", "only-cap-disabled-holds-grace", "only-cap-disabled-elapsed",
+        "both-disabled",
+    ],
 )
-
-
-def test_enumerate_running_units_excludes_self(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_enumerate_running_units must never return the watchdog's own unit.
-
-    orchestrator-watchdog.service matches the `orchestrator-*.service` glob
-    just like every other unit. Today it happens to be absent from
-    --state=running output because it is a Type=oneshot unit whose SUB state
-    while executing is 'start', not 'running' — a fragile invariant this
-    test does not rely on: it injects a `list-units` line for the watchdog's
-    own unit directly (as if that invariant no longer held, e.g. after a
-    Type or RemainAfterExit change) and asserts the explicit exclusion still
-    filters it out.
-    """
-    wdog = _load_watchdog()
-    stdout = (
-        _LIST_UNITS_SIX
-        + "orchestrator-watchdog.service                  loaded active running Watchdog\n"
-    )
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog._enumerate_running_units()
-
-    assert wdog.WATCHDOG_UNIT_NAME not in result, (
-        f"_enumerate_running_units must exclude its own unit even if enumerated; got {result}"
-    )
-    assert result == [
-        "orchestrator-dark-factory.service",
-        "orchestrator-reify.service",
-        "orchestrator-my-solar-challenge.service",
-        "orchestrator-know-live.service",
-        "orchestrator-autopilot-video.service",
-        "orchestrator-solar-challenge-platform.service",
-    ], f"Non-self units must be preserved in order; got {result}"
-
-
-# ---------------------------------------------------------------------------
-# _newest_watched_commit_epoch tests
-# ---------------------------------------------------------------------------
-
-_EXPECTED_REPO_DIR = "/home/leo/src/dark-factory"
-
-
-def test_newest_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_newest_watched_commit_epoch parses git's %ct output to an int.
-
-    Also pins that the pathspec is exactly the orchestrator tier's
-    WATCH_CLOSURE row, which carries shared/src/ and the root uv.lock, so
-    --report's newest-watched-commit column moves on a shared/src/-only commit.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="1783013906\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog._newest_watched_commit_epoch()
-
-    assert result == 1783013906
-    assert isinstance(result, int)
-    assert len(calls) == 1, f"Expected exactly one git call, got {calls}"
-    argv = calls[0]
-    assert argv[0] == "git"
-    assert argv[1] == "-C"
-    assert argv[2] == _EXPECTED_REPO_DIR
-    assert argv[3:7] == ["log", "-1", "--format=%ct", "HEAD"]
-    assert "--" in argv, f"argv must separate revision from pathspec with '--': {argv}"
-    watched_args = argv[argv.index("--") + 1 :]
-    assert watched_args == list(WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET]), argv
-
-
-def test_newest_watched_commit_epoch_empty_stdout_returns_none(
+def test_the_fleet_clock_gates_hold_a_stale_fleet(
     monkeypatch: pytest.MonkeyPatch,
+    env: dict[str, str],
+    clock_age: Callable[[int, int], float] | None,
+    kind: _Outcome,
 ) -> None:
-    """_newest_watched_commit_epoch returns None on empty stdout (rc 0).
-
-    Confirmed real behavior: `git log -1 --format=%ct HEAD -- <paths>` exits 0
-    with empty stdout when no commit touches the given paths. This must be
-    treated as undeterminable, not epoch 0 (which would make everything look
-    infinitely stale).
-    """
+    """The head start runs STALENESS_GRACE_SECS past the min interval's expiry (task 4754); a missing clock holds nothing."""
+    for name in ("ORCH_RESTART_MIN_INTERVAL_SECS", "STALENESS_GRACE_SECS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, raw in env.items():
+        monkeypatch.setenv(name, raw)
     wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    if clock_age is not None:
+        age = clock_age(wdog.ORCH_RESTART_MIN_INTERVAL_SECS, wdog.STALENESS_GRACE_SECS)
+        host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - age
 
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._newest_watched_commit_epoch() is None
+    assert _stale_tick(wdog, host).kind is kind
+    assert len(host.systemd.registrations) == (1 if kind is _Outcome.DELEGATED else 0)
 
 
-def test_newest_watched_commit_epoch_nonzero_rc_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
+def test_the_fleet_and_fm_staleness_passes_read_separate_clocks() -> None:
+    """A fresh redeploy of one tier opens neither gate of the other (task 4754)."""
+    wdog = _load_watchdog()
+    now = 2_000_000_000.0
+    fleet = _fleet_stale_host(wdog, now=now)
+    fleet.clocks[FM_DEPLOY_CLOCK] = now - 60
+
+    assert _stale_tick(wdog, fleet).kind is _Outcome.DELEGATED
+    assert {args for args in fleet.called("read_clock")} == {(FLEET_DEPLOY_CLOCK,)}
+
+    fm = _stale_fm_host(now)
+    fm.clocks[FLEET_DEPLOY_CLOCK] = now - 60
+
+    assert supervision.staleness_pass(wdog.FM_TIER, fm).kind is _Outcome.DELEGATED
+    assert {args for args in fm.called("read_clock")} == {(FM_DEPLOY_CLOCK,)}
+
+
+def test_a_min_interval_hold_journals_once_per_skip_log_interval_row_15b() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - 100
+
+    kinds = {
+        _stale_tick(wdog, host).kind for _ in range(2 * supervision.SKIP_LOG_INTERVAL_SECS // 60)
+    }
+
+    assert kinds == {_Outcome.MIN_INTERVAL}
+    assert len(_fleet_lines(host, _Outcome.MIN_INTERVAL)) == 2, host.lines
+    assert host.systemd.registrations == []
+
+
+def test_a_head_start_journals_a_line_however_long_the_min_interval_held_first() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - wdog.ORCH_RESTART_MIN_INTERVAL_SECS + 600
+
+    kinds: list[_Outcome] = []
+    for _ in range((600 + wdog.STALENESS_GRACE_SECS) // 60 + 2):
+        kinds.append(_stale_tick(wdog, host).kind)
+        if kinds[-1] is _Outcome.DELEGATED:
+            break
+
+    assert kinds[0] is _Outcome.MIN_INTERVAL and kinds[-1] is _Outcome.DELEGATED, kinds
+    assert _Outcome.HEAD_START in kinds
+    assert len(_fleet_lines(host, _Outcome.HEAD_START)) >= 1, host.lines
+
+
+def test_a_fresh_fleet_journals_nothing() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    _freshen(host, *_FLEET_UNITS)
+
+    for _ in range(5):
+        assert _stale_tick(wdog, host).kind is _Outcome.FRESH
+
+    assert host.lines == []
+
+
+def test_a_delegation_journals_one_line_naming_every_stale_unit_and_the_commit() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+
+    _stale_tick(wdog, host)
+
+    (line,) = _fleet_lines(host, _Outcome.DELEGATED)
+    for unit in _FLEET_UNITS:
+        start = host.systemd.props[unit]["ExecMainStartTimestamp"].removeprefix("@")
+        assert (
+            f"{unit} ExecMainStartTimestamp {start} precedes the newest watched commit "
+            f"{host.commit_epoch}"
+        ) in line, line
+    assert f"registered {wdog.FLEET_STALENESS_REDEPLOY_UNIT}" in line
+
+
+@pytest.mark.parametrize(
+    ("reading", "registrations"),
+    [
+        (held_lease(_DF_UNIT, tier=Tier.ORCHESTRATOR_FLEET), 0),
+        (held_lease(tier=Tier.ORCHESTRATOR_FLEET, state=LeaseState.OVERRUN), 0),
+        (NO_LEASE, 1),
+        (
+            LeaseReading(
+                LeaseState.HOLDER_GONE, Lease(Tier.ORCHESTRATOR_FLEET, 4242, 0.0, ()), False
+            ),
+            1,
+        ),
+        (LeaseReading(LeaseState.EXPIRED, None, False), 1),
+    ],
+    ids=["live", "overrun", "none", "holder-gone", "expired"],
+)
+def test_only_a_held_fleet_lease_defers_the_redeploy(
+    reading: LeaseReading, registrations: int
 ) -> None:
-    """_newest_watched_commit_epoch returns None when git exits non-zero."""
+    """Held means the sweep lock is held (C2 L2); its classification is shared/tests/test_fleet_coordination.py's."""
     wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    host.leases[Tier.ORCHESTRATOR_FLEET] = reading
 
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(
-            cmd, 128, stdout="", stderr="fatal: not a git repository"
+    _stale_tick(wdog, host)
+
+    assert len(host.systemd.registrations) == registrations
+
+
+def test_a_held_lease_is_read_and_journaled_on_every_tick() -> None:
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(_DF_UNIT, tier=Tier.ORCHESTRATOR_FLEET)
+
+    kinds = [_stale_tick(wdog, host).kind for _ in range(3)]
+
+    assert kinds == [_Outcome.LEASED] * 3
+    assert host.systemd.registrations == []
+    assert len(host.called("lease_reading")) == 3
+    assert len(_fleet_lines(host, _Outcome.LEASED)) == 3
+
+
+@pytest.mark.parametrize("landed", ["clock", "lease"])
+def test_a_deploy_or_sweep_that_lands_mid_pass_cancels_the_delegation(landed: str) -> None:
+    """Both are re-read immediately before the registration (task 4755)."""
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    if landed == "clock":
+        host.clocks[FLEET_DEPLOY_CLOCK] = Answers(None, host.now())
+    else:
+        host.leases[Tier.ORCHESTRATOR_FLEET] = Answers(
+            NO_LEASE, held_lease(_DF_UNIT, tier=Tier.ORCHESTRATOR_FLEET)
         )
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._newest_watched_commit_epoch() is None
+    decision = _stale_tick(wdog, host)
+
+    assert (decision.kind, decision.stale_units) == (_Outcome.RECHECK_HELD, _FLEET_UNITS)
+    assert host.systemd.registrations == []
 
 
-def test_newest_watched_commit_epoch_unparseable_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("min_interval_holds", [False, True], ids=["clock-open", "clock-held"])
+def test_an_overrun_fleet_lease_pages_hourly_and_never_redeploys_row_19b(
+    min_interval_holds: bool,
 ) -> None:
-    """_newest_watched_commit_epoch returns None when stdout is not an int."""
     wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    first_tick = host.now()
+    reading = held_lease(
+        _DF_UNIT,
+        tier=Tier.ORCHESTRATOR_FLEET,
+        state=LeaseState.OVERRUN,
+        started_ts=first_tick - 10 * 3600,
+    )
+    host.leases[Tier.ORCHESTRATOR_FLEET] = reading
+    if min_interval_holds:
+        host.clocks[FLEET_DEPLOY_CLOCK] = first_tick
 
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="not-an-epoch\n", stderr="")
+    for _ in range(90):
+        _stale_tick(wdog, host)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._newest_watched_commit_epoch() is None
+    assert host.systemd.registrations == []
+    assert [
+        (page.sentinel, page.severity, page.category) for page in host.pages
+    ] == [("orchestrator-fleet-lease-overrun", "critical", "infra_issue")] * 2
+    assert fleet_coordination.describe(reading.lease, now=first_tick) in host.pages[0].detail
 
 
-def test_newest_watched_commit_epoch_missing_binary_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("blocker", ["live-lease", "disabled", "startup-grace"])
+def test_a_due_removal_never_crosses_the_lease_or_a_units_own_gates_row_19(blocker: str) -> None:
+    wdog = _load_watchdog()
+    host = _fleet_stale_host(wdog)
+    _freshen(host, _REIFY_UNIT, _KNOW_LIVE_UNIT)
+    host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - 100
+    host.removals = _due_removal(wdog, host)
+    if blocker == "live-lease":
+        host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(_DF_UNIT, tier=Tier.ORCHESTRATOR_FLEET)
+    elif blocker == "disabled":
+        host.systemd.enabled.discard(_DF_UNIT)
+    else:
+        _restart_on_the_monotonic_clock(host, _DF_UNIT, ago_secs=60)
+
+    decision = _stale_tick(wdog, host)
+
+    assert decision.waived, decision
+    assert decision.kind is (_Outcome.LEASED if blocker == "live-lease" else _Outcome.FRESH)
+    assert host.systemd.registrations == []
+
+
+# The same pass on the real WatchdogHost: systemd, git and systemd-run answered
+# by a fake Runner, and the clock, lease and tier state files under tmp_path.
+
+_SCENE_UNIT = "orchestrator-know-live.service"
+_SCENE_MONOTONIC = 1_000_000.0
+
+
+class _FleetRunner:
+    """A Runner answering the fleet staleness pass's argv; any argv it does not know fails the test."""
+
+    def __init__(
+        self, *, commit_epoch: int, starts: dict[str, int], enabled: set[str] | None = None
+    ) -> None:
+        self.commit_epoch, self.starts = commit_epoch, starts
+        self.enabled = set(starts) if enabled is None else enabled
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv: Sequence[str], timeout: float, *, stdin: str | None = None) -> RunResult:
+        argv = list(argv)
+        self.calls.append(argv)
+        verb = argv[2] if argv[0] == "systemctl" else argv[3] if argv[0] == "git" else argv[0]
+        if verb == "list-unit-files":
+            return self._ok("".join(f"{self._socket(unit)} enabled enabled\n" for unit in self.starts))
+        if verb == "list-units":
+            return self._ok("".join(f"{unit} loaded active running x\n" for unit in self.starts))
+        if verb == "is-enabled":
+            return self._ok("", rc=0 if argv[-1] in self.enabled else 1)
+        if verb == "show":
+            return self._ok(self._show(argv[3], argv[6::2]))
+        if verb == "log" and "--format=%ct" in argv and "-1" in argv:
+            return self._ok(f"{self.commit_epoch}\n")
+        if verb == "rev-list":
+            return self._ok("base\n")
+        if verb in ("diff", "systemd-run"):
+            return self._ok("")
+        pytest.fail(f"unexpected argv in a fleet staleness scene: {argv}")
+
+    @staticmethod
+    def _ok(stdout: str, *, rc: int = 0) -> RunResult:
+        return RunResult(rc=rc, stdout=stdout, stderr="", failure=None)
+
+    @staticmethod
+    def _socket(unit: str) -> str:
+        return unit.removesuffix(".service") + ".socket"
+
+    def _show(self, unit: str, props: Sequence[str]) -> str:
+        service = next((s for s in self.starts if self._socket(s) == unit), unit)
+        values = {
+            "Listen": f"127.0.0.1:{8100 + list(self.starts).index(service)} (Stream)",
+            START_MONOTONIC: str(int((_SCENE_MONOTONIC - 300) * 1_000_000)),
+            "ExecMainStartTimestamp": f"@{self.starts.get(service, 0)}",
+        }
+        return "".join(f"{prop}={values[prop]}\n" for prop in props)
+
+    def ran(self, verb: str) -> list[list[str]]:
+        return [argv for argv in self.calls if verb in argv[:4]]
+
+
+def _assert_zero_mutating_calls(recorded_calls: list[list[str]]) -> None:
+    """Assert no recorded argv carries a mutating systemctl verb (I5)."""
+    mutating_verbs = {"stop", "start", "restart", "reset-failed"}
+    for call in recorded_calls:
+        assert not mutating_verbs & set(call), f"a mutating systemctl call ran: {call}"
+
+
+def _watchdog_scene(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, runner: _FleetRunner, now: float
+) -> tuple[WatchdogHost, list[str], pathlib.Path]:
+    """A WatchdogHost on *runner* whose clock, lease and state files are under *tmp_path*; returns its clock file too."""
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "clock_gettime", lambda _clock: _SCENE_MONOTONIC)
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    clock = tmp_path / "last_redeploy_orchestrator.json"
+    lines: list[str] = []
+    host = WatchdogHost(
+        repo_dir=str(tmp_path / "repo"),
+        log=recording_journal(lines),
+        run=runner,
+        environ={
+            FLEET_DEPLOY_CLOCK.env_var: str(clock),
+            REDEPLOY_LEASE.env_var: str(tmp_path / "fleet_redeploy_lease.json"),
+            SUPERVISION_STATE[_FLEET].env_var: str(tmp_path / "watchdog-orchestrator-fleet.json"),
+        },
+    )
+    return host, lines, clock
+
+
+def _stamp(clock: pathlib.Path, ts: float) -> None:
+    clock.write_text(json.dumps({"ts": ts, "iso": "2026-08-26T00:00:00+00:00"}))
+
+
+def test_a_watchdog_host_scene_redeploys_a_stale_unit_then_converges(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """_newest_watched_commit_epoch returns None when git binary is not found."""
+    """Scenario 1 (I6): one registration of the real argv, then nothing once the unit reads fresh."""
     wdog = _load_watchdog()
+    now = 2_000_000_000.0
+    commit = int(now) - wdog.STALENESS_GRACE_SECS - 100
+    runner = _FleetRunner(commit_epoch=commit, starts={_SCENE_UNIT: commit - 100})
+    host, lines, _clock = _watchdog_scene(monkeypatch, tmp_path, runner, now)
 
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "git")
+    supervision.staleness_pass(wdog.FLEET_TIER, host)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._newest_watched_commit_epoch() is None
+    assert runner.ran("systemd-run") == [
+        [
+            "systemd-run", "--user", "--collect", "--no-block",
+            f"--unit={wdog.FLEET_STALENESS_REDEPLOY_UNIT}",
+            os.path.join(wdog.REPO_DIR, "scripts", "restart-all-orchestrators.sh"), "--drain",
+        ]
+    ]
+    assert any(_SCENE_UNIT in line and "delegated" in line for line in lines), lines
+
+    runner.starts[_SCENE_UNIT] = commit + 50
+    supervision.staleness_pass(wdog.FLEET_TIER, host)
+
+    assert len(runner.ran("systemd-run")) == 1
+    _assert_zero_mutating_calls(runner.calls)
 
 
-def test_newest_watched_commit_epoch_timeout_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("scene", "enumerated"),
+    [("commit-grace", False), ("fresh", True), ("disabled", True)],
+)
+def test_a_watchdog_host_scene_leaves_a_held_back_unit_alone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, scene: str, enumerated: bool
 ) -> None:
-    """_newest_watched_commit_epoch returns None when the git call times out."""
+    """Scenarios 2-4 (I5): the commit grace returns before enumerating; a fresh or disabled unit is never compared stale."""
     wdog = _load_watchdog()
+    now = 2_000_000_000.0
+    commit = int(now) - (300 if scene == "commit-grace" else wdog.STALENESS_GRACE_SECS + 100)
+    start = commit + 100 if scene == "fresh" else commit - 100
+    enabled = set() if scene == "disabled" else None
+    runner = _FleetRunner(commit_epoch=commit, starts={_SCENE_UNIT: start}, enabled=enabled)
+    host, _lines, _clock = _watchdog_scene(monkeypatch, tmp_path, runner, now)
 
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)
+    supervision.staleness_pass(wdog.FLEET_TIER, host)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._newest_watched_commit_epoch() is None
+    assert runner.ran("systemd-run") == []
+    _assert_zero_mutating_calls(runner.calls)
+    assert bool(runner.ran("list-units")) is enumerated
+    if scene == "disabled":
+        assert runner.ran("is-enabled") == [
+            ["systemctl", "--user", "is-enabled", "--quiet", _SCENE_UNIT]
+        ]
+        assert not [argv for argv in runner.ran("show") if argv[3] == _SCENE_UNIT]
+
+
+@pytest.mark.parametrize(
+    ("clock_age", "delegations", "names"),
+    [
+        (lambda m, h: 2 * 3600, 0, lambda m, h: f"{m}s min interval"),
+        (lambda m, h: m + 300, 0, lambda m, h: f"{h}s head start"),
+        (lambda m, h: m + h + 60, 1, None),
+    ],
+    ids=["inside-min-interval-boundary1", "inside-head-start", "head-start-elapsed"],
+)
+def test_the_real_fleet_clock_file_anchors_the_head_start_on_min_interval_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    clock_age: Callable[[int, int], float],
+    delegations: int,
+    names: Callable[[int, int], str] | None,
+) -> None:
+    """ACCEPTANCE (task 4754, scenario 1 of the boundary set): the commit is hours old, so only the clock decides."""
+    wdog = _load_watchdog()
+    now = 2_000_000_000.0
+    commit = int(now) - 6 * 3600
+    runner = _FleetRunner(commit_epoch=commit, starts={_SCENE_UNIT: commit - 100})
+    host, lines, clock = _watchdog_scene(monkeypatch, tmp_path, runner, now)
+    min_interval, head_start = wdog.ORCH_RESTART_MIN_INTERVAL_SECS, wdog.STALENESS_GRACE_SECS
+    _stamp(clock, now - clock_age(min_interval, head_start))
+
+    supervision.staleness_pass(wdog.FLEET_TIER, host)
+
+    assert len(runner.ran("systemd-run")) == delegations
+    _assert_zero_mutating_calls(runner.calls)
+    if names is not None:
+        assert any(names(min_interval, head_start) in line for line in lines), lines
+
+
+@pytest.mark.parametrize("clock_state", ["absent", "corrupt"])
+def test_an_unreadable_real_fleet_clock_file_fails_the_clock_gates_open(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, clock_state: str
+) -> None:
+    """ACCEPTANCE (task 4754): a fail-closed gate on an unreadable clock would silence the backstop forever."""
+    wdog = _load_watchdog()
+    now = 2_000_000_000.0
+    commit = int(now) - 6 * 3600
+    runner = _FleetRunner(commit_epoch=commit, starts={_SCENE_UNIT: commit - 100})
+    host, _lines, clock = _watchdog_scene(monkeypatch, tmp_path, runner, now)
+    if clock_state == "corrupt":
+        clock.write_text("{not-json")
+
+    supervision.staleness_pass(wdog.FLEET_TIER, host)
+
+    assert len(runner.ran("systemd-run")) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -995,20 +1281,6 @@ def test_staleness_grace_secs_malformed_env_falls_back(monkeypatch: pytest.Monke
     monkeypatch.setenv("STALENESS_GRACE_SECS", "not-an-int")
     wdog = _load_watchdog()
     assert wdog.STALENESS_GRACE_SECS == 1800
-
-
-# ---------------------------------------------------------------------------
-# ORCH_RESTART_MIN_INTERVAL_SECS + shared fleet-deploy clock tests
-# (task 2396, fleet-redeploy β)
-#
-# These cover the watchdog's clock-awareness primitives in isolation:
-# ORCH_RESTART_MIN_INTERVAL_SECS (the env-mirror of
-# OrchestratorConfig.orchestrator_restart_min_interval_secs),
-# _read_last_fleet_deploy_epoch() (fail-open JSON read of the shared clock
-# file), and _within_fleet_deploy_min_interval() (the gate predicate). None of
-# these are wired into staleness_pass() yet — that wiring is covered by the
-# staleness_pass fleet-deploy clock gate tests further below.
-# ---------------------------------------------------------------------------
 
 
 def test_orch_restart_min_interval_secs_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1078,31 +1350,25 @@ def test_watchdog_fleet_clock_paths_come_from_fleet_coordination(
     C1's home is moved to a value no other source could produce: on this host
     the live fleet_home() equals the watchdog's REPO_DIR, so comparing against
     the live C1 answer would pass a watchdog that never adopted C1. The lease
-    is read through C2 at call time and has no watchdog global.
+    is read through C2 at call time and has no watchdog global; the fleet
+    clock is FLEET_TIER's FleetFile, resolved by the host at call time.
     """
     for var in _FLEET_PATH_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     home = tmp_path / "fleet-home"
     monkeypatch.setattr(fleet_coordination, "fleet_home", lambda: home)
     wdog = _load_watchdog()
-    assert str(home / FLEET_DEPLOY_CLOCK.relpath) == wdog.FLEET_DEPLOY_CLOCK_PATH
+    assert resolve(wdog.FLEET_TIER.staleness.clock) == home / FLEET_DEPLOY_CLOCK.relpath
     assert str(home / FM_DEPLOY_CLOCK.relpath) == wdog.FM_DEPLOY_CLOCK_PATH
 
 
-@pytest.mark.parametrize(
-    ("attribute", "fleet_file"),
-    [
-        ("FLEET_DEPLOY_CLOCK_PATH", FLEET_DEPLOY_CLOCK),
-        ("FM_DEPLOY_CLOCK_PATH", FM_DEPLOY_CLOCK),
-    ],
-)
 def test_an_empty_fleet_path_override_falls_through_to_the_default(
-    monkeypatch: pytest.MonkeyPatch, attribute: str, fleet_file: FleetFile
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An empty override is no override, as bash's `${VAR:-...}` already reads it."""
-    monkeypatch.setenv(fleet_file.env_var, "")
+    monkeypatch.setenv(FM_DEPLOY_CLOCK.env_var, "")
     wdog = _load_watchdog()
-    assert str(resolve(fleet_file, {})) == getattr(wdog, attribute)
+    assert str(resolve(FM_DEPLOY_CLOCK, {})) == wdog.FM_DEPLOY_CLOCK_PATH
 
 
 def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
@@ -1205,1805 +1471,163 @@ def test_orch_restart_min_interval_secs_malformed_env_falls_back(
     assert wdog.ORCH_RESTART_MIN_INTERVAL_SECS == 259200
 
 
-def test_read_last_fleet_deploy_epoch_happy_path(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """_read_last_fleet_deploy_epoch reads the float `ts` from the clock file.
-
-    Mirrors StaleServiceRestartCoordinator._load_last_fire_wall's {ts, iso}
-    schema and fail-open semantics (orchestrator/src/orchestrator/service_restart.py).
-    """
-    wdog = _load_watchdog()
-    clock_file = tmp_path / "last_redeploy_orchestrator.json"
-    clock_file.write_text('{"ts": 1783000000.0, "iso": "2026-07-16T00:00:00+00:00"}')
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-
-    result = wdog._read_last_fleet_deploy_epoch()
-    assert result == pytest.approx(1783000000.0)
-    assert isinstance(result, float)
-
-
-def test_read_last_fleet_deploy_epoch_missing_file_returns_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """_read_last_fleet_deploy_epoch returns None when the clock file does not exist.
-
-    A fleet that has never had a verified redeploy (or a fresh checkout) must
-    not be treated as perpetually inside the min-interval window.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent.json"))
-    assert wdog._read_last_fleet_deploy_epoch() is None
-
-
-def test_read_last_fleet_deploy_epoch_corrupt_json_returns_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """_read_last_fleet_deploy_epoch returns None (fail-open) on unparseable JSON."""
-    wdog = _load_watchdog()
-    clock_file = tmp_path / "corrupt.json"
-    clock_file.write_text("{not-json")
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-    assert wdog._read_last_fleet_deploy_epoch() is None
-
-
-def test_read_last_fleet_deploy_epoch_missing_ts_key_returns_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """_read_last_fleet_deploy_epoch returns None when the `ts` key is absent."""
-    wdog = _load_watchdog()
-    clock_file = tmp_path / "no_ts.json"
-    clock_file.write_text('{"iso": "2026-07-16T00:00:00+00:00"}')
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-    assert wdog._read_last_fleet_deploy_epoch() is None
-
-
-def test_within_fleet_deploy_min_interval_true_when_recent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_within_fleet_deploy_min_interval is True when now - last < min_interval."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "_read_last_fleet_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + 100.0)  # 100s ago
-
-    assert wdog._within_fleet_deploy_min_interval() is True
-
-
-def test_within_fleet_deploy_min_interval_false_when_elapsed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_within_fleet_deploy_min_interval is False once min_interval has elapsed."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "_read_last_fleet_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + 28800.0 + 1.0)
-
-    assert wdog._within_fleet_deploy_min_interval() is False
-
-
-def test_within_fleet_deploy_min_interval_false_when_disabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_within_fleet_deploy_min_interval is False when ORCH_RESTART_MIN_INTERVAL_SECS==0.
-
-    0 disables the cap entirely — the read of the clock file must not even
-    be attempted.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 0)
-    monkeypatch.setattr(
-        wdog,
-        "_read_last_fleet_deploy_epoch",
-        lambda: pytest.fail("must not be consulted when the cap is disabled"),
-    )
-
-    assert wdog._within_fleet_deploy_min_interval() is False
-
-
-def test_within_fleet_deploy_min_interval_false_when_clock_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_within_fleet_deploy_min_interval is False when the clock is unreadable/absent.
-
-    A never-deployed fleet (or an unreadable clock file) must not block the
-    backstop indefinitely — fail toward restarting, not toward silence.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "_read_last_fleet_deploy_epoch", lambda: None)
-
-    assert wdog._within_fleet_deploy_min_interval() is False
-
-
-def test_within_fleet_staleness_head_start_true_shortly_after_window_opens(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """True when the FLEET deploy min-interval window opened <STALENESS_GRACE_SECS ago.
-
-    The corrected anchor (task 4754): the coordinator's head start is measured
-    from the moment this tier's own min-interval window OPENED
-    (last_fleet_deploy + ORCH_RESTART_MIN_INTERVAL_SECS), not from the age of
-    the newest watched commit. Here the window opened 300s ago, well inside
-    the 1800s head start, so the fleet backstop must still hold off.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 1800)
-    monkeypatch.setattr(wdog, "_read_last_fleet_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + 28800.0 + 300.0)
-
-    assert wdog._within_fleet_staleness_head_start() is True
-
-
-def test_within_fleet_staleness_head_start_false_once_head_start_elapsed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """False once the fleet window has been open for STALENESS_GRACE_SECS or more.
-
-    The window opened 1801s ago — the polite event-driven coordinator has had
-    its full head start at this boundary, so the backstop is released.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 1800)
-    monkeypatch.setattr(wdog, "_read_last_fleet_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(
-        wdog.time, "time", lambda: 1_000_000.0 + 28800.0 + 1800.0 + 1.0
-    )
-
-    assert wdog._within_fleet_staleness_head_start() is False
-
-
-def test_within_fleet_staleness_head_start_false_when_clock_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """False when the fleet clock is missing/corrupt/unreadable.
-
-    The fail-OPEN direction inherited from within_min_interval: with no
-    readable clock there is no window-open instant to measure a head start
-    from, so the head start must not apply. Failing the other way would let
-    one unreadable file silence the fleet staleness backstop forever.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 1800)
-    monkeypatch.setattr(wdog, "_read_last_fleet_deploy_epoch", lambda: None)
-
-    assert wdog._within_fleet_staleness_head_start() is False
-
-
-def test_within_fleet_staleness_head_start_false_when_both_caps_disabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """False WITHOUT reading the clock when the summed cap is <=0.
-
-    Both ORCH_RESTART_MIN_INTERVAL_SECS and STALENESS_GRACE_SECS at 0 sum to
-    0, which within_min_interval short-circuits before touching the reader —
-    a disabled head start must not depend on a readable file.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 0)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 0)
-    monkeypatch.setattr(
-        wdog,
-        "_read_last_fleet_deploy_epoch",
-        lambda: pytest.fail("must not be consulted when the head start is disabled"),
-    )
-
-    assert wdog._within_fleet_staleness_head_start() is False
-
-
-@pytest.mark.parametrize(
-    ("clock_age", "expected"),
-    [(300.0, True), (1900.0, False)],
-)
-def test_within_fleet_staleness_head_start_holds_grace_when_only_the_cap_is_disabled(
-    monkeypatch: pytest.MonkeyPatch, clock_age: float, expected: bool
-) -> None:
-    """ORCH_RESTART_MIN_INTERVAL_SECS=0 still leaves a STALENESS_GRACE_SECS head start.
-
-    The REALISTIC disabled-cap configuration an operator produces, as distinct
-    from test_within_fleet_staleness_head_start_false_when_both_caps_disabled
-    above (which zeroes BOTH knobs and so only exercises within_min_interval's
-    <=0 short-circuit).
-
-    With the cap at 0 the summed cap is STALENESS_GRACE_SECS (1800 > 0), so
-    the clock IS read and the head start degenerates to "1800s since the last
-    verified fleet deploy" — measured from the same instant, against a
-    zero-length min-interval window. That is a genuine behaviour CHANGE from
-    before task 4754: ORCH_RESTART_MIN_INTERVAL_SECS=0 used to remove every
-    deploy-clock gate from the staleness backstop, and now removes only the
-    min-interval one. Both the constant's comment and
-    _within_fleet_staleness_head_start's docstring say so; this pins it.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 0)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 1800)
-    monkeypatch.setattr(wdog, "_read_last_fleet_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + clock_age)
-
-    assert wdog._within_fleet_staleness_head_start() is expected
-
-
-def test_staleness_head_start_gates_read_separate_clocks(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """ACCEPTANCE (task 4754): the two tiers' head starts consume SEPARATE clocks.
-
-    A fresh orchestrator fleet redeploy must not open fm's head-start window,
-    and a fresh fm redeploy must not open the fleet's.
-    """
-    wdog = _load_watchdog()
-    now = 2_000_000_000.0
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    fleet_ts = now - wdog.ORCH_RESTART_MIN_INTERVAL_SECS - 300
-    fleet_clock = tmp_path / "fleet_only.json"
-    fleet_clock.write_text(json.dumps({"ts": fleet_ts, "iso": "2026-08-26T00:00:00+00:00"}))
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(fleet_clock))
-    fleet_only = _stale_fm_host(now)
-    fleet_only.clocks[FLEET_DEPLOY_CLOCK] = fleet_ts
-
-    assert wdog._within_fleet_staleness_head_start() is True
-    assert (
-        supervision.staleness_pass(wdog.FM_TIER, fleet_only).kind
-        is supervision.StalenessOutcome.DELEGATED
-    ), "a fresh orchestrator fleet redeploy must not open fm's head-start window"
-
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "no_fleet.json"))
-    fm_only = _stale_fm_host(now)
-    fm_only.clocks[FM_DEPLOY_CLOCK] = now - wdog.FM_RESTART_MIN_INTERVAL_SECS - 300
-
-    assert (
-        supervision.staleness_pass(wdog.FM_TIER, fm_only).kind
-        is supervision.StalenessOutcome.HEAD_START
-    )
-    assert wdog._within_fleet_staleness_head_start() is False, (
-        "a fresh fm redeploy must not open the fleet's head-start window"
-    )
-
-
 # ---------------------------------------------------------------------------
-# staleness_pass core tests
-#
-# These tests set every restraint gate permissive (enabled, past startup
-# grace, commit older than STALENESS_GRACE_SECS) so they exercise the core
-# per-unit staleness comparison. Later steps add tests for each gate itself.
+# report(): the fleet --report table, rendered from the engine's staleness
+# view and liveness coverage on a FakeHost. report() reads systemd and git
+# only through the host, so every test fails any subprocess.run; heartbeats
+# and leases sit under tmp_path through ORCH_FLEET_DIR and ORCH_FLEET_LEASE.
 # ---------------------------------------------------------------------------
 
+_REPORT_NOW = 2_000_000_000.0
+_REPORT_COMMIT = 1_800_000_000
 
-def test_staleness_pass_core(monkeypatch: pytest.MonkeyPatch) -> None:
-    """staleness_pass delegates a fleet-wide restart exactly once when a unit
-    is stale w.r.t. the newest watched commit (not a per-unit restart).
 
-    Also exercises I6 convergence: once a restart refreshes a unit's start
-    epoch to newer-than-commit, a second pass delegates zero further times.
-    """
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-    log_messages: list[str] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100  # older than grace
-
-    stale_unit = "orchestrator-stale.service"
-    fresh_unit = "orchestrator-fresh.service"
-    unknown_unit = "orchestrator-unknown.service"
-
-    start_epochs = {
-        stale_unit: commit_epoch - 100,  # started before the commit -> stale
-        fresh_unit: commit_epoch + 100,  # started after the commit -> fresh
-        unknown_unit: None,  # undeterminable -> must not count as stale
-    }
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
+def _guard_live_reads(wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Fail any subprocess the watchdog starts outside its host, and journal into the returned list."""
     monkeypatch.setattr(
-        wdog, "_enumerate_running_units", lambda: [stale_unit, fresh_unit, unknown_unit]
+        subprocess,
+        "run",
+        lambda argv, *_a, **_k: pytest.fail(f"a pass reached a subprocess outside the host: {argv}"),
     )
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda u: start_epochs[u])
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"Expected exactly one delegated fleet restart, got {len(delegated)}"
-    )
-    assert any(("WARNING" in m and stale_unit in m) for m in log_messages), (
-        f"Expected a WARNING log line naming {stale_unit}: {log_messages}"
-    )
-
-    # --- Convergence (I6): a real restart refreshes the unit's start epoch,
-    # so a second pass must delegate zero further times.
-    delegated.clear()
-    start_epochs[stale_unit] = commit_epoch + 50  # as if just restarted
-    wdog.staleness_pass()
-    assert delegated == [], (
-        f"staleness_pass must self-clear once the unit's start epoch is fresh; "
-        f"got {len(delegated)} delegation(s)"
-    )
+    lines: list[str] = []
+    monkeypatch.setattr(wdog, "log", recording_journal(lines))
+    return lines
 
 
-def test_staleness_pass_isolates_per_unit_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    """staleness_pass must not let one unit's exception stop later units from
-    processing, and must still delegate exactly once for a stale unit found
-    after the exception.
-    """
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    boom_unit = "orchestrator-boom.service"
-    stale_unit = "orchestrator-stale2.service"
-
-    def fake_start_epoch(unit: str):
-        if unit == boom_unit:
-            raise RuntimeError("systemctl exploded")
-        return commit_epoch - 100  # stale
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: [boom_unit, stale_unit])
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", fake_start_epoch)
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    # Must not raise
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"{stale_unit} must still be processed after {boom_unit} raised, triggering "
-        f"exactly one delegated fleet restart; got {len(delegated)}"
-    )
+def _report_host(
+    *units: str,
+    stale: Sequence[str] = (),
+    commit: int | None = _REPORT_COMMIT,
+    now: float = _REPORT_NOW,
+) -> FakeHost:
+    """*units* installed and running an hour, after *commit* unless named in *stale*, none restarted."""
+    host = FakeHost(now=now)
+    host.commit_epoch = commit
+    for port, unit in enumerate(units, start=8190):
+        host.install_socket(unit, port)
+        _restarts(host, unit, 0)
+    for unit in stale:
+        host.systemd.props[unit]["ExecMainStartTimestamp"] = f"@{_REPORT_COMMIT - 100}"
+    return host
 
 
-def test_staleness_pass_noop_when_commit_epoch_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """staleness_pass takes no action at all when the commit epoch is undeterminable."""
-    wdog = _load_watchdog()
-    enumerated: list[str] = []
-
-    def fake_enumerate():
-        enumerated.append("called")
-        return ["orchestrator-x.service"]
-
-    # Both clock gates are checked BEFORE commit_epoch, and this test must
-    # exercise the commit_epoch-None path specifically, not an incidental gate
-    # skip. It pins no fake time.time(), so — see _neutralize_fleet_clock_gates
-    # — the LIVE clock's real age would otherwise decide the outcome.
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: None)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", fake_enumerate)
-
-    wdog.staleness_pass()
-
-    assert enumerated == [], (
-        "staleness_pass must return before enumerating units when commit_epoch is None"
-    )
-
-
-def test_staleness_pass_skips_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """staleness_pass must not delegate a fleet restart for a stale unit that
-    is_unit_enabled reports False.
-
-    Disabling is explicit operator intent — the backstop must respect it,
-    identically to main()'s existing enabled gate (I5).
-    """
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    disabled_unit = "orchestrator-disabled.service"
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: [disabled_unit])
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: False)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert delegated == [], f"Disabled unit must not trigger a delegated restart; got {delegated}"
-
-
-def test_staleness_pass_skips_startup_grace(monkeypatch: pytest.MonkeyPatch) -> None:
-    """staleness_pass must not delegate a fleet restart for a stale, enabled
-    unit within STARTUP_GRACE_SECS.
-
-    Mirrors main()'s existing grace-window gate: a unit that just (re)started
-    may not have converged on the new commit's effects yet, and restarting it
-    again would risk an indefinite restart loop (I5).
-    """
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    grace_unit = "orchestrator-grace.service"
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: [grace_unit])
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 30.0)  # < 120s grace
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert delegated == [], (
-        f"Unit within startup grace must not trigger a delegated restart; got {delegated}"
-    )
-
-
-def test_staleness_pass_none_elapsed_does_not_block_restart(
-    monkeypatch: pytest.MonkeyPatch,
+def _write_heartbeats(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, heartbeats: dict[str, dict | None]
 ) -> None:
-    """staleness_pass must still delegate a restart for a stale unit when
-    elapsed is None (undeterminable).
-
-    None means "grace window does not apply" — fall-through, consistent with
-    main()'s existing treatment of an undeterminable elapsed time.
-    """
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    unit = "orchestrator-unknown-elapsed.service"
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: [unit])
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"A None elapsed must not block the delegated staleness restart; got {delegated}"
-    )
-
-
-def test_staleness_pass_commit_grace(monkeypatch: pytest.MonkeyPatch) -> None:
-    """staleness_pass restarts nothing when the newest watched commit is too young.
-
-    A commit younger than STALENESS_GRACE_SECS gives the polite event-driven
-    restart coordinator its head start — the backstop must not race it (I5).
-    This is a fleet-wide gate: it must suppress every unit's restart, not
-    just the one under test.
-
-    The commit_epoch-None fall-safe (a complete no-op, no enumeration) is
-    covered separately by test_staleness_pass_noop_when_commit_epoch_none.
-    """
-    wdog = _load_watchdog()
-    restarted: list[str] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - 300  # younger than STALENESS_GRACE_SECS=1800
-
-    stale_unit = "orchestrator-young-commit.service"
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: [stale_unit])
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: restarted.append("fleet"))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert restarted == [], (
-        f"A commit younger than STALENESS_GRACE_SECS must suppress all restarts; got {restarted}"
-    )
-
-
-def test_staleness_pass_delegates_exactly_once_for_multiple_stale_units(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """staleness_pass delegates the fleet restart EXACTLY ONCE even when
-    multiple units are stale — delegation is fleet-wide, not per-unit.
-    """
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    stale_units = ["orchestrator-stale-a.service", "orchestrator-stale-b.service"]
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: list(stale_units))
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # both stale
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"Expected exactly one delegation for {len(stale_units)} stale units; "
-        f"got {len(delegated)}"
-    )
-
-
-def test_staleness_pass_delegates_zero_times_when_all_fresh(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """staleness_pass delegates zero times when every enumerated unit is fresh (I6)."""
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    fresh_units = ["orchestrator-fresh-a.service", "orchestrator-fresh-b.service"]
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: list(fresh_units))
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch + 100)  # fresh
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert delegated == [], (
-        f"Expected zero delegations when all units are fresh; got {delegated}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# _delegate_fleet_restart tests (task 2396, fleet-redeploy β, step 11)
-# ---------------------------------------------------------------------------
-
-
-def test_delegate_fleet_restart_argv_shape(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_delegate_fleet_restart fires a detached, named, drain-enabled systemd-run.
-
-    - starts with ["systemd-run", "--user"]
-    - includes --collect (transient unit auto-removed on exit) and --no-block
-      (detached — the oneshot never blocks on the restart)
-    - fires the fixed --unit=orch-fleet-staleness-redeploy.service name (the
-      natural overlap guard: a concurrent tick fails to re-register it)
-    - invokes restart-all-orchestrators.sh with --drain (so a watchdog-
-      initiated fleet restart drains+stamps identically to an operator- or
-      coordinator-driven one)
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    wdog._delegate_fleet_restart()
-
-    assert len(calls) == 1, f"Expected exactly one subprocess.run call, got {calls}"
-    argv = calls[0]
-    assert argv[:2] == ["systemd-run", "--user"], f"argv must start with systemd-run --user: {argv}"
-    assert "--collect" in argv, f"argv must include --collect: {argv}"
-    assert "--no-block" in argv, f"argv must include --no-block (detached): {argv}"
-    assert "--unit=orch-fleet-staleness-redeploy.service" in argv, (
-        f"argv must fire the fixed transient unit name (the overlap guard): {argv}"
-    )
-    assert any(a.endswith("scripts/restart-all-orchestrators.sh") for a in argv), (
-        f"argv must invoke restart-all-orchestrators.sh: {argv}"
-    )
-    assert "--drain" in argv, (
-        f"argv must pass --drain so watchdog-initiated restarts drain identically: {argv}"
-    )
-
-
-def test_delegate_fleet_restart_swallows_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_delegate_fleet_restart must not raise if the systemd-run call times out."""
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 10)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    # Must not raise
-    wdog._delegate_fleet_restart()
-
-    assert len(log_messages) >= 1, "a systemd-run timeout must be logged"
-
-
-def test_delegate_fleet_restart_swallows_missing_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_delegate_fleet_restart must not raise if systemd-run is not on PATH."""
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "systemd-run")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    # Must not raise
-    wdog._delegate_fleet_restart()
-
-    assert len(log_messages) >= 1, "a missing systemd-run binary must be logged"
-
-
-# _delegate_fleet_restart's REGISTRATION-OUTCOME tests (task 4131, item 5) are
-# not here: they are parametrized over both delegates in "Part C: transient-unit
-# registration outcomes", which is where the measurement that decides them is
-# recorded. Written once rather than twice on purpose — the two delegates share
-# one registration helper precisely so they cannot drift, and two copies of the
-# pins would be free to drift even when the code could not.
-
-
-# ---------------------------------------------------------------------------
-# staleness_pass fleet-deploy clock gate tests (task 2396, fleet-redeploy β,
-# step 9)
-#
-# These wire _within_fleet_deploy_min_interval() into staleness_pass() as a
-# top-priority, fleet-wide restraint gate — ahead of the existing
-# commit-grace/per-unit gates — so the once-per-8h fleet-deploy bound is
-# honored by the backstop, not just the event-driven coordinator. main()
-# (liveness) is untouched (I5): brokenness is not a scheduled deploy.
-# ---------------------------------------------------------------------------
-
-
-def test_staleness_pass_skips_when_within_fleet_deploy_min_interval(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """staleness_pass returns immediately when the shared fleet-deploy clock
-    reports we are still inside the min-interval window: no enumeration, no
-    delegation, no restart — even with a would-be-stale unit
-    present — and it logs a line naming the skip (the PRD journal signal) at
-    a SKIP_LOG_INTERVAL_SECS bucket boundary.
-
-    _newest_watched_commit_epoch and _enumerate_running_units
-    are both monkeypatched to fail the test outright if consulted, so this
-    also pins that the fleet-deploy gate is checked BEFORE the existing
-    commit-grace gate (top priority) rather than merely somewhere in the
-    pass. time.time() is pinned to an exact SKIP_LOG_INTERVAL_SECS multiple
-    (a bucket boundary) so the per-tick log rate-limit exercised by
-    test_staleness_pass_suppresses_skip_log_outside_log_bucket below cannot
-    make this assertion flaky.
-    """
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    monkeypatch.setattr(wdog, "_within_fleet_deploy_min_interval", lambda: True)
-    monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-    monkeypatch.setattr(wdog.time, "time", lambda: wdog.SKIP_LOG_INTERVAL_SECS * 1000.0)
-    monkeypatch.setattr(
-        wdog,
-        "_newest_watched_commit_epoch",
-        lambda: pytest.fail("must not be consulted when the fleet-deploy gate is closed"),
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_enumerate_running_units",
-        lambda: pytest.fail("must not enumerate units when the fleet-deploy gate is closed"),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.staleness_pass()
-
-    assert any(
-        "skip" in m and str(wdog.ORCH_RESTART_MIN_INTERVAL_SECS) in m for m in log_messages
-    ), f"Expected a skip log line naming the fleet-deploy min-interval: {log_messages}"
-
-
-def test_staleness_pass_suppresses_skip_log_outside_log_bucket(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The skip line is rate-limited to at most once per SKIP_LOG_INTERVAL_SECS.
-
-    staleness_pass still returns immediately (no enumeration/delegation/
-    restart — same top-priority gate as the test above) but does NOT
-    log when time.time() falls outside the bucket's logging slot. Without
-    this throttle, a single 8h fleet-deploy min-interval window would write
-    ~480 near-identical skip lines to the journal (one per ~60s tick),
-    burying genuinely actionable watchdog output (reviewer_comprehensive
-    amendment, task 2396).
-    """
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    monkeypatch.setattr(wdog, "_within_fleet_deploy_min_interval", lambda: True)
-    monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-    # Halfway into the bucket — well outside the logging slot near its start.
-    monkeypatch.setattr(
-        wdog.time,
-        "time",
-        lambda: wdog.SKIP_LOG_INTERVAL_SECS * 1000.0 + wdog.SKIP_LOG_INTERVAL_SECS / 2,
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_newest_watched_commit_epoch",
-        lambda: pytest.fail("must not be consulted when the fleet-deploy gate is closed"),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.staleness_pass()
-
-    assert log_messages == [], (
-        f"Expected no skip log line outside the log-rate-limit bucket: {log_messages}"
-    )
-
-
-def test_staleness_pass_suppresses_head_start_skip_log_outside_log_bucket(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The HEAD-START skip line obeys SKIP_LOG_INTERVAL_SECS too (task 4754).
-
-    Sibling of test_staleness_pass_suppresses_skip_log_outside_log_bucket
-    above, for the second clock gate. The cost being avoided is the same one
-    SKIP_LOG_INTERVAL_SECS exists for: this pass runs every ~60s from a FRESH
-    oneshot process with no cross-tick memory (see the module docstring), so
-    an unthrottled line would write ~30 near-identical entries per 30-minute
-    head start, per tier, burying actionable watchdog output.
-
-    Also pins that the head-start gate returns BEFORE the git subprocess AND
-    before enumeration — both are monkeypatched to pytest.fail.
-
-    The paired positive case (at a bucket boundary the line IS emitted) is
-    already covered by
-    test_staleness_head_start_anchored_on_fleet_min_interval_expiry_real_clock_file,
-    which pins now to a bucket boundary and asserts the skip line is present;
-    it is deliberately not duplicated here.
-    """
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    monkeypatch.setattr(wdog, "_within_fleet_deploy_min_interval", lambda: False)
-    monkeypatch.setattr(wdog, "_within_fleet_staleness_head_start", lambda: True)
-    monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-    # Halfway into the bucket — well outside the logging slot near its start.
-    monkeypatch.setattr(
-        wdog.time,
-        "time",
-        lambda: wdog.SKIP_LOG_INTERVAL_SECS * 1000.0 + wdog.SKIP_LOG_INTERVAL_SECS / 2,
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_newest_watched_commit_epoch",
-        lambda: pytest.fail("must not be consulted while the head start is running"),
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_enumerate_running_units",
-        lambda: pytest.fail("must not enumerate while the head start is running"),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.staleness_pass()
-
-    assert log_messages == [], (
-        f"Expected no head-start skip line outside the log-rate-limit bucket: "
-        f"{log_messages}"
-    )
-
-
-#: orchestrator-watchdog.timer's OnUnitActiveSec — the staleness passes' tick
-#: cadence, and the resolution at which a throttled skip line can be emitted.
-_WATCHDOG_TICK_SECS = 60
-
-
-def _count_head_start_skip_lines(
+    """Point ORCH_FLEET_DIR at tmp_path/'fleet' and write each unit's heartbeat (None: no file)."""
+    fleet_dir = tmp_path / "fleet"
+    fleet_dir.mkdir()
+    monkeypatch.setenv(fleet_coordination.HEARTBEAT_DIR.env_var, str(fleet_dir))
+    base = {"merge_idle": True, "depth": 0, "queue_empty": True, "ts_epoch": _REPORT_NOW - 5}
+    for unit, extra in heartbeats.items():
+        if extra is not None:
+            (fleet_dir / f"{unit}.json").write_text(json.dumps({"unit": unit, **base, **extra}))
+
+
+class _Report:
+    def __init__(self, rc: int, out: str, journal: list[str]) -> None:
+        self.rc, self.lines, self.journal = rc, out.splitlines(), journal
+        self.header = next(line for line in self.lines if line.startswith("UNIT"))
+        start = self.lines.index(self.header)
+        self.above_header = self.lines[:start]
+        self.rows = {line.split()[0]: line.split() for line in self.lines[start + 1 :]}
+
+
+def _run_report(
     wdog: types.ModuleType,
     monkeypatch: pytest.MonkeyPatch,
-    *,
-    pass_fn_name: str,
-    window_start: float,
-    tick_phase: float = 0.0,
-) -> int:
-    """Tick a staleness pass across one WHOLE head start; count skip lines emitted.
-
-    Drives *pass_fn_name* once per _WATCHDOG_TICK_SECS from the first tick at
-    or after *window_start* until the window closes STALENESS_GRACE_SECS later
-    — the full length of a head start — with that tier's head-start gate held
-    True and its min-interval gate held False, i.e. the state the pass is in
-    for every tick of that window. *tick_phase* offsets the tick grid relative
-    to the window (systemd's timer phase is unrelated to when a min-interval
-    window happens to open, so it must not be assumed to be 0). Returns how
-    many journal lines the throttle let through.
-
-    Both gates are stubbed because this exercises the LOG-THROTTLE arithmetic,
-    not the gates: what is under test is whether a window of exactly
-    STALENESS_GRACE_SECS is guaranteed to contain a logging slot at all.
-    """
-    log_messages: list[str] = []
-    tier = "fm" if pass_fn_name.startswith("fused_memory") else "fleet"
-    monkeypatch.setattr(wdog, f"_within_{tier}_deploy_min_interval", lambda: False)
-    monkeypatch.setattr(wdog, f"_within_{tier}_staleness_head_start", lambda: True)
-    monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    now = {"t": window_start + tick_phase}
-    monkeypatch.setattr(wdog.time, "time", lambda: now["t"])
-    pass_fn = getattr(wdog, pass_fn_name)
-    while now["t"] < window_start + wdog.STALENESS_GRACE_SECS:
-        pass_fn()
-        now["t"] += _WATCHDOG_TICK_SECS
-    return len(log_messages)
-
-
-def _head_start_skip_line_emitted_at(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, when: float
-) -> bool:
-    """Run staleness_pass for exactly ONE tick at *when*; True iff it logged.
-
-    Single-tick sibling of _count_head_start_skip_lines, used to MEASURE the
-    real width of the logging slot against the code rather than assuming it.
-    """
-    log_messages: list[str] = []
-    monkeypatch.setattr(wdog, "_within_fleet_deploy_min_interval", lambda: False)
-    monkeypatch.setattr(wdog, "_within_fleet_staleness_head_start", lambda: True)
-    monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-    monkeypatch.setattr(wdog.time, "time", lambda: when)
-    wdog.staleness_pass()
-    return bool(log_messages)
-
-
-def _boundary_late_head_start_window_start(wdog: types.ModuleType) -> float:
-    """A head-start window whose bucket boundary lands 1s before the window closes.
-
-    Returns W with ``(W + STALENESS_GRACE_SECS - 1) % SKIP_LOG_INTERVAL_SECS ==
-    0``: the sole bucket boundary strictly inside the window opens its 120s
-    logging slot 1 second before the window closes, so only ~1s of THAT slot
-    overlaps the head start and no tick on a 60s grid anchored at W can land
-    in it. The naive reading is that the line is then never emitted; see
-    test_staleness_pass_emits_head_start_skip_line_at_least_once_per_head_start
-    for why the complementary 119s at the START of the window makes that false.
-    """
-    base = wdog.SKIP_LOG_INTERVAL_SECS * 1000.0
-    return base - wdog.STALENESS_GRACE_SECS + 1.0
-
-
-def test_staleness_pass_emits_head_start_skip_line_at_least_once_per_head_start(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The FLEET head-start skip line is emitted at least once per head start.
-
-    REGRESSION PIN (review of task 4754). A head start is exactly
-    STALENESS_GRACE_SECS (1800s) long and SKIP_LOG_INTERVAL_SECS is also
-    1800s, which invites the reading that a window containing exactly ONE
-    bucket boundary can be journal-silent: put that boundary 1s before the
-    window closes (_boundary_late_head_start_window_start) and only ~1s of its
-    120s logging slot lies inside the head start.
-
-    That reading is wrong, and this test is the pin for WHY: when the window
-    length EQUALS the bucket period, a boundary landing d seconds before the
-    close leaves the PREVIOUS bucket's slot covering the first (120-d) seconds
-    of the same window. Measured at this phase: 1s of trailing slot plus 119s
-    of leading slot — the coverage inside the window is always exactly 120s,
-    merely split across its two ends. So the line is emitted exactly twice per
-    head start at the 60s tick cadence, for every combination of window phase
-    and timer phase (test_head_start_skip_log_bucket_covers_every_window_phase
-    below scans them).
-
-    Operationally this is the one ~30-minute period per min-interval window in
-    which the backstop is deliberately silent, so an operator asking "why
-    didn't the backstop fire?" is asking about exactly this window: it must
-    leave evidence in the journal. The paired suppression case — the line must
-    stay THROTTLED, not unthrottled — is
-    test_staleness_pass_suppresses_head_start_skip_log_outside_log_bucket
-    above.
-    """
-    wdog = _load_watchdog()
-    window_start = _boundary_late_head_start_window_start(wdog)
-
-    # tick_phase 30 puts the timer grid deliberately out of step with both the
-    # window and the bucket, so a pass here cannot come from a lucky alignment.
-    emitted = _count_head_start_skip_lines(
-        wdog,
-        monkeypatch,
-        pass_fn_name="staleness_pass",
-        window_start=window_start,
-        tick_phase=30.0,
-    )
-
-    assert emitted >= 1, (
-        "the fleet head-start skip line must be emitted at least once during a "
-        f"{wdog.STALENESS_GRACE_SECS}s head start, even when the bucket boundary "
-        "lands 1s before the window closes; got zero — the whole window would be "
-        "silent in the journal"
-    )
-    # ...and still throttled: the window is 30 ticks long at the 60s cadence.
-    assert emitted <= 4, (
-        f"the fleet head-start skip line must stay throttled; {emitted} lines "
-        f"per {wdog.STALENESS_GRACE_SECS}s head start is approaching unthrottled"
-    )
-
-
-def test_head_start_skip_log_bucket_covers_every_window_phase(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ARITHMETIC pin: NO (window phase, timer phase) pair yields a silent head start.
-
-    Generalizes the two behavioural tests (fleet above, fm below) from one
-    adversarial phase to the whole phase space, so a later edit to
-    SKIP_LOG_INTERVAL_SECS, STALENESS_GRACE_SECS or the 120s slot that would
-    make some head start journal-silent fails here naming the exact phase,
-    rather than being discovered by an operator finding no evidence of a
-    window in which the backstop deliberately did nothing.
-
-    The guarantee currently rests on THREE relations, any of which a future
-    edit could break: the slot (120s) is at least twice the tick cadence; the
-    bucket period is a whole multiple of that cadence; and the window length
-    is a whole multiple of the bucket period (here exactly one), so the
-    coverage lost off the window's end wraps back onto its start. Both tiers
-    share all three constants, so one pin covers both.
-    """
-    wdog = _load_watchdog()
-    period = wdog.SKIP_LOG_INTERVAL_SECS
-    grace = wdog.STALENESS_GRACE_SECS
-    tick = _WATCHDOG_TICK_SECS
-
-    # MEASURE the slot width off the real pass instead of restating the source
-    # literal, so this scan cannot keep passing against a stale assumption if
-    # that literal is ever changed.
-    slot = 120
-    boundary = period * 1000.0
-    assert _head_start_skip_line_emitted_at(wdog, monkeypatch, boundary + slot - 1), (
-        f"expected the skip line {slot - 1}s into a bucket; the logging slot is "
-        f"narrower than the {slot}s this scan assumes"
-    )
-    assert not _head_start_skip_line_emitted_at(wdog, monkeypatch, boundary + slot), (
-        f"expected no skip line {slot}s into a bucket; the logging slot is wider "
-        f"than the {slot}s this scan assumes"
-    )
-
-    for window_phase in range(period):  # window start, mod the bucket period
-        for tick_phase in range(tick):  # systemd timer grid, mod the cadence
-            first = window_phase + tick_phase
-            logging_ticks = [
-                t
-                for t in range(first, window_phase + grace, tick)
-                if t % period < slot
-            ]
-            assert logging_ticks, (
-                f"a head start opening at phase {window_phase} (mod {period}) with "
-                f"timer phase {tick_phase} would emit the skip line ZERO times "
-                f"across its {grace}s: no tick lands in a logging slot"
-            )
-
-
-def test_staleness_pass_proceeds_when_fleet_deploy_gate_open(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """staleness_pass proceeds to its existing detection path when the
-    fleet-deploy gate is open (disabled, or the clock is absent/elapsed):
-    _enumerate_running_units must still be consulted.
-    """
-    wdog = _load_watchdog()
-    enumerated: list[str] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100  # older than grace
-
-    def fake_enumerate():
-        enumerated.append("called")
-        return []
-
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", fake_enumerate)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert enumerated == ["called"], (
-        "staleness_pass must still reach enumeration when the fleet-deploy gate is open"
-    )
-
-
-def test_staleness_head_start_anchored_on_fleet_min_interval_expiry_real_clock_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """ACCEPTANCE (task 4754, FLEET tier): the head start is measured from
-    min-interval EXPIRY, not from the newest watched commit — driven through a
-    REAL on-disk fleet-deploy clock file.
-
-    Neither _within_fleet_deploy_min_interval nor
-    _within_fleet_staleness_head_start is monkeypatched here: both gates must
-    evaluate the real _read_last_fleet_deploy_epoch() file read, which is what
-    makes this an anchor test rather than a restatement of a stub. Uses the
-    _fleet_fake_run harness defined below (resolved at call time) exactly as
-    test_boundary1_staleness_inside_window_real_clock_file does.
-
-    The newest watched commit is pinned SIX HOURS old, so the RETAINED
-    commit-age grace is wide open in both halves and only the new anchor can
-    decide the outcome. "now" is pinned to a SKIP_LOG_INTERVAL_SECS bucket
-    boundary so the skip line is guaranteed and cannot flake on the throttle
-    (the same trick test_boundary1_staleness_inside_window_real_clock_file
-    uses); the mid-bucket suppression half lives in
-    test_staleness_pass_suppresses_head_start_skip_log_outside_log_bucket.
-
-    Half (a) is the KNOWN-RED half before this task lands: today the
-    min-interval has expired and the commit is hours old, so every gate is
-    open and the pass delegates a fleet redeploy the instant the 8h window
-    opens — beating the polite event-driven coordinator by poll cadence. Half
-    (b) passes today and is the non-regression half: once the head start has
-    genuinely elapsed the backstop must still act.
-    """
-    wdog = _load_watchdog()
-
-    now = wdog.SKIP_LOG_INTERVAL_SECS * 1000.0
-    commit_epoch = int(now) - 6 * 3600  # HOURS old: the commit-age grace is wide open
-    unit = "orchestrator-know-live.service"
-
-    def run_pass_with_clock_age(age_secs: float) -> tuple[list[list[str]], list[str]]:
-        """Drive staleness_pass with the fleet clock stamped *age_secs* ago."""
-        clock_file = tmp_path / f"clock_{int(age_secs)}.json"
-        clock_file.write_text(
-            json.dumps({"ts": now - age_secs, "iso": "2026-08-26T00:00:00+00:00"})
-        )
-        monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-        monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-
-        recorded_calls: list[list[str]] = []
-        log_messages: list[str] = []
-        fake_run = _fleet_fake_run(
-            units=[unit],
-            commit_epoch=commit_epoch,
-            start_epochs={unit: commit_epoch - 100},  # genuinely stale
-            recorded_calls=recorded_calls,
-            log_messages=log_messages,
-        )
-        monkeypatch.setattr(subprocess, "run", fake_run)
-        monkeypatch.setattr(wdog.time, "time", lambda: now)
-        monkeypatch.setattr(
-            wdog.time, "clock_gettime", lambda _clk_id: _E2E_CLOCK_MONOTONIC_NOW
-        )
-
-        wdog.staleness_pass()
-        return recorded_calls, log_messages
-
-    # --- (a) 300s past min-interval expiry: inside the head start, hold off.
-    inside_calls, inside_logs = run_pass_with_clock_age(
-        wdog.ORCH_RESTART_MIN_INTERVAL_SECS + 300
-    )
-
-    assert not any(c[0] == "systemd-run" for c in inside_calls), (
-        f"must not delegate a fleet redeploy 300s after the min-interval window "
-        f"opened — the coordinator's {wdog.STALENESS_GRACE_SECS}s head start is "
-        f"still running; got {inside_calls}"
-    )
-    assert not any(
-        c[:3] == ["systemctl", "--user", "list-units"] for c in inside_calls
-    ), f"the head-start gate must return before enumeration; got {inside_calls}"
-    _assert_zero_mutating_calls(inside_calls)
-    assert any(
-        "skip" in m and str(wdog.STALENESS_GRACE_SECS) in m for m in inside_logs
-    ), f"Expected a skip log line naming the head start: {inside_logs}"
-
-    # --- (b) head start elapsed: the backstop is released and must act.
-    past_calls, _past_logs = run_pass_with_clock_age(
-        wdog.ORCH_RESTART_MIN_INTERVAL_SECS + wdog.STALENESS_GRACE_SECS + 60
-    )
-
-    delegate_calls = [c for c in past_calls if c[0] == "systemd-run"]
-    assert len(delegate_calls) == 1, (
-        f"once the head start has elapsed the backstop must delegate exactly one "
-        f"fleet redeploy for the stale {unit}; got {delegate_calls}"
-    )
-
-
-@pytest.mark.parametrize("clock_state", ["absent", "corrupt"])
-def test_staleness_pass_head_start_fails_open_on_unreadable_fleet_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, clock_state: str
-) -> None:
-    """ACCEPTANCE (task 4754): a missing/corrupt fleet clock still lets the
-    backstop act — the head start must fail OPEN.
-
-    This is the regression pin for the direction the task names as its main
-    risk. A fail-CLOSED head start plus an unreadable clock would silence the
-    fleet staleness backstop PERMANENTLY and INVISIBLY: with no readable
-    stamp there is no window-open instant, so a gate that answered "still
-    inside the head start" would answer that on every tick forever. That is
-    the exact direction scripts/_watchdog_state.py::within_min_interval
-    documents itself as failing away from, and routing the new gate through it
-    is what makes this true by construction rather than by re-derivation.
-
-    Drives the WHOLE pass with neither clock gate monkeypatched, so both the
-    min-interval gate and the head-start gate evaluate the real (failing) file
-    read. A later "tighten the gate" edit that inverts either fail direction
-    breaks this test.
-    """
-    wdog = _load_watchdog()
-
-    clock_file = tmp_path / "unreadable.json"
-    if clock_state == "corrupt":
-        clock_file.write_text("{not-json")
-    # "absent": deliberately never created.
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-
-    now = wdog.SKIP_LOG_INTERVAL_SECS * 1000.0
-    commit_epoch = int(now) - 6 * 3600  # hours old: the commit-age grace is wide open
-    unit = "orchestrator-know-live.service"
-
-    recorded_calls: list[list[str]] = []
-    log_messages: list[str] = []
-    fake_run = _fleet_fake_run(
-        units=[unit],
-        commit_epoch=commit_epoch,
-        start_epochs={unit: commit_epoch - 100},  # genuinely stale
-        recorded_calls=recorded_calls,
-        log_messages=log_messages,
-    )
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog.time, "clock_gettime", lambda _clk_id: _E2E_CLOCK_MONOTONIC_NOW)
-
-    wdog.staleness_pass()
-
-    delegate_calls = [c for c in recorded_calls if c[0] == "systemd-run"]
-    assert len(delegate_calls) == 1, (
-        f"an {clock_state} fleet clock must not silence the staleness backstop — "
-        f"expected exactly one delegation, got {delegate_calls}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# staleness_pass END-TO-END tests (δ task 2027, scenarios 1-4)
-#
-# α's staleness_pass tests above stub every helper function directly
-# (_enumerate_running_units, is_unit_enabled, _unit_start_elapsed_secs,
-# _newest_watched_commit_epoch, _unit_start_epoch). These tests
-# drive staleness_pass() through the REAL helpers against a single injected
-# fake subprocess.run — extending the report()-tests' argv-shape-dispatch
-# pattern (below) with is-enabled, the monotonic elapsed-secs show call,
-# a revive's reset-failed/restart sequence, and systemd-cat (log()) —
-# with wdog.time.time and wdog.time.clock_gettime controlled. This is the
-# strictly-higher integration level the δ gate calls for: it validates that
-# the real helpers' parsing composes correctly with staleness_pass's decision
-# logic, not just that the decision logic is correct given pre-decided inputs.
-# ---------------------------------------------------------------------------
-
-# Fixed CLOCK_MONOTONIC "now" used by _fleet_fake_run below to realize a
-# desired per-unit elapsed-secs via the paired ExecMainStartTimestampMonotonic
-# value — callers must monkeypatch wdog.time.clock_gettime to this constant.
-_E2E_CLOCK_MONOTONIC_NOW = 1_000_000.0
-
-
-def _fleet_fake_run(
-    *,
-    units: list[str],
-    commit_epoch: int,
-    start_epochs: dict[str, int],
-    recorded_calls: list[list[str]],
-    log_messages: list[str],
-    enabled: dict[str, bool] | None = None,
-    elapsed_secs: dict[str, float] | None = None,
-):
-    """Build a fake subprocess.run for staleness_pass() end-to-end tests.
-
-    Dispatches on argv shape (extends the report()-tests' dispatcher below
-    with the mutating/log calls staleness_pass can also issue): list-units /
-    is-enabled / the two distinct ``systemctl show`` calls (monotonic
-    elapsed-secs, realtime start epoch) / git log / a revive's
-    reset-failed/restart sequence (retained here for any test that also
-    exercises liveness) / the systemd-run fleet-restart
-    delegation (task 2396) / systemd-cat (log()). Unhandled argv shapes fail
-    the test outright rather than returning a default result, so a change to
-    the real helpers' argv is caught here instead of silently driving
-    staleness_pass() off a wrong assumption.
-
-    ``enabled`` defaults every unit to enabled (True); ``elapsed_secs``
-    defaults every unit to 300.0s (past STARTUP_GRACE_SECS=120).
-    """
-    enabled = {} if enabled is None else enabled
-    elapsed_secs = {} if elapsed_secs is None else elapsed_secs
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "is-enabled"]:
-            unit = cmd[-1]
-            rc = 0 if enabled.get(unit, True) else 1
-            return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"] and (
-            "ExecMainStartTimestampMonotonic" in cmd
-        ):
-            unit = cmd[3]
-            secs = elapsed_secs.get(unit, 300.0)
-            start_mono_us = int((_E2E_CLOCK_MONOTONIC_NOW - secs) * 1_000_000)
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=f"ExecMainStartTimestampMonotonic={start_mono_us}\n",
-                stderr="",
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"] and "--timestamp=unix" in cmd:
-            unit = cmd[3]
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epochs[unit]}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        if cmd[:3] in (
-            ["systemctl", "--user", "stop"],
-            ["systemctl", "--user", "reset-failed"],
-            ["systemctl", "--user", "start"],
-        ):
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[0] == "systemd-run":
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        if cmd[0] == "systemd-cat":
-            log_messages.append(str(kwargs.get("input", "")))
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside staleness_pass() e2e: {cmd}")
-
-    return fake_run
-
-
-def test_staleness_pass_e2e_restarts_stale_unit_then_converges(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Scenario 1 (I6): end-to-end, staleness_pass() delegates a fleet restart
-    for a unit whose real start epoch predates the newest watched commit,
-    logs a WARNING naming it, and self-clears on the very next pass once the
-    unit reads fresh again.
-
-    Unlike test_staleness_pass_core (which stubs every helper), this drives
-    _enumerate_running_units, is_unit_enabled, _unit_start_elapsed_secs,
-    _newest_watched_commit_epoch, and _unit_start_epoch all through ONE
-    injected fake subprocess.run — the integration level above α's
-    helper-stubbed unit test. The delegated systemd-run call itself is also
-    driven through the same fake (task 2396 step-11), rather than stubbing
-    _delegate_fleet_restart, so this test additionally pins the real argv
-    _delegate_fleet_restart builds.
-    """
-    wdog = _load_watchdog()
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100  # older than grace
-
-    unit = "orchestrator-know-live.service"
-    start_epochs = {unit: commit_epoch - 100}  # started before the commit -> stale
-
-    recorded_calls: list[list[str]] = []
-    log_messages: list[str] = []
-    fake_run = _fleet_fake_run(
-        units=[unit],
-        commit_epoch=commit_epoch,
-        start_epochs=start_epochs,
-        recorded_calls=recorded_calls,
-        log_messages=log_messages,
-    )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog.time, "clock_gettime", lambda _clk_id: _E2E_CLOCK_MONOTONIC_NOW)
-
-    wdog.staleness_pass()
-
-    delegate_calls = [c for c in recorded_calls if c[0] == "systemd-run"]
-    assert len(delegate_calls) == 1, (
-        f"Expected exactly one systemd-run delegation for {unit}; got {delegate_calls}"
-    )
-    argv = delegate_calls[0]
-    assert any(a.endswith("scripts/restart-all-orchestrators.sh") for a in argv), (
-        f"Delegated systemd-run argv must invoke restart-all-orchestrators.sh: {argv}"
-    )
-    assert "--drain" in argv, f"Delegated systemd-run argv must pass --drain: {argv}"
-    assert any(("WARNING" in m and unit in m) for m in log_messages), (
-        f"Expected a WARNING log line naming {unit}: {log_messages}"
-    )
-
-    # --- I6 convergence: a real restart would refresh the unit's start
-    # epoch, so flip it to newer-than-commit and run staleness_pass() again —
-    # no further delegation must be issued (stateless self-clear).
-    recorded_calls.clear()
-    start_epochs[unit] = commit_epoch + 50
-
-    wdog.staleness_pass()
-
-    delegate_calls_2 = [c for c in recorded_calls if c[0] == "systemd-run"]
-    assert delegate_calls_2 == [], (
-        f"staleness_pass must self-clear once {unit} reads fresh; got {delegate_calls_2}"
-    )
-
-
-def test_staleness_pass_e2e_commit_grace_suppresses_all_restarts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Scenario 2 (I5, end-to-end): a commit younger than STALENESS_GRACE_SECS
-    performs zero mutating systemctl calls and never even enumerates units,
-    even though the running unit's real start epoch predates the commit.
-    """
-    wdog = _load_watchdog()
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - 300  # younger than STALENESS_GRACE_SECS=1800
-
-    unit = "orchestrator-know-live.service"
-    start_epochs = {unit: commit_epoch - 100}  # would be stale but for the grace gate
-
-    recorded_calls: list[list[str]] = []
-    log_messages: list[str] = []
-    fake_run = _fleet_fake_run(
-        units=[unit],
-        commit_epoch=commit_epoch,
-        start_epochs=start_epochs,
-        recorded_calls=recorded_calls,
-        log_messages=log_messages,
-    )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog.time, "clock_gettime", lambda _clk_id: _E2E_CLOCK_MONOTONIC_NOW)
-
-    wdog.staleness_pass()
-
-    assert not any(c[:3] == ["systemctl", "--user", "list-units"] for c in recorded_calls), (
-        f"commit-grace gate must return before enumerating units; got {recorded_calls}"
-    )
-    _assert_zero_mutating_calls(recorded_calls)
-
-
-def test_staleness_pass_e2e_fresh_unit_not_restarted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scenario 3 (I5, end-to-end): a unit whose real start epoch is newer than
-    the newest watched commit performs zero mutating systemctl calls and zero
-    fleet-restart delegations.
-    """
-    wdog = _load_watchdog()
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100  # older than grace
-
-    unit = "orchestrator-know-live.service"
-    start_epochs = {unit: commit_epoch + 100}  # fresh: started after the commit
-
-    recorded_calls: list[list[str]] = []
-    log_messages: list[str] = []
-    fake_run = _fleet_fake_run(
-        units=[unit],
-        commit_epoch=commit_epoch,
-        start_epochs=start_epochs,
-        recorded_calls=recorded_calls,
-        log_messages=log_messages,
-    )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog.time, "clock_gettime", lambda _clk_id: _E2E_CLOCK_MONOTONIC_NOW)
-
-    wdog.staleness_pass()
-
-    assert recorded_calls, "fresh-unit scenario must still drive real subprocess calls"
-    _assert_zero_mutating_calls(recorded_calls)
-    assert not any(c[0] == "systemd-run" for c in recorded_calls), (
-        f"A fresh unit must not trigger a fleet-restart delegation; got {recorded_calls}"
-    )
-
-
-def test_staleness_pass_e2e_disabled_unit_not_restarted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Scenario 4 (I5, end-to-end): a disabled unit that is otherwise
-    stale-beyond-grace performs zero mutating systemctl calls and zero
-    fleet-restart delegations — operator intent (is-enabled) is respected
-    before the staleness comparison ever runs against that unit.
-    """
-    wdog = _load_watchdog()
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100  # older than grace
-
-    unit = "orchestrator-know-live.service"
-    start_epochs = {unit: commit_epoch - 100}  # stale-beyond-grace, but for is-enabled
-
-    recorded_calls: list[list[str]] = []
-    log_messages: list[str] = []
-    fake_run = _fleet_fake_run(
-        units=[unit],
-        commit_epoch=commit_epoch,
-        start_epochs=start_epochs,
-        recorded_calls=recorded_calls,
-        log_messages=log_messages,
-        enabled={unit: False},
-    )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog.time, "clock_gettime", lambda _clk_id: _E2E_CLOCK_MONOTONIC_NOW)
-
-    wdog.staleness_pass()
-
-    _assert_zero_mutating_calls(recorded_calls)
-    assert not any(c[0] == "systemd-run" for c in recorded_calls), (
-        f"A disabled unit must not trigger a fleet-restart delegation; got {recorded_calls}"
-    )
-
-    # Positive confirmation that the DISABLED gate — not empty enumeration or
-    # an early commit-grace return — is what suppressed the restart: an
-    # is-enabled call must have been recorded for the unit, ...
-    is_enabled_calls = [
-        c
-        for c in recorded_calls
-        if c[:3] == ["systemctl", "--user", "is-enabled"] and c[-1] == unit
-    ]
-    assert is_enabled_calls, (
-        f"Expected an is-enabled call recorded for {unit}, proving the disabled "
-        f"gate actually evaluated this unit; recorded calls: {recorded_calls}"
-    )
-    # ...and no staleness-comparison show call (monotonic elapsed or realtime
-    # start epoch) may have been made against it, proving is-enabled=False
-    # short-circuited BEFORE the staleness comparison ever ran.
-    staleness_show_calls = [
-        c
-        for c in recorded_calls
-        if c[:3] == ["systemctl", "--user", "show"]
-        and c[3] == unit
-        and {"ExecMainStartTimestampMonotonic", "ExecMainStartTimestamp"} & set(c)
-    ]
-    assert staleness_show_calls == [], (
-        f"is-enabled=False must short-circuit before any staleness-comparison "
-        f"show call for {unit}; got {staleness_show_calls}"
-    )
-
-
-def _assert_zero_mutating_calls(recorded_calls: list[list[str]]) -> None:
-    """Assert no recorded argv contains a mutating systemctl verb.
-
-    Mirrors test_report_mixed_fleet_returns_1_and_lists_all_units's
-    mutating-verbs check (report()'s I7 read-only guarantee) — reused here
-    for staleness_pass()'s restraint gates (I5).
-    """
-    mutating_verbs = {"stop", "start", "restart", "reset-failed"}
-    for call in recorded_calls:
-        for token in call:
-            assert token not in mutating_verbs, (
-                f"staleness_pass() must perform zero mutating systemctl calls in this "
-                f"restraint scenario; saw {call}"
-            )
-
-
-# ---------------------------------------------------------------------------
-# report() tests
-# ---------------------------------------------------------------------------
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    host: FakeHost,
+    heartbeats: dict[str, dict | None] | None = None,
+) -> _Report:
+    """report(host) with every live read guarded; a row's tokens end RESTARTS LIVENESS VERDICT DEPLOY-AGE MERGE-IDLE WOULD-DEFER."""
+    journal = _guard_live_reads(wdog, monkeypatch)
+    _write_heartbeats(monkeypatch, tmp_path, heartbeats or {})
+    rc = wdog.report(host)
+    report = _Report(rc, capsys.readouterr().out, journal)
+    assert host.mutating_calls == 0, "report() mutates nothing (I7)"
+    return report
 
 
 def test_report_mixed_fleet_returns_1_and_lists_all_units(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
-    """report() lists every unit with a verdict, returns 1 if any is stale, mutates nothing (I7).
-
-    Drives report() through its REAL helpers (_enumerate_running_units,
-    _newest_watched_commit_epoch, _unit_start_epoch) against a single faked
-    subprocess.run, dispatching on argv shape. This way recorded_calls captures the actual systemctl/git argv
-    report() drives, so the "zero mutating calls" assertion below is
-    meaningful — a prior version of this test monkeypatched all three
-    helpers directly, so subprocess.run was never invoked inside report()
-    and that assertion passed vacuously (recorded_calls was always empty).
-    """
     wdog = _load_watchdog()
+    units = [synthetic_unit(f"unit{i}") for i in range(6)]
+    host = _report_host(*units, stale=units[:1])
 
-    commit_epoch = 1_800_000_000
-    units = [f"orchestrator-unit{i}.service" for i in range(6)]
-    # unit0 is stale; the rest are fresh.
-    start_epochs = {units[0]: commit_epoch - 100}
-    for u in units[1:]:
-        start_epochs[u] = commit_epoch + 100
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    recorded_calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            unit = cmd[3]
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epochs[unit]}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 1, "report() must return 1 when any unit is stale"
-
-    captured = capsys.readouterr()
-    for u in units:
-        assert u in captured.out, f"report() output must list {u}: {captured.out}"
-    assert "stale" in captured.out
-    assert "fresh" in captured.out
-
-    assert recorded_calls, (
-        "report() must have driven subprocess.run through its real helpers "
-        "for this assertion to mean anything"
-    )
-    mutating_verbs = {"stop", "start", "restart", "reset-failed"}
-    for call in recorded_calls:
-        for token in call:
-            assert token not in mutating_verbs, (
-                f"report() must perform zero mutating systemctl calls; saw {call}"
-            )
-
-
-def test_report_all_fresh_returns_0(monkeypatch: pytest.MonkeyPatch) -> None:
-    """report() returns 0 when every unit is fresh."""
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    units = [f"orchestrator-unit{i}.service" for i in range(6)]
-    start_epochs = {u: commit_epoch + 100 for u in units}
-
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: list(units))
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda u: start_epochs[u])
-
-    assert wdog.report(FakeHost()) == 0
-
-
-def test_report_unknown_verdict_does_not_force_exit_1(monkeypatch: pytest.MonkeyPatch) -> None:
-    """report() returns 0 when verdicts are 'unknown' (undeterminable), not forced to 1.
-
-    An 'unknown' verdict (either epoch undeterminable) must not be treated as
-    a failure signal — only a confirmed-stale unit should force exit 1.
-    """
-    wdog = _load_watchdog()
-    units = ["orchestrator-x.service"]
-
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: list(units))
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: None)  # undeterminable
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda u: 12345)
-
-    assert wdog.report(FakeHost()) == 0
-
-
-def test_report_includes_deploy_age_column(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """report() gains a DEPLOY-AGE column: the fleet-wide age since the
-    shared fleet-deploy clock (task 2396 β), rendered in hours to one
-    decimal and repeated on every row — like the existing NEWEST WATCHED
-    COMMIT column. Pre-existing UNIT/START/NEWEST WATCHED COMMIT/VERDICT
-    columns must still be present. Fails today: report() has no DEPLOY-AGE
-    column yet.
-    """
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    unit = "orchestrator-unit0.service"
-    start_epoch = commit_epoch + 100  # fresh
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{unit} loaded active running desc\n", stderr=""
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epoch}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    now = 2_000_000_000.0
-    clock_file = tmp_path / "clock.json"
-    clock_file.write_text(
-        f'{{"ts": {now - 3 * 3600}, "iso": "2026-07-15T21:00:00+00:00"}}'
-    )
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    wdog.report(FakeHost())
-
-    captured = capsys.readouterr()
-    header_line = next(line for line in captured.out.splitlines() if line.startswith("UNIT"))
-    for col in ("UNIT", "START", "NEWEST WATCHED COMMIT", "VERDICT", "DEPLOY-AGE"):
-        assert col in header_line, f"expected column {col!r} in header: {header_line!r}"
-
-    unit_line = next(line for line in captured.out.splitlines() if line.startswith(unit))
-    assert "3.0h" in unit_line, f"expected DEPLOY-AGE ~3.0h in row: {unit_line!r}"
-
-
-def test_report_deploy_age_unknown_when_clock_absent(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """DEPLOY-AGE renders 'unknown' when the shared fleet-deploy clock file
-    is absent (no fleet deploy has ever verified fresh, or a fresh checkout
-    with no data/ yet) — mirrors _read_last_fleet_deploy_epoch's fail-open
-    contract. Fails today: report() has no DEPLOY-AGE column yet.
-    """
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    unit = "orchestrator-unit0.service"
-    start_epoch = commit_epoch + 100  # fresh
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{unit} loaded active running desc\n", stderr=""
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epoch}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent.json"))
-    monkeypatch.setattr(wdog.time, "time", lambda: 2_000_000_000.0)
-
-    wdog.report(FakeHost())
-
-    captured = capsys.readouterr()
-    unit_line = next(line for line in captured.out.splitlines() if line.startswith(unit))
-    assert "unknown" in unit_line, f"expected DEPLOY-AGE 'unknown' in row: {unit_line!r}"
-
-
-def test_report_includes_merge_idle_and_would_defer_columns(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """report() gains MERGE-IDLE (idle/busy/stale/absent, matching
-    drain_check.classify exactly) and WOULD-DEFER (yes iff MERGE-IDLE is
-    'busy') columns, populated from real per-unit heartbeat files under a
-    tmp ORCH_FLEET_DIR. Fails today: report() has neither column yet.
-
-    All four units share the same start/commit relationship (fresh) so the
-    pre-existing VERDICT column can't be confused with the new MERGE-IDLE
-    values in this assertion; row values are extracted positionally
-    (the last four whitespace-separated tokens are VERDICT, DEPLOY-AGE,
-    MERGE-IDLE, WOULD-DEFER, in that order) so the START/NEWEST WATCHED
-    COMMIT timestamp columns' embedded spaces can't misalign a naive split.
-    """
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    now = 2_000_000_000.0
-    # unit->(merge_idle, ts_epoch) heartbeat fixture, or None for "no file".
-    # SYNTHETIC names (task 4890): these four feed a local _write_heartbeat
-    # closure, so they name FILES. synthetic_unit(...) still matches the real
-    # `orchestrator-*.service` glob the script enumerates with, so the fake
-    # list-units stdout below stays faithful.
-    units = [
-        synthetic_unit("alpha"),  # idle: fresh + merge_idle=True
-        synthetic_unit("bravo"),  # busy: fresh + merge_idle=False
-        synthetic_unit("charlie"),  # stale: ts_epoch far outside the fresh window
-        synthetic_unit("delta"),  # absent: no heartbeat file at all
-    ]
-    start_epochs = {u: commit_epoch + 100 for u in units}  # all fresh vs. commit
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            unit = cmd[3]
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epochs[unit]}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    # Keep DEPLOY-AGE deterministically 'unknown' — irrelevant to this test.
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
-
-    fleet_dir = tmp_path / "fleet"
-    fleet_dir.mkdir()
-    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
-
-    def _write_heartbeat(unit: str, *, merge_idle: bool, ts_epoch: float) -> None:
-        (fleet_dir / f"{unit}.json").write_text(
-            json.dumps(
-                {
-                    "unit": unit,
-                    "merge_idle": merge_idle,
-                    "depth": 0,
-                    "queue_empty": merge_idle,
-                    "ts_epoch": ts_epoch,
-                }
-            )
-        )
-
-    _write_heartbeat(units[0], merge_idle=True, ts_epoch=now - 10)
-    _write_heartbeat(units[1], merge_idle=False, ts_epoch=now - 10)
-    _write_heartbeat(units[2], merge_idle=True, ts_epoch=now - 100_000)
-    # units[3] ("delta"/absent): deliberately no heartbeat file written.
-
-    wdog.report(FakeHost())
-
-    captured = capsys.readouterr()
-    header_line = next(line for line in captured.out.splitlines() if line.startswith("UNIT"))
-    assert "MERGE-IDLE" in header_line, f"expected MERGE-IDLE in header: {header_line!r}"
-    assert "WOULD-DEFER" in header_line, f"expected WOULD-DEFER in header: {header_line!r}"
-
-    expected_merge = {
-        units[0]: "idle",
-        units[1]: "busy",
-        units[2]: "stale",
-        units[3]: "absent",
+    assert report.rc == 1, "a confirmed-stale running unit sets the exit code"
+    assert {unit: tokens[-4] for unit, tokens in report.rows.items()} == {
+        units[0]: "stale", **{unit: "fresh" for unit in units[1:]}
     }
-    expected_defer = {
-        units[0]: "no",
-        units[1]: "yes",
-        units[2]: "no",
-        units[3]: "no",
+
+
+@pytest.mark.parametrize(("commit", "verdict"), [(_REPORT_COMMIT, "fresh"), (None, "unknown")])
+def test_report_returns_0_unless_a_running_unit_is_confirmed_stale(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    commit: int | None,
+    verdict: str,
+) -> None:
+    """An undeterminable commit reads 'unknown' on every row, which is no failure signal."""
+    wdog = _load_watchdog()
+    units = [synthetic_unit(f"unit{i}") for i in range(3)]
+
+    stale = units[:1] if commit is None else ()
+    host = _report_host(*units, stale=stale, commit=commit)
+
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+
+    assert report.rc == 0
+    assert {tokens[-4] for tokens in report.rows.values()} == {verdict}
+
+
+@pytest.mark.parametrize(("clock", "age"), [(_REPORT_NOW - 3 * 3600, "3.0h"), (None, "unknown")])
+def test_report_deploy_age_is_the_fleet_clocks_age_on_every_row(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    clock: float | None,
+    age: str,
+) -> None:
+    wdog = _load_watchdog()
+    host = _report_host(synthetic_unit("unit0"), synthetic_unit("unit1"))
+    if clock is not None:
+        host.clocks[FLEET_DEPLOY_CLOCK] = clock
+
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+
+    for column in ("UNIT", "START", "NEWEST WATCHED COMMIT", "VERDICT", "DEPLOY-AGE"):
+        assert column in report.header, report.header
+    assert {tokens[-3] for tokens in report.rows.values()} == {age}
+    assert (FLEET_DEPLOY_CLOCK,) in host.called("read_clock")
+
+
+def test_report_merge_idle_and_would_defer_predict_the_drain_gate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """MERGE-IDLE is drain_check.classify's verdict on the unit's heartbeat; only 'busy' defers."""
+    wdog = _load_watchdog()
+    idle, busy, stale, absent = (synthetic_unit(n) for n in ("alpha", "bravo", "charlie", "delta"))
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(idle, busy, stale, absent),
+        {
+            idle: {"ts_epoch": _REPORT_NOW - 10},
+            busy: {"merge_idle": False, "queue_empty": False, "ts_epoch": _REPORT_NOW - 10},
+            stale: {"ts_epoch": _REPORT_NOW - 100_000},
+            absent: None,
+        },
+    )
+
+    assert "MERGE-IDLE" in report.header and "WOULD-DEFER" in report.header
+    assert {unit: tokens[-2:] for unit, tokens in report.rows.items()} == {
+        idle: ["idle", "no"], busy: ["busy", "yes"], stale: ["stale", "no"], absent: ["absent", "no"]
     }
-    for unit in units:
-        line = next(entry for entry in captured.out.splitlines() if entry.startswith(unit))
-        tokens = line.split()
-        _verdict_tok, _deploy_age_tok, merge_tok, defer_tok = tokens[-4:]
-        assert merge_tok == expected_merge[unit], (
-            f"{unit}: expected MERGE-IDLE={expected_merge[unit]!r}, got {merge_tok!r} "
-            f"in line {line!r}"
-        )
-        assert defer_tok == expected_defer[unit], (
-            f"{unit}: expected WOULD-DEFER={expected_defer[unit]!r}, got {defer_tok!r} "
-            f"in line {line!r}"
-        )
 
 
 def _fleet_dir_unresolvable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3034,348 +1658,345 @@ def test_report_merge_idle_degrades_to_unknown_when_the_heartbeat_lookup_raises(
     tmp_path: pathlib.Path,
     arm_failure: Callable[[pytest.MonkeyPatch], None],
 ) -> None:
-    """_classify_unit_heartbeat's fail-soft branch (scripts/orchestrator-
-    watchdog.py): when locating or reading the unit's heartbeat raises for any
-    reason, report() must still complete rather than crash, render
-    MERGE-IDLE='unknown' with WOULD-DEFER='no' for the affected row (never
-    silently drop the row, never guess a verdict), and log a WARNING naming
-    the swallowed exception -- honoring the loud-over-silent-degradation norm.
-
-    Two failure points, one per case. fleet-dir-unresolvable is the real way
-    resolving C1's HEARTBEAT_DIR fails: no ORCH_FLEET_DIR and no main checkout
-    for shared.fleet_coordination.fleet_home to find. It would go red if a
-    refactor moved that resolution out of the try, e.g. to resolve once per
-    report() run. drain-check-raises fails inside the lazily imported
-    drain_check instead.
-
-    Regression lock for the except-block in _classify_unit_heartbeat, which
-    the four real-heartbeat-file cases above (idle/busy/stale/absent) never
-    exercise -- a future refactor that turned the swallow into a crash, or
-    that dropped the WARNING, would otherwise pass CI.
-    """
+    """The row stays, reads unknown / no, and one WARNING names the swallowed exception."""
     wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    now = 2_000_000_000.0
-    unit = "orchestrator-foxtrot.service"
-    start_epoch = commit_epoch + 100  # fresh vs. commit -- irrelevant to this test
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{unit} loaded active running desc\n", stderr=""
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epoch}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
+    unit = synthetic_unit("foxtrot")
+    host = _report_host(unit)
+    journal = _guard_live_reads(wdog, monkeypatch)
     arm_failure(monkeypatch)
 
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
+    rc = wdog.report(host)
 
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 0
-    captured = capsys.readouterr()
-    line = next(entry for entry in captured.out.splitlines() if entry.startswith(unit))
-    tokens = line.split()
-    _verdict_tok, _deploy_age_tok, merge_tok, defer_tok = tokens[-4:]
-    assert merge_tok == "unknown", (
-        f"expected MERGE-IDLE='unknown' when the heartbeat lookup raises, got {merge_tok!r} "
-        f"in line {line!r}"
-    )
-    assert defer_tok == "no", (
-        f"expected WOULD-DEFER='no' when MERGE-IDLE is unknown, got {defer_tok!r} "
-        f"in line {line!r}"
-    )
+    report = _Report(rc, capsys.readouterr().out, journal)
+    assert report.rc == 0
+    assert report.rows[unit][-2:] == ["unknown", "no"]
     assert any(
-        "WARNING" in msg and "_classify_unit_heartbeat" in msg for msg in logged
-    ), f"expected a WARNING naming _classify_unit_heartbeat's swallowed exception, got {logged!r}"
+        line.startswith("WARNING") and "_classify_unit_heartbeat" in line for line in journal
+    ), journal
 
 
-def test_report_extended_columns_stay_read_only(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+def test_report_restarts_column_renders_nrestarts_and_result_left_of_verdict(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
-    """I8 guard: report(), now populating DEPLOY-AGE/MERGE-IDLE/WOULD-DEFER,
-    still performs zero mutating systemctl calls and never writes the shared
-    fleet-deploy clock file.
-
-    Pre-seeds BOTH the clock file (with a sentinel payload, captured
-    byte-for-byte) and a per-unit heartbeat under a tmp ORCH_FLEET_DIR — so
-    the new columns are actually populated from real reads, not the
-    trivially-true empty/absent path — before driving report() through its
-    real helpers with a recording fake subprocess.run. Regression lock for
-    the read-only contract, independent of the mixed-fleet acceptance test
-    (scenario 9) added later.
-    """
+    """Task 8270: one whitespace-free token per unit, '?' for a field systemd did not report."""
     wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    now = 2_000_000_000.0
-    unit = synthetic_unit("echo")  # SYNTHETIC: a heartbeat FILE is written for it
-    start_epoch = commit_epoch + 100  # fresh
-
-    recorded_calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{unit} loaded active running desc\n", stderr=""
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epoch}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    clock_file = tmp_path / "clock.json"
-    clock_payload = '{"ts": 1783000000.0, "iso": "2026-07-16T00:00:00+00:00"}'
-    clock_file.write_text(clock_payload)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-
-    fleet_dir = tmp_path / "fleet"
-    fleet_dir.mkdir()
-    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
-    (fleet_dir / f"{unit}.json").write_text(
-        json.dumps(
-            {
-                "unit": unit,
-                "merge_idle": True,
-                "depth": 0,
-                "queue_empty": True,
-                "ts_epoch": now - 10,
-            }
-        )
+    looping, stuck, unreadable = (
+        synthetic_unit(n) for n in ("restarts-looping", "restarts-stuck", "restarts-unreadable")
     )
-    host = FakeHost()
-    host.install_socket(unit, 8197)
+    host = _report_host(looping, stuck, unreadable)
+    _restarts(host, looping, 3)
+    _restarts(host, stuck, 10, "start-limit-hit")
+    del host.systemd.props[unreadable]["NRestarts"], host.systemd.props[unreadable]["Result"]
 
-    exit_code = wdog.report(host)
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    assert exit_code == 0
-    assert recorded_calls, "report() must have driven subprocess.run for this test to mean anything"
-    _assert_zero_mutating_calls(recorded_calls)
-    assert host.called("installed_sockets"), "the LIVENESS column must have read the host"
-    assert host.mutating_calls == 0
-    assert clock_file.read_text() == clock_payload, (
-        "report() must never write the shared fleet-deploy clock file"
-    )
-
-
-# ---------------------------------------------------------------------------
-# RESTARTS column (task 8270)
-#
-# NRestarts/Result per unit, one whitespace-free token left of LIVENESS and
-# VERDICT, so the whitespace-positional readers above keep their indices
-# (tokens[-4:] is still VERDICT/DEPLOY-AGE/MERGE-IDLE/WOULD-DEFER).
-# ---------------------------------------------------------------------------
-
-
-def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    wdog = _load_watchdog()
-    commit_epoch = 1_800_000_000
-    looping = synthetic_unit("restarts-looping")
-    stuck = synthetic_unit("restarts-stuck")
-    unreadable = synthetic_unit("restarts-unreadable")
-    restart_answers = {
-        looping: "Result=success\nNRestarts=3\n",
-        stuck: "Result=start-limit-hit\nNRestarts=10\n",
+    assert report.rc == 0, "staleness alone decides the exit code"
+    assert report.header.index("RESTARTS") < report.header.index("VERDICT")
+    assert {unit: tokens[-6] for unit, tokens in report.rows.items()} == {
+        looping: "3/success", stuck: "10/start-limit-hit", unreadable: "?/?"
     }
-    recorded_calls: list[list[str]] = []
-
-    def fake_run(cmd, **_kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(
-                f"{u} loaded active running desc\n" for u in (looping, stuck, unreadable)
-            )
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"] and _RESTARTS_PROP in cmd:
-            unit = cmd[3]
-            if unit not in restart_answers:
-                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such unit")
-            return subprocess.CompletedProcess(cmd, 0, stdout=restart_answers[unit], stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{commit_epoch + 100}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    journal: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(journal))
-
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 0, "staleness alone decides the exit code"
-    warnings = [line for line in journal if line.startswith("WARNING: ")]
-    assert len(warnings) == 1 and unreadable in warnings[0] and "no such unit" in warnings[0], (
-        f"the one unreadable NRestarts/Result probe journals one WARNING naming it: {journal}"
-    )
-    lines = capsys.readouterr().out.splitlines()
-    header = next(line for line in lines if line.startswith("UNIT"))
-    assert "RESTARTS" in header
-    assert header.index("RESTARTS") < header.index("VERDICT")
-    rows = {line.split()[0]: line.split() for line in lines if line.split()[:1]}
-    expected = {looping: "3/success", stuck: "10/start-limit-hit", unreadable: "?/?"}
-    for unit, restarts in expected.items():
-        tokens = rows[unit]
-        assert tokens[-4] == "fresh", tokens
-        assert tokens[-6] == restarts, tokens
-    systemctl_verbs = {c[2] for c in recorded_calls if c[:1] == ["systemctl"]}
-    assert systemctl_verbs <= {"list-units", "show"}, systemctl_verbs
-
-
-# ---------------------------------------------------------------------------
-# LIVENESS column (row 17's report half)
-#
-# What this tick's FLEET_TIER liveness pass would do with each unit, from the
-# installed-socket enumeration and gates the pass itself walks; `unwatched` is a
-# running unit with no installed socket. One token between RESTARTS and VERDICT.
-# ---------------------------------------------------------------------------
-
-
-def _report_run(running: Sequence[str], recorded_calls: list[list[str]], commit_epoch: int):
-    """A report()-shaped subprocess.run: *running* are listed and started after *commit_epoch*.
-
-    Any other unit is stopped and, as systemd keeps it on an inactive unit,
-    still reports its last ExecMainStartTimestamp, from before *commit_epoch*.
-    """
-
-    def fake_run(cmd, **_kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in running)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"] and _RESTARTS_PROP in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="Result=success\nNRestarts=0\n", stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            started = commit_epoch + 100 if cmd[3] in running else commit_epoch - 1000
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{started}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    return fake_run
-
-
-def _report_rows(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    host: FakeHost,
-    running: Sequence[str],
-) -> tuple[str, dict[str, list[str]], list[list[str]]]:
-    """Run report(host) over *running*; return its header, its rows' tokens by unit, and the argv it ran."""
-    recorded_calls: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", _report_run(running, recorded_calls, 1_800_000_000))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    assert wdog.report(host) == 0
-
-    lines = capsys.readouterr().out.splitlines()
-    header = next(line for line in lines if line.startswith("UNIT"))
-    rows = lines[lines.index(header) + 1 :]
-    return header, {row.split()[0]: row.split() for row in rows}, recorded_calls
+    for unit in (looping, stuck, unreadable):
+        assert (unit, *crash_loop.RESTART_STATUS_PROPS) in host.called("show")
 
 
 def test_report_liveness_column_sits_between_restarts_and_verdict(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
     wdog = _load_watchdog()
     unit = synthetic_unit("liveness-header")
-    host = FakeHost()
-    host.install_socket(unit, 8190)
 
-    header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [unit])
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, _report_host(unit))
 
-    assert header.index("RESTARTS") < header.index("LIVENESS") < header.index("VERDICT"), header
-    tokens = rows[unit]
-    assert tokens[-6:] == ["0/success", "probed", "fresh", tokens[-3], "absent", "no"], tokens
+    assert report.header.index("RESTARTS") < report.header.index("LIVENESS") < report.header.index(
+        "VERDICT"
+    ), report.header
+    tokens = report.rows[unit]
+    assert tokens[-6:] == ["0/success", "probed", "fresh", "unknown", "absent", "no"], tokens
 
 
-def test_report_liveness_column_walks_the_installed_sockets_and_stays_read_only(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_report_rows_are_the_running_units_then_the_installed_ones_that_are_not(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
-    """Running A and B, installed-but-stopped disabled C, and running D with no socket: four rows, C after the running ones."""
+    """Running A and B, installed-but-stopped disabled C, and running D with no socket: four rows, C last."""
     wdog = _load_watchdog()
-    a, b, c, d = (synthetic_unit(stem) for stem in ("liveness-a", "liveness-b", "liveness-c", "liveness-d"))
-    host = FakeHost()
-    host.install_socket(a, 8191)
-    host.install_socket(b, 8192)
+    a, b, c, d = (synthetic_unit(f"liveness-{stem}") for stem in "abcd")
+    host = _report_host(a, b)
     host.install_socket(c, 8193, enabled=False)
+    host.systemd.running.remove(c)
+    host.systemd.props[c]["ExecMainStartTimestamp"] = f"@{_REPORT_COMMIT - 1000}"
+    host.start_unit(d, ago_secs=3600)
+    _restarts(host, d, 0)
 
-    _header, rows, recorded_calls = _report_rows(wdog, monkeypatch, capsys, host, [a, b, d])
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    assert list(rows) == [a, b, d, c]
-    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {
+    assert list(report.rows) == [a, b, d, c]
+    assert {unit: tokens[-5] for unit, tokens in report.rows.items()} == {
         a: "probed", b: "probed", c: "disabled", d: "unwatched"
     }
-    assert rows[c][-4] == "not-running", (
+    assert report.rows[c][-4] == "not-running", (
         "a stopped unit's retained start predates the commit, yet it is a revive "
         "candidate, not a redeploy one, and leaves the exit code at 0"
     )
-    assert host.mutating_calls == 0
+    assert report.rows[d][-4] == "fresh", "an unwatched unit still shows its raw verdict"
+    assert report.rc == 0
     assert not host.called("read_state")
     assert not host.called("port_listening")
-    _assert_zero_mutating_calls(recorded_calls)
-    systemctl_verbs = {call[2] for call in recorded_calls if call[:1] == ["systemctl"]}
-    assert systemctl_verbs <= {"list-units", "show"}, systemctl_verbs
 
 
 def test_report_liveness_column_names_the_gate_that_would_skip_a_unit(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
     wdog = _load_watchdog()
-    leased, young, held = (synthetic_unit(stem) for stem in ("liveness-leased", "liveness-young", "liveness-held"))
-    host = FakeHost()
-    host.install_socket(leased, 8194)
+    leased, young, held = (
+        synthetic_unit(n) for n in ("liveness-leased", "liveness-young", "liveness-held")
+    )
+    host = _report_host(leased, held)
     host.install_socket(young, 8195, ago_secs=30)
-    host.install_socket(held, 8196)
     _restarts(host, held, 10, "start-limit-hit")
     host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(leased, tier=Tier.ORCHESTRATOR_FLEET)
 
-    _header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [leased, young, held])
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {
+    assert {unit: tokens[-5] for unit, tokens in report.rows.items()} == {
         leased: "leased", young: "in-grace", held: "start-limit-hit"
     }
-    assert host.mutating_calls == 0
 
 
 def test_report_liveness_column_is_unknown_not_unwatched_when_no_socket_is_enumerated(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
     """An empty enumeration is how a failed list-unit-files reaches the report, so it proves nothing about any unit."""
     wdog = _load_watchdog()
-    a, b = (synthetic_unit(stem) for stem in ("liveness-empty-a", "liveness-empty-b"))
-    host = FakeHost()
+    a, b = (synthetic_unit(n) for n in ("liveness-empty-a", "liveness-empty-b"))
+    host = _report_host(a, b)
     host.systemd.sockets = []
 
-    _header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [a, b])
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {a: "unknown", b: "unknown"}
-    assert host.mutating_calls == 0
+    assert {unit: tokens[-5] for unit, tokens in report.rows.items()} == {a: "unknown", b: "unknown"}
+
+
+def test_boundary9_report_mixed_fleet_seven_columns(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """Scenario 9 (I8): a stale busy unit and a fresh idle one under a 3h-old fleet clock."""
+    wdog = _load_watchdog()
+    unit_stale, unit_fresh = synthetic_unit("stale"), synthetic_unit("fresh")
+    host = _report_host(unit_stale, unit_fresh, stale=[unit_stale])
+    host.clocks[FLEET_DEPLOY_CLOCK] = _REPORT_NOW - 3 * 3600
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, host,
+        {
+            unit_stale: {"merge_idle": False, "depth": 1, "queue_empty": False},
+            unit_fresh: {},
+        },
+    )
+
+    assert report.rc == 1
+    for column in (
+        "UNIT", "START", "NEWEST WATCHED COMMIT", "VERDICT", "DEPLOY-AGE", "MERGE-IDLE",
+        "WOULD-DEFER",
+    ):
+        assert column in report.header, report.header
+    assert report.rows[unit_stale][-4:] == ["stale", "3.0h", "busy", "yes"]
+    assert report.rows[unit_fresh][-4:] == ["fresh", "3.0h", "idle", "no"]
+
+
+def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """Task 6565 D1: '?' marks an indeterminate sha and '*' a dirty wire path; no block reads 'none'."""
+    wdog = _load_watchdog()
+    clean, flagged, old, missing = (synthetic_unit(n) for n in ("clean", "flagged", "old", "missing"))
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(clean, flagged, old, missing),
+        {
+            clean: {"deployed_sha": {"sha": "1" * 40, "indeterminate": False, "dirty_wire_path": False}},
+            flagged: {"deployed_sha": {"sha": "2" * 40, "indeterminate": True, "dirty_wire_path": True}},
+            old: {},
+            missing: None,
+        },
+    )
+
+    assert report.header.index("START") < report.header.index("CODE-SHA") < report.header.index(
+        "NEWEST"
+    )
+    # START renders as three tokens ("YYYY-MM-DD HH:MM:SS UTC"), so CODE-SHA is the fifth.
+    assert {unit: tokens[4] for unit, tokens in report.rows.items()} == {
+        clean: "1" * 12, flagged: "2" * 12 + "?*", old: "none", missing: "none"
+    }
+
+
+# FLEET-LEASE: one line per tier above the table (4755, C2), rendered by
+# fleet_coordination.report_line; --report creates no lock or body-lock file.
+
+
+def _lease_env(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> dict[str, str]:
+    """Point C2 at tmp_path/'lease.json' for this test; return that environment."""
+    env = {"ORCH_FLEET_LEASE": str(tmp_path / "lease.json")}
+    monkeypatch.setenv("ORCH_FLEET_LEASE", env["ORCH_FLEET_LEASE"])
+    return env
+
+
+def _keyed_body(entries: dict[Tier, dict]) -> dict:
+    return {"schema": 1, "tiers": {tier.value: entry for tier, entry in entries.items()}}
+
+
+def _entry(*, started_ts: float, units: tuple[str, ...] = ()) -> dict:
+    return {"pid": os.getpid(), "started_ts": started_ts, "current_units": list(units)}
+
+
+def _lease_scene(state: str, tier: Tier, env: dict[str, str], now: float, stack) -> None:
+    if state == "live":
+        write_lease_body(env, _keyed_body({
+            tier: _entry(started_ts=now - 600, units=(synthetic_unit("mid-restart"),)),
+        }))
+        stack.enter_context(hold_sweep_lock(tier, env))
+    elif state == "overrun":
+        write_lease_body(env, _keyed_body({tier: _entry(started_ts=now - 7200)}))
+        stack.enter_context(hold_sweep_lock(tier, env))
+    elif state == "unreadable":
+        write_lease_body(env, "{not json")
+
+
+@pytest.mark.parametrize("tier", list(Tier), ids=lambda t: t.value)
+@pytest.mark.parametrize("state", ["none", "live", "overrun", "unreadable"])
+def test_report_prints_one_fleet_lease_line_per_tier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    state: str,
+    tier: Tier,
+) -> None:
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "3600")
+    monkeypatch.setenv("FM_LEASE_MAX_AGE_SECS", "3600")
+    now = time.time()
+    host = _report_host(synthetic_unit("reported"), now=now)
+
+    with contextlib.ExitStack() as stack:
+        _lease_scene(state, tier, env, now, stack)
+        report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+        expected = [
+            fleet_coordination.report_line(t, now=now, log=lambda _m: None)
+            for t in (Tier.ORCHESTRATOR_FLEET, Tier.FUSED_MEMORY)
+        ]
+
+    lines = [line for line in report.above_header if line.startswith("FLEET-LEASE:")]
+    assert lines == expected, lines
+    line = lines[list(Tier).index(tier)]
+    assert line.startswith(f"FLEET-LEASE: {tier.value} {state}"), line
+    if state == "live":
+        assert f"pid {os.getpid()}" in line, line
+        assert synthetic_unit("mid-restart") in line, line
+        assert "age 600s" in line, line
+
+
+def test_report_never_creates_or_removes_the_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """I7/I8 extended to the lease: the body is never rewritten or removed, and no lock file is created."""
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    unit = synthetic_unit("untouched")
+    lease_file = write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_REPORT_NOW, units=(unit,)),
+    }))
+    before = lease_file.read_bytes()
+
+    _run_report(wdog, monkeypatch, capsys, tmp_path, _report_host(unit))
+
+    assert lease_file.read_bytes() == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["fleet", "lease.json"]
+
+
+# VERIFY-HOST-BENCHES (task 9050): one fleet LINE per unit with benched verify
+# hosts beside FLEET-LEASE above the header, so the table rows keep their positions.
+
+_POWER_REASON = "battery BAT1 Discharging 30%: discharging below the floor (floor 40%, readmit at 60%)"
+_POWER_BENCH = {
+    "host": "leo-laptop", "quarantine_class": "power", "kind": "power",
+    "reason": f"{_POWER_REASON}\nsecond line", "unavailable_since": 1_999_999_000.0,
+}
+
+
+def _bench_lines(report: _Report) -> list[str]:
+    return [line for line in report.above_header if line.startswith("VERIFY-HOST-BENCHES")]
+
+
+def test_report_names_each_units_benched_verify_hosts_above_the_header(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    benched, clear = synthetic_unit("benched"), synthetic_unit("clear")
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(benched, clear),
+        {benched: {"verify_host_benches": [_POWER_BENCH]}, clear: {"verify_host_benches": []}},
+    )
+
+    (line,) = _bench_lines(report)
+    assert benched in line and clear not in line
+    assert "leo-laptop=power" in line and _POWER_REASON in line
+    assert "second line" not in line
+
+
+def test_report_says_none_when_no_unit_reports_a_bench(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    clear, silent = synthetic_unit("clear"), synthetic_unit("silent")
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(clear, silent),
+        {clear: {"verify_host_benches": []}, silent: None},
+    )
+
+    assert _bench_lines(report) == ["VERIFY-HOST-BENCHES: none"]
+
+
+def test_report_degrades_one_unit_whose_bench_field_is_malformed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """A pre-9050 heartbeat (no field) and a malformed field each cost only that unit."""
+    wdog = _load_watchdog()
+    benched, legacy, broken = (synthetic_unit(n) for n in ("benched", "legacy", "broken"))
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(benched, legacy, broken),
+        {
+            benched: {"verify_host_benches": [_POWER_BENCH]},
+            legacy: {},
+            broken: {"verify_host_benches": "oops"},
+        },
+    )
+
+    assert report.rc == 0
+    (line,) = _bench_lines(report)
+    assert benched in line and legacy not in line and broken not in line
+    assert any("_unit_verify_host_benches" in m and broken in m for m in report.journal)
+
+
+def test_report_bench_line_leaves_the_table_rows_intact(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    unit = synthetic_unit("benched")
+    rows: dict[bool, list[str]] = {}
+    for with_bench in (False, True):
+        scene = tmp_path / f"bench-{with_bench}"
+        scene.mkdir()
+        report = _run_report(
+            wdog, monkeypatch, capsys, scene, _report_host(unit),
+            {unit: {"verify_host_benches": [_POWER_BENCH] if with_bench else []}},
+        )
+        assert report.rc == 0
+        rows[with_bench] = report.rows[unit]
+
+    assert rows[True] == rows[False]
 
 
 # ---------------------------------------------------------------------------
@@ -3383,7 +2004,7 @@ def test_report_liveness_column_is_unknown_not_unwatched_when_no_socket_is_enume
 # ---------------------------------------------------------------------------
 
 
-TIMER_PASSES = ("staleness_pass", "unit_parity_pass", "triage_watchdog_pass")
+TIMER_PASSES = ("unit_parity_pass", "triage_watchdog_pass")
 
 
 def _offline_recon_busy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3391,14 +2012,17 @@ def _offline_recon_busy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
 
 
-@pytest.mark.parametrize("report_rc", [0, 1])
+@pytest.mark.parametrize("stale_fleet", [False, True], ids=["fresh-fleet", "stale-fleet"])
 def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], report_rc: int
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    stale_fleet: bool,
 ) -> None:
-    """--report runs the read-only rows only, and fm's raw-stale verdict does not move the exit code."""
+    """--report runs the read-only rows only; fm's raw-stale verdict does not move the exit code, the fleet's does."""
     wdog = _load_watchdog()
-    calls: list[object] = []
-    monkeypatch.setattr(wdog, "report", lambda on: calls.append(on) or report_rc)
+    _guard_live_reads(wdog, monkeypatch)
+    _write_heartbeats(monkeypatch, tmp_path, {})
     for name in TIMER_PASSES:
         monkeypatch.setattr(
             wdog, name, lambda *_a, name=name, **_k: pytest.fail(f"{name} must not run under --report")
@@ -3408,11 +2032,13 @@ def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
     monkeypatch.setattr(wdog, "print_triage_status", lambda *_: None)
     _offline_recon_busy(monkeypatch)
     host = _stale_fm_host()
+    host.install_socket(_DF_UNIT, _DF_PORT, ago_secs=3600 if stale_fleet else 600)
 
-    assert wdog._cli(["--report"], host=host) == report_rc
+    assert wdog._cli(["--report"], host=host) == (1 if stale_fleet else 0)
 
     out = capsys.readouterr().out.splitlines()
-    assert calls == [host], "the fleet table reads the same host the fm section does"
+    (fleet_row,) = [line for line in out if line.startswith(_DF_UNIT)]
+    assert fleet_row.split()[-4] == ("stale" if stale_fleet else "fresh")
     (fm_line,) = [line for line in out if line.startswith("fused-memory: ")]
     assert fm_line.startswith(
         "fused-memory: fused-memory.service liveness (port 8002 + /alive): healthy | streak: none"
@@ -3429,6 +2055,7 @@ def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
 ) -> None:
     """Fleet liveness, fm liveness, the fleet staleness pass, fm staleness, then parity and triage; never report()."""
     wdog = _load_watchdog()
+    _guard_live_reads(wdog, monkeypatch)
     host = _stale_fm_host()
     host.commit_epoch = None
     for name in TIMER_PASSES:
@@ -3438,20 +2065,25 @@ def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
     assert wdog._cli(argv, host=host) == 0
 
     milestones = {*TIMER_PASSES, "installed_sockets", "http_status", "read_clock"}
-    assert [name for name, _args in host.calls if name in milestones] == [
-        "installed_sockets",
-        "http_status",
-        "staleness_pass",
-        "read_clock",
-        "unit_parity_pass",
-        "triage_watchdog_pass",
+    assert [
+        (name, *args) if name == "read_clock" else (name,)
+        for name, args in host.calls
+        if name in milestones
+    ] == [
+        ("installed_sockets",),
+        ("http_status",),
+        ("read_clock", FLEET_DEPLOY_CLOCK),
+        ("read_clock", FM_DEPLOY_CLOCK),
+        ("unit_parity_pass",),
+        ("triage_watchdog_pass",),
     ]
 
 
-def test_cli_runs_the_fleet_staleness_and_the_observers_past_an_fm_state_read_that_raises(
+def test_cli_runs_both_staleness_passes_and_the_observers_past_a_state_read_that_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wdog = _load_watchdog()
+    _guard_live_reads(wdog, monkeypatch)
     host = _stale_fm_host()
     host.raising["read_state"] = OverflowError("int too large to convert to float")
     for name in TIMER_PASSES:
@@ -3462,16 +2094,42 @@ def test_cli_runs_the_fleet_staleness_and_the_observers_past_an_fm_state_read_th
     assert [name for name, _args in host.calls if name in TIMER_PASSES] == list(TIMER_PASSES)
     assert host.mutating_calls == 0
     state_errors = [line for line in host.lines if "int too large" in line]
-    assert len(state_errors) == 3, state_errors
     assert [line.split(":")[0] for line in state_errors] == [
-        "orchestrator-fleet", "fused-memory", "fused-memory"
+        "orchestrator-fleet", "fused-memory", "orchestrator-fleet", "fused-memory"
     ]
+
+
+def test_a_failing_fleet_redeploy_registration_does_not_abort_the_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fleet pass's error is its own: the fm staleness pass and both observers still run."""
+    wdog = _load_watchdog()
+    _guard_live_reads(wdog, monkeypatch)
+    reached: list[str] = []
+    for name in TIMER_PASSES:
+        monkeypatch.setattr(wdog, name, lambda *_a, name=name, **_k: reached.append(name))
+    host = _stale_fm_host()
+    for unit, port in _FLEET_PAIRS:
+        host.install_socket(unit, port, ago_secs=3600)
+    host.systemd.failing_units[wdog.FLEET_STALENESS_REDEPLOY_UNIT] = RuntimeError(
+        "systemd-run exploded"
+    )
+
+    assert wdog._cli([], host=host) == 0
+
+    (error,) = [line for line in host.lines if "systemd-run exploded" in line]
+    assert error.startswith(f"{_FLEET}: staleness error: at gate delegate"), error
+    assert [unit for unit, _argv, _env in host.systemd.registrations] == [
+        wdog.FM_STALENESS_REDEPLOY_UNIT
+    ]
+    assert reached == list(TIMER_PASSES)
 
 
 def test_three_cli_ticks_with_the_fm_port_down_revive_it_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wdog = _load_watchdog()
+    _guard_live_reads(wdog, monkeypatch)
     for name in TIMER_PASSES:
         monkeypatch.setattr(wdog, name, lambda *_a, **_k: None)
     host = _stale_fm_host()
@@ -3542,67 +2200,6 @@ def test_watchdog_runs_as_a_directly_executed_script(tmp_path: pathlib.Path) -> 
 # the acceptance-level restatement the PRD calls for, not duplicate unit
 # tests.
 # ---------------------------------------------------------------------------
-
-
-def test_boundary1_staleness_inside_window_real_clock_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Scenario 1 (I1) -- staleness inside the 8h window, via a REAL on-disk
-    fleet-deploy clock file (not a monkeypatched _within_fleet_deploy_min_
-    interval -- see test_staleness_pass_skips_when_within_fleet_deploy_min_
-    interval above for that unit-level variant). Exercises the real
-    _read_last_fleet_deploy_epoch() file-read + _within_fleet_deploy_min_
-    interval() comparison end-to-end, with a would-be-stale unit present in
-    the fleet, via the _fleet_fake_run harness.
-
-    Asserts neither tier acts (zero mutating systemctl calls AND zero
-    systemd-run fleet-restart delegation) and that a "skip: within
-    fleet-deploy min-interval" journal line naming
-    ORCH_RESTART_MIN_INTERVAL_SECS is logged -- "now" is pinned to a
-    SKIP_LOG_INTERVAL_SECS bucket boundary so the skip line is guaranteed
-    (not suppressed by the log-rate-limit throttle exercised by
-    test_staleness_pass_suppresses_skip_log_outside_log_bucket above).
-    """
-    wdog = _load_watchdog()
-
-    now = wdog.SKIP_LOG_INTERVAL_SECS * 1000.0
-    clock_ts = now - 2 * 3600  # ~2h ago -- well inside the 259200s default window
-    clock_file = tmp_path / "clock.json"
-    clock_file.write_text(json.dumps({"ts": clock_ts, "iso": "2026-07-16T00:00:00+00:00"}))
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-    monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100  # older than grace, if ever reached
-    unit = "orchestrator-know-live.service"
-    start_epochs = {unit: commit_epoch - 100}  # would-be-stale if the gate did not close first
-
-    recorded_calls: list[list[str]] = []
-    log_messages: list[str] = []
-    fake_run = _fleet_fake_run(
-        units=[unit],
-        commit_epoch=commit_epoch,
-        start_epochs=start_epochs,
-        recorded_calls=recorded_calls,
-        log_messages=log_messages,
-    )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog.time, "clock_gettime", lambda _clk_id: _E2E_CLOCK_MONOTONIC_NOW)
-
-    wdog.staleness_pass()
-
-    assert not any(c[:3] == ["systemctl", "--user", "list-units"] for c in recorded_calls), (
-        f"the real fleet-deploy clock gate must close before enumeration; got {recorded_calls}"
-    )
-    _assert_zero_mutating_calls(recorded_calls)
-    assert not any(c[0] == "systemd-run" for c in recorded_calls), (
-        f"must not delegate a fleet restart while inside the real clock's "
-        f"min-interval window; got {recorded_calls}"
-    )
-    assert any(
-        "skip" in m and str(wdog.ORCH_RESTART_MIN_INTERVAL_SECS) in m for m in log_messages
-    ), f"Expected a skip log line naming the fleet-deploy min-interval: {log_messages}"
 
 
 # ---------------------------------------------------------------------------
@@ -4669,7 +3266,7 @@ def test_boundary8_coordinator_fire_while_busy_link_seam(
     re-derived here -- ε only asserts the integration seam that makes
     fire-while-busy safe under the shared 8h cap:
 
-    (a) the watchdog's FLEET_DEPLOY_CLOCK_PATH resolves to C1's
+    (a) the watchdog's fleet staleness clock resolves to C1's
         FLEET_DEPLOY_CLOCK (shared/src/shared/fleet_coordination.py), the
         single shared clock both tiers honor; the coordinator's copy is pinned
         to it by test_interim_copies_match_fleet_coordination above.
@@ -4687,7 +3284,7 @@ def test_boundary8_coordinator_fire_while_busy_link_seam(
     monkeypatch.delenv("ORCH_FLEET_DEPLOY_CLOCK", raising=False)
     wdog = _load_watchdog()
     expected_path = str(resolve(FLEET_DEPLOY_CLOCK, {}))
-    assert expected_path == wdog.FLEET_DEPLOY_CLOCK_PATH, (
+    assert expected_path == str(resolve(wdog.FLEET_TIER.staleness.clock)), (
         "the watchdog and the coordinator must honor the exact same shared "
         "fleet-deploy clock path for fire-while-busy to be safe under the "
         "8h cap"
@@ -4697,129 +3294,6 @@ def test_boundary8_coordinator_fire_while_busy_link_seam(
     monkeypatch.delenv("ORCH_CONFIG_PATH", raising=False)
     cfg = OrchestratorConfig()
     assert cfg.orchestrator_restart_force_fire_after_secs == 4500.0
-
-
-def test_boundary9_report_mixed_fleet_seven_columns(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """Scenario 9 (I8) -- `--report` on a mixed fleet: the flagship
-    user-observable signal, combining what
-    test_report_mixed_fleet_returns_1_and_lists_all_units /
-    test_report_includes_deploy_age_column /
-    test_report_includes_merge_idle_and_would_defer_columns /
-    test_report_extended_columns_stay_read_only exercise separately into one
-    integrated acceptance scenario: >=2 units (one stale start_epoch with a
-    busy heartbeat, one fresh with an idle heartbeat) and a tmp
-    ORCH_FLEET_DEPLOY_CLOCK ~3h old, pre-seeded and byte-captured.
-
-    Asserts report() lists every unit; the header carries all seven columns
-    (UNIT/START/NEWEST WATCHED COMMIT/VERDICT/DEPLOY-AGE/MERGE-IDLE/
-    WOULD-DEFER); each row's VERDICT/DEPLOY-AGE/MERGE-IDLE/WOULD-DEFER
-    values (extracted positionally -- the last four whitespace-separated
-    tokens -- since the START/NEWEST WATCHED COMMIT date columns embed
-    spaces, mirroring test_report_includes_merge_idle_and_would_defer_
-    columns's technique) are correct; report() returns 1 (a stale unit is
-    present); recorded subprocess argv contains ZERO mutating systemctl
-    verbs; and the clock file is byte-identical afterward (no clock write).
-    """
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    now = 2_000_000_000.0
-    # SYNTHETIC (task 4890): heartbeat FILES are written for both below.
-    unit_stale = synthetic_unit("stale")  # started before the commit, busy heartbeat
-    unit_fresh = synthetic_unit("fresh")  # started after the commit, idle heartbeat
-    units = [unit_stale, unit_fresh]
-    start_epochs = {unit_stale: commit_epoch - 100, unit_fresh: commit_epoch + 100}
-
-    recorded_calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            unit = cmd[3]
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epochs[unit]}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    clock_file = tmp_path / "clock.json"
-    clock_payload = json.dumps({"ts": now - 3 * 3600, "iso": "2026-07-15T21:00:00+00:00"})
-    clock_file.write_text(clock_payload)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-
-    fleet_dir = tmp_path / "fleet"
-    fleet_dir.mkdir()
-    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
-    (fleet_dir / f"{unit_stale}.json").write_text(
-        json.dumps(
-            {
-                "unit": unit_stale,
-                "merge_idle": False,
-                "depth": 1,
-                "queue_empty": False,
-                "ts_epoch": now - 10,
-            }
-        )
-    )
-    (fleet_dir / f"{unit_fresh}.json").write_text(
-        json.dumps(
-            {
-                "unit": unit_fresh,
-                "merge_idle": True,
-                "depth": 0,
-                "queue_empty": True,
-                "ts_epoch": now - 10,
-            }
-        )
-    )
-
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 1, "a stale unit is present -> report() must return 1"
-
-    captured = capsys.readouterr()
-    header_line = next(line for line in captured.out.splitlines() if line.startswith("UNIT"))
-    for col in (
-        "UNIT", "START", "NEWEST WATCHED COMMIT", "VERDICT",
-        "DEPLOY-AGE", "MERGE-IDLE", "WOULD-DEFER",
-    ):
-        assert col in header_line, f"expected column {col!r} in header: {header_line!r}"
-
-    for unit in units:
-        assert unit in captured.out, f"report() output must list {unit}: {captured.out}"
-
-    stale_line = next(line for line in captured.out.splitlines() if line.startswith(unit_stale))
-    fresh_line = next(line for line in captured.out.splitlines() if line.startswith(unit_fresh))
-
-    s_verdict, s_deploy_age, s_merge, s_defer = stale_line.split()[-4:]
-    f_verdict, f_deploy_age, f_merge, f_defer = fresh_line.split()[-4:]
-
-    assert s_verdict == "stale"
-    assert s_deploy_age == "3.0h"
-    assert s_merge == "busy"
-    assert s_defer == "yes"
-
-    assert f_verdict == "fresh"
-    assert f_deploy_age == "3.0h"
-    assert f_merge == "idle"
-    assert f_defer == "no"
-
-    assert recorded_calls, "report() must have driven subprocess.run through its real helpers"
-    _assert_zero_mutating_calls(recorded_calls)
-    assert clock_file.read_text() == clock_payload, (
-        "report() must never write the shared fleet-deploy clock file"
-    )
 
 
 def test_boundary10_recover_pending_merges_link_seam() -> None:
@@ -5276,8 +3750,7 @@ def test_fm_deploy_clock_path_env_override(monkeypatch: pytest.MonkeyPatch) -> N
     """FM_DEPLOY_CLOCK_PATH honors the FM_DEPLOY_CLOCK env override.
 
     _load_watchdog() re-execs the module, so an env var set before the call is
-    picked up at (re)import time — mirrors FLEET_DEPLOY_CLOCK_PATH's
-    ORCH_FLEET_DEPLOY_CLOCK override.
+    picked up at (re)import time, as ORCH_FLEET_DEPLOY_CLOCK is for the fleet clock.
     """
     monkeypatch.setenv("FM_DEPLOY_CLOCK", "/tmp/custom_fm_clock.json")
     wdog = _load_watchdog()
@@ -5296,7 +3769,7 @@ def test_fm_deploy_clock_path_separate_from_fleet_clock(
     monkeypatch.delenv("FM_DEPLOY_CLOCK", raising=False)
     monkeypatch.delenv("ORCH_FLEET_DEPLOY_CLOCK", raising=False)
     wdog = _load_watchdog()
-    assert wdog.FM_DEPLOY_CLOCK_PATH != wdog.FLEET_DEPLOY_CLOCK_PATH
+    assert str(resolve(wdog.FLEET_TIER.staleness.clock)) != wdog.FM_DEPLOY_CLOCK_PATH
 
 
 # ---------------------------------------------------------------------------
@@ -5480,496 +3953,6 @@ def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_the
 
 
 # ---------------------------------------------------------------------------
-# Part C: transient-unit registration outcomes (task 4131, task item 5)
-#
-# Both staleness delegates used to discard systemd-run's CompletedProcess
-# entirely, so a genuine registration failure was indistinguishable from the
-# benign in-flight collision their own docstrings describe — and a persistent
-# failure was invisible in the journal. These pin the classification.
-#
-# MEASURED ON THIS HOST, because the obvious reading of "check the exit code"
-# is FALSIFIED: `systemd-run --user --collect --no-block --unit=X` exits 1 for
-# a name collision ("Unit X was already loaded or has a fragment file"), 1 for
-# an unrecognised option, and 1 for a missing executable. The exit CODE alone
-# cannot carry the distinction, so a test asserting that it can would be
-# un-GREENable. The discriminator that WAS measured to work is a structured
-# state probe: during a live collision `systemctl --user is-active X` prints
-# "active" (rc=0); for a never-registered or already-collected unit it prints
-# "inactive" (rc=4). Everything below is written against that, and against
-# systemd's own ActiveState enum rather than any human-readable message.
-#
-# The fused-memory tier's registration outcomes are the supervision engine's,
-# pinned in tests/scripts/test_supervision.py.
-# ---------------------------------------------------------------------------
-
-_REGISTRATION_DELEGATES = [
-    ("_delegate_fleet_restart", "orch-fleet-staleness-redeploy.service"),
-]
-
-# What an operator greps for. The in-flight line must NOT match it — that is
-# the entire deliverable of task item (5).
-_REGISTRATION_FAILURE_TOKEN = "fail"
-
-
-def _registration_run(
-    calls: list[list[str]],
-    *,
-    register_rc: int = 0,
-    register_stderr: str = "",
-    register_raises: BaseException | None = None,
-    probe_stdout: str = "inactive\n",
-    probe_rc: int = 4,
-    probe_raises: BaseException | None = None,
-):
-    """A subprocess.run stand-in dispatching on argv[0] (systemd-run vs systemctl).
-
-    Records every call into *calls* so a test can assert how many probes fired
-    as well as what was logged.
-    """
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        if cmd[0] == "systemd-run":
-            if register_raises is not None:
-                raise register_raises
-            return subprocess.CompletedProcess(
-                cmd, register_rc, stdout="", stderr=register_stderr
-            )
-        if cmd[0] == "systemctl":
-            if probe_raises is not None:
-                raise probe_raises
-            return subprocess.CompletedProcess(
-                cmd, probe_rc, stdout=probe_stdout, stderr=""
-            )
-        raise AssertionError(f"unexpected command in a registration test: {cmd}")
-
-    return fake_run
-
-
-def _probe_calls(calls: list[list[str]]) -> list[list[str]]:
-    return [c for c in calls if c[0] == "systemctl"]
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-def test_registration_happy_path_probes_nothing_and_reports_no_failure(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
-) -> None:
-    """Exit 0: ONE subprocess call, and systemd-run's banner survives capture.
-
-    The path that runs ~always must not grow a second subprocess call — that is
-    also the compatibility constraint the existing argv-shape tests encode
-    (`len(calls) == 1`). Capturing the banner rather than letting it reach the
-    journal raw is what makes the registration attributable to the watchdog's
-    own log prefix.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-    banner = f"Running as unit: {unit}"
-    monkeypatch.setattr(
-        subprocess, "run", _registration_run(calls, register_rc=0, register_stderr=banner)
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    getattr(wdog, delegate)()
-
-    assert len(calls) == 1, f"the happy path must make exactly one call: {calls}"
-    assert _probe_calls(calls) == [], "no state probe may fire on a successful registration"
-    assert not any(_REGISTRATION_FAILURE_TOKEN in m.lower() for m in log_messages), (
-        f"a successful registration must not read as a failure: {log_messages}"
-    )
-    assert any(banner in m for m in log_messages), (
-        f"systemd-run's captured banner must be surfaced, not swallowed: {log_messages}"
-    )
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-def test_registration_collision_reports_the_redeploy_as_in_flight(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
-) -> None:
-    """Non-zero exit + an ACTIVE unit is the benign overlap, and must not read as a failure."""
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _registration_run(calls, register_rc=1, probe_stdout="active\n", probe_rc=0),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    getattr(wdog, delegate)()
-
-    assert len(_probe_calls(calls)) == 1, f"exactly one state probe must fire: {calls}"
-    assert unit in _probe_calls(calls)[0], f"the probe must name the unit: {calls}"
-    in_flight = [m for m in log_messages if unit in m and "in flight" in m.lower()]
-    assert in_flight, f"the collision must be reported as already in flight: {log_messages}"
-    assert not any(_REGISTRATION_FAILURE_TOKEN in m.lower() for m in log_messages), (
-        f"a benign collision must not read as a failure: {log_messages}"
-    )
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-@pytest.mark.parametrize("register_rc", [1, 203])
-def test_registration_failure_reports_the_exit_code_and_the_reason(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str, register_rc: int
-) -> None:
-    """Non-zero exit + an INACTIVE unit is a genuine failure, reported with its reason.
-
-    "The exit code is checked and logged" is the task's literal ask, so the
-    integer must appear — but a bare number is not actionable, which is why
-    systemd-run's own captured stderr rides along.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-    reason = "Failed to find executable /nonexistent/binary: No such file or directory"
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _registration_run(
-            calls,
-            register_rc=register_rc,
-            register_stderr=reason,
-            probe_stdout="inactive\n",
-            probe_rc=4,
-        ),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    getattr(wdog, delegate)()
-
-    assert len(_probe_calls(calls)) == 1, f"exactly one state probe must fire: {calls}"
-    loud = [m for m in log_messages if _REGISTRATION_FAILURE_TOKEN in m.lower()]
-    assert loud, f"a genuine registration failure must be reported loudly: {log_messages}"
-    assert any(unit in m for m in loud), f"the failure must name the unit: {loud}"
-    assert any(str(register_rc) in m for m in loud), (
-        f"the failure must carry systemd-run's exit code {register_rc}: {loud}"
-    )
-    assert any(reason in m for m in loud), (
-        f"the failure must carry systemd-run's captured stderr, not just a number: {loud}"
-    )
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-def test_a_failure_with_nothing_captured_still_says_the_capture_was_empty(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
-) -> None:
-    """An empty stderr must render as a placeholder, not as a truncated line.
-
-    The failure line interpolates systemd-run's capture, so an empty one would
-    otherwise end in a bare colon — indistinguishable in the journal from a
-    line that was cut off, and it silently loses the fact that systemd-run
-    explained nothing. The exit code is the whole of what is known, and the
-    placeholder is what says so.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _registration_run(
-            calls,
-            register_rc=203,
-            register_stderr="",
-            probe_stdout="inactive\n",
-            probe_rc=4,
-        ),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    getattr(wdog, delegate)()
-
-    loud = [m for m in log_messages if _REGISTRATION_FAILURE_TOKEN in m.lower()]
-    assert loud, f"an empty capture must not silence the failure: {log_messages}"
-    assert any("203" in m for m in loud), (
-        f"the exit code is all that is known here, so it must survive: {loud}"
-    )
-    assert any("<no stderr captured>" in m for m in loud), (
-        f"an empty capture must be stated, not rendered as a dangling colon: {loud}"
-    )
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-def test_a_successful_registration_with_no_banner_stays_silent(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
-) -> None:
-    """Exit 0 with nothing captured logs NOTHING — the empty-capture branch.
-
-    The happy path runs on essentially every stale tick, so relaying an empty
-    banner would add a content-free line per tick to the journal this task
-    exists to make readable. Paired with the banner-surfacing arm above, this
-    pins both sides of `if banner:`.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-    monkeypatch.setattr(
-        subprocess, "run", _registration_run(calls, register_rc=0, register_stderr="")
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    getattr(wdog, delegate)()
-
-    assert len(calls) == 1, f"the happy path must make exactly one call: {calls}"
-    assert log_messages == [], (
-        f"an empty banner has nothing to report, so it must not be relayed: {log_messages}"
-    )
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-def test_the_two_registration_outcomes_are_distinguishable(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
-) -> None:
-    """THE assertion the task exists to make true: same exit code, different line.
-
-    Both runs exit 1 — exactly as measured on this host — so the only thing
-    that separates them is the state probe. An operator grepping the journal
-    must be able to select one and not the other.
-    """
-    wdog = _load_watchdog()
-
-    def run_with(probe_stdout: str, probe_rc: int) -> tuple[list[str], list[list[str]]]:
-        messages: list[str] = []
-        calls: list[list[str]] = []
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(
-                subprocess,
-                "run",
-                _registration_run(
-                    calls, register_rc=1, probe_stdout=probe_stdout, probe_rc=probe_rc
-                ),
-            )
-            mp.setattr(wdog, "log", recording_journal(messages))
-            getattr(wdog, delegate)()
-        return messages, calls
-
-    in_flight, in_flight_calls = run_with("active\n", 0)
-    failed, failed_calls = run_with("inactive\n", 4)
-
-    # The recorder is bound per arm rather than thrown away, because "the probe
-    # is what separates them" is the mechanism under test: two different lines
-    # produced WITHOUT a probe would satisfy every assertion below.
-    assert len(_probe_calls(in_flight_calls)) == 1, (
-        f"the in-flight line must come from a state probe: {in_flight_calls}"
-    )
-    assert len(_probe_calls(failed_calls)) == 1, (
-        f"the failure line must come from a state probe: {failed_calls}"
-    )
-    assert in_flight and failed, f"both outcomes must log: {in_flight} / {failed}"
-    assert in_flight != failed, (
-        f"an in-flight collision and a genuine failure must not log the same line: {failed}"
-    )
-    selected = [
-        m
-        for m in in_flight + failed
-        if _REGISTRATION_FAILURE_TOKEN in m.lower() and unit in m
-    ]
-    assert len(selected) == 1, (
-        f"one grep token must select exactly one of the two outcomes, got {selected}"
-    )
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-def test_an_unclassifiable_registration_falls_loud(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
-) -> None:
-    """A probe that cannot answer must NOT be excused as a benign collision.
-
-    no-silent-fail-soft: an outcome we cannot classify is reported as a
-    failure, never downgraded. The probe's own error must also not escape.
-    Every way the probe can fail is swept in tests/scripts/test_systemd_host.py;
-    this pins the watchdog's journal for one of them.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _registration_run(
-            calls, register_rc=1, probe_raises=PermissionError(1, "Operation not permitted")
-        ),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    getattr(wdog, delegate)()  # must not raise
-
-    assert len(_probe_calls(calls)) == 1, f"the probe must have been attempted: {calls}"
-    assert any(
-        _REGISTRATION_FAILURE_TOKEN in m.lower() and unit in m for m in log_messages
-    ), f"an unclassifiable registration must be reported loudly: {log_messages}"
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-def test_a_probe_error_reports_systemd_runs_own_reason_not_the_probes(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
-) -> None:
-    """A probe failure must not be misreported AS the registration's failure.
-
-    Two facts survive a probe error, separately and accurately: the probe says
-    it could not answer, and the caller says what systemd-run actually did.
-    This is what forbids routing the probe's exception into
-    _register_transient_unit's own handler, whose line reads "systemd-run
-    registration of {unit} failed: {exc!r}" — attributing the probe's error to
-    a registration that in fact returned a real exit code and a real stderr the
-    operator needs to act on.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-    probe_marker = "probe-could-not-answer-sentinel"
-    reason = "Failed to start transient service unit: Bad message"
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _registration_run(
-            calls,
-            register_rc=203,
-            register_stderr=reason,
-            probe_raises=PermissionError(1, probe_marker),
-        ),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    getattr(wdog, delegate)()  # must not raise
-
-    attributed = [m for m in log_messages if "203" in m and reason in m]
-    assert attributed, (
-        "the failure line must carry systemd-run's OWN exit code and stderr, "
-        f"not the probe's exception: {log_messages}"
-    )
-    assert not any(probe_marker in m for m in attributed), (
-        f"the probe's error must not be reported as the registration's reason: {attributed}"
-    )
-    assert any(unit in m and "probe" in m.lower() for m in log_messages), (
-        f"the probe must still report its own inability, on its own line: {log_messages}"
-    )
-
-
-def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A fleet registration probe that raises must not drop the fm staleness pass or the observers.
-
-    staleness_pass() runs FOR REAL here (its helpers stubbed to present one
-    stale unit) so the delegation is reached the way a live tick reaches it.
-    """
-    wdog = _load_watchdog()
-    reached: list[str] = []
-    calls: list[list[str]] = []
-
-    monkeypatch.setattr(
-        wdog, "unit_parity_pass", lambda *_: reached.append("unit_parity_pass")
-    )
-    monkeypatch.setattr(
-        wdog, "triage_watchdog_pass", lambda *_a, **_k: reached.append("triage_watchdog_pass")
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    host = _stale_fm_host()
-
-    unit = "orchestrator-probe-escape.service"
-    commit_epoch = int(time.time()) - wdog.STALENESS_GRACE_SECS - 100
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: [unit])
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(
-        wdog, "_unit_start_elapsed_secs", lambda _u: float(wdog.STARTUP_GRACE_SECS * 10)
-    )
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _registration_run(
-            calls,
-            register_rc=1,
-            probe_raises=PermissionError(1, "Operation not permitted"),
-        ),
-    )
-
-    assert wdog._cli([], host=host) == 0, "a probe error must not turn a tick into a crash"
-    assert _probe_calls(calls), (
-        f"the stale unit must have reached the delegation and its probe: {calls}"
-    )
-    assert host.called("installed_sockets"), "the fleet liveness pass must run on the tick"
-    assert reached == ["unit_parity_pass", "triage_watchdog_pass"]
-    assert host.systemd.registrations, "the fm staleness pass must still run after a fleet probe error"
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-@pytest.mark.parametrize(
-    "register_error",
-    [
-        FileNotFoundError(2, "No such file or directory", "systemd-run"),
-        subprocess.TimeoutExpired("systemd-run", 10),
-    ],
-    ids=["missing-binary", "timeout"],
-)
-def test_a_registration_that_never_ran_is_logged_and_never_probed(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str, register_error: BaseException
-) -> None:
-    """Fail-soft preserved, and no probe on a path where no unit was submitted.
-
-    The existing _swallows_timeout / _swallows_missing_binary tests cover the
-    not-raising half; this adds the half that keeps the new classification from
-    probing a unit name that was never registered.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-    monkeypatch.setattr(
-        subprocess, "run", _registration_run(calls, register_raises=register_error)
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    getattr(wdog, delegate)()  # must not raise
-
-    assert log_messages, "a registration that never ran must still be logged"
-    assert _probe_calls(calls) == [], (
-        f"nothing was registered, so there is nothing to classify: {calls}"
-    )
-
-
-@pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-def test_classification_never_rewrites_what_was_registered(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
-) -> None:
-    """Classification is strictly observational: the argv is byte-identical.
-
-    A non-zero exit must not retry, reshape or re-submit the command — only
-    report what happened to it.
-    """
-    wdog = _load_watchdog()
-
-    def argv_for(register_rc: int, probe_stdout: str, probe_rc: int) -> list[str]:
-        calls: list[list[str]] = []
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(
-                subprocess,
-                "run",
-                _registration_run(
-                    calls,
-                    register_rc=register_rc,
-                    probe_stdout=probe_stdout,
-                    probe_rc=probe_rc,
-                ),
-            )
-            mp.setattr(wdog, "log", recording_journal([]))
-            getattr(wdog, delegate)()
-        registrations = [c for c in calls if c[0] == "systemd-run"]
-        assert len(registrations) == 1, f"exactly one registration attempt: {calls}"
-        return registrations[0]
-
-    happy = argv_for(0, "inactive\n", 4)
-    collided = argv_for(1, "active\n", 0)
-    failed = argv_for(1, "inactive\n", 4)
-
-    assert collided == happy, f"a collision must not change the argv: {collided}"
-    assert failed == happy, f"a failure must not change the argv: {failed}"
-    assert f"--unit={unit}" in happy, f"argv must fire the fixed transient unit name: {happy}"
-
-
-# ---------------------------------------------------------------------------
 # The module journal is scripts/_systemd.py::JournalLog (S24 β). Its bound,
 # stderr fallback and never-raises contract are pinned in
 # tests/scripts/test_systemd_host.py; these pin the watchdog's wiring to it.
@@ -5996,23 +3979,6 @@ def test_the_module_journal_is_the_shared_journal_log(
     ]
 
 
-def test_the_modules_own_warning_sites_route_through_the_journal(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    wdog = _load_watchdog()
-    lines: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        raise RuntimeError("boom: git subprocess exploded")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", recording_journal(lines))
-
-    assert wdog._newest_watched_commit_epoch() is None
-    assert [line for line in lines if line.startswith("WARNING: ")] == lines
-    assert len(lines) == 1, lines
-
-
 # ---------------------------------------------------------------------------
 # orchestrator-watchdog.service TimeoutStartSec pin (task 3392)
 # ---------------------------------------------------------------------------
@@ -6029,8 +3995,9 @@ def test_service_bounds_the_whole_tick() -> None:
     the script's own worst realistic sequential path, each child already
     individually bounded: the fleet liveness pass over the 11 installed
     orchestrator sockets with every unit paging and reviving (~165s each),
-    the socket enumeration, the fm liveness pass, both staleness passes and
-    the observers — roughly 2320s. Otherwise the whole-tick kill could land
+    the socket enumeration, the fm liveness pass, both staleness passes (the
+    fleet's reading every running unit twice on a waived tick) and the
+    observers — roughly 2580s. Otherwise the whole-tick kill could land
     mid-way through a legitimate multi-unit revive tick rather than only on
     a genuine wedge.
 
@@ -6069,9 +4036,9 @@ def test_service_bounds_the_whole_tick() -> None:
         "'infinity' would leave the tick unbounded and a unit suffix is not "
         "parsed here — keep it a bare integer"
     )
-    assert int(values[0]) > 2320, (
+    assert int(values[0]) > 2580, (
         f"TimeoutStartSec={values[0]} does not clear the script's own "
-        "~2320s worst-case sequential path (11 installed orchestrator sockets, "
+        "~2580s worst-case sequential path (11 installed orchestrator sockets, "
         "each paging and reviving, + their enumeration + fm liveness + the "
         "staleness passes + the observers), so the whole-tick kill could land "
         "on a legitimate multi-unit revive tick instead of only a genuine wedge"
@@ -6275,632 +4242,3 @@ def test_fm_deploy_clock_still_roundtrips_through_shared_helpers(
     read_back = read_clock_epoch(str(clock_file), "fm-deploy clock", print)
     assert read_back == pytest.approx(1783000000.0)
     assert isinstance(read_back, float)
-
-
-# ---------------------------------------------------------------------------
-# The redeploy lease, read through shared.fleet_coordination (S24 C2)
-#
-# "In flight" is a held sweep lock (C2 L2), so every gate below is driven by a
-# REAL lock taken in-process with shared.testing_fleet_lease.hold_sweep_lock;
-# C2 reads ORCH_FLEET_LEASE at call time, so a per-test lease file is the seam.
-# The classify matrix itself (pid, age, unusable and legacy bodies) lives in
-# shared/tests/test_fleet_coordination.py.
-# ---------------------------------------------------------------------------
-
-
-def _lease_env(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> dict[str, str]:
-    """Point C2 at tmp_path/'lease.json' for this test; return that environment."""
-    env = {"ORCH_FLEET_LEASE": str(tmp_path / "lease.json")}
-    monkeypatch.setenv("ORCH_FLEET_LEASE", env["ORCH_FLEET_LEASE"])
-    return env
-
-
-def _keyed_body(entries: dict[Tier, dict]) -> dict:
-    return {"schema": 1, "tiers": {tier.value: entry for tier, entry in entries.items()}}
-
-
-def _entry(*, started_ts: float, units: tuple[str, ...] = (), pid: int | None = None) -> dict:
-    return {
-        "pid": os.getpid() if pid is None else pid,
-        "started_ts": started_ts,
-        "current_units": list(units),
-    }
-
-
-def _held_description(tier: Tier, now: float) -> str:
-    """describe() of *tier*'s lease as C2 reads it right now."""
-    return fleet_coordination.describe(fleet_coordination.classify(tier, now=now).lease, now=now)
-
-
-# ---------------------------------------------------------------------------
-# The backstop honours the lease (task 4755, S24 C2)
-#
-# The backstop's clock gates order it against the OTHER tier at each window
-# boundary; none of them can see the backstop's OWN in-flight sweep, because
-# the restart script stamps the clock only on its verified-fresh exit-0 path
-# (I2). The held sweep lock is that missing state, and it gates in both
-# directions: any held state suppresses (OVERRUN included), and a free lock
-# lets the backstop act whatever entry is left on disk.
-# ---------------------------------------------------------------------------
-
-#: A wall clock pinned to a SKIP_LOG_INTERVAL_SECS bucket boundary, where a
-#: rate-limited skip line is guaranteed to be emitted (``t % 1800 < 120``).
-_BUCKET_BOUNDARY_NOW = 1800.0 * 1000.0
-
-
-def _wire_stale_unit(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    now: float,
-) -> list[None]:
-    """Drive staleness_pass to the delegation point with one genuinely stale unit.
-
-    Leaves the lease gate reading whatever ORCH_FLEET_LEASE names, and returns
-    the recorder every caller asserts on.
-    """
-    delegated: list[None] = []
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-    _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(
-        wdog, "_enumerate_running_units", lambda: [synthetic_unit("stale")]
-    )
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)
-    monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    return delegated
-
-
-def test_staleness_pass_defers_to_a_live_in_flight_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A sweep already in flight must not be collided with by the backstop.
-
-    This is the measured incident: the backstop delegated a second redeploy
-    while its own --drain sweep was mid-flight, because the clock the gates
-    read is stamped only when that sweep FINISHES.
-    """
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    held_unit = synthetic_unit("being-restarted")
-    write_lease_body(env, _keyed_body({
-        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0, units=(held_unit,)),
-    }))
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
-        expected = _held_description(Tier.ORCHESTRATOR_FLEET, _BUCKET_BOUNDARY_NOW)
-        wdog.staleness_pass()
-
-    assert delegated == [], (
-        f"a held sweep lock must suppress the backstop's own second sweep; got {delegated}"
-    )
-    skip_lines = [m for m in logged if "lease" in m]
-    assert skip_lines, f"the skip must be journalled, not silent: {logged}"
-    assert expected in skip_lines[0], (
-        f"an operator must be able to see who holds the lease: {skip_lines}"
-    )
-    assert "live" in skip_lines[0], skip_lines
-
-
-def test_staleness_pass_defers_to_an_overrunning_sweep(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Past the max-age a held sweep reads OVERRUN and is still in flight."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "600")
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    write_lease_body(env, _keyed_body({
-        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 601.0),
-    }))
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
-        wdog.staleness_pass()
-
-    assert delegated == [], f"an overrunning sweep is still in flight; got {delegated}"
-    assert [m for m in logged if "lease" in m and "overrun" in m], logged
-
-
-def test_staleness_pass_delegates_when_the_holder_is_gone(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A keyed entry left behind with the lock free (HOLDER_GONE) holds nothing."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    write_lease_body(env, _keyed_body({
-        Tier.ORCHESTRATOR_FLEET: _entry(
-            started_ts=_BUCKET_BOUNDARY_NOW - 60.0, units=(synthetic_unit("orphaned"),),
-        ),
-    }))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"an entry whose sweep lock is free must not suppress the backstop; got {delegated}"
-    )
-
-
-def test_staleness_pass_delegates_past_an_expired_legacy_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A pre-gamma single-tier body past the max-age (EXPIRED) holds nothing,
-    even though its pid is alive: the bound is what releases a reused pid."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "600")
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    write_lease_body(env, {
-        "pid": os.getpid(),
-        "started_ts": _BUCKET_BOUNDARY_NOW - 601.0,
-        "current_unit": synthetic_unit("sigkilled"),
-    })
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"a legacy lease past its max-age must not hold the fleet; got {delegated}"
-    )
-
-
-def test_staleness_pass_delegates_when_no_lease_file_exists(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """REGRESSION: the lease must never become a REQUIRED file."""
-    wdog = _load_watchdog()
-    _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, f"no lease means no suppression; got {delegated}"
-
-
-def test_lease_gate_evaluates_every_tick_while_only_its_skip_line_is_throttled(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Mid-bucket the skip line is silent, but the GATE still suppresses."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    mid_bucket = _BUCKET_BOUNDARY_NOW + wdog.SKIP_LOG_INTERVAL_SECS / 2
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=mid_bucket)
-    write_lease_body(env, _keyed_body({
-        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=mid_bucket - 60.0),
-    }))
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
-        wdog.staleness_pass()
-
-    assert delegated == [], (
-        f"the gate must apply on every tick, not only on logged ones; got {delegated}"
-    )
-    assert [m for m in logged if "lease" in m] == [], (
-        f"mid-bucket ticks must stay out of the journal: {logged}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Read-then-act: the gates are re-evaluated at the DELEGATE call site (4755)
-#
-# Between the top-of-pass gates and the delegation there is a `git log` plus
-# is_unit_enabled and TWO `systemctl show` calls PER UNIT, a multi-second
-# window. A sweep started, or a clock stamped, by another tier inside that
-# window would otherwise be raced by a decision taken before it existed. The
-# re-check lives AT THE CALL SITE: every gate test stubs the delegate as a
-# recorder, so a check buried inside it would be invisible here.
-# ---------------------------------------------------------------------------
-
-
-def _returning_in_sequence(*values):
-    """A zero-arg stub returning *values* in order, then repeating the last."""
-    remaining = list(values)
-
-    def _next():
-        return remaining.pop(0) if len(remaining) > 1 else remaining[0]
-
-    return _next
-
-
-def test_staleness_pass_rereads_the_clock_immediately_before_delegating(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Another tier stamping the clock mid-pass must cancel this delegation."""
-    wdog = _load_watchdog()
-    now = _BUCKET_BOUNDARY_NOW
-    real_min_interval_gate = wdog._within_fleet_deploy_min_interval
-    _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=now)
-    # Put the REAL min-interval gate back -- _wire_stale_unit neutralizes it for
-    # the many tests that are about something else, and here it IS the subject
-    # -- then feed its reader a clock that goes from "long ago" to "just now"
-    # between the two reads, as another tier stamping mid-pass would.
-    monkeypatch.setattr(
-        wdog,
-        "_read_last_fleet_deploy_epoch",
-        _returning_in_sequence(now - wdog.ORCH_RESTART_MIN_INTERVAL_SECS - 1, now),
-    )
-    monkeypatch.setattr(
-        wdog, "_within_fleet_deploy_min_interval", real_min_interval_gate
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert delegated == [], (
-        "a clock stamped between the top-of-pass gate and the delegate call "
-        f"must cancel the delegation; got {delegated}"
-    )
-
-
-def test_staleness_pass_rereads_the_lease_immediately_before_delegating(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A sweep that takes its lock mid-pass must cancel this delegation."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    with contextlib.ExitStack() as mid_pass:
-        def _units_then_a_sweep_starts():
-            mid_pass.enter_context(hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env))
-            return [synthetic_unit("stale")]
-
-        monkeypatch.setattr(wdog, "_enumerate_running_units", _units_then_a_sweep_starts)
-        wdog.staleness_pass()
-
-    assert delegated == [], (
-        "a sweep lock taken between the top-of-pass gate and the delegate call "
-        f"must cancel the delegation; got {delegated}"
-    )
-    assert [m for m in logged if "lease" in m], logged
-
-
-def test_staleness_pass_still_delegates_exactly_once_when_nothing_changes(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """REGRESSION: the second read must not cost the ordinary path its restart."""
-    wdog = _load_watchdog()
-    _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"an unchanged pass must still delegate exactly once; got {delegated}"
-    )
-
-
-def test_staleness_pass_survives_an_out_of_range_legacy_lease_pid(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A legacy body whose pid no C pid_t can hold neither aborts the tick nor
-    holds the fleet: the pass completes and delegates."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    write_lease_body(env, {
-        "pid": 2**70,
-        "started_ts": _BUCKET_BOUNDARY_NOW - 60.0,
-        "current_unit": synthetic_unit("huge-pid-holder"),
-    })
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, delegated
-
-
-# ---------------------------------------------------------------------------
-# --report surfaces both tiers' leases, and still mutates nothing (4755, C2)
-#
-# One FLEET-LEASE: line per tier, orchestrator-fleet then fused-memory, above
-# the per-unit table, each rendered by fleet_coordination.report_line so the
-# format has one home. The read-only contract (I7/I8) covers the lock and
-# body-lock files too: --report creates none of them.
-# ---------------------------------------------------------------------------
-
-
-def _fresh_fleet_run(
-    units: list[str], recorded_calls: list[list[str]]
-) -> Callable[..., subprocess.CompletedProcess]:
-    """A subprocess.run for report() over *units*, all running and fresh; records every argv."""
-    commit_epoch = 1_800_000_000
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{commit_epoch + 100}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    return fake_run
-
-
-def _wire_report_fleet(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> list[list[str]]:
-    """Drive report() over a one-unit fresh fleet; record every subprocess argv."""
-    recorded_calls: list[list[str]] = []
-    monkeypatch.setattr(
-        subprocess, "run", _fresh_fleet_run([synthetic_unit("reported")], recorded_calls)
-    )
-    return recorded_calls
-
-
-def _fleet_lease_lines(captured_out: str) -> list[str]:
-    """Every FLEET-LEASE: line, asserted to sit above the per-unit table."""
-    out_lines = captured_out.splitlines()
-    lines = [ln for ln in out_lines if ln.startswith("FLEET-LEASE:")]
-    header_index = next(i for i, ln in enumerate(out_lines) if ln.startswith("UNIT"))
-    assert all(out_lines.index(ln) < header_index for ln in lines), (
-        f"the FLEET-LEASE lines belong above the per-unit table: {captured_out}"
-    )
-    return lines
-
-
-def _report_scene(state: str, tier: Tier, env: dict[str, str], now: float, stack) -> None:
-    if state == "live":
-        write_lease_body(env, _keyed_body({
-            tier: _entry(started_ts=now - 600, units=(synthetic_unit("mid-restart"),)),
-        }))
-        stack.enter_context(hold_sweep_lock(tier, env))
-    elif state == "overrun":
-        write_lease_body(env, _keyed_body({tier: _entry(started_ts=now - 7200)}))
-        stack.enter_context(hold_sweep_lock(tier, env))
-    elif state == "unreadable":
-        write_lease_body(env, "{not json")
-
-
-@pytest.mark.parametrize("tier", list(Tier), ids=lambda t: t.value)
-@pytest.mark.parametrize("state", ["none", "live", "overrun", "unreadable"])
-def test_report_prints_one_fleet_lease_line_per_tier(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    capsys: pytest.CaptureFixture[str],
-    state: str,
-    tier: Tier,
-) -> None:
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "3600")
-    monkeypatch.setenv("FM_LEASE_MAX_AGE_SECS", "3600")
-    now = time.time()
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    _wire_report_fleet(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    with contextlib.ExitStack() as stack:
-        _report_scene(state, tier, env, now, stack)
-        wdog.report(FakeHost())
-        expected = [
-            fleet_coordination.report_line(t, now=now, log=lambda _m: None)
-            for t in (Tier.ORCHESTRATOR_FLEET, Tier.FUSED_MEMORY)
-        ]
-
-    lines = _fleet_lease_lines(capsys.readouterr().out)
-    assert lines == expected, lines
-    line = lines[list(Tier).index(tier)]
-    assert line.startswith(f"FLEET-LEASE: {tier.value} {state}"), line
-    if state == "live":
-        assert f"pid {os.getpid()}" in line, line
-        assert synthetic_unit("mid-restart") in line, line
-        assert "age 600s" in line, line
-
-
-def test_report_never_creates_or_removes_the_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """I7/I8 extended to the lease: read-only means it never removes or
-    rewrites the body, and creates no sweep-lock or body-lock file."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    recorded_calls = _wire_report_fleet(wdog, monkeypatch)
-    lease_file = write_lease_body(env, _keyed_body({
-        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=(synthetic_unit("untouched"),)),
-    }))
-    before = lease_file.read_bytes()
-
-    wdog.report(FakeHost())
-
-    assert lease_file.read_bytes() == before, "--report must never rewrite or remove the lease"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["lease.json"], (
-        f"--report must create no lock file: {sorted(tmp_path.iterdir())}"
-    )
-    assert recorded_calls, "report() must have driven its real helpers"
-    _assert_zero_mutating_calls(recorded_calls)
-    capsys.readouterr()
-
-
-def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """Task 6565 D1: CODE-SHA sits beside START and is read from the unit's heartbeat.
-
-    ``?`` marks an indeterminate sha and ``*`` a dirty wire path; a heartbeat
-    without the block (a pre-6565 unit) or with a null block reads ``none``,
-    and a unit with no heartbeat file reads ``none`` too.
-    """
-    clean, flagged, old, missing = (
-        synthetic_unit(n) for n in ("clean", "flagged", "old", "missing")
-    )
-    units = [clean, flagged, old, missing]
-    wdog, _, _ = _heartbeat_report_scene(monkeypatch, tmp_path, {
-        clean: {"deployed_sha": {"sha": "1" * 40, "indeterminate": False, "dirty_wire_path": False}},
-        flagged: {"deployed_sha": {"sha": "2" * 40, "indeterminate": True, "dirty_wire_path": True}},
-        old: {},
-        missing: None,
-    })
-
-    wdog.report(FakeHost())
-
-    out = capsys.readouterr().out
-    header = next(line for line in out.splitlines() if line.startswith("UNIT"))
-    assert header.index("START") < header.index("CODE-SHA") < header.index("NEWEST")
-    rows = [line.split() for line in out.splitlines()]
-    # START renders as three tokens ("YYYY-MM-DD HH:MM:SS UTC"), so CODE-SHA is the fifth.
-    code_sha = {row[0]: row[4] for row in rows if row and row[0] in units}
-    assert code_sha == {
-        clean: "1" * 12,
-        flagged: "2" * 12 + "?*",
-        old: "none",
-        missing: "none",
-    }
-
-
-# ---------------------------------------------------------------------------
-# VERIFY-HOST-BENCHES line (task 9050)
-#
-# One fleet LINE per unit with benched verify hosts, printed beside
-# FLEET-LEASE above the header, so the whitespace-indexed table rows keep
-# their positions.
-# ---------------------------------------------------------------------------
-
-_POWER_REASON = "battery BAT1 Discharging 30%: discharging below the floor (floor 40%, readmit at 60%)"
-_POWER_BENCH = {
-    "host": "leo-laptop", "quarantine_class": "power", "kind": "power",
-    "reason": f"{_POWER_REASON}\nsecond line", "unavailable_since": 1_999_999_000.0,
-}
-
-
-def _heartbeat_report_scene(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    heartbeats: dict[str, dict | None],
-) -> tuple[types.ModuleType, list[list[str]], list[str]]:
-    """A watchdog whose running fleet is *heartbeats*' units, each written as given (None: no file)."""
-    wdog = _load_watchdog()
-    now = 2_000_000_000.0
-    recorded_calls: list[list[str]] = []
-    logged: list[str] = []
-    monkeypatch.setattr(subprocess, "run", _fresh_fleet_run(list(heartbeats), recorded_calls))
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
-    fleet_dir = tmp_path / "fleet"
-    fleet_dir.mkdir()
-    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
-    base = {"merge_idle": True, "depth": 0, "queue_empty": True, "ts_epoch": now - 5}
-    for unit, extra in heartbeats.items():
-        if extra is not None:
-            (fleet_dir / f"{unit}.json").write_text(json.dumps({"unit": unit, **base, **extra}))
-    return wdog, recorded_calls, logged
-
-
-def _lines_above_header(out: str) -> list[str]:
-    lines = out.splitlines()
-    return lines[: next(i for i, line in enumerate(lines) if line.startswith("UNIT"))]
-
-
-def test_report_names_each_units_benched_verify_hosts_above_the_header(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    benched, clear = synthetic_unit("benched"), synthetic_unit("clear")
-    wdog, _, _ = _heartbeat_report_scene(monkeypatch, tmp_path, {
-        benched: {"verify_host_benches": [_POWER_BENCH]},
-        clear: {"verify_host_benches": []},
-    })
-
-    wdog.report(FakeHost())
-
-    [line] = [
-        line for line in _lines_above_header(capsys.readouterr().out)
-        if line.startswith("VERIFY-HOST-BENCHES")
-    ]
-    assert benched in line
-    assert clear not in line
-    assert "leo-laptop=power" in line
-    assert _POWER_REASON in line
-    assert "second line" not in line
-
-
-def test_report_says_none_when_no_unit_reports_a_bench(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    wdog, _, _ = _heartbeat_report_scene(monkeypatch, tmp_path, {
-        synthetic_unit("clear"): {"verify_host_benches": []},
-        synthetic_unit("silent"): None,
-    })
-
-    wdog.report(FakeHost())
-
-    assert "VERIFY-HOST-BENCHES: none" in _lines_above_header(capsys.readouterr().out)
-
-
-def test_report_degrades_one_unit_whose_bench_field_is_malformed(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """A pre-9050 heartbeat (no field) and a malformed field each cost only that unit."""
-    benched, legacy, broken = (synthetic_unit(n) for n in ("benched", "legacy", "broken"))
-    wdog, _, logged = _heartbeat_report_scene(monkeypatch, tmp_path, {
-        benched: {"verify_host_benches": [_POWER_BENCH]},
-        legacy: {},
-        broken: {"verify_host_benches": "oops"},
-    })
-
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 0
-    bench_lines = [
-        line for line in _lines_above_header(capsys.readouterr().out)
-        if line.startswith("VERIFY-HOST-BENCHES")
-    ]
-    assert len(bench_lines) == 1 and benched in bench_lines[0]
-    assert not any(legacy in line or broken in line for line in bench_lines)
-    assert any("_unit_verify_host_benches" in m and broken in m for m in logged), logged
-
-
-def test_report_bench_line_leaves_the_table_rows_and_read_only_contract_intact(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    unit = synthetic_unit("benched")
-    rows_by_benches: dict[bool, list[list[str]]] = {}
-    for with_bench in (False, True):
-        scene_dir = tmp_path / f"bench-{with_bench}"
-        scene_dir.mkdir()
-        wdog, recorded_calls, _ = _heartbeat_report_scene(monkeypatch, scene_dir, {
-            unit: {"verify_host_benches": [_POWER_BENCH] if with_bench else []},
-        })
-
-        assert wdog.report(FakeHost()) == 0
-
-        out = capsys.readouterr().out
-        rows_by_benches[with_bench] = [
-            line.split() for line in out.splitlines() if line.startswith(unit)
-        ]
-        assert recorded_calls
-        _assert_zero_mutating_calls(recorded_calls)
-
-    assert rows_by_benches[True] == rows_by_benches[False]
-    assert len(rows_by_benches[True]) == 1

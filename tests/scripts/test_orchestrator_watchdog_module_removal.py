@@ -1,35 +1,28 @@
-"""Tests for the watchdog's module-removal waiver tier (task 7198).
+"""Tests for the module-removal probe behind the fleet row's RemovalWaiver (task 7198).
 
 A watched commit that deletes or renames a Python module arms a
 ModuleNotFoundError in every running orchestrator that started before it and
-imports it lazily, so scripts/orchestrator-watchdog.py lets such a removal
-bypass the fleet-deploy clock gates once a short grace has passed. The git
-probe itself lives in scripts/_watched_module_removals.py. OPERATIONS.md
-section 8 ("Fleet redeploy & watchdog") describes the behaviour.
+imports it lazily. scripts/_watched_module_removals.py::removals_since finds such
+removals; these tests run it against real git. The waiver gate it feeds is
+pinned on the engine in tests/scripts/test_supervision.py::TestRemovalWaiver,
+and the fleet row's waiver value and boundary row 19 in
+tests/scripts/test_orchestrator_watchdog.py. OPERATIONS.md section 8 ("Fleet
+redeploy & watchdog") describes the behaviour.
 """
 
 from __future__ import annotations
 
-import importlib.util
-import json
 import os
 import pathlib
 import subprocess
-import time
-from collections.abc import Callable
-from types import ModuleType
+from collections.abc import Callable, Sequence
 
 import pytest
+from _systemd import RunResult, default_runner
 from _watched_module_removals import ModuleRemovals, removals_since
 from shared.fleet_coordination import WATCH_CLOSURE, Tier
-from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
-from systemd_doubles import recording_journal
-
-from df_pytest_isolation import synthetic_unit
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
-
-REPO_ROOT = pathlib.Path(__file__).parents[2]
 
 # Saved before any test wraps subprocess.run, so the fixture's own git calls
 # and the pass-through wrappers below always reach the real binary.
@@ -39,7 +32,6 @@ T0 = 1_900_000_000
 DEPLOY = T0 + 100
 STARTED = DEPLOY + 10
 CHANGE = T0 + 3600
-STALE = synthetic_unit("stale")
 
 GONE = "orchestrator/src/orchestrator/gone.py"
 MOVED = "orchestrator/src/orchestrator/moved.py"
@@ -49,39 +41,6 @@ DATA = "orchestrator/src/orchestrator/data.json"
 HELPER = "shared/src/shared/helper.py"
 TEST_GONE = "orchestrator/tests/test_gone.py"
 TOOL = "scripts/tool.py"
-
-
-def _load_watchdog() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(
-        "orchestrator_watchdog", REPO_ROOT / "scripts" / "orchestrator-watchdog.py"
-    )
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_module_removal_grace_defaults_to_600(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("ORCH_MODULE_REMOVAL_GRACE_SECS", raising=False)
-    assert _load_watchdog().MODULE_REMOVAL_GRACE_SECS == 600
-
-
-def test_module_removal_grace_reads_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ORCH_MODULE_REMOVAL_GRACE_SECS", "42")
-    assert _load_watchdog().MODULE_REMOVAL_GRACE_SECS == 42
-
-
-def test_malformed_module_removal_grace_falls_back_to_default(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("ORCH_MODULE_REMOVAL_GRACE_SECS", "ten-minutes")
-    assert _load_watchdog().MODULE_REMOVAL_GRACE_SECS == 600
-
-
-@pytest.fixture
-def wdog(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
-    monkeypatch.delenv("ORCH_MODULE_REMOVAL_GRACE_SECS", raising=False)
-    return _load_watchdog()
 
 
 def _git(repo: pathlib.Path, epoch: int, *args: str) -> str:
@@ -233,6 +192,35 @@ def test_removal_before_the_baseline_is_not_reported(tmp_path: pathlib.Path) -> 
     assert _probe(repo) is None
 
 
+def test_a_later_removal_does_not_defer_the_first(tmp_path: pathlib.Path) -> None:
+    repo = _build_repo(tmp_path)
+    _delete(repo, CHANGE)
+    _delete(repo, CHANGE + 570, HELPER)
+    assert _probe(repo) == ModuleRemovals((GONE, HELPER), CHANGE)
+
+
+def test_the_probe_runs_git_through_the_injected_runner(tmp_path: pathlib.Path) -> None:
+    repo = _build_repo(tmp_path)
+    _delete(repo, CHANGE)
+    argvs: list[list[str]] = []
+
+    def recording_runner(
+        argv: Sequence[str], timeout: float, *, stdin: str | None = None
+    ) -> RunResult:
+        argvs.append(list(argv))
+        return default_runner(argv, timeout, stdin=stdin)
+
+    removals = removals_since(
+        str(repo), STARTED, WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], _RecordingLog(),
+        run=recording_runner,
+    )
+
+    assert removals == ModuleRemovals((GONE,), CHANGE)
+    assert [argv[:4] for argv in argvs] == [
+        ["git", "-C", str(repo), command] for command in ("rev-list", "diff", "log")
+    ]
+
+
 ProbeBreaker = Callable[[pytest.MonkeyPatch, pathlib.Path, pathlib.Path], tuple[pathlib.Path, float]]
 
 
@@ -285,342 +273,3 @@ def test_failed_probe_reports_nothing_and_warns(
     log = _RecordingLog()
     assert _probe(repo_dir, since, log) is None
     assert log.warnings
-
-
-def _write_clock(path: pathlib.Path, ts: int) -> None:
-    iso = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(ts))
-    path.write_text(json.dumps({"ts": ts, "iso": iso}))
-
-
-def _set_now(wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, now: float) -> None:
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-
-def _point_at(
-    wdog: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    repo: pathlib.Path,
-    now: float,
-) -> list[str]:
-    """Aim every file and clock the waiver reads at test-owned state; return the log."""
-    clock = tmp_path / "last_redeploy_orchestrator.json"
-    _write_clock(clock, DEPLOY)
-    monkeypatch.setattr(wdog, "REPO_DIR", str(repo))
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock))
-    monkeypatch.setenv("ORCH_FLEET_LEASE", str(tmp_path / "fleet_redeploy_lease.json"))
-    monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 259200)
-    _set_now(wdog, monkeypatch, now)
-    lines: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(lines))
-    return lines
-
-
-def _stub_units(
-    wdog: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    starts: dict[str, int],
-    enabled: frozenset[str] | None = None,
-) -> None:
-    """Stub the systemctl-level unit probes: *starts* maps each running unit to its start.
-
-    Read at call time, so a test restarts a unit by assigning to *starts*.
-    Every unit is enabled unless *enabled* names the ones that are.
-    """
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: list(starts))
-    monkeypatch.setattr(
-        wdog, "is_unit_enabled", lambda unit: enabled is None or unit in enabled
-    )
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _unit: 300.0)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda unit: starts[unit])
-
-
-@pytest.mark.parametrize(("offset", "expected"), [(-1, ()), (0, (GONE,))])
-def test_removal_becomes_due_exactly_when_grace_elapses(
-    wdog: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    offset: int,
-    expected: tuple[str, ...],
-) -> None:
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    _point_at(wdog, monkeypatch, tmp_path, repo, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS + offset)
-    _stub_units(wdog, monkeypatch, {STALE: STARTED})
-    assert wdog._due_module_removals() == expected
-
-
-def test_later_removal_does_not_defer_the_first(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    grace = wdog.MODULE_REMOVAL_GRACE_SECS
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    _delete(repo, CHANGE + grace - 30, HELPER)
-    _point_at(wdog, monkeypatch, tmp_path, repo, CHANGE + grace)
-    _stub_units(wdog, monkeypatch, {STALE: STARTED})
-    assert wdog._due_module_removals() == (GONE, HELPER)
-
-
-@pytest.mark.parametrize(
-    ("old_unit_enabled", "expected"), [(True, (GONE,)), (False, ())], ids=["enabled", "disabled"]
-)
-def test_removal_is_due_only_when_an_enabled_unit_predates_it(
-    wdog: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    old_unit_enabled: bool,
-    expected: tuple[str, ...],
-) -> None:
-    old, young = synthetic_unit("old"), synthetic_unit("young")
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    _point_at(wdog, monkeypatch, tmp_path, repo, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS)
-    enabled = frozenset({old, young} if old_unit_enabled else {young})
-    _stub_units(wdog, monkeypatch, {old: STARTED, young: CHANGE + 10}, enabled)
-    assert wdog._due_module_removals() == expected
-
-
-def test_no_running_unit_waives_nothing_without_running_git(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    _point_at(wdog, monkeypatch, tmp_path, repo, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS)
-    _stub_units(wdog, monkeypatch, {})
-    calls: list[list[str]] = []
-
-    def recording_run(argv, *args, **kwargs):
-        calls.append(list(argv))
-        return _REAL_RUN(argv, *args, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", recording_run)
-    assert wdog._due_module_removals() == ()
-    assert calls == []
-
-
-def _wire_pass(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, starts: dict[str, int] | None = None
-) -> list[list[str]]:
-    """Stub only the systemctl-level unit probes; return the recorded systemd-run calls.
-
-    git passes through to the real binary against the throwaway repo, so the
-    clock and lease gates, the watched-commit probe and _delegate_fleet_restart
-    all run for real.
-    """
-    _stub_units(wdog, monkeypatch, {STALE: STARTED} if starts is None else starts)
-    delegations: list[list[str]] = []
-
-    def run(argv, *args, **kwargs):
-        if argv[0] == "git":
-            return _REAL_RUN(argv, *args, **kwargs)
-        if argv[0] == "systemd-run":
-            delegations.append(list(argv))
-            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-        pytest.fail(f"unexpected subprocess in staleness_pass: {argv}")
-
-    monkeypatch.setattr(subprocess, "run", run)
-    return delegations
-
-
-def _fleet_redeploy_argv(wdog: ModuleType) -> list[str]:
-    return [
-        "systemd-run",
-        "--user",
-        "--collect",
-        "--no-block",
-        f"--unit={wdog.FLEET_STALENESS_REDEPLOY_UNIT}",
-        os.path.join(wdog.REPO_DIR, "scripts", "restart-all-orchestrators.sh"),
-        "--drain",
-    ]
-
-
-def _next_log_bucket(wdog: ModuleType, after: int) -> int:
-    """The first instant at or after *after* whose throttled skip lines are emitted."""
-    return after + (-after) % wdog.SKIP_LOG_INTERVAL_SECS
-
-
-@pytest.mark.parametrize(("scenario", "expected"), TRIGGERS)
-def test_due_removal_delegates_one_fleet_redeploy_inside_the_min_interval(
-    wdog: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    scenario: Scenario,
-    expected: tuple[str, ...],
-) -> None:
-    repo = _build_repo(tmp_path)
-    scenario(repo, CHANGE)
-    lines = _point_at(wdog, monkeypatch, tmp_path, repo, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS)
-    delegations = _wire_pass(wdog, monkeypatch)
-
-    wdog.staleness_pass()
-
-    assert delegations == [_fleet_redeploy_argv(wdog)]
-    assert any("module-removal" in line and expected[0] in line for line in lines), lines
-
-
-@pytest.mark.parametrize(
-    ("scenario", "delegated"), [(_delete, 1), (_edit, 0)], ids=["removal", "edit-only"]
-)
-def test_due_removal_delegates_while_the_coordinator_head_start_holds(
-    wdog: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    scenario: Scenario,
-    delegated: int,
-) -> None:
-    now = CHANGE + wdog.STALENESS_GRACE_SECS
-    repo = _build_repo(tmp_path)
-    scenario(repo, CHANGE)
-    _point_at(wdog, monkeypatch, tmp_path, repo, now)
-    head_start_open_for = 60
-    clock_ts = now - wdog.ORCH_RESTART_MIN_INTERVAL_SECS - head_start_open_for
-    _write_clock(pathlib.Path(wdog.FLEET_DEPLOY_CLOCK_PATH), clock_ts)
-    delegations = _wire_pass(wdog, monkeypatch)
-
-    wdog.staleness_pass()
-
-    assert delegations == [_fleet_redeploy_argv(wdog)] * delegated
-
-
-def test_removal_landing_before_the_deploy_stamp_redeploys_units_started_before_it(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    _point_at(wdog, monkeypatch, tmp_path, repo, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS)
-    _write_clock(pathlib.Path(wdog.FLEET_DEPLOY_CLOCK_PATH), CHANGE + 60)
-    delegations = _wire_pass(wdog, monkeypatch, {STALE: STARTED})
-
-    wdog.staleness_pass()
-
-    assert delegations == [_fleet_redeploy_argv(wdog)]
-
-
-def test_removal_inside_its_grace_delegates_nothing(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    _point_at(wdog, monkeypatch, tmp_path, repo, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS - 1)
-    delegations = _wire_pass(wdog, monkeypatch)
-
-    wdog.staleness_pass()
-
-    assert delegations == []
-
-
-@pytest.mark.parametrize("scenario", NON_TRIGGERS)
-def test_stale_fleet_without_a_removal_still_waits_out_the_min_interval(
-    wdog: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    scenario: Scenario,
-) -> None:
-    repo = _build_repo(tmp_path)
-    scenario(repo, CHANGE)
-    _point_at(wdog, monkeypatch, tmp_path, repo, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS)
-    delegations = _wire_pass(wdog, monkeypatch)
-
-    wdog.staleness_pass()
-
-    assert delegations == []
-
-
-def test_live_lease_still_blocks_a_due_removal(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    now = _next_log_bucket(wdog, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS)
-    lines = _point_at(wdog, monkeypatch, tmp_path, repo, now)
-    env = {"ORCH_FLEET_LEASE": os.environ["ORCH_FLEET_LEASE"]}
-    write_lease_body(env, {"schema": 1, "tiers": {Tier.ORCHESTRATOR_FLEET.value: {
-        "pid": os.getpid(), "started_ts": now - 60, "current_units": [synthetic_unit("held")],
-    }}})
-    delegations = _wire_pass(wdog, monkeypatch)
-
-    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
-        wdog.staleness_pass()
-
-    assert delegations == []
-    assert any("lease" in line for line in lines), lines
-
-
-def test_due_removal_waives_the_commit_grace(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    now = CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    _edit(repo, now - 60)
-    _point_at(wdog, monkeypatch, tmp_path, repo, now)
-    delegations = _wire_pass(wdog, monkeypatch)
-
-    wdog.staleness_pass()
-
-    assert delegations == [_fleet_redeploy_argv(wdog)]
-
-
-def test_waiver_stops_once_the_redeploy_restarts_the_units(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    now = CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    _point_at(wdog, monkeypatch, tmp_path, repo, now)
-    starts = {STALE: STARTED}
-    delegations = _wire_pass(wdog, monkeypatch, starts)
-    wdog.staleness_pass()
-    assert len(delegations) == 1
-
-    starts[STALE] = now
-    _write_clock(pathlib.Path(wdog.FLEET_DEPLOY_CLOCK_PATH), now)
-    wdog.staleness_pass()
-
-    assert len(delegations) == 1
-    assert wdog._due_module_removals() == ()
-
-
-def test_units_restarted_mid_pass_cancel_the_waiver_delegation(
-    wdog: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    now = CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    lines = _point_at(wdog, monkeypatch, tmp_path, repo, now)
-    delegations = _wire_pass(wdog, monkeypatch)
-    starts_before_the_recheck = iter([STARTED, STARTED])
-    monkeypatch.setattr(
-        wdog, "_unit_start_epoch", lambda _unit: next(starts_before_the_recheck, now)
-    )
-
-    wdog.staleness_pass()
-
-    assert delegations == []
-    assert any("stamped while this pass was probing" in line for line in lines), lines
-
-
-@pytest.mark.parametrize(
-    ("into_the_slot", "warned"), [(0, True), (600, False)], ids=["in-slot", "between-slots"]
-)
-def test_failed_probe_delegates_nothing_and_warns_only_in_the_skip_log_slot(
-    wdog: ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    into_the_slot: int,
-    warned: bool,
-) -> None:
-    repo = _build_repo(tmp_path)
-    _delete(repo, CHANGE)
-    now = _next_log_bucket(wdog, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS) + into_the_slot
-    lines = _point_at(wdog, monkeypatch, tmp_path, repo, now)
-    delegations = _wire_pass(wdog, monkeypatch)
-    not_a_repo = tmp_path / "not-a-repo"
-    not_a_repo.mkdir()
-    monkeypatch.setattr(wdog, "REPO_DIR", str(not_a_repo))
-
-    wdog.staleness_pass()
-
-    assert delegations == []
-    assert any(line.startswith("WARNING:") for line in lines) is warned, lines

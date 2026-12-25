@@ -11,11 +11,12 @@ changes a clock or lease between a pass's first read and its re-check.
 """
 from __future__ import annotations
 
+import fnmatch
 import urllib.error
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 
-from _supervision import Page, TierSpec, TierState
+from _supervision import Page, RemovalProbe, TierSpec, TierState
 from _systemd import (
     Registration,
     ReviveOutcome,
@@ -104,7 +105,7 @@ class FakeSystemd:
 
     def running_units(self, glob: str) -> tuple[str, ...]:
         self._record("running_units", (glob,))
-        return tuple(self.running)
+        return tuple(unit for unit in self.running if fnmatch.fnmatchcase(unit, glob))
 
     def installed_sockets(self, glob: str) -> tuple[SocketUnit, ...]:
         self._record("installed_sockets", (glob,))
@@ -144,6 +145,7 @@ class FakeHost:
         self.listening: dict[int, object] = {}
         self.statuses: dict[str, object] = {}
         self.commit_epoch: object = None
+        self.removals: object = RemovalProbe(None)
         self.clocks: dict[FleetFile, object] = {}
         self.leases: dict[Tier, object] = {}
         self.states: dict[str, TierState] = {}
@@ -208,6 +210,12 @@ class FakeHost:
         self._record("newest_commit_epoch", (tuple(paths),))
         answer = _answer(self.commit_epoch)
         assert answer is None or isinstance(answer, int)
+        return answer
+
+    def removed_modules_since(self, epoch: float, paths: Sequence[str]) -> RemovalProbe:
+        self._record("removed_modules_since", (epoch, tuple(paths)))
+        answer = _answer(self.removals)
+        assert isinstance(answer, RemovalProbe)
         return answer
 
     def now(self) -> float:
