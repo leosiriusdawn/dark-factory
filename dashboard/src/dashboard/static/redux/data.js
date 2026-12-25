@@ -334,6 +334,9 @@ window.DF_DATA = {
     // Per-(model×role) outcome rollup (task 2534 δ): invocation/done/blocked
     // counts+rates, cap-hit rate, $/done, plus per-role turn-cap saturation.
     by_model_role: { rows: [], turn_cap_saturation: {} },
+    // The api_error series (task 3328), null until /costs serves one, so a
+    // cold client reads 'no provider-health data', never a benign zero.
+    provider_health: null,
   },
   // The parity_* fields are the server's cap-breach verdict (task 3543). Seeded
   // so a cold client renders empty bands and no banner, never `undefined` ones.
