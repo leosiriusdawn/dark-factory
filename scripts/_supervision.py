@@ -193,12 +193,32 @@ QUIET_OUTCOMES: frozenset[UnitOutcome] = frozenset(
 )
 
 
+class Gate(StrEnum):
+    """Every gate a pass can stop at; journal lines carry the value."""
+
+    SPEC = "spec"
+    ENABLED = "enabled"
+    STARTUP_GRACE = "startup-grace"
+    LEASE = "lease"
+    PROBE = "probe"
+    STREAK = "streak"
+    REVIVE_CAP = "revive-cap"
+    REVIVE = "revive"
+    LEASE_OVERRUN = "lease-overrun"
+    MIN_INTERVAL = "min-interval"
+    HEAD_START = "head-start"
+    COMMIT = "commit"
+    UNITS = "units"
+    RECHECK = "recheck"
+    DELEGATE = "delegate"
+
+
 @dataclass(frozen=True)
 class UnitDecision:
     tier: str
     unit: str
     kind: UnitOutcome
-    gate: str
+    gate: Gate
     detail: str
 
 
@@ -409,8 +429,38 @@ def _cleared(state: UnitState) -> UnitState:
     return replace(state, streak=0, streak_instance=None, streak_updated=None)
 
 
+def _elapsed_in_startup_grace(show: UnitShow | None, spec: TierSpec, host: Host) -> float | None:
+    """Seconds since the unit's instance started, while that is inside the tier's startup grace; else None."""
+    started = show.monotonic_secs(_START_MONOTONIC) if show is not None else None
+    if started is None:
+        return None
+    elapsed = max(0.0, host.monotonic() - started)
+    return elapsed if elapsed < spec.startup_grace_secs else None
+
+
+@dataclass(frozen=True)
+class _ClockHold:
+    age_secs: float
+    remaining_secs: float
+
+
+def _clock_hold(window_secs: int, stamped: float | None, now: float) -> _ClockHold | None:
+    """How old a clock stamped at *stamped* is and how long it still holds a *window_secs* window; None once it does not."""
+    if stamped is None:
+        return None
+    remaining = min_interval_remaining_secs(window_secs, lambda: stamped, now=now)
+    return _ClockHold(now - stamped, remaining) if remaining > 0 else None
+
+
+@dataclass(frozen=True)
+class _UnitResult:
+    decision: UnitDecision
+    state: UnitState
+    revive_attempted: bool
+
+
 class _UnitCheck:
-    """One unit's liveness evaluation: the gate it has reached and the state it leaves behind."""
+    """One unit's liveness evaluation: the gate it reaches, the state it leaves behind, and whether it revived."""
 
     def __init__(
         self, spec: TierSpec, policy: LivenessPolicy, host: Host, unit: str, prior: UnitState,
@@ -418,37 +468,37 @@ class _UnitCheck:
     ) -> None:
         self.spec, self.policy, self.host, self.unit = spec, policy, host, unit
         self.state, self.now, self.lease = prior, now, lease
-        self.gate = "enabled"
+        self.gate = Gate.ENABLED
+        self.revive_attempted = False
 
     def decision(self, kind: UnitOutcome, detail: str) -> UnitDecision:
         return UnitDecision(self.spec.name, self.unit, kind, self.gate, detail)
 
-    def run(self) -> UnitDecision:
+    def run(self) -> _UnitResult:
         try:
-            return self._gates()
+            decision = self._gates()
         except Exception as exc:
-            return self.decision(UnitOutcome.ERROR, f"{type(exc).__name__}: {exc}")
+            decision = self.decision(UnitOutcome.ERROR, f"{type(exc).__name__}: {exc}")
+        return _UnitResult(decision, self.state, self.revive_attempted)
 
     def _gates(self) -> UnitDecision:
         if not self.host.systemd.is_enabled(self.unit):
             return self.decision(UnitOutcome.SKIPPED_DISABLED, "unit is not enabled")
-        self.gate = "startup-grace"
+        self.gate = Gate.STARTUP_GRACE
         show = self.host.systemd.show(self.unit, _START_MONOTONIC)
-        started = show.monotonic_secs(_START_MONOTONIC) if show is not None else None
-        if started is not None:
-            elapsed = max(0.0, self.host.monotonic() - started)
-            if elapsed < self.spec.startup_grace_secs:
-                self.state = _cleared(self.state)
-                return self.decision(
-                    UnitOutcome.IN_GRACE,
-                    f"started {elapsed:.0f}s ago, inside the {self.spec.startup_grace_secs}s "
-                    "startup grace; not probed",
-                )
-        self.gate = "lease"
+        elapsed = _elapsed_in_startup_grace(show, self.spec, self.host)
+        if elapsed is not None:
+            self.state = _cleared(self.state)
+            return self.decision(
+                UnitOutcome.IN_GRACE,
+                f"started {elapsed:.0f}s ago, inside the {self.spec.startup_grace_secs}s "
+                "startup grace; not probed",
+            )
+        self.gate = Gate.LEASE
         leased = self._leased()
         if leased is not None:
             return leased
-        self.gate = "probe"
+        self.gate = Gate.PROBE
         verdict = probe_verdict(_http_probe(self.policy), self.host)
         if verdict is Verdict.HEALTHY:
             self.state = _cleared(self.state)
@@ -469,7 +519,7 @@ class _UnitCheck:
         )
 
     def _unhealthy(self, verdict: Verdict, instance: int | None) -> UnitDecision:
-        self.gate = "streak"
+        self.gate = Gate.STREAK
         threshold = self.policy.streak.threshold
         count = _continued_streak(self.policy.streak, self.state, instance, self.now)
         self.state = replace(
@@ -478,20 +528,17 @@ class _UnitCheck:
         observed = f"verdict {verdict.value}, streak {count}/{threshold}"
         if count < threshold:
             return self.decision(UnitOutcome.STREAK_PENDING, f"{observed}; not reviving yet")
-        self.gate = "revive-cap"
+        self.gate = Gate.REVIVE_CAP
         cap = self.policy.revive_cap
         if cap is not None:
-            last_revive = self.state.last_revive
-            remaining = min_interval_remaining_secs(
-                cap.min_interval_secs, lambda: last_revive, now=self.now
-            )
-            if remaining > 0:
+            hold = _clock_hold(cap.min_interval_secs, self.state.last_revive, self.now)
+            if hold is not None:
                 return self.decision(
                     UnitOutcome.CAPPED,
                     f"{observed}; revives are capped to one per {cap.min_interval_secs}s, "
-                    f"{remaining:.0f}s remain",
+                    f"{hold.remaining_secs:.0f}s remain",
                 )
-        self.gate = "revive"
+        self.gate = Gate.REVIVE
         revive = self.policy.revive
         try:
             outcome = self.host.systemd.revive(
@@ -499,6 +546,7 @@ class _UnitCheck:
             )
         finally:
             self.state = replace(_cleared(self.state), last_revive=self.now)
+            self.revive_attempted = True
         return self.decision(UnitOutcome.REVIVED, f"{observed}; {outcome.describe()}")
 
 
@@ -521,7 +569,7 @@ class _LeaseOnce:
 
 def _refused_unit_decisions(spec: TierSpec, refused: tuple[str, ...]) -> tuple[UnitDecision, ...]:
     return tuple(
-        UnitDecision(spec.name, unit, UnitOutcome.ERROR, "spec", _refusal_detail(refused))
+        UnitDecision(spec.name, unit, UnitOutcome.ERROR, Gate.SPEC, _refusal_detail(refused))
         for unit in _units_of(spec)
     )
 
@@ -549,17 +597,16 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
     decisions: list[UnitDecision] = []
     revived: list[str] = []
     for unit in _units_of(spec):
-        check = _UnitCheck(spec, policy, host, unit, units.get(unit, UnitState()), now, lease)
-        decision = check.run()
+        result = _UnitCheck(spec, policy, host, unit, units.get(unit, UnitState()), now, lease).run()
         due, quiet_logged = _journal_due(
-            decision.kind, QUIET_OUTCOMES, check.state.quiet_logged, now
+            result.decision.kind, QUIET_OUTCOMES, result.state.quiet_logged, now
         )
-        _keep(units, unit, replace(check.state, quiet_logged=quiet_logged))
+        _keep(units, unit, replace(result.state, quiet_logged=quiet_logged))
         if due:
-            host.log(render_unit_decision(decision))
-        if check.gate == "revive":
+            host.log(render_unit_decision(result.decision))
+        if result.revive_attempted:
             revived.append(unit)
-        decisions.append(decision)
+        decisions.append(result.decision)
     _write_if_changed(spec, host, state, replace(state, units=units), revived)
     return tuple(decisions)
 
@@ -588,28 +635,37 @@ def _age(epoch: float, now: float) -> str:
     return f"{now - epoch:.0f}s"
 
 
+@dataclass(frozen=True)
+class _StalenessResult:
+    decision: TierDecision
+    state: TierState
+    page_attempted: bool
+
+
 class _StalenessCheck:
-    """One tier's staleness evaluation: the gate it has reached and the state it leaves behind."""
+    """One tier's staleness evaluation: the gate it reaches, the state it leaves behind, and whether it paged."""
 
     def __init__(
         self, spec: TierSpec, policy: StalenessPolicy, host: Host, prior: TierState, now: float
     ) -> None:
         self.spec, self.policy, self.host = spec, policy, host
         self.state, self.now = prior, now
-        self.gate = "lease-overrun"
+        self.gate = Gate.LEASE_OVERRUN
+        self.page_attempted = False
 
     def decision(
         self, kind: StalenessOutcome, detail: str, stale_units: tuple[str, ...] = ()
     ) -> TierDecision:
         return TierDecision(self.spec.name, kind, stale_units, False, detail)
 
-    def run(self) -> TierDecision:
+    def run(self) -> _StalenessResult:
         try:
-            return self._gates()
+            decision = self._gates()
         except Exception as exc:
-            return self.decision(
+            decision = self.decision(
                 StalenessOutcome.ERROR, f"at gate {self.gate}: {type(exc).__name__}: {exc}"
             )
+        return _StalenessResult(decision, self.state, self.page_attempted)
 
     def _lease(self) -> LeaseReading | None:
         tier = self.spec.lease_tier
@@ -619,17 +675,17 @@ class _StalenessCheck:
         reading = self._lease()
         if reading is not None and reading.state is LeaseState.OVERRUN:
             self._page_overrun(reading)
-        self.gate = "min-interval"
-        hold = self._clock_hold(self.host.read_clock(self.policy.clock))
+        self.gate = Gate.MIN_INTERVAL
+        hold = self._deploy_clock_gates(self.host.read_clock(self.policy.clock))
         if hold is not None:
             return hold
-        self.gate = "lease"
+        self.gate = Gate.LEASE
         if reading is not None and reading.held:
             return self.decision(
                 StalenessOutcome.LEASED,
                 f"a restart is in flight ({self._holder(reading)}); not redeploying",
             )
-        self.gate = "commit"
+        self.gate = Gate.COMMIT
         commit = self.host.newest_commit_epoch(self.policy.watched_paths)
         if commit is None:
             return self.decision(
@@ -641,44 +697,40 @@ class _StalenessCheck:
                 f"newest watched commit {commit} is {_age(commit, self.now)} old, inside the "
                 f"{self.policy.head_start_secs}s commit grace",
             )
-        self.gate = "units"
+        self.gate = Gate.UNITS
         stale = self._stale_units(commit)
         if not stale:
             return self.decision(
                 StalenessOutcome.FRESH, f"no enabled unit started before commit {commit}"
             )
-        self.gate = "recheck"
+        self.gate = Gate.RECHECK
         names = tuple(unit for unit, _start in stale)
         held = self._recheck(names)
         if held is not None:
             return held
-        self.gate = "delegate"
+        self.gate = Gate.DELEGATE
         return self._delegate(stale, commit)
 
     def _holder(self, reading: LeaseReading) -> str:
         return f"lease {reading.state.value}: {describe(reading.lease, now=self.now)}"
 
-    def _clock_hold(self, last_deploy: float | None) -> TierDecision | None:
+    def _deploy_clock_gates(self, last_deploy: float | None) -> TierDecision | None:
         policy = self.policy
-        remaining = min_interval_remaining_secs(
-            policy.min_interval_secs, lambda: last_deploy, now=self.now
-        )
-        if remaining > 0 and last_deploy is not None:
+        hold = _clock_hold(policy.min_interval_secs, last_deploy, self.now)
+        if hold is not None:
             return self.decision(
                 StalenessOutcome.MIN_INTERVAL,
-                f"deploy clock {_age(last_deploy, self.now)} old, inside the "
-                f"{policy.min_interval_secs}s min interval; {remaining:.0f}s remain",
+                f"deploy clock {hold.age_secs:.0f}s old, inside the "
+                f"{policy.min_interval_secs}s min interval; {hold.remaining_secs:.0f}s remain",
             )
-        self.gate = "head-start"
-        remaining = min_interval_remaining_secs(
-            policy.min_interval_secs + policy.head_start_secs, lambda: last_deploy, now=self.now
-        )
-        if remaining > 0 and last_deploy is not None:
+        self.gate = Gate.HEAD_START
+        hold = _clock_hold(policy.min_interval_secs + policy.head_start_secs, last_deploy, self.now)
+        if hold is not None:
             return self.decision(
                 StalenessOutcome.HEAD_START,
-                f"deploy clock {_age(last_deploy, self.now)} old, inside the "
+                f"deploy clock {hold.age_secs:.0f}s old, inside the "
                 f"{policy.min_interval_secs}s min interval plus the {policy.head_start_secs}s "
-                f"head start; {remaining:.0f}s remain",
+                f"head start; {hold.remaining_secs:.0f}s remain",
             )
         return None
 
@@ -689,10 +741,7 @@ class _StalenessCheck:
             if not self.host.systemd.is_enabled(unit):
                 continue
             show = self.host.systemd.show(unit, _START_MONOTONIC, prop)
-            if show is None:
-                continue
-            started = show.monotonic_secs(_START_MONOTONIC)
-            if started is not None and self.host.monotonic() - started < self.spec.startup_grace_secs:
+            if show is None or _elapsed_in_startup_grace(show, self.spec, self.host) is not None:
                 continue
             start = show.epoch(prop)
             if start is not None and start < commit:
@@ -701,15 +750,12 @@ class _StalenessCheck:
 
     def _recheck(self, stale_units: tuple[str, ...]) -> TierDecision | None:
         now = self.host.now()
-        last_deploy = self.host.read_clock(self.policy.clock)
-        remaining = min_interval_remaining_secs(
-            self.policy.min_interval_secs, lambda: last_deploy, now=now
-        )
-        if remaining > 0 and last_deploy is not None:
+        hold = _clock_hold(self.policy.min_interval_secs, self.host.read_clock(self.policy.clock), now)
+        if hold is not None:
             return self.decision(
                 StalenessOutcome.RECHECK_HELD,
                 f"the deploy clock was stamped while this pass probed units: "
-                f"{_age(last_deploy, now)} old, inside the {self.policy.min_interval_secs}s "
+                f"{hold.age_secs:.0f}s old, inside the {self.policy.min_interval_secs}s "
                 "min interval",
                 stale_units,
             )
@@ -752,6 +798,7 @@ class _StalenessCheck:
         if last is not None and self.now - last < LEASE_OVERRUN_PAGE_INTERVAL_SECS:
             return
         self.state = replace(self.state, last_page={**self.state.last_page, sentinel: self.now})
+        self.page_attempted = True
         holder = describe(reading.lease, now=self.now)
         filed = self.host.file_page(
             Page(
@@ -797,15 +844,16 @@ def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
         return refusal
     state = host.read_state(spec)
     now = host.now()
-    check = _StalenessCheck(spec, policy, host, state, now)
-    decision = check.run()
-    due, quiet_logged = _journal_due(decision.kind, QUIET_STALENESS, check.state.quiet_logged, now)
+    result = _StalenessCheck(spec, policy, host, state, now).run()
+    due, quiet_logged = _journal_due(
+        result.decision.kind, QUIET_STALENESS, result.state.quiet_logged, now
+    )
     if due:
-        host.log(render_tier_decision(decision))
-    after = replace(check.state, quiet_logged=quiet_logged)
+        host.log(render_tier_decision(result.decision))
+    after = replace(result.state, quiet_logged=quiet_logged)
     if after != state:
         host.write_state(spec, after)
-    return decision
+    return result.decision
 
 
 _T = TypeVar("_T")

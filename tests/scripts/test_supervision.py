@@ -14,6 +14,7 @@ import pytest
 from _supervision import (
     SKIP_LOG_INTERVAL_SECS,
     CrashLoopPolicy,
+    Gate,
     HttpOk,
     InstalledSockets,
     LivenessPolicy,
@@ -262,7 +263,7 @@ class TestDeadUnitStreakRow15:
         later = [tick(spec, host) for _ in range(5)]
 
         assert failed.kind is UnitOutcome.ERROR
-        assert failed.gate == "revive"
+        assert failed.gate is Gate.REVIVE
         assert "systemctl exploded" in failed.detail
         assert unit_state(host).last_revive == revive_epoch
         assert [d.kind for d in later[:2]] == [UnitOutcome.STREAK_PENDING] * 2
@@ -384,7 +385,7 @@ class TestIsolationAndRefusal:
         first, second = liveness_pass(spec, host)
 
         assert first == UnitDecision(
-            TIER, "a.service", UnitOutcome.ERROR, "enabled", first.detail
+            TIER, "a.service", UnitOutcome.ERROR, Gate.ENABLED, first.detail
         )
         assert "show broke" in first.detail
         assert second.unit == "b.service"
@@ -538,6 +539,30 @@ class TestLivenessJournalRow15b:
         assert len(host.lines) == 2
         assert "revive cap" in host.lines[1] and "unarmed" in host.lines[1]
         assert TIER in host.lines[1] and FM_UNIT in host.lines[1]
+
+    def test_a_raising_revive_with_a_failed_state_write_still_says_the_cap_is_unarmed(
+        self,
+    ) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        host.systemd.revive_result = OSError("fork failed")
+        host.write_fails = True
+        wedge(host)
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.ERROR and decision.gate is Gate.REVIVE
+        assert "revive cap" in host.lines[-1] and "unarmed" in host.lines[-1]
+
+    def test_a_capped_check_with_a_failed_state_write_says_nothing_about_the_cap(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        wedge(host)
+        tick(spec, host)
+        host.write_fails = True
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.CAPPED
+        assert not any("unarmed" in line for line in host.lines)
 
     def test_state_is_read_once_and_written_once_per_pass(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"))
