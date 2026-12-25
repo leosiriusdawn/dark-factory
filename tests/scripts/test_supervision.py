@@ -1193,26 +1193,6 @@ class TestWedgeEscalationRow22b:
         (line,) = [line for line in host.lines[lines_before:] if "NOT filed" in line]
         assert WEDGE_SENTINEL_A in line
 
-
-FLEET_CEILING_SENTINEL = FLEET_CEILING.page_sentinel
-FM_CEILING = StormEscape(3, 21600, False, "fused-memory-liveness-ceiling", WATCHDOG_ROLE)
-
-
-def restart_fresh(host: FakeHost, unit: str) -> ReviveOutcome:
-    """A clean revive that starts a new instance of *unit* now."""
-    host.start_unit(unit, ago_secs=0)
-    return ReviveOutcome(unit=unit, timed_out=(), failed=())
-
-
-@dataclasses.dataclass
-class Run:
-    """Each check's decision and start time, the times of the checks that revived, and of those that paged *sentinel*."""
-
-    decisions: list[UnitDecision] = dataclasses.field(default_factory=list)
-    times: list[float] = dataclasses.field(default_factory=list)
-    revive_times: list[float] = dataclasses.field(default_factory=list)
-    page_times: list[float] = dataclasses.field(default_factory=list)
-
     def test_a_revive_that_leaves_the_same_wedged_instance_is_capped_without_a_second_escalation(
         self,
     ) -> None:
@@ -1235,6 +1215,26 @@ class Run:
         )
         assert run.page_times == run.revive_times
         assert len(wedge_pages(host)) == 2
+
+
+FLEET_CEILING_SENTINEL = FLEET_CEILING.page_sentinel
+FM_CEILING = StormEscape(3, 21600, False, "fused-memory-liveness-ceiling", WATCHDOG_ROLE)
+
+
+def restart_fresh(host: FakeHost, unit: str) -> ReviveOutcome:
+    """A clean revive that starts a new instance of *unit* now."""
+    host.start_unit(unit, ago_secs=0)
+    return ReviveOutcome(unit=unit, timed_out=(), failed=())
+
+
+@dataclasses.dataclass
+class Run:
+    """Each check's decision and start time, the times of the checks that revived, and of those that paged *sentinel*."""
+
+    decisions: list[UnitDecision] = dataclasses.field(default_factory=list)
+    times: list[float] = dataclasses.field(default_factory=list)
+    revive_times: list[float] = dataclasses.field(default_factory=list)
+    page_times: list[float] = dataclasses.field(default_factory=list)
 
 
 def run_checks(spec: TierSpec, host: FakeHost, checks: int, sentinel: str) -> Run:
