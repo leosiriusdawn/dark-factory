@@ -8526,17 +8526,16 @@ class TaskWorkflow:
 
         verdict = evaluate_no_plan(ledger, current_main_sha)
 
-        # Read-modify-write: see _merge_fresh_metadata for the merge policy.
-        new_metadata = await self._merge_fresh_metadata(
+        # The fresh read refreshes the mirror; the write carries only the
+        # ledger this site owns (see _merge_fresh_metadata).
+        fresh = await self._merge_fresh_metadata(
             metadata, log_context='no-plan counter',
         )
-        # In-memory ledger intentionally wins over any backend retry_ledger;
-        # the backend overlay above is only for non-counter keys (e.g. memory_hints).
-        new_metadata['retry_ledger'] = verdict.ledger.model_dump()
-        self.task['metadata'] = new_metadata
+        ledger_dump = verdict.ledger.model_dump()
+        self.task['metadata'] = {**fresh, 'retry_ledger': ledger_dump}
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=new_metadata, metadata_mode='merge',
+                self.task_id, metadata={'retry_ledger': ledger_dump}, metadata_mode='merge',
             )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(
