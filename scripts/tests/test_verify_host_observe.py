@@ -166,6 +166,7 @@ class TestAFullObservation:
         assert observed['os_id'] == os_release['ID']
         assert observed['os_version_id'] == os_release.get('VERSION_ID')
 
+    @pytest.mark.large
     def test_the_bwrap_probe_reports_what_running_it_here_returns(self, observed: dict[str, Any]) -> None:
         try:
             local_rc: int | None = subprocess.run(

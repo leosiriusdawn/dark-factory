@@ -483,6 +483,7 @@ class Scene:
             'df_orchestrator_executable': True,
             'wrapper_text': self.contract.render_wrapper(self.spec),
             'wrapper_probe_stdout': 'gate-identity', 'wrapper_probe_rc': 0,
+            'bwrap_probe_rc': 0, 'bwrap_probe_stderr': None, 'apparmor_restrict_unprivileged_userns': '1',
             'configs': {
                 project.config_path: self.contract.render_host_config(project.host_config)
                 for project in self.spec.projects

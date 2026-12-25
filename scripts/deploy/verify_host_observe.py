@@ -33,6 +33,8 @@ GIB = 1 << 30
 CREDENTIAL_FILE = Path('.claude') / '.credentials.json'
 WRAPPER_PROBE_ARG = 'gate-identity'
 WRAPPER_PROBE_GATE_BIN = '/bin/echo'
+BWRAP_PROBE = ('/usr/bin/bwrap', '--ro-bind', '/', '/', 'true')
+USERNS_RESTRICTION = Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns')
 
 _Facts = TypeVar('_Facts', bound='_StrictJson')
 
@@ -108,6 +110,9 @@ class HostFacts(_StrictJson):
     wrapper_text: str | None
     wrapper_probe_stdout: str | None
     wrapper_probe_rc: int | None
+    bwrap_probe_rc: int | None
+    bwrap_probe_stderr: str | None
+    apparmor_restrict_unprivileged_userns: str | None
     configs: dict[str, str | None]
     credentials_present: bool
 
@@ -258,12 +263,24 @@ def _wrapper_probe(wrapper: str) -> tuple[str | None, int | None]:
     return proc.stdout.strip(), proc.returncode
 
 
+def _bwrap_probe() -> tuple[int | None, str | None]:
+    proc = _run(list(BWRAP_PROBE))
+    if proc is None:
+        return None, None
+    return proc.returncode, proc.stderr.strip() or None
+
+
+def _userns_restriction() -> str | None:
+    return (_read_text(USERNS_RESTRICTION) or '').strip() or None
+
+
 def observe_host(args: argparse.Namespace) -> HostFacts:
     os_release = _os_release()
     user = _user_name()
     meminfo = _meminfo_kib()
     disk_directory = _existing_directory(Path(args.disk_path))
     probe_stdout, probe_rc = _wrapper_probe(args.wrapper_path)
+    bwrap_rc, bwrap_stderr = _bwrap_probe()
     checkouts = [args.df_checkout, *args.project_checkout]
     return HostFacts(
         environment=observe_environment(os.environ),
@@ -293,6 +310,9 @@ def observe_host(args: argparse.Namespace) -> HostFacts:
         wrapper_text=_read_text(Path(args.wrapper_path)),
         wrapper_probe_stdout=probe_stdout,
         wrapper_probe_rc=probe_rc,
+        bwrap_probe_rc=bwrap_rc,
+        bwrap_probe_stderr=bwrap_stderr,
+        apparmor_restrict_unprivileged_userns=_userns_restriction(),
         configs={path: _read_text(Path(path)) for path in args.config_path},
         credentials_present=(Path.home() / CREDENTIAL_FILE).exists(),
     )
