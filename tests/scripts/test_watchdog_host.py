@@ -11,7 +11,6 @@ import os
 import socket
 import subprocess
 import threading
-import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -71,10 +70,9 @@ def host_for(
 
 
 @contextmanager
-def loopback_server(status: int, *, delay_secs: float = 0.0) -> Iterator[str]:
+def loopback_server(status: int) -> Iterator[str]:
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
-            time.sleep(delay_secs)
             self.send_response(status)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -90,6 +88,15 @@ def loopback_server(status: int, *, delay_secs: float = 0.0) -> Iterator[str]:
     finally:
         server.shutdown()
         server.server_close()
+
+
+@contextmanager
+def silent_listener() -> Iterator[str]:
+    """A loopback port whose kernel completes the handshake but which never accepts, so no answer comes."""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        yield f"http://127.0.0.1:{listener.getsockname()[1]}/alive"
 
 
 def closed_port() -> int:
@@ -115,9 +122,10 @@ class TestHttpStatus:
         (line,) = lines
         assert url in line
 
+    @pytest.mark.timing(reason="the probe timeout is the behaviour under test")
     def test_an_answer_slower_than_the_timeout_is_no_response(self) -> None:
         lines: list[str] = []
-        with loopback_server(200, delay_secs=2.0) as url:
+        with silent_listener() as url:
             assert host_for(lines).http_status(url, 0.3) is None
         assert len(lines) == 1 and url in lines[0]
 
@@ -168,7 +176,7 @@ class TestPortListening:
 
         assert host_for(lines, run=ss_runner(result, [])).port_listening(8002) is None
         (line,) = lines
-        assert "8002" in line
+        assert line.startswith("WARNING:") and "8002" in line
 
 
 @pytest.fixture

@@ -163,7 +163,7 @@ class WatchdogHost:
         argv = ["ss", "-ltn", f"sport = :{port}"]
         result = self._run(argv, SS_TIMEOUT_SECS)
         if result.rc != 0:
-            self._journal(
+            self._journal.warning(
                 f"ss probe for port {port} could not answer (rc={result.rc}, "
                 f"failure={result.failure}: {result.stderr.strip() or '<no stderr>'}); "
                 "reading the port as up"
