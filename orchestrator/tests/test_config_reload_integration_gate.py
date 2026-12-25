@@ -11,9 +11,11 @@ through downstream consumers beta's mocked-load tests never touch — the
 next agent spawn's model, the dispatch-semaphore sizing, and the
 offline-lane worker's test-thread count + GitOps identity.
 
-Fixtures are kept MODULE-LOCAL (not conftest.py) — a conftest.py edit trips
-verify.py's has_conftest and forces the merge-time verify to fall back to
-running the full owning-package suite instead of a scoped subset.
+The harness is built by _yaml_reload_harness.py::yaml_reload_harness off the
+pinned document below, and the remaining fixtures stay module-local (not
+conftest.py): a conftest.py edit trips verify.py's has_conftest and forces the
+merge-time verify to fall back to running the full owning-package suite
+instead of a scoped subset.
 """
 
 from __future__ import annotations
@@ -23,11 +25,12 @@ import logging
 import sqlite3
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
 from _workflow_helpers import FakeBriefing, FakeScheduler, fixed_prompt
+from _yaml_reload_harness import yaml_reload_harness
 
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
@@ -36,13 +39,11 @@ from orchestrator.config import (
     OrchestratorConfig,
     TimeoutsConfig,
     apply_reload,
-    load_config,
 )
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps
 from orchestrator.harness import Harness
 from orchestrator.offline_lane import OfflineLaneWorker
-from orchestrator.run_store import RunStore
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.verify_host_roster_file import ROSTER_FILE_ENV
 from orchestrator.workflow import TaskWorkflow
@@ -57,46 +58,11 @@ from orchestrator.workflow import TaskWorkflow
 _PINNED_IMPLEMENTER = 'sonnet'
 _PINNED_MAX_CONCURRENT_TASKS = 5
 _PINNED_OFFLINE_LANE_TEST_THREADS = 4
-
-
-def _make_reload_harness(tmp_path: Path, monkeypatch) -> tuple[Harness, Path]:
-    """Build a Harness whose config is loaded for real off an on-disk YAML.
-
-    Mirrors test_harness_config_reload.py::_make_harness_with_mocks (a real
-    Scheduler/GitOps via Harness(config), a MagicMock RunStore, a real
-    EventStore) but — unlike that helper, which builds harness.config
-    directly via ``OrchestratorConfig(project_root=tmp_path)`` against
-    whatever ``config.yaml`` the test process's cwd happens to resolve —
-    constructs harness.config via the REAL ``load_config()`` reading a
-    project-local ``orchestrator.yaml`` this helper writes at *tmp_path*.
-    Live provenance therefore equals disk, so a later ``_edit_yaml`` +
-    ``harness.reload_config()`` call produces a clean, single-leaf diff
-    instead of depending on the repo's tracked config.yaml.
-
-    ``ORCH_CONFIG_PATH`` is set via ``monkeypatch.setenv`` (re-establishing
-    it after conftest's autouse ``_isolate_orch_config`` deletes it) and
-    stays set for the rest of the test, so a later ``reload_config()`` call
-    re-reads the SAME file.
-    """
-    config_path = tmp_path / 'orchestrator.yaml'
-    config_path.write_text(yaml.safe_dump({
-        'models': {'implementer': _PINNED_IMPLEMENTER},
-        'max_concurrent_tasks': _PINNED_MAX_CONCURRENT_TASKS,
-        'git': {'offline_lane_test_threads': _PINNED_OFFLINE_LANE_TEST_THREADS},
-    }))
-    monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
-
-    config = load_config()
-    harness = Harness(config)
-
-    # Inject a mock RunStore so persistence calls never touch a real DB, and
-    # a real EventStore pointing at a tmp DB so config_reload rows are
-    # queryable — same injection convention as _make_harness_with_mocks.
-    harness._run_store = MagicMock(spec=RunStore)
-    harness._run_id = 'run-test-0001'
-    harness.event_store = EventStore(tmp_path / 'events.db', 'run-test-0001')
-
-    return harness, config_path
+_PINNED_DOC = {
+    'models': {'implementer': _PINNED_IMPLEMENTER},
+    'max_concurrent_tasks': _PINNED_MAX_CONCURRENT_TASKS,
+    'git': {'offline_lane_test_threads': _PINNED_OFFLINE_LANE_TEST_THREADS},
+}
 
 
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
@@ -220,7 +186,7 @@ class TestS1BadYamlFailClosed:
     async def test_corrupt_yaml_fails_closed(
         self, tmp_path: Path, monkeypatch, caplog,
     ) -> None:
-        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        harness, config_path = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
         before = harness.config.model_dump_json()
 
         # Genuinely invalid YAML syntax (unterminated flow sequence) — a real
@@ -270,7 +236,7 @@ class TestS2AllowlistedNextSpawn:
     async def test_allowlisted_model_edit_applies_to_next_spawn(
         self, tmp_path: Path, monkeypatch,
     ) -> None:
-        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        harness, config_path = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
         workflow, stub = _make_reload_workflow(harness, tmp_path, monkeypatch)
 
         live_implementer = harness.config.models.implementer
@@ -312,7 +278,7 @@ class TestS3NonAllowlistedSemaphoreWarning:
     async def test_nonallowlisted_edit_warns_and_leaves_semaphore_sized(
         self, tmp_path: Path, monkeypatch, caplog,
     ) -> None:
-        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        harness, config_path = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
 
         live_max_concurrent = harness.config.max_concurrent_tasks
         new_max_concurrent = live_max_concurrent + 1
@@ -356,7 +322,7 @@ class TestS4MixedDispositionCompleteness:
     async def test_mixed_edit_splits_dispositions_exactly_once(
         self, tmp_path: Path, monkeypatch,
     ) -> None:
-        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        harness, config_path = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
 
         live_implementer = harness.config.models.implementer
         new_implementer = _other_model(live_implementer)
@@ -455,7 +421,7 @@ class TestS6NoOpReload:
     async def test_unedited_yaml_reloads_as_noop(
         self, tmp_path: Path, monkeypatch, caplog,
     ) -> None:
-        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        harness, config_path = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
             report = await harness.reload_config()
@@ -499,7 +465,7 @@ class TestS8Straddle:
     async def test_architect_old_then_implementer_new(
         self, tmp_path: Path, monkeypatch,
     ) -> None:
-        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        harness, config_path = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
         workflow, stub = _make_reload_workflow(harness, tmp_path, monkeypatch)
 
         live_architect = harness.config.models.architect
@@ -539,7 +505,7 @@ class TestS9OfflineLaneThreadsIdentity:
     async def test_next_lane_run_uses_new_threads_and_preserves_git_identity(
         self, tmp_path: Path, monkeypatch,
     ) -> None:
-        harness, config_path = _make_reload_harness(tmp_path, monkeypatch)
+        harness, config_path = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
 
         git_ops = GitOps(harness.config.git, tmp_path)
         assert git_ops.config is harness.config.git, (
@@ -602,7 +568,7 @@ class TestRosterFileAtReload:
     ) -> None:
         roster_path = tmp_path / 'roster.yaml'
         monkeypatch.setenv(ROSTER_FILE_ENV, str(roster_path))
-        harness, _ = _make_reload_harness(tmp_path, monkeypatch)
+        harness, _ = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
         roster_path.write_text(_roster_for(harness.config.fused_memory.project_id))
 
         report = await harness.reload_config()
@@ -617,7 +583,7 @@ class TestRosterFileAtReload:
     ) -> None:
         roster_path = tmp_path / 'roster.yaml'
         monkeypatch.setenv(ROSTER_FILE_ENV, str(roster_path))
-        harness, _ = _make_reload_harness(tmp_path, monkeypatch)
+        harness, _ = yaml_reload_harness(tmp_path, monkeypatch, _PINNED_DOC)
         live_runners = list(harness.config.verify_runners)
         roster_path.write_text('hosts: [unterminated\n')
 

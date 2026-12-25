@@ -3017,7 +3017,7 @@
     "orchestrator/tests/test_config_disjoint_skip_reload.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_config_mcp_connect_limit.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_config_merge_verify_progress.py": {"patch_targets": [], "private_reads": 5},
-    "orchestrator/tests/test_config_reload_integration_gate.py": {"patch_targets": [], "private_reads": 6},
+    "orchestrator/tests/test_config_reload_integration_gate.py": {"patch_targets": [], "private_reads": 4},
     "orchestrator/tests/test_convert_to_blocked.py": {"patch_targets": ["gates._check_plan_files_touched_in_branch", "gates._run", "gates.resolve_already_landed_branch", "intake.register_and_enqueue_merge_request", "worker._emit_merge_attempt"], "private_reads": 33},
     "orchestrator/tests/test_crash_recovery.py": {"patch_targets": [], "private_reads": 301},
     "orchestrator/tests/test_create_merge_worktree_retry.py": {"patch_targets": [], "private_reads": 27},
