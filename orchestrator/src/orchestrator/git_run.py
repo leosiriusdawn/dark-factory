@@ -1,11 +1,14 @@
-"""The orchestrator's git runner over :func:`shared.git_async.run_git`, which adds the vanished-worktree taxonomy."""
+"""The orchestrator's git runner over :func:`shared.git_async.run_git` and the error taxonomy its callers match on: a vanished worktree, and a query that could not answer."""
 
 from __future__ import annotations
 
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from shared.git_async import GitResult, GitRunner, run_git
+
+#: The ``(returncode, stdout, stderr)`` shape of :func:`run_in_worktree_triple`, for consumers that take it injected.
+TripleRunner = Callable[..., Awaitable[tuple[int, str, str]]]
 
 
 class WorktreeMissing(FileNotFoundError):
@@ -61,7 +64,7 @@ async def run_in_worktree(
     and oracle commands as well as git, and a caller-side ``wait_for`` would
     otherwise count queue time as a verdict.  The shared module's "WHO SHOULD
     OPT OUT OF THE BOUND" section is the full argument;
-    ``orchestrator/tests/test_git_run.py::test_a_long_running_script_cannot_delay_a_concurrent_git_call``
+    ``orchestrator/tests/test_git_run.py::TestRunInWorktreeIsUnbounded::test_a_long_running_script_cannot_delay_a_concurrent_git_call``
     pins it.
     """
     # Pre-flight: a missing cwd surfaces as a generic FileNotFoundError from

@@ -13150,7 +13150,7 @@ class TestFleetTypeCheckSurvivesTheRealFallbackPath:
 @pytest.mark.asyncio
 class TestDeriveTaskFilesFromAVanishedWorktree:
     async def test_a_removed_worktree_derives_no_task_files(self, tmp_path: Path) -> None:
-        """The runner's WorktreeMissing on a deleted worktree reads as "no files", not a crash."""
+        """A deleted worktree derives no task files rather than raising."""
         gone = tmp_path / 'gone'
         gone.mkdir()
         gone.rmdir()

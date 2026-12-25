@@ -27,8 +27,7 @@ from typing import Any
 from escalation.models import Escalation
 from shared.asyncio_tasks import abandon_task
 
-from orchestrator.git_run import run_in_worktree_triple
-from orchestrator.ref_ledger import GitRunner as TripleGitRunner
+from orchestrator.git_run import TripleRunner, run_in_worktree_triple
 from orchestrator.task_write import TaskMetadataWriter
 
 logger = logging.getLogger('orchestrator.merge_lane')
@@ -120,7 +119,7 @@ async def _run_load_bearing_oracle(
     changed_files: list[str],
     *,
     timeout_secs: float = DEFAULT_ORACLE_TIMEOUT_SECS,
-    runner: TripleGitRunner = run_in_worktree_triple,
+    runner: TripleRunner = run_in_worktree_triple,
 ) -> bool:
     """Return True iff the project-configured load-bearing oracle says
     *changed_files* are load-bearing.
