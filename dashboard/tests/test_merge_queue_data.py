@@ -17,7 +17,7 @@ import httpx
 import pytest
 from _dashboard_helpers import PerPortMcpHandler, escalation_urls
 from _project_runs_db import write_project_runs_db
-from shared.chain_telemetry import ChainBucket, ChainTelemetry
+from shared.chain_telemetry import ChainBucket, ChainLandingSources, ChainTelemetry
 from shared.project_layout import runs_db
 from shared.run_events import EventType
 from shared.runs_read.fixture import write_runs_db_fixture
@@ -1324,6 +1324,7 @@ class TestChainsInWindow:
             items_landed_via_chain=3,
             items_landed_per_deep_verify=1.5,
             excluded_legacy_depth=1,
+            chain_landing_sources=ChainLandingSources(unrecorded=3),
         )
 
     async def test_the_read_follows_the_window(self, tmp_path):

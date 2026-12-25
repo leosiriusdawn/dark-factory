@@ -1,10 +1,11 @@
-"""Deep merge-ahead chain telemetry: histogram, deep-fail rate and items landed per deep verify.
+"""Deep merge-ahead chain telemetry: the chain histogram and rates, and the canary's chain share, landing sources and red mains.
 
-Pure aggregation over already-parsed ``merge_verify`` and ``merge_finalized``
-payloads (task 3188, PRD ε of plans/deep-merge-ahead-prd.md).  The fields it
-reads are defined by the payload contracts on
-shared/src/shared/run_events.py::EventType (``merge_verify`` and
-``merge_finalized``); this module consumes them and does not restate them.
+Pure aggregation over already-parsed ``merge_verify``, ``merge_finalized``,
+``merge_observation`` and ``merge_attempt`` payloads (task 3188, PRD ε of
+plans/deep-merge-ahead-prd.md; the deep-merge canary measures, task 7925).
+The fields it reads are defined by the payload contracts on
+shared/src/shared/run_events.py::EventType; this module consumes them and
+does not restate them.
 Windowing and I/O belong to the read model's one windowed reader,
 shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window, which
 the operator digest and the dashboard's chains panel both run.
@@ -12,9 +13,11 @@ the operator digest and the dashboard's chains panel both run.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from shared.merge_outcomes import OutcomeKind
 
 _DEEP_CHAIN_ITEMS = 2
 
@@ -32,6 +35,38 @@ class ChainBucket:
 
 
 @dataclass(frozen=True)
+class ChainShare:
+    """How many chain-eligible dispatches built a chain, and how many planned builds fell back."""
+
+    eligible_dispatches: int = 0
+    chain_builds: int = 0
+    build_fallbacks: int = 0
+    unreadable: int = 0
+
+    @property
+    def share(self) -> float | None:
+        return self.chain_builds / self.eligible_dispatches if self.eligible_dispatches else None
+
+
+@dataclass(frozen=True)
+class ChainLandingSources:
+    """Chain landings counted by the source their merge_finalized row recorded."""
+
+    by_route: Mapping[str, int] = field(default_factory=dict)
+    no_route: int = 0
+    unrecorded: int = 0
+
+
+@dataclass(frozen=True)
+class RedMainAttribution:
+    """Distinct red main SHAs, and how many of them a chain landing put on main."""
+
+    red_mains: int = 0
+    chain_attributed: int = 0
+    unrecorded_sha_rows: int = 0
+
+
+@dataclass(frozen=True)
 class ChainTelemetry:
     """Chain telemetry for one window; ``ChainTelemetry()`` is the no-data value."""
 
@@ -42,6 +77,9 @@ class ChainTelemetry:
     items_landed_via_chain: int = 0
     items_landed_per_deep_verify: float | None = None
     excluded_legacy_depth: int = 0
+    share: ChainShare = field(default_factory=ChainShare)
+    chain_landing_sources: ChainLandingSources = field(default_factory=ChainLandingSources)
+    red_mains: RedMainAttribution = field(default_factory=RedMainAttribution)
 
 
 def _usable_positive_int(value: object) -> int | None:
@@ -76,11 +114,88 @@ def _is_legacy_deep_label(data: Mapping[str, Any]) -> bool:
         return False
 
 
+def _readable_build(data: Mapping[str, Any]) -> tuple[int, int] | None:
+    """``(reserved, built)`` of a merge_observation's chain_build, when both are trusted and consistent."""
+    build = data.get('chain_build')
+    if not isinstance(build, Mapping):
+        return None
+    reserved = _usable_positive_int(build.get('reserved'))
+    built = _usable_positive_int(build.get('built'))
+    if reserved is None or built is None or built > reserved:
+        return None
+    return reserved, built
+
+
+def _has_readable_rule_plan(data: Mapping[str, Any]) -> bool:
+    return 'rule_plan' in data and (data['rule_plan'] is None or isinstance(data['rule_plan'], Mapping))
+
+
+def _chain_share(merge_observation_data: Iterable[Mapping[str, Any]]) -> ChainShare:
+    eligible: list[tuple[int, int]] = []
+    unreadable = 0
+    for data in merge_observation_data:
+        build = _readable_build(data)
+        if build is None or not _has_readable_rule_plan(data):
+            unreadable += 1
+        elif data['rule_plan'] is not None:
+            eligible.append(build)
+    return ChainShare(
+        eligible_dispatches=len(eligible),
+        chain_builds=sum(built >= _DEEP_CHAIN_ITEMS for _, built in eligible),
+        build_fallbacks=sum(
+            reserved >= _DEEP_CHAIN_ITEMS and built == 1 for reserved, built in eligible
+        ),
+        unreadable=unreadable,
+    )
+
+
+def _chain_landing_sources(chain_landings: Sequence[Mapping[str, Any]]) -> ChainLandingSources:
+    by_route: dict[str, int] = {}
+    no_route = unrecorded = 0
+    for data in chain_landings:
+        source = data.get('source')
+        if isinstance(source, str):
+            by_route[source] = by_route.get(source, 0) + 1
+        elif source is None and 'source' in data:
+            no_route += 1
+        else:
+            unrecorded += 1
+    return ChainLandingSources(
+        by_route=dict(sorted(by_route.items())), no_route=no_route, unrecorded=unrecorded,
+    )
+
+
+def _red_mains(
+    merge_attempt_data: Iterable[Mapping[str, Any]], chain_landings: Sequence[Mapping[str, Any]],
+) -> RedMainAttribution:
+    red_shas: set[str] = set()
+    unrecorded_sha_rows = 0
+    for data in merge_attempt_data:
+        if data.get('outcome') != OutcomeKind.main_health_red:
+            continue
+        main_sha = data.get('main_sha')
+        if isinstance(main_sha, str) and main_sha:
+            red_shas.add(main_sha)
+        else:
+            unrecorded_sha_rows += 1
+    chain_landed_shas = {
+        data['merge_sha'] for data in chain_landings if isinstance(data.get('merge_sha'), str)
+    }
+    return RedMainAttribution(
+        red_mains=len(red_shas),
+        chain_attributed=len(red_shas & chain_landed_shas),
+        unrecorded_sha_rows=unrecorded_sha_rows,
+    )
+
+
 def summarize_chain_telemetry(
     merge_verify_data: Iterable[Mapping[str, Any]],
     merge_finalized_data: Iterable[Mapping[str, Any]],
+    *,
+    merge_observation_data: Iterable[Mapping[str, Any]] = (),
+    merge_attempt_data: Iterable[Mapping[str, Any]] = (),
 ) -> ChainTelemetry:
-    """Aggregate chain telemetry from ``merge_verify`` and ``merge_finalized`` payloads.
+    """Aggregate chain telemetry from ``merge_verify``, ``merge_finalized``, ``merge_observation`` and ``merge_attempt`` payloads.
 
     The rules, stated once for every chain-telemetry reader in the repo:
 
@@ -94,6 +209,30 @@ def summarize_chain_telemetry(
     - Legacy label: a row with no usable ``chain_items`` and a ``depth >= 2``
       (int or str) is counted in ``excluded_legacy_depth`` and bucketed
       nowhere.  A row with both keys is classified by ``chain_items`` alone.
+    - Chain share: a ``merge_observation`` row, whose shape is written by
+      orchestrator/src/orchestrator/merge_lane/observation.py::merge_observation_data,
+      is a chain-eligible dispatch when its ``rule_plan`` is a mapping: the
+      deep policy let it chain and the batch rule answered.  A row is
+      ``unreadable``, and counted rather than dropped, unless ``rule_plan``
+      is present (None or a mapping) and ``chain_build`` holds trusted
+      ``reserved`` and ``built`` with ``built <= reserved``.  Among eligible
+      rows a chain build has ``built >= 2`` and a fallback has
+      ``reserved >= 2`` with ``built == 1``.  With no eligible dispatch the
+      share is None, by the no-signal rule.
+    - Chain landing sources: a ``merge_finalized`` row with a trusted
+      ``landed_via_chain`` counts under its str ``source``.  A null source
+      is an ordinary workflow merge phase
+      (orchestrator/src/orchestrator/merge_lane/types.py::MergeRequest.route).
+      A request recovered at start-up reports ``restart-recovery``, so its
+      original door is unknown.  An absent key (a row written before task
+      7925) or a non-str value counts as unrecorded.
+    - Red-main attribution: a ``main_health_red`` ``merge_attempt`` row's
+      ``main_sha`` is the bare-main SHA it judged red, and each distinct SHA
+      counts once.  It is chain-attributed when it is the ``merge_sha`` of a
+      chain landing in the same window.  The attribution over-counts a main
+      already red before a chain landed on it, and misses a chain landing
+      before the window.  A red row with no ``main_sha`` (every row written
+      before task 7925) counts in ``unrecorded_sha_rows``, not as clean.
 
     ``landed_via_chain`` is summed as emitted; its 1-per-landed-item unit is
     pinned by orchestrator/src/orchestrator/merge_lane/types.py::MergeOutcome.
@@ -119,10 +258,11 @@ def summarize_chain_telemetry(
         bucket[0] += bool(data.get('passed'))
         bucket[1] += 1
 
-    items_landed_via_chain = sum(
-        _usable_positive_int(data.get('landed_via_chain')) or 0
-        for data in merge_finalized_data
-    )
+    chain_landings = [
+        data for data in merge_finalized_data
+        if _usable_positive_int(data.get('landed_via_chain')) is not None
+    ]
+    items_landed_via_chain = sum(data['landed_via_chain'] for data in chain_landings)
     histogram = {
         chain_items: ChainBucket(passed=passed, total=total)
         for chain_items, (passed, total) in sorted(counts.items())
@@ -142,4 +282,7 @@ def summarize_chain_telemetry(
             items_landed_via_chain / deep_verifies if deep_verifies else None
         ),
         excluded_legacy_depth=excluded_legacy_depth,
+        share=_chain_share(merge_observation_data),
+        chain_landing_sources=_chain_landing_sources(chain_landings),
+        red_mains=_red_mains(merge_attempt_data, chain_landings),
     )
