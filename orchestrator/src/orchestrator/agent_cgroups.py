@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -185,6 +186,23 @@ def _kernel_reports_empty(child: Path) -> bool:
     return events.get('populated') == 0
 
 
+#: How long an attempt's child may take to report ``populated 0`` after the runner
+#: returns: tool servers the CLI signalled as it exited can still be exiting.
+EXIT_SETTLE_SECS = 1.0
+_SETTLE_POLL_SECS = 0.02
+
+
+def _settles_empty(child: Path, settle_secs: float) -> bool:
+    """Wait at most *settle_secs* for the kernel to report *child* empty; never signals a process."""
+    deadline = time.monotonic() + settle_secs
+    while not _kernel_reports_empty(child):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_SETTLE_POLL_SECS, remaining))
+    return True
+
+
 def _removed(remove_child: Callable[[Path], None], child: Path) -> bool:
     try:
         remove_child(child)
@@ -205,12 +223,14 @@ class AgentChildPlacement:
         *,
         task_id: str,
         role: str,
+        exit_settle_secs: float,
     ) -> None:
         self._service_dir = service_dir
         self._live = live
         self._remove_child = remove_child
         self._task_id = task_id
         self._role = role
+        self._exit_settle_secs = exit_settle_secs
         self._attempt = 0
 
     def before_spawn(self) -> SpawnPlacement:
@@ -230,7 +250,7 @@ class AgentChildPlacement:
     def after_attempt(self, placed: SpawnPlacement) -> AttemptResources:
         child = placed.cgroup_dir
         try:
-            empty = _kernel_reports_empty(child)
+            empty = _settles_empty(child, self._exit_settle_secs)
             capture = CgroupCapture.EXIT if empty else CgroupCapture.LINGERING
             reading = read_attempt_resources(child, capture=capture)
             if empty:
@@ -262,10 +282,12 @@ class AgentCgroups:
         *,
         cgroup_root: Path = CGROUP_FS,
         remove_child: Callable[[Path], None] = os.rmdir,
+        exit_settle_secs: float = EXIT_SETTLE_SECS,
     ) -> None:
         self._config = config
         self._cgroup_root = cgroup_root
         self._remove_child = remove_child
+        self._exit_settle_secs = exit_settle_secs
         self._split: SplitService | SplitRefusal | None = None
         self._live = _LiveChildren()
 
@@ -290,7 +312,8 @@ class AgentCgroups:
         if isinstance(split, SplitRefusal):
             return _RefusedPlacement(split.reason)
         return AgentChildPlacement(
-            split.service_dir, self._live, self._remove_child, task_id=task_id, role=role
+            split.service_dir, self._live, self._remove_child,
+            task_id=task_id, role=role, exit_settle_secs=self._exit_settle_secs,
         )
 
     def _placing(self) -> bool:

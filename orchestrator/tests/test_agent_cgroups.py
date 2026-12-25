@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import threading
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -137,9 +138,13 @@ def _agent_children(service_dir: Path) -> list[str]:
     return sorted(p.name for p in service_dir.iterdir() if p.name.startswith(AGENT_CHILD_PREFIX))
 
 
-def _split(tmp_path: Path, config: OrchestratorConfig, **remove) -> tuple[AgentCgroups, Path]:
+#: A settle window short enough that a test of a lingering attempt waits it out at once.
+_BRIEF_SETTLE_SECS = 0.05
+
+
+def _split(tmp_path: Path, config: OrchestratorConfig, **manager_options) -> tuple[AgentCgroups, Path]:
     service_dir, own = split_service_tree(tmp_path)
-    manager = AgentCgroups(config, cgroup_root=tmp_path, remove_child=remove.get('remove_child', remove_tree))
+    manager = AgentCgroups(config, cgroup_root=tmp_path, **{'remove_child': remove_tree, **manager_options})
     assert isinstance(manager.prepare('test', own), SplitService)
     return manager, service_dir
 
@@ -248,7 +253,7 @@ class TestAfterAttempt:
         assert not placed.cgroup_dir.exists()
 
     def test_an_attempt_that_left_processes_behind_is_read_as_lingering_and_kept(self, tmp_path, config):
-        manager, _ = _split(tmp_path, config)
+        manager, _ = _split(tmp_path, config, exit_settle_secs=_BRIEF_SETTLE_SECS)
         placement = _placement(manager)
         placed = placement.before_spawn()
         seed_attempt(placed.cgroup_dir, cpu_usec=5000, memory_peak=123_456, populated=True)
@@ -260,8 +265,24 @@ class TestAfterAttempt:
         assert placed.cgroup_dir.is_dir()
         assert not (placed.cgroup_dir / 'cgroup.kill').exists()
 
+    def test_a_child_that_empties_within_the_settle_window_is_read_at_exit_and_removed(self, tmp_path, config):
+        manager, _ = _split(tmp_path, config, exit_settle_secs=30.0)
+        placement = _placement(manager)
+        placed = placement.before_spawn()
+        seed_attempt(placed.cgroup_dir, cpu_usec=5000, memory_peak=123_456, populated=True)
+        tool_server_exits = threading.Timer(0.05, set_populated, (placed.cgroup_dir, False))
+        tool_server_exits.start()
+        try:
+            reading = placement.after_attempt(placed)
+        finally:
+            tool_server_exits.cancel()
+
+        assert reading.cgroup_capture is CgroupCapture.EXIT
+        assert reading.cpu_usec == 5000
+        assert not placed.cgroup_dir.exists()
+
     def test_an_unreadable_events_file_is_treated_as_lingering_and_kept(self, tmp_path, config):
-        manager, _ = _split(tmp_path, config)
+        manager, _ = _split(tmp_path, config, exit_settle_secs=_BRIEF_SETTLE_SECS)
         placement = _placement(manager)
         placed = placement.before_spawn()
         seed_attempt(placed.cgroup_dir, cpu_usec=5000, memory_peak=123_456, populated=False)
@@ -332,7 +353,7 @@ class TestSweep:
         assert manager.sweep() == SweepOutcome(removed=0, lingering=0, failed=1)
 
     def test_a_lingering_child_is_removed_once_the_kernel_reports_it_empty(self, tmp_path, config):
-        manager, service_dir = _split(tmp_path, config)
+        manager, service_dir = _split(tmp_path, config, exit_settle_secs=_BRIEF_SETTLE_SECS)
         placement = _placement(manager)
         placed = placement.before_spawn()
         seed_attempt(placed.cgroup_dir, cpu_usec=5000, memory_peak=1, populated=True)

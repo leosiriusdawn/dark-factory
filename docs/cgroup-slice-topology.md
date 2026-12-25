@@ -104,8 +104,11 @@ are `orchestrator/src/orchestrator/agent_cgroups.py` and
 - **Reading.** The child is read at the end of the attempt onto its
   `invocations` row: the C5 columns, and `cgroup_capture` set to `exit`,
   `lingering` or `unavailable` with its reason.
-- **Removal.** An empty child is removed at once. A child that still holds
-  processes is kept and recorded as `lingering`. The startup sweep and the
+- **Removal.** An empty child is removed at once. After the runner returns,
+  the child gets up to `agent_cgroups.py::EXIT_SETTLE_SECS` (1 s) to report
+  `populated 0`, because tool servers the CLI signalled as it exited can still
+  be exiting. A child that still holds processes after that is kept and
+  recorded as `lingering`. The startup sweep and the
   periodic sweep (`agent_cgroups.sweep_interval_secs`, default 600 s) remove
   it once the kernel reports it empty. No process is ever killed.
 - **Failure.** Any failure leaves the agent in `daemon/`, with the reason on
