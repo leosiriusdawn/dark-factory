@@ -134,11 +134,14 @@ def _chain_share(merge_observation_data: Iterable[Mapping[str, Any]]) -> ChainSh
     eligible: list[tuple[int, int]] = []
     unreadable = 0
     for data in merge_observation_data:
-        build = _readable_build(data)
-        if build is None or not _has_readable_rule_plan(data):
+        if not _has_readable_rule_plan(data):
             unreadable += 1
         elif data['rule_plan'] is not None:
-            eligible.append(build)
+            build = _readable_build(data)
+            if build is None:
+                unreadable += 1
+            else:
+                eligible.append(build)
     return ChainShare(
         eligible_dispatches=len(eligible),
         chain_builds=sum(built >= _DEEP_CHAIN_ITEMS for _, built in eligible),
@@ -214,13 +217,17 @@ def summarize_chain_telemetry(
     - Chain share: a ``merge_observation`` row, whose shape is written by
       orchestrator/src/orchestrator/merge_lane/observation.py::merge_observation_data,
       is a chain-eligible dispatch when its ``rule_plan`` is a mapping: the
-      deep policy let it chain and the batch rule answered.  A row is
-      ``unreadable``, and counted rather than dropped, unless ``rule_plan``
-      is present (None or a mapping) and ``chain_build`` holds trusted
-      ``reserved`` and ``built`` with ``built <= reserved``.  Among eligible
-      rows a chain build has ``built >= 2`` and a fallback has
-      ``reserved >= 2`` with ``built == 1``.  With no eligible dispatch the
-      share's ``rate`` is None, by the no-signal rule.
+      deep policy let it chain and the batch rule answered.  A row whose
+      ``rule_plan`` is None is readable and not eligible, whatever its
+      ``chain_build``.  A row is ``unreadable``, and counted rather than
+      dropped, when ``rule_plan`` is absent or neither None nor a mapping,
+      or when it is eligible and its ``chain_build`` does not hold trusted
+      ``reserved`` and ``built`` with ``built <= reserved``.  So rows
+      written before task 11053 recorded ``rule_plan``, and eligible rows
+      written before task 11056 recorded ``chain_build``, read as
+      unreadable.  Among eligible rows a chain build has ``built >= 2`` and
+      a fallback has ``reserved >= 2`` with ``built == 1``.  With no
+      eligible dispatch the share's ``rate`` is None, by the no-signal rule.
     - Chain landing sources: a ``merge_finalized`` row with a trusted
       ``landed_via_chain`` counts under its str ``source``.  A null source
       is an ordinary workflow merge phase

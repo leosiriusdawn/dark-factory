@@ -233,6 +233,25 @@ class TestChainShare:
         ), f'{telemetry.chain_share=}'
         assert telemetry.chain_share.rate == pytest.approx(1 / 3), f'{telemetry.chain_share.rate=}'
 
+    def test_only_an_eligible_row_needs_a_chain_build_to_be_readable(self):
+        # The live store holds rows of three vintages: before task 11053 no
+        # rule_plan, before task 11056 no chain_build, and both after.
+        before_rule_plan = _observation(reserved=2, built=2)
+        del before_rule_plan['rule_plan'], before_rule_plan['chain_build']
+        unplanned_before_chain_build = _observation(reserved=2, built=2, rule_plan=None)
+        del unplanned_before_chain_build['chain_build']
+        planned_before_chain_build = _observation(reserved=2, built=2)
+        del planned_before_chain_build['chain_build']
+
+        telemetry = summarize_chain_telemetry([], [], merge_observation_data=[
+            before_rule_plan,
+            unplanned_before_chain_build,
+            _observation(reserved='2', built=None, rule_plan=None),
+            planned_before_chain_build,
+        ])
+
+        assert telemetry.chain_share == ChainShare(unreadable=2), f'{telemetry.chain_share=}'
+
     def test_no_eligible_dispatch_means_no_signal_not_zero(self):
         telemetry = summarize_chain_telemetry([], [], merge_observation_data=[
             _observation(reserved=1, built=1, rule_plan=None),
