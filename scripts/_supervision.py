@@ -91,6 +91,8 @@ class PortAndHttp:
 
 @dataclass(frozen=True)
 class HttpOk:
+    """Only a 200 within the timeout is healthy; any other answer, or none, is 'not-ok'."""
+
     url: str
     timeout_secs: float
 
@@ -394,9 +396,7 @@ def unsupported(spec: TierSpec) -> tuple[str, ...]:
     found: list[str] = []
     if spec.liveness is not None:
         probe = spec.liveness.probe
-        if not isinstance(probe, PortAndHttp | PortAndActiveState):
-            found.append(type(probe).__name__)
-        elif isinstance(probe, PortAndActiveState) and isinstance(spec.units, StaticUnits):
+        if isinstance(probe, PortAndActiveState) and isinstance(spec.units, StaticUnits):
             found.append("PortAndActiveState over StaticUnits, which carry no socket port")
         if spec.liveness.storm_escape is not None:
             found.append("StormEscape")
@@ -487,6 +487,7 @@ class Verdict(StrEnum):
     WEDGED = "wedged"
     PORT_DOWN = "port-down"
     UNIT_DEAD = "unit-dead"
+    NOT_OK = "not-ok"
 
 
 @dataclass(frozen=True)
@@ -503,6 +504,8 @@ def read_probe(probe: Probe, target: UnitTarget, host: Host) -> ProbeReading:
         return _http_reading(probe, host)
     if isinstance(probe, PortAndActiveState):
         return _active_state_reading(target, host)
+    if isinstance(probe, HttpOk):
+        return _http_ok_reading(probe, host)
     raise TypeError(f"unsupported probe {type(probe).__name__}")
 
 
@@ -512,6 +515,17 @@ def _http_reading(probe: PortAndHttp, host: Host) -> ProbeReading:
     if host.http_status(probe.url, probe.timeout_secs) is None:
         return ProbeReading(Verdict.WEDGED)
     return ProbeReading(Verdict.HEALTHY)
+
+
+def _http_ok_reading(probe: HttpOk, host: Host) -> ProbeReading:
+    status = host.http_status(probe.url, probe.timeout_secs)
+    if status == 200:
+        return ProbeReading(Verdict.HEALTHY)
+    if status is None:
+        return ProbeReading(
+            Verdict.NOT_OK, f"no HTTP response from {probe.url} within {probe.timeout_secs}s"
+        )
+    return ProbeReading(Verdict.NOT_OK, f"HTTP {status} from {probe.url}; only 200 is healthy")
 
 
 def _active_state_reading(target: UnitTarget, host: Host) -> ProbeReading:
@@ -1334,7 +1348,7 @@ def _probe_label(probe: Probe, target: UnitTarget) -> str:
         return f"port {probe.port} + {urlsplit(probe.url).path}"
     if isinstance(probe, PortAndActiveState):
         return f"port {target.port} + ActiveState"
-    return type(probe).__name__
+    return f"HTTP 200 from {probe.url}"
 
 
 def _streak_label(state: TierState | None, unit: str, streak: Streak) -> str:
