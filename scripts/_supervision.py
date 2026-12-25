@@ -26,6 +26,7 @@ from _watchdog_crash_loop import (
     restart_status,
 )
 from _watchdog_state import min_interval_remaining_secs
+from _watched_module_removals import ModuleRemovals
 from shared.fleet_coordination import FleetFile, Lease, LeaseReading, LeaseState, Tier, describe
 
 SKIP_LOG_INTERVAL_SECS = 1800
@@ -168,6 +169,14 @@ class RemovalWaiver:
 
 
 @dataclass(frozen=True)
+class RemovalProbe:
+    """What a module-removal probe found; *warnings* are its failures, which the pass journals."""
+
+    removals: ModuleRemovals | None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class StalenessPolicy:
     start_property: StartProperty
     watched_paths: tuple[str, ...]
@@ -236,6 +245,7 @@ class Gate(StrEnum):
     LEASE_OVERRUN = "lease-overrun"
     MIN_INTERVAL = "min-interval"
     HEAD_START = "head-start"
+    REMOVAL_WAIVER = "removal-waiver"
     COMMIT = "commit"
     UNITS = "units"
     RECHECK = "recheck"
@@ -274,6 +284,7 @@ QUIET_STALENESS: frozenset[StalenessOutcome] = frozenset(
 
 class _QuietLine(StrEnum):
     CRASH_LOOP_HELD = "crash-loop-held"
+    REMOVAL_PROBE_WARNING = "removal-probe-warning"
 
 
 _BUCKETED: frozenset[str] = frozenset(
@@ -283,6 +294,7 @@ _BUCKETED: frozenset[str] = frozenset(
         StalenessOutcome.MIN_INTERVAL,
         StalenessOutcome.HEAD_START,
         _QuietLine.CRASH_LOOP_HELD,
+        _QuietLine.REMOVAL_PROBE_WARNING,
     }
 )
 
@@ -365,6 +377,7 @@ class Host(Protocol):
     def port_listening(self, port: int) -> bool | None: ...
     def http_status(self, url: str, timeout_secs: float) -> int | None: ...
     def newest_commit_epoch(self, paths: Sequence[str]) -> int | None: ...
+    def removed_modules_since(self, epoch: float, paths: Sequence[str]) -> RemovalProbe: ...
     def now(self) -> float: ...
     def monotonic(self) -> float: ...
     def read_clock(self, file: FleetFile) -> float | None: ...
@@ -387,8 +400,6 @@ def unsupported(spec: TierSpec) -> tuple[str, ...]:
             found.append("PortAndActiveState over StaticUnits, which carry no socket port")
         if spec.liveness.storm_escape is not None:
             found.append("StormEscape")
-    if spec.staleness is not None and spec.staleness.removal_waiver is not None:
-        found.append("RemovalWaiver")
     return tuple(found)
 
 
@@ -975,6 +986,11 @@ class _StalenessResult:
     page_attempted: bool
 
 
+def _describe_removed(paths: tuple[str, ...], shown: int = 5) -> str:
+    rest = len(paths) - shown
+    return ", ".join(paths[:shown]) + (f" (+{rest} more)" if rest > 0 else "")
+
+
 @dataclass(frozen=True)
 class _UnitReading:
     """One walked unit's enabled flag and, when enabled, its start properties."""
@@ -994,12 +1010,14 @@ class _StalenessCheck:
         self.state, self.now = prior, now
         self.gate = Gate.LEASE_OVERRUN
         self.page_attempted = False
+        self.waiver: ModuleRemovals | None = None
         self._readings: tuple[_UnitReading, ...] | None = None
+        self._unreadable: set[str] = set()
 
     def decision(
         self, kind: StalenessOutcome, detail: str, stale_units: tuple[str, ...] = ()
     ) -> TierDecision:
-        return TierDecision(self.spec.name, kind, stale_units, False, detail)
+        return TierDecision(self.spec.name, kind, stale_units, self.waiver is not None, detail)
 
     def run(self) -> _StalenessResult:
         try:
@@ -1021,7 +1039,10 @@ class _StalenessCheck:
         self.gate = Gate.MIN_INTERVAL
         clock_decision = self._deploy_clock_gates(self.host.read_clock(self.policy.clock))
         if clock_decision is not None:
-            return clock_decision
+            self.gate = Gate.REMOVAL_WAIVER
+            self.waiver = self._due_removals(self._unit_readings(), self.now)
+            if self.waiver is None:
+                return clock_decision
         self.gate = Gate.LEASE
         if reading is not None and reading.held:
             return self.decision(
@@ -1034,7 +1055,7 @@ class _StalenessCheck:
             return self.decision(
                 StalenessOutcome.NO_COMMIT, "no commit touches the watched paths"
             )
-        if self.now - commit < self.policy.head_start_secs:
+        if self.waiver is None and self.now - commit < self.policy.head_start_secs:
             return self.decision(
                 StalenessOutcome.HEAD_START,
                 f"newest watched commit {commit} is {_age(commit, self.now)} old, inside the "
@@ -1077,6 +1098,40 @@ class _StalenessCheck:
             )
         return None
 
+    def _due_removals(
+        self, readings: tuple[_UnitReading, ...], now: float
+    ) -> ModuleRemovals | None:
+        """The removals that waive the clock gates: probed from the oldest enabled unit's start, due once their grace passed."""
+        waiver = self.policy.removal_waiver
+        if waiver is None:
+            return None
+        anchor = self._oldest_enabled_start(readings)
+        if anchor is None:
+            return None
+        probe = self.host.removed_modules_since(anchor, waiver.watched_paths)
+        self._journal_probe_warnings(probe.warnings)
+        removals = probe.removals
+        if removals is None or now - removals.first_landed < waiver.grace_secs:
+            return None
+        return removals
+
+    def _oldest_enabled_start(self, readings: tuple[_UnitReading, ...]) -> int | None:
+        prop = self.policy.start_property.value
+        starts = (reading.show.epoch(prop) for reading in readings if reading.show is not None)
+        return min((start for start in starts if start is not None), default=None)
+
+    def _journal_probe_warnings(self, warnings: tuple[str, ...]) -> None:
+        if not warnings:
+            return
+        due, quiet_logged = _journal_due(
+            _QuietLine.REMOVAL_PROBE_WARNING, _BUCKETED, self.state.quiet_logged, self.now
+        )
+        if not due:
+            return
+        self.state = replace(self.state, quiet_logged=quiet_logged)
+        for warning in warnings:
+            self.host.warning(f"{self.spec.name}: {warning}")
+
     def _unit_readings(self) -> tuple[_UnitReading, ...]:
         if self._readings is None:
             self._readings = self._read_units()
@@ -1095,14 +1150,16 @@ class _StalenessCheck:
             gate = Gate.STARTUP_GRACE
             show = self.host.systemd.show(unit, _START_MONOTONIC, self.policy.start_property.value)
         except Exception as exc:
-            self.host.log(
-                render_unit_decision(
-                    UnitDecision(
-                        self.spec.name, unit, UnitOutcome.ERROR, gate,
-                        f"{_exception_text(exc)}; left out of this staleness pass",
+            if unit not in self._unreadable:
+                self._unreadable.add(unit)
+                self.host.log(
+                    render_unit_decision(
+                        UnitDecision(
+                            self.spec.name, unit, UnitOutcome.ERROR, gate,
+                            f"{_exception_text(exc)}; left out of this staleness pass",
+                        )
                     )
                 )
-            )
             return None
         return _UnitReading(unit, True, show)
 
@@ -1121,14 +1178,15 @@ class _StalenessCheck:
     def _recheck(self, stale_units: tuple[str, ...]) -> TierDecision | None:
         now = self.host.now()
         hold = _clock_hold(self.policy.min_interval_secs, self.host.read_clock(self.policy.clock), now)
-        if hold is not None:
-            return self.decision(
-                StalenessOutcome.RECHECK_HELD,
-                f"the deploy clock was stamped while this pass probed units: "
-                f"{hold.age_secs:.0f}s old, inside the {self.policy.min_interval_secs}s "
-                "min interval",
-                stale_units,
+        if hold is not None and not self._waiver_still_due(now):
+            clock = (
+                f"{hold.age_secs:.0f}s old, inside the {self.policy.min_interval_secs}s min interval"
             )
+            if self.waiver is not None:
+                held = f"the deploy clock is {clock}, and a fresh probe no longer finds the removal due"
+            else:
+                held = f"the deploy clock was stamped while this pass probed units: {clock}"
+            return self.decision(StalenessOutcome.RECHECK_HELD, held, stale_units)
         reading = self._lease()
         if reading is not None and reading.held:
             return self.decision(
@@ -1138,6 +1196,9 @@ class _StalenessCheck:
             )
         return None
 
+    def _waiver_still_due(self, now: float) -> bool:
+        return self.waiver is not None and self._due_removals(self._read_units(), now) is not None
+
     def _delegate(self, stale: tuple[tuple[str, int], ...], commit: int) -> TierDecision:
         redeploy = self.policy.redeploy
         prop = self.policy.start_property.value
@@ -1145,6 +1206,11 @@ class _StalenessCheck:
             f"{unit} {prop} {start} precedes the newest watched commit {commit}"
             for unit, start in stale
         )
+        if self.waiver is not None:
+            evidence += (
+                "; the module-removal waiver crossed the clock gates, removed since the oldest "
+                f"running unit started: {_describe_removed(self.waiver.paths)}"
+            )
         names = tuple(unit for unit, _start in stale)
         outcome = self.host.systemd.register_transient(
             redeploy.transient_unit, redeploy.argv, setenv=redeploy.setenv
@@ -1198,9 +1264,12 @@ def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
     """Redeploy the tier once when an enabled unit started before the newest watched commit.
 
     Gate order: lease overrun page (the pass continues), min interval on the
-    tier clock, head start, held lease, newest commit and its grace, per-unit
-    enabled / startup grace / start property, then a re-check of the min
-    interval and the lease immediately before the one registration. The units
+    tier clock, head start, the removal waiver (probed only while a clock gate
+    holds; a due removal crosses both clock gates and the commit grace, never
+    the lease), held lease, newest commit and its grace, per-unit enabled /
+    startup grace / start property, then a re-check of the min interval (crossed
+    only while a fresh probe still finds the removal due) and the lease
+    immediately before the one registration. The units
     are the static ones, or the installed sockets' services that are running;
     a unit whose reads raise is journaled once and left out. A state read that
     raises is an error at gate state and acts on nothing.
