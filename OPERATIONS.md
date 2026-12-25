@@ -6370,7 +6370,9 @@ that fused-memory loads. The coordinator is built by
 `scripts/restart-fused-memory.sh --drain` restarts fused-memory without
 cutting a reconciliation run short, unless one outlasts the bound.
 
-- **Who runs it.** Every automated fused-memory restart drains:
+- **Who runs it.** Both automated fused-memory redeploy paths drain, and a
+  deterministic deploy drains when its author follows the rule below (the
+  liveness revive is not a redeploy and does not drain):
   - the on-merge coordinator, as `fm-on-merge-restart-<n>.service`
     ([fused-memory on-merge restart](#fused-memory-on-merge-restart));
   - the watchdog's 8 h staleness backstop, as `fm-staleness-redeploy.service`

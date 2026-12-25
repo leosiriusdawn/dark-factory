@@ -1704,8 +1704,8 @@ lists them. No question remains open, and no open-question marker remains in the
   plan.
 - `restart-fused-memory.sh`'s default path (`RECON_GATE_TIMEOUT`, 2,100 s) and `--now`. Leo's drain
   ruling concerns the on-merge coordinator's restart; ι changes only `--drain`. Task 9951 put the
-  watchdog's 8-hour fm staleness backstop on `--drain`, so every automated fused-memory restart now
-  drains.
+  watchdog's 8-hour fm staleness backstop on `--drain`, so both automated fused-memory redeploy paths
+  now drain (the liveness revive is not a redeploy and does not drain).
 - An "undrain" path for fused-memory's reconciliation harness (`ReconciliationHarness.drain` is one-way
   until restart). No S24 path leaves the harness drained without a restart, for three reasons. γ takes
   the sweep lock before any SIGUSR1. ζ runs the coordinator's restart in its own transient unit, outside

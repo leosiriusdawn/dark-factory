@@ -2194,7 +2194,9 @@ def _delegate_fm_restart() -> None:
     the NEXT tick's fused_memory_staleness_pass simply tries again
     (stateless — I6).
     """
-    restart_script = os.path.join(REPO_DIR, "scripts", "restart-fused-memory.sh")
+    restart_script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "restart-fused-memory.sh"
+    )
     stamp_cmd = (
         f"{shlex.quote(sys.executable)} "
         f"{shlex.quote(os.path.abspath(__file__))} --stamp-fm-deploy-clock"

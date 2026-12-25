@@ -7232,8 +7232,8 @@ def test_cli_report_includes_fused_memory_row(
 # Enriched --report fused-memory row: DEPLOY-AGE + recon-busy (steps 15/16)
 #
 # _fused_memory_recon_busy_verdict() lazily reuses scripts/recon_busy_check.py
-# — the SAME busy/idle/unreachable gate restart-fused-memory.sh's defer-if-busy
-# path consumes — so this column predicts the restart gate exactly; it degrades
+# — the busy/idle/unreachable classifier restart-fused-memory.sh reads for its
+# hand-run default gate and for the runs a timed-out drain names; it degrades
 # to 'unknown' on any fetch/import failure. _print_fused_memory_liveness() is
 # enriched with a DEPLOY-AGE field (fm-clock age in hours) and a recon-busy
 # field, staying strictly read-only (no mutation, no clock write).
@@ -8109,7 +8109,7 @@ def test_delegate_fm_restart_argv_shape(monkeypatch: pytest.MonkeyPatch) -> None
     wdog_file = wdog.__file__
     assert wdog_file is not None, "the watchdog module must be loaded from a file"
     assert shlex.split(payload) == [
-        os.path.join(wdog.REPO_DIR, "scripts", "restart-fused-memory.sh"),
+        os.path.join(os.path.dirname(os.path.abspath(wdog_file)), "restart-fused-memory.sh"),
         "--drain",
         "&&",
         sys.executable,
@@ -8146,8 +8146,8 @@ def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_the
     """The registered `bash -c` payload, run for real against fake systemctl,
     journalctl and curl, drains under the shared bound and stamps the fm clock.
 
-    REPO_DIR is pointed at this tree so the payload runs the restart script
-    under test, not the live checkout's copy.
+    The payload resolves the restart script beside the watchdog module, so it
+    runs this tree's copy, not the live checkout's.
     """
     clock_path = tmp_path / "fm_clock.json"
     monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock_path))
@@ -8159,7 +8159,6 @@ def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_the
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     with monkeypatch.context() as m:
-        m.setattr(wdog, "REPO_DIR", str(REPO_ROOT))
         m.setattr(subprocess, "run", fake_run)
         wdog._delegate_fm_restart()
     assert len(calls) == 1, f"Expected exactly one subprocess.run call, got {calls}"
