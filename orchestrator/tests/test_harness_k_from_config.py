@@ -88,6 +88,7 @@ class TestHarnessKFromConfig:
         r2 = VerifyRunnerConfig(
             name='r2', ssh_host='h2.local', git_remote='remote2', df_checkout_path='/df',
         )
+        mock_orch_config.verify_runners = [r1, r2]
         mock_orch_config.enabled_verify_runners = [r1, r2]
         mock_orch_config.max_concurrent_tasks = 2
         mock_orch_config.fused_memory.project_id = 'test'
@@ -115,6 +116,7 @@ class TestHarnessKFromConfig:
 
     async def test_zero_runners_is_one_host_and_k_two(self, mock_orch_config) -> None:
         """Zero verify_runners → hosts=1, K=2; the guard sees bound 1 over 1 host."""
+        mock_orch_config.verify_runners = []
         mock_orch_config.enabled_verify_runners = []
         mock_orch_config.max_concurrent_tasks = 2
         mock_orch_config.fused_memory.project_id = 'test'
@@ -136,11 +138,37 @@ class TestHarnessKFromConfig:
 
         mock_liveness.assert_called_once_with(mock_orch_config)
 
+    async def test_a_declared_disabled_runner_counts_as_a_host(self, mock_orch_config) -> None:
+        """Hosts are counted from DECLARED runners, so a host a reload enables later has a slot.
+
+        r1 enabled plus r2 enabled=False -> hosts=3, K=4 (task 11735, decision 11).
+        """
+        r1 = VerifyRunnerConfig(
+            name='r1', ssh_host='h1.local', git_remote='remote1', df_checkout_path='/df',
+        )
+        r2 = VerifyRunnerConfig(
+            name='r2', ssh_host='h2.local', git_remote='remote2', df_checkout_path='/df',
+            enabled=False,
+        )
+        mock_orch_config.verify_runners = [r1, r2]
+        mock_orch_config.enabled_verify_runners = [r1]
+        mock_orch_config.max_concurrent_tasks = 2
+        mock_orch_config.fused_memory.project_id = 'test'
+
+        mock_smw_cls, _, mock_serial = await self._run_start_worker(
+            _build_harness(mock_orch_config),
+        )
+
+        assert mock_smw_cls.call_args[1]['speculation_depth'] == 4
+        serial_kwargs = mock_serial.call_args[1]
+        assert (serial_kwargs.get('merge_ahead_bound'), serial_kwargs.get('num_hosts')) == (3, 3)
+
     async def test_spec_pool_and_worker_share_one_k(self, mock_orch_config) -> None:
         """The spec warm-lane pool holds one lane per frontier entry: K of them."""
         r1 = VerifyRunnerConfig(
             name='r1', ssh_host='h1.local', git_remote='remote1', df_checkout_path='/df',
         )
+        mock_orch_config.verify_runners = [r1]
         mock_orch_config.enabled_verify_runners = [r1]
         mock_orch_config.max_concurrent_tasks = 2
         mock_orch_config.fused_memory.project_id = 'test'

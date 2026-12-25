@@ -3305,6 +3305,8 @@ class TestConfigReload:
         'git.offline_lane_recheck_secs',
         'git.offline_lane_red_unlanded_hours',
         'merge_verify_max_concurrent_modules',
+        # task 11735: Harness.reload_config's host reconcile is its only writer.
+        'verify_runners',
     ])
     def test_representative_reloadable_members_present(self, path):
         assert path in RELOADABLE_FIELDS, (
@@ -3314,9 +3316,8 @@ class TestConfigReload:
 
     @pytest.mark.parametrize('path', [
         'max_concurrent_tasks',
-        'verify_runners',
-        # task 4537: restart-only for the same reason as verify_runners — the
-        # probe list is only consulted alongside the runner pool it accompanies.
+        # task 4537: the probe list is only consulted alongside the runner pool
+        # it accompanies.
         'verify_env_probes',
         'sandbox.backend',
         'escalation.port',
