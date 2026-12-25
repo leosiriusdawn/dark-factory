@@ -17,9 +17,11 @@ step-1: the pure ``parse_parking_dir_name(name)`` parser — trailing
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 from datetime import UTC, datetime
@@ -27,7 +29,8 @@ from pathlib import Path
 
 import pytest
 import reclaim_orphaned_worktrees as row
-from reclaim_orphaned_worktrees import parse_parking_dir_name
+from reclaim_orphaned_worktrees import PARKING_ROOT_NAME, parse_parking_dir_name
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV, default_project_root
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -669,6 +672,7 @@ def test_cli_check_is_dry_run(tmp_path):
     assert report["check"] is True
     assert report["reclaimed"] == 0
     assert report["park_committed"] == 0
+    assert report["pruned"] is False
     assert "would reclaim" in result.stderr
 
 
@@ -681,6 +685,7 @@ def test_cli_default_parking_root_derived_from_repo(tmp_path):
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     report = json.loads(result.stdout)
     assert report["root"] == str(repo / ".worktrees-orphaned")
+    assert report["repo"] == str(repo)
 
 
 # ---------------------------------------------------------------------------
@@ -1148,6 +1153,7 @@ def test_cli_refuses_unverified_repo_target_and_skips_the_prune(tmp_path):
 
     report = json.loads(result.stdout)
     assert report["refused_target"] is True
+    assert report["pruned"] is False
     assert report["reclaimed"] == 0
     assert report["park_committed"] == 0
     assert report["scanned"] > 0
@@ -1218,6 +1224,7 @@ def test_cli_verified_run_reports_not_refused_and_still_prunes(tmp_path):
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     report = json.loads(result.stdout)
     assert report["refused_target"] is False
+    assert report["pruned"] is True
     assert report["reclaimed"] == 1
     assert not live.exists()
     assert young.exists()  # held back by the age floor, not by the guard
@@ -1240,7 +1247,360 @@ def test_cli_symlinked_repo_behaves_exactly_like_the_direct_path_run(tmp_path):
     assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     report = json.loads(result.stdout)
     assert report["refused_target"] is False
+    assert report["pruned"] is True
     assert report["reclaimed"] == 1
     assert not live.exists()
     assert young.exists()  # held back by the age floor, not by the guard
     assert "prunable" not in _git(repo, "worktree", "list", "--porcelain").stdout
+
+
+# ---------------------------------------------------------------------------
+# The final prune is confined to registrations under the parking root
+# ---------------------------------------------------------------------------
+
+def _porcelain_blocks(repo: Path) -> dict[Path, list[str]]:
+    """Each registration's porcelain lines, keyed by its resolved path."""
+    out = _git(repo, "worktree", "list", "--porcelain").stdout
+    blocks: dict[Path, list[str]] = {}
+    for block in out.split("\n\n"):
+        lines = block.splitlines()
+        if lines and lines[0].startswith("worktree "):
+            blocks[Path(lines[0][len("worktree ") :]).resolve()] = lines
+    return blocks
+
+
+def _is_prunable(lines: list[str]) -> bool:
+    return any(line.startswith("prunable") for line in lines)
+
+
+def test_cli_skips_the_prune_when_a_prunable_registration_lies_outside_the_parking_root(tmp_path):
+    """`git worktree prune` takes no path filter, so a prune run for the parking
+    root would also drop a FOREIGN stale registration: a warm lane whose mount
+    is down looks exactly like this (task 2099's wipe). The sweep still reclaims
+    its own parkings, but leaves every admin entry for a later night."""
+    repo, live, stale, young = _cli_repo_with_live_and_prunable_parkings(tmp_path)
+    foreign = _add_normal_worktree(repo, "lane-0")
+    shutil.rmtree(foreign)
+
+    result = _run_cli(
+        "--repo", str(repo), "--now", str(CLI_NOW), "--min-age-hours", "48"
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report = json.loads(result.stdout)
+    assert report["reclaimed"] == 1
+    assert not live.exists()
+    assert _branch_resolves(repo, f"task/2920-{TS_OLD}")
+    assert young.exists()
+
+    blocks = _porcelain_blocks(repo)
+    assert _is_prunable(blocks[foreign.resolve()])
+    assert _is_prunable(blocks[stale.resolve()])
+    assert report["pruned"] is False
+    assert LOG_PREFIX in result.stderr
+    assert str(foreign.resolve()) in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("relative_path", "prunable", "foreign"),
+    [
+        (PARKING_ROOT_NAME, True, False),
+        (f"{PARKING_ROOT_NAME}/2920-{TS_OLD}", True, False),
+        (".worktrees/lane-0", True, True),
+        (".worktrees/lane-0", False, False),
+        (f"{PARKING_ROOT_NAME}-x/2920-{TS_OLD}", True, True),
+    ],
+    ids=[
+        "prunable-at-the-parking-root",
+        "prunable-under-the-parking-root",
+        "prunable-outside-it",
+        "live-outside-it-never-blocks",
+        "name-prefix-sibling-is-outside",
+    ],
+)
+def test_foreign_prunable_paths_names_only_prunable_registrations_outside_the_parking_root(
+    tmp_path, relative_path, prunable, foreign
+):
+    repo = tmp_path.resolve()
+    path = repo / relative_path
+    registrations = [
+        row.WorktreeRegistration(repo, "main", prunable=False),
+        row.WorktreeRegistration(path, "task/x", prunable=prunable),
+    ]
+
+    assert row.foreign_prunable_paths(registrations, repo / PARKING_ROOT_NAME) == (
+        [path] if foreign else []
+    )
+
+
+def test_foreign_prunable_paths_resolves_a_symlinked_parking_root(tmp_path):
+    real = tmp_path.resolve() / "real-parking"
+    real.mkdir()
+    link = tmp_path / "parking-link"
+    link.symlink_to(real)
+    registrations = [row.WorktreeRegistration(real / f"2920-{TS_OLD}", "task/2920", prunable=True)]
+
+    assert row.foreign_prunable_paths(registrations, link) == []
+
+
+def _env_with_git_worktree_failing(tmp_path: Path, subcommand: str) -> dict[str, str]:
+    """This env with a `git` first on PATH that fails `git worktree <subcommand>` and is real git otherwise."""
+    bin_dir = tmp_path / "failing-git-bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "git"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = worktree ] && [ "$2" = {subcommand} ]; then\n'
+        f'  echo "fatal: simulated {subcommand} failure" >&2\n'
+        "  exit 128\n"
+        "fi\n"
+        f'exec {shlex.quote(shutil.which("git") or "/usr/bin/git")} "$@"\n'
+    )
+    fake.chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+
+def test_cli_a_failing_prune_reports_pruned_false(tmp_path):
+    repo, live, stale, _young = _cli_repo_with_live_and_prunable_parkings(tmp_path)
+
+    result = _run_cli(
+        "--repo", str(repo), "--now", str(CLI_NOW), "--min-age-hours", "48",
+        env=_env_with_git_worktree_failing(tmp_path, "prune"),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report = json.loads(result.stdout)
+    assert report["reclaimed"] == 1
+    assert not live.exists()
+    assert report["pruned"] is False
+    assert "`git worktree prune` failed" in result.stderr
+    assert "simulated prune failure" in result.stderr
+    assert _is_prunable(_porcelain_blocks(repo)[stale.resolve()])
+
+
+def test_cli_a_failing_listing_skips_the_prune_fail_closed(tmp_path):
+    repo, live, stale, young = _cli_repo_with_live_and_prunable_parkings(tmp_path)
+
+    result = _run_cli(
+        "--repo", str(repo), "--now", str(CLI_NOW), "--min-age-hours", "48",
+        env=_env_with_git_worktree_failing(tmp_path, "list"),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report = json.loads(result.stdout)
+    assert report["refused_target"] is False
+    assert report["scanned"] == 0
+    assert report["pruned"] is False
+    assert "skipping the prune, fail-closed" in result.stderr
+    assert live.exists()
+    assert young.exists()
+    assert _is_prunable(_porcelain_blocks(repo)[stale.resolve()])
+
+
+# ---------------------------------------------------------------------------
+# Root resolution: sweep_targets(repo, parking_root, environ)
+# ---------------------------------------------------------------------------
+
+def _warnings(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_sweep_targets_repo_narrows_to_one_root_and_ignores_the_env(caplog):
+    caplog.set_level(logging.WARNING, logger="reclaim_orphaned_worktrees")
+    environ = {KNOWN_PROJECT_ROOTS_ENV: "/a,/b"}
+
+    assert row.sweep_targets(Path("/r"), None, environ) == (
+        row.SweepTarget(Path("/r"), Path("/r") / PARKING_ROOT_NAME),
+    )
+    assert row.sweep_targets(Path("/r"), Path("/p"), environ) == (
+        row.SweepTarget(Path("/r"), Path("/p")),
+    )
+    assert _warnings(caplog) == []
+
+
+def test_sweep_targets_env_roots_apply_in_order_de_duplicated(caplog):
+    caplog.set_level(logging.WARNING, logger="reclaim_orphaned_worktrees")
+
+    targets = row.sweep_targets(None, None, {KNOWN_PROJECT_ROOTS_ENV: " /a, /b,,/a"})
+
+    assert targets == (
+        row.SweepTarget(Path("/a"), Path("/a") / PARKING_ROOT_NAME),
+        row.SweepTarget(Path("/b"), Path("/b") / PARKING_ROOT_NAME),
+    )
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    "environ",
+    [{}, {KNOWN_PROJECT_ROOTS_ENV: ""}, {KNOWN_PROJECT_ROOTS_ENV: "  "}, {KNOWN_PROJECT_ROOTS_ENV: ",,"}],
+    ids=["unset", "empty", "blank", "commas-only"],
+)
+def test_sweep_targets_without_env_roots_sweeps_only_the_main_checkout(caplog, environ):
+    caplog.set_level(logging.WARNING, logger="reclaim_orphaned_worktrees")
+    main = default_project_root()
+
+    assert row.sweep_targets(None, None, environ) == (
+        row.SweepTarget(main, main / PARKING_ROOT_NAME),
+    )
+    warnings = _warnings(caplog)
+    assert len(warnings) == 1, warnings
+    assert KNOWN_PROJECT_ROOTS_ENV in warnings[0]
+    assert LOG_PREFIX in warnings[0]
+
+
+def test_sweep_targets_parking_root_without_repo_is_refused():
+    with pytest.raises(ValueError) as excinfo:
+        row.sweep_targets(None, Path("/p"), {})
+
+    assert "--parking-root" in str(excinfo.value)
+    assert "--repo" in str(excinfo.value)
+
+
+def test_sweep_target_is_frozen():
+    target = row.SweepTarget(Path("/r"), Path("/r") / PARKING_ROOT_NAME)
+
+    for field in dataclasses.fields(target):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(target, field.name, Path("/elsewhere"))
+
+
+# ---------------------------------------------------------------------------
+# Every known root is swept, one JSON report line per root (boundary row 25)
+# ---------------------------------------------------------------------------
+
+def _roots_env(roots: list[Path] | None = None) -> dict[str, str]:
+    """This process's env without an inherited roots list, plus *roots* if given."""
+    env = {key: value for key, value in os.environ.items() if key != KNOWN_PROJECT_ROOTS_ENV}
+    if roots is not None:
+        env[KNOWN_PROJECT_ROOTS_ENV] = ",".join(str(root) for root in roots)
+    return env
+
+
+def _repo_under(tmp_path: Path, name: str) -> Path:
+    base = tmp_path / name
+    base.mkdir()
+    return _init_repo(base)
+
+
+def _reports(stdout: str) -> list[dict]:
+    return [json.loads(line) for line in stdout.splitlines()]
+
+
+def test_cli_sweeps_every_known_root_one_report_per_root(tmp_path):
+    r1 = _repo_under(tmp_path, "r1")
+    clean = _add_parking(r1, f"2920-{TS_OLD}")
+    dirty = _add_parking(r1, f"_lane-0-{TS_LANE}", dirty=True)
+
+    r2 = _repo_under(tmp_path, "r2")
+    foreign = _add_normal_worktree(r2, "lane-0")
+    shutil.rmtree(foreign)
+
+    r3 = tmp_path / "r3"
+    r3.mkdir()
+
+    r2_refs = _ref_snapshot(r2)
+    r2_porcelain = _git(r2, "worktree", "list", "--porcelain").stdout
+
+    result = _run_cli(
+        "--now", str(CLI_NOW), "--min-age-hours", "48", env=_roots_env([r1, r2, r3])
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    reports = _reports(result.stdout)
+    assert [report["repo"] for report in reports] == [str(r1), str(r2), str(r3)]
+    first, second, third = reports
+
+    assert first["reclaimed"] == 2
+    assert first["park_committed"] == 1
+    assert first["refused_target"] is False
+    assert first["pruned"] is True
+    assert not clean.exists()
+    assert not dirty.exists()
+    assert _branch_resolves(r1, f"task/2920-{TS_OLD}")
+    assert _branch_resolves(r1, f"task/_lane-0-{TS_LANE}")
+    assert _git(r1, "show", f"task/_lane-0-{TS_LANE}:wip.txt").stdout == "uncommitted work\n"
+
+    assert second["scanned"] == 0
+    assert second["reclaimed"] == 0
+    assert second["refused_target"] is False
+    assert second["pruned"] is False
+    assert _ref_snapshot(r2) == r2_refs
+    assert _git(r2, "worktree", "list", "--porcelain").stdout == r2_porcelain
+    assert foreign.resolve() in _worktree_paths(r2)
+
+    assert third["refused_target"] is True
+    assert third["reclaimed"] == 0
+    assert third["pruned"] is False
+    assert "REFUSING" in result.stderr
+    assert str(r3) in result.stderr
+
+
+def test_a_root_whose_sweep_raises_is_reported_and_the_later_roots_are_still_swept(
+    tmp_path, capsys, caplog, monkeypatch
+):
+    """One root's unexpected error costs that root alone, and the run still exits non-zero.
+
+    Driven in-process because the error is injected: `Path.resolve()` raising
+    RuntimeError on a symlink loop is a real trigger only under Python 3.12.
+    """
+    roots = [_repo_under(tmp_path, name) for name in ("r1", "r2", "r3")]
+    parkings = [_add_parking(root, f"2920-{TS_OLD}") for root in roots]
+    broken = roots[1]
+    scan = row.list_parked_worktrees
+
+    def raises_in_the_broken_root(repo, parking_root):
+        if Path(repo) == broken:
+            raise RuntimeError(f"Symlink loop from {str(broken)!r}")
+        return scan(repo, parking_root)
+
+    monkeypatch.setattr(row, "list_parked_worktrees", raises_in_the_broken_root)
+    monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, ",".join(str(root) for root in roots))
+    caplog.set_level(logging.WARNING, logger="reclaim_orphaned_worktrees")
+
+    rc = row.main(["--now", str(CLI_NOW), "--min-age-hours", "48"])
+
+    assert rc == 1
+    first, second, third = _reports(capsys.readouterr().out)
+    assert second == {
+        "repo": str(broken),
+        "root": str(broken / PARKING_ROOT_NAME),
+        "error": f"RuntimeError: Symlink loop from {str(broken)!r}",
+    }
+    assert first["reclaimed"] == third["reclaimed"] == 1
+    assert not parkings[0].exists()
+    assert parkings[1].exists()
+    assert not parkings[2].exists()
+    naming_the_root = [message for message in _warnings(caplog) if str(broken) in message]
+    assert len(naming_the_root) == 1, _warnings(caplog)
+    assert LOG_PREFIX in naming_the_root[0]
+    assert "Symlink loop" in naming_the_root[0]
+
+
+def test_cli_repo_narrows_to_one_root_even_when_roots_are_listed(tmp_path):
+    r1 = _repo_under(tmp_path, "r1")
+    _add_parking(r1, f"2920-{TS_OLD}")
+    r2 = _repo_under(tmp_path, "r2")
+    r2_parking = _add_parking(r2, f"2920-{TS_OLD}")
+    r2_refs = _ref_snapshot(r2)
+
+    result = _run_cli(
+        "--repo", str(r1),
+        "--now", str(CLI_NOW),
+        "--min-age-hours", "48",
+        env=_roots_env([r2]),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    reports = _reports(result.stdout)
+    assert [report["repo"] for report in reports] == [str(r1)]
+    assert reports[0]["reclaimed"] == 1
+    assert r2_parking.exists()
+    assert _ref_snapshot(r2) == r2_refs
+
+
+def test_cli_parking_root_without_repo_is_a_usage_error(tmp_path):
+    result = _run_cli("--parking-root", str(tmp_path / "p"), env=_roots_env())
+
+    assert result.returncode == 2, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    assert "--repo" in result.stderr
+    assert result.stdout == ""
