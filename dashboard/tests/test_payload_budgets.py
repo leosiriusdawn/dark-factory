@@ -585,8 +585,7 @@ class TestHistoryViolations:
 def _init_repo(path: Path) -> Path:
     """``git init`` a fresh repo at *path* with one commit on ``main``.
 
-    Copied from test_cache_buster_freshness.py::_init_repo rather than
-    imported, for the reason that module states: a test module's helpers are
+    Defined here rather than imported, because a test module's helpers are
     not imported across test modules. The suite-wide git ceiling keeps it
     inside the pytest basetemp.
     """

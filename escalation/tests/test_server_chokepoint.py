@@ -202,8 +202,8 @@ class TestTerminalAutoResolve:
     async def test_dedupe_eligible_terminal_task_auto_resolves(self, tmp_path: Path):
         """dedupe-eligible infra_issue + terminal task → auto-resolve wins over dedupe.
 
-        Characterization test: the explicit _submit_or_dedupe bypass at
-        server.py:153-155 (inside the status-in-done/cancelled branch) ensures
+        Characterization test: the filer's terminal-task step (C2 step 7 in
+        escalation/filing.py::EscalationFiler, before the dedup step) ensures
         that even when DedupeConfig is active and a matching pending parent exists,
         Gate 4 auto-resolve fires first and the child is NOT folded into the parent.
         """
@@ -240,7 +240,7 @@ class TestTerminalAutoResolve:
         """dedupe-eligible + terminal → pre-seeded parent's dedupe_count stays 0 (not folded).
 
         Characterization test: the bypass ensures the child is auto-resolved via
-        submit_resolved (or submit+resolve), never routed through _submit_or_dedupe,
+        submit_resolved (or submit+resolve), never routed through the dedup step,
         so the parent's dedupe_children and dedupe_count remain at their initial values.
         """
         queue = EscalationQueue(tmp_path / 'esc')
@@ -579,7 +579,7 @@ class TestAutoResolveSingleNotification:
         notify_fired: list[str] = []
         resolve_fired: list[str] = []
         queue.set_notify_callback(lambda e: notify_fired.append(e.id))
-        queue.set_resolve_callback(lambda e: resolve_fired.append(e.id))
+        queue.set_resolve_callback(lambda e: resolve_fired.append(e.record.id))
 
         lookup = await _make_lookup('done')
         server = create_server(queue, task_status_lookup=lookup)
@@ -601,7 +601,7 @@ class TestAutoResolveSingleNotification:
         notify_fired: list[str] = []
         resolve_fired: list[str] = []
         queue.set_notify_callback(lambda e: notify_fired.append(e.id))
-        queue.set_resolve_callback(lambda e: resolve_fired.append(e.id))
+        queue.set_resolve_callback(lambda e: resolve_fired.append(e.record.id))
 
         lookup = await _make_lookup('cancelled')
         server = create_server(queue, task_status_lookup=lookup)
@@ -637,7 +637,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
@@ -1847,19 +1847,12 @@ class TestMergeCancel:
         orch_config = _make_orch_config(tmp_path / 'repo')
         registry = _make_registry()
 
-        # ε: merge_cancel now retires-before-return, which yields the loop so the
-        # _waiters.pop done-callback fires during the FIRST cancel — the second
-        # cancel finds rec=None and must resolve via the durable tier.  Wire a
-        # real EventStore so _on_finalized's merge_finalized emit (fired during
-        # the retire yields) lets _durable_terminal_state Tier-3 report 'abandoned'.
-        from orchestrator.event_store import EventStore  # type: ignore[reportMissingImports]
-        event_store = EventStore(db_path=tmp_path / 'dc-events.db', run_id='dc')
-
+        # No harness, so git_ops is None: retirement never suspends, and the
+        # second cancel takes the waiter-present / future-cancelled path (2).
         server = create_server(
             esc_queue,
             merge_queue=mq,
             orch_config=orch_config,
-            event_store=event_store,
             merge_inflight_registry=registry,
         )
 
@@ -1888,8 +1881,8 @@ class TestMergeCancel:
         assert second.get('state') == 'abandoned', (
             f"Expected state='abandoned' on double-cancel, got: {second}"
         )
-        assert second.get('reason'), (
-            f"Expected non-empty reason on double-cancel, got: {second}"
+        assert second.get('reason') == 'Request was already cancelled.', (
+            f"Expected the waiter-present/cancelled path's reason, got: {second}"
         )
 
         # Clean up the drained-not-consumed entry
@@ -2076,20 +2069,18 @@ class TestMergeCancel:
             f"Expected state='no_record' for a never-submitted id, got: {result_never}"
         )
 
-    async def test_cancel_finalized_popped_id_ignores_the_retention_ring(
+    async def test_cancel_finalized_popped_id_resolves_from_the_event_store(
         self, tmp_path: Path
     ):
-        """A finalized+popped id resolves from the event store, never the retention ring.
+        """A finalized+popped id resolves from the event store.
 
         'mr-finalized' has a 'conflict' merge_finalized row in the server's own
-        run and a disagreeing 'done' ring record; 'mr-never' is in neither.
+        run; 'mr-never' has none.
         """
         from orchestrator.event_store import (
             EventStore,
             EventType,
         )
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
-        from orchestrator.merge_lane.worker import TerminalOutcomeRetention
 
         event_store = EventStore(db_path=tmp_path / 'events-cancel.db', run_id='cancel')
         event_store.emit(
@@ -2098,21 +2089,14 @@ class TestMergeCancel:
             phase='merge',
             data={'request_id': 'mr-finalized', 'branch': 'b-fin', 'state': 'conflict'},
         )
-        ring = TerminalOutcomeRetention()
-        ring.record(TerminalOutcomeRecord(
-            request_id='mr-finalized', task_id='T-fin', branch='b-fin', state='done',
-        ))
-        server, _, _, _, _ = _build_merge_server(
-            tmp_path, retention=ring, event_store=event_store,
-        )
+        server, _, _, _, _ = _build_merge_server(tmp_path, event_store=event_store)
 
         result_finalized = await call_merge_cancel(server, request_id='mr-finalized')
         assert result_finalized.get('cancelled') is False, (
             f"Expected cancelled=False for finalized id, got: {result_finalized}"
         )
         assert result_finalized.get('state') == 'conflict', (
-            f"Expected state='conflict' from the event store, not 'done' from the "
-            f"ring, got: {result_finalized}"
+            f"Expected state='conflict' from the event store, got: {result_finalized}"
         )
         assert result_finalized.get('reason'), (
             f"Expected non-empty reason for finalized id, got: {result_finalized}"
@@ -2138,7 +2122,7 @@ class TestMergeCancelSlotRelease:
     rather than blocking on a stuck/leaked slot.
 
     This is a regression guard over the α1/β1 done-callback wiring only.
-    Worker-drop-without-halt (_request_abandoned) and retention-records-abandoned
+    Worker-drop-without-halt (_request_abandoned) and merge_finalized-records-abandoned
     consequences are covered by test_merge_queue.py:4520 / :4601 and are NOT
     re-tested here.
     """
@@ -2234,11 +2218,9 @@ class _FakeHarness:
     def __init__(
         self,
         worker: _SnapshotSource | None = None,
-        retention: Any = None,
         git_ops: Any = None,
     ) -> None:
         self._merge_worker = worker
-        self._terminal_retention = retention
         self.git_ops = git_ops
 
 
@@ -2247,7 +2229,6 @@ def _build_merge_server(
     *,
     worker: _SnapshotSource | None = None,
     merge_queue: asyncio.Queue | None = None,
-    retention: Any = None,
     event_store: Any = None,
     registry: Any = None,
     git_ops: Any = None,
@@ -2268,7 +2249,7 @@ def _build_merge_server(
     orch_config = _make_orch_config(tmp_path / 'repo')
     reg = registry if registry is not None else InFlightMergeRegistry()
 
-    harness = _FakeHarness(worker=worker, retention=retention, git_ops=git_ops)
+    harness = _FakeHarness(worker=worker, git_ops=git_ops)
 
     server = create_server(
         esc_queue,
@@ -2777,15 +2758,15 @@ class TestBoundaryTableMcpSurface:
 
         First submit for branch B → 'queued', R1 in registry.
         Second submit for B at same tip → 'attached', request_id==R1.
-        merge_coalesced event emitted on second submit.
+        merge_deduplicated event emitted on second submit.
         Extends test_wait_secs_zero_inflight_returns_attached /
         test_default_call_inflight_branch_returns_attached with the
-        request_id-equality + merge_coalesced-event assertions.
+        request_id-equality + merge_deduplicated-event assertions.
         """
-        coalesced_spy: list[int] = []
+        deduplicated_spy: list[int] = []
         monkeypatch.setattr(
-            'orchestrator.merge_lane.intake.emit_merge_coalesced',
-            lambda *a, **kw: coalesced_spy.append(1),
+            'orchestrator.merge_lane.intake.emit_merge_deduplicated',
+            lambda *a, **kw: deduplicated_spy.append(1),
         )
 
         server, mq, _, _, _ = _build_merge_server(tmp_path)
@@ -2822,8 +2803,8 @@ class TestBoundaryTableMcpSurface:
         assert result2.get('request_id') == r1, (
             f"Expected request_id={r1!r} (existing entry's id, D8), got: {result2.get('request_id')!r}"
         )
-        assert len(coalesced_spy) == 1, (
-            f"Expected exactly 1 merge_coalesced event, got: {len(coalesced_spy)}"
+        assert len(deduplicated_spy) == 1, (
+            f"Expected exactly 1 merge_deduplicated event, got: {len(deduplicated_spy)}"
         )
 
         # Cleanup
@@ -2918,9 +2899,8 @@ class TestBoundaryTableMcpSurface:
         """Superseded surface via event store (Tier 3) — post-restart durability.
 
         Emit a real EventStore merge_finalized event with state='superseded' and
-        superseded_by='mr-train2'.  Build a FRESH server with an EMPTY
-        TerminalOutcomeRetention but the SAME event_store (simulating a restart /
-        ring eviction).
+        superseded_by='mr-train2'.  Build a FRESH server over the SAME
+        event_store (simulating a restart).
 
         Assert merge_status(request_id='mr-absorbed2') returns:
           - state == 'superseded'
@@ -2937,7 +2917,6 @@ class TestBoundaryTableMcpSurface:
         )
         from orchestrator.merge_lane.worker import (
             InFlightMergeRegistry,
-            TerminalOutcomeRetention,
         )
 
         db_path = tmp_path / 'events-sup3.db'
@@ -2962,10 +2941,8 @@ class TestBoundaryTableMcpSurface:
             },
         )
 
-        # Build a FRESH server with empty retention (simulating restart / ring eviction)
-        # but the same event_store
-        fresh_retention = TerminalOutcomeRetention()
-        fresh_harness = _FakeHarness(retention=fresh_retention)
+        # Build a FRESH server (simulating a restart) over the same event_store
+        fresh_harness = _FakeHarness()
         fresh_server = create_server(
             EscalationQueue(tmp_path / 'esc-sup3'),
             merge_queue=asyncio.Queue(),
@@ -3012,7 +2989,6 @@ class TestBoundaryTableMcpSurface:
         )
         from orchestrator.merge_lane.worker import (
             InFlightMergeRegistry,
-            TerminalOutcomeRetention,
         )
 
         db_path = tmp_path / 'events-sup-branch.db'
@@ -3039,9 +3015,8 @@ class TestBoundaryTableMcpSurface:
             },
         )
 
-        # Build a fresh server with empty retention (simulating restart / ring eviction)
-        fresh_retention = TerminalOutcomeRetention()
-        fresh_harness = _FakeHarness(retention=fresh_retention)
+        # Build a fresh server (simulating a restart) over the same event_store
+        fresh_harness = _FakeHarness()
         fresh_server = create_server(
             EscalationQueue(tmp_path / 'esc-sup-branch'),
             merge_queue=asyncio.Queue(),
@@ -3135,7 +3110,7 @@ class TestMergeRequestSnapshotReconcile:
     """1756 step-5 RED: server.merge_request reconciles stale slot with live snapshot.
 
     RED on (a): server.merge_request does not yet pass live_snapshot to
-    coalesce_or_enqueue_merge_request, so the gate trusts the stale registry
+    dedupe_merge_request, so the gate trusts the stale registry
     slot and returns status='attached' with the dead request_id instead of
     dispatching fresh.  GREEN after step-6 wires live_snapshot from the
     worker.
@@ -3278,7 +3253,7 @@ class TestMergeRequestSnapshotReconcile:
 @pytest.mark.asyncio
 class TestMergeRequestTipRecency:
     """RED: merge_request dispatches (not coalesces) a SUPERSET re-submission
-    when the server passes classifier_git_ops to coalesce_or_enqueue.
+    when the server passes classifier_git_ops to dedupe_merge_request.
 
     Step-5 tests fail until step-6 wires classifier_git_ops in server.py.
     Without the wiring, the MCP path always coalesces (returns 'attached').
@@ -3517,149 +3492,6 @@ class TestMergeRequestDuplicateInVerify:
 
 
 # ---------------------------------------------------------------------------
-# TestMergeRequestRetentionParity — task 3021: thread retention= into
-# coalesce_or_enqueue_merge_request (Tier-2 TerminalOutcomeRetention parity)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestMergeRequestRetentionParity:
-    """The merge_request MCP path must populate the TerminalOutcomeRetention ring.
-
-    merge_request's coalesce_or_enqueue_merge_request call threads the
-    harness-mounted TerminalOutcomeRetention ring (harness._terminal_retention,
-    read via _get_terminal_retention) through to the dispatch and coalesce
-    arms, so:
-      - enqueue_merge_request's _on_finalized callback records a
-        TerminalOutcomeRecord for an MCP-dispatched merge once it finishes;
-      - the coalesce arm calls retention.record_alias for a coalesced
-        submission.
-
-    Both tests below pin one invariant: there is no partial implementation
-    that satisfies one without the other, since a single retention=... kwarg
-    at the coalesce_or_enqueue_merge_request call site is what makes both
-    true simultaneously.  merge_status does not read this ring.
-    """
-
-    async def test_dispatched_merge_records_terminal_outcome_in_ring(
-        self, tmp_path: Path,
-    ) -> None:
-        from orchestrator.merge_lane.worker import (
-            MergeOutcome,
-            TerminalOutcomeRetention,
-        )
-
-        ring = TerminalOutcomeRetention()
-        server, mq, _reg, _, _ = _build_merge_server(tmp_path, retention=ring)
-
-        result = await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id='ret-a',
-                branch='ret-a',
-                worktree=str(tmp_path / 'wt-ret-a'),
-                wait_secs=0,
-            ),
-            timeout=2.0,
-        )
-        assert result.get('status') == 'queued', f'Expected queued dispatch: {result}'
-        rid = result['request_id']
-
-        req = mq.get_nowait()
-        assert req.request_id == rid
-
-        req.result.set_result(MergeOutcome('done', merge_sha='ret-a-sha'))
-        await asyncio.sleep(0)  # let the _on_finalized done-callback run
-
-        rec = ring.get(rid)
-        assert rec is not None, (
-            f'Expected the retention ring to hold a terminal record for '
-            f'{rid!r} — the merge_request tool must thread retention=... '
-            'through to coalesce_or_enqueue_merge_request so the '
-            'enqueue_merge_request done-callback records it.'
-        )
-        assert rec.state == 'done', f'Expected state=done, got: {rec.state}'
-        assert rec.merge_sha == 'ret-a-sha', (
-            f'Expected merge_sha=ret-a-sha, got: {rec.merge_sha}'
-        )
-
-    async def test_coalesced_merge_registers_retention_alias(
-        self, tmp_path: Path,
-    ) -> None:
-        from orchestrator.merge_lane.worker import (
-            TerminalOutcomeRetention,
-        )
-
-        class _RecordingRetention(TerminalOutcomeRetention):
-            """Captures record_alias(alias, primary) args for assertion.
-
-            The 'attached' MCP response deliberately returns the PRIMARY
-            entry's request_id (server.py:1632-1634), so the coalesced
-            submission's own request_id is not observable from the tool
-            response — this subclass captures the record_alias args
-            instead of reaching into the ring's private _aliases state.
-            """
-
-            def __init__(self) -> None:
-                super().__init__()
-                self.alias_calls: list[tuple[str, str]] = []
-
-            def record_alias(self, alias_id: str, primary_request_id: str) -> None:
-                self.alias_calls.append((alias_id, primary_request_id))
-                super().record_alias(alias_id, primary_request_id)
-
-        ring = _RecordingRetention()
-        server, mq, _reg, _, _ = _build_merge_server(tmp_path, retention=ring)
-
-        result1 = await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id='ret-b',
-                branch='ret-b',
-                worktree=str(tmp_path / 'wt-ret-b1'),
-                wait_secs=0,
-            ),
-            timeout=2.0,
-        )
-        assert result1.get('status') == 'queued', (
-            f'Expected first submission dispatched: {result1}'
-        )
-        primary_rid = result1['request_id']
-
-        result2 = await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id='ret-b',
-                branch='ret-b',
-                worktree=str(tmp_path / 'wt-ret-b2'),
-                wait_secs=0,
-            ),
-            timeout=2.0,
-        )
-        assert result2.get('status') == 'attached', (
-            f'Expected second submission coalesced: {result2}'
-        )
-        # The 'attached' response's request_id IS the primary's id (D8) — the
-        # coalesced submission's own id is only observable via record_alias.
-        assert result2['request_id'] == primary_rid
-
-        assert len(ring.alias_calls) == 1, (
-            f'Expected exactly one record_alias call, got: {ring.alias_calls} — '
-            'the coalesce arm in coalesce_or_enqueue_merge_request only calls '
-            'retention.record_alias when retention is not None, which '
-            "requires merge_request's coalesce_or_enqueue_merge_request call "
-            'to pass retention=...'
-        )
-        _, alias_primary = ring.alias_calls[0]
-        assert alias_primary == primary_rid, (
-            f'Expected the alias to point at the primary {primary_rid!r}, '
-            f'got: {alias_primary!r}'
-        )
-
-        mq.get_nowait().result.cancel()
-
-
-# ---------------------------------------------------------------------------
 # TestBoundary9CancelRetire — PRD §8 boundary #9 (task ε) step-5 RED / step-6 GREEN
 # ---------------------------------------------------------------------------
 
@@ -3705,10 +3537,9 @@ class TestBoundary9CancelRetire:
     """PRD §8 boundary #9 (task ε): merge_cancel FULLY RETIRES before returning.
 
     A cancel on a live (in-verify) entry must, BEFORE returning, release the
-    branch slot, remove the in-flight worktree via the C1 primitive, and clear
-    the sticky retention result — so an IMMEDIATE resubmit (no intervening
-    awaited yields) gets a FRESH entry and never coalesces onto / observes the
-    cancelled corpse.
+    branch slot and remove the in-flight worktree via the C1 primitive — so an
+    IMMEDIATE resubmit (no intervening awaited yields) gets a FRESH entry and
+    never coalesces onto / observes the cancelled corpse.
 
     RED until step-6: today's merge_cancel returns before the async
     done-callbacks release the slot / record 'abandoned', so the immediate
@@ -3719,8 +3550,6 @@ class TestBoundary9CancelRetire:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from orchestrator.event_store import EventStore  # type: ignore[reportMissingImports]
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
-        from orchestrator.merge_lane.worker import TerminalOutcomeRetention
 
         TIP = 'b9b9b9b9deadbeef'
         # Planted AFTER the first dispatch (models the verify worktree the worker
@@ -3728,7 +3557,6 @@ class TestBoundary9CancelRetire:
         wt_inflight = tmp_path / 'merge-b9'
 
         registry = _make_registry()
-        retention = TerminalOutcomeRetention()
         worker = _FakeMergeWorker()
         spy = _B9GitOpsSpy('b9', TIP, wt_inflight)
         event_store = EventStore(db_path=tmp_path / 'b9-events.db', run_id='b9')
@@ -3736,7 +3564,6 @@ class TestBoundary9CancelRetire:
         server, mq, _reg, _es, _harness = _build_merge_server(
             tmp_path,
             worker=worker,
-            retention=retention,
             event_store=event_store,
             registry=registry,
             git_ops=spy,
@@ -3764,17 +3591,13 @@ class TestBoundary9CancelRetire:
         req_a = mq.get_nowait()  # drain: only the registry slot models in-flight now
 
         # (2) Model the D3 in-verify precondition: plant the worktree, mark the
-        # slot verifying, report rid_a verifying in the worker snapshot, and seed
-        # the sticky per-task terminal result the retirement must clear.
+        # slot verifying, and report rid_a verifying in the worker snapshot.
         wt_inflight.mkdir()
         registry.set_verifying('b9')
         worker.set_entries([{
             'branch': 'b9', 'request_id': rid_a, 'state': 'verifying',
             'verify_started_at': 1000.0, 'verify_age_secs': 42.0,
         }])
-        retention.record(TerminalOutcomeRecord(
-            request_id=rid_a, branch='b9', task_id='b9', state='abandoned',
-        ))
 
         # (3) Cancel rid_a — retirement must complete BEFORE the call returns.
         cancel_result = await call_merge_cancel(server, request_id=rid_a)
@@ -3785,9 +3608,6 @@ class TestBoundary9CancelRetire:
         assert entry is None or entry.request_id != rid_a, (
             f'slot must be released before merge_cancel returns: {entry!r}'
         )
-        # (ii) sticky result cleared before return
-        assert retention.get_by_branch('b9') is None, 'sticky by-branch must be cleared'
-        assert retention.get_by_task('b9') is None, 'sticky by-task must be cleared'
         # (iii) worktree reaped via the C1 primitive
         assert (wt_inflight, 'merge_cancel_retire') in spy.removed, (
             f'worktree must be reaped via C1 (reason=merge_cancel_retire): {spy.removed}'
@@ -4700,3 +4520,240 @@ class TestPositionIsNoneWhenTheSnapshotIsUnavailable:
         assert isinstance(result['position'], int), (
             f"Expected an int position from a healthy snapshot, got: {result}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Boundary row 1: golden responses of the MCP filing door (S1 α)
+# ---------------------------------------------------------------------------
+#
+# Written against the pre-filer server closure and kept green across the move
+# to escalation/filing.py::EscalationFiler: each branch's response dict is
+# compared whole (the minted id by prefix), and the persisted record's filer
+# fields are checked.
+
+_GOLDEN_FILING: dict[str, Any] = {
+    'task_id': '4711',
+    'agent_role': 'implementer',
+    'category': 'scope_violation',
+    'summary': 'golden filing summary',
+    'detail': 'golden detail',
+}
+_TERMINATE = {'action': 'terminate_cleanly'}
+
+
+def _lookup_returning(value: str | None):
+    async def _lookup(task_id: str) -> str | None:
+        return value
+
+    return _lookup
+
+
+def _golden_server(
+    queue: EscalationQueue, *, status: str | None = 'in-progress', claimant: str | None = None,
+):
+    return create_server(
+        queue, startup_sweep=False,
+        task_status_lookup=_lookup_returning(status),
+        task_claimant_lookup=_lookup_returning(claimant),
+    )
+
+
+def _assert_golden(result: dict[str, Any], expected: dict[str, Any], *, id_prefix: str) -> None:
+    """*result* equals *expected* whole, with the volatile ids compared by prefix."""
+    volatile = {k for k in ('id', 'child_id') if k in expected and expected[k] is None}
+    for key in volatile:
+        assert str(result.get(key, '')).startswith(id_prefix), (key, result)
+    assert {k: v for k, v in result.items() if k not in volatile} == {
+        k: v for k, v in expected.items() if k not in volatile
+    }
+
+
+def _assert_filer_fields(queue: EscalationQueue, esc_id: str, **expected: Any) -> Escalation:
+    record = queue.get(esc_id)
+    assert record is not None, esc_id
+    defaults = {
+        'task_id': _GOLDEN_FILING['task_id'], 'agent_role': _GOLDEN_FILING['agent_role'],
+        'category': _GOLDEN_FILING['category'], 'summary': _GOLDEN_FILING['summary'],
+        'detail': _GOLDEN_FILING['detail'],
+    }
+    for name, value in {**defaults, **expected}.items():
+        assert getattr(record, name) == value, (name, getattr(record, name), value)
+    return record
+
+
+class TestGoldenFilingResponses:
+    """Boundary row 1: escalate_blocker / escalate_info return today's dicts on every branch."""
+
+    @pytest.mark.parametrize('level', [0, 1])
+    @pytest.mark.asyncio
+    async def test_blocker_queued(self, tmp_path: Path, level: int):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await _blocker(_golden_server(queue), **_GOLDEN_FILING, level=level)
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': level, **_TERMINATE},
+            id_prefix='esc-4711-',
+        )
+        _assert_filer_fields(queue, result['id'], severity='blocking', level=level, status='pending')
+
+    @pytest.mark.asyncio
+    async def test_info_queued(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await _info(_golden_server(queue), **_GOLDEN_FILING)
+        _assert_golden(result, {'id': None, 'status': 'queued', 'level': 0}, id_prefix='esc-4711-')
+        _assert_filer_fields(queue, result['id'], severity='info', level=0, status='pending')
+
+    @pytest.mark.asyncio
+    async def test_dedup_skipped(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = _golden_server(queue)
+        infra = {**_GOLDEN_FILING, 'category': 'infra_issue'}
+        first = await _blocker(server, **infra)
+        second = await _blocker(server, **infra)
+        _assert_golden(
+            second,
+            {
+                'id': first['id'], 'status': 'dedup_skipped', 'parent_id': first['id'],
+                'child_id': None, 'level': 0, **_TERMINATE,
+            },
+            id_prefix='esc-4711-',
+        )
+        parent = _assert_filer_fields(queue, first['id'], category='infra_issue', status='pending')
+        assert parent.dedupe_count == 1
+        assert queue.get(second['child_id']) is None
+
+    @pytest.mark.parametrize('status', ['done', 'cancelled'])
+    @pytest.mark.asyncio
+    async def test_auto_resolved_terminal(self, tmp_path: Path, status: str):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = _golden_server(queue, status=status)
+        expected = {
+            'id': None, 'status': 'resolved',
+            'resolution': f'auto-resolved: task already terminal (status={status})',
+            'resolved_by': 'escalation-mcp-pre-submit-check', 'level': 0,
+        }
+        blocker = await _blocker(server, **_GOLDEN_FILING)
+        _assert_golden(blocker, {**expected, **_TERMINATE}, id_prefix='esc-4711-')
+        info = await _info(server, **_GOLDEN_FILING)
+        _assert_golden(info, expected, id_prefix='esc-4711-')
+        record = _assert_filer_fields(queue, blocker['id'], status='resolved', severity='blocking')
+        assert record.resolution_class == 'benign'
+
+    @pytest.mark.parametrize('bypass', [
+        {'terminal_state_is_the_bug': True}, {'category': 'review_suggestions'},
+    ], ids=['terminal_state_is_the_bug', 'review_suggestions'])
+    @pytest.mark.asyncio
+    async def test_terminal_bypasses_queue_despite_done(self, tmp_path: Path, bypass: dict[str, Any]):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = _golden_server(queue, status='done')
+        result = await _blocker(server, **{**_GOLDEN_FILING, **bypass})
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': 0, **_TERMINATE}, id_prefix='esc-4711-',
+        )
+        category = bypass.get('category', _GOLDEN_FILING['category'])
+        _assert_filer_fields(queue, result['id'], status='pending', category=category)
+
+    @pytest.mark.asyncio
+    async def test_accepted_unpersisted(self, tmp_path: Path):
+        class BlindGet(EscalationQueue):
+            def get(self, escalation_id: str) -> Escalation | None:
+                return None
+
+        queue = BlindGet(tmp_path / 'esc')
+        server = _golden_server(queue)
+        expected = {
+            'id': None, 'status': 'accepted_unpersisted', 'persist_check': 'unreadable', 'level': 0,
+        }
+        blocker = await _blocker(server, **_GOLDEN_FILING)
+        _assert_golden(blocker, {**expected, 'action': 'keep_driving'}, id_prefix='esc-4711-')
+        info = await _info(server, **_GOLDEN_FILING)
+        _assert_golden(info, expected, id_prefix='esc-4711-')
+        on_disk = EscalationQueue(tmp_path / 'esc')
+        _assert_filer_fields(on_disk, blocker['id'], status='pending')
+
+    @pytest.mark.asyncio
+    async def test_sentinel_critical_lands_at_level_2_despite_level_1(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        filing = {**_GOLDEN_FILING, 'agent_role': 'orchestrator-x', 'severity': 'critical'}
+        result = await _blocker(_golden_server(queue), **filing, level=1)
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': 2, **_TERMINATE}, id_prefix='esc-4711-',
+        )
+        _assert_filer_fields(
+            queue, result['id'], agent_role='orchestrator-x', severity='critical', level=2,
+            status='pending',
+        )
+
+    @pytest.mark.asyncio
+    async def test_non_sentinel_critical_is_downgraded_and_records_the_original_severity(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await _blocker(_golden_server(queue), **_GOLDEN_FILING, severity='critical')
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': 0, **_TERMINATE}, id_prefix='esc-4711-',
+        )
+        _assert_filer_fields(
+            queue, result['id'], severity='blocking', level=0, status='pending',
+            summary=_GOLDEN_FILING['summary'], original_severity='critical',
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_claimant_is_stamped_from_the_lookup(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await _blocker(_golden_server(queue, claimant='run-golden'), **_GOLDEN_FILING)
+        _assert_golden(
+            result, {'id': None, 'status': 'queued', 'level': 0, **_TERMINATE}, id_prefix='esc-4711-',
+        )
+        _assert_filer_fields(queue, result['id'], filing_claimant_run_id='run-golden')
+
+    @pytest.mark.asyncio
+    async def test_note_to_file_on_escalate_info(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = _golden_server(queue, claimant='run-note')
+        result = await _info(server, **_GOLDEN_FILING, note_to_file=True)
+        _assert_golden(
+            result,
+            {'id': None, 'status': 'resolved', 'resolution_class': 'note-to-file', 'level': 0},
+            id_prefix='esc-4711-',
+        )
+        record = _assert_filer_fields(
+            queue, result['id'], severity='info', status='resolved', note_to_file=True,
+            filing_claimant_run_id='run-note',
+        )
+        assert record.resolution_class == 'note-to-file'
+
+
+class TestFilingDoorRefusals:
+    """The draft's construction-time refusals reach the MCP caller as an error dict."""
+
+    @pytest.mark.parametrize('call', [_blocker, _info], ids=['blocker', 'info'])
+    @pytest.mark.asyncio
+    async def test_an_unregistered_dunder_task_id_is_refused(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await call(
+            _golden_server(queue), **{**_GOLDEN_FILING, 'task_id': '__never_registered__'},
+        )
+        assert set(result) == {'error'}, result
+        assert '__never_registered__' in result['error']
+        assert list((tmp_path / 'esc').glob('esc-*.json')) == []
+
+    @pytest.mark.parametrize('call', [_blocker, _info], ids=['blocker', 'info'])
+    @pytest.mark.asyncio
+    async def test_an_empty_summary_is_refused(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await call(_golden_server(queue), **{**_GOLDEN_FILING, 'summary': '   '})
+        assert set(result) == {'error'}, result
+        assert list((tmp_path / 'esc').glob('esc-*.json')) == []
+
+    @pytest.mark.parametrize('call', [_blocker, _info], ids=['blocker', 'info'])
+    @pytest.mark.asyncio
+    async def test_a_registered_sentinel_task_id_queues_under_that_exact_id(self, tmp_path: Path, call):
+        from escalation.models import Sentinel
+
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = await call(
+            _golden_server(queue),
+            **{**_GOLDEN_FILING, 'task_id': Sentinel.FM_READ_STORM.value, 'agent_role': 'orchestrator-x'},
+        )
+        assert result['status'] == 'queued', result
+        record = queue.get(result['id'])
+        assert record is not None
+        assert record.task_id == '__fm_read_storm__'

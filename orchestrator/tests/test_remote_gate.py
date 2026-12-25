@@ -46,6 +46,7 @@ from shared.proc_group import (
 
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.remote_gate import (
     GATE_ROOT_MARKER,
     REAP_STAMP,
@@ -81,6 +82,7 @@ from orchestrator.verify_runner import (
     UnscopedTypecheckSpec,
     VerifyCancelledByDispatcher,
     VerifyRunnerPool,
+    host_disk_refusal_result,
     result_to_json,
 )
 
@@ -102,8 +104,23 @@ def test_wire_fingerprint_is_pinned_for_todays_wire_classes():
     change re-pins only this vector.
     """
     assert wire_fingerprint(wire_classes()) == (
-        'eba435c5893103f8dace3a998e1880e44386c19b524274a4bfa4723e3ca93a7b'
+        'f03306b5edb258c7fc3d58b020f383b6fb66c75604e2cde5ee84c33c1cb6ebb3'
     )
+
+
+def test_the_schedule_wire_classes_are_wire_classes():
+    from orchestrator.merge_test_schedule.wire import ScheduleReport, WireSelection
+
+    assert {WireSelection, ScheduleReport} <= set(wire_classes())
+
+
+def test_the_schedule_dispatch_record_is_off_wire_and_its_report_on_wire():
+    from orchestrator.verify import VerifyResult
+
+    shipped = {f.name for f in wire_fields(VerifyResult)}
+    assert {'schedule_report', 'schedule_dispatch'} <= {f.name for f in dataclasses.fields(VerifyResult)}
+    assert 'schedule_report' in shipped
+    assert 'schedule_dispatch' not in shipped
 
 
 def _one_class(name: str, *fields_: tuple[str, object] | tuple[str, object, object]) -> type:
@@ -1509,6 +1526,19 @@ async def test_a_no_verdict_after_this_dispatchers_cancel_is_its_cancellation():
 
     with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
         await _cancelled_mid_verify((0, result_to_json(_SIGNAL_KILLED), ''))
+
+    assert not isinstance(excinfo.value, RunnerUnavailable)
+    assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (
+        'rid', 'laptop', 0,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_disk_refusal_after_this_dispatchers_cancel_is_its_cancellation():
+    refusal = host_disk_refusal_result(HostDiskReading('/w', 5 * 2**30, 66 * 2**30))
+
+    with pytest.raises(VerifyCancelledByDispatcher) as excinfo:
+        await _cancelled_mid_verify((0, result_to_json(refusal), ''))
 
     assert not isinstance(excinfo.value, RunnerUnavailable)
     assert (excinfo.value.request_id, excinfo.value.host, excinfo.value.exit_code) == (

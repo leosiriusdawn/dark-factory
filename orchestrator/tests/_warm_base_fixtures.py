@@ -38,3 +38,27 @@ def pinned_built_commit(repo: Path) -> str | None:
         cwd=repo, capture_output=True, text=True,
     )
     return out.stdout.strip() if out.returncode == 0 else None
+
+
+class RecordingRefresh:
+    """A warm-base refresh that records the pin the project script would read at each call."""
+
+    def __init__(self, repo: Path) -> None:
+        self._repo = repo
+        self.pins_seen: list[str | None] = []
+
+    async def __call__(self) -> bool:
+        self.pins_seen.append(pinned_built_commit(self._repo))
+        return True
+
+
+def lock_built_at_ref(repo: Path) -> Path:
+    """The stale lock a crashed ``git update-ref`` leaves behind on :data:`MERGE_VERIFY_BUILT_AT_REF` in *repo*."""
+    out = subprocess.run(
+        ['git', 'rev-parse', '--git-path', f'{MERGE_VERIFY_BUILT_AT_REF}.lock'],
+        cwd=repo, capture_output=True, text=True, check=True,
+    )
+    lock = repo / out.stdout.strip()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    lock.touch()
+    return lock

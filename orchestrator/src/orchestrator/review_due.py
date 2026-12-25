@@ -48,7 +48,11 @@ class InvalidTriggerChain:
 
 @dataclass(frozen=True)
 class ReviewDueWithheld:
-    """A human gate that cannot file ``review_due``, so it files ``milestone_gate``."""
+    """A human gate that cannot file ``review_due``, so it files ``milestone_gate``.
+
+    ``reason`` is filed as escalation/src/escalation/models.py::Escalation.review_due_withheld;
+    :meth:`detail_line` renders it for a human reader.
+    """
 
     reason: str
 

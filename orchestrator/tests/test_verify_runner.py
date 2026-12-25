@@ -44,14 +44,17 @@ from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
 from orchestrator.drift_conclusion import DriftLeg, DriftOutcome
 from orchestrator.env_probe_seam import EnvProbeSeam
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.host_disk import HostDiskReading
 from orchestrator.leg_timings import JunitReportRef, LegCaseTimings
 from orchestrator.merge_lane.gates import PostMergePyrightResult
 from orchestrator.narrow_gate_class import GateClassification, MergeGateResolution
 from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.narrow_gate_wire import NarrowGateWire
 from orchestrator.verify import VerifyResult, run_scoped_verification
 from orchestrator.verify_cache.registry import registry_db_path
+from orchestrator.verify_cmd import parse_config_command
 from orchestrator.verify_evidence import UnitOutcome
-from orchestrator.verify_plan import VerifyPlan
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     CANCEL_PROBE_INTERVAL_SECS,
     GIT_PUSH_SSH_CONFIG,
@@ -67,6 +70,8 @@ from orchestrator.verify_runner import (
     VerifyRunner,
     VerifyRunnerPool,
     build_merge_verify_spec,
+    host_disk_refusal_result,
+    merge_spec_fits_one_remote_argument,
     poll_until_clean,
     result_from_dict,
     result_from_json,
@@ -405,6 +410,76 @@ class TestMergeVerifySpec:
         spec = dataclasses.replace(self._make_spec(), merge_config_only_full_gate_globs=())
         assert MergeVerifySpec.from_dict(spec.to_dict()).merge_config_only_full_gate_globs == ()
         assert spec_from_json(spec_to_json(spec)).merge_config_only_full_gate_globs == ()
+
+    # --- task 14033: a narrow decision rides the spec to a remote host ---
+
+    def test_a_carried_narrow_gate_round_trips(self):
+        plan = VerifyPlan(runs=(
+            PlannedRun('src/a', parse_config_command('pytest src/a/tests/test_guard.py'), ScopeKind.FILE_SCOPED,
+                       'pytest: docs_gate: guard', scoped_targets=('src/a/tests/test_guard.py',)),
+        ))
+        decision = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), plan, ('docs/x.md',))
+        wire = NarrowGateWire.of(decision, [ModuleConfig(prefix='src/a', test_command='pytest src/a')])
+        spec = dataclasses.replace(self._make_spec(), narrow_gate=wire)
+
+        restored = spec_from_json(spec_to_json(spec))
+
+        assert restored == spec
+        assert restored.narrow_gate is not None and restored.narrow_gate.decision() == decision
+
+    def test_a_spec_without_a_narrow_gate_leaves_the_key_out(self, tmp_path):
+        spec = build_merge_verify_spec(
+            OrchestratorConfig(project_root=tmp_path),
+            [ModuleConfig(prefix='src/a', test_command='pytest src/a', type_check_command='pyright src/a')],
+            ('src/a/f.py',),
+        )
+        record = spec.to_dict()
+
+        assert spec.narrow_gate is None
+        assert 'narrow_gate' not in record
+        assert spec_to_json(MergeVerifySpec.from_dict(record)) == spec_to_json(spec)
+
+    # Measured on a real dark_factory docs-only decision (2026-12-23): 33 runs over 11 modules
+    # and 655 scoped targets, an 83,441-byte wire in an 85,691-byte spec.
+
+    def test_a_dark_factory_sized_narrow_spec_fits_one_remote_argument(self):
+        spec = _narrow_spec_of(modules=11, runs_per_module=3, targets=655)
+
+        assert 80_000 < len(spec_to_json(spec).encode()) < 95_000
+        assert merge_spec_fits_one_remote_argument(spec)
+
+    def test_a_narrow_spec_past_the_argument_limit_does_not_fit(self):
+        # A guard family about two thirds larger: one ssh spawn of it would fail with E2BIG.
+        spec = _narrow_spec_of(modules=11, runs_per_module=3, targets=1100)
+
+        assert len(spec_to_json(spec).encode()) > 131_071
+        assert not merge_spec_fits_one_remote_argument(spec)
+
+
+def _narrow_spec_of(*, modules: int, runs_per_module: int, targets: int) -> MergeVerifySpec:
+    """A docs-only spec carrying a narrow plan of that many modules, runs and scoped test targets."""
+    prefixes = [f'package{index:02d}' for index in range(modules)]
+    slots = [(prefix, slot) for prefix in prefixes for slot in range(runs_per_module)]
+    runs = []
+    for index, (prefix, slot) in enumerate(slots):
+        scoped = tuple(
+            f'{prefix}/tests/test_whole_tree_guard_family_{slot}_{case:04d}.py'
+            for case in range(index, targets, len(slots))
+        )
+        runs.append(PlannedRun(
+            prefix, parse_config_command(f'cd {prefix} && uv run pytest {" ".join(t.split("/", 1)[1] for t in scoped)}'),
+            ScopeKind.FILE_SCOPED, f'pytest: docs_gate: the whole-tree guard family {slot}', scoped_targets=scoped,
+        ))
+    decision = NarrowGateDecision(GateClassification(MergeGateResolution.DOCS), VerifyPlan(runs=tuple(runs)), ('docs/x.md',))
+    registry = [
+        ModuleConfig(
+            prefix=prefix, test_command=f'cd {prefix} && uv run pytest',
+            lint_command=f'cd {prefix} && uv run ruff check', type_check_command=f'cd {prefix} && uv run pyright',
+        )
+        for prefix in prefixes
+    ]
+    spec = build_merge_verify_spec(OrchestratorConfig(project_root=Path('/repo')), [], ('docs/x.md',))
+    return dataclasses.replace(spec, narrow_gate=NarrowGateWire.of(decision, registry))
 
 
 # ---------------------------------------------------------------------------
@@ -895,6 +970,27 @@ class TestMakeFlockContentionResult:
         assert result_from_json(result_to_json(result)) == result
 
 
+class TestHostDiskRefusalResult:
+    """Task 7038: a verify host's below-floor refusal is a typed wire fact."""
+
+    READING = HostDiskReading('/w', 5 * 2**30, 66 * 2**30)
+
+    def test_a_reading_round_trips_as_a_typed_value(self):
+        vr = VerifyResult(
+            passed=False, test_output='', lint_output='', type_output='',
+            summary='refused', host_disk_pressure=self.READING,
+        )
+        back = result_from_json(result_to_json(vr))
+        assert isinstance(back.host_disk_pressure, HostDiskReading)
+        assert back == vr
+
+    def test_the_builder_is_a_red_carrying_the_reading(self):
+        result = host_disk_refusal_result(self.READING)
+        assert result.passed is False
+        assert result.host_disk_pressure == self.READING
+        assert self.READING.describe() in result.summary
+
+
 # ---------------------------------------------------------------------------
 # Task 2307 step-1: is_flock_contention_failure — the discriminant predicate
 # consumed by task beta (workstation merge_queue) to recognize alpha's
@@ -1079,6 +1175,27 @@ class TestGoldenRoundTrip:
     def test_result_deterministic(self):
         vr = self._make_result()
         assert result_to_json(vr) == result_to_json(vr)
+
+    def test_result_round_trips_ran_on_host(self):
+        """Task 10240: the host a result's commands ran on is a WIRE field, so a
+        dispatcher holding a remote result sees the remote's host."""
+        import dataclasses
+
+        vr = dataclasses.replace(self._make_result(), ran_on_host='leo-laptop')
+        s = result_to_json(vr)
+        assert json.loads(s)['ran_on_host'] == 'leo-laptop'
+        assert result_from_json(s).ran_on_host == 'leo-laptop'
+        assert result_to_json(result_from_json(s)) == s
+
+    def test_ran_on_host_does_not_take_part_in_equality(self):
+        """compare=False, like duration_secs: equality-based runner tests are
+        unaffected by which machine stamped a result."""
+        import dataclasses
+
+        vr = self._make_result()
+        assert dataclasses.replace(vr, ran_on_host='host-a') == dataclasses.replace(
+            vr, ran_on_host='host-b',
+        )
 
     def test_spec_byte_identical_with_int_cold_timeout(self):
         """A spec constructed with an integer cold_timeout_secs round-trips byte-identically.
@@ -1435,7 +1552,8 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
         await runner.run_merge_verify('abc123', _make_spec())
 
         (options,) = calls
-        assert options['executed'] is scoped
+        # The runner hands on its own stamped copy (task 10240); ran_on_host is compare=False.
+        assert options['executed'] == scoped
         assert options['block_on_timeout'] is True
 
     async def test_the_gate_sees_the_flake_suppressed_result_not_the_raw_red(self):
@@ -1445,7 +1563,7 @@ class TestLocalRunnerHandsTheUnscopedGateWhatRan:
         suppressed = _make_pass_result(summary='suppressed')
 
         async def suppress(result: VerifyResult, **_kwargs: Any) -> VerifyResult:
-            assert result is red
+            assert result == red
             return suppressed
 
         calls, gate = self._recording_gate()
@@ -1538,7 +1656,7 @@ class TestLocalRunnerNarrowGate:
 
         assert run_scoped.await_args is not None
         assert run_scoped.await_args.kwargs['narrow_gate'] is _DOCS_DECISION
-        assert result is narrow
+        assert result == narrow
         run_unscoped.assert_not_awaited()
 
     async def test_without_a_decision_run_scoped_gets_no_narrow_keyword(self):
@@ -1574,13 +1692,18 @@ class TestLocalRunnerNarrowGate:
         run_unscoped.assert_not_awaited()
 
     async def test_a_full_stamped_verdict_still_meets_the_unscoped_gate(self):
+        from orchestrator import verify as verify_module
+
         full_stamped = _make_pass_result()
+        # A state VerifyResult's constructor refuses, set past it; the host stamp
+        # re-validates through dataclasses.replace, so it is passed through here.
         full_stamped.narrow_gate = MergeGateResolution.FULL
         run_scoped = AsyncMock(return_value=full_stamped)
         run_unscoped = AsyncMock(return_value=MagicMock(broken=False, timed_out=False))
         runner = _narrow_local_runner(run_scoped, run_unscoped, narrow_gate=_DOCS_DECISION)
 
-        await runner.run_merge_verify('abc123', _make_spec())
+        with patch.object(verify_module, 'on_this_host', lambda result: result):
+            await runner.run_merge_verify('abc123', _make_spec())
 
         run_unscoped.assert_awaited_once()
 
@@ -1641,7 +1764,7 @@ class TestLocalRunnerReportsTheTypeGateTree:
 
         result = await runner.run_merge_verify('c0ffee', _make_spec())
 
-        assert result is scoped
+        assert result == scoped
         assert result.typecheck_gate_passed_tree is None
 
     async def test_a_red_scoped_verify_reports_no_tree(self):
@@ -3203,7 +3326,7 @@ class TestRunMergeVerifyOnWorktree:
 
     async def test_spec_module_set_overrides_host_config_registry(self):
         """Task 4536: the SPEC names the module SET, so the (remote) host's own
-        `_discover_module_configs` registry can neither narrow nor widen it.
+        `discover_module_configs` registry can neither narrow nor widen it.
 
         The natural extension of fix (a) above: the module set is the third
         spec-supplied element of the merge-deciding profile, alongside
@@ -9983,6 +10106,38 @@ class TestRemoteRunnerStreamArchival:
         assert 'category' in summary, 'Summary missing category'
         assert 'timed_out' in summary, 'Summary missing timed_out'
         assert 'commands' in summary, 'Summary missing commands'
+
+    async def test_a_red_summary_names_the_merge_sha_it_dispatched(self, tmp_path):
+        fail_result = VerifyResult(
+            passed=False, test_output='FAILED TESTS', lint_output='', type_output='',
+            summary='1 failed', category='test_failure', cause_hint='',
+        )
+        runner, _ = self._make_runner(fail_result)
+
+        await runner.run_merge_verify(
+            'abc123', _make_spec(), task_id='1921', archive_root=tmp_path,
+        )
+
+        import json as _json
+        summary_files = list((tmp_path / '1921').glob('attempt-1.remote-leo-laptop.summary-*.json'))
+        assert len(summary_files) == 1, f'Expected 1 summary, got {summary_files}'
+        summary = _json.loads(summary_files[0].read_text(encoding='utf-8'))
+        assert summary['tested_commit'] == 'abc123'
+
+    async def test_a_green_pass_summary_names_the_merge_sha_it_dispatched(self, tmp_path):
+        """A pass-summary names its commit under the key every summary uses (task 3962)."""
+        runner, _ = self._make_runner(VerifyResult(
+            passed=True, test_output='', lint_output='', type_output='', summary='ok',
+        ))
+
+        await runner.run_merge_verify(
+            'abc123', _make_spec(), task_id='1921', archive_root=tmp_path,
+        )
+
+        import json as _json
+        [pass_summary] = list((tmp_path / '1921').glob('*.pass-summary-*.json'))
+        payload = _json.loads(pass_summary.read_text(encoding='utf-8'))
+        assert payload['tested_commit'] == payload['merge_sha'] == 'abc123'
 
     # (c) passing result → no archive dir
     async def test_passing_result_writes_no_stream_files(self, tmp_path):

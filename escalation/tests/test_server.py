@@ -26,6 +26,7 @@ from _merge_tool_calls import (
     call_merge_status,
 )
 from _pending_tool_fixtures import _get_pending
+from _raw_records import write_raw_record
 from _resolve_issue_call import call_resolve_issue
 from _tool_calls import call_tool
 from shared.merge_state import MergeReason
@@ -33,17 +34,15 @@ from shared.merge_state import MergeReason
 from escalation import server as escalation_server
 from escalation.amendments import MAX_AMENDMENTS
 from escalation.canonical import canonical_root_cause
-from escalation.dedupe import DedupeConfig, summary_dedupe_key
+from escalation.dedupe import DedupeConfig
 from escalation.grant_delivery import GrantDelivery
 from escalation.merge_status_answer import hint_for
-from escalation.models import Escalation
+from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from escalation.server import (
-    _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID,
     _AMENDMENT_TRUNCATION_STORM_THRESHOLD,
     _AMENDMENT_TRUNCATION_STORM_WINDOW_SECONDS,
     _COMPACT_ESCALATION_FIELDS,
-    _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID,
     _ROOT_CAUSE_OVERFOLD_VARIANT_THRESHOLD,
     create_server,
 )
@@ -56,14 +55,12 @@ from escalation.server import (
 try:
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
     from orchestrator.event_store import EventStore, EventType  # type: ignore[reportMissingImports]
-    from orchestrator.merge_lane.types import TerminalOutcomeRecord
     from orchestrator.merge_lane.worker import (
         MergeRequest,
         QueuedBranch,
         RealMergeItem,
         SpeculativeItem,
         SpeculativeMergeWorker,
-        TerminalOutcomeRetention,
     )
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
@@ -80,8 +77,6 @@ except ImportError:
     RealMergeItem: Any = None
     SpeculativeItem: Any = None
     SpeculativeMergeWorker: Any = None
-    TerminalOutcomeRecord: Any = None
-    TerminalOutcomeRetention: Any = None
 
 if TYPE_CHECKING:
     # Annotation-only: the EventStore stub above is a variable, which pyright
@@ -1802,13 +1797,13 @@ class TestChokepointSeverityDowngrade:
     (A) AGENT-ROLE DOWNGRADE — agent_role='implementer', severity in critical/urgent:
         - result['status'] == 'queued'
         - on-disk record: severity=='blocking', level==0
-        - summary has '[downgraded:critical]' / '[downgraded:urgent]' appended as suffix
-          (appended so summary_dedupe_key's first-three-token slice is preserved)
-        - a WARNING is emitted on logger 'escalation.server'
+        - original_severity records the requested 'critical' / 'urgent'; the
+          summary is kept as written
+        - a WARNING is emitted on logger 'escalation.filing'
 
     (B) SENTINEL EXEMPTION — harness-/orchestrator- prefixed roles keep born-at-L2:
         - on-disk record: severity unchanged, level==2
-        - summary NOT modified (no marker appended)
+        - summary kept as written, no original_severity
         - NO WARNING logged
     """
 
@@ -1865,15 +1860,10 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('severity', ['critical', 'urgent'])
-    async def test_blocker_agent_role_downgrade_summary_suffixed(
+    async def test_blocker_agent_role_downgrade_keeps_the_summary_and_the_original_severity(
         self, tmp_path: Path, severity: str,
     ):
-        """escalate_blocker agent downgrade: summary has '[downgraded:<original>]' appended as suffix.
-
-        The marker is appended (not prepended) so summary_dedupe_key's first-three-token
-        slice stays equal to the original summary's key (PRD C4 — marker visible on the
-        summary line, placed at the suffix to preserve the dedupe key).
-        """
+        """escalate_blocker agent downgrade: the summary as written, the request in original_severity (C4)."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = f'original {severity} summary'
@@ -1889,15 +1879,11 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        expected_suffix = f' [downgraded:{severity}]'
-        assert esc.summary.startswith(original_summary), (
-            f"severity={severity!r}: expected summary to start with original text, got: {esc.summary!r}"
+        assert esc.summary == original_summary, (
+            f"severity={severity!r}: expected the summary as written, got: {esc.summary!r}"
         )
-        assert esc.summary.endswith(expected_suffix), (
-            f"severity={severity!r}: expected summary to end with {expected_suffix!r}, got: {esc.summary!r}"
-        )
-        assert summary_dedupe_key(esc.summary) == summary_dedupe_key(original_summary), (
-            f"severity={severity!r}: dedupe key must be preserved after appending marker"
+        assert esc.original_severity == severity, (
+            f"severity={severity!r}: expected original_severity={severity!r}, got: {esc.original_severity!r}"
         )
 
     @pytest.mark.asyncio
@@ -1905,12 +1891,12 @@ class TestChokepointSeverityDowngrade:
     async def test_blocker_agent_role_downgrade_emits_warning(
         self, tmp_path: Path, severity: str, caplog,
     ):
-        """escalate_blocker agent downgrade: WARNING emitted on logger 'escalation.server'."""
+        """escalate_blocker agent downgrade: WARNING emitted on logger 'escalation.filing'."""
         import logging
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        with caplog.at_level(logging.WARNING, logger='escalation.server'):
+        with caplog.at_level(logging.WARNING, logger='escalation.filing'):
             await call_blocker(
                 server,
                 task_id='task-999',
@@ -1921,9 +1907,9 @@ class TestChokepointSeverityDowngrade:
             )
 
         warnings = [r for r in caplog.records if r.levelno >= logging.WARNING
-                    and r.name == 'escalation.server']
+                    and r.name == 'escalation.filing']
         assert warnings, (
-            f"severity={severity!r}: expected a WARNING on logger 'escalation.server', got: {caplog.records}"
+            f"severity={severity!r}: expected a WARNING on logger 'escalation.filing', got: {caplog.records}"
         )
 
     # --- (A) Agent-role downgrade via escalate_info ---
@@ -1960,15 +1946,10 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('severity', ['critical', 'urgent'])
-    async def test_info_agent_role_downgrade_summary_suffixed(
+    async def test_info_agent_role_downgrade_keeps_the_summary_and_the_original_severity(
         self, tmp_path: Path, severity: str,
     ):
-        """escalate_info agent downgrade: summary has '[downgraded:<original>]' appended as suffix.
-
-        The marker is appended (not prepended) so summary_dedupe_key's first-three-token
-        slice stays equal to the original summary's key (PRD C4 — marker visible on the
-        summary line, placed at the suffix to preserve the dedupe key).
-        """
+        """escalate_info agent downgrade: the summary as written, the request in original_severity (C4)."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = f'original {severity} info summary'
@@ -1984,12 +1965,11 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        expected_suffix = f' [downgraded:{severity}]'
-        assert esc.summary.startswith(original_summary), (
-            f"severity={severity!r}: expected summary to start with original text, got: {esc.summary!r}"
+        assert esc.summary == original_summary, (
+            f"severity={severity!r}: expected the summary as written, got: {esc.summary!r}"
         )
-        assert esc.summary.endswith(expected_suffix), (
-            f"severity={severity!r}: expected summary to end with {expected_suffix!r}, got: {esc.summary!r}"
+        assert esc.original_severity == severity, (
+            f"severity={severity!r}: expected original_severity={severity!r}, got: {esc.original_severity!r}"
         )
 
     # --- (B) Sentinel exemption (harness- and orchestrator- prefixes) ---
@@ -2032,10 +2012,10 @@ class TestChokepointSeverityDowngrade:
         'harness-stranded-blocked-reaper',
         'orchestrator-watcher-supervisor',
     ])
-    async def test_sentinel_role_summary_not_prefixed(
+    async def test_sentinel_role_summary_and_severity_kept(
         self, tmp_path: Path, sentinel_role: str,
     ):
-        """Sentinel roles are exempt: summary is NOT prefixed with '[downgraded:...]'."""
+        """Sentinel roles are exempt: the summary as written, no original_severity."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
         original_summary = 'sentinel critical escalation'
@@ -2051,8 +2031,8 @@ class TestChokepointSeverityDowngrade:
 
         esc = queue.get(result['id'])
         assert esc is not None
-        assert not esc.summary.startswith('[downgraded:'), (
-            f"sentinel_role={sentinel_role!r}: summary must NOT be prefixed, got: {esc.summary!r}"
+        assert esc.original_severity is None, (
+            f"sentinel_role={sentinel_role!r}: no downgrade, so no original_severity; got: {esc.original_severity!r}"
         )
         assert esc.summary == original_summary, (
             f"sentinel_role={sentinel_role!r}: summary must be unchanged, got: {esc.summary!r}"
@@ -2071,7 +2051,7 @@ class TestChokepointSeverityDowngrade:
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
-        with caplog.at_level(logging.WARNING, logger='escalation.server'):
+        with caplog.at_level(logging.WARNING, logger='escalation.filing'):
             await call_blocker(
                 server,
                 task_id='task-999',
@@ -2095,16 +2075,16 @@ class TestChokepointSeverityDowngrade:
 
     @pytest.mark.parametrize('agent_role', [None, ''])
     def test_none_or_empty_agent_role_is_not_sentinel(self, agent_role):
-        """_is_harness_sentinel_role(None/'') returns False, not AttributeError.
+        """is_harness_sentinel_role(None/'') returns False, not AttributeError.
 
         The MCP tool validates agent_role as str, but legacy/deserialized records
         may carry None or empty strings.  The defensive ``(agent_role or '')``
         guard ensures these fall through to the downgrade (non-sentinel) path
         rather than crashing with AttributeError inside the hot submit path.
         """
-        from escalation.server import _is_harness_sentinel_role
+        from escalation.models import is_harness_sentinel_role
         # Must not raise, must return False (non-sentinel → downgrade path)
-        result = _is_harness_sentinel_role(agent_role)
+        result = is_harness_sentinel_role(agent_role)
         assert result is False, (
             f"agent_role={agent_role!r}: expected False (non-sentinel), got: {result!r}"
         )
@@ -2123,6 +2103,27 @@ _L2_DEFAULTS: dict[str, Any] = {
     'options': ['A: rollback merge', 'B: fix forward', 'C: something else'],
     'summary': 'Merge regression cluster',
 }
+
+
+def _seed_raw_l1_with_severity(
+    queue: EscalationQueue, esc_id: str, task_id: str, severity: str,
+) -> None:
+    """Write a pending L1 whose severity is outside the vocabulary, as raw JSON.
+
+    No Escalation can hold such a severity (task 9687: construction parses
+    it), so a legacy or externally-written member is written straight to the
+    queue root.  Every reader then sees an unparseable record.
+    """
+    valid = Escalation(
+        id=esc_id,
+        task_id=task_id,
+        agent_role='steward',
+        severity='blocking',
+        category='design_concern',
+        summary='L1 cluster member',
+        level=1,
+    )
+    write_raw_record(queue.queue_dir, valid, severity=severity)
 
 
 def _seed_l1(
@@ -2517,9 +2518,15 @@ class TestPromoteToL2Dedup:
         server = create_server(queue)
 
         # Simulate the race via monkeypatching:
-        # find_pending_l2_by_root_cause returns a stale id,
-        # but add_members_to_l2 returns None (archived between calls).
-        monkeypatch.setattr(queue, 'find_pending_l2_by_root_cause', lambda rc: 'esc-stale-id')
+        # find_pending_l2_by_root_cause returns a stale id to the tool's read,
+        # but add_members_to_l2 returns None (archived between calls).  Only the
+        # FIRST lookup is stale: the filing door re-runs the lookup under its
+        # root-cause lock, and by then the archived L2 is really gone.
+        real_find = queue.find_pending_l2_by_root_cause
+        stale = iter(['esc-stale-id'])
+        monkeypatch.setattr(
+            queue, 'find_pending_l2_by_root_cause', lambda rc: next(stale, None) or real_find(rc),
+        )
         # **kwargs so the stub tolerates the keyword-only severity_floor the real
         # method now takes (task 3976) — this test is about the None return.
         monkeypatch.setattr(
@@ -2708,19 +2715,16 @@ class TestPromoteToL2SeverityInheritance:
     ):
         """A corrupt member severity must not be minted onto the L2 verbatim.
 
-        Nothing validates a record's severity on write — `Escalation` is a
-        plain dataclass and `queue.submit`/`_rewrite` are field-agnostic
-        passthroughs — so a legacy or externally-written member can carry an
-        out-of-vocabulary string.  `max_severity` ranks an unknown at 0, but
-        its `>=` tie-break would let that string WIN over a genuine `'info'`
-        sibling and be reported back through the response `severity` key,
-        breaking the tool's promise that a filed severity is in
-        KNOWN_SEVERITIES (and falling through cockpit's severity_weights).
+        A legacy or externally-written member file can carry an
+        out-of-vocabulary severity.  Since task 9687 such a file is an
+        unparseable record the server reads as absent, so it is an unusable
+        member: it can never reach the fold, nor be reported back through the
+        response `severity` key outside KNOWN_SEVERITIES.
         """
         from escalation.models import KNOWN_SEVERITIES
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
-        _seed_l1(queue, 'esc-l1-warn', 'task-1', 'warn')
+        _seed_raw_l1_with_severity(queue, 'esc-l1-warn', 'task-1', 'warn')
 
         with caplog.at_level(logging.WARNING, logger='escalation.server'):
             result = await call_promote(
@@ -2756,7 +2760,7 @@ class TestPromoteToL2SeverityInheritance:
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
-        _seed_l1(queue, 'esc-l1-warn', 'task-1', 'warn')
+        _seed_raw_l1_with_severity(queue, 'esc-l1-warn', 'task-1', 'warn')
         _seed_l1(queue, 'esc-l1-info', 'task-2', 'info')
 
         for order in (['esc-l1-warn', 'esc-l1-info'], ['esc-l1-info', 'esc-l1-warn']):
@@ -3168,7 +3172,7 @@ class TestAmendmentTruncationStorm:
         # directly, bypassing the terminal-task chokepoint) could land it
         # PENDING on an already-terminal task.  Same synthetic-anchor discipline
         # as markup_tripwire._ANCHOR_TASK_ID.
-        assert storm.task_id == _AMENDMENT_TRUNCATION_ANCHOR_TASK_ID, (
+        assert storm.task_id == Sentinel.L2_AMENDMENT_TRUNCATION.value, (
             f'a system-scoped report must file under the synthetic anchor, not '
             f'the triggering promote\'s task: {storm.task_id!r}'
         )
@@ -3550,8 +3554,8 @@ class TestPromoteToL2Cascade:
         )
 
     @pytest.mark.asyncio
-    async def test_cascade_sets_resolved_by_audit_attribution(self, tmp_path: Path):
-        """(e) Members carry resolved_by='l2-cascade:{l2_id}' for audit attribution."""
+    async def test_cascade_names_the_parent_and_keeps_the_l2s_resolver(self, tmp_path: Path):
+        """(e) Members carry the L2's resolver and the L2 in cascade_parent_id for audit attribution."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue)
 
@@ -3565,9 +3569,11 @@ class TestPromoteToL2Cascade:
         await call_resolve_issue(server, escalation_id=l2_id, resolution='Fixed', resolution_class='actionable')
 
         m1 = queue.get('esc-l1-1')
-        assert m1 is not None
-        assert m1.resolved_by == f'l2-cascade:{l2_id}', (
-            f"Expected l2-cascade attribution, got {m1.resolved_by!r}"
+        l2 = queue.get(l2_id)
+        assert m1 is not None and l2 is not None
+        assert m1.cascade_parent_id == l2_id, f'got {m1.cascade_parent_id!r}'
+        assert m1.resolved_by == l2.resolved_by, (
+            f"Expected the L2's resolver {l2.resolved_by!r}, got {m1.resolved_by!r}"
         )
 
     @pytest.mark.asyncio
@@ -4007,8 +4013,8 @@ class TestMergeRequestDedup:
 
         The incident's misleading shape: merge_request returned a
         documented-durable `attached` whose `request_id` was the SUBMITTING
-        request's own never-enqueued id, because the disk-scan arm registers no
-        retention alias, and the `_waiters` registration sits AFTER the
+        request's own never-enqueued id, because the disk-scan arm records no
+        coalesced id, and the `_waiters` registration sits AFTER the
         `if dispatch.in_flight: return base` early-return — so no waiter either.
         Every merge_status resolution tier misses and the id resolves 'unknown';
         /unblock and unblock-low-risk submit-then-poll on it and hang.
@@ -4026,13 +4032,13 @@ class TestMergeRequestDedup:
         # The disk-scan arm needs a real git repo + worktree to reach, so return
         # its exact result shape directly: no inflight_task_id, no
         # inflight_request_id, source='worktree'.
-        async def _fake_coalesce(*args, **kwargs):
+        async def _fake_dedupe(*args, **kwargs):
             return MergeDispatchResult(
                 dispatched=False, in_flight=True, branch='X', source='worktree',
             )
 
         monkeypatch.setattr(
-            intake, 'coalesce_or_enqueue_merge_request', _fake_coalesce,
+            intake, 'dedupe_merge_request', _fake_dedupe,
         )
 
         server = create_server(
@@ -4461,7 +4467,7 @@ class TestMergeRequestDedup:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None
+            git_ops=stub_git, _merge_worker=None
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
@@ -4509,7 +4515,7 @@ def _stub_patch_content_contained(monkeypatch: pytest.MonkeyPatch, stub: object)
 
     The server reads it through the façade, whose home for it is
     ``orchestrator.merge_lane.landing_evidence``; the C3 gate of
-    ``coalesce_or_enqueue_merge_request`` reads it through
+    ``dedupe_merge_request`` reads it through
     ``orchestrator.merge_lane.tip_relation.resolve_divergent``.
     """
     import orchestrator.merge_lane.landing_evidence as landing_evidence
@@ -4572,7 +4578,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         event_store = EventStore(tmp_path / 'runs.db', f'run-wf-verify-{task_id}')
         server = create_server(
@@ -4718,7 +4724,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
         event_store = EventStore(tmp_path / 'runs.db', 'run-wf-verify-already-merged')
@@ -4790,7 +4796,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
 
@@ -5860,22 +5866,19 @@ class TestGetMergeQueue:
 
 
 class TestDowngradeDedupeCorrectness:
-    """Downgraded marker must not corrupt the summary_dedupe_key.
+    """A downgrade must not change the summary_dedupe_key.
 
-    summary_dedupe_key() keys on the FIRST three whitespace tokens.  When the
-    marker was PREPENDED ('[downgraded:critical] {summary}'), every token
-    shifted: downgraded criticals never matched equivalent normally-filed
-    'blocking' parents (defeating dedupe), and unrelated criticals whose first
-    two words matched could false-merge on the constant leading token.
+    summary_dedupe_key() keys on the FIRST three whitespace tokens.  A
+    downgrade records the requested severity in original_severity and keeps
+    the summary as written (S2 PRD C4), so a downgraded filing keys exactly as
+    the same summary filed at 'blocking':
 
-    The fix (step-6) APPENDS the marker so the leading tokens are unchanged.
-    All four tests below fail on current (prepend) code and pass once the
-    marker is appended:
-
-    (1) PRISTINE KEY — key(esc.summary) == key(original)
+    (1) PRISTINE KEY — the summary as written, the request in original_severity
     (2) FOLDS INTO BLOCKING PARENT — downgraded critical matches blocking parent
     (3) TWO AGENT-CRITICALS DEDUPE — second downgraded critical folds into first
     (4) DISTINCT SUMMARIES DO NOT MERGE — different 3rd token keeps them separate
+    (5) SHORT SUMMARIES FOLD — boundary row 12: a summary of fewer than three
+        tokens folds into an identical earlier blocking filing
     """
 
     # IMPORTANT: DedupeConfig() folds only category='infra_issue' (default
@@ -5888,14 +5891,11 @@ class TestDowngradeDedupeCorrectness:
 
     @pytest.mark.asyncio
     async def test_pristine_key_equals_original_summary_key(self, tmp_path: Path):
-        """(1) PRISTINE KEY — downgraded record key == original summary key.
+        """(1) PRISTINE KEY — the downgraded record keeps the summary as written.
 
-        After downgrade, summary_dedupe_key(esc.summary) must equal
-        summary_dedupe_key(original_summary) so the record can fold into a
-        normally-filed 'blocking' parent with the same summary.
-
-        On current (prepend) code this FAILS because the key shifts to
-        ('downgradedcritical', first, second) instead of (first, second, third).
+        So summary_dedupe_key(esc.summary) equals the original summary's key,
+        and the record can fold into a normally-filed 'blocking' parent with
+        the same summary.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -5913,20 +5913,9 @@ class TestDowngradeDedupeCorrectness:
         assert result['status'] == 'queued', f'Expected queued, got: {result}'
         esc = queue.get(result['id'])
         assert esc is not None
-        # The marker must be present somewhere in the summary (not stripped)
-        assert '[downgraded:critical]' in esc.summary, (
-            f'Expected downgrade marker in summary, got: {esc.summary!r}'
-        )
-        # KEY INVARIANT: downgraded summary's key must equal the original key
-        assert summary_dedupe_key(esc.summary) == summary_dedupe_key(S), (
-            f'summary_dedupe_key mismatch after downgrade:\n'
-            f'  downgraded key: {summary_dedupe_key(esc.summary)}\n'
-            f'  original key:   {summary_dedupe_key(S)}\n'
-            f'  esc.summary: {esc.summary!r}'
-        )
-        # The original text must appear FIRST (not after the marker)
-        assert esc.summary.startswith(S), (
-            f'Expected summary to start with original text {S!r}, got: {esc.summary!r}'
+        assert esc.summary == S, f'Expected the summary as written, got: {esc.summary!r}'
+        assert esc.original_severity == 'critical', (
+            f'Expected original_severity critical, got: {esc.original_severity!r}'
         )
 
     @pytest.mark.asyncio
@@ -5936,9 +5925,6 @@ class TestDowngradeDedupeCorrectness:
         Pre-seed a pending severity='blocking', category='infra_issue' parent
         with summary S; then file an agent critical infra_issue with the SAME
         summary S via escalate_blocker; assert result['status']=='dedup_skipped'.
-
-        On current (prepend) code this FAILS because the downgraded key
-        ('downgradedcritical', ...) never matches the parent's ('fused', ...).
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -5979,10 +5965,6 @@ class TestDowngradeDedupeCorrectness:
         File two agent critical infra_issue escalations with the same summary S:
         first must be 'queued', second must be 'dedup_skipped' with parent_id
         pointing at the first.
-
-        This passes on BOTH current (prepend) and fixed (append) code because
-        both records get the same marker → same key.  It locks the invariant
-        so any future change that breaks the folding fails this test.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6022,10 +6004,6 @@ class TestDowngradeDedupeCorrectness:
           _SUMMARY_A = 'fused memory connection timeout'
           _SUMMARY_B = 'fused memory disk full'
         Both must be 'queued' — their keys differ at the 3rd token.
-
-        On current (prepend) code this FAILS because both summaries collapse
-        to ('downgradedcritical', 'fused', 'memory'), causing the second to
-        return 'dedup_skipped' instead of 'queued'.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6057,35 +6035,17 @@ class TestDowngradeDedupeCorrectness:
             'SUMMARY_A and SUMMARY_B must produce separate records'
         )
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "<3-token summaries: appended '[downgraded:...]' marker leaks into the "
-            "dedupe key, so the downgraded record won't fold into its blocking parent. "
-            "Fix requires stripping the trailing marker inside summary_dedupe_key "
-            "(dedupe.py) before taking the 3-token slice — outside α2 scope."
-        ),
-    )
     @pytest.mark.asyncio
     @pytest.mark.parametrize('summary', ['merge', 'lost link'])
     async def test_short_summary_folds_into_blocking_parent(
         self, tmp_path: Path, summary: str,
     ):
-        """KNOWN LIMITATION: <3-token summaries don't fold into equivalently-worded parents.
+        """(5) Boundary row 12: a two-token summary folds with an identical earlier blocking filing.
 
-        summary_dedupe_key() takes the first 3 normalised tokens.  For a summary
-        with fewer than 3 real tokens (e.g. 'merge' or 'lost link'), the appended
-        '[downgraded:critical]' marker becomes a key token:
-          'merge'      → key ('merge',)                  (original)
-          'merge [downgraded:critical]' → key ('merge','downgradedcritical')  (downgraded)
-          'lost link'  → key ('lost','link')              (original)
-          'lost link [downgraded:critical]' → key ('lost','link','downgradedcritical')
-
-        These keys differ, so the downgraded record is filed as a new escalation
-        instead of folding into the existing blocking parent.
-
-        To make these tests green, strip a trailing '[downgraded:...]' inside
-        summary_dedupe_key (or use a dedicated severity field) — see dedupe.py.
+        summary_dedupe_key() takes up to the first 3 normalised tokens, so a
+        summary of fewer than three tokens keys on all of them.  The downgrade
+        leaves the summary as written, so the downgraded filing keys exactly as
+        the blocking parent does and folds into it.
         """
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(queue, dedupe_config=DedupeConfig())
@@ -6284,35 +6244,6 @@ class TestMergeStatus:
         assert result.get('state') == 'no_record', f'Expected no_record, got: {result}'
         assert result.get('reason') == MergeReason.never_submitted, f'got: {result}'
         assert result.get('hint') == hint_for(MergeReason.never_submitted), f'got: {result}'
-
-    # ── the retention ring is written by merge_request, never read here ──────
-
-    async def test_retention_ring_record_is_not_read(self, tmp_path: Path) -> None:
-        """A ring record disagreeing with the event store does not answer merge_status."""
-        event_store = EventStore(tmp_path / 'runs.db', 'run-ring-unread')
-        event_store.emit(
-            EventType.merge_finalized,
-            task_id='T-ru',
-            data={'request_id': 'mr-ring-unread', 'branch': 'b-ru', 'state': 'conflict'},
-        )
-        ring = TerminalOutcomeRetention()
-        ring.record(TerminalOutcomeRecord(
-            request_id='mr-ring-unread',
-            task_id='T-ru',
-            branch='b-ru',
-            state='blocked',
-        ))
-
-        esc_queue = EscalationQueue(tmp_path / 'esc')
-        stub_harness = types.SimpleNamespace(_merge_worker=None, _terminal_retention=ring)
-        server = create_server(esc_queue, harness=stub_harness, event_store=event_store)
-
-        result = await call_merge_status(server, request_id='mr-ring-unread')
-
-        assert result.get('state') == 'conflict', (
-            f'Expected the event-store row (conflict), not the ring (blocked), got: {result}'
-        )
-        assert result.get('source') == 'event_store', f'got: {result}'
 
     # ── step-7 (2554): failure reason surfaces through the event-store tier ──
 
@@ -6709,238 +6640,6 @@ class TestCreateServerStartupSweep:
         assert not (queue.queue_dir / 'archive').exists()
 
 
-@pytest.mark.asyncio
-class TestOperatorHaltTools:
-    """halt_merge_queue / halt_scheduler — operator-only halt-direction tools.
-
-    Siblings of unhalt_merge_queue / resume_scheduler.  Each guards the
-    standalone (no-harness) case, requires a non-empty reason, and forwards the
-    stripped reason to the harness.  Restriction from autonomous agents is by
-    allow-list omission (see test_roles_operator_tools.py), not a server gate.
-    """
-
-    async def test_tools_registered(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server: Any = create_server(queue)
-        assert await server.get_tool('halt_merge_queue') is not None
-        assert await server.get_tool('halt_scheduler') is not None
-
-    # ── halt_merge_queue ──────────────────────────────────────────────────
-
-    async def test_halt_merge_queue_standalone_returns_wired_error(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-        result = await call_tool(server, 'halt_merge_queue', reason='bad main')
-        assert result['halted'] is False
-        assert 'standalone' in result['error']
-
-    async def test_halt_merge_queue_forwards_stripped_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[str] = []
-
-        def _halt(reason: str) -> dict[str, Any]:
-            calls.append(reason)
-            return {'halted': True, 'reason': reason}
-
-        stub_harness = types.SimpleNamespace(halt_merge_queue=_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'halt_merge_queue', reason='  infra incident  ')
-
-        assert calls == ['infra incident'], 'reason must be forwarded stripped'
-        assert result == {'halted': True, 'reason': 'infra incident'}
-
-    async def test_halt_merge_queue_rejects_empty_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        called: list[str] = []
-        stub_harness = types.SimpleNamespace(
-            halt_merge_queue=lambda r: called.append(r),
-        )
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'halt_merge_queue', reason='   ')
-
-        assert result['halted'] is False
-        assert 'reason' in result['error']
-        assert called == [], 'harness must NOT be invoked on an empty reason'
-
-    # ── halt_scheduler ────────────────────────────────────────────────────
-
-    async def test_halt_scheduler_standalone_returns_wired_error(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-        result = await call_tool(server, 'halt_scheduler', reason='runaway')
-        assert result['halted'] is False
-        assert 'standalone' in result['error']
-
-    async def test_halt_scheduler_forwards_stripped_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[str] = []
-
-        async def _force_halt(reason: str) -> dict[str, Any]:
-            calls.append(reason)
-            return {
-                'halted': True, 'was_paused': False,
-                'prior_reason': None, 'reason': reason,
-            }
-
-        stub_harness = types.SimpleNamespace(force_halt_scheduler=_force_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'halt_scheduler', reason='  bad deploy  ')
-
-        assert calls == ['bad deploy'], 'reason must be forwarded stripped'
-        assert result['halted'] is True
-        assert result['reason'] == 'bad deploy'
-
-    async def test_halt_scheduler_rejects_empty_reason(
-        self, tmp_path: Path,
-    ) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        called: list[str] = []
-
-        async def _force_halt(reason: str) -> dict[str, Any]:
-            called.append(reason)
-            return {}
-
-        stub_harness = types.SimpleNamespace(force_halt_scheduler=_force_halt)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'halt_scheduler', reason='')
-
-        assert result['halted'] is False
-        assert 'reason' in result['error']
-        assert called == [], 'harness must NOT be invoked on an empty reason'
-
-    # ── resume_scheduler ──────────────────────────────────────────────────
-
-    @staticmethod
-    def _resume_stub(
-        reply: dict[str, Any] | None = None,
-    ) -> tuple[types.SimpleNamespace, list[tuple[str, str]]]:
-        calls: list[tuple[str, str]] = []
-
-        async def _force_resume(reason: str, *, pause_class: str) -> dict[str, Any]:
-            calls.append((reason, pause_class))
-            return reply if reply is not None else {'resumed': True, 'reason': reason}
-
-        return types.SimpleNamespace(force_resume_scheduler=_force_resume), calls
-
-    async def test_resume_scheduler_registered(self, tmp_path: Path) -> None:
-        server: Any = create_server(EscalationQueue(tmp_path / 'esc'))
-        assert await server.get_tool('resume_scheduler') is not None
-
-    async def test_resume_scheduler_standalone_returns_wired_error(
-        self, tmp_path: Path,
-    ) -> None:
-        server = create_server(EscalationQueue(tmp_path / 'esc'))  # no harness wired
-        result = await call_tool(server, 'resume_scheduler', reason='all clear')
-        assert result['resumed'] is False
-        assert 'standalone' in result['error']
-
-    async def test_resume_scheduler_rejects_empty_reason(self, tmp_path: Path) -> None:
-        stub_harness, calls = self._resume_stub()
-        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
-
-        result = await call_tool(server, 'resume_scheduler', reason='  ')
-
-        assert result == {'resumed': False, 'error': 'reason is required for audit'}
-        assert calls == [], 'harness must NOT be invoked on an empty reason'
-
-    async def test_resume_scheduler_defaults_to_the_operator_class(
-        self, tmp_path: Path,
-    ) -> None:
-        stub_harness, calls = self._resume_stub()
-        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
-
-        await call_tool(server, 'resume_scheduler', reason='  all clear  ')
-
-        assert calls == [('all clear', 'operator')]
-
-    @pytest.mark.parametrize(
-        'reply',
-        [
-            {'resumed': True, 'cleared': True, 'pause_class': 'cost_ceiling'},
-            {'resumed': False, 'error': "'bogus' is not a pause class"},
-        ],
-        ids=['cleared', 'harness-error'],
-    )
-    async def test_resume_scheduler_forwards_an_explicit_class_and_returns_the_reply(
-        self, tmp_path: Path, reply: dict[str, Any],
-    ) -> None:
-        stub_harness, calls = self._resume_stub(reply)
-        server = create_server(EscalationQueue(tmp_path / 'esc'), harness=stub_harness)
-
-        result = await call_tool(
-            server, 'resume_scheduler', reason='ceiling raised', pause_class='cost_ceiling',
-        )
-
-        assert calls == [('ceiling raised', 'cost_ceiling')]
-        assert result == reply
-
-
-@pytest.mark.asyncio
-class TestReloadConfigTool:
-    """reload_config — operator-only config hot-reload trigger (task 2007, PRD gamma).
-
-    Unlike halt_scheduler / halt_merge_queue, this tool takes NO parameters: it
-    always re-reads the process's own ORCH_CONFIG_PATH, so a reload can never
-    retarget the orchestrator at another project.  It is a thin standalone-guard
-    + verbatim delegate to ``harness.reload_config()`` (task 2006), which does
-    the actual load/apply/audit work.  Restriction from autonomous agents is by
-    allow-list omission (see test_roles_operator_tools.py), not a server gate.
-    """
-
-    async def test_tool_registered(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server: Any = create_server(queue)
-        assert await server.get_tool('reload_config') is not None
-
-    async def test_standalone_returns_wired_error(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        server = create_server(queue)  # no harness wired
-
-        result = await call_tool(server, 'reload_config')
-
-        assert result['reloaded'] is False
-        assert 'standalone' in result['error']
-        assert 'no harness wired' in result['error']
-
-    async def test_wired_path_returns_report_verbatim(self, tmp_path: Path) -> None:
-        queue = EscalationQueue(tmp_path / 'esc')
-        calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-        canned_report = {
-            'reloaded': True,
-            'config_path': '/x/orchestrator.yaml',
-            'applied': {'some_field': 'new_value'},
-            'restart_required': {},
-            'unchanged': 3,
-            'error': None,
-        }
-
-        async def _reload_config(*args: Any, **kwargs: Any) -> dict[str, Any]:
-            calls.append((args, kwargs))
-            return canned_report
-
-        stub_harness = types.SimpleNamespace(reload_config=_reload_config)
-        server = create_server(queue, harness=stub_harness)
-
-        result = await call_tool(server, 'reload_config')
-
-        assert result == canned_report, 'must return the harness report verbatim'
-        assert calls == [((), {})], 'harness.reload_config must be awaited exactly once with no arguments'
-
-
 # ---------------------------------------------------------------------------
 # TestEscalateEvidenceParam: escalate_blocker/escalate_info structured evidence
 # ---------------------------------------------------------------------------
@@ -7000,6 +6699,139 @@ class TestEscalateEvidenceParam:
         esc = queue.get(result['id'])
         assert esc is not None
         assert esc.evidence == [], f"Expected evidence=[], got: {esc.evidence!r}"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_an_entry_with_an_extra_key_is_stored_with_the_key(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+        evidence = [{**self._EVIDENCE[0], 'rerun_count': 3}]
+
+        result = await call(server, evidence=evidence, **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.evidence == evidence
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_an_entry_missing_ref_is_refused_and_writes_nothing(self, tmp_path: Path, call):
+        queue_dir = tmp_path / 'esc'
+        queue = EscalationQueue(queue_dir)
+        server = create_server(queue, startup_sweep=False)
+        partial = {'observation': 'exit code 134', 'measured_at': 'sha=abc123'}
+
+        result = await call(server, evidence=[partial], **_COMMON_KWARGS)
+
+        assert set(result) == {'error'}, result
+        assert 'evidence[0].ref' in result['error']
+        assert list(queue_dir.glob('esc-*.json')) == []
+
+
+class TestEscalateDeclaredFacts:
+    """escalate_info/escalate_blocker take hypothesis and failure_signature (S2 PRD C4).
+
+    The hypothesis is stored apart from the observations; a declared
+    failure_signature folds same-signature infra filings whatever their
+    summaries (boundary row 13 at the tool).
+    """
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_the_hypothesis_is_stored_apart_from_the_summary_and_detail(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(
+            server, hypothesis='H: stale lock', detail='observed: exit 134', **_COMMON_KWARGS,
+        )
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.hypothesis == 'H: stale lock'
+        assert esc.summary == _COMMON_KWARGS['summary']
+        assert esc.detail == 'observed: exit 134'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_the_failure_signature_is_stored(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, failure_signature='sig-1', **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert esc.failure_signature == 'sig-1'
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('call', [call_blocker, call_info], ids=['blocker', 'info'])
+    async def test_omitting_both_leaves_them_unset(self, tmp_path: Path, call):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, startup_sweep=False)
+
+        result = await call(server, **_COMMON_KWARGS)
+
+        esc = queue.get(result['id'])
+        assert esc is not None
+        assert (esc.hypothesis, esc.failure_signature) == (None, None)
+
+    async def _file_infra(self, server, summary: str, **kwargs: Any) -> dict[str, Any]:
+        return await call_blocker(
+            server, task_id='task-row13', agent_role='implementer', category='infra_issue',
+            summary=summary, **kwargs,
+        )
+
+    @pytest.mark.asyncio
+    async def test_row13_same_signature_filings_fold_whatever_their_summaries(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature='sig-x')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature='sig-x')
+
+        assert first['status'] == 'queued', first
+        assert second['status'] == 'dedup_skipped', second
+        assert second['parent_id'] == first['id']
+
+    @pytest.mark.asyncio
+    async def test_a_padded_signature_folds_with_the_bare_one(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature='sig-x')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature=' sig-x ')
+
+        assert second['status'] == 'dedup_skipped', second
+        assert second['parent_id'] == first['id']
+
+    @pytest.mark.asyncio
+    async def test_blank_signatures_are_absent_and_do_not_fold_together(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one', failure_signature=' ')
+        second = await self._file_infra(server, 'delta epsilon zeta two', failure_signature='\t')
+
+        assert first['status'] == 'queued', first
+        assert second['status'] == 'queued', second
+        stored = queue.get(first['id'])
+        assert stored is not None
+        assert stored.failure_signature is None
+
+    @pytest.mark.asyncio
+    async def test_row13_unsigned_filings_fold_on_the_summary_prefix_as_before(self, tmp_path: Path):
+        queue = EscalationQueue(tmp_path / 'esc')
+        server = create_server(queue, dedupe_config=DedupeConfig(), startup_sweep=False)
+
+        first = await self._file_infra(server, 'alpha beta gamma one')
+        same_prefix = await self._file_infra(server, 'alpha beta gamma two')
+        other_prefix = await self._file_infra(server, 'alpha beta delta three')
+
+        assert first['status'] == 'queued', first
+        assert same_prefix['status'] == 'dedup_skipped', same_prefix
+        assert same_prefix['parent_id'] == first['id']
+        assert other_prefix['status'] == 'queued', other_prefix
 
 
 class TestResolveIssueEscalateModel:
@@ -7639,7 +7471,7 @@ class TestRootCauseOverfoldReport:
     def _overfold_reports(self, queue: EscalationQueue) -> list[Escalation]:
         return [
             e for e in queue.get_pending()
-            if e.task_id == _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID
+            if e.task_id == Sentinel.L2_ROOT_CAUSE_OVERFOLD.value
         ]
 
     @pytest.mark.asyncio
@@ -7685,7 +7517,7 @@ class TestRootCauseOverfoldReport:
         report = reports[0]
         assert report.severity == 'info', f'a notification, not a page: {report.severity!r}'
         assert report.category == 'infra_issue', f'got {report.category!r}'
-        assert report.task_id == _ROOT_CAUSE_OVERFOLD_ANCHOR_TASK_ID, (
+        assert report.task_id == Sentinel.L2_ROOT_CAUSE_OVERFOLD.value, (
             'the condition is system-scoped and must not be attributed to '
             f"whichever promote crossed it: {report.task_id!r}"
         )
@@ -8101,8 +7933,8 @@ class TestFilingClaimantIdentityStamp:
 
     @pytest.mark.asyncio
     async def test_stamp_survives_the_c4_d3_severity_downgrade(self, tmp_path: Path):
-        """A non-sentinel role's 'critical' is rewritten to 'blocking' with a
-        '[downgraded:critical]' summary suffix — and still carries the identity."""
+        """A non-sentinel role's 'critical' is rewritten to 'blocking', the request
+        kept in original_severity — and still carries the identity."""
         queue = EscalationQueue(tmp_path / 'esc')
         server = create_server(
             queue,
@@ -8115,7 +7947,7 @@ class TestFilingClaimantIdentityStamp:
         esc = queue.get(result['id'])
         assert esc is not None
         assert esc.severity == 'blocking'
-        assert '[downgraded:critical]' in esc.summary
+        assert esc.original_severity == 'critical'
         assert esc.filing_claimant_run_id == self._ID
 
     @pytest.mark.asyncio

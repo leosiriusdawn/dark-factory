@@ -24,8 +24,15 @@ from _replanning_review_stub import ReplanningReviewStub
 from _shared_baseline import SharedOutcome
 from _workflow_helpers import PLAN, AgentStub, FakeBriefing
 from _workflow_run import WorkflowRun as _WorkflowRun
+from escalation.categories import EscalationCategory
+from escalation.filing import (
+    EscalationDraft,
+    EscalationFiler,
+    FilingPolicy,
+    NotedToFile,
+    TaskSubject,
+)
 from escalation.models import Escalation
-from escalation.note_to_file import file_note_to_file
 from escalation.queue import EscalationQueue
 from shared.cli_result import AgentResult
 from test_plan_revalidation_skip import (
@@ -45,6 +52,7 @@ from orchestrator.escalation_rulings import Ruling
 from orchestrator.event_store import EventType
 from orchestrator.review_lineage import RetiredReview
 from orchestrator.scheduler import TaskAssignment
+from orchestrator.superseded_plan import SupersededPlan
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -83,6 +91,7 @@ class _RulingRecordingBriefing(FakeBriefing):
         committed_work: list[dict] | None = None,
         rulings: Sequence[Ruling] = (),
         retired_reviews: Sequence[RetiredReview] = (),
+        superseded_plan: SupersededPlan | None = None,
     ) -> str:
         self._record('build_architect_prompt', rulings)
         return await super().build_architect_prompt(task, worktree, context)
@@ -157,12 +166,13 @@ class _NoteFilingImplementerStub(AgentStub):
     async def _implementer(self, cwd: Path) -> AgentResult:
         if not self.notes:
             assert self.queue is not None
-            filed = file_note_to_file(self.queue, Escalation(
-                id=self.queue.make_id(TASK_ID), task_id=TASK_ID, agent_role='implementer',
-                severity='info', category='design_concern',
+            filed = await EscalationFiler(self.queue).file(EscalationDraft(
+                subject=TaskSubject(TASK_ID), agent_role='implementer',
+                severity='info', category=EscalationCategory.DESIGN_CONCERN,
                 summary='deviated from step-1: kept the helper private', note_to_file=True,
-            ))
-            self.notes.append(filed['id'])
+            ), FilingPolicy.none(level=0))
+            assert isinstance(filed, NotedToFile)
+            self.notes.append(filed.id)
         return await super()._implementer(cwd)
 
 

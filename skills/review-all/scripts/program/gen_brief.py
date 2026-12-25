@@ -33,12 +33,9 @@ import sitting_sections
 import state
 import triage
 from brief_sections import Section
+from shared.session import records as session_records
 
 from shared import merge_carrier_hold
-
-sys.path.insert(0, str(state.CHECKOUT_ROOT / 'orchestrator' / 'src'))
-
-from orchestrator import session_records
 
 
 class Exit(enum.IntEnum):

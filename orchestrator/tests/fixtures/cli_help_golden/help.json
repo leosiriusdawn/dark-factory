@@ -489,6 +489,74 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "host-disk": {
+    "options": [
+      [
+        "--min-free-disk-bytes INTEGER RANGE",
+        "The floor the reading is reported against.  [x>=0]"
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
+  "known-red": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "known-red clear": {
+    "options": [
+      [
+        "--test-id TEXT",
+        "Clear only this module-relative test id of FILE."
+      ],
+      [
+        "--reason TEXT",
+        "Why the entries are cleared; recorded on the rows.  [required]"
+      ],
+      [
+        "--by TEXT",
+        "The operator clearing them (default: the OS user)."
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] FILE"
+  },
+  "known-red list": {
+    "options": [
+      [
+        "--json",
+        "Print the open entries as a JSON list."
+      ],
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "landing-probe": {
     "options": [
       [
@@ -596,6 +664,19 @@
       ]
     ],
     "usage": "[OPTIONS]"
+  },
+  "merge-test-schedule replay": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Its project_root may be a linked worktree; the schedule store, runs.db, observation store and replay records read and written are its main checkout's."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] [NODES]..."
   },
   "probe-models": {
     "options": [
@@ -904,6 +985,10 @@
         "Optional request ID for cancellation support (task 1732 \u03b1).  When provided: joins a new process group via setsid, writes the pgid to <worktree_base>/.merge_verify_pgids/<request-id> at startup, and removes it on exit (normal or exceptional).  A concurrent ``orchestrator cancel-verify --request-id X`` can then kill the entire descendant tree (including start_new_session build escapes).  Absent \u2192 today's exact behavior, back-compat.  RemoteRunner wiring is deferred to tasks \u03b2/\u03b3."
       ],
       [
+        "--min-free-disk-bytes INTEGER RANGE",
+        "Below this many free bytes on the worktree volume, print a host_disk_pressure refusal instead (task 7038).  0 (the default) measures nothing.  [x>=0]"
+      ],
+      [
         "--help",
         "Show this message and exit."
       ]
@@ -927,6 +1012,10 @@
       [
         "--request-id TEXT",
         "Optional cancellation key: joins a new process group and records the pgid and worktree under <worktree_base>/.merge_verify_pgids/ for ``orchestrator cancel-verify --request-id X``."
+      ],
+      [
+        "--min-free-disk-bytes INTEGER RANGE",
+        "Below this many free bytes on the worktree volume, print a host_disk_pressure refusal instead (task 7038).  0 (the default) measures nothing.  [x>=0]"
       ],
       [
         "--help",

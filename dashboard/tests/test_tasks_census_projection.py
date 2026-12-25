@@ -112,16 +112,20 @@ class TestWithholdRows:
         _assert_withheld(withhold_rows(unit), unit)
 
     async def test_a_stale_rows_half_served_from_last_good_is_withheld_too(
-        self, dashboard_config, dummy_client, monkeypatch,
+        self, dashboard_config, dummy_client, fake_clock,
     ):
-        import dashboard.data.task_snapshot as snapshot_mod
         from dashboard.data.datum import DatumState
         from dashboard.data.task_snapshot import withhold_rows
+        from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
+        ttl = 15.0
+        install_caches(CacheRegistry.build(
+            {'task_snapshot': CachePolicy(ttl_seconds=ttl, clock=fake_clock)},
+        ))
         canned = _canned()
         root = dashboard_config.project_root
         await _acquire(canned, dummy_client, dashboard_config, root, now=NOW)
-        monkeypatch.setattr(snapshot_mod, 'SNAPSHOT_TTL_SECONDS', 0.0)
+        fake_clock.advance(ttl)
         canned.fail_when = lambda call: call['tool'] == 'get_tasks'
         unit = await _acquire(
             canned, dummy_client, dashboard_config, root, now=NOW + timedelta(seconds=20),

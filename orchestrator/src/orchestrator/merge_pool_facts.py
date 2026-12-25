@@ -94,12 +94,14 @@ class PickRecords:
         self,
         *,
         lanes: tuple[str, ...],
-        is_reserved: Callable[[str], bool],
+        is_chain_reserved: Callable[[str], bool],
+        is_in_scan: Callable[[str], bool],
         is_lane_halted: Callable[[str], bool],
         task_priority: TaskPriorityLookup | None,
     ) -> None:
         self._lanes = lanes
-        self._is_reserved = is_reserved
+        self._is_chain_reserved = is_chain_reserved
+        self._is_in_scan = is_in_scan
         self._is_lane_halted = is_lane_halted
         self._task_priority = task_priority
         self._records: dict[str, dict[str, object]] = {}
@@ -174,7 +176,8 @@ class PickRecords:
             'tier': priority.tier,
             'pinned': priority.pinned,
             'first_enqueued_at': req.first_enqueued_at,
-            'reserved': self._is_reserved(req.request_id),
+            'reserved': self._is_chain_reserved(req.request_id),
+            'in_scan': self._is_in_scan(req.request_id),
             'in_graph': req.request_id in in_graph,
         }
 

@@ -329,7 +329,8 @@ async def test_the_merge_sampler_records_the_live_probe(tmp_path: Path, monkeypa
     """
     import dashboard.data.metrics as metrics_mod
     from dashboard.config import DashboardConfig
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
+    from dashboard.data.mcp_fanout import reset_failure_streaks
     from dashboard.data.metrics import collect_metrics_snapshot
 
     roots = {name: tmp_path / name for name in ('proj-a', 'proj-b', 'proj-c')}
@@ -374,6 +375,7 @@ async def test_the_merge_sampler_records_the_live_probe(tmp_path: Path, monkeypa
     await metrics_conn.executescript(METRICS_SCHEMA)
     await metrics_conn.commit()
     reset_sessions()
+    reset_failure_streaks()
     try:
         async with httpx.AsyncClient(transport=_refusing_transport()) as http_client:
             runs_conn = await aiosqlite.connect(str(runs_path))
@@ -403,6 +405,7 @@ async def test_the_merge_sampler_records_the_live_probe(tmp_path: Path, monkeypa
     finally:
         await metrics_conn.close()
         reset_sessions()
+        reset_failure_streaks()
 
     assert probed == [escalation_urls], 'one probe, over the configured URLs'
     assert rows == [(str(roots['proj-a']), 2)]

@@ -3,14 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import sys
 from pathlib import Path
 
-# Bind orchestrator to THIS checkout rather than whichever copy an editable install put on
-# sys.path (scripts/backfill_decision_queue_stamp.py::_ORCH_SRC). A bare sys.path.insert,
-# which ruff's E402 exempts, so the import below needs no noqa.
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'orchestrator' / 'src'))
-
+import _checkout as _checkout
 from orchestrator.evals.results import ResultStore
 
 

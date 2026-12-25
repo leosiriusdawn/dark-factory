@@ -1,6 +1,6 @@
 """Startup recovery of events a dead predecessor drained but never wrote a run
-row for (task 9655). Task 9757 writes the run row before the drain; once it
-lands, this pass is a safety net.
+row for (task 9655). The run row is written before the drain (task 9757), so
+this pass is a safety net for drains from before that change.
 """
 from __future__ import annotations
 

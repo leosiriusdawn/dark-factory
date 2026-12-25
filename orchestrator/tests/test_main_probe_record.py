@@ -158,6 +158,26 @@ class TestMainProbeRecordInvariants:
         assert not record.decision.inherited
 
 
+class TestFailedTwiceOnMain:
+    """What main failed twice rides only an inherited decision (tasks 15254, 15275)."""
+
+    def test_an_inherited_decision_carries_the_ids(self) -> None:
+        decision = ProbeDecision(
+            ProbePath.LEGACY_PROBE, ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH,
+            failed_twice_on_main=frozenset({'A/tests/test_a.py::test_x'}),
+        )
+
+        assert decision.failed_twice_on_main == frozenset({'A/tests/test_a.py::test_x'})
+
+    def test_the_ids_default_to_none(self) -> None:
+        assert ProbeDecision(ProbePath.PROBE_CACHE_HIT, ProbeVerdict.INHERITED).failed_twice_on_main == frozenset()
+
+    @pytest.mark.parametrize('verdict', [ProbeVerdict.TASK_OWN, ProbeVerdict.FAILSAFE])
+    def test_ids_on_a_decision_not_inherited_are_refused(self, verdict: ProbeVerdict) -> None:
+        with pytest.raises(ValueError, match=rf'{verdict.value}.*test_x'):
+            ProbeDecision(ProbePath.LEGACY_PROBE, verdict, failed_twice_on_main=frozenset({'tests/test_a.py::test_x'}))
+
+
 def _populated_event() -> MainProbeEvent:
     failure = ProbedFailure.of(
         'test_failure', 'boom',

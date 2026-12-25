@@ -116,8 +116,9 @@ async def census_consolidation_gates(client, roots) -> GateCensus:
 
     A refusal is detected STRUCTURALLY — a missing or non-list ``tasks``, or
     a missing ``project_id``/``project_root`` — because
-    ``FusedMemoryClient.call_tool`` raises only on a JSON-RPC-level error; a
-    tool-level refusal arrives as an ordinary dict.
+    ``shared.mcp_session.McpToolSession.call_tool`` raises ``McpCallError``
+    only on transport, JSON-RPC and ``isError`` failures; a tool-level
+    refusal still arrives as an ordinary dict.
 
     ``project_id`` and ``project_root`` are taken from the RESPONSE as-is.
     The server derives the id with ``resolve_project_id`` over the
@@ -130,10 +131,11 @@ async def census_consolidation_gates(client, roots) -> GateCensus:
 
     Why no paging: each page is its own snapshot, and an offset shifts when a
     task is removed between pages, so a gate could be skipped with no error.
-    One call is one SQL SELECT, an atomic snapshot.  Measured 2026-09-23 through ``FusedMemoryClient``: dark-factory
+    One call is one SQL SELECT, an atomic snapshot.  Measured 2026-09-23 through the since-deleted ``FusedMemoryClient``: dark-factory
     5,747 tasks, 32.3 MB, 11.4 s, 17 gates; reify 7,760 tasks, 33.1 MB, 5.8 s,
-    40 gates — both inside the client's 30 s timeout, and a timeout degrades
-    into a failure entry, never into a silent gap.
+    40 gates — both inside a 30 s call timeout, which is also the shared
+    session's default, and a timeout degrades into a failure entry, never into
+    a silent gap.
     """
     attempted = tuple(dict.fromkeys(roots))
     gates: list[dict] = []

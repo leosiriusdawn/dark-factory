@@ -25,15 +25,11 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from _fm_helpers import make_insufficient_quota_error, make_usage_limit_reached_error
 
+from fused_memory.memory_metadata import CHILD_KINDS, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.enums import MEM0_PRIMARY, MemoryCategory, SourceStore
 from fused_memory.models.memory import AddMemoryResponse, MemoryResult
 from fused_memory.server import write_triage
-from fused_memory.server.grouped_read import (
-    CHILD_KINDS,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.server.write_triage import (
     _DEFAULT_CANDIDATE_K,
     _DEFAULT_WRITE_TRIAGE_ENABLED,
@@ -642,6 +638,7 @@ class TestDecideBand:
             ('parent_id without kind', {PARENT_ID_KEY: 'm1'}),
             ('kind outside CHILD_KINDS', {'kind': 'note', PARENT_ID_KEY: 'm1'}),
             ('kind is None', {'kind': None, PARENT_ID_KEY: 'm1'}),
+            ('kind is unhashable', {'kind': ['sighting'], PARENT_ID_KEY: 'm1'}),
         ],
     )
     def test_a_non_child_candidate_is_never_hoisted(self, label, extra) -> None:
@@ -669,7 +666,7 @@ class TestDecideBand:
     def test_a_child_with_a_malformed_parent_id_does_not_hoist(
         self, label, extra,
     ) -> None:
-        """The rule is grouped_read's `child_parent_id`: a malformed link is no child.
+        """The rule is `memory_metadata.child_parent_id`: a malformed link is no child.
 
         A child kind whose parent link is unusable is treated as an ordinary
         candidate rather than hoisted to a nonsense target: `parent_id` must

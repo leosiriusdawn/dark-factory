@@ -1,0 +1,12 @@
+{
+  "task_id": "9167",
+  "reason": "Task 9167 moves the operator-tool tests (release_workflow, reload_config, get_task_runtime_state) verbatim from escalation/tests, which the ratchet does not measure, into orchestrator/tests/test_ops_tools.py, which it does. The 28 private reads already existed in the moved tests, so this is a perimeter move, not new coupling to Harness/Scheduler internals.",
+  "measures": [
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6110,
+      "current": 6138
+    }
+  ]
+}

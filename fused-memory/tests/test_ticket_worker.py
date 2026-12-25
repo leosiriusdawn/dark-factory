@@ -416,7 +416,7 @@ async def test_worker_processes_combine_decision(
         title='Combined Task',
         description='Merged description',
         details='Merged details',
-        files_to_modify=[],
+        files=[],
         priority='medium',
     )
     curator = curator_returning(CuratorDecision(
@@ -1560,7 +1560,7 @@ class TestDispatchTicketDecision:
         candidate = CandidateTask(title='Overlap Task')
         rewritten = RewrittenTask(
             title='Merged', description='desc', details='det',
-            files_to_modify=[], priority='medium',
+            files=[], priority='medium',
         )
         decision = CuratorDecision(
             action='combine', target_id='88', target_fingerprint='Overlap target',
@@ -1631,7 +1631,7 @@ _SIBLING_REWRITE = RewrittenTask(
     title='Task One, unified',
     description='Both candidates as one task.',
     details='Every detail of both.',
-    files_to_modify=[],
+    files=[],
     priority='medium',
 )
 

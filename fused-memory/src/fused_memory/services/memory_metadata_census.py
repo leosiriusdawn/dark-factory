@@ -9,7 +9,7 @@ still transitively imports the mem0 SDK via ``backends/mem0_client.py``, the
 D12-decided home of ``MEM0_MANAGED_METADATA_KEYS`` (see that module's
 docstring for the measured cost).  This split also puts the never-raises
 escalation code in the services layer, where the
-:mod:`fused_memory.middleware.candidate_key_escalation` precedent it is ported
+:mod:`fused_memory.escalators.candidate_key_escalation` precedent it is ported
 from already lives.
 
 Four pieces, matching PRD ``docs/prds/memory-metadata-vocabulary.md`` V1:
@@ -35,8 +35,8 @@ from collections.abc import Callable, Iterable, Sequence
 
 from shared.storm_counter import KeyedStormCounters
 
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.memory_metadata import MetadataViolation
-from fused_memory.middleware._folded_escalation import file_folded_escalation
 
 logger = logging.getLogger(__name__)
 

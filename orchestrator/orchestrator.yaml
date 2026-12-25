@@ -16,7 +16,7 @@ type_check_command: "uv run --directory orchestrator pyright src/ tests/ scripts
 # branch of tests/scripts/test_module_verify_budgets.py::
 # RULED_INTERIM_BUDGET_EXCEPTIONS asserts it is at least
 # max(census_budget_floor(ORCHESTRATOR_BUDGET_CENSUS.max_secs), fleet ceiling)
-# (see tests/scripts/module_budget_family.py::census_budget_floor). The
+# (see scripts/verify_budget_policy.py::census_budget_floor). The
 # census figures, and the command that repeats the census, live at
 # tests/scripts/test_module_verify_budgets.py::ORCHESTRATOR_BUDGET_CENSUS and
 # are not copied here: they change on every re-measure.

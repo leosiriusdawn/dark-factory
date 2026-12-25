@@ -53,11 +53,12 @@ exactly this. Generalised to "helpers are copied", it licensed the triplication
 task 4320 removed: three verbatim ``_root_config`` helpers, three verbatim
 ``_discovered`` helpers, three byte-identical ``_executed_for_touched`` bodies
 and three spellings of one budget derivation, none of which any mechanism could
-see drift between. This file now imports ``min_budget``,
-``FAMILY_PUBLISHER_PATHS``, ``FAMILY_READER_PATH`` and ``published_pairs`` from
-``module_budget_family`` — a non-test sibling, on the ``setup_host_sections`` /
-``systemd_unit_invariants`` precedent already established in this directory —
-reads ``RULED_BUDGET_CENSUS`` and ``ORCHESTRATOR_BUDGET_CENSUS`` from the non-test
+see drift between. This file now imports ``FAMILY_PUBLISHER_PATHS``,
+``FAMILY_READER_PATH`` and ``published_pairs`` from ``module_budget_family`` — a
+non-test sibling, on the ``setup_host_sections`` / ``systemd_unit_invariants``
+precedent already established in this directory — takes ``min_budget``,
+``census_budget_floor`` and ``CENSUS_FLOOR_REFUSAL_CEILING`` from the production
+policy ``scripts/verify_budget_policy.py`` (task 6765), reads ``RULED_BUDGET_CENSUS`` and ``ORCHESTRATOR_BUDGET_CENSUS`` from the non-test
 ``verify_budget_census_records`` (task 6172), and takes its setup from the
 ``root_config`` / ``discover_module_configs`` / ``executed_for_touched``
 fixtures in ``tests/scripts/conftest.py``. Every guard in the family still
@@ -114,20 +115,20 @@ from types import MappingProxyType
 
 import pytest
 import verify_budget_census_records as census_records
+import verify_budget_policy
 import yaml
 from fleet_chain_suites import fleet_pytest_suite_names
 from git_listing import listed_files
 from module_budget_family import (
     FAMILY_PUBLISHER_PATHS,
     FAMILY_READER_PATH,
-    census_budget_floor,
-    min_budget,
     published_pairs,
 )
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.verify_plan import FileKind, classify_file
 from shared.governed_exceptions import Debt, TicketRef, governed_exceptions
 from shared.testing_ceiling_anchors import longest_spelled_ceiling, min_leg_budget_for_ceiling
+from verify_budget_policy import CENSUS_FLOOR_REFUSAL_CEILING, census_budget_floor, min_budget
 
 from orchestrator import verify_budget
 
@@ -408,15 +409,6 @@ RULED_INTERIM_BUDGET_EXCEPTIONS: dict[str, str] = {
     ),
 }
 
-# D17's HARD CONSTRAINT (Leo, 2026-09-14). A census-derived floor above this
-# figure is a FINDING, never a silent raise: commit 36c4c71eb4 raised the fleet
-# ceiling 3600 -> 7200 as a STOPGAP and recorded that "the next raise should be
-# refused". So if the derivation below ever demands more than this, the answer
-# is to escalate and trim the suite (tasks 4600 / 5412 / 5280 own that half of
-# scope D), not to move the number.
-CENSUS_FLOOR_REFUSAL_CEILING = 7200
-
-
 # RULED_COLD_BUDGET_DECLARATIONS: keyed by prefix so the justification lives at
 # the definition site, exactly like RULED_INTERIM_BUDGET_EXCEPTIONS above and
 # MODULE_BUDGET_EXCLUSIONS below. A module listed here DECLARES its own
@@ -567,7 +559,7 @@ def test_module_carries_its_own_measured_verify_budget(
 
     assert prefix in discovered, (
         f'{prefix}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk (task 3473), so nothing below '
+        f'config.discover_module_configs walk (task 3473), so nothing below '
         f'can bound its verify. Discovered: {sorted(discovered)}'
     )
     mc = discovered[prefix]
@@ -896,7 +888,7 @@ MEASURED_BY_SIBLING_GUARD: dict[str, str] = {
         'owning guard is tests/scripts/test_scripts_module_config.py (task '
         '3458), which pins MEASURED_SUITE_WORST_SECS with '
         'MIN_MODULE_BUDGET_SECS DERIVED from it by '
-        'module_budget_family.min_budget, the family\'s one implementation of '
+        'verify_budget_policy.min_budget, the family\'s one implementation of '
         'that expression. NO FIGURE IS QUOTED HERE, for the reason the '
         'tests/scripts entry gives.'
     ),
@@ -905,7 +897,7 @@ MEASURED_BY_SIBLING_GUARD: dict[str, str] = {
         "whose PER-MODULE VERIFY BUDGET block carries every run behind it; the "
         'owning guard is tests/scripts/test_tests_scripts_module_config.py, '
         'which pins MEASURED_SUITE_WORST_SECS with MIN_MODULE_BUDGET_SECS '
-        'DERIVED from it by module_budget_family.min_budget, the same one '
+        'DERIVED from it by verify_budget_policy.min_budget, the same one '
         'implementation. NO FIGURE IS '
         'QUOTED HERE, corrected in place by task 4320: this entry used to read '
         '"MEASURED worst run 233.50s ... which pins MEASURED_SUITE_WORST_SECS = '
@@ -1014,7 +1006,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
     # assertion below would pass vacuously on what remained.
     missing = KNOWN_MODULE_CONFIG_PREFIXES - set(discovered)
     assert not missing, (
-        f'the production walk (config._discover_module_configs, filtered to '
+        f'the production walk (config.discover_module_configs, filtered to '
         f'configs defining a test_command) failed to resolve known module '
         f'config(s) {sorted(missing)} (task 3473) — discovery has regressed, '
         f'and the coverage loop below would pass vacuously on the shrunken '
@@ -1038,7 +1030,7 @@ def test_every_discovered_module_config_declares_its_own_verify_budget(
         f'module prefix(es) {sorted(dead)} appear in this file\'s tables '
         f'(MODULE_BUDGET_EXCLUSIONS / MEASURED_BY_SIBLING_GUARD / '
         f'MEASURED_MODULE_SUITE_WORST_SECS) but are no longer registered by '
-        f'config._discover_module_configs with a test_command (task 3473). '
+        f'config.discover_module_configs with a test_command (task 3473). '
         f'Either the module was renamed or removed — in which case delete the '
         f'entries — or discovery has regressed. Discovered: {sorted(discovered)}'
     )
@@ -1174,7 +1166,7 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
 
       (4) ONE CANONICAL DERIVATION, closed on BOTH sides. The expression is
           evaluated in a namespace whose ONLY bindings are the published worst
-          and ``module_budget_family.min_budget`` — deliberately without
+          and ``verify_budget_policy.min_budget`` — deliberately without
           ``__builtins__``. So ``min_budget(MEASURED_SUITE_WORST_SECS)``
           succeeds, while a local ``_min_budget`` copy or an inlined
           ``(int(2 * W) // 100) * 100`` raises ``NameError`` and fails here.
@@ -1185,7 +1177,7 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
           ``def`` — or re-assigning it after the import — satisfied every check
           while its own floor was whatever the shadow returned. So the reader
           also scans the publisher's MODULE-SCOPE bindings of that name and
-          requires them all to be ``from module_budget_family import
+          requires them all to be ``from verify_budget_policy import
           min_budget``, reporting a shadow through the same ``error`` this
           assertion prints. Together the two halves are what make "one
           canonical expression" a mechanism rather than a convention:
@@ -1202,7 +1194,7 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
 
       (6) RAISE-TOGETHER MADE STRUCTURAL. For each family prefix, the
           PRODUCTION-discovered ``verify_command_timeout_secs`` (via
-          ``config._discover_module_configs``, not a yaml re-read) is declared
+          ``config.discover_module_configs``, not a yaml re-read) is declared
           and is >= ``min_budget(published worst)``. Every yaml in the family
           carries a RAISE-TOGETHER rule in prose; this makes refreshing a
           measurement without raising its budget fail in ONE place for the WHOLE
@@ -1230,14 +1222,17 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
     assert not absent, (
         f'module_budget_family.FAMILY_PUBLISHER_PATHS names {absent} which do '
         f'not exist (task 4320). Either a publisher was renamed — in which case '
-        f'update FAMILY_PUBLISHER_PATHS — or it was deleted, in which case the '
+        f'update scripts/verify_budget_policy.py::SIBLING_PUBLISHERS, which '
+        f'FAMILY_PUBLISHER_PATHS is derived from — or it was deleted, in which case the '
         f'family has lost a member and every assertion below would go quiet '
         f'about it rather than failing'
     )
 
     assert FAMILY_READER_PATH.is_file(), (
         f'module_budget_family.FAMILY_READER_PATH names {FAMILY_READER_PATH}, '
-        f'which does not exist (task 4320). That constant records WHERE the '
+        f'which does not exist (task 4320); it is derived from '
+        f'scripts/verify_budget_policy.py::GATE_WORST_HOME, so update the path '
+        f'there. That constant records WHERE the '
         f'family\'s sole cross-file enforcement lives, so that a reader which '
         f'is renamed or deleted is visible from the shared module every '
         f'publisher already depends on rather than only from the file that '
@@ -1246,7 +1241,9 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
     assert FAMILY_READER_PATH.resolve() == pathlib.Path(__file__).resolve(), (
         f'module_budget_family.FAMILY_READER_PATH names {FAMILY_READER_PATH}, '
         f'but the guard that actually reads the published pairs is '
-        f'{pathlib.Path(__file__)} (task 4320). The constant exists to be true, '
+        f'{pathlib.Path(__file__)} (task 4320); repoint '
+        f'scripts/verify_budget_policy.py::GATE_WORST_HOME, which it is derived '
+        f'from. The constant exists to be true, '
         f'not to be decorative: a pointer nothing checks reads as authoritative '
         f'while naming the wrong file, which is the same stale-pointer failure '
         f'assertion (7) below closes for MEASURED_BY_SIBLING_GUARD'
@@ -1267,7 +1264,8 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
         f'exists so the per-pair assertions below cannot pass VACUOUSLY on a '
         f'shrunken set — the same hole KNOWN_MODULE_CONFIG_PREFIXES closes for '
         f'the coverage guard. If a module genuinely joined or left the family, '
-        f'update FAMILY_PUBLISHED_PREFIXES and FAMILY_PUBLISHER_PATHS together'
+        f'update FAMILY_PUBLISHED_PREFIXES and '
+        f'scripts/verify_budget_policy.py::SIBLING_PUBLISHERS together'
     )
 
     discovered = discover_module_configs()
@@ -1332,10 +1330,10 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
             f'`def _min_budget` copy, or an inlined `(int(2 * W) // 100) * 100` '
             f'— raises NameError HERE even when it computes the right number '
             f'today; and the same check reports a `min_budget` that is bound in '
-            f'the publisher by anything other than `from module_budget_family '
+            f'the publisher by anything other than `from verify_budget_policy '
             f'import min_budget`, which is how a SAME-NAME shadow is caught '
             f'despite evaluating cleanly against the canonical helper. Import '
-            f'module_budget_family.min_budget and call it: the family may hold '
+            f'verify_budget_policy.min_budget and call it: the family may hold '
             f'exactly one implementation of this expression'
         )
 
@@ -1354,7 +1352,7 @@ def test_the_budget_family_derives_every_floor_from_one_canonical_expression(
         mc = discovered.get(prefix)
         assert mc is not None, (
             f'{prefix} publishes a measurement/floor pair in {pair.path.name} '
-            f'but config._discover_module_configs no longer registers a module '
+            f'but config.discover_module_configs no longer registers a module '
             f'config at that prefix (task 4320), so the floor gates nothing in '
             f'production'
         )
@@ -1516,7 +1514,7 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
     # The shape a compliant publisher has. Everything below is this, minus one
     # property, so a failure names the property rather than the arrangement.
     'canonical': """
-        from module_budget_family import min_budget
+        from verify_budget_policy import min_budget
 
         MODULE_PREFIX = 'synthetic'
         MEASURED_SUITE_WORST_SECS = 397.47
@@ -1550,7 +1548,7 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
     """,
     # A "measurement" that is itself computed has no observed run behind it.
     'computed_measurement': """
-        from module_budget_family import min_budget
+        from verify_budget_policy import min_budget
 
         MODULE_PREFIX = 'synthetic'
         MEASURED_SUITE_WORST_SECS = 2 * 198.735
@@ -1559,7 +1557,7 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
     # THE SAME-NAME SHADOW. Spells the canonical call exactly, and binds the
     # name to something else. Defeats the namespace check outright.
     'shadowed_helper': """
-        from module_budget_family import min_budget
+        from verify_budget_policy import min_budget
 
 
         def min_budget(worst: float) -> int:
@@ -1573,7 +1571,7 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
     # The same shadow by re-assignment rather than by `def`, and AFTER the
     # canonical import — the ordering that reads most like a harmless alias.
     'reassigned_helper': """
-        from module_budget_family import min_budget
+        from verify_budget_policy import min_budget
 
         min_budget = lambda worst: 0
 
@@ -1584,7 +1582,7 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
     # A shadow hidden in a module-level `if`, which binds in module scope just
     # as a top-level statement does.
     'conditionally_shadowed_helper': """
-        from module_budget_family import min_budget
+        from verify_budget_policy import min_budget
 
         if True:
             def min_budget(worst: float) -> int:
@@ -1600,6 +1598,17 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
         MEASURED_SUITE_WORST_SECS = 397.47
         MIN_MODULE_BUDGET_SECS = min_budget(MEASURED_SUITE_WORST_SECS)
     """,
+    # The OTHER derivation the policy module exports: ruling D17's census
+    # floor, imported from the same canonical home. Only the evaluation
+    # namespace, which holds `min_budget` alone, keeps a publisher from
+    # silently switching derivations this way.
+    'census_floor_helper': """
+        from verify_budget_policy import census_budget_floor
+
+        MODULE_PREFIX = 'synthetic'
+        MEASURED_SUITE_WORST_SECS = 397.47
+        MIN_MODULE_BUDGET_SECS = census_budget_floor(MEASURED_SUITE_WORST_SECS)
+    """,
     # A measurement that gates nothing.
     'no_floor': """
         MODULE_PREFIX = 'synthetic'
@@ -1608,7 +1617,7 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
     # No MODULE_PREFIX: yields NO entry, which is why the consuming guard pins
     # the SET of prefixes rather than iterating whatever it happens to find.
     'no_prefix': """
-        from module_budget_family import min_budget
+        from verify_budget_policy import min_budget
 
         MEASURED_SUITE_WORST_SECS = 397.47
         MIN_MODULE_BUDGET_SECS = min_budget(MEASURED_SUITE_WORST_SECS)
@@ -1616,7 +1625,7 @@ _SYNTHETIC_PUBLISHERS: dict[str, str] = {
     # The derivation reached through the CANONICAL helper, at a different
     # meaning — the case assertion (5) exists for, and which (4) cannot see.
     'different_meaning': """
-        from module_budget_family import min_budget
+        from verify_budget_policy import min_budget
 
         MODULE_PREFIX = 'synthetic'
         MEASURED_SUITE_WORST_SECS = 397.47
@@ -1821,95 +1830,51 @@ def test_the_ruled_census_table_and_the_ruled_exceptions_name_the_same_modules()
     """
     census_keys = set(census_records.RULED_BUDGET_CENSUS)
     exception_keys = set(RULED_INTERIM_BUDGET_EXCEPTIONS)
-    assert census_keys == exception_keys, (
-        'tests/scripts/verify_budget_census_records.py::RULED_BUDGET_CENSUS and '
+    policy_keys = set(verify_budget_policy.D17_CENSUS_MODULES)
+    assert census_keys == exception_keys == policy_keys, (
+        'tests/scripts/verify_budget_census_records.py::RULED_BUDGET_CENSUS '
+        f'({sorted(census_keys)}), '
         'tests/scripts/test_module_verify_budgets.py::RULED_INTERIM_BUDGET_EXCEPTIONS '
-        f'name different modules: {sorted(census_keys ^ exception_keys)} (task 7929). '
-        'scripts/verify_budget_census.py decides which modules get the D17 census '
-        'floor from RULED_BUDGET_CENSUS, while this gate branches on '
-        'RULED_INTERIM_BUDGET_EXCEPTIONS, so the census report would state one '
-        'floor while the gate enforces another'
+        f'({sorted(exception_keys)}) and '
+        f'scripts/verify_budget_policy.py::D17_CENSUS_MODULES ({sorted(policy_keys)}) '
+        'name different modules (tasks 7929, 6765). The census report takes the D17 '
+        'census floor for the policy\'s modules and cites their RULED_BUDGET_CENSUS '
+        'record, while this gate branches on RULED_INTERIM_BUDGET_EXCEPTIONS, so '
+        'the census report would state one floor while the gate enforces another'
     )
 
 
-class TestCensusBudgetFloor:
-    """`census_budget_floor` — the family's ONE spelling of D17's derivation.
+def test_census_budget_floor_is_not_in_the_canonical_expression_namespace(
+    tmp_path: pathlib.Path,
+) -> None:
+    """`census_budget_floor` is deliberately NOT wired into the family's publisher guard.
 
-    ceil-to-100(1.5 * worst). Lives beside `min_budget` in
-    `module_budget_family` so the family has one home for budget expressions,
-    and imported by name here under the same single-import discipline the
-    canonical-expression guard enforces for `min_budget`.
-
-    It is a DIFFERENT trade from `min_budget`, not a weakening of it: ruling
-    D17 rejected the 2x multiple for this module as a moving target against a
-    still-growing unsharded suite, and replaced it with a tighter multiple over
-    a SHORTER, regime-scoped window.
+    That guard evaluates each publisher's floor expression in a namespace
+    holding only `min_budget` and the published worst, without
+    `__builtins__`, so a re-spelled derivation raises NameError. Adding a
+    second callable to it would let a publisher's MIN_MODULE_BUDGET_SECS
+    silently switch derivations and still evaluate green — which is the
+    exact drift that namespace exists to catch. Observed through the reader
+    itself on a synthetic publisher that makes that switch.
     """
-
-    @pytest.mark.parametrize(
-        ('worst', 'expected'),
-        [
-            # An already-round product must not round up a further 100.
-            (4800.0, 7200),
-            # The plan's worked example: 1.5 * 3753 = 5629.5 -> 5700.
-            (3753.0, 5700),
-            # The measured prevailing-regime max: 1.5 * 4626.17 = 6939.25 -> 7000.
-            (4626.166946739017, 7000),
-            # The retired-regime max, which is why the window is regime-scoped.
-            (4991.13326132996, 7500),
-            (0.0, 0),
-            # Any positive fraction of a 100s block rounds UP to it.
-            (0.1, 100),
-            (66.66, 100),
-            (66.67, 200),
-        ],
+    path = tmp_path / 'census_floor_helper.py'
+    path.write_text(
+        textwrap.dedent(_SYNTHETIC_PUBLISHERS['census_floor_helper']).lstrip('\n'),
+        encoding='utf-8',
     )
-    def test_exact_values_across_the_rounding_boundaries(self, worst, expected):
-        assert census_budget_floor(worst) == expected
-
-    def test_the_return_type_is_int(self):
-        """It is compared against a yaml-declared budget, so it must not be a
-        float that prints as one thing and compares as another."""
-        assert isinstance(census_budget_floor(3753.0), int)
-
-    def test_it_rounds_up_where_min_budget_rounds_down(self):
-        """The direction is load-bearing and opposite.
-
-        `min_budget` truncates DOWN and degenerates to zero for cheap suites —
-        acceptable for a "at least 2x" sanity floor. A floor derived from a
-        measured TAIL must not be truncated BELOW that tail, so this one rounds
-        up. A single value where both are non-degenerate shows the split.
-        """
-        assert census_budget_floor(66.67) == 200
-        assert min_budget(66.67) == 100
-
-    def test_it_never_returns_less_than_the_worst_run_it_derives_from(self):
-        """The property that makes it a FLOOR: 1.5x, rounded up, always clears W."""
-        for worst in (0.1, 22.49, 66.67, 233.5, 3753.0, 4626.17, 4991.13, 5288.0):
-            assert census_budget_floor(worst) > worst
-
-    def test_it_is_distinct_from_min_budget_in_multiple_and_direction(self):
-        """A test asserting the two AGREE somewhere would let one silently
-        become the other. This asserts they disagree on a live figure."""
-        worst = 4626.166946739017
-
-        assert census_budget_floor(worst) == 7000
-        assert min_budget(worst) == 9200
-        assert census_budget_floor(worst) != min_budget(worst)
-
-    def test_it_is_not_in_the_canonical_expression_namespace(self):
-        """Deliberately NOT wired into the family's publisher guard.
-
-        That guard evaluates each publisher's floor expression in a namespace
-        holding only `min_budget` and the published worst, without
-        `__builtins__`, so a re-spelled derivation raises NameError. Adding a
-        second callable to it would let a publisher's MIN_MODULE_BUDGET_SECS
-        silently switch derivations and still evaluate green — which is the
-        exact drift that namespace exists to catch.
-        """
-        import module_budget_family as family
-
-        assert family.HELPER_NAME == 'min_budget'
+    switched = published_pairs(paths=(path,))['synthetic']
+    assert switched.floor is None and switched.error is not None, (
+        f'a publisher deriving MIN_MODULE_BUDGET_SECS through '
+        f'verify_budget_policy.census_budget_floor was accepted '
+        f'(floor={switched.floor}) (task 6765). census_budget_floor is now in '
+        f'the evaluation namespace, so a publisher can switch from the 2x floor '
+        f'to the D17 1.5x floor and still read green'
+    )
+    assert 'NameError' in switched.error and 'census_budget_floor' in switched.error, (
+        f'the census-floor publisher was rejected for the wrong reason: '
+        f'{switched.error!r}. It must fail as a NameError on '
+        f'`census_budget_floor`, which is what shows the namespace is doing the work'
+    )
 
 
 #: The repo-root fallback chain and the merge gate's history leg: legs that are

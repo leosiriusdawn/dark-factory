@@ -112,8 +112,8 @@ is never committed bare.
 An earlier chain for this skill is still open (§1). This run supersedes it, in this order:
 
 1. For each old chain task, `get_task`, then `update_task(id, project_root,
-   metadata={"trigger_chain": {<its trigger_chain>, "superseded_by": "<run_id>"}})`.
-   Write the whole dict: metadata merge is shallow.
+   metadata={"trigger_chain": {<its trigger_chain>, "superseded_by": "<run_id>"}}, metadata_mode="merge")`.
+   Write the whole dict: `merge` is shallow.
 2. The old **human gate**:
    - `blocked` → `get_task_escalations` → `resolve_issue(<pending esc>,
      action="resume", resolution=...)`, where the resolution is

@@ -54,14 +54,14 @@ def _candidate(
     title: str = '',
     description: str = '',
     details: str = '',
-    files_to_modify: list[str] | None = None,
+    files: list[str] | None = None,
 ) -> CandidateTask:
     """Build a real CandidateTask with only the fields the guard reads."""
     return CandidateTask(
         title=title,
         description=description,
         details=details,
-        files_to_modify=files_to_modify or [],
+        files=files or [],
         priority='medium',
     )
 
@@ -603,11 +603,11 @@ class TestCheckCandidateForScope:
         assert set(v.matched_paths) == {'fused-memory/', 'crates/'}
         assert v.suggested_project is None  # ambiguous
 
-    def test_files_to_modify_scanned(self, tmp_path):
+    def test_files_scanned(self, tmp_path):
         registry = _two_project_registry(tmp_path)
         c = _candidate(
             title='generic title',
-            files_to_modify=['fused-memory/src/x.py'],
+            files=['fused-memory/src/x.py'],
         )
         v = check_candidate_for_scope(c, 'reify', registry)
         assert v.outcome == 'rejection'
@@ -1042,15 +1042,13 @@ class TestLocalDeliverableAttested:
         ) is True
 
     def test_mixed_local_and_foreign_does_not_attest(self, tmp_path):
-        """A FOREIGN entry anywhere in the union vetoes attestation.
+        """A FOREIGN entry anywhere in the declared signals vetoes attestation.
 
-        The caller's upstream check_files_for_scope classifies a NARROWER
-        list — only ``files``, or (when absent) ``files_to_modify``, never a
-        ``files_to_modify`` entry shadowed by ``files`` — so a foreign entry
-        in the union's non-overlapping remainder was never seen by the hard
-        reject. Declining to attest
-        keeps such a mixed declaration on the unchanged advisory path
-        instead of letting one local entry buy silence for it.
+        The signals are the one declared_files list the caller's upstream
+        check_files_for_scope also classifies, so the veto is redundant with
+        the hard reject; it is kept because it errs in the safe direction.
+        Declining to attest keeps such a mixed declaration on the unchanged
+        advisory path instead of letting one local entry buy silence for it.
         """
         from fused_memory.middleware.path_scope_guard import local_deliverable_attested
 

@@ -4,10 +4,10 @@
 // highlighted (app.jsx's Toolbar wiring and tabs.jsx's panel headers).
 //
 // THE VOCABULARIES ARE SPELLED ONCE HERE, as literals, because the sets are
-// the decision under test: they mirror dashboard/src/dashboard/api/window.py::_WINDOW_DAYS,
+// the decision under test: they mirror dashboard/src/dashboard/api/window.py::WINDOW_DAYS,
 // dashboard/src/dashboard/api/burndown.py::_BURNDOWN_WINDOWS and
 // dashboard/src/dashboard/api/quality.py::_QUALITY_WINDOWS. The server's half
-// is pinned by tests/test_app.py's _parse_window tests.
+// is pinned by tests/test_app.py's parse_window tests.
 //
 // LOADED THROUGH A WINDOW SHIM, in index.html's order: window_chip.js
 // destructures window.DF_DATUM at module scope with no fallback, and datum.js

@@ -62,7 +62,7 @@ class TestSearchCorpus:
                     'task_id': '42',
                     'title': 'Fix the parser',
                     'description': 'Parser chokes on unicode',
-                    'files_to_modify': ['src/parse.py'],
+                    'files': ['src/parse.py'],
                     'priority': 'high',
                     'updated_at': '2026-05-26T00:00:00+00:00',
                 },
@@ -99,7 +99,9 @@ class TestSearchCorpus:
         assert [h['task_id'] for h in hits] == ['42', '7']
         assert hits[0]['score'] == 0.82
         assert hits[0]['title'] == 'Fix the parser'
-        assert hits[0]['files_to_modify'] == ['src/parse.py']
+        assert hits[0]['files'] == ['src/parse.py']
+        assert 'files_to_modify' not in hits[0]
+        assert hits[1]['files'] == []
 
     @pytest.mark.asyncio
     async def test_search_corpus_missing_collection_returns_empty(self):

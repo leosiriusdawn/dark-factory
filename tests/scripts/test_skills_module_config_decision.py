@@ -150,7 +150,7 @@ import test_root_lint_covers_nonmember_py as skills_ruff_probe
 # resolving by the same conftest sys.path mechanism as the probe above.
 import verify_command_invariants as vci
 from git_listing import git
-from orchestrator.config import _discover_module_configs
+from orchestrator.config import discover_module_configs
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
@@ -284,7 +284,7 @@ def test_no_skills_prefixed_module_config_is_registered() -> None:
     """No ``skills``-prefixed module config may exist. This is THE decision.
 
     Two independent observations, asserted together so one failure report
-    shows both: the real ``config._discover_module_configs`` walk over this
+    shows both: the real ``config.discover_module_configs`` walk over this
     worktree, and a tracked-file sweep. The discovery walk is the primary — it
     is production behaviour, and it registers a directory iff that directory
     DIRECTLY contains an ``orchestrator.yaml`` carrying at least one
@@ -295,7 +295,7 @@ def test_no_skills_prefixed_module_config_is_registered() -> None:
     ``skills`` (prefix depth 1) is inside ``lock_depth`` at every layer the
     config can resolve — the pydantic Field default, the package-bundled
     ``defaults.yaml``, and this project's override alike — and
-    ``_discover_module_configs`` only skips ``prefix == '.'``, so such a
+    ``discover_module_configs`` only skips ``prefix == '.'``, so such a
     config WOULD be discovered. Registering one is feasible; it is declined.
 
         CORRECTED IN PLACE (task 3866): this used to read "the effective
@@ -331,12 +331,12 @@ def test_no_skills_prefixed_module_config_is_registered() -> None:
 
     Both halves populated, confirming neither is decorative.
     """
-    discovered = _discover_module_configs(REPO_ROOT)
+    discovered = discover_module_configs(REPO_ROOT)
 
     # NON-VACUITY: an empty discovery result would let the prefix half of this
     # invariant pass while proving nothing — the walk itself would be broken.
     assert discovered, (
-        f"config._discover_module_configs found NO module configs at all under "
+        f"config.discover_module_configs found NO module configs at all under "
         f"{REPO_ROOT} (task 3554). This decision ratchet would pass vacuously; "
         f"the discovery walk is broken, which is a far larger problem than "
         f"anything this guard owns."
@@ -588,7 +588,7 @@ def _pytest_collected_dirs(cmd: str) -> list[str]:
 def _collected_by_prefix() -> tuple[dict[str, list[str]], list[str]]:
     """``({prefix: pytest targets}, [prefixes skipped as non-pytest])``.
 
-    Built from the real ``config._discover_module_configs`` walk, so the
+    Built from the real ``config.discover_module_configs`` walk, so the
     ratchets below track production discovery rather than a hand-mirrored copy
     of it.
 
@@ -604,7 +604,7 @@ def _collected_by_prefix() -> tuple[dict[str, list[str]], list[str]]:
     """
     collected: dict[str, list[str]] = {}
     non_pytest: list[str] = []
-    for prefix, module_config in _discover_module_configs(REPO_ROOT).items():
+    for prefix, module_config in discover_module_configs(REPO_ROOT).items():
         command = module_config.test_command
         if not command:
             non_pytest.append(prefix)

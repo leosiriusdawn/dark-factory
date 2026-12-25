@@ -50,6 +50,7 @@ _MINTED = {
     'TEXT_OUTPUT': 'text_output',
     'ERROR_NO_SESSION': 'error_no_session',
     'ERROR_NO_ROOT_SESSION': 'error_no_root_session',
+    'ERROR_CHATGPT_LOGIN_ABSENT': 'error_chatgpt_login_absent',
 }
 
 

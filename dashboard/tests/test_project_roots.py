@@ -12,13 +12,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from shared.project_layout import runs_db
 
 from dashboard.config import DashboardConfig
 from dashboard.data import escalation_corpus
 from dashboard.data.db import DbPool
 from dashboard.data.escalation_corpus import QueueKind, corpus_queues
 from dashboard.data.metrics import fan_out_list_tickets
-from dashboard.project_dbs import _project_scoped_dbs_labeled
+from dashboard.project_dbs import project_scoped_dbs_labeled
 
 _LOGGER_NAME = 'dashboard.config'
 _NO_URL_MARKER = 'No escalation URL discovered for project root'
@@ -112,13 +113,11 @@ class TestEveryConsumerWalksTheOneEnumerator:
         config = self._reversed(tmp_path)
         pool = DbPool()
         try:
-            labeled = await _project_scoped_dbs_labeled(
-                config, pool, Path('data/orchestrator/runs.db'),
-            )
+            labeled = await project_scoped_dbs_labeled(config, pool, runs_db)
         finally:
             await pool.close_all()
         assert [label for label, _ in labeled] == [str(r) for r in config.all_project_roots], (
-            'project_dbs._project_scoped_dbs_labeled walks its own roster'
+            'project_dbs.project_scoped_dbs_labeled walks its own roster'
         )
 
     def test_performance_route(self, client, tmp_path):

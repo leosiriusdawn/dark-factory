@@ -19,7 +19,8 @@ from shared.cli_invoke import (
     is_zero_output_timeout,
 )
 from shared.config_dir import CONFIG_DIR_PREFIX
-from shared.transcript_archive import archive_before_delete, resolve_archive_root
+from shared.transcript_archive import archive_before_delete
+from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
 from fused_memory.models.invocation_ledger import (
     InvocationLedger,
@@ -51,15 +52,18 @@ logger = logging.getLogger(__name__)
 
 # ── Disallowed tool lists ──────────────────────────────────────────────
 
-# Non-MCP built-in tools no stage calls. Skill and Workflow go together: with Skill denied
-# alone, Workflow's description inlines a ~17,400-char reference (task 10451).
+# The dispatched-session uncalled built-ins plus the stage-only extras. Read and Grep had 0
+# calls in 3,538 stage sessions (plans/tool-surface-slimming-prd.md §4.3).
 DISALLOW_BUILTIN = [
-    'Bash', 'Edit', 'Write', 'NotebookEdit',
-    'Agent', 'ListAgents', 'ReportFindings', 'ScheduleWakeup', 'Skill', 'Workflow',
+    *UNCALLED_BUILTIN_TOOLS,
+    'Bash', 'Edit', 'Write', 'NotebookEdit', 'Read', 'Grep',
     'CronCreate', 'CronDelete', 'CronList', 'DesignSync', 'EnterWorktree', 'ExitWorktree',
     'Monitor', 'PushNotification', 'RemoteTrigger', 'SendMessage', 'TaskStop', 'WebFetch',
     'WebSearch',
 ]
+
+# Denied in Stages 1 and 3; Stage 2 keeps it, having called it in 5 of 916 sessions (PRD §4.3).
+DISALLOW_GLOB = ['Glob']
 
 # Task write tools (disallowed in Stage 1 and Stage 3; Stage 2 files tasks).
 DISALLOW_TASK_WRITES = [
@@ -205,6 +209,8 @@ DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES = [
     'mcp__fused-memory__stamp_legacy_cancel_reason',
     # The operator and decompose re-sync seam, never a reconciliation write.
     'mcp__fused-memory__resync_capability_manifests',
+    # The operator's cross-project refile, never a reconciliation write.
+    'mcp__fused-memory__refile_task',
 ]
 
 # Consolidation PROPOSALS (disallowed in Stage 2 and Stage 3 — task 5239, PRD
@@ -239,7 +245,8 @@ DISALLOW_DEFECT_RECORD_WRITES = [
 # A stage's `escalation` MCP server is wired to the RECONCILIATION escalation
 # queue, never to a project's queue: harness.py `_start_escalation_server`
 # builds it over `config.escalation_queue_dir` and publishes the resulting URL,
-# which stages/base.py injects as the stage's `escalation` server. So a stage
+# which stages/base.py injects as the `escalation` server of Stage 2 only
+# (BaseStage.CONNECTS_ESCALATION_SERVER, task 14138). So a stage
 # asking "was an escalation ever filed for task X?" gets [] CATEGORICALLY — the
 # per-task record it is looking for lives in a different store and was never in
 # this one. That is not a race, and three incidents read the empty result as
@@ -295,24 +302,6 @@ DISALLOW_ESCALATION_READS = [
     'mcp__escalation__resolve_escalation_shas',
 ]
 
-# SILENT standalone orchestrator RUNTIME reads (disallowed in every stage —
-# task 6553, plans/escalation-store-ambiguity-prd.md §11 OQ3): with no harness
-# attached they answer an empty-but-live result instead of an error.
-#
-# The recon escalation server is built with no orchestrator harness
-# (reconciliation/harness.py::ReconciliationHarness._start_escalation_server),
-# so escalation/server.py::create_server's get_task_runtime_state answers with
-# the snapshot model's default envelope: offline=False, tasks=[]. That is the
-# categorical empty DISALLOW_ESCALATION_READS exists to stop, made worse by a
-# positive "online, nothing running" claim. It is a separate bucket because it
-# reads orchestrator runtime state, not escalation records. Reading runtime
-# state alone does not qualify a tool: the merge-queue reads stay reviewed-safe
-# because standalone they fail loudly. S3 δ moving get_task_runtime_state off
-# create_server supersedes this bucket; OQ3's resolution names what δ retires.
-DISALLOW_ESCALATION_RUNTIME_READS = [
-    'mcp__escalation__get_task_runtime_state',
-]
-
 # Escalation FILING tools (disallowed in Stage 1 and Stage 3 — task 3250).
 #
 # The write path is sanctioned in Stage 2 only: the FIX D Stale Flag Escalation
@@ -326,7 +315,8 @@ DISALLOW_ESCALATION_RUNTIME_READS = [
 # list is the mechanical half of that clause. escalate_info rides along because
 # no recon prompt or stage references it. `--disallowed-tools` omits rather than
 # rejects (see above), and _ESCALATION_BOUNDARY_NO_ACTION already explains the
-# absence to a Stage 1/3 agent.
+# absence to a Stage 1/3 agent. Stages 1 and 3 also get no escalation server
+# (stages/base.py, task 14138); this list stays as the redundant second check.
 DISALLOW_ESCALATION_WRITES = [
     'mcp__escalation__escalate_blocker',
     'mcp__escalation__escalate_info',
@@ -353,23 +343,22 @@ STAGE1_DISALLOWED = (
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
     + DISALLOW_ESCALATION_READS
-    + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
+    + DISALLOW_GLOB
 )
 # Stage 2 keeps its memory + task write access except the consolidation op and
-# the proposal tool; built-ins, the escalation reads, the orchestrator runtime
-# snapshot read, operator merge-lane control, operator workflow eviction, the fused-memory control-plane
-# mutators and the defect-record writers are blocked too.
+# the proposal tool; built-ins, the escalation reads, operator merge-lane
+# control, operator workflow eviction, the fused-memory control-plane mutators
+# and the defect-record writers are blocked too.
 STAGE2_DISALLOWED = (
     DISALLOW_CONSOLIDATION_OP
     + DISALLOW_CONSOLIDATION_PROPOSALS
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
     + DISALLOW_ESCALATION_READS
-    + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_BUILTIN
@@ -383,11 +372,11 @@ STAGE3_DISALLOWED = (
     + DISALLOW_FUSED_MEMORY_CONTROL_PLANE_WRITES
     + DISALLOW_DEFECT_RECORD_WRITES
     + DISALLOW_ESCALATION_READS
-    + DISALLOW_ESCALATION_RUNTIME_READS
     + DISALLOW_ESCALATION_MERGE_LANE_CONTROL
     + DISALLOW_ESCALATION_WORKFLOW_CONTROL
     + DISALLOW_ESCALATION_WRITES
     + DISALLOW_BUILTIN
+    + DISALLOW_GLOB
 )
 # NOTE: the IN-PROCESS-STATE `mcp__recon-report__*` tools (start_report, add_finding,
 # set_stat, cite_*, complete, …) are intentionally NOT in any disallow list: they write
@@ -791,67 +780,6 @@ def recon_transcript_archive_key(run_id: str) -> str:
     return f'recon-{run_id}'
 
 
-def recon_archive_root(config: ReconciliationConfig) -> Path | None:
-    """Archive root for recon transcripts, or ``None`` when archival is off.
-
-    The SINGLE composition home for both consumers — the ``BaseStage.run``
-    producer hook and ``gc_run_config_dir``'s teardown hook — for the reason
-    ``shared/src/shared/transcript_archive.py::resolve_archive_root`` gives
-    (INV-5): a layout with one home in read and write but several in
-    composition can still drift.
-
-    Anchored at ``explore_codebase_root``, the cwd every recon stage runs in.
-    That makes it ONE root for every project_id this server reconciles: recon
-    is dark-factory's own agent work whatever project's memory it touches, so
-    its transcripts are mined as dark-factory's. A relative anchor resolves
-    against the process cwd; ``announce_recon_archive_root`` says so at start.
-
-    ``resolve_archive_root`` is deliberately not total. A malformed config
-    (e.g. a reload that lands a non-path root) disables archival with one
-    WARNING instead of raising on the recon dispatch path — the posture the
-    orchestrator's ``Harness._archive_available`` takes for the same call.
-    """
-    if not config.transcript_archive_enabled:
-        return None
-    try:
-        return resolve_archive_root(
-            config.explore_codebase_root, config.transcript_archive_root,
-        )
-    except (TypeError, ValueError) as exc:
-        logger.warning(
-            'recon transcript archival disabled: archive root unresolvable '
-            '(explore_codebase_root=%r transcript_archive_root=%r): %s: %s',
-            config.explore_codebase_root,
-            config.transcript_archive_root,
-            type(exc).__name__,
-            exc,
-        )
-        return None
-
-
-def announce_recon_archive_root(config: ReconciliationConfig) -> None:
-    """Log, once at harness start, where recon transcripts will be archived.
-
-    A relative root WARNs with its absolute resolution: it lands under the
-    process cwd, which ``docs/legibility/legibility.yaml``'s
-    ``agent_transcript_roots`` reach only when that cwd is the repo root.
-    """
-    archive_root = recon_archive_root(config)
-    if archive_root is None:
-        logger.info('recon transcript archival: disabled')
-    elif archive_root.is_absolute():
-        logger.info('recon transcript archive root: %s', archive_root)
-    else:
-        logger.warning(
-            'recon transcript archive root %s is relative '
-            '(explore_codebase_root=%r) and resolves against the process cwd '
-            'to %s; set PROJECT_ROOT so the legibility miner finds it',
-            archive_root,
-            config.explore_codebase_root,
-            Path.cwd() / archive_root,
-        )
-
-
 def gc_run_config_dir(
     data_dir: Path, run_id: str, *, archive_root: Path | None,
 ) -> None:
@@ -1036,6 +964,7 @@ async def run_stage_via_cli(
             permission_mode='bypassPermissions',
             timeout_seconds=float(config.stage_timeout_seconds),
             startup_grace_secs=config.stage_startup_grace_secs,
+            # Non-cap reason: reconciliation/__init__.py::RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS
             cap_wait_sanity_secs=RECONCILIATION_STAGE_CAP_WAIT_SANITY_SECS,
             sandbox_wrap=sandbox_wrap,
             session_id=session_id,

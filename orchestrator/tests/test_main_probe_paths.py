@@ -27,6 +27,8 @@ from _verify_artifact_fixtures import registry_config
 
 from orchestrator import verify, verify_fallback_floor
 from orchestrator.config import ModuleConfig, OrchestratorConfig
+from orchestrator.known_red_wire import CoveredCheck, WireCover
+from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.main_probe_record import (
     BaselineShadow,
     MainProbeRecord,
@@ -39,6 +41,7 @@ from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 from orchestrator.verify_command_resources import Capture, CommandResources
 from orchestrator.verify_evidence import UnitFailure, module_leg_unit, plan_hash
+from orchestrator.verify_known_red import subtract_known_red
 
 pytestmark = pytest.mark.medium
 
@@ -104,6 +107,25 @@ def _guard(
             config.project_root, config, list(PROBE_MODULES.values()), TASK_FILES, failing,
             harness.git_ops, role=role, record_sink=sink,
         ))
+
+
+def _answered(
+    config: OrchestratorConfig,
+    harness: MainProbeHarness,
+    failing: VerifyResult,
+    *,
+    role: Literal['merge', 'task'] = 'task',
+) -> tuple[MainProbeVerdict, MainProbeRecord]:
+    """``verify.main_probe_verdict``'s answer and its one record, which agree on what main failed twice."""
+    sink = _Sink()
+    with harness.patched():
+        verdict = asyncio.run(verify.main_probe_verdict(
+            config.project_root, config, list(PROBE_MODULES.values()), TASK_FILES, failing,
+            harness.git_ops, role=role, record_sink=sink,
+        ))
+    [record] = sink.records
+    assert verdict.failed_twice_on_main == record.decision.failed_twice_on_main
+    return verdict, record
 
 
 def _one(sink: _Sink, verdict: tuple[bool, str]) -> MainProbeRecord:
@@ -715,3 +737,192 @@ class TestASkipRecordNeverRaises:
             asyncio.run(verify.record_skipped_main_probe(_raising, FAILING, ProbePath.SKIPPED_DISABLED))
 
         assert any('path=skipped_disabled' in r.getMessage() for r in caplog.records)
+
+
+# --- a red that passed over known reds (task 15225) -------------------------
+
+T_ID = 'tests/test_a.py::test_t'
+V_ID = 'tests/test_a.py::test_v'
+T_CHECK = CoveredCheck(module='A', test_id=T_ID, file='A/tests/test_a.py')
+
+
+def _main_failing(test_id: str) -> VerifyResult:
+    return VerifyResult(
+        passed=False, test_output='', lint_output='', type_output='', summary='Failures: main',
+        cause_hint=f'FAILED {test_id} - AssertionError', category='test_failure',
+    )
+
+
+def _passed_over_t() -> VerifyResult:
+    """A red failing T then V, with T passed over as a known red by the real subtraction."""
+    red = VerifyResult(
+        passed=False,
+        test_output=f'FAILED {T_ID} - AssertionError\nFAILED {V_ID} - AssertionError\n2 failed in 1.00s\n',
+        lint_output='', type_output='', summary='Failures: tests failed',
+        cause_hint=f'FAILED {T_ID} - AssertionError', category='test_failure',
+        failing_test_ids=[T_ID, V_ID], failing_test_ids_by_module={'A': [T_ID, V_ID]},
+        failing_leg_categories=['test_failure'], incomplete_causes=[],
+        units=(module_leg_unit('A', 'test', 1),),
+    )
+    subtracted = subtract_known_red(red, WireCover(root_sha='f' * 40, checks=(T_CHECK,)))
+    assert subtracted.failing_test_ids == [V_ID]
+    assert subtracted.over_known_red == (T_CHECK,)
+    return subtracted
+
+
+def _probed_on_signature(config, harness, role: Literal['merge', 'task']) -> MainProbeRecord:
+    if role == 'merge':
+        harness.main_ids = {'A': None}
+    return _probed(config, harness, _passed_over_t(), role=role)
+
+
+class TestARedThatPassedOverKnownReds:
+    @pytest.mark.parametrize('role', ['task', 'merge'])
+    def test_main_failing_only_the_passed_over_check_is_task_own(self, config, harness, role):
+        harness.scoped_result = _main_failing(T_ID)
+
+        record = _probed_on_signature(config, harness, role)
+
+        assert (record.decision.path, record.decision.verdict, record.decision.reason) == (
+            ProbePath.LEGACY_PROBE, ProbeVerdict.TASK_OWN, ProbeReason.SIGNATURE_MISMATCH,
+        )
+
+    @pytest.mark.parametrize('role', ['task', 'merge'])
+    def test_main_failing_what_remains_alike_is_still_inherited(self, config, harness, role):
+        harness.scoped_result = _main_failing(V_ID)
+
+        record = _probed_on_signature(config, harness, role)
+
+        assert (record.decision.path, record.decision.verdict, record.decision.reason) == (
+            ProbePath.LEGACY_PROBE, ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH,
+        )
+        assert record.main_sha == MAIN_SHA
+
+    def test_the_record_names_only_the_ids_not_passed_over(self, config, harness):
+        harness.scoped_result = PASSED
+
+        record = _probed(config, harness, _passed_over_t())
+
+        assert record.failure.tests.ids == (V_ID,)
+        assert record.failure.tests.count == 1
+
+    def test_the_baseline_shadow_ignores_a_passed_over_id(self, config, harness):
+        harness.scoped_result = PASSED
+        verify.seed_main_baseline(MAIN_SHA, {verify.junit_spelling(V_ID)})
+
+        record = _probed(config, harness, _passed_over_t())
+
+        assert record.ids_wholly_in_baseline == BaselineShadow(wholly=True, mapped_root_to_module=False)
+
+
+# --- what main failed twice (tasks 15254, 15275) ----------------------------
+
+OTHER_NODE = 'A/tests/test_other.py::test_z'
+Y_NODE = 'A/tests/test_a.py::test_y'
+RELATIVE_B = 'tests/test_b.py::test_q'
+
+
+def _probe_files(harness: MainProbeHarness, *files: str) -> None:
+    for file in files:
+        path = harness.config.project_root / 'probe' / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('def test_x(): pass\n')
+
+
+def _wholly_preexisting_red() -> VerifyResult:
+    verify.seed_main_baseline(MAIN_SHA, {JUNIT_X, JUNIT_Y})
+    return _merge_failing(
+        {'A': [JUNIT_X, JUNIT_Y]}, test_output=f'FAILED {NODE} - AssertionError\nFAILED {Y_NODE} - boom\n2 failed\n',
+    )
+
+
+class TestWhatMainFailedTwice:
+    def test_a_signature_match_names_what_the_confirm_rerun_failed_again(self, config, harness):
+        _probe_files(harness, 'A/tests/test_a.py', 'A/tests/test_other.py')
+        harness.scoped_result = replace(
+            MAIN_ALIKE, test_output=f'FAILED {NODE} - AssertionError\nFAILED {OTHER_NODE} - boom\n2 failed\n',
+        )
+        harness.main_ids = {'A': [JUNIT_X]}
+        harness.module_output = {'A': f'FAILED {NODE} - AssertionError\n1 failed\n'}
+
+        verdict, record = _answered(config, harness, FAILING)
+
+        assert (record.decision.path, record.decision.reason) == (ProbePath.LEGACY_PROBE, ProbeReason.SIGNATURE_MATCH)
+        assert set(harness.probed_prefixes()) == {'A'}, 'the confirm gate re-ran main\'s failures'
+        assert record.decision.flake_gate_secs is not None
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA, failed_twice_on_main=frozenset({NODE}))
+
+    def test_a_module_relative_id_is_named_as_its_modules_rerun_named_it(self, config, harness):
+        hint = f'FAILED {RELATIVE_B} - AssertionError'
+        _probe_files(harness, 'B/tests/test_b.py')
+        harness.scoped_result = replace(MAIN_ALIKE, test_output=f'{hint}\n1 failed\n', cause_hint=hint)
+        harness.main_ids = {'B': ['tests.test_b::test_q']}
+        harness.module_output = {'B': f'FAILED B/{RELATIVE_B} - AssertionError\n1 failed\n'}
+
+        verdict, _ = _answered(config, harness, replace(FAILING, cause_hint=hint))
+
+        assert verdict == MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN_SHA, failed_twice_on_main=frozenset({f'B/{RELATIVE_B}'}),
+        )
+
+    def test_a_signature_match_whose_gate_could_not_rerun_names_nothing(self, config, harness):
+        harness.scoped_result = replace(MAIN_ALIKE, test_output=f'FAILED {NODE} - AssertionError\n1 failed\n')
+
+        verdict, record = _answered(config, harness, FAILING)
+
+        assert (record.decision.verdict, record.decision.reason) == (ProbeVerdict.INHERITED, ProbeReason.SIGNATURE_MATCH)
+        assert harness.module_runs == []
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)
+
+    def test_a_wholly_preexisting_id_diff_names_what_the_mu_fork_rerun_failed_again(self, config, harness):
+        _probe_files(harness, 'A/tests/test_a.py')
+        harness.main_ids = {'A': [JUNIT_X]}
+        harness.module_output = {'A': f'FAILED {NODE} - AssertionError\n1 failed\n'}
+
+        verdict, record = _answered(config, harness, _wholly_preexisting_red(), role='merge')
+
+        assert record.decision.reason is ProbeReason.ID_DIFF_PREEXISTING
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA, failed_twice_on_main=frozenset({NODE}))
+
+    def test_a_wholly_preexisting_id_diff_whose_gate_could_not_rerun_names_nothing(self, config, harness):
+        verdict, record = _answered(config, harness, _wholly_preexisting_red(), role='merge')
+
+        assert (record.decision.verdict, record.decision.reason) == (
+            ProbeVerdict.INHERITED, ProbeReason.ID_DIFF_PREEXISTING,
+        )
+        assert harness.module_runs == []
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)
+
+    def test_a_mu_fork_cache_hit_names_the_ids_its_rerun_failed_again(self, config, harness):
+        _probe_files(harness, 'A/tests/test_a.py')
+        harness.main_ids = {'A': [JUNIT_X]}
+        harness.module_output = {'A': f'FAILED {NODE} - AssertionError\n1 failed\n'}
+        red = _wholly_preexisting_red()
+        first, _ = _answered(config, harness, red, role='merge')
+        reruns = len(harness.module_runs)
+
+        again, record = _answered(config, harness, red, role='merge')
+
+        assert record.decision.reason is ProbeReason.ID_DIFF_PREEXISTING
+        assert len(harness.module_runs) == reruns, 'a cached confirmed red is not re-run'
+        assert again == first == MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN_SHA, failed_twice_on_main=frozenset({NODE}),
+        )
+
+    def test_a_signature_cache_hit_names_nothing(self, config, harness):
+        harness.scoped_result = replace(MAIN_ALIKE, test_output=f'FAILED {NODE} - AssertionError\n1 failed\n')
+        _answered(config, harness, FAILING)
+
+        verdict, record = _answered(config, harness, FAILING)
+
+        assert (record.decision.path, record.decision.verdict) == (ProbePath.PROBE_CACHE_HIT, ProbeVerdict.INHERITED)
+        assert verdict == MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN_SHA)
+
+    @pytest.mark.parametrize('main', [PASSED, MAIN_OTHER], ids=['main-passing', 'signature-mismatch'])
+    def test_a_task_own_answer_names_nothing(self, config, harness, main):
+        harness.scoped_result = main
+
+        verdict, record = _answered(config, harness, FAILING)
+
+        assert record.decision.verdict is ProbeVerdict.TASK_OWN
+        assert verdict == MainProbeVerdict(MainProbeAnswer.NOT_MAIN)

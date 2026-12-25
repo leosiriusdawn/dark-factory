@@ -1,0 +1,36 @@
+{
+  "id": "resp_synthetic_01",
+  "object": "response",
+  "created_at": 1766000001,
+  "model": "gpt-6.3-astra-2026-11-15",
+  "status": "completed",
+  "output": [
+    {
+      "type": "message",
+      "id": "msg_out_01",
+      "status": "completed",
+      "role": "assistant",
+      "content": [
+        {
+          "type": "output_text",
+          "text": "{\"verdicts\": [{\"id\": \"{{ITEM_ID}}\", \"verdict\": \"EXTENDS\", \"reason\": \"CHILD adds a flag to the rotation procedure PARENT gives.\"}]}",
+          "annotations": []
+        }
+      ]
+    }
+  ],
+  "parallel_tool_calls": false,
+  "tool_choice": "auto",
+  "tools": [],
+  "usage": {
+    "input_tokens": 1910,
+    "output_tokens": 412,
+    "total_tokens": 2322,
+    "input_tokens_details": {
+      "cached_tokens": 0
+    },
+    "output_tokens_details": {
+      "reasoning_tokens": 300
+    }
+  }
+}

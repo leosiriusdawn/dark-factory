@@ -538,50 +538,50 @@ class TestDiscoverOrchestratorsConfigParseCache:
 
 
 class TestResolveProjectRoot:
-    """Tests for _resolve_project_root — finds project root from PRD path."""
+    """Tests for resolve_project_root — finds project root from PRD path."""
 
     def test_finds_taskmaster_dir(self, tmp_path):
-        from dashboard.data.orchestrator import _resolve_project_root
+        from dashboard.data.orchestrator import resolve_project_root
 
         (tmp_path / '.taskmaster').mkdir()
         prd = str(tmp_path / 'docs' / 'prd.md')
-        assert _resolve_project_root(prd, Path('/fallback')) == tmp_path
+        assert resolve_project_root(prd, Path('/fallback')) == tmp_path
 
     def test_relative_prd_resolved_against_default(self, tmp_path):
-        from dashboard.data.orchestrator import _resolve_project_root
+        from dashboard.data.orchestrator import resolve_project_root
 
         (tmp_path / '.taskmaster').mkdir()
-        assert _resolve_project_root('docs/prd.md', tmp_path) == tmp_path
+        assert resolve_project_root('docs/prd.md', tmp_path) == tmp_path
 
     def test_falls_back_to_default(self, tmp_path):
-        from dashboard.data.orchestrator import _resolve_project_root
+        from dashboard.data.orchestrator import resolve_project_root
 
         default = tmp_path / 'default'
         default.mkdir()
-        assert _resolve_project_root('/nowhere/prd.md', default) == default
+        assert resolve_project_root('/nowhere/prd.md', default) == default
 
     def test_dotdot_in_path(self, tmp_path):
-        from dashboard.data.orchestrator import _resolve_project_root
+        from dashboard.data.orchestrator import resolve_project_root
 
         (tmp_path / '.taskmaster').mkdir()
         prd = str(tmp_path / 'docs' / '..' / 'docs' / 'prd.md')
-        assert _resolve_project_root(prd, Path('/fallback')) == tmp_path
+        assert resolve_project_root(prd, Path('/fallback')) == tmp_path
 
     def test_fallback_returns_resolved_default_root(self, tmp_path):
-        from dashboard.data.orchestrator import _resolve_project_root
+        from dashboard.data.orchestrator import resolve_project_root
 
         real = tmp_path / 'real'
         real.mkdir()
         link = tmp_path / 'link'
         link.symlink_to(real)
 
-        result = _resolve_project_root('/nowhere/prd.md', link)
+        result = resolve_project_root('/nowhere/prd.md', link)
 
         assert result == real
         assert result != link
 
     def test_symlink_component_in_prd_path_returns_canonical_ancestor(self, tmp_path):
-        from dashboard.data.orchestrator import _resolve_project_root
+        from dashboard.data.orchestrator import resolve_project_root
 
         real_proj = tmp_path / "real_proj"
         real_proj.mkdir()
@@ -592,7 +592,7 @@ class TestResolveProjectRoot:
 
         prd = str(link / "docs" / "prd.md")
 
-        result = _resolve_project_root(prd, Path("/fallback"))
+        result = resolve_project_root(prd, Path("/fallback"))
 
         assert result == real_proj
         assert result != link
@@ -811,7 +811,7 @@ class TestRunSlotCapacityConfigRules:
     (:attr:`NO_RESERVE`), so each expected capacity is exactly the general-slot
     value under test; ``TestReadRunSlotCapacity`` pins how the reserve adds in.
 
-    The contract mirrors this module's ``_read_project_root_from_config``
+    The contract mirrors this module's ``read_project_root_from_config``
     sibling: ``yaml.safe_load``, never raise, return ``None`` for anything
     unexpected.  ``None`` means "unknown", which the read side must never
     conflate with "not breaching" — and is reserved STRICTLY for an absent,

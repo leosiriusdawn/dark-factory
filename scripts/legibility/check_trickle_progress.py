@@ -66,11 +66,12 @@ from pathlib import Path
 # The deterministic runner (`deterministic_runner._default_run_script` ->
 # `asyncio.create_subprocess_exec(script, *args)`) and check_trickle_health
 # EXEC this file directly: no `uv run` wrapper, no project venv, no package
-# context. So it binds scripts/ itself and reaches its siblings by the one
-# package spelling, `legibility.<mod>`, which a namespace package resolves
-# even under `python3 -I -S`.
+# context. So it binds scripts/ itself, then this checkout's members through
+# the stdlib-only _checkout, and reaches its siblings by the one package
+# spelling, `legibility.<mod>`, which a namespace package resolves even under
+# `python3 -I -S`.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
+import _checkout as _checkout
 from legibility import state_docs, trickle_state
 
 USAGE = (

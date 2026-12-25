@@ -52,6 +52,8 @@ from _topic_slug_migration_doubles import (
     write_boundary_service,
 )
 from df_pytest_child_env import workspace_child_env
+from shared.mcp_session import MCP_PROTOCOL_VERSION
+from shared.testing_mcp_stub import StubMcpServer
 
 from fused_memory.maintenance.topic_slug_gates import GateCensus, pair_gate_blocks
 from fused_memory.maintenance.topic_slug_plan import Rename, plan_renames
@@ -2408,3 +2410,15 @@ class TestTopicSelection:
         assert corpus.topic_of('dark_factory', 'df3') == 'legacy_c'
         assert _written_report(tmp_path)['topic_selection'] == ['legacy_a', 'legacy_b']
         assert code == 0
+
+
+@pytest.mark.asyncio
+async def test_open_mcp_client_handshakes_with_the_shared_protocol_under_its_own_name():
+    with StubMcpServer(stateful=False) as server:
+        async with _mod.open_mcp_client(server.url):
+            pass
+        initializes = [r.body for r in server.requests if isinstance(r.body, dict) and r.body.get('method') == 'initialize']
+
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == 'normalize-topic-slugs'

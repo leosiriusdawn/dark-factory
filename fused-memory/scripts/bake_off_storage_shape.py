@@ -1513,7 +1513,7 @@ CHAR_PROXY_ESTIMATOR_NAME = 'char-proxy:4-chars-per-token'
 def character_proxy_tokens(text: str) -> int:
     """Estimate tokens from character count — the no-tiktoken fallback.
 
-    Delegates to ``fused_memory.reconciliation.context_assembler.estimate_tokens``
+    Delegates to ``fused_memory.utils.token_estimate.estimate_tokens``
     (``len(text) // 4``, "~4 chars per token for mixed English/JSON") rather
     than restating the divisor.  That helper is the repo's ONE chars-per-token
     constant and it already budgets exactly this domain — memory payload text
@@ -1524,9 +1524,7 @@ def character_proxy_tokens(text: str) -> int:
     The import is function-local so importing this script costs nothing until
     a token is actually counted.
     """
-    from fused_memory.reconciliation.context_assembler import (
-        estimate_tokens,
-    )
+    from fused_memory.utils.token_estimate import estimate_tokens
 
     return estimate_tokens(text)
 

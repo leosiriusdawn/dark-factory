@@ -12,12 +12,19 @@ crashing.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _workflow_helpers import (
+    FakeMetadataBackend,
+    assert_escalated_naming_the_lost_counter,
+    wire_metadata_backend,
+)
+from _write_authority_floor import metadata_with_write_authority_records
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -27,6 +34,7 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 class _Fixture:
     wf: TaskWorkflow
     update_task: AsyncMock
+    scheduler: MagicMock
     get_main_sha: AsyncMock
     mark_blocked: AsyncMock
 
@@ -98,6 +106,7 @@ def _make(
     return _Fixture(
         wf=wf,
         update_task=update_task,
+        scheduler=scheduler,
         get_main_sha=get_main_sha,
         mark_blocked=mark_blocked,
     )
@@ -410,31 +419,21 @@ async def test_persists_memory_hints_from_fresh_backend_metadata(tmp_path: Path)
     """memory_hints added by Stage-2 reconciliation after load survive the write.
 
     The in-memory copy (self.task['metadata']) does NOT have memory_hints;
-    the backend's current metadata (scheduler.get_task) DOES.  After
-    _handle_no_plan_failure the persisted dict must contain BOTH the
-    incremented counter AND memory_hints from the fresh backend read.
+    the backend's current metadata DOES.  After _handle_no_plan_failure the
+    backend holds BOTH the incremented counter AND its memory_hints, and the
+    in-memory mirror has picked the hints up from the fresh read.
     """
-    in_memory_md: dict = {}  # no memory_hints in-memory
-    backend_md = {
-        'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-    }
-    f = _make(
-        project_root=tmp_path,
-        main_sha='SHA-A',
-        metadata=in_memory_md,
-        backend_metadata=backend_md,
-    )
+    hints = {'entities': ['E1'], 'queries': ['q1']}
+    f = _make(project_root=tmp_path, main_sha='SHA-A')
+    backend = FakeMetadataBackend({'memory_hints': hints})
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
 
     outcome = await f.wf._handle_no_plan_failure('no plan', detail='')
 
     assert outcome == WorkflowOutcome.BLOCKED
-    metadata = _persisted_metadata(f.update_task)
-    assert metadata['retry_ledger']['consecutive_no_plan_failures'] == 1, (
-        f'Counter must have incremented to 1; got {metadata}'
-    )
-    assert metadata.get('memory_hints') == {'entities': ['E1'], 'queries': ['q1']}, (
-        f'memory_hints from backend read must survive the write; got {metadata}'
-    )
+    assert backend.blob['retry_ledger']['consecutive_no_plan_failures'] == 1
+    assert backend.blob['memory_hints'] == hints
+    assert f.wf.task['metadata']['memory_hints'] == hints
 
 
 @pytest.mark.asyncio
@@ -467,13 +466,12 @@ async def test_get_task_failure_falls_back_to_in_memory_metadata_and_warns(
     # update_task must still be called once — persistence happens on the fallback path.
     f.update_task.assert_awaited_once()
     metadata = _persisted_metadata(f.update_task)
+    assert list(metadata) == ['retry_ledger']
     assert metadata['retry_ledger']['consecutive_no_plan_failures'] == 1, (
         f'Counter must advance on fallback path; got {metadata}'
     )
-    # In-memory memory_hints survive because we fell back to the in-memory copy.
-    assert metadata.get('memory_hints') == {'entities': ['E1']}, (
-        f'In-memory memory_hints must survive on fallback path; got {metadata}'
-    )
+    # The mirror keeps the in-memory memory_hints: the read fell back to them.
+    assert f.wf.task['metadata']['memory_hints'] == {'entities': ['E1']}
     # A WARNING with the specific refresh-failure message must be logged.
     warning_texts = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert any(
@@ -487,7 +485,7 @@ async def test_get_task_failure_falls_back_to_in_memory_metadata_and_warns(
 @pytest.mark.asyncio
 async def test_backend_wins_on_collision(tmp_path: Path):
     """When the same key exists in both in-memory and backend metadata,
-    the backend value wins.
+    the backend value wins in the refreshed in-memory mirror.
 
     This pins the merge direction: {**in_memory, **backend}.  A one-character
     inversion to {**backend, **in_memory} would silently flip this contract.
@@ -501,7 +499,39 @@ async def test_backend_wins_on_collision(tmp_path: Path):
 
     await f.wf._handle_no_plan_failure('no plan', detail='')
 
-    persisted = _persisted_metadata(f.update_task)
-    assert persisted.get('memory_hints') == {'entities': ['NEW']}, (
-        f'Backend value must win on collision; got {persisted.get("memory_hints")!r}'
+    assert f.wf.task['metadata']['memory_hints'] == {'entities': ['NEW']}
+
+
+
+@pytest.mark.asyncio
+async def test_a_refused_counter_write_escalates_to_human(tmp_path: Path):
+    """Boundary row 7: a store that refuses the no-plan counter write is a lost increment."""
+    f = _make(project_root=tmp_path, main_sha='SHA-A')
+    backend = FakeMetadataBackend.refusing('99')
+    f.update_task.side_effect = backend.update_task
+
+    outcome = await f.wf._handle_no_plan_failure('no plan', detail='')
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'no-plan cycle counter')
+
+
+@pytest.mark.asyncio
+async def test_counter_write_on_a_task_carrying_defect_records_lands(tmp_path: Path):
+    """The counter write must not carry the write-authority records the store refuses."""
+    f = _make(
+        project_root=tmp_path, main_sha='SHA-A', metadata=metadata_with_write_authority_records(),
     )
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    before = copy.deepcopy(backend.blob)
+
+    await f.wf._handle_no_plan_failure('no plan', detail='')
+
+    f.mark_blocked.assert_awaited_once()
+    awaited = f.mark_blocked.await_args
+    assert awaited is not None
+    assert awaited.args[0] == 'no plan'
+    assert awaited.kwargs.get('escalate_to_human') is not True
+    assert backend.blob['retry_ledger']['consecutive_no_plan_failures'] == 1
+    assert {k: v for k, v in backend.blob.items() if k != 'retry_ledger'} == before

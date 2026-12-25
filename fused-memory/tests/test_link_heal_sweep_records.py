@@ -63,13 +63,9 @@ from fused_memory.maintenance.link_heal_metrics import SweepMetricsTarget
 from fused_memory.maintenance.link_heal_report import WritesWithheld
 from fused_memory.maintenance.link_heal_store import CreatedWindow
 from fused_memory.maintenance.link_heal_sweep import SweepReport, SweepSettings, run_sweep
+from fused_memory.memory_metadata import AMENDMENT_KIND, PARENT_ID_KEY, SIGHTING_KIND
 from fused_memory.models.scope import Scope
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    SIGHTING_KIND,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 LIMITS = RunLimits(
     max_actions_per_run=25, backlog_multiplier=5, write_failure_streak=3,

@@ -28,11 +28,12 @@ from shared.capability_manifest import CapabilityManifestDoc, load_capability_ma
 from dashboard.data.datum import Datum, DatumState, unknown_datum
 from dashboard.data.prd_view import PrdDocument, SidecarUnread, SignalCause
 from dashboard.data.served_read import ServedRead
+from dashboard.data.ttl_cache import PRD_DOCUMENTS_POLICY, caches
 
-PRD_DOCUMENTS_TTL_SECONDS = 30.0
-"""Age below which a root's documents are served without statting its files again."""
+# A root's documents are served without statting its files again while they
+# are younger than the TTL of ``ttl_cache.py::PRD_DOCUMENTS_POLICY``.
 
-PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS = 90
+PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS = int(3 * PRD_DOCUMENTS_POLICY.ttl_seconds)
 """The documents Datum's freshness bound, three TTLs."""
 
 PRD_DOCUMENTS_REQUEST_WAIT_SECONDS = 4.0
@@ -75,13 +76,6 @@ def _root_of(key: _DocumentsKey) -> str:
     return key[0]
 
 
-_documents: ServedRead[_DocumentsKey, Mapping[str, PrdDocument]] = ServedRead(
-    ttl_seconds=lambda: PRD_DOCUMENTS_TTL_SECONDS,
-    freshness_bound_seconds=PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS,
-    last_good_slot=_root_of,
-)
-
-
 async def read_prd_documents(
     project_root: str | os.PathLike[str],
     keys: Iterable[str],
@@ -118,12 +112,17 @@ async def read_prd_documents(
             reading.documents, now, DatumState.FRESH, None, PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS,
         )
 
-    return await _documents.serve((root, wanted), read, now=now, wait_seconds=wait_seconds)
+    served: ServedRead[_DocumentsKey, Mapping[str, PrdDocument]] = caches().prd_documents
+    return await served.serve(
+        (root, wanted), read, now=now,
+        freshness_bound_seconds=PRD_DOCUMENTS_FRESHNESS_BOUND_SECONDS,
+        wait_seconds=wait_seconds, last_good_slot=_root_of,
+    )
 
 
 def clear_prd_documents() -> None:
     """Forget every root's documents and every parsed file (test/admin hook)."""
-    _documents.clear()
+    caches().prd_documents.clear()
     _sidecars.clear()
     _titles.clear()
 

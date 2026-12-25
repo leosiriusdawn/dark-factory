@@ -1,38 +1,30 @@
-"""The orchestrator watchdog's crash-loop detector: NRestarts samples, the restart-rate / start-limit-hit alarm, and its page (task 8270).
+"""The orchestrator crash-loop rule (task 8270): NRestarts samples, the restart-rate / start-limit-hit alarm, and the page's identity.
 
-Why it exists, and why it samples before every liveness gate, is told once in
-OPERATIONS.md §8 "Fleet redeploy & watchdog", under "Crash loop".
+Pure: every function takes its inputs and returns a new frozen value. The
+caller is scripts/_supervision.py's crash-loop gate, which reads the restart
+status through its Host, persists UnitRestartHistory in the tier state file
+and files the page. Why the rule exists, and why it samples before every
+liveness gate, is told once in OPERATIONS.md §8 "Fleet redeploy & watchdog",
+under "Crash loop".
 
-Inputs are injected: *repo_dir* is the checkout under which the detector's
-state and escalation queue live, *log* is the caller's journal sink so every
-line lands on the CALLER's log, and the systemd status reader is passed in.
-Nothing here reads a module global of scripts/orchestrator-watchdog.py. It
-imports only _watchdog_state, downward, and is stdlib-only like its importer.
-
-Import-resolution contract, the same as scripts/_watched_module_removals.py's:
-this stays a flat sibling in scripts/, which a directly executed script finds
-because its own directory is sys.path[0].
+It imports only _watchdog_state and _systemd, downward, and is stdlib-only
+like its importers. Import-resolution contract, the same as
+scripts/_watched_module_removals.py's: this stays a flat sibling in scripts/,
+which a directly executed script finds because its own directory is
+sys.path[0].
 """
 
 from __future__ import annotations
 
 import dataclasses
 import enum
-import math
 import os
-import subprocess
-import time
-from collections.abc import Callable
 
-from _watchdog_state import LogSink, atomic_write_json, read_json_state, within_min_interval
+from _systemd import UnitShow
+from _watchdog_state import within_min_interval
 
 START_LIMIT_HIT_RESULT = "start-limit-hit"
-
-# The detector's own state, separate from every clock the watchdog keeps.
-# ORCH_RESTART_RATE_STATE overrides it (see restart_rate_state_path).
-RESTART_RATE_STATE_RELPATH = os.path.join(
-    "data", "orchestrator", "watchdog-restart-rate.json"
-)
+RESTART_STATUS_PROPS = ("NRestarts", "Result")
 
 # The page's identity. escalation/src/escalation/submit.py enforces the
 # severity and role boundary these must satisfy.
@@ -80,6 +72,17 @@ class UnitRestartStatus:
 UNKNOWN_RESTART_STATUS = UnitRestartStatus(n_restarts=None, result=None)
 
 
+def restart_status(show: UnitShow | None) -> UnitRestartStatus:
+    """A ``show(unit, *RESTART_STATUS_PROPS)`` answer as a status; None in a field it lacks.
+
+    NRestarts counts only Restart= restarts and is flushed by any manual start
+    (task 5739 constraint 6); restart_growth counts through the flush.
+    """
+    if show is None:
+        return UNKNOWN_RESTART_STATUS
+    return UnitRestartStatus(n_restarts=show.integer("NRestarts"), result=show.text("Result"))
+
+
 class AlarmKind(enum.StrEnum):
     RESTART_RATE = "restart-rate"
     START_LIMIT_HIT = "start-limit-hit"
@@ -93,10 +96,6 @@ class CrashLoopAlarm:
     kind: AlarmKind
     restarts: int
     window_secs: int
-
-    @property
-    def task_sentinel(self) -> str:
-        return f"{CRASH_LOOP_SENTINEL_PREFIX}{self.unit}"
 
     def summary(self) -> str:
         if self.kind is AlarmKind.START_LIMIT_HIT:
@@ -242,13 +241,6 @@ def _alarm_candidate(
     return None
 
 
-def restart_rate_state_path(repo_dir: str) -> str:
-    """Return the detector's state path: ORCH_RESTART_RATE_STATE, else under *repo_dir*."""
-    return os.environ.get(
-        "ORCH_RESTART_RATE_STATE", os.path.join(repo_dir, RESTART_RATE_STATE_RELPATH)
-    )
-
-
 def crash_loop_queue_dir(repo_dir: str) -> str:
     """Return the escalation queue pages go to: ORCH_CRASH_LOOP_QUEUE_DIR, else *repo_dir*'s."""
     return os.environ.get(
@@ -262,188 +254,3 @@ def watchdog_uv_bin() -> str:
     Mirrors scripts/dashboard-watchdog.py::UV_BIN; ORCH_WATCHDOG_UV_BIN overrides it.
     """
     return os.environ.get("ORCH_WATCHDOG_UV_BIN", "/home/leo/.local/bin/uv")
-
-
-def load_restart_histories(path: str, log: LogSink) -> dict[str, UnitRestartHistory]:
-    """Read every unit's history from *path*; {} when there is none or it is unreadable.
-
-    A hand-edited entry loses only its unusable parts. An unusable
-    last_escalation_epoch reads as None, which fails toward paging.
-    """
-    state = read_json_state(path, log) or {}
-    histories: dict[str, UnitRestartHistory] = {}
-    for unit, entry in state.items():
-        if not isinstance(entry, dict):
-            log(f"ignoring non-object restart-rate entry for {unit} at {path}")
-            continue
-        histories[unit] = _history_from_json(entry)
-    return histories
-
-
-def save_restart_histories(
-    path: str, histories: dict[str, UnitRestartHistory], log: LogSink
-) -> bool:
-    """Write every unit's history to *path*; True iff the write landed."""
-    payload = {unit: dataclasses.asdict(history) for unit, history in histories.items()}
-    return atomic_write_json(path, payload, log)
-
-
-def _history_from_json(entry: dict) -> UnitRestartHistory:
-    raw_samples = entry.get("samples")
-    samples = raw_samples if isinstance(raw_samples, list) else []
-    return UnitRestartHistory(
-        samples=tuple(s for s in map(_as_sample, samples) if s is not None),
-        sampling_since=_as_count(entry.get("sampling_since")),
-        last_escalation_epoch=_as_count(entry.get("last_escalation_epoch")),
-        start_limit_paged=entry.get("start_limit_paged") is True,
-    )
-
-
-def _as_sample(raw: object) -> tuple[int, int] | None:
-    if not isinstance(raw, list) or len(raw) != 2:
-        return None
-    epoch, n = _as_count(raw[0]), _as_count(raw[1])
-    if epoch is None or n is None:
-        return None
-    return epoch, n
-
-
-def _as_count(raw: object) -> int | None:
-    """A non-negative finite number as an int; None for anything else, bools included."""
-    if isinstance(raw, bool) or not isinstance(raw, int | float):
-        return None
-    if not math.isfinite(raw) or raw < 0:
-        return None
-    return int(raw)
-
-
-def crash_loop_submit_argv(
-    alarm: CrashLoopAlarm, *, uv_bin: str, repo_dir: str, queue_dir: str
-) -> list[str]:
-    """The ``escalation submit`` argv that files *alarm* as a born-at-L2 record."""
-    return [
-        uv_bin,
-        "run",
-        "--no-sync",
-        "--project",
-        os.path.join(repo_dir, "escalation"),
-        "escalation",
-        "submit",
-        "--queue-dir",
-        queue_dir,
-        "--task",
-        alarm.task_sentinel,
-        "--severity",
-        CRASH_LOOP_SEVERITY,
-        "--category",
-        CRASH_LOOP_CATEGORY,
-        "--summary",
-        alarm.summary(),
-        "--detail",
-        alarm.detail(),
-        "--agent-role",
-        CRASH_LOOP_AGENT_ROLE,
-    ]
-
-
-def file_crash_loop_escalation(alarm: CrashLoopAlarm, *, repo_dir: str, log: LogSink) -> bool:
-    """File *alarm* into *repo_dir*'s escalation queue; True iff submit succeeded.
-
-    Never raises: a missing uv, a timeout, undecodable output or a non-zero
-    exit is logged and reported as False. Deduplication is the caller's:
-    observe_unit stamps the page epoch on attempt and mark_page_landed sets
-    the episode flag only on a True return, so a broken submit of either kind
-    retries at window cadence.
-    """
-    argv = crash_loop_submit_argv(
-        alarm,
-        uv_bin=watchdog_uv_bin(),
-        repo_dir=repo_dir,
-        queue_dir=crash_loop_queue_dir(repo_dir),
-    )
-    try:
-        result = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=CRASH_LOOP_SUBMIT_TIMEOUT_SECS,
-        )
-    except Exception as exc:
-        log(
-            f"crash-loop page {alarm.task_sentinel} not confirmed filed: "
-            f"`escalation submit` raised {type(exc).__name__}: {exc}"
-        )
-        return False
-    if result.returncode != 0:
-        log(
-            f"crash-loop page {alarm.task_sentinel} NOT filed: `escalation submit` "
-            f"exited {result.returncode}: {result.stderr.strip()[:500]!r}"
-        )
-        return False
-    log(f"filed born-at-L2 crash-loop page {alarm.task_sentinel} ({alarm.kind})")
-    return True
-
-
-def crash_loop_pass(
-    units: list[str],
-    read_status: Callable[[str], UnitRestartStatus],
-    *,
-    repo_dir: str,
-    log: LogSink,
-    now: float | None = None,
-    alarm_count: int = RESTART_RATE_ALARM_COUNT,
-    window_secs: int = RESTART_RATE_ALARM_WINDOW_SECS,
-) -> dict[str, UnitRestartStatus]:
-    """Sample every unit's restart status once, page on a crash loop, and return the statuses read.
-
-    The watchdog runs this before every liveness gate, enabled and startup
-    grace included, because the grace window is what blinded it to the
-    2026-10-26 loop; OPERATIONS.md §8 "Crash loop" has the rationale. Each
-    unit is read inside its own guard, so one failing read cannot blind the
-    rest, and a unit whose read failed is absent from the result. A unit's
-    observed history is kept before its page is filed, so a filing that
-    raises still leaves the attempt stamped. The state is loaded and saved
-    once per pass. Never raises.
-    """
-    statuses: dict[str, UnitRestartStatus] = {}
-    try:
-        now = time.time() if now is None else now
-        path = restart_rate_state_path(repo_dir)
-        histories = load_restart_histories(path, log)
-        for unit in units:
-            try:
-                status = read_status(unit)
-                statuses[unit] = status
-                obs = observe_unit(
-                    unit,
-                    histories.get(unit, UnitRestartHistory()),
-                    status,
-                    now=now,
-                    alarm_count=alarm_count,
-                    window_secs=window_secs,
-                )
-                histories[unit] = obs.history
-                histories[unit] = _act_on(obs, now=now, repo_dir=repo_dir, log=log)
-            except Exception as exc:
-                log(f"crash-loop detector error for {unit}: {exc!r}")
-        save_restart_histories(path, histories, log)
-    except Exception as exc:
-        log(f"crash-loop detector pass error: {exc!r}")
-    return statuses
-
-
-def _act_on(
-    obs: Observation, *, now: float, repo_dir: str, log: LogSink
-) -> UnitRestartHistory:
-    """File or log *obs*'s page and return the history to persist."""
-    if obs.alarm is not None:
-        filed = file_crash_loop_escalation(obs.alarm, repo_dir=repo_dir, log=log)
-        return mark_page_landed(obs.history, obs.alarm) if filed else obs.history
-    if obs.held is not None:
-        age = now - (obs.history.last_escalation_epoch or now)
-        log(
-            f"crash loop on {obs.held.unit} ({obs.held.kind}): the last page attempt "
-            f"was {age:.0f}s ago, inside the {obs.held.window_secs}s window; not re-filing"
-        )
-    return obs.history

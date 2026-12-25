@@ -33,9 +33,10 @@ from shared.cli_invoke import (
     run_cli_subprocess,
 )
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import invoke_agent
-from orchestrator.evals.chatgpt_login import chatgpt_login_runner, init_empty_repo
 from orchestrator.evals.configs import CODEX_SOL_MODEL
+from orchestrator.evals.empty_repo import init_empty_repo
 from orchestrator.evals.landed_test_records import (
     AdapterRuling,
     AdapterVerdict,
@@ -334,7 +335,7 @@ class CodexTestAuditor:
     ) -> None:
         self._invoke = invoke
         self._usage_gate = usage_gate
-        self._runner = chatgpt_login_runner(cli_runner)
+        self._runner = cli_runner
 
     async def audit(self, request: AuditRequest) -> Scored[AuditAnswer] | Unmeasured:
         with tempfile.TemporaryDirectory(prefix='landed-audit-') as empty:
@@ -357,6 +358,7 @@ class CodexTestAuditor:
                 timeout_seconds=AUDITOR_TIMEOUT_SECS,
                 allowed_tools=list(READ_ONLY_TOOLS),
                 runner=self._runner,
+                codex_auth=CodexAuth.CHATGPT_LOGIN,
             )
 
 

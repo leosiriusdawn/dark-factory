@@ -7,9 +7,10 @@ module holds both ends of that escalation:
   :func:`storm_sentinel`, and its detail ends with :data:`STORM_LIFT_ACT`,
   the act that lifts the pause;
 - answering: :func:`is_storm_record` identifies that L1 when it closes, and
-  :func:`answer_storm_resolution` applies the resolution's policy. Only an
-  explicit action 'resume' lifts the pause, a cascade member answers with its
-  parent L2's action, and the outcome is appended to the record.
+  :func:`answer_storm_resolution` applies the resolution's policy to the
+  record's resolve-callback event. Only an explicit action 'resume' lifts the
+  pause, a cascade member answers with the action its parent L2 stated (the
+  event carries it), and the outcome is appended to the record.
 
 Imports point downward only: the coordinator, the sentinel filer and the
 escalation package. ``shadow_wiring.py`` binds :func:`storm_escalator` into
@@ -32,7 +33,7 @@ from orchestrator.sentinel_l1 import SENTINEL_L1_ROLE, SentinelL1, file_sentinel
 from orchestrator.shadow_storm_policy import StormTrip
 
 if TYPE_CHECKING:
-    from escalation.models import Escalation
+    from escalation.models import Escalation, ResolutionEvent
     from escalation.queue import EscalationQueue
 
     from orchestrator.run_store import ShadowStormRecord
@@ -122,32 +123,33 @@ _UNATTRIBUTED = 'unattributed'
 
 
 async def answer_storm_resolution(
-    record: Escalation,
-    parent: Escalation | None,
+    event: ResolutionEvent,
     *,
     coordinator: ShadowCoordinator | None,
     queue: EscalationQueue | None,
 ) -> StormAnswer:
-    """Answer a closed storm escalation: only an explicit action 'resume' lifts the pause.
+    """Answer a storm escalation's resolve-callback *event*: only an explicit action 'resume' lifts the pause.
 
-    The explicit action is the record's own, or for a cascade member its parent
-    L2's, and a lift is attributed to whoever resolved the record that carried
-    it. A close with no recorded action never lifts, so an in-process sweep
-    cannot resume shadow eval. The outcome, a failed lift included, is
-    appended to the record's resolution; a record still open is left untouched.
+    The explicit action is the one the event's ruling record stated: the
+    record's own, or for a cascade member its parent L2's. A lift is
+    attributed to the record's resolver, which a cascade member shares with
+    its parent. A close with no stated action never lifts, so an in-process
+    sweep cannot resume shadow eval. The outcome, a failed lift included, is
+    appended to the record's resolution; a parked record, still open, is
+    left untouched.
     """
-    if record.status == 'pending':
+    record = event.record
+    if event.kind == 'parked':
         answer = StormAnswer(StormAnswerOutcome.STILL_OPEN, '')
         logger.info('shadow storm: %s is still open; nothing to answer', record.id)
         return answer
-    ruling = record if record.resolution_action is not None else parent
-    action = ruling.resolution_action if ruling is not None else None
-    if ruling is None or action != STORM_RESUME_ACTION:
+    action = event.effective_action if event.action_stated else None
+    if action != STORM_RESUME_ACTION:
         answer = StormAnswer(StormAnswerOutcome.PAUSE_KEPT, _pause_kept_note(action))
     elif coordinator is None:
         answer = StormAnswer(StormAnswerOutcome.NO_COORDINATOR, _NO_COORDINATOR_NOTE)
     else:
-        lifted_by = ruling.resolved_by or record.resolved_by or _UNATTRIBUTED
+        lifted_by = record.resolved_by or _UNATTRIBUTED
         answer = await _lift(coordinator, lifted_by, record.id)
     logger.info('shadow storm: answered %s: %s', record.id, answer.outcome.value)
     await _append_note(queue, record.id, answer.note)

@@ -1,0 +1,18 @@
+{
+  "task_id": "3962",
+  "reason": "StaleCandidate refuses an empty or equal tip pair (INV-2), and the new stale_candidate.py classifier joins the cluster: net-additive verdict-side guard for a red of a candidate its branch moved past (task 3962, recurrence of 1658)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/outcome_facts.py",
+      "baseline": 1,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6736,
+      "current": 6743
+    }
+  ]
+}

@@ -258,9 +258,13 @@ what Leo asked: it sends SIGUSR1, `fused_memory/reconciliation/harness.py::Recon
 stops starting new cycles, each `_project_loop` finishes the cycle it is running and exits, and the
 script restarts on the "Harness fully drained" journal line. What is missing is the bound and its
 visibility: the script gives up after `DRAIN_TIMEOUT` (2,100 s) and restarts anyway, cutting the run
-still going, with only a WARNING. The next instance resumes or recovers the interrupted run (tasks 2717,
-2711) and files nothing (`ReconciliationHarness._recover_stale_runs` suppresses `recon_stale_run` for a
-killed owner by design), so the cut is silent. ι raises the bound to
+still going, with only a WARNING. The next instance only recovers the cut run: since task 5514 retired
+'interrupted' and recon adopt-and-resume,
+`fused-memory/src/fused_memory/reconciliation/harness.py::ReconciliationHarness._record_cancelled_run`
+marks a run cut by a restart failed and restores its drained events, and for a killed owner
+`_recover_stale_runs` does the same, so the run's progress is lost and the whole run is redone. It files
+nothing (`ReconciliationHarness._recover_stale_runs` suppresses `recon_stale_run` for a killed owner by
+design), so the cut is silent. ι raises the bound to
 7,200 s, the shared leaf's `FM_DRAIN_MAX_WAIT_SECS`, and files one escalation when a drain still times
 out. The coordinator's restart is pinned to `--drain` in ζ.
 
@@ -554,8 +558,8 @@ depends on ω, and no high leaf waits on it.
     anyway, because a hung run must not hold fused-memory drained and stale indefinitely (INV-7), and it
     files one escalation, sentinel `fused-memory-drain-timeout`, severity urgent, category `infra_issue`,
     agent role `harness-fused-memory-restart`, naming the bound and the runs `/health`'s `recon_busy`
-    listed, so the cut is not silent. The default path's `RECON_GATE_TIMEOUT` (the watchdog's 8-hour fm
-    staleness backstop uses it) and `--now` are unchanged.
+    listed, so the cut is not silent. The default path's `RECON_GATE_TIMEOUT` and `--now` are unchanged
+    and hand-run only: task 9951 moved the watchdog's 8-hour fm staleness backstop onto `--drain`.
     - The timeout path cannot lose the restart. The submit is bounded by `timeout 60` and ends `|| true`.
       The `/health` read is bounded by `CURL_MAX_TIME`. The restart follows unconditionally.
     - A drain is never abandoned. Once SIGUSR1 has been sent, any exit that has not reached the restart
@@ -1317,7 +1321,8 @@ onto it** (`task_kind=normal`, priority **high**, deletion-heavy; band exception
   - `PortAndHttp` on `/alive`; `Streak(3, 300)`; `ReviveCap(3600)`;
     `Revive(no_block=True, reset_socket=True)`;
   - staleness on `ActiveEnterTimestamp` with fm's clock, 28,800 s and the `fm-staleness-redeploy`
-    `bash -c` command, with the per-unit enabled and startup-grace gates;
+    `bash -c` command, `restart-fused-memory.sh --drain && … --stamp-fm-deploy-clock` (task 9951), so
+    δ1 (task 9805) ports the drain, with the per-unit enabled and startup-grace gates;
   - `lease_tier=FUSED_MEMORY`; `state_file=SUPERVISION_STATE['fused-memory']`.
 
   The fm tier gains the read-then-act re-check (decision 8). `_cli` runs the fm row through the passes.
@@ -1697,9 +1702,10 @@ lists them. No question remains open, and no open-question marker remains in the
   (`digests/discussion/S24.md` §S24-1). It stays a possible later change, and nothing in ε prevents it.
 - Moving the directory walk behind the long loop stalls off the event loop: task 9492, outside this
   plan.
-- `restart-fused-memory.sh`'s default path (`RECON_GATE_TIMEOUT`, 2,100 s), which the watchdog's 8-hour
-  fm staleness backstop uses, and `--now`. Leo's drain ruling concerns the on-merge coordinator's
-  restart; ι changes only `--drain`.
+- `restart-fused-memory.sh`'s default path (`RECON_GATE_TIMEOUT`, 2,100 s) and `--now`. Leo's drain
+  ruling concerns the on-merge coordinator's restart; ι changes only `--drain`. Task 9951 put the
+  watchdog's 8-hour fm staleness backstop on `--drain`, so both automated fused-memory redeploy paths
+  now drain (the liveness revive is not a redeploy and does not drain).
 - An "undrain" path for fused-memory's reconciliation harness (`ReconciliationHarness.drain` is one-way
   until restart). No S24 path leaves the harness drained without a restart, for three reasons. γ takes
   the sweep lock before any SIGUSR1. ζ runs the coordinator's restart in its own transient unit, outside

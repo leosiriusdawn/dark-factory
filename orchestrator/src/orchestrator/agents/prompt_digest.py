@@ -21,6 +21,7 @@ import logging
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from types import CodeType, FunctionType, MappingProxyType
 
+from orchestrator.agents.blocker_severity_checker import build_verifier_prompt
 from orchestrator.agents.briefing import BriefingAssembler
 from orchestrator.review_suggestions.prior_round import build_resettled_adjudicator_prompt
 
@@ -55,6 +56,7 @@ ROLE_BRIEFINGS: Mapping[str, tuple[Callable[..., object], ...]] = MappingProxyTy
     'leaf_owner': (_B.build_leaf_owner_prompt,),
     'steward': (_B.build_steward_initial_prompt, _B.build_steward_continuation_prompt),
     'resettled_adjudicator': (build_resettled_adjudicator_prompt,),
+    'blocker_severity_checker': (build_verifier_prompt,),
 })
 """Role name to the briefing builders that role is dispatched with.
 

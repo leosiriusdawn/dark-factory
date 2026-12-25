@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import functools
 import json
 import os
@@ -457,3 +458,90 @@ class TestLandlockClaudeHomeNarrowing:
 
         # Acceptance: redirected in-worktree transcript writes still work.
         assert 'transcript_ok' in result.stdout, result.stdout
+
+
+# ---------------------------------------------------------------------------
+# Test 5: the inner-command-not-found message names what execvp searched
+# ---------------------------------------------------------------------------
+
+@pytest.mark.skipif(_skip_landlock(), reason=_LANDLOCK_SKIP_REASON)
+class TestLandlockExecCommandNotFound:
+    _ABSENT = 'df-absent-cmd-15388'
+
+    def _run(self, inner: list[str], tmp_path: Path, env: dict[str, str]):
+        cmd = build_landlock_command(inner, tmp_path, [])
+        return run_on_own_time(cmd, budget=15, env=env)
+
+    def test_bare_name_absent_from_path_names_the_searched_path(self, tmp_path: Path):
+        d1 = tmp_path / 'path-one'
+        d2 = tmp_path / 'path-two'
+        d1.mkdir()
+        d2.mkdir()
+        search_path = f'{d1}{os.pathsep}{d2}'
+
+        result = self._run([self._ABSENT], tmp_path, {**os.environ, 'PATH': search_path})
+
+        assert result.returncode == 127, result.stderr
+        assert self._ABSENT in result.stderr
+        assert search_path in result.stderr
+
+    def test_unset_path_names_the_default_search_path(self, tmp_path: Path):
+        env = {k: v for k, v in os.environ.items() if k != 'PATH'}
+
+        result = self._run([self._ABSENT], tmp_path, env)
+
+        assert result.returncode == 127, result.stderr
+        stderr_lower = result.stderr.lower()
+        assert 'path' in stderr_lower
+        assert 'unset' in stderr_lower
+        assert os.defpath in result.stderr
+
+    def test_slash_path_reports_missing_file_without_path_search(self, tmp_path: Path):
+        distinctive = tmp_path / 'distinctive-path-dir-15388'
+        distinctive.mkdir()
+        missing = str(tmp_path / 'no-such-dir' / 'cmd')
+
+        result = self._run([missing], tmp_path, {**os.environ, 'PATH': str(distinctive)})
+
+        assert result.returncode == 127, result.stderr
+        assert missing in result.stderr
+        assert str(distinctive) not in result.stderr
+        assert 'no such file' in result.stderr.lower()
+
+    def test_found_on_path_but_unexecutable_names_the_resolved_file(self, tmp_path: Path):
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        broken = bin_dir / 'df-broken-shebang-15388'
+        broken.write_text('#!/nonexistent/interp\n')
+        broken.chmod(0o755)
+
+        result = self._run([broken.name], tmp_path, {**os.environ, 'PATH': str(bin_dir)})
+
+        assert result.returncode == 127, result.stderr
+        assert str(broken) in result.stderr
+        assert 'interpreter' in result.stderr.lower()
+        assert 'not found' not in result.stderr.lower()
+
+    def test_slash_path_to_unexecutable_file_names_the_interpreter(self, tmp_path: Path):
+        broken = tmp_path / 'df-broken-shebang-slash-15388'
+        broken.write_text('#!/nonexistent/interp\n')
+        broken.chmod(0o755)
+
+        result = self._run([str(broken)], tmp_path, dict(os.environ))
+
+        assert result.returncode == 127, result.stderr
+        assert str(broken) in result.stderr
+        assert 'interpreter' in result.stderr.lower()
+        assert 'not found' not in result.stderr.lower()
+
+    def test_enoent_exec_failure_names_the_errno_text(self, tmp_path: Path):
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        broken = bin_dir / 'df-broken-shebang-errno-15388'
+        broken.write_text('#!/nonexistent/interp\n')
+        broken.chmod(0o755)
+
+        result = self._run([broken.name], tmp_path, {**os.environ, 'PATH': str(bin_dir)})
+
+        assert result.returncode == 127, result.stderr
+        assert os.strerror(errno.ENOENT) in result.stderr

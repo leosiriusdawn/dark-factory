@@ -60,24 +60,22 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from shared.storm_counter import StormCounter
 
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.memory_metadata import (
+    PARENT_ID_KEY,
+    child_parent_id,
     is_orchestrator_completion_record,
     normalize_supersedes,
 )
-from fused_memory.middleware._folded_escalation import file_folded_escalation
 from fused_memory.models.enums import MEM0_PRIMARY
 from fused_memory.models.memory import AddMemoryResponse, Mem0WriteState
-from fused_memory.server.grouped_read import (
-    CONTESTED_METADATA_KEY,
-    PARENT_ID_KEY,
-    child_parent_id,
-)
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 # The per-store-cosine reader, IMPORTED rather than re-implemented (INV-5) —
-# the same treatment PARENT_ID_KEY and child_parent_id get above. This module
-# retires ``near_duplicate_guard``, so a copy here would have been the obvious
-# shortcut; it is also exactly how task 3658's field move (relevance_score →
-# metadata['store_score']) would go wrong a second time. One copy updated and
+# the same treatment PARENT_ID_KEY and memory_metadata.child_parent_id get
+# above. This module retires ``near_duplicate_guard``, so a copy here would
+# have been the obvious shortcut; it is also exactly how task 3658's field
+# move (relevance_score → metadata['store_score']) would go wrong a second time. One copy updated and
 # the other left behind does not raise — it scores every candidate as
 # uncomparable, which routes every write to ``stored`` and is indistinguishable
 # from a genuinely novel corpus. If that module is ever deleted rather than
@@ -550,7 +548,7 @@ def declares_attach_keys(metadata: Any) -> bool:
     Likewise ANY ``parent_id``, well-formed or not: a malformed link is a
     caller bug for ``memory_metadata`` validation to report, and quietly
     converting it into a triage attach would hide it. Contrast
-    ``grouped_read.child_parent_id``, which requires both keys well-formed
+    ``memory_metadata.child_parent_id``, which requires both keys well-formed
     because it answers a different question — "does this record group?" rather
     than "did the caller set something an attach would overwrite?".
     """
@@ -622,7 +620,7 @@ def canonical_id_of(result: MemoryResult) -> str:
     (deleted) parent now refuses to ``stored`` instead
     (:attr:`AttachRefusal.TARGET_COSINE_UNAVAILABLE`).
 
-    The child rule IS ``grouped_read.child_parent_id``, called rather than
+    The child rule IS ``memory_metadata.child_parent_id``, called rather than
     restated (INV-5), because a drift between the write side and the read side
     is exactly what produces an unfoldable child. A malformed parent link is
     not a child link, so it falls back to the record's own id.
@@ -1472,7 +1470,7 @@ def _record_fail_open(
 # resulting ids form one greppable ``esc-write-triage-fail-open-N`` series and
 # the dedup check has something to key on. It must be shared with nobody: a
 # filer deduping against an anchor somebody else keeps open never files again
-# — see the ``middleware/_folded_escalation`` module docstring.
+# — see the ``escalators/folded_escalation`` module docstring.
 _ANCHOR_TASK_ID: str = 'write-triage-fail-open'
 _AGENT_ROLE: str = 'fused-memory/write-triage'
 _CATEGORY: str = 'write_triage_fail_open_storm'

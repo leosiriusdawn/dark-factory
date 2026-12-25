@@ -14,10 +14,8 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-import httpx
 import offline_lane_soak_report as soak_report
 import pytest
-from migrate_metadata_modules_to_files import MCP_IS_ERROR_KEY, RAW_REPLY_KEY, FusedMemoryClient
 from offline_lane_soak_fixtures import (
     FAILURE_LINE,
     HEAD,
@@ -31,7 +29,12 @@ from offline_lane_soak_fixtures import (
     episode,
     failure,
 )
-from offline_lane_soak_inputs import FusedMemoryTaskReader, MetadataMatches
+from offline_lane_soak_inputs import (
+    FusedMemoryTaskReader,
+    MetadataMatches,
+    Unjudgeable,
+    load_inputs_from_server,
+)
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     DebtTrigger,
@@ -64,8 +67,11 @@ from orchestrator.offline_lane_escalations import (
 )
 from orchestrator.offline_lane_filing import LANE_METADATA_KEY
 from orchestrator.offline_lane_records import LanePass, Phase, ProbeKind, ProbeResult, records_root
+from shared.mcp_session import MCP_PROTOCOL_VERSION, McpCallError, McpFailureKind, McpToolSession
 from shared.project_layout import escalation_queue_dir
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_mcp_stub import StubAnswer, StubMcpServer
+from shared.testing_sockets import refused_port
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -1405,8 +1411,6 @@ def test_the_task_reader_answers_a_task_the_store_has_not_as_an_absence():
 
 @pytest.mark.parametrize('reply', [
     {'error': 'database is locked', 'error_type': 'OperationalError'},
-    {'id': '42', MCP_IS_ERROR_KEY: True},
-    {RAW_REPLY_KEY: 'Error calling tool get_task: validation failed'},
     {},
     ['not', 'a', 'task'],
 ])
@@ -1418,8 +1422,9 @@ def test_the_task_reader_answers_any_other_failed_reply_as_an_error(reply: Any):
     assert '42' in str(error)
 
 
-def test_the_task_reader_answers_a_transport_failure_with_that_exception():
-    failure = httpx.ConnectError('connection refused')
+@pytest.mark.parametrize('kind', [McpFailureKind.TRANSPORT, McpFailureKind.TOOL_ERROR], ids=str)
+def test_the_task_reader_answers_a_failed_call_with_that_exception(kind: McpFailureKind):
+    failure = McpCallError(kind, 'MCP tool get_task failed')
 
     assert _read(_ToolStub(raises=failure)) == (None, failure)
 
@@ -1464,7 +1469,6 @@ def test_the_task_reader_carries_the_tasks_whose_metadata_the_store_could_not_re
 
 @pytest.mark.parametrize('reply', [
     {'error': 'database is locked', 'error_type': 'OperationalError'},
-    {**_lookup_page(8089, has_more=False), MCP_IS_ERROR_KEY: True},
     {},
     {'tasks_with_key': 1, 'pagination': {'has_more': False}},
     {'results': [8089], 'pagination': {'has_more': False}},
@@ -1481,37 +1485,47 @@ def test_the_task_reader_answers_a_failed_lookup_as_an_error(reply: Any):
     assert NODE_A in str(error)
 
 
-def test_the_task_reader_answers_a_lookup_transport_failure_with_that_exception():
-    failure = httpx.ConnectError('connection refused')
+@pytest.mark.parametrize('kind', [McpFailureKind.TRANSPORT, McpFailureKind.TOOL_ERROR], ids=str)
+def test_the_task_reader_answers_a_failed_lookup_call_with_that_exception(kind: McpFailureKind):
+    failure = McpCallError(kind, 'MCP tool find_tasks_by_metadata failed')
 
     assert _lookup(_ToolStub(raises=failure)) == (None, failure)
 
 
-def _tools_call_answered(body: Any) -> httpx.MockTransport:
-    """A fused-memory server that completes the handshake and answers every tools/call with *body*."""
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        if json.loads(request.content).get('method') == 'tools/call':
-            return httpx.Response(200, json=body)
-        return httpx.Response(200, json={})
-
-    return httpx.MockTransport(answer)
-
-
-@pytest.mark.parametrize(('body', 'raised'), [
-    ([1, 2], AttributeError),
-    (5, TypeError),
-    ({'result': {'content': [{'type': 'text'}]}}, KeyError),
-])
-def test_the_task_reader_answers_a_reply_body_the_client_cannot_read_as_an_error(body: Any, raised: type):
-    async def read() -> tuple[dict | None, Exception | None]:
-        async with FusedMemoryClient('http://fused-memory.test', transport=_tools_call_answered(body)) as client:
+@pytest.mark.parametrize('answer', [StubAnswer.NON_JSON_TEXT, StubAnswer.NON_JSON_BODY, StubAnswer.IS_ERROR], ids=str)
+def test_the_task_reader_answers_a_reply_the_shared_client_cannot_read_as_an_error(answer: StubAnswer):
+    async def read(url: str) -> tuple[dict | None, Exception | None]:
+        async with McpToolSession(url, client_name='soak-test') as client:
             return await FusedMemoryTaskReader(client, '/srv/project').get_task('42')
 
-    task, error = asyncio.run(read())
+    with StubMcpServer(stateful=False, answer=answer) as server:
+        task, error = asyncio.run(read(server.url))
 
     assert task is None
-    assert isinstance(error, raised)
+    assert isinstance(error, McpCallError)
+
+
+def _load_from(url: str, project_root: Path) -> Any:
+    return asyncio.run(load_inputs_from_server(project_root, server_url=url, since=None, commands=(), now=NOW))
+
+
+def test_the_server_reader_opens_one_session_under_its_own_name(tmp_path: Path):
+    with StubMcpServer(stateful=False) as server:
+        _load_from(server.url, tmp_path)
+        initializes = [r.body for r in server.requests if r.body and r.body.get('method') == 'initialize']
+
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == 'offline-lane-soak-inputs'
+
+
+def test_an_unreachable_task_store_is_unjudgeable_rather_than_a_traceback(tmp_path: Path):
+    with refused_port() as port:
+        url = f'http://127.0.0.1:{port}'
+        result = _load_from(url, tmp_path)
+
+    assert isinstance(result, Unjudgeable)
+    assert result.reason.startswith(f'task store unreachable: {url}: ')
 
 
 def _closed_port_url() -> str:

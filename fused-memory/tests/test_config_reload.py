@@ -54,7 +54,7 @@ pytestmark = pytest.mark.medium
 def _edit_yaml(path: Path, dotted_leaf: str, value: Any) -> None:
     """Rewrite one dotted leaf on the YAML file at *path*, preserving the rest.
 
-    Ported from escalation/tests/test_reload_config_integration.py._edit_yaml.
+    Ported from orchestrator/tests/test_ops_tools.py::_edit_yaml.
     """
     data = yaml.safe_load(path.read_text()) or {}
     node = data
@@ -1483,7 +1483,7 @@ def test_transcript_archive_reload_reaches_the_live_resolver(leaf, new, expected
     restart-only kill switch is no kill switch (task 3972). The harness and
     every stage resolve through the live reconciliation submodel, so the
     reload must land on that same object."""
-    from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
+    from fused_memory.recon_state.run_archive import recon_archive_root
 
     live = FusedMemoryConfig()
     reconciliation = live.reconciliation

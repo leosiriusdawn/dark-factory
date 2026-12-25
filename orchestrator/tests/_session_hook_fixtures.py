@@ -10,8 +10,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-
-from orchestrator import session_records
+from shared.session import records as session_records
 
 
 def isolate_hook_env(monkeypatch: pytest.MonkeyPatch, fleet_root: Path) -> None:

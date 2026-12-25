@@ -50,6 +50,8 @@ class TestSchedulerCallbacksDataclass:
         assert callbacks.read_pending_escalations_by_task is None
         assert callbacks.allowance_reserve_refusal is None
         assert callbacks.auto_eval_pair_gate is None
+        assert callbacks.api_dispatch_throttle is None
+        assert callbacks.api_deferring_tasks is None
 
     def test_field_set_is_exact(self):
         field_names = {f.name for f in dataclasses.fields(SchedulerCallbacks)}
@@ -68,6 +70,9 @@ class TestSchedulerCallbacksDataclass:
             'read_pending_escalations_by_task',
             'allowance_reserve_refusal',
             'auto_eval_pair_gate',
+            'api_dispatch_throttle',
+            'api_deferring_tasks',
+            'halted_lane_merge_waiter',
         }
 
     def test_is_frozen(self):

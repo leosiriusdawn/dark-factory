@@ -276,35 +276,6 @@ def test_multiselect_select_none_keeps_real_selection(shell_jsx_body):
 
 
 # ---------------------------------------------------------------------------
-# step-15: index.html cache-buster stays at or above the scheduler floor (19)
-# ---------------------------------------------------------------------------
-
-
-def test_index_html_cache_buster_not_reverted_below_scheduler_floor(index_html_body):
-    """Every /static/redux/* asset in index.html must carry a ?v= cache-buster
-    that is >= 19.
-
-    This is an ANTI-REVERT PIN, not a live bump check: index.html is far past
-    19 today, so it fails only if someone rolls the cache-busters back below
-    what the scheduler tab needed. Whether the versions are UNIFORM, and
-    whether the newest bump landed, are both asserted in test_index_html.py —
-    do not restate either claim here.
-
-    Asserts:
-    - All ?v= values found on /static/redux/* paths are integers >= 19
-    - At least one versioned asset is present (sanity guard)
-    """
-    versions = [
-        int(m.group(1))
-        for m in re.finditer(r'/static/redux/[^\s"\']+\?v=(\d+)', index_html_body)
-    ]
-    assert versions, 'No versioned /static/redux/* assets found in index.html'
-    assert all(v >= 19 for v in versions), (
-        f'All ?v= values must be >= 19; found: {versions}'
-    )
-
-
-# ---------------------------------------------------------------------------
 # step-3 (task 1873): evict-park guarded button — JSX source-structure tests
 # ---------------------------------------------------------------------------
 

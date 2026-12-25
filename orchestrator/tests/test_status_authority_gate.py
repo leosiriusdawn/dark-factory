@@ -10,7 +10,7 @@ comp-2 (an unrecognised resolution_action -> ``effect_for`` returns None ->
 no ``set_task_status`` call — the SAME table the escalation server rejects
 on, proven from the other side of the seam).
 
-Every drive goes through ``harness._on_escalation_resolved(esc)`` (a SYNC
+Every drive goes through ``deliver(harness, esc)`` (a SYNC
 call that schedules background coros into ``harness._background_tasks``)
 followed by draining those coros, then asserts the scheduler's
 ``set_task_status`` target — the product's own read path on the harness
@@ -32,6 +32,7 @@ landed in the intended state".
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import os
@@ -40,6 +41,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import cascade_parent, deliver
 from _orch_helpers import (
     LIVE_CLAIMANT,
     claimant_row,
@@ -48,7 +50,8 @@ from _orch_helpers import (
 )
 from escalation.abandon_children import ABANDON_REASON_NOTE
 from escalation.action_effects import ACTION_EFFECTS, ANY, effect_for
-from escalation.models import Escalation
+from escalation.models import Escalation, ResolveAction
+from escalation.resolution_events import resolution_event
 
 from orchestrator.harness import Harness
 
@@ -149,6 +152,7 @@ def _make_esc(
     resolved_by: str = 'steward',
     level: int = 1,
     resolution_action: str | None = None,
+    cascade_parent_id: str | None = None,
 ) -> Escalation:
     """Mirrors test_harness_action_dispatch.py:58-76 — a generic resolved
     escalation for the B1/B3-harness/B4/comp-2 dispatch cells."""
@@ -163,6 +167,7 @@ def _make_esc(
         status=status,
         resolved_by=resolved_by,
         resolution_action=resolution_action,
+        cascade_parent_id=cascade_parent_id,
     )
 
 
@@ -214,8 +219,8 @@ def _make_worktree(harness: Harness, tid: str, *, with_lock: bool = False) -> Pa
 class TestB1MemberlessBornAtL2Resume:
     """B1: a blocked task with a level=2 escalation resolved with
     resolution_action='resume', whose task_id is NOT registered in
-    harness._escalation_events (no active workflow — an orphan, not an
-    l2-cascade member) — flips blocked->pending via _cascade_unblock_member
+    harness._escalation_events (no active workflow — an orphan, not a
+    cascade member) — flips blocked->pending via _cascade_unblock_member
     (harness.py:8949-8958)."""
 
     async def test_orphan_l2_resume_flips_blocked_to_pending(self, harness: Harness) -> None:
@@ -232,7 +237,7 @@ class TestB1MemberlessBornAtL2Resume:
             'Precondition: task must be an orphan (no active workflow slot)'
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -252,7 +257,7 @@ class TestB3HarnessParkSetsBlocked:
     """B3, harness-side face: resolution_action='park' ->
     scheduler.set_task_status(task_id, <Table B's park target>) via
     _action_teardown_and_set_status (harness.py:8970-8985). Asserted against
-    ``ACTION_EFFECTS[('park', ANY, ANY)].target_status`` rather than a
+    ``ACTION_EFFECTS[(ResolveAction.PARK, ANY, ANY)].target_status`` rather than a
     hardcoded 'blocked' literal, so this test and the escalation-side
     ``TestB3ServerParkKeepsL2Open``
     (escalation/tests/test_status_authority_gate.py) stay coupled to the
@@ -269,9 +274,9 @@ class TestB3HarnessParkSetsBlocked:
         )
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness.is_workflow_active = MagicMock(return_value=False)
-        park_target = ACTION_EFFECTS[('park', ANY, ANY)].target_status
+        park_target = ACTION_EFFECTS[(ResolveAction.PARK, ANY, ANY)].target_status
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -306,7 +311,7 @@ class TestB4AbandonCancelledCloseOnlyNoOp:
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
         harness.is_workflow_active = MagicMock(return_value=False)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
@@ -324,7 +329,7 @@ class TestB4AbandonCancelledCloseOnlyNoOp:
         )
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -350,14 +355,17 @@ class TestComp2HarnessFaceUnknownActionNoWrite:
         task_id = 'zeta-comp2-bogus'
         esc = _make_esc(
             task_id=task_id,
-            resolution_action='bogus',
             status='resolved',
             resolved_by='interactive',
             level=1,
         )
+        # Neither a record (task 9687) nor an event the queue builds carries an
+        # unrecognised action, but the event is a plain value: replace its
+        # action to keep the harness's defensive no-write branch covered.
+        event = dataclasses.replace(resolution_event(esc), effective_action='bogus')
         harness.scheduler.get_status = AsyncMock(return_value='blocked')
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, event)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -461,7 +469,7 @@ class TestB2StrandedInProgressRevert:
         """B2 IS also served by the escalation cascade, as of task 3540.
 
         A status='in-progress' row with NO live claimant, routed through
-        ``_on_escalation_resolved``'s l2-cascade path (->
+        ``_on_escalation_resolved``'s cascade-member path (->
         ``_cascade_unblock_member``), is re-pended immediately.
 
         This overturns the codification this cell previously carried (that
@@ -482,7 +490,8 @@ class TestB2StrandedInProgressRevert:
             task_id=task_id,
             resolution_action=None,  # legacy resolve -> maps to 'resume'
             status='resolved',
-            resolved_by='l2-cascade:esc-parent-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-parent-1',
             level=1,
         )
         harness.scheduler.get_status = AsyncMock(return_value='in-progress')
@@ -490,7 +499,7 @@ class TestB2StrandedInProgressRevert:
             return_value=_liveness_row(task_id, 'in-progress', live=False)
         )
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc, parent=cascade_parent(esc))
         await asyncio.gather(*list(harness._background_tasks))
 
         effect = effect_for('resume', esc.level, esc.category)
@@ -515,7 +524,8 @@ class TestB2StrandedInProgressRevert:
             task_id=task_id,
             resolution_action=None,  # legacy resolve -> maps to 'resume'
             status='resolved',
-            resolved_by='l2-cascade:esc-parent-1',
+            resolved_by='interactive:coordinator',
+            cascade_parent_id='esc-parent-1',
             level=1,
         )
         harness.scheduler.get_status = AsyncMock(return_value='in-progress')
@@ -524,7 +534,7 @@ class TestB2StrandedInProgressRevert:
         )
 
         with caplog.at_level(logging.DEBUG):
-            harness._on_escalation_resolved(esc)
+            deliver(harness, esc, parent=cascade_parent(esc))
             await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_not_awaited()  # type: ignore[attr-defined]
@@ -573,7 +583,7 @@ class TestB6InfraHoldFirstClass:
 
         harness._escalation_events.pop(tid, None)  # orphan path
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(tid, 'pending')  # type: ignore[attr-defined]
@@ -616,7 +626,7 @@ class TestB6InfraHoldFirstClass:
 
         harness._escalation_events.pop(tid, None)
 
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
         await asyncio.gather(*list(harness._background_tasks))
 
         harness.scheduler.set_task_status.assert_awaited_once_with(tid, 'pending')  # type: ignore[attr-defined]

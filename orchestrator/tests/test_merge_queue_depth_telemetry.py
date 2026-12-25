@@ -241,12 +241,13 @@ class TestRunPostMergeVerifyChainItemsPlumbing:
     """
 
     async def _dispatch_calls(
-        self, tmp_path: Path, results: list[VerifyResult], **kwargs,
+        self, tmp_path: Path, results: list[VerifyResult], *, local: bool = False, **kwargs,
     ) -> list[dict]:
         """Run run_post_merge_verify with a scripted dispatch and return kwargs.
 
         *results* is consumed one per ``pool.dispatch`` call (the last is
-        repeated if the code dispatches more times than scripted).
+        repeated if the code dispatches more times than scripted).  *local*
+        verifies on the local host (no runner) instead of a fake remote.
         """
         from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 
@@ -256,6 +257,7 @@ class TestRunPostMergeVerifyChainItemsPlumbing:
         # The ENOSPC arm prunes stale merge worktrees before its retry; the
         # shared mock does not stub it, and a bare MagicMock is not awaitable.
         git_ops.prune_stale_merge_worktrees = AsyncMock(return_value=[])
+        git_ops.is_persistent_merge_lane = MagicMock(return_value=False)
         captured: list[dict] = []
         seq = list(results)
 
@@ -269,7 +271,7 @@ class TestRunPostMergeVerifyChainItemsPlumbing:
             await run_post_merge_verify(
                 git_ops, req, tmp_path,
                 timeouts={}, enospc_retries={}, max_timeouts=2, max_enospc=1,
-                merge_sha='abc123', runner=_fake_pass_runner(),
+                merge_sha='abc123', runner=None if local else _fake_pass_runner(),
                 event_store=_CapturingEventStore(),
                 verifier=PRODUCTION_VERIFIER,
                 **kwargs,
@@ -287,10 +289,13 @@ class TestRunPostMergeVerifyChainItemsPlumbing:
     async def test_enospc_retry_carries_the_same_chain_items(
         self, tmp_path: Path,
     ) -> None:
-        """The ENOSPC retry dispatch (attempt=1) must not drop to the default."""
+        """The ENOSPC retry dispatch (attempt=1) must not drop to the default.
+
+        On the local host: a remote's ENOSPC benches it instead of retrying (task 7038).
+        """
         enospc = _fail_result(test_output='fatal: No space left on device')
         calls = await self._dispatch_calls(
-            tmp_path, [enospc, _pass_result()], chain_items=5,
+            tmp_path, [enospc, _pass_result()], local=True, chain_items=5,
         )
 
         assert len(calls) == 2, 'expected an ENOSPC retry dispatch'

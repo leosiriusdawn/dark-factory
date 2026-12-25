@@ -1288,10 +1288,8 @@ class TestSpecLaneShadowSafetyValve:
 #
 # VERIFY PORT, NOT THE AMBIENT PATCH
 # ----------------------------------
-# The conftest autouse _mock_merge_queue_verification fixture leaves the
-# module-level orchestrator.merge_lane.worker.run_scoped_verification returning
-# passed=True for anything that still resolves it.  These tests do not rely on
-# it and do not displace it: each builds a FakeVerifier and passes it as
+# These tests patch no module-level verify name: each builds a FakeVerifier
+# and passes it as
 # MergeLane(..., verifier=...), so the lane asks its OWN collaborator, for its
 # whole lifetime rather than for the duration of a with-block (PRD
 # plans/merge-lane-quality-prd.md task β).

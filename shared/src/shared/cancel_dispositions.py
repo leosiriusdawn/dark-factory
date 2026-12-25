@@ -746,6 +746,9 @@ class CancelReasonKind(StrEnum):
     WONT_FIX = 'wont_fix'
     FALSE_POSITIVE = 'false_positive'
     MOOT = 'moot'
+    # Moved into another project by fused-memory's refile_task (task 3124). Untargeted:
+    # the pointer is the "<pid>:<id>" in metadata.refiled_as (shared/task_refile.py).
+    REFILED = 'refiled'
     LEGACY = 'legacy'
 
 

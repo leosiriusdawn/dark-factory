@@ -35,6 +35,7 @@ from fused_memory.reconciliation.dangling_citation import (
     DanglingCitation,
     dangling_citation_from_finding,
 )
+from fused_memory.reconciliation.run_context import PayloadResult
 from fused_memory.reconciliation.stages.integrity_check import IntegrityCheck
 from reconciliation.stage_builders import build_stage, run_stage
 
@@ -113,28 +114,23 @@ async def _seed_run(
     status: str,
     findings: list[dict[str, Any]],
 ) -> None:
-    await journal.start_run(
-        ReconciliationRun(
-            id=run_id,
-            project_id=PROJECT,
-            run_type=RunType.full,
-            trigger_reason='test',
-            started_at=started_at,
-            completed_at=None,
-            status=RunStatus.running,
-        )
+    run = ReconciliationRun(
+        id=run_id,
+        project_id=PROJECT,
+        run_type=RunType.full,
+        trigger_reason='test',
+        started_at=started_at,
+        completed_at=None,
+        status=RunStatus.running,
     )
-    await journal.update_run_stage_reports(
-        run_id,
-        {
-            'memory_consolidator': StageReport(
-                stage=StageId.memory_consolidator,
-                started_at=started_at,
-                completed_at=started_at,
-                items_flagged=findings,
-            )
-        },
+    await journal.start_run(run)
+    run.stage_reports[StageId.memory_consolidator] = StageReport(
+        stage=StageId.memory_consolidator,
+        started_at=started_at,
+        completed_at=started_at,
+        items_flagged=findings,
     )
+    await journal.update_run_stage_reports(run)
     if status != 'running':
         await journal.complete_run(run_id, status)
 
@@ -163,7 +159,7 @@ async def _run_stage3(deps: dict, flagged: list[dict[str, Any]]) -> StageReport:
             'fused_memory.reconciliation.stages.base.run_stage_via_cli',
             new=AsyncMock(return_value=_stage_result(flagged)),
         ),
-        patch.object(stage, 'assemble_payload', new=AsyncMock(return_value='payload')),
+        patch.object(stage, 'assemble_payload', new=AsyncMock(return_value=PayloadResult(text='payload', stats={}))),
         patch(
             'fused_memory.reconciliation.stages.integrity_check'
             '.filter_false_phantom_task_creation_flags',

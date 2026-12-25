@@ -149,18 +149,17 @@ _ALLOWED_RENAMERS = {
         'The consolidated multi-file staged writer: every body to a temp before any replace.',
     ('shared/src/shared/safe_io.py', 'load_json_or_warn'):
         'Quarantine rename of a corrupt file (<name>.corrupt); not a write path.',
-    ('orchestrator/src/orchestrator/fleet_files.py', 'atomic_write_text'):
-        'DELIBERATE EXCEPTION to task 3223, not an oversight. fleet_files is '
-        'imported at module scope by session_registry.py, which '
+    ('shared/src/shared/session/fleet_files.py', 'atomic_write_text'):
+        'An existing stdlib writer, kept as an exception to task 3223. '
+        'shared.session.fleet_files sits under session_registry.py, which '
         'skills/spawn/spawn-claude.sh runs by absolute path under an '
         'interpreter with no venv/install/workspace packages; a module-scope '
         '`from shared import safe_io` once made session_registry unimportable '
-        'there (ModuleNotFoundError) and silently broke the spawn hook. Pinned '
-        'by test_session_registry.py::TestStdlibOnlySelfContainment. Whether to '
-        'delegate to shared.safe_io stays open under ticket '
-        'tkt_0RW29CREM5XVXNE710FGF4W5MA. Task 9778 (S19 theta-1) later moves '
-        'this module, and this key, to shared/src/shared/session/fleet_files.py. '
-        'Do not "finish" this migration here.',
+        'there (ModuleNotFoundError) and silently broke the spawn hook. Its '
+        'bootstrap now reaches shared/src, so whether to delegate to '
+        'shared.safe_io is open under ticket tkt_0RW29CREM5XVXNE710FGF4W5MA. '
+        'Moved here unchanged by task 9778 (S19 theta-1). Do not "finish" '
+        'that migration here.',
     ('orchestrator/src/orchestrator/session_hooks.py', '_run_install'):
         'Out of task 3223 enumerated scope; left alone deliberately.',
     ('escalation/src/escalation/queue.py', 'EscalationQueue._atomic_write_path'):
@@ -191,6 +190,13 @@ _ALLOWED_RENAMERS = {
         'concurrent resolver removes it (task 10785). No content to write; the '
         'rename is the operation. Same class as pytest_temp_root._claim_if_stale '
         '/ GitOps._rename_unregistered.',
+    ('orchestrator/src/orchestrator/superseded_plan.py', 'archive_superseded_plan'):
+        'MOVES the existing plan.json, under plan_mutex, into the task-rooted '
+        'superseded-plans/ archive when a replan ruling retires it (task 7708). '
+        'No content to write; the rename is the operation, and it is what '
+        'leaves no plan.json behind for _plan() to revalidate. The archive name '
+        'is checked first and a taken name raises, so nothing is overwritten '
+        'or deleted. Same class as rebase_recovery._move_aside.',
     ('orchestrator/src/orchestrator/mcp/markup_outbox.py', '_set_aside'):
         'MOVES an existing outbox entry aside as <entry>.rejected (task 7927) '
         'so the relay stops retrying it. No content to write; the rename is '

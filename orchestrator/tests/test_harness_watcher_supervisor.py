@@ -28,20 +28,26 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _orch_helpers import _init_harness_state_for_test
 from _roles_helpers import tool_is_granted
 from escalation import watcher
 from escalation.actionable_l1 import actionable_l1s
+from escalation.authority import watcher_connection_headers
 from escalation.models import (
     BORN_AT_L2_SEVERITIES,
     HARNESS_SENTINEL_ROLE_PREFIXES,
+    IDENTITY_HEADER,
+    LEVELS_HEADER,
     RESOLUTION_CLASSES,
+    WATCHER_AUTO_IDENTITY,
     Escalation,
 )
 from escalation.queue import EscalationQueue
 from escalation.triage_ack import TRIAGE_ACK_STALENESS
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.project_layout import escalation_queue_dir
 from shared.repo_paths import DARK_FACTORY_ROOT_ENV
 
@@ -52,7 +58,6 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.harness import (
     _WATCHER_ALLOWED_TOOLS,
     _WATCHER_DISALLOWED_TOOLS,
-    _WATCHER_ESCALATION_HEADERS,
     _WATCHER_MAX_BACKOFF_SECS,
     _WATCHER_TIMEOUT_GRACE_SECS,
     Harness,
@@ -103,8 +108,9 @@ class TestWatcherConfig:
 
     # Invocation knobs
     def test_watcher_model_default(self, tmp_path: Path) -> None:
-        """Sonnet top-level rotation model (task 2629): hard/investigation-class
-        items are delegated to an opus subagent instead (see SKILL.md)."""
+        """Sonnet top-level rotation model (task 2629). Hard items are not
+        delegated to a subagent: the rotation has no subagent tool (task 14135)
+        and promotes to L2 with what it has (see SKILL.md)."""
         config = OrchestratorConfig(project_root=tmp_path)
         assert config.watcher_model == 'sonnet'
 
@@ -270,6 +276,82 @@ def _make_rotation_harness(tmp_path: Path) -> Harness:
     return h
 
 
+async def _watcher_spawn_argv(tmp_path: Path) -> list[str]:
+    """The Claude argv invoke_agent would spawn for one watcher rotation."""
+    from shared.cli_result import AgentResult
+
+    h = _make_rotation_harness(tmp_path)
+    captured: dict = {}
+
+    async def fake_invoke_with_cap_retry(usage_gate, label, *, invoke_fn, **kwargs):
+        captured.update(kwargs)
+        return AgentResult(success=True, output='')
+
+    with patch('orchestrator.harness.invoke_with_cap_retry', fake_invoke_with_cap_retry):
+        await h._run_watcher_rotation()
+    return await invoke_agent_argv(captured, cwd=tmp_path)
+
+
+class TestWatcherSpawnArgv:
+    """PRD plans/tool-surface-slimming-prd.md §5 'Watcher spawn': the rotation
+    has no subagent tool, and the uncalled built-ins are denied together."""
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_denies_the_uncalled_builtins(self, tmp_path: Path) -> None:
+        argv = await _watcher_spawn_argv(tmp_path)
+
+        assert_uncalled_builtins_denied(argv, 'escalation-watcher-auto')
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_grants_no_subagent_tool(self, tmp_path: Path) -> None:
+        """Task 14135: hard items promote to L2 instead of spawning a subagent."""
+        allowed = flag_values(await _watcher_spawn_argv(tmp_path), '--allowed-tools')
+
+        assert 'Task' not in allowed and 'Agent' not in allowed, allowed
+        assert 'Task' not in _WATCHER_ALLOWED_TOOLS
+        assert 'Agent' not in _WATCHER_ALLOWED_TOOLS
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_hides_every_catalogue_tool_it_is_not_granted(
+        self, tmp_path: Path,
+    ) -> None:
+        """Task 14137: the watcher's allow list is its visible set."""
+        denied = flag_values(await _watcher_spawn_argv(tmp_path), '--disallowed-tools')
+
+        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in _WATCHER_ALLOWED_TOOLS}
+        missing = sorted(expected - set(denied))
+        assert not missing, f'watcher spawn does not deny {missing}'
+        for hidden in (
+            'mcp__fused-memory__delete_memory',
+            'mcp__escalation__halt_scheduler',
+            # The mutating refile is operator-only (task 3124).
+            'mcp__fused-memory__refile_task',
+            # Deliberately ungranted: SKILL.md "Declared pins".
+            'mcp__escalation__declare_pin',
+        ):
+            assert hidden in denied, hidden
+        for kept in (
+            'mcp__escalation__resolve_issue',
+            'mcp__escalation__promote_to_l2',
+            'mcp__fused-memory__resolve_ticket',
+            # The SKILL.md tool table names Glob.
+            'Glob',
+        ):
+            assert kept not in denied, kept
+        granted_mcp = sorted(
+            t for t in _WATCHER_ALLOWED_TOOLS if t.startswith('mcp__') and t in denied
+        )
+        assert not granted_mcp, f'watcher spawn denies granted tools {granted_mcp}'
+
+    @pytest.mark.asyncio
+    async def test_the_spawn_sees_get_statuses(self, tmp_path: Path) -> None:
+        """PRD D2: 9 of 295 rotations called it."""
+        denied = flag_values(await _watcher_spawn_argv(tmp_path), '--disallowed-tools')
+
+        assert 'mcp__fused-memory__get_statuses' in _WATCHER_ALLOWED_TOOLS
+        assert 'mcp__fused-memory__get_statuses' not in denied
+
+
 class TestRunWatcherRotation:
     """_run_watcher_rotation invoke contract tests."""
 
@@ -421,7 +503,7 @@ class TestRunWatcherRotation:
     @pytest.mark.asyncio
     async def test_mcp_config_from_escalation_url(self, tmp_path: Path) -> None:
         """mcp_config comes from self.mcp.mcp_config_json with escalation_url and the
-        watcher's capability headers (_WATCHER_ESCALATION_HEADERS)."""
+        watcher's capability headers (escalation.authority.watcher_connection_headers)."""
         from shared.cli_result import AgentResult
 
         h = _make_rotation_harness(tmp_path)
@@ -437,14 +519,14 @@ class TestRunWatcherRotation:
         expected_url = f'http://{h.config.escalation.host}:{h.config.escalation.port}/mcp'
         h.mcp.mcp_config_json.assert_called_once_with(  # type: ignore[union-attr]
             escalation_url=expected_url,
-            escalation_headers=_WATCHER_ESCALATION_HEADERS,
+            escalation_headers=watcher_connection_headers(),
         )
         assert captured.get('mcp_config') == {'mcp': 'config-sentinel'}
 
     @pytest.mark.asyncio
     async def test_watcher_mcp_config_carries_capability_headers(self, tmp_path: Path) -> None:
-        """_WATCHER_ESCALATION_HEADERS pins the exact Levels+Identity contract,
-        independent of the constant's name: the supervised watcher may only
+        """The watcher's mcp_config headers pin the Levels+Identity policy
+        independently of how they are built: the supervised watcher may only
         resolve/park levels 0 and 1 (never L2), and the server stamps
         resolved_by via the identity header rather than trusting a tool arg."""
         from shared.cli_result import AgentResult
@@ -458,10 +540,11 @@ class TestRunWatcherRotation:
             await h._run_watcher_rotation()
 
         _, kwargs = h.mcp.mcp_config_json.call_args  # type: ignore[union-attr]
-        assert kwargs.get('escalation_headers') == {
-            'X-Escalation-Levels': '0,1',
-            'X-Escalation-Identity': 'orchestrator-escalation-watcher-auto',
-        }
+        headers = kwargs.get('escalation_headers')
+        assert headers is not None
+        assert set(headers) == {LEVELS_HEADER, IDENTITY_HEADER}
+        assert headers[IDENTITY_HEADER] == WATCHER_AUTO_IDENTITY
+        assert {int(token) for token in headers[LEVELS_HEADER].split(',')} == {0, 1}
 
     @pytest.mark.asyncio
     async def test_watcher_rotation_isolates_capped_connection_with_strict_mcp_config(
@@ -469,11 +552,11 @@ class TestRunWatcherRotation:
     ) -> None:
         """The supervised rotation isolates its capped escalation connection with
         strict_mcp_config=True, so its identical-name/URL `escalation` block
-        (carrying _WATCHER_ESCALATION_HEADERS) cannot bleed into a concurrent
+        (carrying watcher_connection_headers()) cannot bleed into a concurrent
         header-less interactive session via the non-strict ambient .mcp.json
         merge (task 2796, THREAD 2). The capped headers still ride on the
         mcp_config — asserted via the mcp_config_json call carrying
-        _WATCHER_ESCALATION_HEADERS — while strict_mcp_config scopes the
+        watcher_connection_headers() — while strict_mcp_config scopes the
         invocation to ONLY that config's servers."""
         from shared.cli_result import AgentResult
 
@@ -492,7 +575,7 @@ class TestRunWatcherRotation:
         # ... alongside the capped mcp_config that carries the watcher headers.
         assert captured.get('mcp_config') == {'mcp': 'config-sentinel'}
         _, mcp_kwargs = h.mcp.mcp_config_json.call_args  # type: ignore[union-attr]
-        assert mcp_kwargs.get('escalation_headers') == _WATCHER_ESCALATION_HEADERS
+        assert mcp_kwargs.get('escalation_headers') == watcher_connection_headers()
 
     @pytest.mark.asyncio
     async def test_tool_restrictions_passed(self, tmp_path: Path) -> None:
@@ -3134,8 +3217,6 @@ _RECORD_AND_MERGE_STATE_READS = (
 _REQUIRED_GRANTS: tuple[tuple[str, str], ...] = (
     ('mcp__escalation__promote_to_l2',
      'the rotation promotes out-of-scope L1s to a human L2 stream (task 1501)'),
-    ('Task',
-     'the sonnet rotation delegates deep RCA to an opus subagent (task 2629)'),
     ('Bash(git cat-file:*)',
      'the orphan-reaper auto-close probes objects and <ref>:<path>s in its '
      'investigation step and close conditions 2 and 3 (task 4081)'),
@@ -3158,6 +3239,8 @@ _REQUIRED_GRANTS: tuple[tuple[str, str], ...] = (
              'by exact metadata with find_tasks_by_metadata before refiling; '
              'ticket status cannot tell a lost finding from a landed one (task 5255)')
       for tool in _TICKET_FAILURE_PROBE_READS),
+    ('mcp__fused-memory__refile_task_preview',
+     'the scope_violation misfile branch previews a refile (task 3124)'),
 )
 
 
@@ -3211,19 +3294,22 @@ class TestWatcherAllowedTools:
             f'current list: {_WATCHER_ALLOWED_TOOLS}'
         )
 
-    def test_skill_tool_is_denied(self) -> None:
-        """The bare 'Skill' tool is denied, and never pre-granted.
+    @pytest.mark.asyncio
+    async def test_skill_tool_is_denied(self, tmp_path: Path) -> None:
+        """The bare 'Skill' tool is denied on the spawn argv, and never pre-granted.
 
         On 2026-08-08 a resumed rotation invoked Skill{escalation-watcher}
         and force-released the L2 watcher lease. The rotation runs under
         bypassPermissions, where only the deny list blocks a tool, and an
-        allowlist entry is a permission pre-grant.
+        allowlist entry is a permission pre-grant. invoke_agent denies Skill
+        for every spawn (task 14135), so the argv is what is checked.
         """
-        assert 'Skill' in _WATCHER_DISALLOWED_TOOLS, (
-            "'Skill' must be in _WATCHER_DISALLOWED_TOOLS: on 2026-08-08 a "
+        denied = flag_values(await _watcher_spawn_argv(tmp_path), '--disallowed-tools')
+        assert 'Skill' in denied, (
+            "'Skill' must be denied on the rotation's spawn argv: on 2026-08-08 a "
             'resumed rotation invoked Skill{escalation-watcher} and '
             'force-released the watcher lease, and under bypassPermissions '
-            f'only the deny list blocks; current list: {_WATCHER_DISALLOWED_TOOLS}'
+            f'only the deny list blocks; --disallowed-tools: {denied}'
         )
         granted = [
             t for t in _WATCHER_ALLOWED_TOOLS
@@ -3388,6 +3474,8 @@ _READ_ONLY_GRANTED_MCP_TOOLS = frozenset({
     'mcp__fused-memory__get_tasks',
     'mcp__fused-memory__search',
     'mcp__fused-memory__search_tasks',
+    'mcp__fused-memory__get_statuses',
+    'mcp__fused-memory__refile_task_preview',
 })
 _TIER1_BULLET = '- **Tier-1 admin actions ONLY.**'
 

@@ -19,6 +19,7 @@ import pytest
 from _startup_harness import STUBBED_STEPS, SYNC_STEPS, UNSTUBBED_STEPS
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.project_layout import agent_transcripts_dir
 from shared.psi import resolve_own_cgroup
 
 from orchestrator.artifacts import AgentSession
@@ -438,3 +439,77 @@ class TestProjectSliceWeightIsOptIn:
         assert own_cgroup_path == resolve_own_cgroup(None).path
         assert ensure.await_args.kwargs['slice_cpu_weight'] == 250
         assert ensure.await_args.kwargs['service_cpu_weight'] == 40
+
+
+@pytest.mark.asyncio
+class TestAgentCgroupSplitIsOptIn:
+    """Step 1c1j splits agent cgroups only on the daemon's own opt-in (docs/cgroup-slice-topology.md §Agent cgroups)."""
+
+    _REAL_STEP = frozenset({'_prepare_agent_cgroups'})
+
+    async def test_a_default_run_never_splits_the_service(self, make_startup_harness) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+
+        with patch.object(h.agent_cgroups, 'prepare') as prepare:
+            await h.run(prd_path=None, dry_run=True)
+
+        prepare.assert_not_called()
+
+    async def test_the_opt_in_splits_the_daemons_own_service(self, make_startup_harness) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+
+        with patch.object(h.agent_cgroups, 'prepare') as prepare:
+            await h.run(prd_path=None, dry_run=True, split_agent_cgroups=True)
+
+        prepare.assert_called_once_with('test', resolve_own_cgroup(None).path)
+
+    async def test_the_slice_weight_opt_in_alone_never_splits_the_service(self, make_startup_harness) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+
+        with patch.object(h.agent_cgroups, 'prepare') as prepare:
+            await h.run(prd_path=None, dry_run=True, apply_project_slice_weight=True)
+
+        prepare.assert_not_called()
+
+
+@pytest.mark.asyncio
+class TestTranscriptArchiveRootAtStartup:
+    """Startup creates the archive root the nightly secret sweep requires
+    (scripts/transcript_secret_sweep.py::swept_trees)."""
+
+    _REAL_STEP = frozenset({'_ensure_transcript_archive_root'})
+
+    async def test_a_default_config_creates_the_swept_archive_root(
+        self, make_startup_harness,
+    ) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+        h.config.transcript_archive = TranscriptArchiveConfig()
+
+        await _run(h)
+
+        assert agent_transcripts_dir(h.config.project_root).is_dir()
+
+    async def test_a_configured_root_is_the_one_created(
+        self, make_startup_harness,
+    ) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+        h.config.transcript_archive = TranscriptArchiveConfig(root='custom/archive')
+
+        await _run(h)
+
+        assert (h.config.project_root / 'custom' / 'archive').is_dir()
+
+    async def test_an_existing_archive_is_left_as_found(
+        self, make_startup_harness,
+    ) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+        h.config.transcript_archive = TranscriptArchiveConfig()
+        transcript = agent_transcripts_dir(h.config.project_root) / '42' / 'enc' / 'sess.jsonl'
+        transcript.parent.mkdir(parents=True)
+        transcript.write_bytes(b'{"type": "user"}\n')
+
+        await _run(h)
+
+        assert transcript.read_bytes() == b'{"type": "user"}\n'
+        assert _failed_events(h) == []
+        assert _startup_l1s(_queue(h)) == []

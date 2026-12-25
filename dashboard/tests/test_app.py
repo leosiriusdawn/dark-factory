@@ -14,17 +14,25 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
 from _task_units import measured_unit
+from shared.testing_fake_clock import FakeClock
 
 from dashboard.api.burndown import _BURNDOWN_WINDOWS
-from dashboard.api.window import ServedWindow, _parse_window, with_window
+from dashboard.api.window import ServedWindow, parse_window, with_window
 from dashboard.config import DashboardConfig
 from dashboard.data import redux_api
+from dashboard.data.ttl_cache import (
+    ESCALATION_CORPUS_POLICY,
+    CachePolicy,
+    CacheRegistry,
+    install_caches,
+)
 
 # ---------------------------------------------------------------------------
-# _parse_window: the served-window record, for both vocabularies
+# parse_window: the served-window record, for both vocabularies
 # ---------------------------------------------------------------------------
 
 
@@ -39,7 +47,7 @@ from dashboard.data import redux_api
     ({'window': ''}, ServedWindow(requested='30d', served='30d', days=30)),
 ])
 def test_parse_window_standard_vocabulary(params, expected):
-    assert _parse_window(params) == expected
+    assert parse_window(params) == expected
 
 
 @pytest.mark.parametrize('params, expected', [
@@ -47,7 +55,7 @@ def test_parse_window_standard_vocabulary(params, expected):
     ({'window': '90d'}, ServedWindow(requested='90d', served='7d', days=7)),
 ])
 def test_parse_window_caller_default(params, expected):
-    assert _parse_window(params, default='7d') == expected
+    assert parse_window(params, default='7d') == expected
 
 
 @pytest.mark.parametrize('params, expected', [
@@ -55,12 +63,12 @@ def test_parse_window_caller_default(params, expected):
     ({'window': 'all'}, ServedWindow(requested='all', served='30d', days=30)),
 ])
 def test_parse_window_burndown_vocabulary(params, expected):
-    assert _parse_window(params, vocabulary=_BURNDOWN_WINDOWS) == expected
+    assert parse_window(params, vocabulary=_BURNDOWN_WINDOWS) == expected
 
 
 def test_parse_window_refuses_a_default_the_vocabulary_cannot_serve():
     with pytest.raises(ValueError, match='90d'):
-        _parse_window({'window': '7d'}, default='90d')
+        parse_window({'window': '7d'}, default='90d')
 
 
 def test_served_window_wire_shape_and_immutability():
@@ -929,7 +937,57 @@ def test_memory_returns_memory_status(client):
     stats = ms['queue']['stats']
     assert stats['state'] == 'fresh'
     assert stats['value']['pending'] == 2
+    # The route builds both store totals from get_status: offline, so holes
+    # carrying its error, never the zeros the old offline branch fabricated.
+    for total in (ms['graphiti']['node_count'], ms['mem0']['memory_count']):
+        assert total['state'] == 'unknown'
+        assert total['reason'] == 'no fused-memory'
     assert 'served_at' in body
+
+
+def test_memory_serves_each_store_total_from_its_own_count(client):
+    """The route totals graphiti_nodes under graphiti and mem0_memories under mem0.
+
+    The two per-store sums differ, so a route that swapped the two counts
+    serves the wrong number under each key.
+    """
+    with patch(
+        'dashboard.data.memory.get_memory_status',
+        new=AsyncMock(return_value={
+            'graphiti': {'connected': True},
+            'mem0': {'connected': True},
+            'projects': {'a': {'graphiti_nodes': 11, 'mem0_memories': 5}},
+        }),
+    ), patch(
+        'dashboard.data.memory.get_queue_stats',
+        new=AsyncMock(return_value={'offline': True, 'error': 'no queue'}),
+    ):
+        resp = client.get('/api/v2/dashboard/memory')
+    assert resp.status_code == 200
+    ms = resp.json()['MEMORY_STATUS']
+    graphiti, mem0 = ms['graphiti']['node_count'], ms['mem0']['memory_count']
+    assert (graphiti['state'], graphiti['value']) == ('fresh', 11)
+    assert (mem0['state'], mem0['value']) == ('fresh', 5)
+
+
+def test_memory_serves_a_store_block_it_cannot_read_as_one_hole(client):
+    """get_status serving a non-object store block costs that store's total, not the route."""
+    with patch(
+        'dashboard.data.memory.get_memory_status',
+        new=AsyncMock(return_value={
+            'graphiti': 'falkordb down',
+            'mem0': {'connected': True},
+            'projects': {'a': {'graphiti_nodes': 0, 'mem0_memories': 5}},
+        }),
+    ), patch(
+        'dashboard.data.memory.get_queue_stats',
+        new=AsyncMock(return_value={'offline': True, 'error': 'no queue'}),
+    ):
+        resp = client.get('/api/v2/dashboard/memory')
+    assert resp.status_code == 200
+    ms = resp.json()['MEMORY_STATUS']
+    assert ms['graphiti']['node_count']['state'] == 'unknown'
+    assert (ms['mem0']['memory_count']['state'], ms['mem0']['memory_count']['value']) == ('fresh', 5)
 
 
 def test_recon_returns_recon_state_and_agents(client):
@@ -1034,14 +1092,14 @@ def test_costs_route_threads_shared_now_to_all_aggregates(client):
     mocks['aggregate_account_events'] = AsyncMock(return_value=[])
 
     with (
-        patch('dashboard.app.aggregate_cost_summary', new=mocks['aggregate_cost_summary']),
-        patch('dashboard.app.aggregate_cost_by_project', new=mocks['aggregate_cost_by_project']),
-        patch('dashboard.app.aggregate_cost_by_account', new=mocks['aggregate_cost_by_account']),
-        patch('dashboard.app.aggregate_cost_by_role', new=mocks['aggregate_cost_by_role']),
-        patch('dashboard.app.aggregate_cost_trend', new=mocks['aggregate_cost_trend']),
-        patch('dashboard.app.aggregate_account_events', new=mocks['aggregate_account_events']),
+        patch('dashboard.api.costs.aggregate_cost_summary', new=mocks['aggregate_cost_summary']),
+        patch('dashboard.api.costs.aggregate_cost_by_project', new=mocks['aggregate_cost_by_project']),
+        patch('dashboard.api.costs.aggregate_cost_by_account', new=mocks['aggregate_cost_by_account']),
+        patch('dashboard.api.costs.aggregate_cost_by_role', new=mocks['aggregate_cost_by_role']),
+        patch('dashboard.api.costs.aggregate_cost_trend', new=mocks['aggregate_cost_trend']),
+        patch('dashboard.api.costs.aggregate_account_events', new=mocks['aggregate_account_events']),
         patch(
-            'dashboard.app.aggregate_model_role_rollup',
+            'dashboard.api.costs.aggregate_model_role_rollup',
             new=mocks['aggregate_model_role_rollup'],
         ),
     ):
@@ -1076,7 +1134,7 @@ def test_costs_route_includes_by_model_role(client):
         'turn_cap_saturation': {'simple_task': 0.5, 'architect': None},
     }
     with patch(
-        'dashboard.app.aggregate_model_role_rollup',
+        'dashboard.api.costs.aggregate_model_role_rollup',
         new=AsyncMock(return_value=fake_rollup),
     ):
         resp = client.get('/api/v2/dashboard/costs?window=7d')
@@ -1191,9 +1249,9 @@ def test_performance_route_threads_one_now_and_the_window_to_both_aggregates(cli
         'aggregate_performance_history': AsyncMock(return_value={}),
     }
     with (
-        patch('dashboard.app.aggregate_performance_cards', new=mocks['aggregate_performance_cards']),
+        patch('dashboard.api.performance.aggregate_performance_cards', new=mocks['aggregate_performance_cards']),
         patch(
-            'dashboard.app.aggregate_performance_history',
+            'dashboard.api.performance.aggregate_performance_history',
             new=mocks['aggregate_performance_history'],
         ),
     ):
@@ -1214,9 +1272,9 @@ def test_performance_route_threads_one_now_and_the_window_to_both_aggregates(cli
 def test_performance_route_serves_an_unknown_listing_when_cards_raise(client):
     """A cards read that raises is an unread listing naming the failure, never a silently empty one."""
     with (
-        patch('dashboard.app.aggregate_performance_cards',
+        patch('dashboard.api.performance.aggregate_performance_cards',
               new=AsyncMock(side_effect=RuntimeError('boom'))),
-        patch('dashboard.app.aggregate_performance_history', new=AsyncMock(return_value={})),
+        patch('dashboard.api.performance.aggregate_performance_history', new=AsyncMock(return_value={})),
     ):
         resp = client.get('/api/v2/dashboard/performance')
 
@@ -1398,10 +1456,13 @@ def _no_pins(monkeypatch) -> list[str]:
     calls: list[str] = []
 
     async def _pins(client, url, tool, args, **kwargs):
+        if tool != 'get_pending_escalations':
+            raise httpx.ConnectError(f'{tool} is not served here')
         calls.append(url)
         return []
 
-    monkeypatch.setattr('dashboard.data.escalations.mcp_tool_call', _pins)
+    # The escalation-URL probe's egress, called by module attribute.
+    monkeypatch.setattr('dashboard.data.mcp_client.mcp_tool_call', _pins)
     return calls
 
 
@@ -1455,7 +1516,6 @@ def test_sketch_10_one_walk_serves_both_views_at_one_instant(client, tmp_path, m
     "Pending in the live queue" and "open in history" are two views over the
     same walk, so they share its instant, and no TTL can change either number.
     """
-    import dashboard.data.escalation_corpus as escalation_corpus
 
     _no_pins(monkeypatch)
     config = _esc_config(tmp_path)
@@ -1466,10 +1526,19 @@ def test_sketch_10_one_walk_serves_both_views_at_one_instant(client, tmp_path, m
     _write_esc(config.escalations_dir, _esc_record('esc-1-6', status='resolved'))
     client.app.state.config = config
 
+    every_walk_new = FakeClock()
+
+    def a_ttl_later() -> float:
+        every_walk_new.advance(60.0)
+        return every_walk_new()
+
     readings = []
-    for ttl in (escalation_corpus.CORPUS_TTL_SECONDS, 600.0, 0.0):
-        monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', ttl)
-        escalation_corpus._corpus_cache_clear()
+    for ttl, policy in (
+        ('production', ESCALATION_CORPUS_POLICY),
+        ('600 s', CachePolicy(ttl_seconds=600.0)),
+        ('every walk new', CachePolicy(ttl_seconds=60.0, clock=a_ttl_later)),
+    ):
+        install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
         escalations, analytics = _get_both(client, _canned_tasks((11, 'in-progress')))
         queue_pending = escalations['ESCALATIONS']['views']['queue_pending']
         (project,) = analytics['ESCALATION_ANALYTICS']['per_project']
@@ -1586,10 +1655,11 @@ def test_each_root_reads_its_own_cards(client, tmp_path, escalation_caches):
 
 
 def test_the_corpus_is_walked_once_per_ttl_across_both_routes(client, tmp_path, monkeypatch,
-                                                              escalation_caches):
+                                                              escalation_caches, fake_clock):
     """A file landing inside the TTL is unseen by BOTH routes until the next walk."""
-    import dashboard.data.escalation_corpus as escalation_corpus
-
+    corpus_ttl = 60.0
+    policy = CachePolicy(ttl_seconds=corpus_ttl, clock=fake_clock)
+    install_caches(CacheRegistry.build({'escalation_corpus': policy, 'analytics': policy}))
     _no_pins(monkeypatch)
     config = _esc_config(tmp_path)
     _write_esc(config.escalations_dir, _esc_record('esc-1-1'))
@@ -1611,7 +1681,7 @@ def test_the_corpus_is_walked_once_per_ttl_across_both_routes(client, tmp_path, 
         == datetime.fromisoformat(walked['as_of'])
     )
 
-    monkeypatch.setattr(escalation_corpus, 'CORPUS_TTL_SECONDS', 0.0)
+    fake_clock.advance(corpus_ttl)
     escalations, analytics = _get_both(client, canned)
     assert escalations['ESCALATIONS']['views']['queue_pending']['value'] == 2
     (project,) = analytics['ESCALATION_ANALYTICS']['per_project']
@@ -1784,6 +1854,9 @@ def _proj_raw(*roots: str) -> dict:
     """
     from datetime import UTC
 
+    from shared.chain_telemetry import ChainTelemetry
+    from shared.runs_read.merge_lane import MergeVerifyActivity
+
     from dashboard.data.datum import Datum, DatumState
     from dashboard.data.merge_queue import MergeAttempts
 
@@ -1802,15 +1875,37 @@ def _proj_raw(*roots: str) -> dict:
             ),
             'recent': [],
             'recent_total': Datum(0, read_at, DatumState.FRESH, None, 30),
-            'speculative': Datum(
-                {'hit_count': 0, 'discard_count': 0, 'total': 0, 'hit_rate': None},
-                read_at, DatumState.FRESH, None, 30,
-            ),
+            'chains': Datum(ChainTelemetry(), read_at, DatumState.FRESH, None, 30),
+            'verifies': Datum(MergeVerifyActivity(), read_at, DatumState.FRESH, None, 30),
             'train_events': [],
             'runs_db_present': True,
         }
         for root in roots or (_PROJ_ROOT,)
     }
+
+
+def _idle_verifying_now(now: datetime):
+    """The live reading a reachable probe of an idle lane carries, stamped at *now*.
+
+    A live_map passes the function itself, unstamped: _merge_queue_body stamps
+    it at the instant the route hands its probe, as the real probe does, so the
+    reading's freshness never depends on how long the request took.
+    """
+    from dashboard.data.datum import Datum, DatumState
+    from dashboard.data.merge_chains import VerifyingNow
+
+    return Datum(VerifyingNow((), ()), now, DatumState.FRESH, None, 30)
+
+
+def _probe_stand_in(live_map: dict):
+    """fetch_live_merge_queues' stand-in: a callable verifying_now is stamped at the route's ``now=``."""
+    async def fetch(*_args, now: datetime, **_kwargs) -> dict:
+        return {
+            label: {**live, 'verifying_now': live['verifying_now'](now)}
+            if callable(live.get('verifying_now')) else live
+            for label, live in live_map.items()
+        }
+    return fetch
 
 
 def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
@@ -1819,7 +1914,7 @@ def _merge_queue_body(client, live_map: dict, raw: dict | None = None) -> dict:
               new=AsyncMock(return_value=raw or _proj_raw())),
         patch('dashboard.api.merge_queue.get_merge_halt_status', new=AsyncMock(return_value={})),
         patch('dashboard.api.merge_queue.fetch_live_merge_queues',
-              new=AsyncMock(return_value=live_map)),
+              new=AsyncMock(side_effect=_probe_stand_in(live_map))),
         patch('dashboard.api.merge_queue.lookup_tasks', new=AsyncMock(return_value={})),
     ):
         resp = client.get('/api/v2/dashboard/merge-queue')
@@ -1866,6 +1961,7 @@ def test_merge_queue_live_path_uses_live_entries(client):
         _PROJ_LABEL: {
             'reachable': True,
             'entries': [_LIVE_ENTRY_4H, _LIVE_ENTRY_RETRY],
+            'verifying_now': _idle_verifying_now,
         },
     }
 
@@ -1889,7 +1985,14 @@ def test_merge_queue_failed_probe_serves_the_last_sample_stale(client, sampled_q
     saying why — never an approximation from another source, and never an
     entry list the probe did not return.
     """
-    live_map = {_PROJ_LABEL: {'reachable': False, 'entries': [], 'error': 'connect refused'}}
+    from dashboard.data.datum import unknown_datum
+
+    live_map = {_PROJ_LABEL: {
+        'reachable': False, 'entries': [], 'error': 'connect refused',
+        'verifying_now': unknown_datum(
+            'the live get_merge_queue probe failed: connect refused', 30,
+        ),
+    }}
 
     body = _merge_queue_body(client, live_map)
 
@@ -1916,7 +2019,9 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     half). The probed project beside it reads exactly as it would alone.
     """
     raw = _proj_raw(_PROJ_ROOT, '/home/test/proj-b')
-    live_map = {_PROJ_LABEL: {'reachable': True, 'entries': [_LIVE_ENTRY_4H]}}
+    live_map = {_PROJ_LABEL: {
+        'reachable': True, 'entries': [_LIVE_ENTRY_4H], 'verifying_now': _idle_verifying_now,
+    }}
 
     body = _merge_queue_body(client, live_map, raw)
 
@@ -1927,6 +2032,10 @@ def test_merge_queue_marks_a_project_with_no_configured_probe(client):
     assert unprobed['in_queue']['state'] == 'unknown'
     assert 'proj-b' in unprobed['in_queue']['reason']
     assert unprobed['active'] == []
+    assert probed['verifying_now']['state'] == 'fresh'
+    assert probed['verifying_now']['as_of'] == probed['in_queue']['as_of']
+    assert unprobed['verifying_now']['state'] == 'unknown'
+    assert 'proj-b' in unprobed['verifying_now']['reason']
 
 
 def test_merge_queue_tells_a_root_with_no_runs_db_from_one_it_cannot_read(client, tmp_path):
@@ -1936,12 +2045,13 @@ def test_merge_queue_tells_a_root_with_no_runs_db_from_one_it_cannot_read(client
     out of the client's runs.db totals; an unreadable runs.db stays in them
     as a hole the totals name.
     """
-    from _runs_db_fixture import runs_db_path, write_runs_db
+    from _project_runs_db import write_project_runs_db
+    from shared.project_layout import runs_db
 
     measured, unreadable, never_ran = (tmp_path / name for name in ('measured', 'unreadable', 'never-ran'))
-    write_runs_db(measured)
-    runs_db_path(unreadable).parent.mkdir(parents=True)
-    runs_db_path(unreadable).write_bytes(b'this is not a sqlite database\n' * 64)
+    write_project_runs_db(measured)
+    runs_db(unreadable).parent.mkdir(parents=True)
+    runs_db(unreadable).write_bytes(b'this is not a sqlite database\n' * 64)
     never_ran.mkdir()
     client.app.state.config = dataclasses.replace(
         client.app.state.config, project_root=measured, known_project_roots=[unreadable, never_ran],

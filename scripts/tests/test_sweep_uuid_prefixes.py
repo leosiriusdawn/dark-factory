@@ -24,8 +24,10 @@ import pytest
 # checkout.
 import sweep_toolcall_markup as markup_sweep
 import sweep_uuid_prefixes as sweep
+from shared.mcp_session import MCP_PROTOCOL_VERSION, McpCallError, McpFailureKind
 from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
+from shared.testing_mcp_stub import StubMcpServer
 from shared.uuid_prefix import PrefixToken
 from shared.uuid_prefix_guard import Candidate, Resolution, ResolverUnavailable
 
@@ -653,8 +655,8 @@ class FakeTaskServer:
     """The ``update_task`` half of fused-memory, applied to the seeded sqlite file.
 
     *replies* answers a task id with a canned reply and writes nothing.
-    *errors* raises for a task id, the way the client does on a reply it
-    cannot read. *side_effects* runs one extra statement inside a task's
+    *errors* raises for a task id, the way ``McpToolSession`` raises
+    ``McpCallError`` for a call that carries no reply. *side_effects* runs one extra statement inside a task's
     write, standing in for a concurrent writer.
     """
 
@@ -676,7 +678,7 @@ class FakeTaskServer:
     async def __aexit__(self, *exc):
         return None
 
-    async def call_tool(self, name: str, arguments: dict) -> dict:
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float | None = None) -> dict:
         assert name == 'update_task'
         self.calls.append(dict(arguments))
         task_id = arguments['id']
@@ -799,7 +801,9 @@ class TestTasksLane:
 
     def test_a_reply_that_is_not_json_is_a_failure_and_the_lane_continues(self, task_root):
         root, db = task_root
-        html_page = json.JSONDecodeError('Expecting value', '<html>proxy error</html>', 0)
+        html_page = McpCallError(
+            McpFailureKind.UNDECODABLE, 'MCP tools/call answer could not be decoded: <html>proxy error</html>',
+        )
         server = FakeTaskServer(db, errors={'4': html_page})
 
         reports, _ = run_tasks(root, server, apply=True)
@@ -808,7 +812,7 @@ class TestTasksLane:
         assert [(f.key, f.reason) for f in report.failures] == [
             ('master#4', markup_sweep.REASON_WRITE_FAILED)
         ]
-        assert 'JSONDecodeError' in report.failures[0].error
+        assert 'could not be decoded' in report.failures[0].error
         assert stored_task(db, 5)['details'] == f'cites {FULL}'
         assert report.expanded == 3
         assert sweep.exit_code(reports) == markup_sweep.EXIT_WRITE_FAILED
@@ -1303,3 +1307,14 @@ class TestMain:
 
         assert code == sweep.EXIT_STORE_UNAVAILABLE
         assert 'aborted: store=mem0' in capsys.readouterr().out.splitlines()
+
+
+async def test_the_live_task_client_handshakes_under_the_sweeps_own_name():
+    with StubMcpServer(stateful=False) as server:
+        async with sweep.open_live_task_client(server.url):
+            pass
+        initializes = [r.body for r in server.requests if r.body and r.body.get('method') == 'initialize']
+
+    assert len(initializes) == 1
+    assert initializes[0]['params']['protocolVersion'] == MCP_PROTOCOL_VERSION
+    assert initializes[0]['params']['clientInfo']['name'] == 'sweep-uuid-prefixes'

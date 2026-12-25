@@ -20,9 +20,11 @@ from _invocation_ledger import invocation_rows
 from _invocation_tokens import LEDGER_TOKENS, agent_result_with_tokens
 from shared.account_reserve import WorkClass, WorkKind
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES, looks_like_capacity_banner
+from shared.claude_argv import no_mcp_servers_config
 from shared.claude_endpoint import ClaudeEndpoint
-from shared.cli_invoke import AgentResult, invoke_with_cap_retry, no_mcp_servers_config
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.cli_proxy import CLIENT_ENV_PATH, proxy_endpoint
+from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.neutral_cwd import neutral_cli_cwd
 from shared.testing_reserve import ReserveClock, reserve_gate
@@ -576,12 +578,64 @@ class TestClaudeShardAsker:
 
     @pytest.mark.asyncio
     async def test_an_invoke_that_raises_is_a_failed_reply(self, brief):
-        invoke = FakeInvoke(RuntimeError('all accounts capped'))
+        invoke = FakeInvoke(RuntimeError('cli crashed'))
 
         reply = await ClaudeShardAsker(brief_path=brief, invoke=invoke)(_SHARD)
 
         assert reply.success is False
-        assert reply.detail == 'RuntimeError: all accounts capped'
+        assert reply.detail == 'RuntimeError: cli crashed'
+
+
+def _capped() -> AllAccountsCappedException:
+    return AllAccountsCappedException(retries=3, elapsed_secs=14 * 86400.0, label='link-adjudicator')
+
+
+class TestACapIsWaitedOutNeverAFailedShard:
+    """Task 14768, Leo's rule (shared/src/shared/cli_invoke.py): a usage cap is
+    waited out by invoke_with_cap_retry with its default patience and is never
+    a failed shard; only the 14-day sanity bound ends the run, by propagating."""
+
+    @pytest.mark.asyncio
+    async def test_the_asker_narrows_no_cap_patience(self, brief):
+        invoke = FakeInvoke(_ok())
+
+        await ClaudeShardAsker(brief_path=brief, invoke=invoke)(_SHARD)
+
+        (call,) = invoke.calls
+        assert 'cap_wait_sanity_secs' not in call
+
+    @pytest.mark.asyncio
+    async def test_the_configured_asker_narrows_no_cap_patience(self):
+        invoke = FakeInvoke(_ok(structured_output=_ONE_SAME_ANSWER))
+        adjudicate = configured_adjudicator(
+            LinkHealConfig(shard_size=1), brief_text=FIXED_BRIEF, invoke=invoke,
+        )
+
+        await adjudicate(_pairs(1))
+
+        (call,) = invoke.calls
+        assert 'cap_wait_sanity_secs' not in call
+
+    @pytest.mark.asyncio
+    async def test_a_cap_propagates_out_of_the_asker(self, brief):
+        invoke = FakeInvoke(_capped())
+
+        with pytest.raises(AllAccountsCappedException):
+            await ClaudeShardAsker(brief_path=brief, invoke=invoke)(_SHARD)
+
+    @pytest.mark.asyncio
+    async def test_a_cap_propagates_out_of_the_run_and_raises_no_storm(self):
+        def capped(shard: Shard) -> ShardReply:
+            raise _capped()
+
+        storms: list[Mapping[str, Any]] = []
+        with pytest.raises(AllAccountsCappedException):
+            await _adjudicate(
+                _pairs(3), FakeAsker(_on_call(0, capped)),
+                failure_streak=1, on_failure_storm=storms.append,
+            )
+
+        assert storms == []
 
 
 FIXED_BRIEF = '# A fixed brief\n\nJudge each pair, once.\n'

@@ -20,7 +20,7 @@ from enum import Enum
 from pathlib import Path
 
 from fused_memory.config.schema import WriteJournalGrowthAlarmConfig
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.services.write_journal import JournalGrowthSample, WriteJournal
 
 logger = logging.getLogger(__name__)

@@ -29,6 +29,7 @@ from _orch_helpers import (
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
+from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.delivered_checks import (
     DeliveredChecksBlock,
@@ -2575,11 +2576,14 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     config.no_landings_breaker_enabled = False
     config.no_landings_breaker_window_samples = 30
     config.no_landings_breaker_disk_free_floor_bytes = 50 * 1024 * 1024 * 1024
+    # Harness.__init__ builds its ApiHealthGate from these thresholds (task 3327).
+    config.api_health = ApiHealthConfig()
     # Sweeps not under test here (task 2241, W10-η): disabled at the config
     # gate so _build_lifecycle_registry() never registers their
     # BackgroundService — this config is a bare spec_set MagicMock, so an
     # unset interval would be a MagicMock and crash asyncio.sleep().
     config.orphan_l0_reaper_enabled = False
+    config.stale_l0_surface_enabled = False
     config.terminal_status_watcher_enabled = False
     config.stranded_reconcile_enabled = False
     config.main_tip_sweep_enabled = False
@@ -2625,6 +2629,7 @@ async def test_harness_run_invokes_reconcile_before_scheduler_loop(
     # Track ordering: _reconcile_stranded_in_progress
     async def _fake_reconcile(
         *, mid_run: bool = False, failures: EntryFailures | None = None,
+        on_abort: Callable[[], None] | None = None,
     ) -> int:
         call_order.append('reconcile')
         return 0

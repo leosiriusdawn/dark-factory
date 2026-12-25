@@ -10,6 +10,7 @@ earlier build of that entry never counts.  Trees here are built through
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
@@ -24,7 +25,7 @@ from orchestrator.merge_lane import tested_tree
 from orchestrator.merge_lane.contained_entries import (
     contained_entries,
     entries_to_adopt,
-    stack_is_current,
+    run_rests_on_main,
 )
 from orchestrator.merge_lane.types import (
     ChainResult,
@@ -146,38 +147,126 @@ def _ids(entries: Sequence[InflightEntry]) -> list[str]:
 
 
 @pytest.mark.asyncio
-class TestTheStackIsCurrent:
-    async def test_main_at_the_root_or_at_a_built_on_member_is_current(
+class TestTheRunRestsOnMain:
+    """Adoption needs main at or above the base the run's oldest entry was
+    merged onto: no built-on member below the run left the lane unlanded."""
+
+    async def test_a_run_merged_onto_main_rests_on_it(
         self, config: OrchestratorConfig,
     ) -> None:
         a = _entry(config, 'a', base=_MAIN)
         b = _entry(config, 'b', base='c-a')
         c = _entry(config, 'c', base='c-b')
         tree_a = _tree(a)
-        tree_b = _tree(b, built_on=[tree_a])
-        tree_c = _tree(c, built_on=[tree_a, tree_b])
+        tree_c = _tree(c, built_on=[tree_a, _tree(b, built_on=[tree_a])])
+        run = contained_entries(tree_c, [a, b])
+        assert _ids(run) == ['a', 'b']
 
-        assert stack_is_current(tree_c, _MAIN)
-        assert stack_is_current(tree_c, 'c-a')
-        assert stack_is_current(tree_c, 'c-b')
+        assert run_rests_on_main(tree_c, run, _MAIN)
 
-    async def test_any_other_main_is_not_current(self, config: OrchestratorConfig) -> None:
-        a = _entry(config, 'a', base=_MAIN)
-        b = _entry(config, 'b', base='c-a')
-        tree_b = _tree(b, built_on=[_tree(a)])
-
-        assert not stack_is_current(tree_b, 'c-elsewhere')
-        assert not stack_is_current(tree_b, '')
-
-    async def test_a_tree_with_no_root_is_never_current(
+    async def test_main_moved_by_landing_members_at_or_below_the_base_still_rests(
         self, config: OrchestratorConfig,
     ) -> None:
-        orphan = _entry(config, 'o', base='c-unknown')
-        tree = _tree(orphan)
-        assert tree.root_commit is None
+        a = _entry(config, 'a', base=_MAIN)
+        b = _entry(config, 'b', base='c-a')
+        c = _entry(config, 'c', base='c-b')
+        tree_a = _tree(a)
+        tree_c = _tree(c, built_on=[tree_a, _tree(b, built_on=[tree_a])])
+        run = contained_entries(tree_c, [b])
+        assert _ids(run) == ['b']
 
-        assert not stack_is_current(tree, 'c-unknown')
-        assert not stack_is_current(tree, _MAIN)
+        assert run_rests_on_main(tree_c, run, 'c-a')
+        assert run_rests_on_main(tree_c, run, 'c-b')
+
+    async def test_main_inside_the_oldest_entrys_own_chain_still_rests(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        chain = ChainResult(
+            links=[('l1', 'c-l1'), ('l2', 'c-l2')], tip='c-l2',
+            link_request_ids=('r-l1', 'r-l2'), link_tips=('tip-l1', 'tip-l2'),
+        )
+        h = _entry(config, 'h', base=_MAIN, chain=chain)
+        tree_t = _tree(_entry(config, 't', base='c-l2'), built_on=[_tree(h)])
+        run = contained_entries(tree_t, [h])
+        assert _ids(run) == ['h']
+
+        assert run_rests_on_main(tree_t, run, 'c-h')
+        assert run_rests_on_main(tree_t, run, 'c-l1')
+
+    async def test_a_run_stacked_on_a_chain_tip_needs_main_at_that_tip(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        """The run's oldest entry x was merged onto h's chain tip c-l2: main at
+        the earlier link c-l1 leaves l2 below the run unlanded."""
+        chain = ChainResult(
+            links=[('l1', 'c-l1'), ('l2', 'c-l2')], tip='c-l2',
+            link_request_ids=('r-l1', 'r-l2'), link_tips=('tip-l1', 'tip-l2'),
+        )
+        h = _entry(config, 'h', base=_MAIN, chain=chain)
+        x = _entry(config, 'x', base='c-l2')
+        tree_h = _tree(h)
+        tree_t = _tree(
+            _entry(config, 't', base='c-x'), built_on=[tree_h, _tree(x, built_on=[tree_h])],
+        )
+        run = contained_entries(tree_t, [x])
+        assert _ids(run) == ['x']
+
+        assert not run_rests_on_main(tree_t, run, 'c-l1')
+        assert run_rests_on_main(tree_t, run, 'c-l2')
+
+    async def test_a_member_below_the_run_that_left_unlanded_does_not_rest(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        """Task 12922: the blocked head h retired from the lane, so the run is
+        x alone, yet the tree still holds h's commit and main never took it."""
+        h = _entry(config, 'h', base=_MAIN)
+        x = _entry(config, 'x', base='c-h')
+        t = _entry(config, 't', base='c-x')
+        tree_h = _tree(h)
+        tree_t = _tree(t, built_on=[tree_h, _tree(x, built_on=[tree_h])])
+        run = contained_entries(tree_t, [x])
+        assert _ids(run) == ['x']
+
+        assert not run_rests_on_main(tree_t, run, _MAIN)
+
+    async def test_main_off_the_stack_or_a_tree_without_a_root_does_not_rest(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        a = _entry(config, 'a', base=_MAIN)
+        b = _entry(config, 'b', base='c-a')
+        c = _entry(config, 'c', base='c-b')
+        tree_a = _tree(a)
+        tree_c = _tree(c, built_on=[tree_a, _tree(b, built_on=[tree_a])])
+        run = contained_entries(tree_c, [a, b])
+        rootless = dataclasses.replace(tree_c, root_commit=None)
+        rootless_run = contained_entries(rootless, [b])
+        assert _ids(rootless_run) == ['b']
+
+        assert not run_rests_on_main(tree_c, run, 'c-elsewhere')
+        assert not run_rests_on_main(tree_c, run, '')
+        assert not run_rests_on_main(tree_c, run, '   ')
+        assert not run_rests_on_main(rootless, rootless_run, 'c-a')
+
+    async def test_a_run_whose_oldest_base_the_tree_does_not_hold_does_not_rest(
+        self, config: OrchestratorConfig,
+    ) -> None:
+        a = _entry(config, 'a', base=_MAIN)
+        b = _entry(config, 'b', base='c-a')
+        tree_a = _tree(a)
+        tree_c = _tree(
+            _entry(config, 'c', base='c-b'), built_on=[tree_a, _tree(b, built_on=[tree_a])],
+        )
+        elsewhere_b = _entry(config, 'b', base='c-other', commit='c-b')
+        run = contained_entries(tree_c, [elsewhere_b])
+        assert _ids(run) == ['b']
+
+        assert not run_rests_on_main(tree_c, run, 'c-a')
+
+    async def test_an_empty_run_does_not_rest(self, config: OrchestratorConfig) -> None:
+        a = _entry(config, 'a', base=_MAIN)
+        tree_b = _tree(_entry(config, 'b', base='c-a'), built_on=[_tree(a)])
+
+        assert not run_rests_on_main(tree_b, (), _MAIN)
 
 
 @pytest.mark.asyncio

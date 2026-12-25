@@ -19,7 +19,12 @@ from _mem0_intent_fixtures import (
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
 from fused_memory.config.schema import WriteJournalConfig
-from fused_memory.server.grouped_read import PARENT_ID_KEY
+from fused_memory.memory_metadata import (
+    PARENT_ID_KEY,
+    RELATED_NOTE,
+    RelatedNoteReference,
+    stamp_related_note,
+)
 from fused_memory.services.write_journal import (
     OPERATOR_TELEMETRY_QUERY,
     JournaledAdd,
@@ -2963,6 +2968,38 @@ class TestMem0WriteReceipt:
         assert 'secret body' not in str(caught.value)
         assert isinstance(caught.value, ValueError)
 
+    async def test_a_related_note_reference_reads_back_as_its_earlier_id(self, journal):
+        earlier = str(uuid.uuid4())
+        meta: dict[str, Any] = {}
+        stamp_related_note(meta, RelatedNoteReference(
+            earlier_id=earlier, scope='proj', source_digest='a' * 64,
+            earlier_digest='b' * 64, policy_version='p1',
+        ))
+        intent_id = await seed_mem0_intent(journal, write_op_id='op-ref', metadata=meta)
+        assert await journal.resolve_mem0_intent(
+            intent_id, Mem0IntentStatus.COMPLETED, memory_ids=['m-ref'],
+        )
+
+        receipt = await journal.mem0_receipt('op-ref')
+
+        assert receipt.intents[0].related_earlier_id == earlier
+
+    async def test_an_intent_without_a_reference_reads_none(self, journal):
+        await seed_mem0_intent(journal, write_op_id='op-noref')
+        receipt = await journal.mem0_receipt('op-noref')
+        assert receipt.intents[0].related_earlier_id is None
+
+    async def test_a_malformed_reference_reads_none_and_does_not_raise(self, journal):
+        intent_id = await seed_mem0_intent(
+            journal, write_op_id='op-badref', metadata={RELATED_NOTE: {'earlier_id': 'x'}},
+        )
+        assert await journal.resolve_mem0_intent(
+            intent_id, Mem0IntentStatus.COMPLETED, memory_ids=['m-b'],
+        )
+        receipt = await journal.mem0_receipt('op-badref')
+        assert receipt.intents[0].related_earlier_id is None
+        assert receipt.intents[0].memory_ids == ('m-b',)
+
     async def test_a_receipt_read_on_a_closed_journal_raises(self, tmp_path):
         """Unlike the fire-and-forget writers, an unreadable receipt is not "absent"."""
         closed = WriteJournal(tmp_path / 'closed_wj')
@@ -2973,8 +3010,8 @@ class TestMem0WriteReceipt:
 
 
 @pytest.mark.asyncio
-class TestScanMcpAdds:
-    """A bounded scan of MCP explicit-category add intents, for the missing-producer audit."""
+class TestScanMcpAndInterruptedAdds:
+    """A bounded scan of MCP explicit-category add intents plus interrupted adds, for the journal audit."""
 
     async def test_only_mcp_explicit_add_memory_intents_are_returned_in_rowid_order(
         self, journal,
@@ -2996,7 +3033,7 @@ class TestScanMcpAdds:
                                category='preferences_and_norms')
         await _log_add(journal, 'keep-2', category='preferences_and_norms')
 
-        rows = await journal.scan_mcp_adds(
+        rows = await journal.scan_mcp_and_interrupted_adds(
             after_rowid=0, created_before=datetime.now(UTC) + timedelta(seconds=5), limit=50,
         )
 
@@ -3006,6 +3043,7 @@ class TestScanMcpAdds:
         assert (rows[0].project_id, rows[0].category) == ('proj', 'procedural_knowledge')
         assert rows[1].category == 'preferences_and_norms'
         assert isinstance(rows[0].created_at, datetime)
+        assert all(r.write_op_logged is True for r in rows)
 
     async def test_an_add_intent_with_no_write_ops_row_is_read_by_its_own_scope(self, journal):
         """A write a process death interrupted has its intent and no write_ops row; the audit must still see it."""
@@ -3020,13 +3058,14 @@ class TestScanMcpAdds:
                                category='procedural_knowledge')
         await _log_add(journal, 'queued', source='durable_queue')
 
-        rows = await journal.scan_mcp_adds(
+        rows = await journal.scan_mcp_and_interrupted_adds(
             after_rowid=0, created_before=datetime.now(UTC) + timedelta(seconds=5), limit=50,
         )
 
         assert [(r.write_op_id, r.project_id, r.category) for r in rows] == [
             ('orphan', 'proj', 'procedural_knowledge'),
         ]
+        assert rows[0].write_op_logged is False
 
     async def test_the_scan_is_bounded_and_resumes_after_a_rowid(self, journal):
         for n in range(3):
@@ -3034,8 +3073,8 @@ class TestScanMcpAdds:
             await _log_add(journal, f'op-{n}')
         horizon = datetime.now(UTC) + timedelta(seconds=5)
 
-        first = await journal.scan_mcp_adds(after_rowid=0, created_before=horizon, limit=2)
-        rest = await journal.scan_mcp_adds(
+        first = await journal.scan_mcp_and_interrupted_adds(after_rowid=0, created_before=horizon, limit=2)
+        rest = await journal.scan_mcp_and_interrupted_adds(
             after_rowid=first[-1].rowid, created_before=horizon, limit=2,
         )
 
@@ -3045,7 +3084,7 @@ class TestScanMcpAdds:
     async def test_an_intent_younger_than_the_horizon_is_not_returned(self, journal):
         await seed_mem0_intent(journal, write_op_id='young')
         await _log_add(journal, 'young')
-        rows = await journal.scan_mcp_adds(
+        rows = await journal.scan_mcp_and_interrupted_adds(
             after_rowid=0, created_before=datetime.now(UTC) - timedelta(hours=1), limit=10,
         )
         assert rows == []

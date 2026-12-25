@@ -30,6 +30,7 @@ from orchestrator.recut_ruling import (
 )
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.slot_lease import SlotLease
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 TID = '2896'
@@ -208,7 +209,7 @@ class TestRunSlotRecutGate:
             slot,
             park=_record(calls, 'park', PARKED),
             evidence=_record(calls, 'evidence', ()),
-            update_task=_record(calls, 'update_task', True),
+            update_task=_record(calls, 'update_task', None),
         )
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.harness'):
@@ -218,6 +219,7 @@ class TestRunSlotRecutGate:
         update_call = slot.update_task.await_args
         assert update_call is not None
         assert update_call.args[0] == TID
+        assert update_call.kwargs == {'metadata_mode': 'merge'}
         assert update_call.args[1][RECUT_EXECUTED_KEY]['ruling_id'] == RULING_ID
         kwargs = build.call_args.kwargs
         assert kwargs['initial_plan'] is None
@@ -256,7 +258,9 @@ class TestRunSlotRecutGate:
 
     async def test_failed_record_blocks_naming_the_parked_ref(self, tmp_path: Path):
         slot = _make_slot_harness(tmp_path)
-        _rewire(slot, update_task=AsyncMock(return_value=False))
+        _rewire(slot, update_task=AsyncMock(side_effect=MetadataWriteFailed.refused(
+            '2896', {'error': 'refused', 'error_type': 'LockCharterViolation'},
+        )))
 
         report, build = await _run(slot, PENDING)
 

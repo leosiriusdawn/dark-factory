@@ -17,9 +17,14 @@ underscore so the importing files read unchanged at every call site; the
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+
+from shared.briefing_queries import BriefingScope, queries_for
+
+from orchestrator.agents.memory_recall import MemoryRecall
 
 MEMORY_TRANSPORT = 'orchestrator.agents.memory_recall.mcp_call'
 """The one patch target for answering every fused-memory call a briefing makes in a test.
@@ -144,6 +149,64 @@ def _text_block_envelope(text: str) -> dict:
 CONTESTING_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_contesting_child'
 SUPERSEDED_CHILD_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_superseded_child'
 AMENDMENT_BODY_FIXTURES = Path(__file__).parent / 'fixtures' / 'grouped_search_amendment_bodies'
+RELATED_NOTE_REPLIES = Path(__file__).parent / 'fixtures' / 'related_notes' / 'replies.json'
+
+
+def recorded_related_reply(name: str) -> dict:
+    """The recorded related-note ``search`` reply for scenario *name*; see that directory's PROVENANCE.md."""
+    return json.loads(RELATED_NOTE_REPLIES.read_text(encoding='utf-8'))[name]
+
+
+# The related-note dispatch both ``test_related_note_briefing.py`` and
+# ``test_recorded_recall.py`` render: two templated sections and two hints.
+RELATED_NOTE_PROJECT = 'dark_factory'
+RELATED_NOTE_LABEL = 'Related note (separate record)'
+"""The wire label, spelled here rather than imported, so the tests pin it."""
+RELATED_WARNING_ID = '33333333-3333-4333-8333-333333333331'
+"""The source id of the warning the ``earlier-with-warning`` reply carries."""
+RELATED_NOTE_HINTS = ('related note hint one', 'related note hint two')
+RELATED_NOTE_SCOPE = BriefingScope(
+    task_id='14598',
+    title='Render related notes in dispatched context',
+    files=('orchestrator/src/orchestrator/agents/memory_recall.py',),
+    hint_queries=RELATED_NOTE_HINTS,
+)
+RELATED_NOTE_SECTIONS = queries_for(RELATED_NOTE_SCOPE)
+RELATED_NOTE_QUERIES = tuple(query for _spec, query in RELATED_NOTE_SECTIONS)
+
+_WARNING_SPAN = re.compile(r'"warning \d: [^"]*"')
+
+
+def related_warning(name: str = 'earlier-with-warning') -> dict:
+    """The one preview the recorded reply *name* carries."""
+    [entry] = recorded_related_reply(name)['results']
+    [preview] = entry['related_notes']
+    return preview
+
+
+def warning_spans(text: str) -> list[tuple[str, int]]:
+    """Each quoted safety span in *text*, with the character position it ends at."""
+    return [(match.group(), match.end()) for match in _WARNING_SPAN.finditer(text)]
+
+
+async def related_note_context(
+    searches: Mapping[str, dict | str], scope: BriefingScope = RELATED_NOTE_SCOPE,
+) -> str:
+    """The ``# Context`` block one dispatch about *scope* gets when each query is answered from *searches*."""
+    recall = MemoryRecall('http://memory.test', RELATED_NOTE_PROJECT)
+    with memory_transport(answering_by_query(searches)):
+        return await recall.context_block(scope, 'claude-task-14598-test')
+
+
+def related_note_lines(context: str) -> list[str]:
+    """The lines of *context* that open a related-note bullet."""
+    return [line for line in context.splitlines() if f'[{RELATED_NOTE_LABEL} · ' in line]
+
+
+def related_note_chars(rendered: str) -> int:
+    """The characters *rendered* spends on related-note bullets with single-line bodies, each with its newline."""
+    return sum(len(line) + 1 for line in related_note_lines(rendered))
+
 
 WORST_CASE_AMENDMENT_LIST_CHARS = 41_000
 """The most one parent's amendment bullets may add to a briefing, about 10k tokens.
@@ -155,6 +218,18 @@ It bounds those bullets only. The parent's own body and its
 ``matched_children`` bodies are uncapped and come on top, so this is not a
 ceiling on what one grouped result adds. Moving the cap, the list cap or the
 render must move this number in view.
+"""
+
+WORST_CASE_RELATED_NOTE_CHARS = 16_500
+"""The most one search reply's related-note bullets may add to a briefing, about 4k tokens.
+
+``related_notes.py::PER_REPLY_LIMIT`` (4) previews, each body cut at
+``write_triage.judge_field_chars`` (4,000) plus its counted elision marker
+(~25), behind a tag of label, 36-character source id and date (~85) and an
+indent of at most four: 4 x ~4,115, about 16.5k chars. A briefing places at
+most that per search it fires, so (searches fired) x this bounds them all. It
+counts single-line bodies; each newline in a body adds its indent. Moving the
+cap, the per-reply limit or the bullet must move this number in view.
 """
 
 AMENDMENT_BULLET = '  - [amendment · '

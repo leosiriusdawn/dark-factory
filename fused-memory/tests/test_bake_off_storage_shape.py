@@ -2565,12 +2565,10 @@ class TestTheCharProxyNameIsTrueOfItsArithmetic:
 
     def test_it_delegates_to_the_repos_one_chars_per_token_helper(self):
         """INV-5: a second literal `// 4` here could drift from
-        `context_assembler.estimate_tokens` with no test noticing.  Asserted
+        `token_estimate.estimate_tokens` with no test noticing.  Asserted
         by VALUE — introspecting the function object would only restate the
         import."""
-        from fused_memory.reconciliation.context_assembler import (
-            estimate_tokens,
-        )
+        from fused_memory.utils.token_estimate import estimate_tokens
 
         mod = _mod()
         for text in ('', 'x', 'x' * 40, 'mixed English/JSON {"a": 1}' * 7):
@@ -4691,6 +4689,10 @@ class _DriverRun:
     probe_hits: tuple[dict[str, list[str]], ...]
     injection_loads: tuple[tuple, ...]
     caller_config: _FakeConfig
+    #: The scratch root ``tempfile.gettempdir()`` answered during the run.  A
+    #: module-scoped recording runs before the autouse per-test
+    #: ``private_tempdir``, so the run gets a private root of its own.
+    scratch_root: Path
 
     @property
     def service(self) -> _FakeMemoryService:
@@ -4774,6 +4776,9 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
         mp.setattr(mod, 'run_arm', _record_run_arm)
         mp.setattr(mod, 'resolve_guard_threshold', _record_guard_read)
         mp.setattr(mod, 'load_regrowth_injections', _record_injection_load)
+        scratch_root = directory / 'tempdir'
+        scratch_root.mkdir()
+        mp.setattr(tempfile, 'tempdir', str(scratch_root))
         caller_config = _driver_config(directory / 'recon')
 
         report = asyncio.run(mod.run_bake_off(config=caller_config, **run_kwargs))
@@ -4793,6 +4798,7 @@ def _record_driver_run(run_kwargs: dict, directory: Path) -> _DriverRun:
             probe_hits=tuple(probe_hits),
             injection_loads=tuple(injection_loads),
             caller_config=caller_config,
+            scratch_root=scratch_root,
         )
 
 
@@ -5121,7 +5127,7 @@ class TestRunBakeOffWiring:
         attached = [run.service.queue_data_dir_at_construction for run in runs]
         assert [len(run.services) for run in runs] == [1, 1]
 
-        for a in attached:
+        for run, a in zip(runs, attached, strict=True):
             assert a != shared, (
                 f'the run attached to the shared queue path {shared!r} — a '
                 f'real MemoryService would have recovered and drained the '
@@ -5133,7 +5139,7 @@ class TestRunBakeOffWiring:
                 f'{a!r} is relative, so it still resolves against whatever '
                 f'cwd the run happens to have — the exact failure mode'
             )
-            assert path.is_relative_to(Path(tempfile.gettempdir()))
+            assert path.is_relative_to(run.scratch_root)
             # Outside the checkout, so no run leaves queue state in a tree
             # nothing sweeps...
             assert not path.is_relative_to(SCRIPT_PATH.parent.parent)

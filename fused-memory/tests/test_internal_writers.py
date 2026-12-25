@@ -70,44 +70,70 @@ class TestIsInternalWriter:
         )
 
 
-class TestInternalWriterPrefixRegistry:
-    """The prefix tuple is the single source for BOTH the code gate and the
-    rendered Stage-1 prompt fragment, so a malformed value must fail loudly
-    here rather than render a blank agent-facing policy (INV-5)."""
+class TestB7Rows:
+    """PRD S14 B7: the registry classifies through the shared parse, so both
+    recon-stage spellings are internal and ``orchestrator-deterministic-*``
+    stays outside."""
 
-    def test_prefixes_is_a_non_empty_tuple_of_non_empty_strings(self):
+    @pytest.mark.parametrize(
+        'agent_id, expected',
+        [
+            ('recon-stage-memory_consolidator', True),
+            ('reconciliation-stage-1', True),
+            ('claude-task-9', True),
+            ('orchestrator-task-7', True),
+            ('claude-interactive', True),
+            ('orchestrator-deterministic-x', False),
+            (None, False),
+            ('', False),
+            (42, False),
+            ('attacker-xyz', False),
+        ],
+    )
+    def test_b7_row(self, agent_id, expected):
+        from fused_memory.reconciliation.internal_writers import is_internal_writer
+
+        assert is_internal_writer(agent_id) is expected
+
+
+class TestInternalWriterKinds:
+    """The kind set is the single source for BOTH the code gate and the
+    rendered Stage-1 prompt fragment (INV-5); the prefixes each kind covers
+    live once, in ``shared.agent_identity.AGENT_KIND_PREFIXES``."""
+
+    def test_kinds_is_a_non_empty_frozenset_of_agent_kinds(self):
+        from shared.agent_identity import AgentKind
+
+        from fused_memory.reconciliation.internal_writers import INTERNAL_WRITER_KINDS
+
+        assert isinstance(INTERNAL_WRITER_KINDS, frozenset)
+        assert INTERNAL_WRITER_KINDS, (
+            'an empty registry renders a blank Stage-1 policy and makes the gate a no-op'
+        )
+        assert all(isinstance(kind, AgentKind) for kind in INTERNAL_WRITER_KINDS)
+
+    def test_kinds_admit_house_writers_and_exclude_the_rest(self):
+        from shared.agent_identity import AgentKind
+
+        from fused_memory.reconciliation.internal_writers import INTERNAL_WRITER_KINDS
+
+        assert {
+            AgentKind.RECON_STAGE,
+            AgentKind.TASK_AGENT,
+            AgentKind.INTERACTIVE,
+            AgentKind.ORCHESTRATOR,
+        } <= INTERNAL_WRITER_KINDS
+        assert AgentKind.DETERMINISTIC not in INTERNAL_WRITER_KINDS
+        assert AgentKind.OTHER not in INTERNAL_WRITER_KINDS
+        assert AgentKind.ABSENT not in INTERNAL_WRITER_KINDS
+
+    def test_population_note_is_rendered_from_the_kinds(self):
+        """The prompt fragment is rendered FROM the kind set, never hand-transcribed."""
+        from shared.agent_identity import describe_agent_kinds
+
         from fused_memory.reconciliation.internal_writers import (
-            INTERNAL_WRITER_AGENT_ID_PREFIXES,
-        )
-
-        assert isinstance(INTERNAL_WRITER_AGENT_ID_PREFIXES, tuple), (
-            'INTERNAL_WRITER_AGENT_ID_PREFIXES must be a tuple (immutable '
-            'single-source registry), got '
-            f'{type(INTERNAL_WRITER_AGENT_ID_PREFIXES).__name__}'
-        )
-        assert INTERNAL_WRITER_AGENT_ID_PREFIXES, (
-            'INTERNAL_WRITER_AGENT_ID_PREFIXES must be non-empty — an empty '
-            'registry renders a blank Stage-1 policy and makes the gate a no-op'
-        )
-        for prefix in INTERNAL_WRITER_AGENT_ID_PREFIXES:
-            assert isinstance(prefix, str) and prefix, (
-                f'every prefix must be a non-empty string; got {prefix!r}'
-            )
-
-    def test_population_note_names_every_prefix(self):
-        """The prompt fragment is rendered FROM the tuple, never hand-transcribed."""
-        from fused_memory.reconciliation.internal_writers import (
-            INTERNAL_WRITER_AGENT_ID_PREFIXES,
+            INTERNAL_WRITER_KINDS,
             INTERNAL_WRITER_POPULATION_NOTE,
         )
 
-        assert isinstance(INTERNAL_WRITER_POPULATION_NOTE, str)
-        assert INTERNAL_WRITER_POPULATION_NOTE.strip(), (
-            'INTERNAL_WRITER_POPULATION_NOTE must be non-empty — it is '
-            'interpolated into STAGE1_SYSTEM_PROMPT'
-        )
-        for prefix in INTERNAL_WRITER_AGENT_ID_PREFIXES:
-            assert prefix in INTERNAL_WRITER_POPULATION_NOTE, (
-                f'prefix {prefix!r} is missing from INTERNAL_WRITER_POPULATION_NOTE '
-                '— the rendered agent-facing population has drifted from the registry'
-            )
+        assert describe_agent_kinds(INTERNAL_WRITER_KINDS) == INTERNAL_WRITER_POPULATION_NOTE

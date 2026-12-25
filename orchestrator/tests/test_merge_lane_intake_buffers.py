@@ -18,6 +18,7 @@ import asyncio
 import dataclasses
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,6 +26,7 @@ from _git_fixtures import README_SEED, seed_repo
 from _merge_intake_fixtures import RecordingLifecycle
 from _merge_lane_fakes import (
     FakeVerifier,
+    RecordingEscalations,
     hangs_until,
     lane_scene_config,
     make_lane,
@@ -49,6 +51,7 @@ from orchestrator.merge_lane.pool_order import PoolEntry, PoolRanker, order_pool
 from orchestrator.merge_lane.queue_store import MergeQueueStore
 from orchestrator.merge_lane.types import (
     DecidedItem,
+    GroupMergeRequest,
     ItemLifecycleState,
     MergeLaneName,
     MergeOutcome,
@@ -79,6 +82,7 @@ class Scene:
     config: OrchestratorConfig
     admission: list[bool]
     reserved: set[str]
+    in_scan: set[str]
 
 
 def any_writer(structure: str) -> None:
@@ -98,6 +102,7 @@ def scene(tmp_path: Path) -> Scene:
 def build_scene(
     tmp_path: Path, *, assert_merger_owns: Callable[[str], None], repo: Path | None = None,
     merge_store: MergeQueueStore | None = None,
+    escalation_queue: Any = None,
     **pool: Any,
 ) -> Scene:
     """*pool* passes merge_pool, task_priority, now and note_pick through to the intake."""
@@ -109,6 +114,7 @@ def build_scene(
     git_ops = GitOps(_GIT, root)
     admission = [False]
     reserved: set[str] = set()
+    in_scan: set[str] = set()
     intake = MergeIntake(
         queue=queue,
         lanes=MERGE_LANES,
@@ -117,18 +123,19 @@ def build_scene(
         admission_halted=lambda: admission[0],
         merge_store=merge_store,
         event_store=events,
-        escalation_queue=None,
+        escalation_queue=escalation_queue,
         git_ops=lambda: git_ops,
         frozen_requests=lambda: (),
         frozen_prefix_tip=lambda sha: sha,
         retire_item=lifecycle.retire,
         assert_merger_owns=assert_merger_owns,
-        is_reserved=lambda request_id: request_id in reserved,
+        is_chain_reserved=lambda request_id: request_id in reserved,
+        is_in_scan=lambda request_id: request_id in in_scan,
         **pool,
     )
     return Scene(
         intake, queue, lifecycle, halt, events,
-        OrchestratorConfig(project_root=root), admission, reserved,
+        OrchestratorConfig(project_root=root), admission, reserved, in_scan,
     )
 
 
@@ -157,10 +164,10 @@ def parked(req: MergeRequest) -> DecidedItem:
     )
 
 
-def coalesced_sources(scene: Scene) -> list[str]:
+def deduplicated_sources(scene: Scene) -> list[str]:
     return [
         event['data']['source']
-        for event in scene.events.fetch_events_by_type(EventType.merge_coalesced)
+        for event in scene.events.fetch_events_by_type(EventType.merge_deduplicated)
     ]
 
 
@@ -244,6 +251,75 @@ async def test_the_pick_holds_everything_while_admission_is_halted(scene: Scene)
 
 
 # ---------------------------------------------------------------------------
+# (c1b) The halted-lane waiter read (task 12013)
+# ---------------------------------------------------------------------------
+
+
+async def test_a_request_buffered_in_a_halted_lane_is_its_tasks_halted_lane_waiter(
+    scene: Scene,
+) -> None:
+    req = request(scene, '101')
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(req)
+
+    assert scene.intake.halted_lane_waiter('101') is req
+
+
+async def test_a_coalesced_train_is_each_members_halted_lane_waiter(scene: Scene) -> None:
+    """A member holding locks is reported with the group's request (task 12013)."""
+    tip = request(scene, '102')
+
+    async def no_statuses(_ids: list[str]) -> dict[str, str]:
+        return {}
+
+    async def mark_none(_tid: str, _sha: str) -> None:
+        return None
+
+    group = GroupMergeRequest(
+        **{f.name: getattr(tip, f.name) for f in dataclasses.fields(MergeRequest) if f.init},
+        train_id='train-102', member_task_ids=['101', '102'], tip_branch=tip.branch,
+        tip_task_id='102', status_check=no_statuses, mark_member_done=mark_none,
+    )
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(group)
+
+    assert scene.intake.halted_lane_waiter('101') is group
+    assert scene.intake.halted_lane_waiter('102') is group
+    assert scene.intake.halted_lane_waiter('999') is None
+
+
+async def test_a_request_in_an_unhalted_lane_is_no_halted_lane_waiter(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '102', lane='high'))
+
+    assert scene.intake.halted_lane_waiter('102') is None
+
+
+async def test_an_unknown_task_has_no_halted_lane_waiter(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '101'))
+
+    assert scene.intake.halted_lane_waiter('999') is None
+
+
+async def test_a_decided_request_is_no_halted_lane_waiter(scene: Scene) -> None:
+    req = request(scene, '101')
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(req)
+    req.result.set_result(MergeOutcome('done'))
+
+    assert scene.intake.halted_lane_waiter('101') is None
+
+
+async def test_unhalting_the_lane_ends_the_halted_lane_wait(scene: Scene) -> None:
+    scene.halt.halt_lane('normal', 'red main')
+    scene.intake.buffer_owned_request(request(scene, '101'))
+    scene.halt.unhalt_lane('normal')
+
+    assert scene.intake.halted_lane_waiter('101') is None
+
+
+# ---------------------------------------------------------------------------
 # (c2) A deep chain's reserved links are invisible to the pick (task 7720)
 # ---------------------------------------------------------------------------
 
@@ -313,7 +389,7 @@ async def test_a_distinct_twin_of_a_live_request_is_coalesced_as_already_merged(
     assert not original.result.done()
     assert scene.intake.buffered('normal') == ()
     assert scene.lifecycle.current(original.request_id) is State.VERIFYING
-    assert coalesced_sources(scene) == ['duplicate_submission']
+    assert deduplicated_sources(scene) == ['duplicate_submission']
 
 
 async def test_a_coalesced_twin_leaves_the_live_originals_journal_record(
@@ -347,7 +423,46 @@ async def test_a_redrain_of_the_live_original_leaves_its_future_pending(
     assert not original.result.done()
     assert scene.intake.buffered('normal') == ()
     assert scene.lifecycle.hops == []
-    assert coalesced_sources(scene) == ['live_original_redrain']
+    assert deduplicated_sources(scene) == ['live_original_redrain']
+
+
+# The alarm dedupes on the sentinel task id it stores on the escalation, so
+# open L1s filed before a rename keep matching only if the stored value stays.
+LIVE_ORIGINAL_SENTINEL = '__merge_coalesce_live_original__'
+
+
+async def test_a_redrain_of_the_live_original_files_one_escalation_under_its_sentinel(
+    tmp_path: Path,
+) -> None:
+    escalations = RecordingEscalations(open_once_filed=True)
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, escalation_queue=escalations)
+    original = request(scene, '101')
+    scene.lifecycle.register(original, State.VERIFYING)
+
+    scene.intake.buffer_owned_request(original)
+    scene.intake.buffer_owned_request(original)
+
+    sentinel = LIVE_ORIGINAL_SENTINEL + original.request_id
+    assert [(esc.task_id, esc.category) for esc in escalations.filed] == [
+        (sentinel, 'merge_coalesce_live_original'),
+    ]
+
+
+async def test_a_redrain_of_the_live_original_files_nothing_while_its_sentinel_is_open(
+    tmp_path: Path,
+) -> None:
+    escalations = RecordingEscalations(open_once_filed=True)
+    scene = build_scene(tmp_path, assert_merger_owns=any_writer, escalation_queue=escalations)
+    original = request(scene, '101')
+    filed_before_the_rename = SimpleNamespace(
+        task_id=LIVE_ORIGINAL_SENTINEL + original.request_id, level=1,
+    )
+    escalations.filed.append(filed_before_the_rename)
+    scene.lifecycle.register(original, State.VERIFYING)
+
+    scene.intake.buffer_owned_request(original)
+
+    assert escalations.filed == [filed_before_the_rename]
 
 
 # ---------------------------------------------------------------------------
@@ -773,6 +888,50 @@ async def test_take_buffered_takes_the_twin_the_chain_reserved_wherever_it_sorts
 
     assert [entry.request for entry in scene.intake.pool_order()] == [older_twin]
     assert taken == ('normal', 1, chained_twin)
+
+
+async def test_a_request_in_a_culprit_scan_is_hidden_from_the_pick(tmp_path: Path) -> None:
+    scene = pool_scene(tmp_path, PriorityTable({}), MergePoolConfig())
+    scanned, chained, free = aged(scene, '101', 100.0), aged(scene, '102', 200.0), aged(scene, '103', 300.0)
+    buffer_all(scene, scanned, chained, free)
+    scene.in_scan.add(scanned.request_id)
+    scene.reserved.add(chained.request_id)
+
+    assert pick(scene) is free
+    assert scene.intake.pop_next_pickable() is None
+    assert scene.intake.is_hidden(scanned.request_id)
+    assert scene.intake.is_hidden(chained.request_id)
+    assert not scene.intake.is_hidden(free.request_id)
+
+
+async def test_the_pick_record_tells_a_scan_member_from_a_chain_link(tmp_path: Path) -> None:
+    scene = pool_scene(tmp_path, PriorityTable({}), MergePoolConfig())
+    scanned, chained, free = aged(scene, '101', 100.0), aged(scene, '102', 200.0), aged(scene, '103', 300.0)
+    buffer_all(scene, scanned, chained, free)
+    scene.in_scan.add(scanned.request_id)
+    scene.reserved.add(chained.request_id)
+
+    picked = pick(scene)
+
+    waiting = scene.intake.take_pick_record(picked.request_id)['waiting']
+    assert isinstance(waiting, list)
+    assert [(w['request_id'], w['reserved'], w['in_scan']) for w in waiting] == [
+        (scanned.request_id, False, True), (chained.request_id, True, False),
+    ]
+
+
+async def test_take_buffered_takes_the_chained_twin_over_an_older_twin_in_scan(tmp_path: Path) -> None:
+    scene = pool_scene(tmp_path, PriorityTable({'102': LOW}), MergePoolConfig(order='priority'))
+    scanned_twin = aged(scene, '102', 200.0)
+    chained_twin = aged(scene, '102', 300.0)
+    buffer_all(scene, scanned_twin, chained_twin)
+    scene.in_scan.add(scanned_twin.request_id)
+    scene.reserved.add(chained_twin.request_id)
+
+    taken = scene.intake.take_buffered('102')
+
+    assert taken == ('normal', 1, chained_twin)
+    assert [entry.request for entry in scene.intake.pool_order()] == [scanned_twin]
 
 
 async def test_note_pick_hears_each_picked_requests_priority(tmp_path: Path) -> None:

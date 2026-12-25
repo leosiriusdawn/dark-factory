@@ -47,14 +47,14 @@ from fused_memory.maintenance.link_heal_ledger import (
     LinkHealLedger,
     RunSource,
 )
-from fused_memory.memory_metadata import ORCHESTRATOR_COMPLETION_SOURCE
-from fused_memory.models.enums import MemoryCategory
-from fused_memory.server.grouped_read import (
+from fused_memory.memory_metadata import (
     AMENDMENT_KIND,
-    CONTESTED_METADATA_KEY,
+    ORCHESTRATOR_COMPLETION_SOURCE,
     PARENT_ID_KEY,
     SIGHTING_KIND,
 )
+from fused_memory.models.enums import MemoryCategory
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 
 COMPLETION_TEXT = 'task 4242 completed: the link healer shipped'
 

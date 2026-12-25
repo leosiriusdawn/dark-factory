@@ -20,7 +20,7 @@ from _architect_eval_harness import (
 )
 from _architect_plan_shapes import well_formed_plan
 from _campaign_gate_helpers import eval_base_config
-from _eval_refusal import REFUSAL_TEXT, refused_agent_result
+from _eval_refusal import REFUSAL_TEXT, answered, refused_agent_result
 
 from orchestrator.evals.metrics import RoleUnderTest
 
@@ -229,6 +229,37 @@ class TestArchitectEvalCapFailover:
         assert 'env_overrides' in kw
         assert kw['mcp_config'] is not None
 
+    async def test_a_capped_plan_judge_fails_over_on_the_cells_gate(self):
+        """The plan judge rides the cell's gate, so its cap costs a retry on another account.
+
+        Since task 14766 an ungated judge also waits a cap out and re-dispatches,
+        but it carries no account token. Two attempts on two different accounts
+        of the cell's own gate is what only riding that gate produces (task 14765).
+        """
+        from orchestrator.evals.judge import judge_plan_quality
+
+        judge_invoke = AsyncMock(side_effect=[
+            refused_agent_result(cost_usd=0.0),
+            answered({'plan_quality': 0.6, 'per_criterion': {}, 'reasoning': 'ok'}, cost_usd=0.5),
+        ])
+        with patch('orchestrator.evals.judge.invoke_agent', judge_invoke):
+            result, _mocks = await run_architect_eval_hermetic(
+                self._cfg(),
+                produced_plan=well_formed_plan(),
+                usage_gate=_two_account_gate(),
+                arch_result=_healthy_agent_result(),
+                judge_side_effect=judge_plan_quality,
+            )
+
+        assert judge_invoke.await_count == 2
+        tokens = [call.kwargs.get('oauth_token') for call in judge_invoke.call_args_list]
+        assert tokens == ['tok-a', 'tok-b']
+        assert result.metrics['plan_quality'] == 0.6
+        assert result.metrics['invocation_errors'] is None
+        assert result.metrics['judge_invocations'] == 1
+        assert result.metrics['judge_cost_usd'] == pytest.approx(0.5)
+        assert result.metrics['cap_tainted'] is False
+
 
 def _one_account_gate():
     """A REAL single-account UsageGate — the pool that CANNOT fail over.
@@ -417,25 +448,26 @@ class TestPinnedTaintSemanticsSurviveTheCapRetrySeam:
         record = only_record(result.metrics)
         assert (record['stage'], record['cause']) == ('architect', 'timeout')
 
-    async def test_gate_absent_path_is_byte_identical(self):
-        """usage_cap disabled is a real deployment, and it must be untouched.
+    async def test_gate_absent_path_waits_a_cap_out(self):
+        """usage_cap disabled is a real deployment: no failover, but a cap still waits.
 
-        With no gate the wrapper degrades to num_accounts=1 and a single
-        invoke, so a 429 is classified by classify_unmeasured exactly as it
-        was pre-φ — one invocation, marked, tainted. No retry, no failover, no
-        second call the operator did not opt into.
+        With no gate the wrapper has no pool to fail over to. Under Leo's rule
+        (2026-12-20: an invocation never ends on a cap, superseding S20 C7's
+        "ungated: nothing waits") a 429 is waited out at its own window and the
+        architect re-dispatched on the same ambient credential, so the cell is
+        measured, not tainted.
         """
         result, mocks = await run_architect_eval_hermetic(
             self._cfg(),
-            produced_plan={},
-            arch_result=refused_agent_result(cost_usd=0.0),
+            produced_plan=well_formed_plan(),
+            invoke_side_effect=[refused_agent_result(cost_usd=0.0), _healthy_agent_result()],
         )
 
-        assert mocks['invoke'].await_count == 1
-        assert result.metrics['cap_tainted'] is True
-        assert result.metrics['plan_quality'] is None
-        record = only_record(result.metrics)
-        assert (record['stage'], record['cause']) == ('architect', 'cap_hit')
+        assert mocks['invoke'].await_count == 2
+        mocks['sleep'].assert_awaited_once()
+        assert result.metrics['cap_tainted'] is False
+        assert result.metrics['plan_quality'] is not None
+        assert result.metrics['invocation_errors'] is None
 
     async def test_healthy_architect_with_a_stepless_plan_still_scores_a_kept_zero(self):
         """A genuine 0.0 must stay a 0.0 — the anti-fabrication floor is intact.

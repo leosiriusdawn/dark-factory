@@ -1,11 +1,12 @@
-"""The policy-class claim on an escalation record and the queue write that sets it.
+"""The policy-class claim on an escalation record and the queue writes that set and clear it.
 
-``EscalationQueue.claim_policy_class`` is the sole writer of ``policy_class``,
-``claimed_at`` and ``claimed_by`` (task 8422; PRD
-``plans/decision-stream-prd.md`` §3 decision 4). It is an annotation write in
-the shape of ``stamp_triage``: pending records in the queue root only, no
-status or ``updated_at`` change, and a refusal callback evaluated on the record
-as read under the per-id lock.
+``EscalationQueue.claim_policy_class`` sets ``policy_class``, ``claimed_at`` and
+``claimed_by`` (task 8422; PRD ``plans/decision-stream-prd.md`` §3 decision 4),
+and ``EscalationQueue.release_policy_class`` clears all three (task 8477). They
+are the only writers of those fields. Each is an annotation write in the shape
+of ``stamp_triage``: pending records in the queue root only, no status or
+``updated_at`` change, and a refusal callback evaluated on the record as read
+under the per-id lock.
 """
 
 from __future__ import annotations
@@ -134,3 +135,70 @@ class TestClaimPolicyClass:
         archived = queue.get(seeded.id)
         assert archived is not None
         assert archived.policy_class is None
+
+
+class TestReleasePolicyClass:
+    def test_release_clears_the_three_fields_and_nothing_else(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path / 'esc')
+        seeded = _seed_pending(queue)
+        claimed = queue.claim_policy_class(
+            seeded.id, policy_class='landing_provenance', claimed_by=_EXECUTOR,
+            refuse=_never_refuse,
+        )
+        assert claimed.record is not None
+        queue.stamp_triage(seeded.id, triaged_by='watcher', triage_note='predicate P')
+        before = queue.get(seeded.id)
+        assert before is not None
+
+        result = queue.release_policy_class(seeded.id, refuse=_never_refuse)
+
+        assert result.refusal is None
+        assert result.record is not None
+        assert (result.record.policy_class, result.record.claimed_at, result.record.claimed_by) == (
+            None, None, None,
+        )
+        stored = queue.get(seeded.id)
+        assert stored is not None
+        assert (stored.policy_class, stored.claimed_at, stored.claimed_by) == (None, None, None)
+        for name in ('status', 'level', 'updated_at', 'triaged_at', 'triage_note'):
+            assert getattr(stored, name) == getattr(before, name), name
+
+    def test_refusal_is_evaluated_on_the_freshly_read_record(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path / 'esc')
+        seeded = _seed_pending(queue)
+        claimed = queue.claim_policy_class(
+            seeded.id, policy_class='landing_provenance', claimed_by=_EXECUTOR,
+            refuse=_never_refuse,
+        )
+        assert claimed.record is not None
+        sentinel = object()
+        seen: list[Escalation] = []
+
+        def refuse(record: Escalation) -> object | None:
+            seen.append(record)
+            return sentinel
+
+        result = queue.release_policy_class(seeded.id, refuse=refuse)
+
+        assert result == ClaimResult(record=None, refusal=sentinel)
+        assert seen[-1].claimed_at == claimed.record.claimed_at
+        stored = queue.get(seeded.id)
+        assert stored is not None
+        assert (stored.policy_class, stored.claimed_at, stored.claimed_by) == (
+            'landing_provenance', claimed.record.claimed_at, _EXECUTOR,
+        )
+
+    def test_missing_id_is_not_found(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path / 'esc')
+        result = queue.release_policy_class('esc-does-not-exist-1', refuse=_never_refuse)
+        assert result == ClaimResult(record=None, refusal=None)
+
+    def test_archived_record_is_refused_and_not_resurrected(self, tmp_path: Path) -> None:
+        queue = EscalationQueue(tmp_path / 'esc')
+        seeded = _seed_pending(queue)
+        queue.resolve(seeded.id, 'Fixed', resolution_class='actionable')
+
+        result = queue.release_policy_class(seeded.id, refuse=_never_refuse)
+
+        assert result == ClaimResult(record=None, refusal=None)
+        assert not (queue.queue_dir / f'{seeded.id}.json').exists()

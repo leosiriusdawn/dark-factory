@@ -26,6 +26,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import _checkout as _checkout
 from shared.safe_io import atomic_write_text
 from sitting.inventory import QUESTION_KINDS, key_str, parse_key, parse_stamp
 from sitting.preparation import Standing, standing_from_json, standing_to_json

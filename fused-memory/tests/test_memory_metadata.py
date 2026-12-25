@@ -12,18 +12,22 @@ import re
 from pathlib import Path
 
 import pytest
+from _child_rule_cases import NOT_A_CHILD
 from _fm_helpers import load_script_module
 from orchestrator.completion_record import completion_record_metadata
 
 from fused_memory.config.schema import _default_topic_guard_clusters
 from fused_memory.memory_metadata import (
+    CHILD_KINDS,
     DECLARED_LINK_KEYS,
     KIND_REGISTRY,
     ORCHESTRATOR_COMPLETION_SOURCE,
+    PARENT_ID_KEY,
     TARGETED_RECONCILIATION_SOURCE,
     TOPIC_SLUG_MAX_LEN,
     TOPIC_SLUG_RE,
     MemoryMetadataValidationError,
+    child_parent_id,
     declaration,
     is_completion_record,
     is_orchestrator_completion_record,
@@ -369,6 +373,9 @@ class TestKeyLayers:
             'task_links',
             'task_link_relations',
             'file_links',
+            # The related-note reference, written only by
+            # memory_metadata.stamp_related_note (task 14597).
+            'related_note',
         }) == SERVER_STAMPED_KEYS
 
     def test_unverified_claim_tag_is_a_server_stamped_key(self):
@@ -1567,3 +1574,17 @@ class TestReadDeclaration:
         declaration(meta, on_malformed=reports.append)
 
         assert reports == []
+
+
+class TestChildParentId:
+    """The one definition of 'is this Mem0 record a child, and of what' (D5)."""
+
+    @pytest.mark.parametrize('kind', sorted(CHILD_KINDS))
+    def test_a_child_kind_with_a_str_parent_returns_the_parent(self, kind):
+        assert child_parent_id({'kind': kind, PARENT_ID_KEY: 'p1'}) == 'p1'
+
+    @pytest.mark.parametrize(
+        ('label', 'meta'), NOT_A_CHILD, ids=[label for label, _ in NOT_A_CHILD]
+    )
+    def test_anything_else_is_not_a_child(self, label, meta):
+        assert child_parent_id(meta) is None, label

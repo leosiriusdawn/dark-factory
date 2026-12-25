@@ -112,6 +112,16 @@ class TestExemptions:
         assert corroboration_reads(memory) == 0
 
     @pytest.mark.asyncio
+    async def test_alias_recon_spelling_is_not_exempt(self):
+        # 'reconciliation-stage-2' is a recon stage, so it is refused like one.
+        memory = specimen_memory()
+
+        err = await _guard(_reset_gate_metadata(), memory, agent_id='reconciliation-stage-2')
+
+        assert err is not None
+        assert err['error_type'] == 'PreservedSpecimenResetViolation'
+
+    @pytest.mark.asyncio
     async def test_code_tdd_filing_is_not_a_gate(self):
         memory = specimen_memory()
 
@@ -342,7 +352,9 @@ class TestPreservedSpecimenRefused:
         assert err['error_type'] == 'PreservedSpecimenResetViolation'
 
     @pytest.mark.asyncio
-    async def test_mem0_citation_is_named_and_read_is_scoped(self):
+    @pytest.mark.parametrize('agent_id', ['recon-stage-memory_consolidator', 'reconciliation-stage-2'])
+    async def test_mem0_citation_is_named_and_read_is_scoped(self, agent_id):
+        # Either recon-stage spelling is a recon caller (PRD S14 I5).
         from fused_memory.models.scope import resolve_project_id
         from fused_memory.reconciliation.preservation_specimen_guard import (
             preservation_mem0_filters,
@@ -350,7 +362,7 @@ class TestPreservedSpecimenRefused:
 
         memory = specimen_memory()
 
-        err = await _guard(_reset_gate_metadata(), memory)
+        err = await _guard(_reset_gate_metadata(), memory, agent_id=agent_id)
 
         assert err is not None
         assert err['error_type'] == 'PreservedSpecimenResetViolation'

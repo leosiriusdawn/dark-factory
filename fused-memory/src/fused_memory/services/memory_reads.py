@@ -947,6 +947,11 @@ class MemoryReads:
     ) -> dict | None:
         return await store_records.get_memory_by_id(self._mem0, project_id, memory_id)
 
+    async def get_memories_by_ids(
+        self, project_id: str, memory_ids: Sequence[str],
+    ) -> dict[str, dict]:
+        return await store_records.get_memories_by_ids(self._mem0, project_id, memory_ids)
+
     async def cosine_to_memories(
         self, *, query: str, memory_ids: Sequence[str], project_id: str,
     ) -> dict[str, float]:

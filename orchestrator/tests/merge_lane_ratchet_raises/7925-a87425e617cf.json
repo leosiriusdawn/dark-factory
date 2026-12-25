@@ -1,0 +1,24 @@
+{
+  "task_id": "7925",
+  "reason": "Net-additive: merge_finalized gains the request's route as 'source' (task 7925). TerminalOutcomeRecord.merge_finalized_data's one new branch maps an absent route to null and a MergeRoute to its wire value, the same value merge_queued writes; of_outcome and the two builders only pass the field through.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 115,
+      "current": 116
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py::TerminalOutcomeRecord::merge_finalized_data",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7263,
+      "current": 7264
+    }
+  ]
+}

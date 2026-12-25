@@ -82,9 +82,8 @@ a `dark-factory-orchestrator.yaml` in a sibling repo that doesn't exist for
 you, so once `default.target` restarts them (next login/boot), they'll
 crash-loop until `StartLimitBurst` is exhausted. `orchestrator-dark-factory.service`
 itself is genuinely yours and is fine to run — but its `After=` line also
-lists `reify-jobserver.service pytest-jobserver.service`, two more units it
-doesn't actually need that will show up as (harmless) "not found" ordering
-warnings in the journal.
+lists `reify-jobserver.service`, one more unit it doesn't actually need that
+will show up as a (harmless) "not found" ordering warning in the journal.
 
 **After running `setup-host.sh`, disable the units that aren't yours:**
 
@@ -281,8 +280,8 @@ start it explicitly the first time. Once running:
   unit, `on` or `off` (case-insensitive, surrounding whitespace ignored).
   Unset means `on`; any other value fails dashboard startup with a
   `ValueError` naming the variable. `off` stops the three background samplers
-  (`dashboard/src/dashboard/loops.py::_burndown_loop`, `::_metrics_loop` and
-  `::_quality_loop`), the only writers of the history the charts read
+  (`dashboard/src/dashboard/loops.py::burndown_loop`, `::metrics_loop` and
+  `::quality_loop`), the only writers of the history the charts read
   (`data/burndown/burndown.db`, `metrics.db`, `quality.db`): every page still
   serves, but that history stops accruing while the switch is off. Leave it
   unset in production; the test suite is what runs with it off. The committed
@@ -323,7 +322,7 @@ private config dir per profile
 `setup-host.sh` §8 wires: `cancel-with-children`, `census`,
 `curate-fused-memories`, `do`, `escalation-watcher`, `factory-init`,
 `hotspot-survey`, `merge-queue`, `orchestrate`, `prd`,
-`recon-escalation-watcher`, `reflect`, `review`, `review-all`,
+`recon-escalation-watcher`, `reflect`, `refile`, `review`, `review-all`,
 `review-briefing`, `spawn`, `study`, `team`, `unblock`,
 `unblock-low-risk`, `warm`. It also removes any legacy `~/.claude/commands/`
 symlinks that pointed into `skills/` so Claude Code does not surface
@@ -535,8 +534,10 @@ paths, so it is never tracked. It lives at
 or wherever `ORCH_VERIFY_HOSTS_FILE` points. Its shape is
 `config/verify-hosts.example.yaml`, with placeholder names: one entry per host
 (ssh alias, Dark-Factory checkout, gate root, wrapper defaults) and under it
-one entry per project (git remote, `config_path`, and `host_config`, the
-per-host YAML below). The parser,
+one entry per project (git remote, `config_path`, `host_config`, the
+per-host YAML below, and `min_free_disk_gib`, the free space each verify there
+needs, default `0` = off; see OPERATIONS.md §"Bringing up or checking a verify
+host"). The parser,
 `orchestrator/src/orchestrator/verify_host_roster_file.py`, refuses an
 unknown key, a duplicated key or an empty document rather than reading fewer
 hosts. Anchors and merge keys (`<<: *anchor`) work as in plain YAML, so hosts

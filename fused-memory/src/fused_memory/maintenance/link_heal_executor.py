@@ -63,6 +63,7 @@ from shared.project_layout import escalation_queue_dir
 from shared.safe_io import atomic_write_text
 from shared.streak import KeyedStreaks
 
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 from fused_memory.maintenance.link_adjudicator import LinkAdjudicator, LinkPair, LinkVerdict
 from fused_memory.maintenance.link_heal import (
     COMPLETION_ACTIONS,
@@ -111,7 +112,6 @@ from fused_memory.maintenance.link_heal_store import (
     MetadataChange,
     StoreReadFailed,
 )
-from fused_memory.middleware._folded_escalation import file_folded_escalation
 
 if TYPE_CHECKING:
     from fused_memory.config.schema import LinkHealConfig

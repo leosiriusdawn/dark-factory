@@ -20,6 +20,8 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, Final
 
 from pydantic import BaseModel, ConfigDict, ValidationError
+from shared.agent_identity import parse_agent_identity
+from shared.external_dep import ExternalDep
 from shared.followup_hold_records import (
     FINDING_SET_HOLD_METADATA_KEY,
     FOLLOWUP_HOLD_METADATA_KEY,
@@ -30,11 +32,11 @@ from shared.followup_hold_records import (
     PromotionCause,
     PromotionRecord,
 )
+from shared.mcp_envelope import McpErrorType
 from shared.project_id import normalize_project_id
-from shared.task_metadata import ExternalDep
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import ACTIVE, TaskStatus
-from shared.task_transitions import ActorClass, derive_actor_class
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends.edge_drop import EdgeDrop
 from fused_memory.backends.task_backend_errors import (
@@ -358,6 +360,8 @@ class DuplicateFollowupHolderError(TaskmasterError):
     Every filing the hold rule matches fails while this lasts, and so does the project's backfill.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.DUPLICATE_FOLLOWUP_HOLDER
+
     def __init__(self, project_id: str, holder_ids: Sequence[int]) -> None:
         self.project_id = project_id
         self.holder_ids = tuple(holder_ids)
@@ -493,7 +497,7 @@ def releases_holder(task: Mapping[str, object], status: str, *, release_holder: 
 
 def may_strip_holder_edge(agent_id: str | None) -> bool:
     """Open question 2: only a human may drop a held task's holder edge through a dependency replacement."""
-    return derive_actor_class(agent_id) is ActorClass.HUMAN
+    return parse_agent_identity(agent_id).actor_class is ActorClass.HUMAN
 
 
 _HOLDER_EDGE_STRIP_HINT = (
@@ -518,9 +522,10 @@ class HolderEdgeStripRefusedError(TaskmasterError):
 
     ``marker`` is the registered key of the holder whose edge would go. The follow-up holder keeps
     its wire token :attr:`ERROR` and its hint; any other holder answers
-    :attr:`REGISTERED_HOLDER_ERROR`. ``error_type`` is this class's name either way.
+    :attr:`REGISTERED_HOLDER_ERROR`. ``error_type`` is its declared code either way.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.HOLDER_EDGE_STRIP_REFUSED
     ERROR: ClassVar[str] = 'followup_holder_edge_strip_refused'
     REGISTERED_HOLDER_ERROR: ClassVar[str] = 'holder_edge_strip_refused'
 
@@ -538,7 +543,7 @@ class HolderEdgeStripRefusedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR if follow_up else self.REGISTERED_HOLDER_ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'task_id': self.task_id,
             'holder_id': self.holder_id,
             'agent_id': self.agent_id,
@@ -653,6 +658,7 @@ class FollowupHolderProtectedError(TaskmasterError):
     ``error == ERROR``.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.FOLLOWUP_HOLDER_PROTECTED
     ERROR: ClassVar[str] = 'followup_holder_protected'
     EVENT: ClassVar[EventType] = EventType.followup_holder_protected
 
@@ -682,7 +688,7 @@ class FollowupHolderProtectedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             **self.event_payload(),
             'hint': _HOLDER_PROTECTED_HINT,
         }
@@ -716,6 +722,7 @@ class HolderProtectedError(TaskmasterError):
     holder. ``attempted_status`` is None for an ``update_task`` refusal.
     """
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.HOLDER_PROTECTED
     ERROR: ClassVar[str] = 'holder_protected'
     EVENT: ClassVar[EventType] = EventType.holder_protected
 
@@ -748,7 +755,7 @@ class HolderProtectedError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             **self.event_payload(),
             'hint': _REGISTERED_HOLDER_PROTECTED_HINT,
         }
@@ -1110,6 +1117,7 @@ _PROMOTION_DEFERRED_HINT = (
 class PromotionDeferredError(TaskmasterError):
     """A human removal of a held task's holder edge that a registered promotion guard deferred."""
 
+    error_type: ClassVar[McpErrorType] = McpErrorType.PROMOTION_DEFERRED
     ERROR: ClassVar[str] = 'followup_promotion_deferred'
 
     def __init__(self, *, task_id: str, holder_id: str, cause: PromotionCause, deferral: PromotionDeferral) -> None:
@@ -1126,7 +1134,7 @@ class PromotionDeferredError(TaskmasterError):
         return {
             'success': False,
             'error': self.ERROR,
-            'error_type': type(self).__name__,
+            'error_type': self.error_type.value,
             'task_id': self.task_id,
             'holder_id': self.holder_id,
             'by': self.cause.value,

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -25,36 +26,49 @@ from _merge_lane_fakes import (
     VerifyScript,
     delegates_to,
     fails,
+    lane_scene_pins,
     passes,
     raises,
 )
 from _narrow_gate_fixtures import REGISTERED_MODULE, SOURCE, NarrowGateRecorder
+from _narrow_remote_host import RUNNABLE_MODULE, NarrowRemoteHost, evidenced_verdict
+from _orch_helpers import git_env_with_ceiling
+from _verify_cache_fixtures import put_pytest_on_path
 from shared.merge_evidence import Evidence, NoEvidence, ScanBlocker, VerdictFacts
 
 from orchestrator.config import GitConfig, OrchestratorConfig, load_config
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.observation import VerdictCapture
+from orchestrator.merge_lane.outcome_facts import MergeBlockCategory, StaleCandidate
 from orchestrator.merge_lane.post_merge_verify import (
     TRIVIAL_PASS_MAIN_RED_REASON_PREFIX,
     run_post_merge_verify,
 )
 from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
-from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_lane.types import (
+    MergeOutcome,
+    MergeRequest,
+    QueuedBranch,
+    TerminalOutcomeRecord,
+)
 from orchestrator.merge_lane.verify_failure_outcome import TRANSIENT_INFRA_REASON_PREFIX
 from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
 from orchestrator.narrow_gate_class import MergeGateResolution, MissReason
-from orchestrator.narrow_gate_plan import NarrowGateDecision
+from orchestrator.narrow_gate_plan import NarrowGateDecision, planned_commands
 from orchestrator.verify import (
     VerifyResult,
     cached_main_baseline_failing_ids,
     narrow_merge_gate_decision,
     seed_main_baseline,
 )
-from orchestrator.verify_cmd import render
+from orchestrator.verify_cmd import parse_config_command, render
+from orchestrator.verify_plan import PlannedRun, ScopeKind, VerifyPlan
 from orchestrator.verify_runner import (
     FLOCK_CONTENTION_CATEGORY,
     UNSCOPED_TYPECHECK_FAILED_CATEGORY,
+    MergeVerifySpec,
     RunnerUnavailable,
     make_flock_contention_result,
 )
@@ -85,10 +99,12 @@ class _Scene:
             'timeouts': {}, 'enospc_retries': {}, 'max_timeouts': 3, 'max_enospc': 1,
         }
         kwargs.update(options)
-        return await run_post_merge_verify(
+        out = await run_post_merge_verify(
             self.git_ops, self.req, self.merge_wt,
             merge_sha=self.merge_sha, verifier=verifier, **kwargs,
         )
+        assert not isinstance(out, MainRedRelease), out
+        return out
 
 
 async def _merged_scene(repo: Path, config: OrchestratorConfig, files: dict[str, str]) -> _Scene:
@@ -120,21 +136,35 @@ async def scene(tmp_path: Path) -> _Scene:
     repo = seed_repo(tmp_path / 'repo')
     config = OrchestratorConfig(
         project_root=repo, git=_git_config(), escalate_preexisting_main_break=False,
-        verify_cross_check_remote_green=True,
+        verify_cross_check_remote_green=True, **lane_scene_pins(),
     )
     return await _merged_scene(repo, config, {'feature.txt': 'feature\n'})
 
 
 class _ScriptedRemote(FakeRemoteRunner):
-    """A remote verify host that answers *result*."""
+    """A remote verify host that answers *result*, recording each spec it is sent in ``specs``."""
 
     def __init__(self, result: VerifyResult, name: str = 'laptop') -> None:
         super().__init__(name)
         self.result = result
+        self.specs: list[MergeVerifySpec] = []
 
     async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
         self.calls.append(merge_sha)
+        self.specs.append(spec)
         return self.result
+
+
+class _EvidencingRemote(_ScriptedRemote):
+    """A remote verify host that runs the narrow plan it is sent and answers it with its evidence."""
+
+    def __init__(self, name: str = 'laptop') -> None:
+        super().__init__(passes().result, name)
+
+    async def run_merge_verify(self, merge_sha: str, spec: Any) -> VerifyResult:
+        await super().run_merge_verify(merge_sha, spec)
+        assert spec.narrow_gate is not None, 'the narrow decision did not ride the spec'
+        return evidenced_verdict(spec.narrow_gate)
 
 
 class _ContentionEscalations(RecordingEscalations):
@@ -142,6 +172,18 @@ class _ContentionEscalations(RecordingEscalations):
 
     def get_by_task(self, task_id: str, **filters: Any) -> list[Any]:
         return []
+
+
+class _PruneRecordingGitOps(GitOps):
+    """The scene's GitOps, recording each stale merge-worktree prune the dispatcher asks for."""
+
+    def __init__(self, config: GitConfig, project_root: Path) -> None:
+        super().__init__(config, project_root)
+        self.prunes: list[Any] = []
+
+    async def prune_stale_merge_worktrees(self, keep: Any = None) -> list[str]:
+        self.prunes.append(keep)
+        return await super().prune_stale_merge_worktrees(keep=keep)
 
 
 def _enospc() -> VerifyScript:
@@ -179,6 +221,7 @@ class TestRunPostMergeVerify:
             'Post-merge verification failed: 2 failed [category: test_failure]',
         ), outcome.reason
         assert outcome.failure_category == 'test_failure'
+        assert outcome.stale_candidate is None
         assert not scene.merge_wt.exists()
 
     async def test_the_disk_guard_short_circuits_without_a_verify(self, scene: _Scene) -> None:
@@ -211,6 +254,24 @@ class TestRunPostMergeVerify:
         assert outcome.reason.startswith('Transient infrastructure failure (disk pressure): ')
         assert verifier.verified == [TASK_ID]
 
+    async def test_a_remote_enospc_red_benches_the_host_instead_of_retrying_it(
+        self, scene: _Scene,
+    ) -> None:
+        """Task 7038 test (e): a remote out of disk is unavailable, not pruned-and-retried."""
+        git_ops = _PruneRecordingGitOps(_git_config(), scene.git_ops.project_root)
+        scene.git_ops = git_ops
+        remote = _ScriptedRemote(_enospc().result)
+        budget: dict[str, int] = {}
+
+        with pytest.raises(RunnerUnavailable) as excinfo:
+            await scene.verify(FakeVerifier(), runner=remote, enospc_retries=budget)
+
+        assert excinfo.value.kind == 'host_disk_pressure'
+        assert repr(remote.name) in str(excinfo.value)
+        assert remote.calls == [scene.merge_sha]
+        assert budget == {}
+        assert git_ops.prunes == []
+
     async def test_a_flock_contention_red_keeps_its_own_arm(self, scene: _Scene) -> None:
         remote = _ScriptedRemote(make_flock_contention_result('laptop', 111, 222))
         escalations = _ContentionEscalations()
@@ -226,6 +287,86 @@ class TestRunPostMergeVerify:
         [alarm] = escalations.filed
         assert alarm.category == 'verify_worktree_contention'
         assert alarm.level == 2
+
+
+def _rev_parse(repo: Path, rev: str) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', rev], cwd=repo, env=git_env_with_ceiling(repo),
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+async def _move_the_branch(scene: _Scene) -> None:
+    """Commit again on the task branch, as task 3618's steward did mid-verify."""
+    (scene.req.worktree / 'fix.txt').write_text('fix\n')
+    assert await scene.git_ops.commit(scene.req.worktree, 'Fix the bug') is not None
+
+
+def _finalized_data(outcome: MergeOutcome) -> dict[str, Any]:
+    """The ``merge_finalized`` payload a request settled with *outcome* writes."""
+    record = TerminalOutcomeRecord.of_outcome(
+        request_id='mr-1', task_id=TASK_ID, branch=f'task/{TASK_ID}', snapshot_tip=None,
+        generation=1, outcome=outcome, lane=None, route=None,
+    )
+    return record.merge_finalized_data(absorbed_request_ids=[], queue_to_land_secs=None)
+
+
+@pytest.mark.asyncio
+class TestARedOfAnOvertakenCandidate:
+    """A red of a candidate its branch has moved past is stale, not the branch's fault (task 3962)."""
+
+    async def test_the_red_is_reported_stale_with_both_tips(self, scene: _Scene) -> None:
+        await _move_the_branch(scene)
+        repo = scene.git_ops.project_root
+        red = fails(category='test_failure', summary='2 failed')
+        verifier = FakeVerifier(red)
+
+        outcome = await scene.verify(verifier)
+
+        assert outcome is not None and outcome.status == 'blocked'
+        assert outcome.block_category is MergeBlockCategory.POST_MERGE_VERIFY
+        stale = StaleCandidate(
+            verified_tip=_rev_parse(repo, f'{scene.merge_sha}^2'),
+            live_tip=_rev_parse(repo, f'task/{TASK_ID}'),
+        )
+        assert outcome.stale_candidate == stale
+        assert stale.verified_tip in outcome.reason
+        assert stale.live_tip in outcome.reason
+        assert outcome.failure_category == 'test_failure'
+        assert outcome.failure_cause_hint == red.result.cause_hint
+        assert verifier.investigations == []
+        assert not scene.merge_wt.exists()
+
+    async def test_the_merge_finalized_row_names_both_tips(self, scene: _Scene) -> None:
+        await _move_the_branch(scene)
+
+        outcome = await scene.verify(FakeVerifier(fails(category='test_failure', summary='2 failed')))
+
+        assert outcome is not None and outcome.stale_candidate is not None
+        assert _finalized_data(outcome) == {
+            **_finalized_data(MergeOutcome('blocked', reason=outcome.reason)),
+            'stale_verified_tip': outcome.stale_candidate.verified_tip,
+            'stale_live_tip': outcome.stale_candidate.live_tip,
+        }
+
+    async def test_a_batch_owner_red_is_left_to_the_culprit_scan(self, scene: _Scene) -> None:
+        await _move_the_branch(scene)
+
+        outcome = await scene.verify(
+            FakeVerifier(fails(category='test_failure', summary='2 failed')), chain_items=2,
+        )
+
+        assert outcome is not None and outcome.status == 'blocked'
+        assert outcome.stale_candidate is None
+
+    async def test_a_spent_enospc_red_keeps_its_transient_infra_hold(self, scene: _Scene) -> None:
+        await _move_the_branch(scene)
+
+        outcome = await scene.verify(FakeVerifier(_enospc()), enospc_retries={TASK_ID: 1})
+
+        assert outcome is not None
+        assert outcome.reason.startswith('Transient infrastructure failure (disk pressure): ')
+        assert outcome.stale_candidate is None
 
 
 @pytest.mark.asyncio
@@ -477,10 +618,10 @@ class _RecordingEventStore:
 class _NarrowLane:
     """A repo whose main registers one module, with the narrow merge gate configured for its docs."""
 
-    def __init__(self, tmp_path: Path) -> None:
+    def __init__(self, tmp_path: Path, module: dict[str, str] = REGISTERED_MODULE) -> None:
         self.tmp_path = tmp_path
         self.repo = seed_repo(tmp_path / 'repo', RepoSeed(
-            files=(('README.md', '# Test\n'), ('docs/a.md', 'a\n'), *REGISTERED_MODULE.items()),
+            files=(('README.md', '# Test\n'), ('docs/a.md', 'a\n'), *module.items()),
             message='Initial commit',
         ))
         self.events = _RecordingEventStore()
@@ -497,6 +638,7 @@ class _NarrowLane:
             'escalate_preexisting_main_break': False,
             'verify_cross_check_remote_green': True,
             'narrow_merge_gate': {'enabled': enabled, 'docs_paths': ['docs/**']},
+            'verify_cold_preprovision_command': '',
         }))
         return load_config(path)
 
@@ -545,14 +687,19 @@ class TestNarrowMergeGate:
         [decision] = lane.recorder.decisions
         assert decision is not None and decision.resolution is MergeGateResolution.DOCS
 
-    async def test_a_narrow_verify_never_reaches_the_remote_nor_its_cross_check(self, lane: _NarrowLane) -> None:
+    async def test_a_narrow_verify_runs_on_the_handed_remote_without_a_cross_check(self, lane: _NarrowLane) -> None:
         scene, base = await lane.merge(_DOCS)
-        remote = _ScriptedRemote(passes().result)
+        remote = _EvidencingRemote()
 
         assert await lane.verify(scene, narrow_gate_base=base, runner=remote) is None
-        assert remote.calls == []
-        [decision] = lane.recorder.decisions
-        assert decision is not None and decision.resolution is MergeGateResolution.DOCS
+
+        assert remote.calls == [scene.merge_sha]
+        [spec] = remote.specs
+        assert spec.narrow_gate is not None
+        assert spec.narrow_gate.decision() == await _docs_decision(scene, base)
+        assert lane.recorder.decisions == [], 'neither a local narrow run nor a cross-check ran'
+        [event] = lane.resolutions()
+        assert (event['resolution'], event['runner']) == ('docs_gate', 'laptop')
 
     async def test_the_resolution_is_recorded_with_what_ran(self, lane: _NarrowLane) -> None:
         scene, base = await lane.merge(_DOCS)
@@ -564,10 +711,11 @@ class TestNarrowMergeGate:
         assert _rendered(decision)
         assert {key: event[key] for key in (
             'resolution', 'decided', 'changed_paths', 'commands', 'passed', 'base_sha', 'decided_by', 'merge_sha',
+            'runner',
         )} == {
             'resolution': 'docs_gate', 'decided': 'docs_gate', 'changed_paths': ['docs/x.md'],
             'commands': _rendered(decision), 'passed': True, 'base_sha': base, 'decided_by': 'merge_verify',
-            'merge_sha': scene.merge_sha,
+            'merge_sha': scene.merge_sha, 'runner': 'local',
         }
         assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
 
@@ -634,6 +782,45 @@ class TestNarrowMergeGate:
         assert lane.resolutions() == []
 
 
+@pytest.mark.asyncio
+class TestANarrowGateOnARealRemote:
+    """Task 14033 PROOF rows 1 and 2, through a real RemoteRunner (``_narrow_remote_host.py``)."""
+
+    async def test_an_unevidenced_remote_pass_never_lands(self, lane: _NarrowLane) -> None:
+        scene, base = await lane.merge(_DOCS)
+        # The host's scoped verify answers the narrow resolution with no plan and no units.
+        host = NarrowRemoteHost(lane.repo, scene.req.config, run_scoped=NarrowGateRecorder())
+
+        with pytest.raises(RunnerUnavailable) as refused:
+            await lane.verify(scene, narrow_gate_base=base, runner=host.runner)
+
+        assert refused.value.kind == 'no_verdict'
+        assert len(host.verdicts) == 1 and host.verdicts[0].passed
+        assert lane.resolutions() == []
+        assert scene.merge_wt.exists(), 'the merge worktree is the caller\'s to clean'
+
+    async def test_a_docs_merge_lands_on_the_remote_running_exactly_its_plan(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        lane = _NarrowLane(tmp_path, RUNNABLE_MODULE)
+        monkeypatch.setenv('ORCH_PROJECT_ROOT', str(lane.repo))
+        put_pytest_on_path(tmp_path, monkeypatch)
+        scene, base = await lane.merge(_DOCS)
+        decision = await _docs_decision(scene, base)
+        assert decision.plan is not None
+        host = NarrowRemoteHost(lane.repo, scene.req.config)
+
+        assert await lane.verify(scene, narrow_gate_base=base, runner=host.runner) is None
+
+        [verdict] = host.verdicts
+        assert verdict.plan == decision.plan.to_dict()
+        assert verdict.case_timings
+        [event] = lane.resolutions()
+        assert (event['resolution'], event['runner']) == ('docs_gate', 'laptop')
+        assert event['commands'] == list(planned_commands(decision.plan))
+        assert lane.recorder.decisions == []
+
+
 async def _docs_decision(scene: _Scene, base: str) -> NarrowGateDecision:
     decision = await narrow_merge_gate_decision(
         scene.merge_wt, scene.req.config, base_sha=base, merge_sha=scene.merge_sha,
@@ -642,27 +829,56 @@ async def _docs_decision(scene: _Scene, base: str) -> NarrowGateDecision:
     return decision
 
 
+def _too_large_for_one_remote_argument(decision: NarrowGateDecision) -> NarrowGateDecision:
+    """*decision* with a guard run scoped to enough targets that its wire spec passes MAX_ARG_STRLEN."""
+    assert decision.plan is not None
+    targets = tuple(f'pkg/tests/test_whole_tree_guard_family_case_{case:05d}.py' for case in range(1500))
+    guard = PlannedRun(
+        'pkg', parse_config_command(f'cd pkg && uv run pytest {" ".join(targets)}'), ScopeKind.FILE_SCOPED,
+        'pytest: docs_gate: an outsized whole-tree guard family', scoped_targets=targets,
+    )
+    return NarrowGateDecision(
+        decision.classification, VerifyPlan(runs=(*decision.plan.runs, guard)), decision.changed_paths,
+    )
+
+
 @pytest.mark.asyncio
 class TestDecidedGate:
-    """Task 6661: a gate the caller already decided runs as handed, on the local host."""
+    """Task 6661: a gate the caller already decided runs as handed, on the host it was handed (task 14033)."""
 
-    async def test_a_decided_docs_gate_runs_locally_as_handed_and_is_recorded(self, lane: _NarrowLane) -> None:
+    async def test_a_decided_docs_gate_runs_on_the_handed_remote_and_is_recorded(self, lane: _NarrowLane) -> None:
         scene, base = await lane.merge(_DOCS)
         decision = await _docs_decision(scene, base)
-        remote = _ScriptedRemote(passes().result)
+        remote = _EvidencingRemote()
+
+        assert await lane.verify(scene, decided_gate=DecidedGate(decision, base_sha=base), runner=remote) is None
+
+        assert remote.calls == [scene.merge_sha]
+        [spec] = remote.specs
+        assert spec.narrow_gate is not None and spec.narrow_gate.decision() == decision
+        assert lane.recorder.decisions == []
+        [event] = lane.resolutions()
+        assert {key: event[key] for key in (
+            'decided', 'changed_paths', 'commands', 'passed', 'base_sha', 'decided_by', 'runner',
+        )} == {
+            'decided': 'docs_gate', 'changed_paths': list(decision.changed_paths),
+            'commands': _rendered(decision), 'passed': True, 'base_sha': base, 'decided_by': 'reverify_gate',
+            'runner': 'laptop',
+        }
+        assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
+
+    async def test_a_gate_too_large_for_one_remote_argument_runs_on_the_local_host(self, lane: _NarrowLane) -> None:
+        # Task 14033: the spec rides one shell-quoted ssh argument; past the limit the spawn fails E2BIG.
+        scene, base = await lane.merge(_DOCS)
+        decision = _too_large_for_one_remote_argument(await _docs_decision(scene, base))
+        remote = _EvidencingRemote()
 
         assert await lane.verify(scene, decided_gate=DecidedGate(decision, base_sha=base), runner=remote) is None
 
         assert remote.calls == []
         assert lane.recorder.decisions == [decision]
         [event] = lane.resolutions()
-        assert {key: event[key] for key in (
-            'decided', 'changed_paths', 'commands', 'passed', 'base_sha', 'decided_by',
-        )} == {
-            'decided': 'docs_gate', 'changed_paths': list(decision.changed_paths),
-            'commands': _rendered(decision), 'passed': True, 'base_sha': base, 'decided_by': 'reverify_gate',
-        }
-        assert isinstance(event['duration_ms'], int) and event['duration_ms'] >= 0
+        assert (event['resolution'], event['runner']) == ('docs_gate', 'local')
 
     @pytest.mark.parametrize('other', ['history_leg_command', 'narrow_gate_base'])
     async def test_a_decided_gate_is_exclusive_with_the_other_gate_inputs(

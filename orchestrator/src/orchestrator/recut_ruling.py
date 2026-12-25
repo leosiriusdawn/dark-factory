@@ -288,7 +288,7 @@ def first_enqueue_cleared(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
 async def issue_ruling(
     ruling: RecutRuling,
     *,
-    persist: Callable[[dict[str, Any]], Awaitable[bool]],
+    persist: Callable[[dict[str, Any]], Awaitable[None]],
 ) -> str | None:
     """Persist *ruling*; the failure reason, or None once it is durable."""
     return await _persist_failure(persist, ruling_patch(ruling))
@@ -317,7 +317,7 @@ async def reassert_ruling(
     task: dict[str, Any],
     ruling: RecutRuling,
     *,
-    persist: Callable[[dict[str, Any]], Awaitable[bool]],
+    persist: Callable[[dict[str, Any]], Awaitable[None]],
 ) -> str | None:
     """Re-issue *ruling* if *task* dropped it; the failure reason, or None.
 
@@ -339,7 +339,7 @@ async def enforce_recut_ruling(
     task: dict[str, Any],
     *,
     ops: PriorIncarnationOps,
-    persist: Callable[[dict[str, Any]], Awaitable[bool]],
+    persist: Callable[[dict[str, Any]], Awaitable[None]],
     now: datetime,
 ) -> RecutGateResult:
     """Execute a pending ruling: park, prove nothing survives, then record it.
@@ -363,7 +363,7 @@ async def _execute(
     ruling: RecutRuling,
     metadata: Mapping[str, Any] | None,
     ops: PriorIncarnationOps,
-    persist: Callable[[dict[str, Any]], Awaitable[bool]],
+    persist: Callable[[dict[str, Any]], Awaitable[None]],
     now: datetime,
 ) -> RecutGateResult:
     try:
@@ -392,7 +392,7 @@ async def _execute(
 
 
 async def _drop_early_start_mark(
-    task_id: str, persist: Callable[[dict[str, Any]], Awaitable[bool]],
+    task_id: str, persist: Callable[[dict[str, Any]], Awaitable[None]],
 ) -> dict[str, Any]:
     """The mark-drop patch once it is written, else empty.
 
@@ -418,13 +418,13 @@ async def _surviving_evidence(ops: PriorIncarnationOps, task_id: str) -> tuple[s
 
 
 async def _persist_failure(
-    persist: Callable[[dict[str, Any]], Awaitable[bool]], patch: dict[str, Any],
+    persist: Callable[[dict[str, Any]], Awaitable[None]], patch: dict[str, Any],
 ) -> str | None:
     try:
-        stored = await persist(patch)
+        await persist(patch)
     except Exception as exc:
         return f'the task store raised {exc!r}'
-    return None if stored else 'the task store reported failure'
+    return None
 
 
 def _refused(

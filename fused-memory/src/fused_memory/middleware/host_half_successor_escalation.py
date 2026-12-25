@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 
-from fused_memory.middleware._folded_escalation import file_folded_escalation
+from fused_memory.escalators.folded_escalation import file_folded_escalation
 
 logger = logging.getLogger(__name__)
 

@@ -292,6 +292,15 @@ dependency, this is an ordinary start, unchanged.
   read-back), the feature pauses itself, emits `early_start_paused` and raises one escalation; it resumes when the
   operator switches it off and on, or at a restart. Refusals that are expected (tips that do not merge together, an
   attempt no longer sealed, a replay that would conflict) do not count toward the pause.
+- **A conflict with main alone** (task 14698). A task whose own commits are confirmed to conflict when replayed onto
+  main, with what that replay carries (5.5), is offered only ordinary starts. This is the storm escape's restriction, through the same one
+  mechanism, and the storm escape is named first when both apply. Holder changes do not end it, and it survives a
+  restart. It is re-checked in the read step of a pass that has a sealed task, at most once per
+  `early_start.settle_poll_secs`, against the task's branch tip, its stack-base record and main's content at the
+  conflicted paths. Only when one of those moved is the replay run again. It is lifted when that replay is clean or
+  the branch is gone, and it lapses `early_start.main_conflict_retry_secs` after the refusal that confirmed it. A
+  lift forgets the task's remembered refusals. A probe that cannot answer, and a conflict with the unlanded work
+  alone, leave the task under the attempt-keyed memory of 5.5.
 
 ### 5.5 The base and the launch
 
@@ -320,8 +329,20 @@ trial replay conflicts, or a ledger write or read-back fails, the start is **aba
 before the keys are released, it is a requeue that does not count, and `early_start_base_refused` carries the
 reason and the tips. A refusal about content (tips that do not merge, a replay that would conflict) is remembered
 for those tips, the task's own included, and the scheduler does not offer that start again until one of the
-attempts changes state. A refusal that can pass by itself (an unreadable tip, a dirty worktree) is retried after
-`early_start.settle_poll_secs`. After a restart every remembered refusal is tried once more.
+attempts changes state. A `replay_conflicts` refusal, at the trial of step 4 or at the re-stack of step 5, is first
+followed by a replay of the task's own commits onto main, pinned once for that probe (task 14698). The own commits
+are cut as the re-stack cuts them (`orchestrator/src/orchestrator/branch_stack.py::own_work_upstream`: main when the
+branch has no record or its recorded base has landed, otherwise the foreign-commit cut). They are selected as
+`git rebase` selects them, leaving out merges and commits already picked onto the upstream, and replayed one commit
+at a time in the object store (`branch_stack.py::replay_in_object_store`). Own commits that sit on an unlanded
+recorded base whose edges are recorded are replayed onto main merged with that base (task 15310,
+`orchestrator/src/orchestrator/main_replay_conflict.py::probe_main_replay`): a later start is built on that work
+again while its task is sealed (5.3, 5.8), so a conflict only for want of it is not a conflict with main. A record
+without edges names no task a start is built on, and replays onto main alone. Main and that base not merging, or
+edges that cannot be read, is no answer. The probe moves no worktree, index or ref and replays no borrowed commit. A conflict there is recorded in the main-replay-conflict ledger and the task
+is offered only ordinary starts (5.4); any other answer changes nothing. A refusal that can pass by itself (an
+unreadable tip, a dirty worktree) is retried after `early_start.settle_poll_secs`. After a restart every remembered
+refusal is tried once more; a confirmed conflict with main alone is restored (5.8).
 
 The agent's brief for such a task names the unmerged work its base contains and says: a failure in code you did not
 change may belong to that work; report it, do not repair it.
@@ -363,8 +384,10 @@ merge", the recovery and unmergeable-branch steps, and the rebase onto main.
    - *a live edge in order:* wait for it to land. With every edge in order the task is **sealed**, and others may
      be built on it. The first time, it emits `early_start_waiting` naming the attempts it waits on.
    The wait holds the slot and the files. Its owners are the live attempts it waits on, named in the runtime state.
-   After `early_start.merge_entry_alert_secs` one escalation names them; it stays open while the wait lasts and is
-   closed when the wait ends. After `early_start.unknown_streak_alert` unknown answers in a row, one escalation.
+   After `early_start.merge_entry_alert_secs` one escalation names them (at once for a main-health fix waiting on
+   a request in a halted merge lane: task 14732, `docs/main-health-fix-run-slot-reserve.md` §6); it stays open
+   while the wait lasts and is closed when the wait ends. After `early_start.unknown_streak_alert` unknown answers
+   in a row, one escalation.
    Neither is a gating escalation.
 3. **When no edge is live or unknown:** commit any uncommitted work; replay the task's own commits onto main
    (always: the base is a commit made for the purpose and is never on main). A conflict leaves the replay paused
@@ -374,6 +397,40 @@ merge", the recovery and unmergeable-branch steps, and the rebase onto main.
    starts at main and that no replay is in progress, and only then drops the ledger record. If the agent cannot
    resolve the conflict, or the check fails, the replay is aborted and the task is blocked with an escalation that
    names the conflict.
+
+   **A branch that merged main** (ruling: Leo, 2026-12-20, esc-14423-5; task 14699). The replay above stays the rule
+   for a branch that has not merged main. A branch that has merged main above its base carries main's commits, and
+   its resolutions of them, above the base, so a replay would linearise main's commits and lose those resolutions.
+   Such a branch is instead moved onto main by carrying its resolved tree: one new commit whose tree is the tip's
+   tree and whose only parent is M, the main it merged, so the base never lands. It is carried only when all of these
+   hold, each checked with git
+   (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`):
+   - The branch and main have exactly one merge base, M, and M is not below the base.
+   - The main the base was built on is on M. Every edge tip the base borrowed is on M, or its task landed rebased
+     (task 14988). For a rebased edge, its task's recorded landing commit (the merge_finalized row's merge_sha,
+     carried by the edge's answer from `orchestrator/src/orchestrator/queued_work_settle.py::answer_edges`) is on M, and
+     `git cherry M <tip>` lists at least one commit and no '+'. An empty list refuses, because git cherry skips
+     merges.
+   - Apart from the commits of such rebased edge tips, the base's own build commits are its only commits not on M.
+   - Every other commit of the branch that is not on M lies on the task's own first-parent line, from its tip down
+     to the base.
+   - Every edge answered "landed as built on" in this round.
+   - The worktree has no uncommitted tracked change and no git operation in progress, and HEAD is on the branch.
+
+   Whether the branch merged main is read first, from its record, its branch ref and main alone, before any worktree
+   condition. A branch that never merged main is replayed as above whatever its worktree, so the replay's own reason
+   names any refusal. When that first read fails, the task is blocked with a reason saying its own work could not be
+   read, not that it merged main. The read fails on a record that is absent or unreadable, a recorded base that is
+   not below the tip and is no carried tip, or a failed git read
+   (`orchestrator/src/orchestrator/own_work_replay.py::read_carry_evidence`).
+
+   Otherwise, for a branch found to have merged main, the task is blocked, with an escalation naming the condition
+   that failed; it does not fall back to the replay. The carry (`orchestrator/src/orchestrator/own_work_replay.py::carry_resolved_tree_onto_main`) first keeps
+   the original tip under `refs/dark-factory/settle-carried/<branch>/<tip>`. It moves the branch, and then drops the
+   record, each by compare-and-swap with a read-back, and it puts the branch back if either fails. A carry interrupted
+   after the branch moved is completed at the next settle: the carried commit names the kept tip, so the settle only
+   drops the record. Step 4's rule is unchanged. The tree is byte-identical to the one verified and reviewed, so the
+   review stays valid.
 4. **Verify once more, unless** every edge landed as built on, none was cut, and no conflict was resolved. No
    second review.
 5. **A red verify** (here, or after a re-stack in step 2). The task does not submit. Its workflow goes back from
@@ -436,10 +493,11 @@ empty). Before that, for each `dependency` edge in the old record:
 A `lock` edge in the old record needs no question: if that work is still sealed the new base contains it, and if
 not, the re-stack leaves it out.
 
-If the trial replay of 5.5 conflicts, that start is abandoned and remembered. The task can still take an ordinary
-start when its files are free of writers and of sealed holders; if its replay onto main conflicts there, the
-workflow continues on the old base with the record in place, as today, and the settle resolves the conflict
-(5.6, step 3).
+If the trial replay of 5.5 conflicts, that start is abandoned and remembered. When its own commits also conflict
+with main alone, it is offered only ordinary starts until that conflict is gone or lapses (5.4). The task can still
+take an ordinary start when its files are free of writers and of sealed holders; if its replay onto main conflicts
+there, the workflow continues on the old base with the record in place, as today, and the settle resolves the
+conflict (5.6, step 3).
 
 **A restart.** A task that was working, or waiting at merge entry, goes back to `pending` with its branch, record
 and mark, and takes the path above; a request that was queued when it stopped is recovered and is sealed, so the
@@ -458,7 +516,8 @@ by the task named, in the way that invariant requires, and noted on the schedule
 | Attempts | rebuilt: one per restored hold of a recovered request; every other attempt has ended |
 | "Waiting at merge entry" and its escalation | dropped (task T6): the task starts again and the escalation is closed at start-up |
 | Delivered checks at a tip | dropped (task T4): evaluated again |
-| Remembered base refusals; streak counts | dropped (tasks T4 and T5): the set is tried once more, the streak starts again; each open storm-escape escalation is closed at start-up (task 12881) |
+| Remembered base refusals; streak counts | dropped (tasks T4 and T5): the set is tried once more, except what the next row restores; the streak starts again; each open storm-escape escalation is closed at start-up (task 12881) |
+| Confirmed replay conflicts on main | restored from the main-replay-conflict ledger (task 14698); the last re-check time is dropped, so each is re-checked at the first pass that has a sealed task |
 | Later-start unknowns in a row | dropped (task T7): the row starts again from zero |
 
 ## 6. Design choices (ruled by Leo)
@@ -519,14 +578,18 @@ release drops the attempt's edges. Injected: the attempt state, `depends_on(a, b
 **Ledger** (`branch_stack.py::StackBaseLedger`): the branch-to-base record is unchanged and is written only by the
 code that writes it today. New beside it: the edges `(task, tip, kind)` of a base, keyed by the base commit,
 written once when the base is made and pruned when no branch records that base; a read tells "no record" from
-"cannot read". No task of this plan edits `git_ops.py`.
+"cannot read". Beside them, the main-replay-conflict ledger
+(`orchestrator/src/orchestrator/main_replay_conflict.py::MainReplayConflictLedger`, task 14698): one ref per
+branch under `refs/dark-factory/main-replay-conflict/`, whose commit message is the confirmed conflict, pruned
+with its branch. No task of this plan edits `git_ops.py`.
 
 **Base builder** (new module): `build_base(main, tips) -> commit | refusal(reason, tips)`, object store only,
 asynchronous; it writes the edges of the base it makes.
 
 **Scheduler** (`scheduler.py`): the claim; the dependency answer of
 `orchestrator/src/orchestrator/dependency_verdict.py` widened from exactly one waiting predecessor to "every
-unfinished dependency is sealed"; remembered refusals keyed by the set of attempts; streak counts; the state
+unfinished dependency is sealed"; remembered refusals keyed by the set of attempts; streak counts; the tasks
+confirmed to conflict with main alone (`orchestrator/src/orchestrator/queued_work_main_conflicts.py`); the state
 snapshot keeps `successor_of` and gains `built_on` (task to list) and, per key, writers and sealed holders; the
 blockers in `pin_blocked` and `starvation_detected` say writer or sealed.
 
@@ -539,11 +602,16 @@ replay of own commits in place of any whole-branch rebase while a record exists 
 **Events** (`orchestrator/src/orchestrator/event_store.py`): `early_start_dispatched` (edges, base, main tip),
 `early_start_base_refused` (reason, tips), `early_start_waiting` (the attempts waited on), `early_start_settled`
 (per edge: outcome; `restacks`; `waited_secs`; `conflict_resolved`; `verify_rerun`), `early_start_returned` (the
-dependency), `early_start_paused` (the streak); `lock_acquired` carries `built_on`.
+dependency), `early_start_paused` (the streak), `early_start_main_conflict` (the first own commit that conflicts on
+main alone, its paths, the tip, the record's base, the upstream, main, when it lapses, and whether its ledger
+record was written, since one that was not is lost at a restart),
+`early_start_main_conflict_lifted` (the reason: `resolved`, `branch_gone` or `window_elapsed`); `lock_acquired`
+carries `built_on`.
 
 **Configuration** (the existing `early_start` group): `enabled` (off until the task that turns it on),
 `merge_entry_alert_secs`, `settle_poll_secs`, `unknown_streak_alert`, `requeue_streak_alert`,
-`refusal_streak_pause`. Keys that served only the removed selection and stop are removed with them.
+`refusal_streak_pause`, `main_conflict_retry_secs` (task 14698). Keys that served only the removed selection and
+stop are removed with them.
 
 Invariants:
 
@@ -617,6 +685,12 @@ Invariants:
 | 45 | Switch turned off with tasks in flight | N built on S is implementing; the switch goes off | no new edge is created; N finishes under the settle; S and N keep the key together |
 | 46 | Only a settle keeps its place | an ordinary resubmission, and a request the merge worker puts back, each with an old first-enqueue time | both join at the back, as today |
 | 47 | Re-cut clears the place | D is re-cut (row 36), later finishes and submits | its first-enqueue time is the new submission's |
+| 48 | A conflict with main alone, across holder churn | N's start is refused as `replay_conflicts`; its own commit also conflicts with main alone | one `early_start_main_conflict`; when S is answered and a new sealed S2 holds the file, N is refused as `main_replay_conflict` with no second base refusal; once the file is free N starts ordinarily |
+| 49 | A conflict with main alone, across a restart | as 48, then the orchestrator restarts | the fresh scheduler restores the conflict from its ledger; N is not started on a sealed holder of the file and has no new base refusal |
+| 50 | Main reverts the conflict | as 48 or 49, then main's commit puts the file back | at the first pass after `settle_poll_secs`, `early_start_main_conflict_lifted` (`resolved`); N's remembered refusals are forgotten; N starts on queued work again |
+| 51 | A conflict with the holder's tip alone | N's own commits conflict with S's tip and replay cleanly onto main | no suppression; the refusal is remembered as in 41 and a change of S's attempt offers the start again |
+| 52 | A probe that fails | git fails during the probe on main alone | the start is abandoned as in 41; no suppression |
+| 53 | A conflict on main only for want of a dependency's work | D is stacked on a base built on sealed dependency P; D's own commit edits a file P added; D's start built on P and a sealed S is refused as `replay_conflicts` | no `early_start_main_conflict`; the refusal is remembered as in 41; once S lands D starts built on P alone |
 
 ## 9. Decomposition plan
 
@@ -757,6 +831,14 @@ task picture, the narrowed tier condition.
    on it. Suggested: no in this plan (the escalation of 5.6 names it); gate 2 reports how often it happened.
 5. Whether the remote verify hosts and the verify-result cache need anything for a branch whose base is not on
    main. Suggested: check in T5's harness test; the base commit is an ordinary commit in the object store.
+6. The re-stacks still replay `<recorded base>..HEAD` for a branch that merged main: the settle's re-stack in step 2
+   of 5.6 (`orchestrator/src/orchestrator/queued_work_settle.py::QueuedWorkSettle._restack`) and the later start's
+   trial. For such a branch that range also holds main's commits, so the re-stack loses the merge resolutions and
+   conflicts. Section 5.6 step 3's carry covers only the move onto main. Follow-up: task 14702. The
+   main-replay-conflict probe of 5.5 (task 14698) replays the same range onto main, so it confirms a branch
+   that merged main as a conflict on main while the re-stack replays main's commits. Task 14702's change to the
+   re-stack must change the probe with it (`orchestrator/src/orchestrator/branch_stack.py::replay_in_object_store`,
+   `::own_work_upstream`).
 
 ## 15. What changed from the first draft (critic, 2026-12-03)
 

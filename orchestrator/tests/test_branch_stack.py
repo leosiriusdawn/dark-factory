@@ -17,6 +17,7 @@ Fixture shape (``stacked`` fixture):
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import FrozenInstanceError, dataclass
 from pathlib import Path
@@ -27,17 +28,32 @@ from _git_fixtures import GitScene, copy_scene
 from _stacked_repo import (
     CONFLICTING_RESTACK_SCENE,
     D_FILE,
+    F_FILE,
+    G_FILE,
     P_FILE,
     RESTACK_SCENE,
+    FailingGitRunner,
+    ReplayScene,
     RestackScene,
+    build_borrowed_conflict_replay,
+    build_clean_replay,
+    build_conflicting_replay,
+    build_merge_only_replay,
+    build_merged_main_replay,
+    build_picked_replay,
+    build_reverted_line_replay,
     copy_restack_scene,
+    fail_git_calls_starting,
+    make_repo,
 )
 
 from orchestrator.branch_stack import (
     ORPHANED_EDGES_GRACE_SECS,
     BaseEdge,
     BaseEdgesRead,
+    CherryRead,
     EdgeKind,
+    ObjectStoreReplay,
     RestackBlocked,
     RestackConflict,
     RestackOutcome,
@@ -49,16 +65,21 @@ from orchestrator.branch_stack import (
     StackInspectionError,
     StackRecordState,
     StackTarget,
+    TreeMergeOutcome,
     base_owners,
     foreign_commit_cut,
+    merge_in_object_store,
+    own_work_upstream,
+    read_cherry,
     rebase_own_delta,
+    replay_in_object_store,
     restack_failure,
     restack_own_delta,
     restack_trial,
 )
 from orchestrator.config import GitConfig
 from orchestrator.git_ops import GitOps, _run
-from orchestrator.ref_ledger import GitRunner
+from orchestrator.ref_ledger import GitReadError, GitRunner
 
 pytestmark = pytest.mark.medium
 
@@ -263,20 +284,6 @@ class TestStackBaseLedger:
 # ---------------------------------------------------------------------------
 
 
-def _runner_failing(*prefix: str, seen: list[list[str]] | None = None) -> GitRunner:
-    """The real runner, except that a git call whose arguments start with
-    *prefix* answers rc 128; every call is appended to *seen* when given."""
-
-    async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
-        if seen is not None:
-            seen.append(list(cmd))
-        if prefix and tuple(cmd[1:1 + len(prefix)]) == prefix:
-            return 128, '', 'fatal: injected failure'
-        return await _run(cmd, cwd=cwd)
-
-    return run
-
-
 def _runner_pausing_after(*prefix: str, then: Callable[[], Awaitable[None]]) -> GitRunner:
     """The real runner, except that once a git call whose arguments start with
     *prefix* has run, it awaits *then* before answering."""
@@ -327,7 +334,7 @@ class TestStackBaseRead:
         self, stacked: Stacked,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record('task/M', stacked.p_tip)
-        ledger = StackBaseLedger(stacked.repo, _runner_failing('for-each-ref'))
+        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
 
         read = await ledger.read('task/M')
 
@@ -366,19 +373,19 @@ class TestStackBaseRead:
         self, stacked: Stacked,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record('task/M', stacked.p_tip)
-        seen: list[list[str]] = []
-        ledger = StackBaseLedger(stacked.repo, _runner_failing(seen=seen))
+        recording = FailingGitRunner()
+        ledger = StackBaseLedger(stacked.repo, recording)
 
         read = await ledger.ensure_record('task/M', stacked.p_tip)
 
         assert read.state is StackRecordState.RECORDED
         assert read.base == stacked.p_tip
-        assert not [cmd for cmd in seen if 'update-ref' in cmd]
+        assert not [cmd for cmd in recording.calls if 'update-ref' in cmd]
 
     async def test_ensure_record_whose_write_fails_reads_back_without_the_base(
         self, stacked: Stacked,
     ) -> None:
-        ledger = StackBaseLedger(stacked.repo, _runner_failing('update-ref'))
+        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref'))
 
         read = await ledger.ensure_record('task/M', stacked.p_tip)
 
@@ -498,7 +505,7 @@ class TestBaseEdges:
         self, stacked: Stacked,
     ) -> None:
         await StackBaseLedger(stacked.repo, _run).record_edges(stacked.m_tip, _edges(stacked))
-        ledger = StackBaseLedger(stacked.repo, _runner_failing('for-each-ref'))
+        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
 
         read = await ledger.edges_of(stacked.m_tip)
 
@@ -567,21 +574,21 @@ class TestBaseEdges:
         first = _edges(stacked)
         second = frozenset({BaseEdge('9', stacked.m_tip, EdgeKind.LOCK)})
         await StackBaseLedger(stacked.repo, _run).record_edges(stacked.m_tip, first)
-        seen: list[list[str]] = []
-        ledger = StackBaseLedger(stacked.repo, _runner_failing(seen=seen))
+        recording = FailingGitRunner()
+        ledger = StackBaseLedger(stacked.repo, recording)
 
         read = await ledger.record_edges(stacked.m_tip, second)
 
         edges_prefix = f'{ledger.edges_ref_prefix(stacked.m_tip)}edges/'
         assert not [
-            cmd for cmd in seen
+            cmd for cmd in recording.calls
             if cmd[1:2] == ['update-ref'] and any(arg.startswith(edges_prefix) for arg in cmd)
         ]
         assert read.names(first)
         assert not read.names(second)
 
     async def test_a_failing_write_reads_back_without_the_edges(self, stacked: Stacked) -> None:
-        ledger = StackBaseLedger(stacked.repo, _runner_failing('update-ref'))
+        ledger = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref'))
 
         read = await ledger.record_edges(stacked.m_tip, _edges(stacked))
 
@@ -591,7 +598,7 @@ class TestBaseEdges:
     async def test_a_partial_write_reads_back_short_of_the_edges(self, stacked: Stacked) -> None:
         prefix = StackBaseLedger(stacked.repo, _run).edges_ref_prefix(stacked.m_tip)
         ledger = StackBaseLedger(
-            stacked.repo, _runner_failing('update-ref', f'{prefix}edges/lock/P'),
+            stacked.repo, FailingGitRunner('update-ref', f'{prefix}edges/lock/P'),
         )
 
         read = await ledger.record_edges(stacked.m_tip, _edges(stacked))
@@ -716,7 +723,7 @@ class TestBaseEdgesPrune:
     ) -> None:
         ledger = StackBaseLedger(stacked.repo, _run)
         await ledger.record_edges(stacked.m_tip, _edges(stacked))
-        failing = StackBaseLedger(stacked.repo, _runner_failing('update-ref', '-d'))
+        failing = StackBaseLedger(stacked.repo, FailingGitRunner('update-ref', '-d'))
 
         with caplog.at_level(logging.INFO, logger='orchestrator.branch_stack'):
             await failing.prune_orphans(now=await _grace_ends(stacked, stacked.m_tip))
@@ -779,7 +786,7 @@ class TestBaseEdgesPrune:
     async def test_a_failing_listing_prunes_nothing(self, stacked: Stacked) -> None:
         ledger = StackBaseLedger(stacked.repo, _run)
         await ledger.record_edges(stacked.m_tip, _edges(stacked))
-        failing = StackBaseLedger(stacked.repo, _runner_failing('for-each-ref'))
+        failing = StackBaseLedger(stacked.repo, FailingGitRunner('for-each-ref'))
 
         assert await failing.prune_orphans(now=await _grace_ends(stacked, stacked.m_tip)) == ()
 
@@ -896,6 +903,77 @@ class TestForeignCommitCut:
     ) -> None:
         with pytest.raises(StackInspectionError):
             await _cut(stacked, tip='deadbeef' * 5, base=stacked.p_tip)
+
+
+# ---------------------------------------------------------------------------
+# read_cherry
+# ---------------------------------------------------------------------------
+
+
+async def _branch_with_one_commit_picked(s: Stacked) -> tuple[str, str, str]:
+    """task/X from main with x1 then x2; x1 is cherry-picked onto a moved main.
+
+    Main moves first so the pick is a new sha: picked onto x1's own parent in
+    the same second, it would reproduce x1 exactly and make x1 an ancestor.
+    Returns (x1, x2, x tip), the BRANCH-side shas.
+    """
+    x_wt = await _add_branch(s.git_ops, 'X', 'main')
+    x1 = await _commit_file(x_wt, 'x1.txt', 'x1\n')
+    x2 = await _commit_file(x_wt, 'x2.txt', 'x2\n')
+    await _commit_file(s.repo, 'moved.txt', 'main moved\n')
+    await _git(s.repo, 'cherry-pick', x1)
+    assert await _rev_parse(s.repo, 'main') != x1
+    return x1, x2, x2
+
+
+@pytest.mark.asyncio
+class TestReadCherry:
+    async def test_names_the_equivalent_and_the_missing_branch_commits(
+        self, stacked: Stacked,
+    ) -> None:
+        x1, x2, x_tip = await _branch_with_one_commit_picked(stacked)
+
+        read = await read_cherry(_run, stacked.repo, upstream='main', head=x_tip)
+
+        assert read == CherryRead(equivalent=(x1,), missing=(x2,))
+
+    async def test_a_limit_lists_only_the_commits_above_it(self, stacked: Stacked) -> None:
+        x1, x2, x_tip = await _branch_with_one_commit_picked(stacked)
+
+        read = await read_cherry(_run, stacked.repo, upstream='main', head=x_tip, limit=x1)
+
+        assert read == CherryRead(equivalent=(), missing=(x2,))
+
+    async def test_a_head_whose_only_commit_beyond_upstream_is_a_merge_lists_nothing(
+        self, stacked: Stacked,
+    ) -> None:
+        x_wt = await _add_branch(stacked.git_ops, 'X', 'main')
+        await _commit_file(stacked.repo, 'c.txt', 'main moved\n')
+        await _git(x_wt, 'merge', '--no-ff', '-m', 'merge main', 'main')
+        x_tip = await _rev_parse(x_wt, 'HEAD')
+        assert (await _git(stacked.repo, 'rev-list', x_tip, '^main')).split() == [x_tip]
+
+        read = await read_cherry(_run, stacked.repo, upstream='main', head=x_tip)
+
+        assert read == CherryRead(equivalent=(), missing=())
+
+    async def test_a_failed_read_raises(self, stacked: Stacked) -> None:
+        with pytest.raises(GitReadError):
+            await read_cherry(_run, stacked.repo, upstream='main', head='refs/heads/no-such')
+
+    @pytest.mark.parametrize('bad', [f'? {"b" * 40}', '-', f'+{"b" * 40}'])
+    async def test_a_line_it_cannot_parse_raises_naming_it(self, tmp_path: Path, bad: str) -> None:
+        """A misparse is never read as containment: one line that is not
+        ``- <sha>`` or ``+ <sha>`` refuses the whole read, even after a good one."""
+
+        async def run(cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+            assert cmd == ['git', 'cherry', 'main', 'x-tip']
+            return 0, f'- {"a" * 40}\n{bad}\n', ''
+
+        with pytest.raises(GitReadError) as raised:
+            await read_cherry(run, tmp_path, upstream='main', head='x-tip')
+
+        assert f'unexpected line {bad!r}' in str(raised.value)
 
 
 # ---------------------------------------------------------------------------
@@ -1221,3 +1299,275 @@ class TestRestackResult:
     def test_a_restacked_result_has_no_failure(self) -> None:
         with pytest.raises(ValueError):
             restack_failure(_result(RestackOutcome.RESTACKED, new_tip='d' * 40))
+
+
+# ---------------------------------------------------------------------------
+# own_work_upstream and replay_in_object_store (task 14698): the re-stack's
+# cut rule, and its per-commit replay done in the object store only.
+# ---------------------------------------------------------------------------
+
+
+async def _upstream_of_m(s: Stacked, record: StackBaseRead) -> str:
+    return await own_work_upstream(
+        _run, s.repo, tip=s.m_tip, main=await _rev_parse(s.repo, 'main'), record=record,
+    )
+
+
+@pytest.mark.asyncio
+class TestOwnWorkUpstream:
+    async def test_no_record_is_main(self, stacked: Stacked) -> None:
+        upstream = await _upstream_of_m(stacked, StackBaseRead(StackRecordState.ABSENT))
+
+        assert upstream == await _rev_parse(stacked.repo, 'main')
+
+    async def test_a_landed_base_is_main(self, stacked: Stacked) -> None:
+        await _git(stacked.repo, 'merge', '--no-ff', '-m', 'land P', 'task/P')
+        record = StackBaseRead(StackRecordState.RECORDED, stacked.p_tip)
+
+        upstream = await _upstream_of_m(stacked, record)
+
+        assert upstream == await _rev_parse(stacked.repo, 'main')
+
+    async def test_an_unlanded_base_below_the_own_commits_is_the_foreign_cut(
+        self, stacked: Stacked,
+    ) -> None:
+        record = StackBaseRead(StackRecordState.RECORDED, stacked.p_tip)
+
+        upstream = await _upstream_of_m(stacked, record)
+
+        assert upstream == stacked.p_tip
+        assert upstream == await _cut(stacked, tip=stacked.m_tip, base=stacked.p_tip)
+
+    async def test_a_base_the_branch_carries_no_commit_of_is_main(
+        self, stacked: Stacked,
+    ) -> None:
+        x_wt = await _add_branch(stacked.git_ops, 'X', 'main')
+        x_tip = await _commit_file(x_wt, 'x1.txt', 'x1\n')
+        record = StackBaseRead(StackRecordState.RECORDED, x_tip)
+
+        upstream = await _upstream_of_m(stacked, record)
+
+        assert upstream == await _rev_parse(stacked.repo, 'main')
+
+    async def test_an_unreadable_record_raises(self, stacked: Stacked) -> None:
+        record = StackBaseRead(StackRecordState.UNREADABLE, detail='injected unreadable')
+
+        with pytest.raises(GitReadError, match='injected unreadable'):
+            await _upstream_of_m(stacked, record)
+
+
+ReplayBuilder = Callable[[GitOps], Awaitable[ReplayScene]]
+
+_AGREEMENT_SCENES = [
+    pytest.param(build_conflicting_replay, id='a-conflicting'),
+    pytest.param(build_reverted_line_replay, id='b-reverted-line'),
+    pytest.param(build_borrowed_conflict_replay, id='c-borrowed'),
+    pytest.param(build_picked_replay, id='d-picked'),
+    pytest.param(build_merge_only_replay, id='e-merge-only'),
+    pytest.param(build_merged_main_replay, id='h-merged-main'),
+]
+_REPLAY_SCENES = [*_AGREEMENT_SCENES, pytest.param(build_clean_replay, id='clean')]
+
+
+async def _replay_scene(tmp_path: Path, build: ReplayBuilder) -> ReplayScene:
+    return await build(await make_repo(tmp_path / 'repo'))
+
+
+async def _replay(
+    scene: ReplayScene, *, run: GitRunner = _run, max_commits: int = 100,
+) -> ObjectStoreReplay:
+    return await replay_in_object_store(
+        run, scene.root, onto=scene.main, upstream=scene.upstream, tip=scene.tip,
+        max_commits=max_commits,
+    )
+
+
+def _conflict(commit: str, *paths: str) -> ObjectStoreReplay:
+    return ObjectStoreReplay(TreeMergeOutcome.CONFLICT, commit=commit, conflicted_paths=paths)
+
+
+_CLEAN_REPLAY = ObjectStoreReplay(TreeMergeOutcome.CLEAN)
+
+
+async def _replay_observables(scene: ReplayScene) -> tuple[str, str, str]:
+    return (
+        await _git(scene.root, 'for-each-ref'),
+        await _rev_parse(scene.root, f'refs/heads/{scene.branch}'),
+        await _git(scene.worktree, 'status', '--porcelain'),
+    )
+
+
+async def _where_git_rebase_stops(scene: ReplayScene, scratch: Path) -> str | None:
+    """The commit a real ``git rebase --onto <main> <upstream>`` of the tip
+    stops on (REBASE_HEAD), in a scratch detached worktree; None when it
+    completes.  The scratch worktree is removed either way."""
+    await _git(scene.root, 'worktree', 'add', '--detach', str(scratch), scene.tip)
+    try:
+        rc, _, _ = await _run(['git', 'rebase', '--onto', scene.main, scene.upstream], cwd=scratch)
+        if rc == 0:
+            return None
+        stopped = await _rev_parse(scratch, 'REBASE_HEAD')
+        await _git(scratch, 'rebase', '--abort')
+        return stopped
+    finally:
+        await _git(scene.root, 'worktree', 'remove', '--force', str(scratch))
+
+
+@pytest.mark.asyncio
+class TestReplayInObjectStore:
+    async def test_an_own_commit_main_also_rewrote_conflicts(self, tmp_path: Path) -> None:
+        scene = await _replay_scene(tmp_path, build_conflicting_replay)
+
+        assert await _replay(scene) == _conflict(scene.tip, F_FILE)
+
+    async def test_a_commit_that_conflicts_conflicts_though_the_whole_tip_merges_clean(
+        self, tmp_path: Path,
+    ) -> None:
+        """The task 12427 shape: own commit 1 rewrites line X, which main also
+        rewrote, and own commit 2 puts it back."""
+        scene = await _replay_scene(tmp_path, build_reverted_line_replay)
+
+        whole_tip = await merge_in_object_store(_run, scene.root, ours=scene.main, theirs=scene.tip)
+        replay = await _replay(scene)
+
+        assert whole_tip.outcome is TreeMergeOutcome.CLEAN
+        assert replay == _conflict(scene.own_commits[0], F_FILE)
+
+    async def test_commits_borrowed_from_a_recorded_base_are_never_replayed(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await _replay_scene(tmp_path, build_borrowed_conflict_replay)
+        upstream = await own_work_upstream(
+            _run, scene.root, tip=scene.tip, main=scene.main,
+            record=await scene.ledger.read(scene.branch),
+        )
+        recording = FailingGitRunner()
+
+        replay = await replay_in_object_store(
+            recording, scene.root, onto=scene.main, upstream=upstream,
+            tip=scene.tip, max_commits=100,
+        )
+
+        assert upstream == scene.upstream
+        assert replay == _CLEAN_REPLAY
+        assert [cmd[-1] for cmd in recording.calls if cmd[1:2] == ['merge-tree']] == [scene.tip]
+
+    async def test_an_own_commit_main_already_picked_is_skipped(self, tmp_path: Path) -> None:
+        scene = await _replay_scene(tmp_path, build_picked_replay)
+        unskipped = await merge_in_object_store(
+            _run, scene.root, ours=scene.main, theirs=scene.tip, merge_base=f'{scene.tip}^',
+        )
+
+        replay = await _replay(scene)
+
+        assert unskipped.outcome is TreeMergeOutcome.CONFLICT
+        assert replay == _CLEAN_REPLAY
+
+    async def test_a_merge_commit_is_skipped(self, tmp_path: Path) -> None:
+        scene = await _replay_scene(tmp_path, build_merge_only_replay)
+        unskipped = await merge_in_object_store(
+            _run, scene.root, ours=scene.main, theirs=scene.tip, merge_base=f'{scene.tip}^1',
+        )
+
+        replay = await _replay(scene)
+
+        assert unskipped.outcome is TreeMergeOutcome.CONFLICT
+        assert replay == _CLEAN_REPLAY
+
+    async def test_a_branch_that_merged_main_conflicts_at_its_own_commit(
+        self, tmp_path: Path,
+    ) -> None:
+        """A branch that merged main above its recorded base: the range is n1,
+        main's g.txt commit taken in by the merge, and n2; the merge is skipped
+        and main's commit replays as empty.  n1 then conflicts with main's
+        g.txt, because the merge's resolution is lost.
+
+        This is TODAY's re-stack behaviour (``git rebase --onto main <cut>``),
+        which plans/start-on-queued-work-prd.md section 14 item 6 records as
+        task 14702's defect.  The probe follows the re-stack on purpose: when
+        task 14702 changes the re-stack (refuse or carry), it must change
+        replay_in_object_store and this test with it.
+        """
+        scene = await _replay_scene(tmp_path, build_merged_main_replay)
+        n1 = scene.own_commits[0]
+        upstream = await own_work_upstream(
+            _run, scene.root, tip=scene.tip, main=scene.main,
+            record=await scene.ledger.read(scene.branch),
+        )
+
+        replay = await replay_in_object_store(
+            _run, scene.root, onto=scene.main, upstream=upstream, tip=scene.tip, max_commits=100,
+        )
+
+        assert upstream == scene.upstream
+        assert replay == _conflict(n1, G_FILE)
+
+    async def test_more_own_commits_than_the_cap_is_unknown_naming_it(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await build_clean_replay(await make_repo(tmp_path / 'repo'), own_commits=3)
+
+        replay = await _replay(scene, max_commits=2)
+
+        assert replay.outcome is TreeMergeOutcome.UNKNOWN
+        assert '2' in re.findall(r'\d+', replay.detail)
+
+    @pytest.mark.parametrize('prefix', [
+        'rev-list --reverse --topo-order --no-merges', 'commit-tree',
+    ])
+    async def test_a_git_failure_is_unknown(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str,
+    ) -> None:
+        scene = await _replay_scene(tmp_path, build_clean_replay)
+        matched = fail_git_calls_starting(monkeypatch, tmp_path / 'shim', prefix)
+
+        replay = await _replay(scene)
+
+        assert matched.exists()
+        assert replay.outcome is TreeMergeOutcome.UNKNOWN
+        assert 'injected failure' in replay.detail
+
+    async def test_a_commit_with_no_parent_is_unknown(self, tmp_path: Path) -> None:
+        scene = await _replay_scene(tmp_path, build_clean_replay)
+        root_commit = (
+            await _git(scene.root, 'commit-tree', f'{scene.main}^{{tree}}', '-m', 'a root')
+        ).strip()
+
+        replay = await replay_in_object_store(
+            _run, scene.root, onto=scene.main, upstream=scene.main, tip=root_commit,
+            max_commits=100,
+        )
+
+        assert replay.outcome is TreeMergeOutcome.UNKNOWN
+        assert root_commit in replay.detail
+
+    @pytest.mark.parametrize('build', _REPLAY_SCENES)
+    async def test_the_replay_moves_nothing(self, tmp_path: Path, build: ReplayBuilder) -> None:
+        scene = await _replay_scene(tmp_path, build)
+        before = await _replay_observables(scene)
+
+        await _replay(scene)
+
+        assert await _replay_observables(scene) == before
+
+    @pytest.mark.parametrize('build', _AGREEMENT_SCENES)
+    async def test_the_replay_agrees_with_git_rebase(
+        self, tmp_path: Path, build: ReplayBuilder,
+    ) -> None:
+        scene = await _replay_scene(tmp_path, build)
+
+        replay = await _replay(scene)
+        stopped_at = await _where_git_rebase_stops(scene, tmp_path / 'scratch')
+
+        assert (replay.outcome is TreeMergeOutcome.CONFLICT) == (stopped_at is not None)
+        assert replay.commit == stopped_at
+
+
+class TestObjectStoreReplay:
+    def test_a_conflict_without_a_commit_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            ObjectStoreReplay(TreeMergeOutcome.CONFLICT, conflicted_paths=(F_FILE,))
+
+    def test_a_conflict_without_a_path_is_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            ObjectStoreReplay(TreeMergeOutcome.CONFLICT, commit='a' * 40)

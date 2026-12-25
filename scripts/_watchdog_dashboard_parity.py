@@ -95,8 +95,9 @@ def unit_parity_verdict(repo_dir: str) -> tuple[UnitParityVerdict, str]:
     is the one setup-host.sh gates against, and re-deriving it here would be a
     second copy of it.
 
-    Read-only, and never raises — same contract as the watchdog's probe_port
-    and log(): a tooling failure in an observational check must not abort the
+    Read-only, and never raises — same contract as
+    scripts/_watchdog_host.py::WatchdogHost.port_listening and the watchdog's
+    log(): a tooling failure in an observational check must not abort the
     tick.
     """
     try:

@@ -15,8 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
-
-from orchestrator import session_records
+from shared.session import records as session_records
 
 REQUIRES_PROC = pytest.mark.skipif(
     not Path('/proc/self/cmdline').exists(), reason='host detection reads /proc'

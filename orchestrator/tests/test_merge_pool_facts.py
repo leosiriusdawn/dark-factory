@@ -36,8 +36,8 @@ def _req(n: int) -> Any:
 
 def _records() -> PickRecords:
     return PickRecords(
-        lanes=('high', 'normal'), is_reserved=lambda rid: False,
-        is_lane_halted=lambda lane: False, task_priority=None,
+        lanes=('high', 'normal'), is_chain_reserved=lambda rid: False,
+        is_in_scan=lambda rid: False, is_lane_halted=lambda lane: False, task_priority=None,
     )
 
 
@@ -70,6 +70,24 @@ def test_a_record_is_taken_once() -> None:
     assert records.take('mr-1') == {}
 
 
+def test_a_chain_reservation_and_a_culprit_scan_are_recorded_apart() -> None:
+    records = PickRecords(
+        lanes=('high', 'normal'), is_chain_reserved=lambda rid: rid == 'mr-1',
+        is_in_scan=lambda rid: rid == 'mr-2', is_lane_halted=lambda lane: False,
+        task_priority=None,
+    )
+
+    records.record(
+        _req(0), 'normal', {'high': [], 'normal': [_req(1), _req(2), _req(3)]},
+        EMPTY_SUFFIX_CONFLICT_GRAPH,
+    )
+
+    record: dict[str, Any] = records.take('mr-0')
+    assert [(w['request_id'], w['reserved'], w['in_scan']) for w in record['waiting']] == [
+        ('mr-1', True, False), ('mr-2', False, True), ('mr-3', False, False),
+    ]
+
+
 def test_a_failure_while_recording_leaves_no_record_and_does_not_raise() -> None:
     records = _records()
     broken_graph: Any = SimpleNamespace()
@@ -84,7 +102,8 @@ _TODAYS_PICK_KEYS = {
     'halted_lanes', 'textual_conflict_pairs', 'footprint_pair_count',
 }
 _TODAYS_WAITING_KEYS = {
-    'request_id', 'task_id', 'lane', 'tier', 'pinned', 'first_enqueued_at', 'reserved', 'in_graph',
+    'request_id', 'task_id', 'lane', 'tier', 'pinned', 'first_enqueued_at', 'reserved', 'in_scan',
+    'in_graph',
 }
 
 

@@ -1,0 +1,30 @@
+{
+  "task_id": "12435",
+  "reason": "B1 of the rotating merge test schedule PRD: the known-red book, the root control and mode log, new modules plus call sites only (D15)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 65,
+      "current": 67
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py",
+      "baseline": 56,
+      "current": 58
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6742,
+      "current": 6973
+    },
+    {
+      "measure": "total:private_reads",
+      "key": "<cluster>",
+      "baseline": 6141,
+      "current": 6237
+    }
+  ]
+}

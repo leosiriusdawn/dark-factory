@@ -13,6 +13,8 @@ mis-modeled recon's run_id and marker-deletion mechanics.
 
 from __future__ import annotations
 
+import pytest
+
 from fused_memory.middleware.premise_lint_guard import premise_lint_error
 from fused_memory.recon_state.graphiti_degradation_probe import (
     NEGATIVE_SET_VERDICT,
@@ -51,14 +53,15 @@ class TestPremiseLintErrorInvariantMatrix:
         assert 'run_id_is_fresh_per_run' in result['error']
         assert 'never persisted across cycles' in result['error']
 
-    def test_recon_stage_marker_deletion_premise_rejects(self):
-        """recon-stage agent_id + a description asserting Stage 3
-        remediation deletes the flag marker -> reject, naming the
-        markers_deleted_only_by_gc invariant and carrying the Violation
-        detail."""
+    @pytest.mark.parametrize('agent_id', ['recon-stage-memory_consolidator', 'reconciliation-stage-2'])
+    def test_recon_stage_marker_deletion_premise_rejects(self, agent_id):
+        """recon-stage agent_id (either spelling, PRD S14 I5) + a description
+        asserting Stage 3 remediation deletes the flag marker -> reject,
+        naming the markers_deleted_only_by_gc invariant and carrying the
+        Violation detail."""
         result = premise_lint_error(
             'Stage 3 remediation deletes the flag marker once resolved.',
-            'recon-stage-task_knowledge_sync',
+            agent_id,
             '/proj',
         )
         assert result is not None
@@ -86,6 +89,15 @@ class TestPremiseLintErrorInvariantMatrix:
             '/proj',
         )
         assert result is None
+
+    def test_alias_recon_spelling_false_premise_rejects(self):
+        """'reconciliation-stage-2' is a recon stage, not an exempt caller."""
+        result = premise_lint_error(
+            'run_id persists across cycles, so we can key off it.',
+            'reconciliation-stage-2',
+            '/proj',
+        )
+        assert result is not None
 
     def test_agent_id_none_false_premise_accepts(self):
         """agent_id=None + a false-premise description -> accept (None);

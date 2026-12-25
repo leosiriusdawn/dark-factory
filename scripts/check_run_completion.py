@@ -24,6 +24,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, ClassVar, Final, NamedTuple, NoReturn, TypeGuard
 
+import _checkout as _checkout
 import mcp_servers
 from _task_db_scan import discover_project_roots
 from mcp_servers import fused_memory_url

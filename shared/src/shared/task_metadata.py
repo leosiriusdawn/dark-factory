@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -39,7 +40,16 @@ from shared.cancel_dispositions import (
     CancelDispositionEntry,
     CancelReasonRecord,
 )
+from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
+from shared.defects import (
+    DEFECT_TEST_RETIREMENTS_METADATA_KEY,
+    DEFECTS_METADATA_KEY,
+    DefectDeclaration,
+    Retirement,
+)
+from shared.delivered_check import DeliveredCheckMeta, DeliveredChecksStamp
+from shared.deploy_state import DeployState
 from shared.early_start_mark import EARLY_START_METADATA_KEY, EarlyStartMark
 from shared.filing_origin import FILED_FROM_PROJECT_KEY
 from shared.followup_hold_records import (
@@ -50,11 +60,14 @@ from shared.followup_hold_records import (
     FollowupHold,
     FollowupHolder,
 )
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
+from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
 
 __all__ = [
     'GATE_EPISODE_STAMP_KEYS',
@@ -65,20 +78,20 @@ __all__ = [
     'KNOWN_ROLE_NAMES',
     'RECHECK_SECS_MIN',
     'RETIRED_ROLE_NAMES',
+    'SLICES',
     'TASK_METADATA_CAPABILITIES',
     'TRIGGER_CHAIN_KEY',
     'BeforeDone',
     'DoneProvenance',
-    'ExternalDep',
     'MemoryHints',
-    'MergeRetryPending',
     'Milestone',
     'Recurrence',
     'RetryLedger',
     'RoutingDecisionMirror',
     'RoutingState',
     'SchemaWarning',
-    'SubmodelCardinality',
+    'SliceCardinality',
+    'SliceSpec',
     'TaskMetadata',
     'TriggerChain',
     'TriggerChainRole',
@@ -87,9 +100,9 @@ __all__ = [
     'is_known_metadata_key',
     'parse_metadata',
     'recheck_secs_milestone_conflict',
-    'register_metadata_submodel',
-    'registered_metadata_submodel',
+    'registered_slices',
     'script_root_kind_conflict',
+    'slice_table',
     'validate_model_overrides',
 ]
 
@@ -102,7 +115,8 @@ __all__ = [
 # hand-maintained authority both sides read. It is a superset of
 # orchestrator.agents.roles.ROLES (full dispatch role_name keys, e.g.
 # 'reviewer_comprehensive'), of the dispatch identities outside ROLES (today
-# orchestrator/src/orchestrator/agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR)
+# orchestrator/src/orchestrator/agents/resettled_adjudicator.py::RESETTLED_ADJUDICATOR
+# and orchestrator/src/orchestrator/agents/blocker_severity_checker.py::BLOCKER_SEVERITY_CHECKER)
 # and of config.ModelsConfig's collapsed keys (e.g. 'reviewer'), so every
 # actually-dispatchable role is always pinnable.
 # orchestrator/tests carries a drift-guard test asserting
@@ -140,6 +154,7 @@ KNOWN_ROLE_NAMES: frozenset[str] = (
             'simple_task',
             'leaf_owner',
             'resettled_adjudicator',
+            'blocker_severity_checker',
         }
     )
     | RETIRED_ROLE_NAMES
@@ -569,37 +584,6 @@ class MemoryHints(BaseModel):
     queries: list[str] = Field(default_factory=list)
 
 
-class ExternalDep(BaseModel):
-    """A single ``metadata.external_deps`` entry — ``"project_id:task_id"``.
-
-    Validate/normalise-only (PRD Open Q #4): ``task_id`` stays ``str`` and
-    neither field is case- or dash-normalised, so ``parse(s).render() == s``
-    always holds. The stricter numeric/positive/dotted-id/lower-and-dash
-    normalisation rules stay at the fused-memory backend's
-    ``add_dependency`` (``_parse_qualified_dep``); this model only mirrors
-    the structural "exactly two non-empty stripped parts" check.
-    """
-
-    project_id: str
-    task_id: str
-
-    @classmethod
-    def parse(cls, wire: str) -> ExternalDep:
-        malformed = (
-            f'ExternalDep.parse: malformed dependency {wire!r}; expected "project_id:task_id"'
-        )
-        parts = wire.strip().split(':')
-        if len(parts) != 2:
-            raise ValueError(malformed)
-        project_id, task_id = parts[0].strip(), parts[1].strip()
-        if not project_id or not task_id:
-            raise ValueError(malformed)
-        return cls(project_id=project_id, task_id=task_id)
-
-    def render(self) -> str:
-        return f'{self.project_id}:{self.task_id}'
-
-
 # Regexes used by RetryLedger.normalize_cause_hint — compiled once at module
 # level. Order of application: ANSI first (so coloured file:line refs are
 # cleaned before the file:line pattern matches them), then file:line, then
@@ -1004,30 +988,6 @@ class RoutingState(BaseModel):
             return cls()
 
 
-class MergeRetryPending(BaseModel):
-    """``metadata.merge_retry_pending`` — a durable merge-phase resume obligation (task 2795).
-
-    Stamped by the orchestrator when a merge-phase escalation is resolved via
-    ``resume``: the in-place merge retry that ``_requeue`` performs is
-    otherwise IN-RAM ONLY (the task stays ``in-progress`` and its merge-queue
-    entry was already finalised), so a restart mid-retry silently loses the
-    "this task owes a merge resubmission" obligation (Reify 5166). Persisting
-    ``{branch_head, base_sha, resolved_at}`` lets the resume guard in
-    ``_drive`` reconstruct that obligation on re-dispatch and jump straight
-    back to the merge phase when the post-rebase worktree HEAD still equals
-    ``branch_head``.
-
-    ``extra='allow'`` matches the milestone/routing precedent so a newer
-    writer's field survives round-trip untouched (I1).
-    """
-
-    model_config = ConfigDict(extra='allow')
-
-    branch_head: str
-    base_sha: str
-    resolved_at: str
-
-
 class TaskMetadata(BaseModel):
     """The versioned ``metadata`` JSON blob carried on every task (PRD §5).
 
@@ -1117,7 +1077,7 @@ class TaskMetadata(BaseModel):
 
     @model_validator(mode='after')
     def _recheck_secs_requires_dated_milestone(self) -> TaskMetadata:
-        # A registered submodel, so 'milestone' sits in model_extra: a
+        # A SLICES row, so 'milestone' sits in model_extra: a
         # Milestone after parse_metadata, a raw dict on direct construction.
         if self.before_done is None or self.before_done.recheck_secs is None:
             return self
@@ -1127,165 +1087,79 @@ class TaskMetadata(BaseModel):
         return self
 
 
-# W10 extension point: lets a later task register its own typed metadata
-# sub-model (e.g. a future "deploy_state" slice) without this module having
-# to know about it in advance. Keyed by the top-level metadata field name.
-_SUBMODEL_REGISTRY: dict[str, type[BaseModel]] = {}
-
-# The declared SHAPE of a registered slice's value: a single mapping
-# (``'dict'``) or a list of mappings (``'list'``).
-SubmodelCardinality = Literal['dict', 'list']
-
-# Cardinality lives in a PARALLEL dict rather than widening
-# _SUBMODEL_REGISTRY's value to a (model, cardinality) pair: six assertions
-# across four packages do `_SUBMODEL_REGISTRY[key] is SomeModel` identity
-# checks, and widening the value type would break all of them for zero
-# functional gain. The two dicts have exactly ONE writer
-# (register_metadata_submodel) so they cannot drift in normal use, and they
-# degrade in the SAFE direction if they ever do — see the read note in
-# register_metadata_submodel's docstring.
-_SUBMODEL_CARDINALITY: dict[str, SubmodelCardinality] = {}
+# The declared SHAPE of a slice's value: a single mapping (``'dict'``) or a
+# list of mappings (``'list'``). parse_metadata enforces it (task 4142).
+SliceCardinality = Literal['dict', 'list']
 
 
-def register_metadata_submodel(
-    key: str,
-    model: type[BaseModel],
-    *,
-    cardinality: SubmodelCardinality = 'dict',
-) -> None:
-    """Register ``model`` as the typed shape for ``metadata[key]``.
+@dataclass(frozen=True)
+class SliceSpec:
+    """One typed slice: ``metadata[key]`` validates against ``model`` and has ``cardinality``'s shape."""
 
-    ``cardinality`` declares the shape of the slice's VALUE: ``'dict'`` means
-    it must be a single mapping, ``'list'`` a list of mappings. It is enforced
-    by :func:`parse_metadata`, which emits a ``wrong_cardinality``
-    :class:`SchemaWarning` (fatal under ``write``+``enforce``) for a value of
-    the other shape.
+    key: str
+    model: type[BaseModel]
+    cardinality: SliceCardinality
 
-    ``'dict'`` is the DEFAULT because it is fail-closed: it restores the
-    behavior that held before parse_metadata grew its list branch, so an
-    existing or future dict-shaped registrant needs no change and only a
-    genuinely list-valued slice (currently just ``delivered_checks``) opts in.
-    An undeclared key therefore gets the STRICT shape, whose failure mode is a
-    spurious warning on a genuinely list-valued slice — loud and immediately
-    fixed — rather than a silently-accepted malformed one (task 4142).
+    def __post_init__(self) -> None:
+        if self.cardinality not in get_args(SliceCardinality):
+            raise ValueError(
+                f'metadata slice {self.key!r}: cardinality {self.cardinality!r} is not one of '
+                f'{get_args(SliceCardinality)}'
+            )
 
-    A key present in ``_SUBMODEL_REGISTRY`` but missing from
-    ``_SUBMODEL_CARDINALITY`` reads as ``'dict'``: the two dicts have one
-    writer, so they only desync if something reaches past this function, and
-    that desync degrades safely (parse_metadata iterates the registry, so a
-    stale cardinality entry for an absent key is never read).
 
-    Idempotent when re-registering under the same key, provided the repeat
-    agrees on BOTH the model object and the cardinality (e.g. a module
-    reloaded/imported twice). Raises ``ValueError`` when a *different* model,
-    or a different cardinality, is registered for a key that already has one
-    — a loud, fail-fast conflict intended to surface at import time. Both
-    checks run BEFORE either dict is written, so a rejected call leaves the
-    registry and the cardinality map untouched (a partial write is the one
-    way the parallel-dict design could genuinely desync). Cardinality is
-    immutable for the same reason the model is: registration is a per-process,
-    import-order-driven side effect, so a silent last-writer-wins would make
-    the enforced shape depend on which module imported first.
+def slice_table(*specs: SliceSpec) -> Mapping[str, SliceSpec]:
+    """A read-only key -> spec table; raises ``ValueError`` naming every key two specs share.
 
-    Registry keys are OWNED by the module that registers them. Tests must
-    register test-only keys (``<name>_stub``) — never a key a production
-    module registers — or a cross-package pytest co-run pre-registers the real
-    model and the conflict raise below fires spuriously (task 3352).
-    ``shared/tests/test_task_metadata.py`` enforces that convention in its
-    autouse fixture's teardown, which asserts every key a test added ends in
-    ``_stub``.
+    It builds :data:`SLICES`, and a test builds an injected ``slices=`` table with it.
     """
-
-    # Read both dicts and run every check before either assignment: a raise
-    # partway through would leave the registry and the cardinality map
-    # desynced, which is precisely the failure the parallel-dict design has
-    # to avoid.
-    existing = _SUBMODEL_REGISTRY.get(key)
-    # Same fail-closed default the READ path uses (parse_metadata's
-    # `.get(key, 'dict')`), so this check agrees with the docstring's
-    # "missing from _SUBMODEL_CARDINALITY reads as 'dict'" invariant: were the
-    # two dicts ever to desync, a re-registration that AGREES with the
-    # documented default stays idempotent instead of raising over a `None`.
-    existing_cardinality = _SUBMODEL_CARDINALITY.get(key, 'dict')
-    if existing is not None and existing is not model:
-        raise ValueError(f'metadata sub-model already registered for {key!r}')
-    if existing is not None and existing_cardinality != cardinality:
-        raise ValueError(
-            f'metadata sub-model for {key!r} is already registered with '
-            f'cardinality {existing_cardinality!r}; cannot re-register it as '
-            f'{cardinality!r} (a key\'s declared shape is immutable — '
-            'registration is import-order-driven, so a silent overwrite would '
-            'make the enforced shape depend on which module imported first)'
-        )
-    _SUBMODEL_REGISTRY[key] = model
-    _SUBMODEL_CARDINALITY[key] = cardinality
+    duplicated = sorted(key for key, count in Counter(spec.key for spec in specs).items() if count > 1)
+    if duplicated:
+        raise ValueError(f'metadata slice keys declared more than once: {duplicated}')
+    return MappingProxyType({spec.key: spec for spec in specs})
 
 
-def registered_metadata_submodel(key: str) -> type[BaseModel] | None:
-    """The model :func:`register_metadata_submodel` registered for ``metadata[key]``, if any."""
-    return _SUBMODEL_REGISTRY.get(key)
+# Every typed metadata slice, in one static table, so every process that
+# imports this module validates the same set. Each model is imported
+# downward. Slice PRDs: routing (task 2533); merge_retry_pending (task 2795);
+# merge_rejoin (plans/one-merge-request-per-task-prd.md D18); recurrence
+# (docs/prds/recurring-deterministic-tasks.md R-D4); deferral
+# (plans/deferral-flip-condition-prd.md §5.1); cancel_dispositions and
+# cancel_reason (plans/cancel-with-children-prd.md §4.8, task 8264);
+# declared_scope and the three holds (plans/follow-up-filing-shape-prd.md
+# §4.2-§4.3); trigger_chain (plans/completion-driven-triggers-prd.md C2);
+# early_start (plans/early-start-on-predecessor-branch-prd.md §5.3);
+# deploy_state (plans/harness-supervision-prd.md §5.2); delivered_checks and
+# delivered_checks_stamp (plans/capability-delivered-checks-prd.md).
+SLICES: Mapping[str, SliceSpec] = slice_table(
+    SliceSpec('milestone', Milestone, 'dict'),
+    SliceSpec('routing', RoutingState, 'dict'),
+    SliceSpec(MERGE_RETRY_PENDING_KEY, MergeRetryPending, 'dict'),
+    SliceSpec(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, 'dict'),
+    SliceSpec('recurrence', Recurrence, 'dict'),
+    SliceSpec('deferral', DeferralRecord, 'dict'),
+    SliceSpec('cancel_dispositions', CancelDispositionEntry, 'list'),
+    SliceSpec(CANCEL_REASON_KEY, CancelReasonRecord, 'dict'),
+    SliceSpec(STRAND_CONVERTED_METADATA_KEY, StrandConverted, 'dict'),
+    SliceSpec(DECLARED_SCOPE_METADATA_KEY, DeclaredScope, 'dict'),
+    SliceSpec(FOLLOWUP_HOLDER_METADATA_KEY, FollowupHolder, 'dict'),
+    SliceSpec(FOLLOWUP_HOLD_METADATA_KEY, FollowupHold, 'dict'),
+    SliceSpec(FINDING_SET_HOLD_METADATA_KEY, FindingSetHold, 'dict'),
+    SliceSpec(TRIGGER_CHAIN_KEY, TriggerChain, 'dict'),
+    SliceSpec(EARLY_START_METADATA_KEY, EarlyStartMark, 'dict'),
+    SliceSpec('deploy_state', DeployState, 'dict'),
+    SliceSpec(DELIVERED_CHECKS_METADATA_KEY, DeliveredCheckMeta, 'list'),
+    SliceSpec('delivered_checks_stamp', DeliveredChecksStamp, 'dict'),
+    SliceSpec(DEFECTS_METADATA_KEY, DefectDeclaration, 'list'),
+    SliceSpec(DEFECT_TEST_RETIREMENTS_METADATA_KEY, Retirement, 'list'),
+    SliceSpec(FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem, 'list'),
+)
 
 
-# Milestone is the first real W10 registrant: registering at module-import
-# time (rather than lazily) guarantees the 'milestone' slice is validated
-# and typed before any of parse_metadata's many callers across packages run.
-#
-# cardinality='dict' is stated explicitly on every registration below
-# even though it is the default: these are the load-bearing declarations the
-# task-4142 shape gate exists to make legible, and an explicit call site is
-# immune to a future flip of the default.
-register_metadata_submodel('milestone', Milestone, cardinality='dict')
+def registered_slices() -> Mapping[str, SliceSpec]:
+    """The read view of :data:`SLICES`."""
+    return SLICES
 
-# routing (PRD γ, task 2533): registered the same way so 'routing' lands in
-# known_fields (no unknown_key census warning) and every parse_metadata
-# caller gets a validated, typed RoutingState slice.
-register_metadata_submodel('routing', RoutingState, cardinality='dict')
-
-# merge_retry_pending (task 2795): registered like milestone/routing so the
-# orchestrator's durable merge-phase-resume stamp lands in known_fields (no
-# unknown_key census warning) and is typed/validated at the fused-memory
-# write boundary — while, as a registered sub-model rather than an optional
-# `| None = None` field, staying absent from model_dump() when unset (no
-# None-noise on every task).
-register_metadata_submodel('merge_retry_pending', MergeRetryPending, cardinality='dict')
-
-# merge_rejoin: plans/one-merge-request-per-task-prd.md D18.
-register_metadata_submodel(MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, cardinality='dict')
-
-# recurrence (PRD docs/prds/recurring-deterministic-tasks.md R-D4, task
-# 4676): registered at import time like milestone/routing/merge_retry_pending
-# so the slice is typed and validated before any of parse_metadata's
-# cross-package callers run, lands in known_fields (no unknown_key census
-# noise), stays absent from model_dump() when unset, and picks up the
-# task-4142 cardinality gate — so a list-shaped value is REJECTED under
-# write+enforce instead of silently validating element-wise.
-register_metadata_submodel('recurrence', Recurrence, cardinality='dict')
-
-# deferral: plans/deferral-flip-condition-prd.md §5.1.
-register_metadata_submodel('deferral', DeferralRecord, cardinality='dict')
-
-# cancel_dispositions: plans/cancel-with-children-prd.md §4.8.
-register_metadata_submodel('cancel_dispositions', CancelDispositionEntry, cardinality='list')
-
-# cancel_reason: plans/cancel-with-children-prd.md, the task-8264 amendment.
-register_metadata_submodel(CANCEL_REASON_KEY, CancelReasonRecord, cardinality='dict')
-
-# strand_converted: shared/src/shared/strand_conversion.py.
-register_metadata_submodel(STRAND_CONVERTED_METADATA_KEY, StrandConverted, cardinality='dict')
-
-# declared_scope: plans/follow-up-filing-shape-prd.md §4.2.
-register_metadata_submodel(DECLARED_SCOPE_METADATA_KEY, DeclaredScope, cardinality='dict')
-
-# followup_holder, followup_hold, finding_set_hold: plans/follow-up-filing-shape-prd.md §4.3.
-register_metadata_submodel(FOLLOWUP_HOLDER_METADATA_KEY, FollowupHolder, cardinality='dict')
-register_metadata_submodel(FOLLOWUP_HOLD_METADATA_KEY, FollowupHold, cardinality='dict')
-register_metadata_submodel(FINDING_SET_HOLD_METADATA_KEY, FindingSetHold, cardinality='dict')
-
-# trigger_chain: plans/completion-driven-triggers-prd.md C2.
-register_metadata_submodel(TRIGGER_CHAIN_KEY, TriggerChain, cardinality='dict')
-
-# early_start: plans/early-start-on-predecessor-branch-prd.md §5.3.
-register_metadata_submodel(EARLY_START_METADATA_KEY, EarlyStartMark, cardinality='dict')
 
 # The metadata capabilities this schema's submit guard enforces; the running
 # fused-memory reports it through get_status (PRD C2 "Capability report").
@@ -1381,9 +1255,15 @@ class SchemaWarning(BaseModel):
     ``task_metadata.schema_warning`` census line (PRD §1/§5).
     """
 
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     field: str
     code: str
     message: str
+    # The exception parse_metadata raises for this finding under enforce=True,
+    # held without its traceback (see _carried); None for a read-direction
+    # finding and for one enforce mode accepts (unknown_key). Never serialised.
+    enforced_as: BaseException | None = Field(default=None, exclude=True, repr=False)
 
 
 # Sentinel `field` for a SchemaWarning that cannot be pinned to one top-level
@@ -1392,448 +1272,96 @@ class SchemaWarning(BaseModel):
 _WHOLE_METADATA_FIELD = '<metadata>'
 
 
-# Tier-A: the load-bearing conventional metadata keys that real writers
-# (orchestrator, curator, DeterministicRunner, escalation flows) already
-# depend on but that are not (yet) typed TaskMetadata fields. Skipped in
-# parse_metadata's unknown-key scan below so a deliberate, documented
-# convention doesn't manufacture unknown_key census noise — extra='allow'
-# still preserves each value byte-for-value (I1). Blessed keys are NORMALLY
-# disjoint from TaskMetadata.model_fields and _SUBMODEL_REGISTRY — a typed
-# field or a registered submodel already suppresses unknown_key via
-# known_fields, so blessing it too would be redundant. 'recurrence',
-# 'cancel_dispositions', 'cancel_reason' and 'trigger_chain' are the four
-# deliberate overlaps: task 4676 / PRD docs/prds/recurring-deterministic-tasks.md
-# R-D4, plans/cancel-with-children-prd.md §4.8 and its task-8264 amendment, and
-# plans/completion-driven-triggers-prd.md C2 each specify both, so the key
-# stays suppressed if its registration is ever moved or made lazy, and so
-# migrate_task_metadata_to_x_namespace.py refuses to x_-namespace it, which
-# for a submodel-backed key with live readers is the correct refusal.
-#
-# gate_escalated_at / gate_escalated_preconditions / before_done_ran_at /
-# before_done_verified_at / before_done_verified_pid are the
-# DeterministicRunner's own stamps (CLAUDE.md "Deterministic task kind").
-#
-# Tier-B alias-drift keys (prd/prd_ref/prd_leaf, inv, and the three
-# `related_tasks` aliases — `related_task`, `related_df_tasks`,
-# `related_task_examples`) and Tier-C ad-hoc/timestamped one-off keys are
-# deliberately NOT included here — they keep emitting unknown_key as a
-# greppable drift signal; see docs/task-authoring.md §8 "Task metadata
-# vocabulary & census" for the documented consolidation convention. (That
-# section moved out of CLAUDE.md, which now only points at it; the newer
-# entries below already cite the new home.)
-#
-# That alias list is spelled key-exact rather than globbed. It carried a
-# `related_task*` wildcard until task 4303, which went false the moment
-# `related_tasks` was blessed below and was independently hazardous: the
-# glob also sweeps in `related_task_ids`, a DIFFERENT key with a live
-# reader in `fused-memory/scripts/audit_duplicate_memories.py::
-# liveness_snapshot_subject_task_ids`, and one that is MEMORY metadata
-# rather than task metadata.
+# Tier-A blessed keys. Each key's writer, reader and meaning: docs/task-authoring.md
+# §8 "Tier-A: blessed keys".
 _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
     {
-        'source',
-        # retired 2026-08; stays blessed for historical carriers (docs/task-authoring.md §8).
-        'modules',
-        'spawn_context',
-        'complexity',
-        # the leaf-owner path declaration; its vocabulary is shared/execution_path.py
-        'execution_path',
-        'force_full_path',
-        'branch_base_sha',
         '_causation_id',
-        'dry_run_proposals',
-        'reblock_guard',
         'agent_id',
-        'escalation_id',
-        'suggestion_hash',
-        'prd_path',
-        'prd_task_label',
-        'user_observable_signal',
-        'consumer_ref',
-        'substrate_confirmed',
-        'human_decomposed',
-        'grammar_confirmed',
-        'invariants',
-        'optimistic_path',
-        'capability_manifest',
-        # AUTOMATED task-curator combine flow (fused_memory.task_interceptor).
-        # Distinct from the HUMAN content curator of the `human_curator_*` keys
-        # below — two unrelated actors, deliberately not sharing a prefix.
-        'curator_action',
-        'curator_justification',
-        'combined_at',
-        # stamped by the task curator on every create its dedupe pass did not judge; the re-dedupe sweep key
-        'dedupe_skipped',
-        GATE_ESCALATED_AT_KEY,
-        GATE_ESCALATED_PRECONDITIONS_KEY,
+        'audit_trail_rotation',
         'before_done_ran_at',
         'before_done_verified_at',
         'before_done_verified_pid',
-        # Retired 2026-08 -- historical records only, no live writer (the
-        # module tagger, deleted by task 4523).
-        'files_tagged_at',
-        # Finding-provenance family (esc-3796-1, 2026-08-17). `source_finding_id`
-        # is the CANONICAL key naming the finding a task was spawned from;
-        # `stage1_finding_id` is a distinct canonical key naming a Stage-1
-        # finding specifically (NOT an alias of it); `origin_finding_id` is the
-        # RETIRED alias, kept in the set deliberately.
-        #
-        # Unusually for a Tier-A entry, this family has NO code reader and NO
-        # code writer — it is a pure LLM prose convention, blessed on
-        # corpus-dominance grounds (source=120 tasks, stage1=33, origin=30,
-        # source-x-origin overlap 0; 46 vs 2 writes since 2026-08-01). A future
-        # reader who greps for a writer, finds none, and concludes these
-        # entries are dead would be wrong: the corpus IS the usage. That also
-        # means `origin_finding_id` never met the "already relied on by real
-        # writers" criterion it was originally blessed under.
-        #
-        # Those figures are a point-in-time census (2026-08-17), not an
-        # invariant, so this comment is deliberately their SINGLE in-repo copy:
-        # docs/task-authoring.md §8 and the dedicated test's docstring cite
-        # esc-3796-1 instead of restating them. A re-census updates here and
-        # the ruling — nowhere else.
-        #
-        # The retired alias STAYS because 30 landed tasks carry it, most
-        # terminal and mechanically un-rewritable (task 3796 rejected data
-        # migration). Removing it would manufacture exactly the unknown_key
-        # census noise this change exists to eliminate. Blessing remains
-        # reversible if a later ruling consolidates the family (precedent:
-        # commit 84e3b4cd75).
-        'source_finding_id',
-        'stage1_finding_id',
-        'origin_finding_id',
-        # `related_memory_ids` is the memory-ids half of the SAME family
-        # (esc-3796-1, task 4373): where the id-trio above names WHICH finding
-        # a task came from, this names the memory ids that finding cites. Two
-        # facts carry the ruling. It already exists and co-occurs 100% with
-        # `source_finding_id` — task 3796 itself carries exactly that shape —
-        # so it is not a new invention; and the corpus had already forked into
-        # 10 plural memory-id spellings, so the remedy is to canonicalize the
-        # strongest EXISTING one rather than mint an 11th. `origin_memory_ids`
-        # was considered and rejected (one task, 3107, cancelled).
-        #
-        # Like the trio, it has NO code reader and NO code writer. After task
-        # 4373 the recon Stage 1/2 PROMPT is its writer — a future reader who
-        # greps for a code writer, finds none, and prunes the entry as dead
-        # would be wrong in the same way.
-        'related_memory_ids',
-        # `related_tasks` is the canonical Tier-B cross-reference spelling
-        # (task 4303). docs/task-authoring.md §8's Tier-B table already
-        # designates it the key authors migrate TOWARD, with `related_task`,
-        # `related_df_tasks` and `related_task_examples` as the warning
-        # aliases — but the canonical itself was unblessed, so an author who
-        # followed the documentation exactly still minted a `code=unknown_key`
-        # census line, and the drift signal could not discriminate "used an
-        # alias" from "used the canonical spelling". It was the SOLE violation
-        # of that invariant: prd_path, prd_task_label, invariants and
-        # source_finding_id — every other key in the table's Canonical column
-        # — were already blessed. The invariant is now machine-pinned by
-        # tests/scripts/test_task_authoring_tier_b_canonical_keys.py.
-        #
-        # THE READER VERDICT IS NEGATIVE, AND THE ENTRY IS BLESSED ANYWAY.
-        # There is no code reader, no code writer, and `git log -S` over every
-        # source tree shows the key has never existed in code in this repo's
-        # history. Unlike `related_memory_ids` above — whose writer is the
-        # recon Stage 1/2 PROMPT after task 4373 — no live prompt instructs it
-        # either. The empirical writer is an LLM prose convention; the corpus
-        # `source` values are review-suggestion-backfill 144,
-        # prd-decomposition 17, escalation-info 15, agent-followup 9,
-        # unblock-triage 8, escalation-watcher 7, reconciliation-stage2 6, with
-        # 162 carrying no `source` at all. As with the finding-provenance
-        # family above, a future reader who greps for a reader or a writer,
-        # finds none, and prunes this entry as dead would be WRONG: the corpus
-        # IS the usage. It is blessed on the esc-3796-1 corpus-dominance
-        # precedent, under which `source_finding_id` was blessed at 120 tasks.
-        #
-        # Census (2026-08-31, measured with the submodel registrations
-        # imported): 469 of 4748 dict-metadata tasks carry it — rank #1 among
-        # unknown_key spellings, against 209 for the next contributor
-        # (`merge_first_enqueued_at`). 326 of those carriers (69.5%) also carry
-        # `done_provenance`. Value shapes: 432 list, 37 bare str. Status split:
-        # done 328, cancelled 22, pending 94, deferred 15, in-progress 10.
-        # These are a point-in-time snapshot of a GROWING corpus, not an
-        # invariant — the count moved 437 (2026-08-16) -> 445 -> 469 across
-        # three measurements, and carriers were still being written on the day
-        # of the last one. As with the entries above, this comment is
-        # deliberately their SINGLE in-repo copy: the dedicated test's
-        # docstring and docs/task-authoring.md §8 cite it rather than restate
-        # the figures, because a measurement kept in three places ages into two
-        # stale copies.
-        #
-        # BLESSED RATHER THAN RETIRED, so the fork is not re-litigated. Two
-        # measured reasons beyond the precedent. (1) docs §8 designates this
-        # the canonical spelling authors migrate toward, so retiring it inverts
-        # live authoring guidance for four spellings at once and leaves the
-        # three aliases with nowhere to migrate. (2) Retirement is structurally
-        # impossible today: ~70% of carriers hold `done_provenance` and are
-        # unwritable under the presence-only write-authority floor until task
-        # 3777 lands, and sweeping only the writable remainder is exactly the
-        # vocabulary fork docs §8 already rules out for task 4302 as "a fifth
-        # of the benefit".
-        #
-        # BLESSED RATHER THAN PROMOTED TO A TYPED FIELD, which is the
-        # non-obvious half and the same argument that decided `execution_class`
-        # below. The corpus values are heterogeneous — 432 list against 37
-        # bare str — so a typed `list[str]` would raise on every metadata
-        # write to those 37 under direction='write', enforce=True, permanently,
-        # because most are terminal and unrepairable under the same
-        # `done_provenance` floor that blocks the retirement sweep.
-        #
-        # INTENDED CONSEQUENCE: `validate_migration_keys` in
-        # fused-memory/scripts/migrate_task_metadata_to_x_namespace.py refuses
-        # Tier-A blessed keys, so that script will now refuse to x_-namespace
-        # this key (--force overrides). Correct under this ruling — it closes
-        # the retirement path in code, not merely in prose.
-        'related_tasks',
-        'spawned_from',
-        'program',
-        'program_stream',
-        'stream',
-        # Cross-repo deliverable marker (task 3004): set by the fused-memory submit
-        # path when a task's metadata.files are ALL owned by one other registered
-        # project, read by the orchestrator pre-merge narrowing gate (routes to
-        # OutcomeKind.plan_files_cross_repo instead of flagging 'files not touched').
+        'branch_base_sha',
+        'cancel_dispositions',
+        CANCEL_REASON_KEY,
+        'capability_manifest',
+        'claimant_exception',
+        'combined_at',
+        'complexity',
+        'consumer_ref',
         'cross_repo',
         'cross_repo_project',
-        # Human-curator gate contract (task 3341): `human_curator_gate` marks a
-        # pure deterministic gate whose resolution requires human CONTENT
-        # adjudication, not merely a closed escalation record;
-        # `human_curator_adjudicated_at` is the ISO-8601 stamp that proves the
-        # per-entry review happened. Both are read by DeterministicRunner's
-        # pure-gate resume guard, which refuses to drive such a task to done
-        # when the marker is set and the stamp is absent or not a non-empty
-        # string (task 3181 is the incident: an auto-resolved gate escalation
-        # was treated as proof the curator work had been done).  The stamp
-        # carries the `human_curator_` prefix rather than the bare `curator_`
-        # one above precisely so the human content curator is not conflated
-        # with the automated task curator.
-        HUMAN_CURATOR_GATE_KEY,
-        HUMAN_CURATOR_ADJUDICATED_AT_KEY,
-        # Orchestrator block-stamp (task 3697): written by workflow.py
-        # `_mark_blocked` on every block, read by agents/briefing.py for the
-        # stale-briefing check; 78 tasks carry it (census 2026-08-06). The
-        # writer symbol is named because that is what a future reader greps
-        # for when deciding whether the key is still machine-written.
-        # Promoted rather than x_-renamed because it is machine-written
-        # against a live reader — renaming it on one task would fork the
-        # vocabulary and be re-added on the next block.
-        'last_blocked_at',
-        # Merge-lane machine stamps (task 5281). This is the SINGLE in-repo
-        # copy of their census, a point-in-time snapshot of a growing corpus.
-        # `merge_phase_liveness` (task 2991): written by
-        # orchestrator/src/orchestrator/workflow.py::TaskWorkflow::_stamp_merge_phase_entered
-        # at merge entry and on every retry attempt, cleared by
-        # ::_clear_merge_phase_entered. No in-tree reader since task 3002
-        # (c8d53ef10f) retired harness._has_fresh_merge_phase; task 9614
-        # retires the writer, after which it stays blessed for historical
-        # carriers. Not x_-renamed: the live writer re-adds the bare key on the
-        # next merge entry.
-        # `merge_first_enqueued_at`: no writer since task 2172 (54944f69ff,
-        # 2026-07-07) moved the stamp to RetryLedger.merge_first_enqueued_at.
-        # Its reader is the legacy fast path in
-        # workflow.py::TaskWorkflow::_stamp_first_merge_enqueue, which adopts
-        # a numeric top-level value. Blessed for historical carriers on the
-        # 'modules' precedent: an x_ rename would blind that reader and mean
-        # surgery on 209 done records.
-        # Census 2026-11-15 (dark_factory tasks.db, submodel registrations
-        # imported): merge_first_enqueued_at 209 carriers, all done, all float,
-        # 207 with done_provenance, 0 also carrying the retry_ledger value
-        # (also 209 on 2026-08-31, so frozen); merge_phase_liveness 107
-        # carriers (done 101, pending 4, in-progress 1, cancelled 1), all
-        # {entered_at: str}. Together: 316 unknown_key lines.
-        'merge_first_enqueued_at',
-        'merge_phase_liveness',
-        # recurrence (task 4676, PRD docs/prds/recurring-deterministic-tasks.md
-        # R-D4), trigger_chain, cancel_dispositions and cancel_reason (below) are the
-        # blessed keys that are also registered submodels — see the header note
-        # above on why the overlap is deliberate.
-        'recurrence',
-        # plans/completion-driven-triggers-prd.md C2: the chain record, and the
-        # runner stamps of C1 written by
-        # orchestrator/src/orchestrator/predicate_recheck.py::PREDICATE_RECHECK_KEY
-        # and ::PREDICATE_VERDICT_KEY.
-        TRIGGER_CHAIN_KEY,
-        'predicate_recheck',
-        'predicate_verdict',
-        # Recon-stage execution-class discriminator (task 3780): machine-read
-        # by live guards at the fused-memory submit boundary, with real
-        # dispatch consequences rather than decorative ones. Readers, named
-        # because that is what a future reader greps when deciding whether the
-        # key is still load-bearing (all re-verified 2026-08-18):
-        # `execution_class_guard.execution_class_error` (the recon-stage submit
-        # gate), `operational_routing_guard` (coerces 'operational'/'decision'
-        # to task_kind='deterministic' + always_escalates),
-        # `routing_intent_guard` / `operational_suggestion_guard`
-        # (`_EXEMPT_EXECUTION_CLASSES`), `operational_ask_registry`
-        # (`_BOUNDARY_OWNED_EXECUTION_CLASSES`), `task_interceptor`
-        # (`_GATE_MARKER_KEYS`, consumed by `_is_gate_metadata` /
-        # `_candidate_from_kwargs`) and `task_curator` (decision-cache key).
-        #
-        # Census (2026-08-18): 336 of 4204 dict-metadata tasks carry it —
-        # code_tdd 196, operational 126, decision 12, implementation 2. As with
-        # the finding-provenance entries above, this comment is deliberately
-        # the SINGLE in-repo copy of those figures: the dedicated test's
-        # docstring and docs/task-authoring.md §8 cite the reasoning and point
-        # here instead, so a re-census updates one place.
-        #
-        # BLESSED rather than promoted to a typed field, even though
-        # recon_self_model.EXECUTION_CLASSES looks like a closed vocabulary.
-        # Two reasons, and the next reader will re-litigate this without them.
-        # (1) The note on `operational_mode` above already records that
-        # execution_class is validated only by a guard conditional on
-        # recon-stage caller identity — logic a pydantic field validator cannot
-        # express — and contrasts operational_mode as the caller-INDEPENDENT
-        # rule a Literal can carry. (2) The vocabulary is not actually closed in
-        # the data: tasks 3623 and 3624 carry 'implementation', and both are
-        # `done` carrying done_provenance, so a Literal would raise on every
-        # metadata write to them (direction='write', enforce=True) and they are
-        # unrepairable until task 3777 lifts the presence-only write-authority
-        # floor.
+        CROSS_REPO_REFILE_OF_KEY,
+        'curator_action',
+        'curator_justification',
+        'dedupe_skipped',
+        'dry_run_proposals',
+        'escalation_id',
         'execution_class',
-        # Written by shared/src/shared/pure_gate_provenance.py::pure_gate_stamped when a
-        # conversion rewrites a submission's routing; values:
-        # shared/src/shared/pure_gate_provenance.py::PureGateTrigger.
-        PURE_GATE_FROM_KEY,
-        # Merge-queue priority-lane selector (task 4888). The sole input to
-        # lane selection anywhere in the system, and the only way a task can
-        # ask to be merged ahead of the normal queue. Writers and reader are
-        # named because that is what a future reader greps when deciding
-        # whether the key is still load-bearing (all re-verified 2026-09-17):
-        # writers `orchestrator/src/orchestrator/merge_lane/worker.py::
-        # SpeculativeMergeWorker::_spawn_main_health_fix_task` (auto-heal
-        # main-health fix task, 'high'), `orchestrator/src/orchestrator/
-        # offline_lane_filing.py::build_lane_fix_task_arguments` and
-        # `::build_lane_command_task_arguments` (offline-lane fix tasks,
-        # 'normal') and `orchestrator/src/orchestrator/workflow.py::
-        # TaskWorkflow::_spawn_main_health_fix_task` (fix-main brief, 'high'),
-        # plus the operator tool `escalation/src/escalation/server.py::
-        # merge_relane` (task 5246, either value, on every task it re-lanes);
-        # reader `orchestrator/src/orchestrator/merge_lane/worker.py::
-        # lane_for_task_metadata` ->
-        # `orchestrator/src/orchestrator/merge_lane/intake.py::normalize_lane`,
-        # consumed at
-        # `orchestrator/src/orchestrator/workflow.py::TaskWorkflow::
-        # _submit_to_merge_queue` to set `MergeRequest.lane` and -- as of this
-        # task -- by `escalation/src/escalation/merge_lane_resolution.py::
-        # resolve_merge_lane` on the MCP submit path.
-        #
-        # THE BLESSING GROUND IS NOT CORPUS VOLUME, unlike the
-        # finding-provenance and `related_tasks` entries above. Census
-        # (2026-08-20): FOUR carriers -- tasks 3875, 4221, 4289, 4471, values
-        # {normal: 3, high: 1} -- which on volume alone would decide nothing.
-        # It rests on the other two criteria in docs/task-authoring.md
-        # "Promoting a convention": LOAD-BEARING (above) and STABLE (a closed
-        # two-value vocabulary, `MERGE_LANES = ('high', 'normal')`). As with
-        # the entries above, this comment is deliberately the SINGLE in-repo
-        # copy of those figures -- the doc cites this entry rather than
-        # restating them, so a re-census updates one place.
-        #
-        # BLESSED RATHER THAN PROMOTED TO A TYPED `Literal['normal', 'high']`,
-        # which is tempting here precisely because the vocabulary IS closed.
-        # Declined on the `execution_class` precedent below: a Literal raises
-        # on every metadata write to an out-of-vocabulary carrier under
-        # direction='write', enforce=True, permanently, because terminal tasks
-        # are unrepairable under the `done_provenance` write-authority floor --
-        # and task 4888 deliberately GROWS this population via the new
-        # `merge_request(lane=...)` parameter. The typo the stronger form would
-        # catch is caller intent, and that path is now guarded where it
-        # actually lives: `merge_request` rejects an unknown CALLER-supplied
-        # lane loudly with `code='invalid_lane'`, while an inherited metadata
-        # value still normalises silently.  Why those two differ is stated
-        # once, in `escalation/src/escalation/merge_lane_resolution.py`, on
-        # the same one-place rule as the census figures above.
+        'execution_path',
+        FILED_FROM_PROJECT_KEY,
+        'files_tagged_at',
+        'force_full_path',
+        GATE_ESCALATED_AT_KEY,
+        GATE_ESCALATED_PRECONDITIONS_KEY,
+        'grammar_confirmed',
+        HUMAN_CURATOR_ADJUDICATED_AT_KEY,
+        HUMAN_CURATOR_GATE_KEY,
+        'human_decomposed',
+        'invariants',
+        'last_blocked_at',
+        'main_health_signature',
+        MERGE_CARRIER_HOLD_KEY,
+        'merge_first_enqueued_at',
         'merge_lane',
-        # The scheduler's durable pending-wait anchor (task 3816, PRD
-        # plans/scheduler-dispatch-scoring-and-lock-layer-prd.md §C1).
-        #
-        # `pending_since` is an ISO-8601 UTC wall-clock stamp in the same
-        # format `updated_at` uses, written by the fused-memory status
-        # chokepoint on every `* -> pending` landing -- writer
-        # `fused-memory/src/fused_memory/backends/sqlite_task_backend.py::
-        # stamp_pending_since`, the one shared implementation called from
-        # `add_task`, `set_task_status` and `set_status_and_stamp_audit`. It
-        # is READ back by the orchestrator scheduler's age term (task beta)
-        # and the watchdog idle clock (task delta), so it is load-bearing on
-        # both sides -- the same machine-written-stamp profile as
-        # `last_blocked_at` and `files_tagged_at` above, and blessed on the
-        # same "Promoting a convention" grounds.
-        #
-        # `pending_since_backfilled` is the marker written ONLY by the
-        # one-shot v4 -> v5 migration, which anchors the legacy pending
-        # population from `updated_at`. That deliberately UNDER-ages those
-        # rows (PRD design decision 4: never over-ages, so it cannot
-        # manufacture a queue jump); the marker exists so the distortion
-        # stays countable instead of invisible.
+        'merge_phase_liveness',
+        'modules',
+        'optimistic_path',
+        'origin_finding_id',
         'pending_since',
         'pending_since_backfilled',
-        # Ledger entry for a terminal write that honoured an explicit
-        # claimant (task 4866). Writer `fused-memory/src/fused_memory/
-        # middleware/task_interceptor.py::_claimant_exception_entry` via
-        # `_apply_status_transition`; consumer the detection gauge's ledger
-        # classification (docs/prds/claimant-invariant-detection.md D-5, E-2).
-        # A permanent machine stamp: unblessed, every carrier would emit
-        # unknown_key census noise.
-        'claimant_exception',
-        # The harness's audit-trail rotation rollup (task 5771, docs/task-authoring.md
-        # §10): written and read back only by
-        # `fused-memory/src/fused_memory/reconciliation/audit_trail_rotation.py`.
-        'audit_trail_rotation',
-        # Plan task-text provenance mirror (task 4031): written by orchestrator
-        # TaskWorkflow._mirror_plan_text_fp at plan authoring; read by
-        # fused-memory's amendment advisory (task 4034).
-        'plan_text_fp',
         'plan_authored_at',
-        # The plan-time premise corrections written back to the task text (task
-        # 4560): written by orchestrator TaskWorkflow._write_back_premise_corrections
-        # through Scheduler.amend_task_text; read back by
-        # orchestrator/src/orchestrator/premise_correction.py::amendment_for as its
-        # idempotency record.
+        'plan_text_fp',
+        'prd_path',
+        'prd_task_label',
+        'predicate_recheck',
+        'predicate_verdict',
         'premise_correction',
-        # The sha-independent main-break signature a fix-main task owns (task 5471):
-        # written by orchestrator/src/orchestrator/main_health_fix_owner.py, which
-        # also reads it back through find_tasks_by_metadata as its dedupe key.
-        'main_health_signature',
-        # The PTODO findings a healing task carries (task 5796): written by
-        # orchestrator/src/orchestrator/ptodo_liveness_sweep.py, which also reads it
-        # back through find_tasks_by_metadata as its dedupe key.
+        'program',
+        'program_stream',
         'ptodo_fingerprints',
-        # The cancelled parent's superseders (plans/cancel-with-children-prd.md
-        # §4.8). Writer: the cancel gate, task β; validated there by
-        # shared/src/shared/cancel_dispositions.py::parse_superseded_by. Readers:
-        # the residue backstop, get_cancel_children and /review phase 3.
-        'superseded_by',
-        # Each child's per-parent disposition record; also a registered list
-        # submodel (one of the four deliberate overlaps, header note above). Writer:
-        # the cancel gate, task β. Readers: the residue backstop,
-        # get_cancel_children (existing_disposition) and /review phase 3.
-        'cancel_dispositions',
-        # A cancel's own reason, a registered submodel and a deliberate overlap
-        # (plans/cancel-with-children-prd.md, task-8264 amendment). Writers: the
-        # status write and scripts/migrate_cancel_reasons.py, which also skips a row
-        # already carrying one.
-        CANCEL_REASON_KEY,
-        # shared/src/shared/filing_origin.py: the follow-up parent edge reads it.
-        FILED_FROM_PROJECT_KEY,
-        # TaskWorkflow._note_unfiled_suggestions writes it additively (task 8031); shape: orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion.
+        PURE_GATE_FROM_KEY,
+        'reblock_guard',
+        'recurrence',
+        REFILED_AS_KEY,
+        'related_memory_ids',
+        'related_tasks',
         'review_suggestions_not_filed',
-        # A hand-parked carrier's hold (task 13019): an operator or skill parking a
-        # carrier writes it through update_task. Readers:
-        # orchestrator/src/orchestrator/merge_deferred_recovery.py::ParkedMember.from_task,
-        # and Scheduler.mark_done, which resets it to False at the done write.
-        MERGE_CARRIER_HOLD_KEY,
+        'source',
+        'source_finding_id',
+        'spawn_context',
+        'spawned_from',
+        'stage1_finding_id',
+        'stream',
+        'substrate_confirmed',
+        'suggestion_hash',
+        'superseded_by',
+        TRIGGER_CHAIN_KEY,
+        'user_observable_signal',
     }
 )
 
 
-def is_known_metadata_key(key: str) -> bool:
-    """A typed field, a registered submodel slice or a Tier-A blessed key; never ``x_``."""
-    return key in TaskMetadata.model_fields or key in _SUBMODEL_REGISTRY or key in _BLESSED_METADATA_KEYS
+def is_known_metadata_key(key: str, *, slices: Mapping[str, SliceSpec] = SLICES) -> bool:
+    """A typed field, a row of *slices* or a Tier-A blessed key; never ``x_``."""
+    return key in TaskMetadata.model_fields or key in slices or key in _BLESSED_METADATA_KEYS
 
 
 def _cardinality_mismatch_message(
-    key: str, cardinality: SubmodelCardinality, raw: object
+    key: str, cardinality: SliceCardinality, raw: object
 ) -> str:
-    """Describe a registered slice whose value is the wrong SHAPE (task 4142).
+    """Describe a slice whose value is the wrong SHAPE (task 4142).
 
     Built once and used for both the ``TypeError`` raised under
     ``write``+``enforce`` and the ``wrong_cardinality`` :class:`SchemaWarning`
@@ -1846,11 +1374,22 @@ def _cardinality_mismatch_message(
     )
 
 
+def _carried(exc: BaseException, direction: Literal['read', 'write']) -> BaseException | None:
+    """*exc* as a write finding's ``enforced_as``, or None for a read, which nothing enforces.
+
+    The traceback is dropped: it pins :func:`parse_metadata`'s frame, whose
+    ``warnings`` list holds the finding that holds *exc*, a reference cycle per
+    finding. A caller that raises it gets a fresh traceback anyway.
+    """
+    return exc.with_traceback(None) if direction == 'write' else None
+
+
 def parse_metadata(
     blob: object,
     *,
     direction: Literal['read', 'write'],
     enforce: bool = False,
+    slices: Mapping[str, SliceSpec] = SLICES,
 ) -> tuple[TaskMetadata, list[SchemaWarning]]:
     """Parse a task's ``metadata`` JSON blob into a validated :class:`TaskMetadata`.
 
@@ -1861,12 +1400,11 @@ def parse_metadata(
 
     * ``blob is None`` -> an empty, all-defaults ``TaskMetadata`` (benign-absent).
     * ``blob`` is a JSON string -> ``json.loads`` then handled as a dict.
-    * ``blob`` is a dict -> migrated (:func:`apply_migrations`), any
-      registered sub-model slice (:data:`_SUBMODEL_REGISTRY`) present in it
-      is validated and swapped in as a typed instance, then the whole thing
-      is validated as :class:`TaskMetadata`. A slice's value must match the
-      shape its registration declared (``cardinality``, see
-      :func:`register_metadata_submodel`): a list for a ``'dict'`` slice, or
+    * ``blob`` is a dict -> migrated (:func:`apply_migrations`), any slice
+      of *slices* (default :data:`SLICES`) present in it is validated and
+      swapped in as a typed instance, then the whole thing is validated as
+      :class:`TaskMetadata`. A slice's value must match the shape its
+      :class:`SliceSpec` declares (``cardinality``): a list for a ``'dict'`` slice, or
       a non-list for a ``'list'`` slice, is a ``wrong_cardinality`` finding
       rather than a validated value — reported under the same failure policy
       as any other malformed slice, and distinct from ``invalid_submodel``
@@ -1899,6 +1437,7 @@ def parse_metadata(
                     field=_WHOLE_METADATA_FIELD,
                     code='unparseable_json',
                     message=f'metadata is not valid JSON: {exc}',
+                    enforced_as=_carried(exc, direction),
                 )
             )
             return TaskMetadata(), warnings
@@ -1906,33 +1445,34 @@ def parse_metadata(
         decoded = blob
 
     if not isinstance(decoded, dict):
+        not_an_object = TypeError(f'metadata must be a JSON object, got {type(decoded).__name__}')
         if direction == 'write' and enforce:
-            raise TypeError(f'metadata must be a JSON object, got {type(decoded).__name__}')
+            raise not_an_object
         warnings.append(
             SchemaWarning(
                 field=_WHOLE_METADATA_FIELD,
                 code='not_an_object',
                 message=f'metadata is not a JSON object: got {type(decoded).__name__}',
+                enforced_as=_carried(not_an_object, direction),
             )
         )
         return TaskMetadata(), warnings
 
     parsed: dict = apply_migrations(decoded)
 
-    for key, submodel in _SUBMODEL_REGISTRY.items():
+    for key, spec in slices.items():
         if key not in parsed:
             continue
         raw = parsed[key]
-        # The slice's DECLARED shape, fail-closed for a key that never
-        # declared one (register_metadata_submodel's 'dict' default).
-        cardinality = _SUBMODEL_CARDINALITY.get(key, 'dict')
+        submodel = spec.model
+        cardinality = spec.cardinality
         if isinstance(raw, list) != (cardinality == 'list'):
             # Task 4142: the slice's value is the wrong SHAPE for what its
-            # registration declared. Deliberately SYMMETRIC — both directions
+            # SliceSpec declares. Deliberately SYMMETRIC — both directions
             # are the same silent-acceptance defect:
             #
             #  * a LIST for a 'dict' slice: the list arm below used to run for
-            #    EVERY registered key, so it validated element-wise into a
+            #    EVERY slice, so it validated element-wise into a
             #    typed list and emitted NO warning — invisible to both the
             #    `task_metadata.schema_warning` census and the enforce=True
             #    write gate. The resulting non-dict metadata.milestone then
@@ -1946,13 +1486,15 @@ def parse_metadata(
             #
             # A shape violation is not an element failure, so it gets its own
             # code rather than 'invalid_submodel'.
+            wrong_shape = TypeError(_cardinality_mismatch_message(key, cardinality, raw))
             if direction == 'write' and enforce:
-                raise TypeError(_cardinality_mismatch_message(key, cardinality, raw))
+                raise wrong_shape
             warnings.append(
                 SchemaWarning(
                     field=key,
                     code='wrong_cardinality',
-                    message=_cardinality_mismatch_message(key, cardinality, raw),
+                    message=str(wrong_shape),
+                    enforced_as=_carried(wrong_shape, direction),
                 )
             )
             # No reassignment of `parsed`: the raw value survives into
@@ -1961,8 +1503,7 @@ def parse_metadata(
             continue
         try:
             if isinstance(raw, list):
-                # A slice declared cardinality='list' (currently only
-                # capability_manifest's delivered_checks) is a list of
+                # A slice declared cardinality='list' is a list of
                 # mappings rather than a single mapping — validate each
                 # element independently and swap in the typed list. The
                 # comprehension raises on the first bad element (TypeError
@@ -1985,7 +1526,12 @@ def parse_metadata(
         except (TypeError, ValueError) as exc:
             if direction == 'write' and enforce:
                 raise
-            warnings.append(SchemaWarning(field=key, code='invalid_submodel', message=str(exc)))
+            warnings.append(
+                SchemaWarning(
+                    field=key, code='invalid_submodel', message=str(exc),
+                    enforced_as=_carried(exc, direction),
+                )
+            )
 
     try:
         model = TaskMetadata(**parsed)
@@ -2028,6 +1574,7 @@ def parse_metadata(
                         field=key,
                         code='invalid_field',
                         message='; '.join(errors_by_field[key]),
+                        enforced_as=_carried(exc, direction),
                     )
                 )
         else:
@@ -2037,12 +1584,15 @@ def parse_metadata(
             model = TaskMetadata.model_construct(**parsed)
             warnings.append(
                 SchemaWarning(
-                    field=_WHOLE_METADATA_FIELD, code='invalid_metadata', message=str(exc)
+                    field=_WHOLE_METADATA_FIELD,
+                    code='invalid_metadata',
+                    message=str(exc),
+                    enforced_as=_carried(exc, direction),
                 )
             )
 
     for key in parsed:
-        if is_known_metadata_key(key) or key.startswith('x_'):
+        if is_known_metadata_key(key, slices=slices) or key.startswith('x_'):
             continue
         warnings.append(
             SchemaWarning(

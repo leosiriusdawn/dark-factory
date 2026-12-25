@@ -20,7 +20,7 @@ import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.config_dir import TaskConfigDir
 
 from fused_memory.config.schema import ReconciliationConfig

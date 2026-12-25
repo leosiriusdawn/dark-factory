@@ -70,7 +70,7 @@ from shared.cli_invoke import (
 from shared.config_dir import (
     CONFIG_DIR_PREFIX,
     TaskConfigDir,
-    sweep_stale_pid_dirs,
+    default_scratch_root,
     sweep_stale_pid_dirs_once,
 )
 from shared.locking import files_to_modules
@@ -96,8 +96,8 @@ from fused_memory.middleware.cancelled_premise_blocklist import BlocklistEntry, 
 from fused_memory.middleware.cancelled_premise_blocklist import (
     match_candidate as match_blocklisted_premise,
 )
-from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import (
+    CURATION_CAP_WAIT_SANITY_SECS,
     POOL_UNAVAILABLE_ERRORS,
     DeferReason,
     masked_prefix,
@@ -109,6 +109,7 @@ from fused_memory.middleware.curator_registry import (
     RegistryState,
 )
 from fused_memory.middleware.curator_types import (
+    CURATOR_FILES_FIELD,
     NON_CANCELLED_STATUSES,
     POOL_SOURCES,
     CandidateTask,
@@ -139,12 +140,6 @@ from fused_memory.middleware.operational_ask_registry import (
 from fused_memory.middleware.operational_ask_registry import (
     match_candidate as match_operational_ask,
 )
-from fused_memory.middleware.recon_claim_verification_guard import (
-    AttributedClaim,
-    extract_attributed_claims,
-    make_source_and_history_probe,
-    verify_attributed_claims,
-)
 from fused_memory.middleware.recon_code_fix_premise_guard import (
     PremiseEntry,
     load_premise_registry,
@@ -154,9 +149,10 @@ from fused_memory.middleware.recon_code_fix_premise_guard import (
     match_candidate as match_refuted_premise,
 )
 from fused_memory.middleware.zero_output_breaker import ZeroOutputBreaker
-from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
-from fused_memory.reconciliation.context_assembler import estimate_tokens
+from fused_memory.recon_state.run_archive import recon_archive_root
 from fused_memory.services.provider_billing import billing_source_of
+from fused_memory.utils.candidate_key import compute_candidate_key
+from fused_memory.utils.token_estimate import estimate_tokens
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
@@ -181,12 +177,6 @@ _STATUS_RANK = {
     'deferred': 3,
     'done': 4,
 }
-
-# Expiry of this bound raises AllAccountsCappedException, which the curator turns
-# into a defer decision for every LLM-bound candidate, so the ticket is parked and
-# retried later. The shared default of 14 days would instead hold the ticket worker
-# for up to 14 days, so a minutes-scale bound keeps the defer fast.
-_CURATOR_CAP_WAIT_SANITY_SECS = 120.0
 
 # Stem of a gated curator's per-process CLAUDE_CONFIG_DIR. The dead-PID sweep
 # builds its prefix from the same constant, so the two cannot drift apart.
@@ -232,13 +222,13 @@ def _reclaim_by_archiving(path: Path, *, archive_root: Path) -> None:
 
 
 def _sweep_stale_curator_config_dirs_once(
-    base_dir: Path | None, archive_root: Path | None,
+    base_dir: Path, archive_root: Path | None,
 ) -> None:
     """Archive, then reclaim, curator config dirs whose owning process is dead. Never raises."""
     prefix = CONFIG_DIR_PREFIX + _CONFIG_DIR_TASK_PREFIX
     sweep_stale_pid_dirs_once(
         prefix,
-        sweep=sweep_stale_pid_dirs,
+        base_dir=base_dir,
         on_reclaimed=lambda reclaimed: logger.info(
             'TaskCurator: reclaimed %d stale config dir(s) under %s (dead-PID sweep)',
             reclaimed, prefix,
@@ -247,7 +237,6 @@ def _sweep_stale_curator_config_dirs_once(
             'TaskCurator: dead-PID sweep of %s failed; continuing without it',
             prefix, exc_info=True,
         ),
-        base_dir=base_dir,
         reclaim=None if archive_root is None else partial(
             _reclaim_by_archiving, archive_root=archive_root,
         ),
@@ -321,7 +310,7 @@ CURATOR_OUTPUT_SCHEMA: dict[str, Any] = {
                 'title': {'type': 'string'},
                 'description': {'type': 'string'},
                 'details': {'type': 'string'},
-                'files_to_modify': {
+                CURATOR_FILES_FIELD: {
                     'type': 'array',
                     'items': {'type': 'string'},
                 },
@@ -341,7 +330,7 @@ _REWRITTEN_TASK_SCHEMA: dict[str, Any] = {
         'title': {'type': 'string'},
         'description': {'type': 'string'},
         'details': {'type': 'string'},
-        'files_to_modify': {'type': 'array', 'items': {'type': 'string'}},
+        CURATOR_FILES_FIELD: {'type': 'array', 'items': {'type': 'string'}},
         'priority': {'type': 'string'},
     },
 }
@@ -504,11 +493,11 @@ _CURATOR_HEURISTICS = """\
 
 1. Coherence. The rewritten task can be described in one sentence without the word \
    "and also". If you need "plus unrelated X", it's not one task.
-2. Narrow lock. The union of files_to_modify must stay within the same 1–2 \
+2. Narrow lock. The union of files must stay within the same 1–2 \
    module-lock keys the target already touches. If combining adds a new module \
    to the lock set, refuse and "create" instead.
 3. Planning budget. The rewritten task can be planned by one architect in one \
-   session: ≤ 15 files_to_modify, ≤ 5 distinct concerns at bullet level, combined \
+   session: ≤ 15 files, ≤ 5 distinct concerns at bullet level, combined \
    details under ~8000 chars. Each follow-up item a task carries (its \
    followup_items count, or its listed items) is one concern toward that ≤ 5.
 4. No critical-path drag. If the target is high-priority and on a milestone critical \
@@ -537,7 +526,7 @@ When you combine, the rewritten task must be a single coherent rewrite:
 - PRESERVE every concrete code reference from both tasks VERBATIM: file paths, \
   line numbers, test names, function/class/symbol names. Do not paraphrase specifics \
   away — the implementer needs them.
-- Union files_to_modify (verbatim, deduplicated).
+- Union files (verbatim, deduplicated).
 - Carry the higher priority of the two.
 
 If you cannot produce a coherent rewrite that satisfies the hard constraints above, \
@@ -756,8 +745,8 @@ def _render_candidate_section(
         lines.append(f'  description: {clip_for_prompt(candidate.description, desc_cap)}')
     if candidate.details:
         lines.append(f'  details: {clip_for_prompt(candidate.details, details_cap)}')
-    if candidate.files_to_modify:
-        lines.append('  files_to_modify: ' + ', '.join(candidate.files_to_modify))
+    if candidate.files:
+        lines.append('  files: ' + ', '.join(candidate.files))
     lines.append(f'  declared_scope: {render_declared_scope(candidate.declared_scope)}')
     lines.append(f'  followup_items: {len(candidate.items)}')
     if candidate.defects:
@@ -875,7 +864,7 @@ def _corpus_hit(point: ScoredPoint) -> dict[str, Any]:
         'task_id': payload.get('task_id'),
         'title': payload.get('title'),
         'description': payload.get('description'),
-        'files_to_modify': payload.get('files_to_modify', []),
+        CURATOR_FILES_FIELD: payload.get(CURATOR_FILES_FIELD, []),
         'priority': payload.get('priority'),
         'updated_at': payload.get('updated_at'),
         'score': point.score,
@@ -1073,19 +1062,19 @@ class TaskCurator:
 
     @staticmethod
     def _normalize_key(candidate: CandidateTask) -> str | None:
-        """Stable 16-char hash over normalised (title, files_to_modify).
+        """Stable 16-char hash over normalised (title, files).
 
         Case + whitespace insensitive on the title, file-order insensitive.
         Designed to catch "two reviewers raced with the same suggestion"
         without depending on embeddings. See plan R3 — pre-LLM
         short-circuit.
 
-        Delegates to :func:`fused_memory.middleware.candidate_key.compute_candidate_key`
+        Delegates to :func:`fused_memory.utils.candidate_key.compute_candidate_key`
         — the single owner of this key definition (fm-task-dedup W8 task A1) — rather
         than keeping its own hash. Returns ``None`` for a candidate whose title
         normalises to empty (see that function's docstring).
         """
-        return compute_candidate_key(candidate.title, candidate.files_to_modify)
+        return compute_candidate_key(candidate.title, candidate.files)
 
     def _evict_stale_recent_creates(self, project_id: str, now: float) -> None:
         bucket = self._recent_creates.get(project_id)
@@ -1267,10 +1256,7 @@ class TaskCurator:
         only 21us the ``read_text``); worst per-match verification 1.2ms
         warm / 6.2ms cold on a 664 KB cited file; thread-dispatch overhead
         ~67us. This resolves an instance of INV-8
-        ``loop-thread-occupancy-bounded`` (docs/legibility/design-invariants.md),
-        mirroring the offload pattern already used by
-        :meth:`_maybe_flag_unverified_claims` and
-        :meth:`_flag_unverified_claims_of`.
+        ``loop-thread-occupancy-bounded`` (docs/legibility/design-invariants.md).
 
         Returns ``None`` (fail-open) when:
         - The registry path is not configured (``None``).
@@ -1319,7 +1305,6 @@ class TaskCurator:
         # the 3-assertion entry is 170 us warm. curate_prepared() reaches this on
         # EVERY task submission while holding the per-project curator write lock
         # (task_interceptor.py _curator_lock, held around curate_prepared()).
-        # Mirrors this file's claim-verification offloads.
         try:
             refuted = await asyncio.to_thread(verify_premise_refuted, entry, self._cwd)
         except Exception as exc:
@@ -1357,120 +1342,6 @@ class TaskCurator:
             entry.name, candidate.title,
         )
         return decision
-
-    @staticmethod
-    def _claim_verification_text(candidate: CandidateTask) -> str:
-        """Concatenated candidate text the claim-verification guard scans.
-
-        Single source of truth for both :meth:`_maybe_flag_unverified_claims`
-        (per-candidate extraction) and :meth:`_flag_unverified_claims_of`'s
-        batch-level "does any candidate carry a claim" pre-check, so the two
-        never drift.
-        """
-        return f'{candidate.title}\n{candidate.description}\n{candidate.details}'
-
-    async def _maybe_flag_unverified_claims(
-        self, candidate: CandidateTask, probe: Callable[[str], bool] | None = None,
-    ) -> list[AttributedClaim]:
-        """Return any of *candidate*'s attributed code-level claims that are unverified.
-
-        Advisory backstop motivated by the task-2433 Stage 2 fabrication incident
-        (see ``recon_claim_verification_guard``'s module docstring), but invoked
-        from :meth:`curate_prepared` through :meth:`_flag_unverified_claims_of`
-        — i.e. it applies to EVERY candidate the curator sees when the config
-        flag is on, not only Stage-2-recon-filed ones (``CandidateTask`` carries no
-        origin/source field that would let this narrow further). Extracts
-        specific code-level tokens *candidate* attributes to a completed
-        task/commit/ACTION (e.g. "task 2372 added
-        metadata.done_provenance_invalidated=true") and verifies each against
-        the live source tree + git history via *probe* (built from
-        ``self._cwd`` via ``make_source_and_history_probe`` when not injected —
-        tests inject a fake probe to stay git-free).
-
-        Claim extraction runs FIRST and is pure/sync/cheap (a regex scan, no
-        I/O): when *candidate* carries no attributed claim at all — the
-        overwhelmingly common case, since a claim requires a code token AND a
-        numbered task/ACTION/commit anchor within the co-occurrence window —
-        this returns ``[]`` before a probe is ever built or a worker thread is
-        ever spawned for it.
-
-        Unlike :meth:`_maybe_premise_refuted_drop`, this hook NEVER drops the
-        candidate or returns/mutates a :class:`CuratorDecision` — it only surfaces
-        unverified claims via a grep-stable ``recon_claim_verification.unverified``
-        WARNING (one per unverified claim, naming the token + attribution +
-        candidate title) for human review, and returns the list of unverified
-        claims so a caller may inspect them further.
-
-        Returns ``[]`` (fail-open) when:
-        - ``self._config.curator.recon_claim_verification_enabled`` is ``False``
-          (the default — every existing caller is unaffected).
-        - ``self._cwd`` is ``None`` — the source root cannot be resolved, so no
-          claim can be verified (one WARNING logged).
-        - *candidate*'s title/description/details carry no attributed claims at all.
-        - Every attributed claim's token verifies present (self-correcting).
-        - Probe construction or verification raises for any reason (one
-          WARNING logged) — this is an advisory backstop and must never fail
-          the task submission it rides along with.
-
-        Never raises.
-        """
-        if not self._config.curator.recon_claim_verification_enabled:
-            return []
-
-        if self._cwd is None:
-            logger.warning(
-                'task_curator: recon_claim_verification_enabled is True but '
-                'TaskCurator was constructed without cwd — cannot resolve a source '
-                'root to verify attributed claims against; guard disabled for '
-                'this call',
-            )
-            return []
-
-        claims = extract_attributed_claims(self._claim_verification_text(candidate))
-        if not claims:
-            return []
-
-        def _build_probe_and_verify(repo_root: Path) -> list[AttributedClaim]:
-            local_probe = make_source_and_history_probe(repo_root)
-            return verify_attributed_claims(claims, local_probe)
-
-        try:
-            if probe is None:
-                # Off the event loop, in a SINGLE thread-pool hop: construction
-                # resolves the git top level via _resolve_git_toplevel — a
-                # blocking `git rev-parse --show-toplevel` subprocess bounded
-                # only by a 10s timeout — and verification (git grep, and on a
-                # miss — always true for a fabricated token, the exact case
-                # this guard targets — a full-history `git log --all -S`
-                # pickaxe too, up to ~10s each) then runs against the
-                # freshly-built probe on that same worker thread. Only
-                # reached when `claims` above is non-empty, so a candidate
-                # with no attributed claim never pays for either. Mirrors
-                # _flag_unverified_claims_of, which likewise only builds a
-                # probe when at least one candidate in the batch carries a
-                # claim.
-                unverified = await asyncio.to_thread(_build_probe_and_verify, self._cwd)
-            else:
-                # probe was injected — _flag_unverified_claims_of builds one
-                # probe per batch and shares it across candidates, or a test
-                # supplies a fake. Still offload: a real probe's git grep,
-                # and on a miss a full-history pickaxe, is blocking
-                # regardless of who built it.
-                unverified = await asyncio.to_thread(verify_attributed_claims, claims, probe)
-        except Exception as exc:
-            # Advisory backstop — must fail open rather than take the whole
-            # task submission down with it (see "Never raises" above).
-            logger.warning(
-                'recon_claim_verification: guard errored, failing open: %s', exc,
-            )
-            return []
-
-        for claim in unverified:
-            logger.warning(
-                'recon_claim_verification.unverified token=%s attribution=%s candidate=%r',
-                claim.token, claim.attribution, candidate.title,
-            )
-        return unverified
 
     async def _maybe_route_deterministic(
         self, candidate: CandidateTask, payload_hash: str,
@@ -1741,7 +1612,7 @@ class TaskCurator:
         project_root: str,
         start: float,
     ) -> list[CuratorDecision]:
-        """Guards 1-5 over the whole batch, then 6-10 per bundle, then one LLM dispatch."""
+        """Guards 1-4 over the whole batch, then 6-10 per bundle, then one LLM dispatch."""
         candidates = [bundle.candidate for bundle in bundles]
         hashes = [candidate.payload_hash() for candidate in candidates]
         decided: dict[int, CuratorDecision] = {}
@@ -1779,9 +1650,6 @@ class TaskCurator:
                 decided[i] = replace(refusals[sibling], batch_target_index=None)
 
         live = [i for i in first_of.values() if i not in refusals]
-
-        # 5. Advisory only: flags unverified claims, decides nothing.
-        await self._flag_unverified_claims_of([candidates[i] for i in live])
 
         # 6-10.
         llm_bound: list[int] = []
@@ -1839,27 +1707,6 @@ class TaskCurator:
                 len(bundles), project_id, reason,
             )
             return _deferred_each(bundles, reason, start, error=exception_summary(exc))
-
-    async def _flag_unverified_claims_of(self, candidates: list[CandidateTask]) -> None:
-        """Run the claim advisory (task 2438) over *candidates*, building the probe at most once.
-
-        The probe is built off the event loop, since construction resolves the
-        git top level with a blocking subprocess, and only when some candidate
-        attributes a code-level claim to prior work; extraction is pure and
-        cheap, so the common claimless batch never pays for git. The checks
-        then fan out concurrently, because a fabricated token always runs the
-        full git-grep-then-pickaxe path (up to ~10s each).
-        """
-        probe: Callable[[str], bool] | None = None
-        enabled = self._config.curator.recon_claim_verification_enabled
-        if enabled and self._cwd is not None and any(
-            extract_attributed_claims(self._claim_verification_text(candidate))
-            for candidate in candidates
-        ):
-            probe = await asyncio.to_thread(make_source_and_history_probe, self._cwd)
-        await asyncio.gather(
-            *(self._maybe_flag_unverified_claims(candidate, probe=probe) for candidate in candidates),
-        )
 
     async def _decide_before_llm(
         self,
@@ -2005,7 +1852,7 @@ class TaskCurator:
             collection = await self._ensure_collection(project_id)
             embedder = await self._get_embedder()
             text = embedding_text(
-                candidate.title, candidate.description, candidate.files_to_modify,
+                candidate.title, candidate.description, candidate.files,
                 subject=task_id,
             )
             embedding = await embedder.create(text)
@@ -2013,7 +1860,7 @@ class TaskCurator:
                 project_id, task_id,
                 title=candidate.title,
                 description=candidate.description,
-                files=candidate.files_to_modify,
+                files=candidate.files,
                 priority=candidate.priority,
                 vector=embedding,
             )
@@ -2099,7 +1946,7 @@ class TaskCurator:
                 'task_id': task_id,
                 'title': title,
                 'description': description[:1000],
-                'files_to_modify': files or [],
+                CURATOR_FILES_FIELD: files or [],
                 'priority': priority or DEFAULT_TIER,
                 'project_id': project_id,
                 'updated_at': datetime.now(UTC).isoformat(),
@@ -2151,7 +1998,7 @@ class TaskCurator:
             score_threshold: Drop hits below this cosine score server-side.
 
         Returns:
-            List of dicts ``{task_id, title, description, files_to_modify,
+            List of dicts ``{task_id, title, description, files,
             priority, updated_at, score}``. ``[]`` means the corpus was
             searched with no hit, or its collection does not exist (nothing
             was ever filed).
@@ -2600,7 +2447,7 @@ class TaskCurator:
 
         # Stream 3: module-lock pool
         candidate_modules = set(
-            files_to_modules(candidate.files_to_modify, depth=lock_depth),
+            files_to_modules(candidate.files, depth=lock_depth),
         )
         if not candidate_modules and anchor_entry is not None:
             candidate_modules = set(anchor_entry.module_keys)
@@ -2750,7 +2597,7 @@ class TaskCurator:
         collection = await self._ensure_collection(project_id)
         embedder = await self._get_embedder()
         text = embedding_text(
-            candidate.title, candidate.description, candidate.files_to_modify,
+            candidate.title, candidate.description, candidate.files,
             subject=_cut_subject(candidate),
         )
         embedding = await embedder.create(text)
@@ -2971,9 +2818,9 @@ class TaskCurator:
             title=str(payload.get('title', '')),
             description=str(payload.get('description', '')),
             details='',
-            files_to_modify=list(payload.get('files_to_modify', []) or []),
+            files=list(payload.get(CURATOR_FILES_FIELD, []) or []),
             module_keys=files_to_modules(
-                payload.get('files_to_modify', []) or [], depth=lock_depth,
+                payload.get(CURATOR_FILES_FIELD, []) or [], depth=lock_depth,
             ),
             status='unknown',
             priority=str(payload.get('priority', DEFAULT_TIER)),
@@ -3002,14 +2849,15 @@ class TaskCurator:
         if self._usage_gate is None:
             return None
         if self._config_dir is None:
+            root = default_scratch_root() if self._config_dir_base is None else self._config_dir_base
             asyncio.get_running_loop().run_in_executor(
                 None,
                 _sweep_stale_curator_config_dirs_once,
-                self._config_dir_base,
+                root,
                 self._transcript_archive_root(),
             )
             self._config_dir = TaskConfigDir(
-                f'{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}', base_dir=self._config_dir_base,
+                f'{_CONFIG_DIR_TASK_PREFIX}{os.getpid()}', base_dir=root,
             )
         return self._config_dir
 
@@ -3132,7 +2980,8 @@ class TaskCurator:
             output_schema=call.output_schema,
             permission_mode='bypassPermissions',
             timeout_seconds=call.timeout_seconds,
-            cap_wait_sanity_secs=_CURATOR_CAP_WAIT_SANITY_SECS,
+            # Patience and park opt-out: middleware/curation_deferral.py::CURATION_CAP_WAIT_SANITY_SECS
+            cap_wait_sanity_secs=CURATION_CAP_WAIT_SANITY_SECS,
             park_on_frozen_pool=False,
             work_class=WorkClass(
                 kind=WorkKind.ESSENTIAL, project_id=call.project_id, role=call.ledger_role,
@@ -3633,7 +3482,7 @@ def _to_pool_entry(
         title=str(task.get('title', '')),
         description=str(task.get('description', '') or ''),
         details=str(task.get('details', '') or ''),
-        files_to_modify=files,
+        files=files,
         module_keys=files_to_modules(files, depth=lock_depth),
         status=status,
         priority=str(task.get('priority', DEFAULT_TIER)),
@@ -3859,7 +3708,7 @@ def _parse_decision_dict(
                 title=str(rt.get('title', '')),
                 description=str(rt.get('description', '')),
                 details=str(rt.get('details', '')),
-                files_to_modify=[str(f) for f in (rt.get('files_to_modify') or [])],
+                files=[str(f) for f in (rt.get(CURATOR_FILES_FIELD) or [])],
                 priority=str(rt.get('priority', DEFAULT_TIER)),
             )
         except Exception as exc:

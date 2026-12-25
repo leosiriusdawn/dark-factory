@@ -58,6 +58,7 @@ from shared.safe_io import load_json_or_warn
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.intake import normalize_lane
+from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.types import (
     GroupMergeRequest,
     InFlightMergeRegistry,
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
 
     from orchestrator.config import ModuleConfig, OrchestratorConfig
     from orchestrator.merge_lane.landed_outbox import LandedRow
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -82,29 +84,6 @@ logger = logging.getLogger('orchestrator.merge_lane')
 # ---------------------------------------------------------------------------
 # Survival policy: which settled requests the journal keeps for the next start
 # ---------------------------------------------------------------------------
-
-
-MERGE_WORKER_SHUTDOWN_REASON = 'Merge worker shutting down'
-"""The reason :func:`is_merge_worker_shutdown` matches."""
-
-
-def is_merge_worker_shutdown(outcome: MergeOutcome) -> bool:
-    """Whether *outcome* is the merge worker's graceful-stop / crash outcome.
-
-    stop() and the _merger_loop finally block resolve a still-live request with
-    it. Such a request comes back on the next start; see :func:`survives_restart`.
-    """
-    return outcome.status == 'blocked' and outcome.reason == MERGE_WORKER_SHUTDOWN_REASON
-
-
-def resolved_with_shutdown(result: asyncio.Future[MergeOutcome]) -> bool:
-    """Whether *result* was resolved with :func:`is_merge_worker_shutdown`'s outcome.
-
-    A pending, cancelled or exception-set Future was not.
-    """
-    if not result.done() or result.cancelled() or result.exception() is not None:
-        return False
-    return is_merge_worker_shutdown(result.result())
 
 
 def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
@@ -125,6 +104,10 @@ def survives_restart(result: asyncio.Future[MergeOutcome]) -> bool:
     ``merge_queue.json`` without bound. A Future still pending has settled
     nothing and does not count. A true process crash never asks: the journal
     entry recorded at admission simply stays.
+
+    intake.py::enqueue_merge_request writes merge_suspended rather than
+    merge_finalized on the same predicate, so a kept request finalizes once;
+    test_merge_lane_suspension.py pins that the two agree.
     """
     return resolved_with_shutdown(result)
 
@@ -789,6 +772,7 @@ async def _finalize_dropped_landing(
             generation=record.generation,
             outcome=outcome,
             lane=normalize_lane(record.lane),
+            route=MergeRoute.RESTART_RECOVERY,
         )
         event_store.emit(
             EventType.merge_finalized,
@@ -817,12 +801,12 @@ async def recover_pending_merges(
     *,
     main_branch: str,
     branch_prefix: str,
-    retention: Any = None,
     registry: InFlightMergeRegistry | None = None,
     enqueue_merge_request: Callable[..., Awaitable[object]],
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
     landed_lookup: Callable[[str], LandedRow | None] | None = None,
     pipeline_depth: Callable[[], int] | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> dict[str, Any]:
     """Re-enqueue surviving merge requests from the durable journal.
 
@@ -877,6 +861,9 @@ async def recover_pending_merges(
     ``merge_lane/tip_relation.py``), injected by the caller.
     *pipeline_depth*, the merge worker's depth accessor, is forwarded to every
     enqueue for merge_queued's ``queue_depth`` (task 5622).
+    *task_priority* is the scheduler's tier lookup, forwarded to every
+    re-enqueue so each recovered request's merge_queued row carries its tier
+    (task 10118).
 
     Errors on individual records / branch groups are logged and skipped
     (fail-open) so one bad entry never aborts the whole recovery pass.
@@ -977,8 +964,8 @@ async def recover_pending_merges(
             try:
                 req = reconstruct_merge_request(record, config, branch=qb)
                 await enqueue_merge_request(
-                    queue, req, event_store, retention=retention,
-                    pipeline_depth=pipeline_depth,
+                    queue, req, event_store, pipeline_depth=pipeline_depth,
+                    task_priority=task_priority,
                 )
                 recovered_requests.append(req)
                 recovered += 1
@@ -1032,8 +1019,9 @@ async def recover_pending_merges(
             ):
                 try:
                     await enqueue_merge_request(
-                        queue, winner_req, event_store, retention=retention,
+                        queue, winner_req, event_store,
                         registry=registry, pipeline_depth=pipeline_depth,
+                        task_priority=task_priority,
                     )
                 except BaseException:
                     # Slot-leak guard: release the freshly-claimed slot if the
@@ -1042,9 +1030,6 @@ async def recover_pending_merges(
                     raise
                 recovered_requests.append(winner_req)
                 recovered += 1
-                # The enqueued winner IS the in-flight primary; every loser
-                # aliases onto its request_id (below).
-                primary_request_id: str | None = winner_req.request_id
                 logger.info(
                     'merge_queue_store: recovered %s (branch %s)',
                     winner_record.request_id,
@@ -1056,29 +1041,14 @@ async def recover_pending_merges(
                 # hold the slot first.  Attach the recovered winner as a peer so
                 # its future still resolves with the in-flight outcome — never a
                 # second work item — and count it as coalesced.  Here the winner
-                # is NOT the primary: the pre-existing in-flight entry is.
-                existing = registry.entry(bare_id)
-                primary_request_id = (
-                    existing.request_id if existing is not None else None
-                )
+                # is NOT the primary: the pre-existing in-flight entry is, and
+                # the winner appears in its absorbed_request_ids.
                 registry.attach(bare_id, WaiterRecord(
                     request_id=winner_req.request_id,
                     future=winner_req.result,
                     source='recovery',
                     submitted_tip=winner_record.snapshot_tip,
                 ))
-                # The winner itself coalesced onto the pre-existing primary, so
-                # alias IT onto that primary too (mirrors
-                # coalesce_or_enqueue_merge_request) — otherwise a durable poll
-                # on the winner's id would dangle.  Losers below alias onto the
-                # SAME real primary, never onto the non-primary winner.  In
-                # production retention is None on the recovery path (the harness
-                # does not thread it — see the module docstring), so this is
-                # correct-by-construction rather than currently exercised.
-                if retention is not None and primary_request_id:
-                    retention.record_alias(
-                        winner_req.request_id, primary_request_id,
-                    )
                 store.remove(winner_record.request_id)
                 coalesced += 1
                 logger.warning(
@@ -1089,8 +1059,8 @@ async def recover_pending_merges(
                 )
 
             # Attach every loser as a peer waiter so both requesters resolve via
-            # the primary→peer future-mirror; register the durable alias when
-            # retention is supplied, then drop the loser from the journal.
+            # the primary→peer future-mirror, and each loser appears in the
+            # primary's absorbed_request_ids; then drop it from the journal.
             for j, (loser_record, loser_qb) in enumerate(group):
                 if j == winner_idx:
                     continue
@@ -1101,14 +1071,6 @@ async def recover_pending_merges(
                     source='recovery',
                     submitted_tip=loser_record.snapshot_tip,
                 ))
-                # Alias onto the ACTUAL in-flight primary (the enqueued winner
-                # when acquire succeeded, else the pre-existing entry) so a
-                # durable poll on a loser id resolves to the real primary
-                # outcome — matching coalesce_or_enqueue_merge_request.
-                if retention is not None and primary_request_id:
-                    retention.record_alias(
-                        loser_req.request_id, primary_request_id,
-                    )
                 store.remove(loser_record.request_id)
                 coalesced += 1
 

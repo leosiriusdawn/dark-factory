@@ -3,7 +3,7 @@
 :func:`enqueue_merge_request` is the one chokepoint that puts a request on the
 merge queue. The workflow reaches it through
 :func:`register_and_enqueue_merge_request`, the ``merge_request`` MCP tool
-through :func:`coalesce_or_enqueue_merge_request`, which first coalesces a
+through :func:`dedupe_merge_request`, which first deduplicates a
 request onto a live merge of the same branch, or rejects it.
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.lane_assignment import assign_queue_lane, lane_assigned_by
 from orchestrator.merge_lane.liveness import INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS
 from orchestrator.merge_lane.ports import MergeFinalizedSink
+from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.tip_relation import (
     C3SubmitAction,
     TipRelation,
@@ -39,7 +40,6 @@ from orchestrator.merge_lane.types import (
     MergeRequest,
     SubmitterLane,
     TerminalOutcomeRecord,
-    TerminalOutcomeRetention,
     _InFlightEntry,
 )
 from orchestrator.merge_pool_facts import queued_request_fields
@@ -137,7 +137,6 @@ async def enqueue_merge_request(
     req: MergeRequest,
     event_store: EventStore | None,
     *,
-    retention: TerminalOutcomeRetention | None = None,
     registry: InFlightMergeRegistry | None = None,
     task_priority: TaskPriorityLookup | None = None,
     hold: IntakeHold | None = None,
@@ -180,13 +179,17 @@ async def enqueue_merge_request(
     ``_emit_merge_attempt``).
 
     Registers a single ``req.result.add_done_callback`` that, when the future
-    reaches its terminal state (resolved, cancelled, or exception), emits a
-    ``merge_finalized`` event and records the outcome into *retention* (when
-    provided).  The callback is fire-and-forget: any exception is logged as a
-    warning and never propagates.
+    settles (resolved, cancelled, or exception), emits a ``merge_finalized``
+    event.  The one exception is the merge worker's shutdown outcome
+    (``orchestrator/src/orchestrator/merge_lane/suspension.py::resolved_with_shutdown``,
+    task 6310): the journal keeps that request and the next start re-enqueues
+    it under the same request_id, so it is suspended, not terminal, and the
+    callback emits ``merge_suspended`` instead.  The callback is
+    fire-and-forget: any exception, its classification's included, is logged
+    as a warning and never propagates.
 
-    That row's ``absorbed_request_ids`` lists the requests that resolve to this
-    one's outcome without a row of their own: the waiters and door-coalesced
+    Either row's ``absorbed_request_ids`` lists the requests that resolve to this
+    one's outcome without a row of their own: the waiters and door-deduplicated
     ids of the *registry* slot *req* owns at enqueue time, else ``[]``
     (PRD plans/merge-status-durable-non-landed-prd.md D7).
 
@@ -207,48 +210,10 @@ async def enqueue_merge_request(
     queued_at = time.monotonic()
 
     def _on_finalized(fut: asyncio.Future) -> None:
-        try:
-            record = _terminal_record(req, fut)
-        except Exception:
-            logger.warning(
-                'enqueue_merge_request: _on_finalized could not derive terminal '
-                'state for request_id=%s task_id=%s',
-                req.request_id, req.task_id, exc_info=True,
-            )
+        if _is_suspended(req, fut):
+            _emit_merge_suspended(event_store, req, fut.result().reason, absorbing=absorbing)
             return
-        # --- in-memory hot tier (recorded before durable tier so a DB failure
-        #     does not also degrade the O(1) lookup ring) --------------------
-        if retention is not None:
-            try:
-                retention.record(record)
-            except Exception:
-                logger.warning(
-                    'enqueue_merge_request: _on_finalized retention.record failed '
-                    'for request_id=%s task_id=%s',
-                    req.request_id, req.task_id, exc_info=True,
-                )
-        # --- durable tier ----------------------------------------------------
-        if event_store is not None:
-            try:
-                event_store.emit(
-                    EventType.merge_finalized,
-                    task_id=req.task_id,
-                    phase='merge',
-                    data=record.merge_finalized_data(
-                        absorbed_request_ids=(
-                            list(absorbing.absorbed_request_ids())
-                            if absorbing is not None
-                            else []
-                        ),
-                        queue_to_land_secs=round(time.monotonic() - queued_at, 3),
-                    ),
-                )
-            except Exception:
-                logger.warning(
-                    'enqueue_merge_request: _on_finalized event_store.emit failed '
-                    'for request_id=%s task_id=%s',
-                    req.request_id, req.task_id, exc_info=True,
-                )
+        _record_terminal(req, fut, event_store, absorbing=absorbing, queued_at=queued_at)
 
     req.result.add_done_callback(_on_finalized)
     receipt = await _put_holding(queue, req, hold)
@@ -361,6 +326,108 @@ async def _assign_lane(req: MergeRequest) -> None:
         req.lane = 'normal'
 
 
+def _is_suspended(req: MergeRequest, fut: asyncio.Future) -> bool:
+    """Whether *fut* settled *req* with the merge worker's shutdown outcome.
+
+    Fail-open: a classification error is logged as a warning and taken as
+    not suspended, so the request takes the terminal path.
+    """
+    try:
+        return resolved_with_shutdown(fut)
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: could not classify the settle of '
+            'request_id=%s task_id=%s as suspended or terminal',
+            req.request_id, req.task_id, exc_info=True,
+        )
+        return False
+
+
+def _absorbed_ids(absorbing: _InFlightEntry | None) -> list[str]:
+    """The ids the registry slot *absorbing* resolves, or ``[]`` without one."""
+    return list(absorbing.absorbed_request_ids()) if absorbing is not None else []
+
+
+def _emit_merge_suspended(
+    event_store: EventStore | None,
+    req: MergeRequest,
+    reason: str | None,
+    *,
+    absorbing: _InFlightEntry | None,
+) -> None:
+    """Emit a merge_suspended event for *req*.  No-op when *event_store* is None.
+
+    *absorbing* is the registry slot *req* owned at enqueue, whose absorbed
+    ids the row lists: the journal keeps no waiters, so this row is their
+    only durable trace across the restart.
+
+    Fail-open: an emit error is logged as a warning and never propagates.
+    """
+    if event_store is None:
+        return
+    try:
+        event_store.emit(
+            EventType.merge_suspended,
+            task_id=req.task_id,
+            phase='merge',
+            data={
+                'request_id': req.request_id,
+                'branch': req.branch.bare_id,
+                'reason': reason,
+                'absorbed_request_ids': _absorbed_ids(absorbing),
+            },
+        )
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: merge_suspended emit failed '
+            'for request_id=%s task_id=%s',
+            req.request_id, req.task_id, exc_info=True,
+        )
+
+
+def _record_terminal(
+    req: MergeRequest,
+    fut: asyncio.Future,
+    event_store: EventStore | None,
+    *,
+    absorbing: _InFlightEntry | None,
+    queued_at: float,
+) -> None:
+    """Emit the merge_finalized row for *req*'s terminal outcome.
+
+    *absorbing* is the registry slot *req* owned at enqueue, whose absorbed
+    ids the row lists; *queued_at* is the monotonic time of that enqueue.
+
+    Fail-open: an error is logged as a warning and never propagates.
+    """
+    try:
+        record = _terminal_record(req, fut)
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: _on_finalized could not derive terminal '
+            'state for request_id=%s task_id=%s',
+            req.request_id, req.task_id, exc_info=True,
+        )
+        return
+    if event_store is not None:
+        try:
+            event_store.emit(
+                EventType.merge_finalized,
+                task_id=req.task_id,
+                phase='merge',
+                data=record.merge_finalized_data(
+                    absorbed_request_ids=_absorbed_ids(absorbing),
+                    queue_to_land_secs=round(time.monotonic() - queued_at, 3),
+                ),
+            )
+        except Exception:
+            logger.warning(
+                'enqueue_merge_request: _on_finalized event_store.emit failed '
+                'for request_id=%s task_id=%s',
+                req.request_id, req.task_id, exc_info=True,
+            )
+
+
 def notify_merge_finalized(sink: MergeFinalizedSink, req: MergeRequest, fut: asyncio.Future) -> None:
     """Tell *sink* how *req* settled, in the ``merge_finalized`` event's own payload shape."""
     record = _terminal_record(req, fut)
@@ -379,6 +446,7 @@ def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeR
         'snapshot_tip': req.snapshot_tip,
         'generation': req.generation,
         'lane': req.lane,
+        'route': req.route,
     }
     if fut.cancelled():
         return TerminalOutcomeRecord(state='abandoned', **identity)
@@ -393,7 +461,6 @@ async def _enqueue_holding_slot(
     req: MergeRequest,
     event_store: EventStore | None,
     registry: InFlightMergeRegistry | None,
-    retention: TerminalOutcomeRetention | None,
     task_priority: TaskPriorityLookup | None = None,
     hold: IntakeHold | None = None,
     pipeline_depth: Callable[[], int] | None = None,
@@ -409,7 +476,7 @@ async def _enqueue_holding_slot(
     holds_slot = registry is not None and registry.primary_entry(branch, req.result) is not None
     try:
         return await enqueue_merge_request(
-            queue, req, event_store, retention=retention, registry=registry,
+            queue, req, event_store, registry=registry,
             task_priority=task_priority, hold=hold, pipeline_depth=pipeline_depth,
         )
     except BaseException:
@@ -417,19 +484,66 @@ async def _enqueue_holding_slot(
             registry.release(branch)
         raise
 
+
+@dataclasses.dataclass(frozen=True)
+class _SlotHolder:
+    """The request holding a branch's in-flight slot, frozen at the acquire that lost to it."""
+
+    request_id: str | None
+    task_id: str
+    source: str
+    snapshot_tip: str | None
+
+
+def _other_holder(registry: InFlightMergeRegistry | None, req: MergeRequest) -> _SlotHolder | None:
+    """The request other than *req* holding *req*'s branch slot, or None."""
+    entry = registry.entry(req.branch.bare_id) if registry is not None else None
+    if entry is None or entry.request_id == req.request_id:
+        return None
+    return _SlotHolder(entry.request_id, entry.task_id, entry.source, entry.snapshot_tip)
+
+
+def _report_twin_enqueued(
+    event_store: EventStore | None, req: MergeRequest, holder: _SlotHolder,
+) -> None:
+    """Log and emit merge_twin_enqueued: *req* is now queued beside *holder*.  None-safe."""
+    branch = req.branch.bare_id
+    logger.warning(
+        'Task %s: merge request %s for branch %s enqueued beside live request %s '
+        '(task %s, source %s); tips new=%r holder=%r',
+        req.task_id, req.request_id, branch, holder.request_id,
+        holder.task_id, holder.source, req.snapshot_tip, holder.snapshot_tip,
+    )
+    if event_store is None:
+        return
+    event_store.emit(
+        EventType.merge_twin_enqueued,
+        task_id=req.task_id,
+        phase='merge',
+        data={
+            'branch': branch,
+            'request_id': req.request_id,
+            'snapshot_tip': req.snapshot_tip,
+            'holder_request_id': holder.request_id,
+            'holder_task_id': holder.task_id,
+            'holder_source': holder.source,
+            'holder_snapshot_tip': holder.snapshot_tip,
+        },
+    )
+
+
 async def register_and_enqueue_merge_request(
     queue: asyncio.Queue,
     req: MergeRequest,
     event_store: EventStore | None,
     registry: InFlightMergeRegistry | None,
     *,
-    retention: TerminalOutcomeRetention | None = None,
     task_priority: TaskPriorityLookup | None = None,
     pipeline_depth: Callable[[], int] | None = None,
 ) -> bool:
     """Workflow-path enqueue that registers the branch in the in-flight registry.
 
-    Unlike the MCP path (``coalesce_or_enqueue_merge_request``), the workflow
+    Unlike the MCP path (``dedupe_merge_request``), the workflow
     MUST always enqueue — it blocks on ``req.result`` for its outcome, so
     skipping the enqueue when the slot is already held would leave the future
     unresolved and deadlock the caller.
@@ -440,42 +554,45 @@ async def register_and_enqueue_merge_request(
     slot automatically on result, exception, or cancellation.  If the enqueue
     itself raises (e.g. queue closed or cancellation), the slot is released
     explicitly to avoid a leak — the same guard
-    ``coalesce_or_enqueue_merge_request`` uses (:func:`_enqueue_holding_slot`).
+    ``dedupe_merge_request`` uses (:func:`_enqueue_holding_slot`).
 
-    When *retention* is provided it is forwarded to the single
-    :func:`enqueue_merge_request` chokepoint so the dominant workflow path
-    populates the in-memory ring alongside the MCP path (see
-    :func:`coalesce_or_enqueue_merge_request`).  Existing call sites in
-    workflow.py pass only positional args so this keyword-only param is
-    backwards-compatible. *pipeline_depth* is forwarded to the same
+    *pipeline_depth* is forwarded to the :func:`enqueue_merge_request`
     chokepoint for merge_queued's ``queue_depth``.
 
     Returns True if the registry slot was newly acquired (caller's branch was
     free); False if the slot was already held by another task or *registry* is
     None.  The return value is informational — the request is always enqueued.
+
+    A request enqueued while a different request holds its branch's slot is a
+    twin: once its enqueue succeeds it is logged at WARNING and recorded as a
+    ``merge_twin_enqueued`` event naming both requests (task 10116).
     """
     acquired = (
         registry.acquire(req.branch.bare_id, req.task_id, req.result, request_id=req.request_id)
         if registry is not None
         else False
     )
+    # Frozen before any await: the holder may release while the enqueue awaits.
+    holder = None if acquired else _other_holder(registry, req)
     await _enqueue_holding_slot(
-        queue, req, event_store, registry, retention, task_priority,
+        queue, req, event_store, registry, task_priority,
         pipeline_depth=pipeline_depth,
     )
+    if holder is not None:
+        _report_twin_enqueued(event_store, req, holder)
     return acquired
 
 
-def emit_merge_coalesced(
+def emit_merge_deduplicated(
     event_store: EventStore | None,
     req: MergeRequest,
     source: str,
     eta: int | None,
 ) -> None:
-    """Emit a merge_coalesced event.  No-op when *event_store* is None.
+    """Emit a merge_deduplicated event.  No-op when *event_store* is None.
 
-    Mirrors the ``_emit_merge_queued`` helper so the coalesced path emits
-    an identical-shape record but with ``merge_coalesced`` as the event type.
+    Mirrors the ``_emit_merge_queued`` helper so the deduplicated path emits
+    an identical-shape record but with ``merge_deduplicated`` as the event type.
     """
     if event_store is None:
         return
@@ -486,7 +603,7 @@ def emit_merge_coalesced(
     if eta is not None:
         data['eta_seconds'] = eta
     event_store.emit(
-        EventType.merge_coalesced,
+        EventType.merge_deduplicated,
         task_id=req.task_id,
         phase='merge',
         data=data,
@@ -494,10 +611,10 @@ def emit_merge_coalesced(
 
 
 class _FindInflightWorktreeP(Protocol):
-    """Narrow protocol for the disk-scan used by coalesce_or_enqueue_merge_request.
+    """Narrow protocol for the disk-scan used by dedupe_merge_request.
 
     Only :meth:`find_inflight_merge_worktree` is called on *git_ops* inside
-    :func:`coalesce_or_enqueue_merge_request`.  Declaring the parameter with
+    :func:`dedupe_merge_request`.  Declaring the parameter with
     this Protocol (rather than the concrete :class:`~orchestrator.git_ops.GitOps`)
     lets test stubs that implement only this method satisfy the type-checker
     without inheriting from the full ``GitOps`` class.
@@ -520,14 +637,14 @@ def _inflight_entry_is_stale(
     None (legacy entries predating the request_id field) the match falls back
     to branch-name comparison.
 
-    Returns **False** (not stale → keep coalescing) in four cases:
+    Returns **False** (not stale → keep deduplicating) in four cases:
 
     1. *live_snapshot* is None — no provider wired (back-compat default; all
        existing callers without a worker).
-    2. ``live_snapshot()`` raises — transient error (fail-safe to coalesce;
+    2. ``live_snapshot()`` raises — transient error (fail-safe to dedupe;
        avoids double-dispatch storms on transient worker hiccups).
     3. The snapshot is not a dict or lacks the ``'entries'`` key — malformed
-       response (fail-safe to coalesce; mirrors case 2's philosophy: when the
+       response (fail-safe to dedupe; mirrors case 2's philosophy: when the
        snapshot cannot be trusted, assume live rather than risk a double-dispatch).
     4. The entry's ``request_id`` IS present in the snapshot — slot is live.
     """
@@ -536,9 +653,9 @@ def _inflight_entry_is_stale(
     try:
         snap = live_snapshot()
     except Exception:
-        return False  # fail-safe: transient error → not stale → coalesce
+        return False  # fail-safe: transient error → not stale → dedupe
     if not isinstance(snap, dict) or 'entries' not in snap:
-        return False  # malformed snapshot → fail-safe: not stale → coalesce
+        return False  # malformed snapshot → fail-safe: not stale → dedupe
     entries = snap['entries']
     rid = entry.request_id if entry is not None else None
     if rid is not None:
@@ -557,9 +674,9 @@ def _inflight_worktree_is_stale(
 
     The disk-scan companion to :func:`_inflight_entry_is_stale`, with the same
     polarity: **True = corpse → reap and dispatch fresh**, **False = keep
-    coalescing**.
+    deduplicating**.
 
-    Why a snapshot signal is needed at all.  The disk-scan coalesce arm decides
+    Why a snapshot signal is needed at all.  The disk-scan dedupe arm decides
     liveness from *wt*'s ROOT inode mtime.  But
     :meth:`SpeculativeMergeWorker._touch_owned_merge_worktrees` ``os.utime``s
     the root inode of every path in ``_owned_merge_worktrees`` on every
@@ -568,16 +685,16 @@ def _inflight_worktree_is_stale(
     *merge* liveness: once such a worktree outlives its request's terminal
     finalization while still in the ledger, the heartbeat pins its mtime fresh
     forever, ``age <= liveness_secs`` is permanently true, and every resubmit
-    for that branch coalesces onto a corpse until the process restarts.
+    for that branch dedupes onto a corpse until the process restarts.
     :func:`orchestrator.merge_lane.liveness.newest_content_mtime` states the same
     hazard for the in-flight verify no-progress budget ("the #1728 alpha
     owner-heartbeat ... can never mask a dead/hung verify subprocess"); this
-    predicate is that treatment for the coalesce arm.
+    predicate is that treatment for the dedupe arm.
 
     Why OWNERSHIP gates the verdict.  The disk-scan arm exists for
     cross-process / post-restart crash-safety: an in-progress merger's
     ``_merge-*`` worktree persists on disk even when the in-memory registry was
-    cleared by a restart, and it must still coalesce or two mergers race onto
+    cleared by a restart, and it must still dedupe or two mergers race onto
     one branch.  A foreign or pre-restart merger's worktree is BY CONSTRUCTION
     absent from *this* worker's snapshot entries, so a bare branch-absence test
     would reap genuinely live foreign merges.  Ownership is the precise
@@ -586,15 +703,15 @@ def _inflight_worktree_is_stale(
     the branch" proves the owning request already finalized.  Everything else
     keeps the pre-existing behaviour.
 
-    Returns **False** (not stale → keep coalescing) in six cases:
+    Returns **False** (not stale → keep deduplicating) in six cases:
 
     1. *live_snapshot* is None — no provider wired (back-compat default; all
        existing callers without a worker).
-    2. ``live_snapshot()`` raises — transient error (fail-safe to coalesce).
+    2. ``live_snapshot()`` raises — transient error (fail-safe to dedupe).
     3. The snapshot is not a dict or lacks the ``'entries'`` key — malformed
        response.  Same philosophy as the sibling predicate: when the snapshot
        cannot be trusted, assume live rather than risk a double-dispatch, which
-       is strictly worse because a delayed coalesce is self-healing while a
+       is strictly worse because a delayed dedupe is self-healing while a
        double-dispatch corrupts main.
     4. The snapshot lacks the ``'owned_merge_worktrees'`` key entirely — a
        producer predating that additive key (a test double, or a rolling deploy
@@ -604,7 +721,7 @@ def _inflight_worktree_is_stale(
     5. The ownership comparison cannot be computed — *wt* is unresolvable
        (OSError), or ``owned_merge_worktrees`` is not an iterable of
        path-likes (TypeError/ValueError, e.g. an int, or a list holding a
-       non-path element).  A malformed snapshot must degrade to "coalesce",
+       non-path element).  A malformed snapshot must degrade to "dedupe",
        never fail the caller's submission: this predicate is reached from the
        ``merge_request`` MCP tool, so an exception here would reject the
        submission outright instead of falling back to today's behaviour.
@@ -627,9 +744,9 @@ def _inflight_worktree_is_stale(
     try:
         snap = live_snapshot()
     except Exception:
-        return False  # fail-safe: transient error → not stale → coalesce
+        return False  # fail-safe: transient error → not stale → dedupe
     if not isinstance(snap, dict) or 'entries' not in snap:
-        return False  # malformed snapshot → fail-safe: not stale → coalesce
+        return False  # malformed snapshot → fail-safe: not stale → dedupe
     owned = snap.get('owned_merge_worktrees')
     if owned is None:
         # Key absent (not merely empty) → producer predates the additive key.
@@ -641,19 +758,19 @@ def _inflight_worktree_is_stale(
         owned_keys = {str(Path(p).resolve()) for p in owned}
     except (OSError, TypeError, ValueError):
         # Unresolvable path, or a ledger that is not an iterable of
-        # path-likes.  Fail-safe: not stale → coalesce.  Broader than OSError
+        # path-likes.  Fail-safe: not stale → dedupe.  Broader than OSError
         # alone because the realistically-malformed input is a wrong-typed
         # ledger (TypeError), not an unresolvable path — `Path.resolve()` is
         # non-strict and practically never raises.
         return False
     if wt_key not in owned_keys:
-        return False  # not ours → mtime is real evidence → keep coalescing
+        return False  # not ours → mtime is real evidence → keep deduplicating
     # Owned by this worker: mtime is heartbeat-pinned, so the ONLY liveness
     # signal is whether the live pipeline still carries this branch.
     try:
         return not any(e.get('branch') == branch for e in snap['entries'])
     except (TypeError, AttributeError):
-        return False  # malformed 'entries' → fail-safe: not stale → coalesce
+        return False  # malformed 'entries' → fail-safe: not stale → dedupe
 
 
 def _snapshot_verify_state(
@@ -700,7 +817,7 @@ def _snapshot_verify_state(
     return (False, None)
 
 
-async def coalesce_or_enqueue_merge_request(
+async def dedupe_merge_request(
     queue: asyncio.Queue,
     req: MergeRequest,
     event_store: EventStore | None,
@@ -708,11 +825,11 @@ async def coalesce_or_enqueue_merge_request(
     git_ops: _FindInflightWorktreeP | None = None,
     *,
     liveness_secs: int = INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS,
-    retention: TerminalOutcomeRetention | None = None,
     live_snapshot: Callable[[], dict] | None = None,
     classifier_git_ops: GitOps | None = None,
     hold: IntakeHold | None = None,
     pipeline_depth: Callable[[], int] | None = None,
+    task_priority: TaskPriorityLookup | None = None,
 ) -> MergeDispatchResult:
     """De-dup gate for the merge_request MCP chokepoint.
 
@@ -724,35 +841,28 @@ async def coalesce_or_enqueue_merge_request(
     2. **On-disk worktree scan** (when *git_ops* is not None) — detects the
        workflow's in-flight merger whose ``_merge-*`` worktree exists on disk
        even after a process restart.  Alive worktrees (mtime ≤ liveness_secs)
-       are coalesced; stale/abandoned worktrees are reaped via
+       are deduplicated onto; stale/abandoned worktrees are reaped via
        ``cleanup_merge_worktree`` and a fresh merge is dispatched (step-10).
 
     Returns a :class:`MergeDispatchResult` with ``dispatched=True`` if the
-    request was enqueued, or ``in_flight=True`` if it was coalesced.
+    request was enqueued, or ``in_flight=True`` if it was deduplicated.
 
-    On coalesce a ``merge_coalesced`` event is emitted so observers can track
+    On dedupe a ``merge_deduplicated`` event is emitted so observers can track
     the de-dup rate without polling the queue depth.
 
     **NOT** used by workflow.py's single-task or train paths — those call
     :func:`enqueue_merge_request` directly.  This function is the
     ``merge_request`` MCP tool's entry point only.
 
-    When *retention* is provided it is forwarded to the single
-    :func:`enqueue_merge_request` chokepoint so the MCP path populates
-    the ring alongside the workflow path (see
-    :func:`register_and_enqueue_merge_request`).  Coalesced requests
-    are NOT recorded — their terminal outcome is owned by the in-flight
-    entry's callback.  However, when *retention* is supplied and an in-flight
-    registry entry is available (and the slot is not reaped as stale; see
-    *live_snapshot* below), the coalesced request's ``request_id`` is
-    registered as an alias onto the in-flight entry's ``request_id`` via
-    :meth:`TerminalOutcomeRetention.record_alias`, so callers polling the
-    coalesced id will resolve to the primary outcome once it is recorded.
+    A deduplicated request gets no terminal record of its own: its id is
+    recorded on the in-flight entry (``registry.record_deduplicated``) and
+    published in the primary's ``merge_finalized`` ``absorbed_request_ids``
+    (PRD plans/merge-status-durable-non-landed-prd.md D7).
 
     *live_snapshot* (keyword-only, default None): a zero-argument callable
     that returns the live worker snapshot dict (same shape as
     ``SpeculativeMergeWorker.snapshot()``).  When provided, it **reconciles
-    BOTH coalesce arms** against live worker state before coalescing.
+    BOTH dedupe arms** against live worker state before deduplicating.
 
     *Registry arm*: if the slot's ``request_id`` is absent from the
     snapshot the slot is considered stale (the request finalized but its
@@ -779,14 +889,14 @@ async def coalesce_or_enqueue_merge_request(
     *classifier_git_ops* (keyword-only, default None): when provided AND both
     ``entry.snapshot_tip`` and ``req.snapshot_tip`` are set, the registry
     fast-path runs the SHA-sensitive **C3 submit-identity gate** (PRD
-    merge-worktree-lifecycle-integrity §4 C3 / §5 D1-D3) before coalescing.
+    merge-worktree-lifecycle-integrity §4 C3 / §5 D1-D3) before deduplicating.
     The tip relation is classified via :func:`classify_tip_relation` (then
     :func:`resolve_divergent` for a DIVERGENT tip, folding patch-id-equivalent
     rebased twins to SUBSET) and mapped by :func:`decide_c3_submit_action`
     against the "in verify" signal (``entry.verifying`` OR the live-snapshot
     ``verify_started_at`` — see :func:`_snapshot_verify_state`):
 
-      • SAME / SUBSET → COALESCE (fall through to the unconditional coalesce;
+      • SAME / SUBSET → COALESCE (fall through to the unconditional dedupe;
         never a second work item, incl. same-SHA-while-verifying — D1).
       • SUPERSET while QUEUED (verify not started) → REPLACE: dispatch the new
         tip (``dispatched=True``).  The atomic drop-and-reacquire + C1 scratch
@@ -807,15 +917,20 @@ async def coalesce_or_enqueue_merge_request(
     described under *live_snapshot* above.
 
     *hold* (keyword-only, default None; task 10214) is taken only when the
-    request is dispatched, by :func:`enqueue_merge_request`; a coalesced or
+    request is dispatched, by :func:`enqueue_merge_request`; a deduplicated or
     rejected request takes none. Its receipt is the result's ``merge_hold``.
 
     *pipeline_depth* (keyword-only, default None; task 5622) is the merge
     worker's depth accessor, read for merge_queued's ``queue_depth`` only when
     the request is dispatched.
+
+    *task_priority* (keyword-only, default None; task 10118) is the
+    scheduler's tier lookup, read into merge_queued's ``tier``, ``base_tier``
+    and ``pinned`` only when the request is dispatched.
     """
     submission = _Submission(
-        queue, req, event_store, registry, retention, live_snapshot, hold, pipeline_depth,
+        queue, req, event_store, registry, live_snapshot, hold, pipeline_depth,
+        task_priority,
     )
     decided = await _registry_fast_path(submission, git_ops, classifier_git_ops)
     if decided is None and git_ops is not None:
@@ -833,12 +948,13 @@ class _Submission:
     req: MergeRequest
     event_store: EventStore | None
     registry: InFlightMergeRegistry
-    retention: TerminalOutcomeRetention | None
     live_snapshot: Callable[[], dict] | None
     hold: IntakeHold | None = None
     """Taken only when the submission is dispatched (:func:`_dispatch`)."""
     pipeline_depth: Callable[[], int] | None = None
     """Read for merge_queued's ``queue_depth`` only when the submission is dispatched."""
+    task_priority: TaskPriorityLookup | None = None
+    """Read for merge_queued's tier and pin only when the submission is dispatched."""
 
     @property
     def branch(self) -> str:
@@ -866,7 +982,7 @@ async def _registry_fast_path(
         # Slot points at a dead request_id (finalize path left the slot
         # un-released).  Reap it so the caller gets a fresh dispatch.
         logger.warning(
-            'coalesce_or_enqueue_merge_request: reaping STALE in-flight slot '
+            'dedupe_merge_request: reaping STALE in-flight slot '
             'for branch %r (request_id=%r not present in live worker snapshot); '
             'dispatching fresh',
             branch, entry.request_id if entry else None,
@@ -886,13 +1002,13 @@ async def _registry_fast_path(
         if decided is not None:
             return decided
         entry = registry.entry(branch)
-    # Coalesce (SAME/SUBSET, back-compat no-classifier, or gate skipped).
+    # Dedupe (SAME/SUBSET, back-compat no-classifier, or gate skipped).
     # Guarded on `entry is not None`: if the slot released during the
     # classification await above, fall through to the disk scan and a
-    # fresh dispatch rather than coalescing onto a gone entry.
+    # fresh dispatch rather than deduplicating onto a gone entry.
     if entry is None:
         return None
-    return _coalesce_onto_entry(submission, entry)
+    return _dedupe_onto_entry(submission, entry)
 
 
 async def _c3_submit_gate(
@@ -909,7 +1025,7 @@ async def _c3_submit_gate(
     disposition, which kept TWO work items per branch — the exact
     double-dispatch C3 fixes):
 
-    • SAME / SUBSET   → COALESCE: returns None, so the caller coalesces
+    • SAME / SUBSET   → COALESCE: returns None, so the caller deduplicates
       (SUBSET folds stale retries AND patch-id-equivalent rebased twins,
       so genuine content is never lost — amendment).
     • SUPERSET queued → REPLACE (atomic drop-and-reacquire of the registry
@@ -935,11 +1051,11 @@ async def _c3_submit_gate(
     # (2) Atomic decision block — NO await between the verifying read
     #     and any registry mutation.  The slot may have released during
     #     the await above; re-fetch, and return None for the caller to
-    #     coalesce or fall through to a fresh dispatch.
+    #     dedupe or fall through to a fresh dispatch.
     entry = submission.registry.entry(submission.branch)
     # Re-narrow snapshot_tip: the classification await above may have
     # released+reacquired the slot with a tip-less entry, in which case
-    # fall through to the safe coalesce/fresh-dispatch path rather than
+    # fall through to the safe dedupe/fresh-dispatch path rather than
     # making a C3 ancestry decision without a tip.
     if entry is None or entry.snapshot_tip is None:
         return None
@@ -971,7 +1087,7 @@ def _reject_duplicate_in_verify(
     """
     old_tip = entry.snapshot_tip or ''
     logger.warning(
-        'coalesce_or_enqueue_merge_request: REJECT '
+        'dedupe_merge_request: REJECT '
         'duplicate_in_verify — new tip %s is ahead of the '
         'IN-VERIFY in-flight %s (request_id=%r) for branch %r; '
         'merge_cancel then resubmit.',
@@ -1024,7 +1140,7 @@ def _replace_queued_entry(
     )
     if original_was_divergent:
         logger.warning(
-            'coalesce_or_enqueue_merge_request: REPLACE across '
+            'dedupe_merge_request: REPLACE across '
             'DIVERGENT force-push — new tip %s diverges from the '
             'dropped queued %s (request_id=%r) for branch %r; '
             'replacing (D2).',
@@ -1033,7 +1149,7 @@ def _replace_queued_entry(
         )
     else:
         logger.info(
-            'coalesce_or_enqueue_merge_request: REPLACE — new tip '
+            'dedupe_merge_request: REPLACE — new tip '
             '%s supersedes the dropped queued %s for branch %r; '
             'dispatching fresh (D2).',
             new_tip[:12],
@@ -1069,25 +1185,24 @@ async def _reap_replaced_worktree(
         )
 
 
-def _coalesce_onto_entry(
+def _dedupe_onto_entry(
     submission: _Submission, entry: _InFlightEntry | None,
 ) -> MergeDispatchResult:
-    """Coalesce the submission onto the branch's in-flight entry.
+    """Deduplicate the submission onto the branch's in-flight entry.
 
-    The caller's request_id is registered as an alias onto the primary
-    entry's request_id, so a poll on the coalesced id resolves to the primary
-    terminal outcome (the coalesced request never gets its own terminal
-    record).  A stale slot is never coalesced onto: it is reaped and
-    dispatched fresh, and that request gets its own terminal record.
+    The caller's request_id is recorded on the in-flight entry
+    (``registry.record_deduplicated``), so the primary's ``merge_finalized``
+    row lists it in ``absorbed_request_ids`` and a poll on the deduplicated id
+    resolves to the primary terminal outcome (the deduplicated request never
+    gets its own terminal record).  A stale slot is never deduplicated onto: it
+    is reaped and dispatched fresh, and that request gets its own terminal
+    record.
     """
     branch = submission.branch
     eta = submission.registry.eta_seconds(branch)
-    retention = submission.retention
-    if retention is not None and entry is not None and entry.request_id is not None:
-        retention.record_alias(submission.req.request_id, entry.request_id)
-    submission.registry.record_coalesced(branch, submission.req.request_id)
-    emit_merge_coalesced(submission.event_store, submission.req, source='registry', eta=eta)
-    return MergeDispatchResult(
+    submission.registry.record_deduplicated(branch, submission.req.request_id)
+    emit_merge_deduplicated(submission.event_store, submission.req, source='registry', eta=eta)
+    result = MergeDispatchResult(
         dispatched=False,
         in_flight=True,
         branch=branch,
@@ -1096,6 +1211,12 @@ def _coalesce_onto_entry(
         source='registry',
         inflight_request_id=entry.request_id if entry else None,
     )
+    logger.info(
+        'dedupe_merge_request: request_id=%s deduplicated onto in-flight '
+        'request_id=%s for branch %r (source=registry)',
+        submission.req.request_id, result.inflight_request_id, branch,
+    )
+    return result
 
 
 async def _disk_scan_path(
@@ -1103,8 +1224,8 @@ async def _disk_scan_path(
 ) -> MergeDispatchResult | None:
     """Step 2: the on-disk worktree scan (crash-safety / cross-actor).
 
-    An alive ``_merge-*`` worktree for the branch coalesces; a corpse is
-    reaped and None returned, so the caller dispatches fresh.
+    An alive ``_merge-*`` worktree for the branch deduplicates the submission;
+    a corpse is reaped and None returned, so the caller dispatches fresh.
     """
     branch = submission.branch
     wt = await git_ops.find_inflight_merge_worktree(branch)
@@ -1114,12 +1235,17 @@ async def _disk_scan_path(
         wt, branch, submission.live_snapshot, liveness_secs,
     )
     if reap_reason is None:
-        # ALIVE: coalesce without enqueuing or reaping.
-        # No alias is registered here: the primary request_id belongs to
-        # a different process, so there is no in-process registry entry
-        # to alias onto.  Callers polling the coalesced id fall through
-        # to the event-store / git-authority tiers on a ring miss.
-        emit_merge_coalesced(submission.event_store, submission.req, source='worktree', eta=None)
+        # ALIVE: deduplicate without enqueuing or reaping.
+        # No in-process entry records the deduplicated id: the primary
+        # request belongs to a different process, so there is no registry
+        # entry to record it on.  Callers polling the deduplicated id fall
+        # through to the event-store / git-authority tiers.
+        logger.info(
+            'dedupe_merge_request: request_id=%s deduplicated onto the live merge '
+            'worktree %s for branch %r (source=worktree)',
+            submission.req.request_id, wt, branch,
+        )
+        emit_merge_deduplicated(submission.event_store, submission.req, source='worktree', eta=None)
         return MergeDispatchResult(
             dispatched=False,
             in_flight=True,
@@ -1145,7 +1271,7 @@ def _disk_scan_reap_reason(
       heartbeat-pinned by _touch_owned_merge_worktrees and carries no
       information about merge liveness) while the live pipeline holds no
       entry for the branch: the owning request already finalized.  Without
-      this test the mtime test below coalesces onto the corpse forever and
+      this test the mtime test below dedupes onto the corpse forever and
       the branch can never re-enter the merge queue until the process
       restarts.
     'stale_inflight' — the pre-existing age test: an owner that died long
@@ -1199,7 +1325,7 @@ async def _reap_corpse_worktree(
     shadow it nor re-wedge the branch.
     """
     logger.warning(
-        'coalesce_or_enqueue_merge_request: reaping %s _merge-* worktree '
+        'dedupe_merge_request: reaping %s _merge-* worktree '
         '%s for branch %r (%s). Dispatching fresh.',
         reap_reason, wt, submission.branch, reap_detail,
     )
@@ -1215,7 +1341,7 @@ async def _reap_corpse_worktree(
     reap_removed = not wt.exists()
     if not reap_removed:
         logger.warning(
-            'coalesce_or_enqueue_merge_request: %s reap did NOT remove %s '
+            'dedupe_merge_request: %s reap did NOT remove %s '
             '(lease held by a live verify, or removal failed) — dispatching '
             'fresh alongside the surviving tree; the orphan reaper collects it',
             reap_reason, wt,
@@ -1245,15 +1371,16 @@ async def _acquire_and_enqueue(submission: _Submission) -> MergeDispatchResult:
         submission.branch, req.task_id, req.result, request_id=req.request_id,
     ):
         return await _dispatch(submission)
-    return _coalesce_onto_entry(submission, submission.registry.entry(submission.branch))
+    return _dedupe_onto_entry(submission, submission.registry.entry(submission.branch))
 
 
 async def _dispatch(submission: _Submission) -> MergeDispatchResult:
     """Enqueue the submission, which already holds its branch's slot."""
     receipt = await _enqueue_holding_slot(
         submission.queue, submission.req, submission.event_store,
-        submission.registry, submission.retention, hold=submission.hold,
+        submission.registry, hold=submission.hold,
         pipeline_depth=submission.pipeline_depth,
+        task_priority=submission.task_priority,
     )
     return MergeDispatchResult(
         dispatched=True,

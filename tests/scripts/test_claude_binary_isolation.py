@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from nested_pytest_session import arming_conftest, run_nested_pytest
-from shared.cli_invoke import resolve_claude_binary
+from shared.claude_argv import resolve_claude_binary
 
 import df_pytest_isolation
 from df_pytest_isolation import fixture_marker

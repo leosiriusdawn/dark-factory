@@ -50,8 +50,11 @@ Invoked by ``dashboard/dark-factory-dashboard-watchdog.service`` (launched via
 file must stay mode 100755: ExecStart runs it directly, mirroring
 ``scripts/orchestrator-watchdog.service``.
 
-Tested by ``tests/scripts/test_dashboard_watchdog.py`` (the bulk: probe, state,
-streak, grace, ceiling, unit-file contract) and
+Its systemctl calls and its journal go through ``scripts/_systemd.py``, the
+watchdogs' one boundary with the systemd user manager, tested by
+``tests/scripts/test_systemd_host.py``. This file is tested by
+``tests/scripts/test_dashboard_watchdog.py`` (the bulk: probe, state, streak,
+grace, ceiling, unit-file contract) and
 ``dashboard/tests/test_dashboard_watchdog_storm_escape.py`` (the storm escape
 asserted against the REAL born-at-L2 writer, which ``tests/scripts/`` cannot
 import).
@@ -66,6 +69,10 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+
+# A flat sibling in scripts/, found because a directly executed script puts its
+# own directory at sys.path[0]; never run this file via `python -m` or `-I`.
+from _systemd import JournalLog, Systemd
 
 # ---------------------------------------------------------------------------
 # Contract constants — plans/dashboard-availability-prd.md §Contract.
@@ -189,97 +196,8 @@ UV_BIN = os.environ.get("DASHBOARD_WATCHDOG_UV_BIN", "/home/leo/.local/bin/uv")
 #: dashboard-watchdog`` is the single place to read this watchdog's decisions.
 LOG_TAG = "dashboard-watchdog"
 
-
-# ---------------------------------------------------------------------------
-# Logging (reused idiom-for-idiom from scripts/orchestrator-watchdog.py)
-# ---------------------------------------------------------------------------
-
-
-def log(msg: str) -> None:
-    """Write *msg* to the systemd journal tagged as ``dashboard-watchdog``.
-
-    Falls back to stderr when ``systemd-cat`` is unavailable (e.g. a test
-    environment, or a systemd-less host) or wedged. That is not a silent
-    swallow: the unit sets ``StandardError=journal``, so the message still
-    reaches the same journal by the other route.
-
-    BOUNDED, like every other subprocess in this file (probe 5s, systemctl
-    show 5s, reset-failed 10s, restart 45s, submit 120s) and for the same
-    reason restart_unit() states: a wedged child must not leave the oneshot
-    running into the next 30s tick. This one matters MORE than it looks. The
-    timer is ``OnUnitActiveSec=30``, measured from the unit's last activation,
-    and systemd disables TimeoutStartSec for ``Type=oneshot`` by default — so
-    a systemd-cat blocked on a stuck journald or a full /run would hang the
-    tick forever, the timer would never re-trigger, and supervision would stop
-    entirely with no signal. That is precisely the silent degradation the
-    storm escape exists to eliminate, arriving through the LOGGING path.
-    ``TimeoutStartSec`` in the unit file is the belt-and-braces second bound.
-
-    NEVER raises from either journal route. A tooling failure in the logging
-    path must not become a control-flow event at a call site — dashboard-
-    watchdog has no per-unit loop, but every log() call inside tick() — the
-    startup-grace streak reset, the healthy-again streak reset, and the
-    ceiling re-trip log that precedes the ceiling_open write — is ordered
-    BEFORE the save_state() it narrates, so an exception escaping here
-    aborts tick() mid-branch and skips that write: a stale streak survives a
-    startup grace or a recovery (arming a restart of a *healthy* dashboard
-    on the next single missed probe), or the ``ceiling_open`` write is lost.
-    main()'s ``except Exception`` does NOT cover this — it only keeps the
-    process exit code at 0; the tick's state write is already skipped by the
-    time that handler runs. (An unrelated non-tooling exception type is
-    still deliberately propagated — see the narrow except clause below.)
-    """
-    try:
-        subprocess.run(
-            ["systemd-cat", "-t", LOG_TAG],
-            input=msg,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        # systemd-cat missing/unexecutable (OSError) or wedged past the bound
-        # (TimeoutExpired, a SubprocessError) — still emit, just via stderr.
-        # The fallback print is guarded BROADLY BY DESIGN, like
-        # _JournalLog.warning below: both journal routes are already gone by
-        # the time it runs, so there is nothing left to report WITH, and
-        # dropping the message beats dropping the rest of the tick with it
-        # (see the never-raises contract above). Enumerating what a degraded
-        # stderr can raise would close instances rather than the class that
-        # contract promises — a broken pipe or a full/failing journal socket
-        # raise OSError, a CLOSED stream raises ValueError, and the message
-        # is formatted INSIDE the guard. Bug-surfacing lives in the narrow
-        # OUTER clause above, which stays narrow and is pinned by
-        # test_log_swallows_only_os_and_subprocess_errors.
-        with contextlib.suppress(Exception):
-            print(
-                f"{LOG_TAG}: {msg} [systemd-cat unusable: {exc!r}]",
-                file=sys.stderr,
-            )
-
-
-class _JournalLog:
-    """Route ``.warning(...)`` through the systemd-cat ``log()`` helper.
-
-    Itself fail-soft: a journald-write failure must never convert a fail-soft
-    handler's swallow-and-continue contract into a raised exception.
-
-    Intentionally exposes ONLY ``.warning()`` — the minimal attribute-call
-    surface required by the silent-fallthrough gate's WARN_METHODS check
-    (tests/repo_guards/silent_fallthrough_scan.py::_handler_has_warn_log, whose
-    SCOPE_ROOTS includes ``scripts``). This is not a general-purpose logging
-    facade; non-handler call sites in this module keep calling bare ``log()``.
-    Copied deliberately from scripts/orchestrator-watchdog.py so the two
-    watchdogs' journal behaviour stays identical.
-    """
-
-    def warning(self, msg: str) -> None:
-        # Broad by design: logging must never break a fail-soft path.
-        with contextlib.suppress(Exception):
-            log(f"WARNING: {msg}")
-
-
-logger = _JournalLog()
+log = JournalLog(LOG_TAG)
+systemd = Systemd(warn=log.warning)
 
 
 # ---------------------------------------------------------------------------
@@ -322,7 +240,7 @@ def probe_health(url: str = PROBE_URL, timeout: float = PROBE_TIMEOUT) -> bool:
         log(f"probe_health({url!r}) got HTTP {exc.code} (expected 200)")
         return False
     except Exception as exc:  # any other failure means no 200
-        logger.warning(
+        log.warning(
             f"probe_health({url!r}) got no usable response "
             f"({type(exc).__name__}: {exc}); counting as a failed probe"
         )
@@ -422,13 +340,13 @@ def load_state(path: str = STATE_PATH) -> dict:
     except FileNotFoundError:
         return default_state()
     except (OSError, ValueError) as exc:
-        logger.warning(
+        log.warning(
             f"load_state: unreadable/corrupt state at {path}: {exc!r}; using defaults"
         )
         return default_state()
 
     if not isinstance(raw, dict):
-        logger.warning(
+        log.warning(
             f"load_state: state at {path} is {type(raw).__name__}, expected dict; "
             "using defaults"
         )
@@ -465,137 +383,7 @@ def save_state(state: dict, path: str = STATE_PATH) -> None:
         if tmp_path is not None:
             with contextlib.suppress(OSError):
                 os.unlink(tmp_path)
-        logger.warning(f"save_state: failed to persist state to {path}: {exc!r}")
-
-
-# ---------------------------------------------------------------------------
-# Startup grace
-# ---------------------------------------------------------------------------
-
-
-def _unit_active_enter_epoch(unit: str = DASHBOARD_UNIT) -> int | None:
-    """Return *unit*'s ActiveEnterTimestamp as a Unix epoch, or None.
-
-    Near-verbatim reuse of scripts/orchestrator-watchdog.py's function of the
-    same name, so the two watchdogs read systemd the same way.
-
-    ``ActiveEnterTimestamp`` — not ``ExecMainStartTimestamp`` — is the field
-    the §Contract "grace" row is written against: it marks when the unit
-    reached *active*, i.e. when the grace window for THIS activation began.
-    ``--timestamp=unix`` is what makes the value a timezone-independent
-    ``@<epoch>`` integer rather than a locale-formatted date string that
-    int() would reject (which would silently disable the gate).
-
-    Returns None — meaning "the activation time cannot be determined" — for
-    the ``@0`` never-activated sentinel, an unparseable value, a non-zero
-    returncode, or any OS/subprocess error. Callers must treat None as
-    "grace does not apply" and go on to probe, rather than guessing: failing
-    the other way would let a broken systemctl query permanently disarm the
-    watchdog, leaving a genuinely dead dashboard dead forever.
-    """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "show",
-                unit,
-                "--timestamp=unix",
-                "-p",
-                "ActiveEnterTimestamp",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            logger.warning(
-                f"_unit_active_enter_epoch({unit!r}): systemctl show exited "
-                f"{result.returncode}; grace cannot be determined this tick"
-            )
-            return None
-        for line in result.stdout.splitlines():
-            if "=" not in line:
-                continue
-            val = line.split("=", 1)[1].strip()
-            if val.startswith("@"):
-                val = val[1:]
-            try:
-                epoch = int(val)
-            except ValueError:
-                logger.warning(
-                    f"_unit_active_enter_epoch({unit!r}): unparseable "
-                    f"ActiveEnterTimestamp {val!r}; grace does not apply"
-                )
-                return None
-            if epoch == 0:
-                # systemd's never-activated sentinel. Read as an epoch it
-                # would place activation in 1970 and grace would never apply.
-                return None
-            return epoch
-        return None
-    except Exception as exc:  # a query failure must not crash the tick
-        logger.warning(
-            f"_unit_active_enter_epoch({unit!r}): swallowed {exc!r}; "
-            "returning None (grace undeterminable this tick)"
-        )
-        return None
-
-
-# ---------------------------------------------------------------------------
-# Actuation
-# ---------------------------------------------------------------------------
-
-
-def restart_unit(unit: str = DASHBOARD_UNIT) -> None:
-    """Restart *unit* via the USER manager: ``reset-failed`` then ``restart``.
-
-    §Contract "actuation". Two deliberate divergences from
-    scripts/orchestrator-watchdog.py's restart_unit, which does a three-phase
-    stop → reset-failed → start:
-
-      * ``restart`` rather than stop+start. Task 3306 bounded this unit's
-        drain explicitly (``--timeout-graceful-shutdown 8`` inside
-        ``TimeoutStopSec=15``) and PRD row B7 states its expectation against
-        ``systemctl restart``, so the single verb is the contract the rest of
-        the batch is written against. It is also atomic from systemd's point
-        of view: a stop+start pair can leave the dashboard DOWN if the
-        oneshot is killed between the two calls, which is the worse failure
-        for an availability watchdog to own.
-      * ``reset-failed`` still runs FIRST, and unconditionally. Without it a
-        unit that has exhausted StartLimitBurst silently ignores the restart:
-        systemctl returns, the watchdog logs "restart issued", the streak
-        resets — and nothing actually happened. That is a fail-soft hole that
-        makes the gate LOOK like it fired, so it is pinned by
-        test_b3_reset_failed_precedes_the_restart.
-
-    Timeouts are bounded (10s for the cheap reset, 45s for the restart —
-    comfortably above the unit's TimeoutStopSec=15) so a wedged systemctl
-    cannot leave the oneshot running into the next 30s tick. A TimeoutExpired
-    is warn-logged and swallowed: the restart is still RECORDED by the caller
-    (a timed-out restart very often still took effect, and counting it is the
-    fail-direction that leads to the storm escape rather than to a flap).
-    """
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "reset-failed", unit], check=False, timeout=10
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning(
-            f"systemctl reset-failed {unit} timed out after 10s; "
-            "attempting the restart anyway"
-        )
-    except Exception as exc:  # actuation must never crash the oneshot
-        logger.warning(f"systemctl reset-failed {unit} failed: {exc!r}")
-
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "restart", unit], check=False, timeout=45
-        )
-    except subprocess.TimeoutExpired:
-        logger.warning(f"systemctl restart {unit} timed out after 45s")
-    except Exception as exc:  # actuation must never crash the oneshot
-        logger.warning(f"systemctl restart {unit} failed: {exc!r}")
+        log.warning(f"save_state: failed to persist state to {path}: {exc!r}")
 
 
 # ---------------------------------------------------------------------------
@@ -711,7 +499,7 @@ def file_ceiling_escalation(restart_count: int, window_secs: int) -> None:
     try:
         result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
         if result.returncode != 0:
-            logger.warning(
+            log.warning(
                 f"file_ceiling_escalation: `escalation submit` exited "
                 f"{result.returncode}: {result.stderr.strip()[:500]!r}. The "
                 "ceiling stays tripped (no further restarts) regardless."
@@ -719,7 +507,7 @@ def file_ceiling_escalation(restart_count: int, window_secs: int) -> None:
             return
         log(f"filed born-at-L2 restart-ceiling escalation for {DASHBOARD_UNIT}")
     except Exception as exc:  # a failed submit must not resume the flap
-        logger.warning(
+        log.warning(
             f"file_ceiling_escalation: could not run `escalation submit` "
             f"({type(exc).__name__}: {exc}). The ceiling stays tripped, so the "
             "watchdog is quiet but the L2 was NOT filed — check the journal."
@@ -758,7 +546,7 @@ def tick() -> None:
     # stays cleanly down, with its L2 on file, for as long as the fault lasts.
     if state["ceiling_open"]:
         if probe_health():
-            logger.warning(
+            log.warning(
                 f"{DASHBOARD_UNIT} is healthy again; closing the restart-ceiling "
                 "episode and resuming normal supervision. The L2 already on "
                 "file still describes what happened and is not withdrawn."
@@ -776,7 +564,7 @@ def tick() -> None:
         # Still down. Log and leave the streak at 0: banking a streak while
         # nobody is acting on it would mean the first miss after a recovery
         # instantly satisfies FAIL_STREAK, bypassing the hysteresis gate.
-        logger.warning(
+        log.warning(
             f"{DASHBOARD_UNIT} restart ceiling is OPEN and the probe is still "
             "failing; an L2 is on file, taking no action"
         )
@@ -802,7 +590,12 @@ def tick() -> None:
     # forever, each leaving a window in which a kill orphans a ``.state.*``
     # temp file that nothing ever reaps. The guard is exactly the ``if
     # state["streak"]`` the log lines already needed.
-    active_enter = _unit_active_enter_epoch(DASHBOARD_UNIT)
+    #
+    # An activation time that cannot be determined (never activated, or the
+    # query failed) does not apply grace: failing the other way would let a
+    # broken systemctl permanently disarm the watchdog.
+    grace_show = systemd.show(DASHBOARD_UNIT, "ActiveEnterTimestamp")
+    active_enter = None if grace_show is None else grace_show.epoch("ActiveEnterTimestamp")
     if active_enter is not None and int(time.time()) - active_enter < GRACE_SECS:
         if state["streak"]:
             log(
@@ -830,7 +623,7 @@ def tick() -> None:
         # §Contract "hysteresis". Below the gate nothing is actuated: this is
         # precisely where the retired inline shell restarted, and where the
         # 2026-07-30 storm began.
-        logger.warning(
+        log.warning(
             f"{DASHBOARD_UNIT} probe failed ({state['streak']}/{FAIL_STREAK} "
             "consecutive); below the streak gate, taking no action"
         )
@@ -847,7 +640,7 @@ def tick() -> None:
         # evidence that a restart does not repair this fault, so continuing
         # would only add downtime — which is exactly what 2026-07-30 was.
         # File ONE L2 and stop actuating.
-        logger.warning(
+        log.warning(
             f"{DASHBOARD_UNIT} hit the restart ceiling "
             f"({len(state['restarts'])} restarts in {RATE_WINDOW_SECS}s >= "
             f"MAX_RESTARTS={MAX_RESTARTS}); NOT restarting"
@@ -887,16 +680,22 @@ def tick() -> None:
     # probes. Actuation is per COMPLETED STREAK, never per tick (invariant
     # I3) — the streak is reset to 0 below, so the NEXT restart needs another
     # FAIL_STREAK consecutive misses rather than firing again in 30 seconds.
-    logger.warning(
+    log.warning(
         f"{DASHBOARD_UNIT} failed {state['streak']} consecutive probes "
         f"(>= FAIL_STREAK={FAIL_STREAK}); restarting"
     )
-    restart_unit(DASHBOARD_UNIT)
+    # reset-failed first, or a unit that exhausted StartLimitBurst silently
+    # ignores the restart. One blocking ``restart`` rather than stop+start:
+    # task 3306 bounds the unit's drain inside TimeoutStopSec=15, well under
+    # the restart's own bound, and a stop+start pair could leave the dashboard
+    # down if this oneshot were killed between the two. It has no socket unit.
+    log(systemd.revive(DASHBOARD_UNIT, no_block=False, reset_socket=False).describe())
 
     # Record the restart BEFORE resetting the streak, and record it even if
-    # systemctl misbehaved: the rolling window that feeds the storm escape is
-    # measured against these epochs, so an unrecorded restart would make the
-    # ceiling unreachable and re-open the flap the escape exists to stop.
+    # systemctl misbehaved (a timed-out restart very often still took
+    # effect): the rolling window that feeds the storm escape is measured
+    # against these epochs, so an unrecorded restart would make the ceiling
+    # unreachable and re-open the flap the escape exists to stop.
     state["restarts"].append(now)
     state["streak"] = 0
     save_state(state)
@@ -919,7 +718,7 @@ def main() -> int:
     try:
         tick()
     except Exception as exc:  # a wedged tick must not fail the unit
-        logger.warning(
+        log.warning(
             f"tick() raised {type(exc).__name__}: {exc}; skipping this tick. "
             "The unit still exits 0 so the timer keeps firing."
         )

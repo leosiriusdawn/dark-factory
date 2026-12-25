@@ -1,24 +1,29 @@
-"""A task's live scheduling priority, the lookup that answers it, and the one gate order.
+"""A task's live scheduling priority, the lookup that answers it, and the ranks of the gate order.
 
 The scheduler owns the facts (``orchestrator/src/orchestrator/scheduler.py::Scheduler.task_priority``);
 consumers that must not import the scheduler — the merge lane today, verify
 admission (task 8261) and the merge-pool pick next — are handed a
 :class:`TaskPriorityLookup` and read it through :func:`read_task_priority`,
 which never raises. :func:`order_key` is the only place a later gate's sort
-key is built. A leaf: it imports nothing from the orchestrator, so the config
+key is built. The gate order itself, ``GATE_RANK`` with ``PINNED`` ahead of
+every stored tier, is declared in ``shared/src/shared/task_priorities.py``;
+this module derives the ranks from it. A leaf: it imports nothing from the orchestrator, so the config
 and every gate can import it.
 """
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 from datetime import UTC, datetime
 from typing import Protocol
 
-from shared.task_priorities import DEFAULT_TIER, PRIORITY_TIERS
+from shared.task_priorities import DEFAULT_TIER, GATE_RANK, PINNED
 
-PINNED = 'pinned'
-GATE_RANK: tuple[str, ...] = (PINNED, *PRIORITY_TIERS)
+logger = logging.getLogger(__name__)
+
+_warned_lookup_failures: set[type[BaseException]] = set()
+
 _RANK_OF: dict[str, int] = {tier: rank for rank, tier in enumerate(GATE_RANK)}
 _HIGH_RANK = _RANK_OF['high']
 _UNKNOWN_TIER_RANK = _RANK_OF[DEFAULT_TIER]
@@ -57,6 +62,8 @@ def read_task_priority(lookup: TaskPriorityLookup | None, task_id: object) -> Ta
     the single guard that keeps a lookup from raising into its caller: a
     missing lookup, a raising one, or one answering anything but a
     ``TaskPriority`` all read as unknown, and so does a field of the wrong type.
+    A raising lookup also logs a warning with its traceback, once per
+    exception type.
     A ``PINNED`` tier with no well-typed order reads as order 0, and an order
     without the ``PINNED`` tier is dropped.
     """
@@ -64,7 +71,14 @@ def read_task_priority(lookup: TaskPriorityLookup | None, task_id: object) -> Ta
         return UNKNOWN_PRIORITY
     try:
         found = lookup(str(task_id))
-    except Exception:
+    except Exception as exc:
+        if type(exc) not in _warned_lookup_failures:
+            _warned_lookup_failures.add(type(exc))
+            logger.warning(
+                'task priority lookup %r raised %s for task %s; every task it fails '
+                'for reads as unknown tier (warned once per exception type)',
+                lookup, type(exc).__name__, task_id, exc_info=True,
+            )
         return UNKNOWN_PRIORITY
     if not isinstance(found, TaskPriority):
         return UNKNOWN_PRIORITY

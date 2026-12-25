@@ -28,6 +28,11 @@ from _batch_state_scene import (
     running,
     task_request,
 )
+from _known_red_fakes import ByShaRunner
+from _known_red_lane_scene import scenario_18, scenario_23
+from _known_red_leak_rig import T as LEAK_T
+from _known_red_leak_rig import W as LEAK_W
+from _known_red_leak_rig import red_from, rig_of
 from _merge_lane_fakes import (
     TreeKeyedRemote,
     TreeKeyedVerifier,
@@ -40,7 +45,24 @@ from _scan_scene import T, absent_on_root, fails_where, red_on, scan_on, scan_ru
 from _scripts_loader import load_script
 
 from orchestrator.event_store import EventStore, EventType
+from orchestrator.known_red_wire import CoveredCheck, covered_checks_field
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.lineage import DeathCause, NotJudgedReason
+from orchestrator.merge_lane.lineage_shadow import (
+    BaseChoiceDifference,
+    CascadeDifference,
+    Chooser,
+    DeathDifference,
+    DependentRecord,
+    FailedFinding,
+    LaunchDifference,
+    NotJudgedFinding,
+    ShadowBody,
+    ShadowFinding,
+    ShadowRow,
+    ShadowSite,
+    merge_lineage_shadow_data,
+)
 from orchestrator.merge_lane.observation import (
     ChainBuild,
     read_merge_observation,
@@ -78,10 +100,25 @@ NO_ROWS_KIND_BY_SECTION = {
     'builds cut short': 'chain_build',
     'queue depth by day': 'merge_heartbeat',
     'queue wait by day': 'merge_finalized',
+    'verifies that passed over a known red': 'over_known_red merge_verify',
+    'known-red releases, by source and by release count': 'merge_main_red_release',
+    'leaks by class': 'classified merge_schedule_leak',
+    'landed requests named as a causing landing': 'cause_task_id merge_schedule_leak',
 }
+
+#: The lineage shadow's sections (task 13293), after the batch evidence's; each opens with its counting rule.
+LINEAGE_SECTIONS = (
+    'lineage shadow rows by week',
+    'base choices that differ from the lineage tip',
+    'verify seconds run after a base died, by cause',
+    'non-dependent verify seconds the cascade cancelled',
+    'launches on a lineage-dead base',
+    'not judged',
+)
 
 SECTION_PREFIX = '-- '
 SKIPPED_PREFIX = 'rows skipped, undecodable: '
+COUNTING_PREFIX = '  counting: '
 
 
 def sections(out: str) -> dict[str, list[str]]:
@@ -105,6 +142,24 @@ def header(out: str) -> list[str]:
 
 def no_rows_line(kind: str) -> str:
     return f'  no {kind} rows yet'
+
+
+def counted(lines: list[str]) -> list[str]:
+    """A lineage section's lines under its counting rule, which must open it."""
+    assert lines and lines[0].startswith(COUNTING_PREFIX), lines
+    return lines[1:]
+
+
+def assert_no_rows_report(out: str) -> None:
+    """Every section of *out* prints its no-rows line; a lineage section's sits under its counting rule."""
+    found = sections(out)
+    assert list(found) == [*NO_ROWS_KIND_BY_SECTION, *LINEAGE_SECTIONS]
+    assert {title: found[title] for title in NO_ROWS_KIND_BY_SECTION} == {
+        title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
+    }
+    assert {title: counted(found[title]) for title in LINEAGE_SECTIONS} == {
+        title: [no_rows_line('merge_lineage_shadow')] for title in LINEAGE_SECTIONS
+    }
 
 
 def run_readout(
@@ -132,10 +187,16 @@ def last_row_at(db: Path) -> datetime:
         return datetime.fromisoformat(conn.execute('SELECT max(timestamp) FROM events').fetchone()[0])
 
 
-def scene_rows(db: Path, event_type: EventType, now: datetime, days: int = 1) -> list[Row]:
-    """The *event_type* rows of the readout's window, read as merge_lane_throughput reads them."""
-    with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
-        return mlt.load_events(conn, event_type.value, now - timedelta(days=days), now)
+async def scene_rows(db: Path, event_type: EventType, now: datetime, days: int = 1) -> list[Row]:
+    """The *event_type* rows of the readout's window, read as merge_lane_throughput reads them.
+
+    The read blocks on sqlite, so it runs off the event loop, where the shared read model refuses it (INV-8).
+    """
+    def read() -> list[Row]:
+        with closing(sqlite3.connect(f'file:{db}?mode=ro', uri=True)) as conn:
+            return mlt.load_events(conn, event_type.value, now - timedelta(days=days), now)
+
+    return await asyncio.to_thread(read)
 
 
 def day_of(row: Row) -> str:
@@ -157,10 +218,7 @@ class TestNoRows:
     def test_every_section_prints_its_no_rows_line_and_no_figure(self, tmp_path, capsys):
         out = run_readout(empty_events_db(tmp_path), capsys)
 
-        assert list(sections(out)) == list(NO_ROWS_KIND_BY_SECTION)
-        assert sections(out) == {
-            title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
-        }
+        assert_no_rows_report(out)
 
     def test_the_header_names_the_window_and_the_db(self, tmp_path, capsys):
         db = empty_events_db(tmp_path)
@@ -218,12 +276,45 @@ class TestRim:
         out = run_readout(db, capsys)
 
         assert f'{SKIPPED_PREFIX}merge_observation 1, merge_verify_cancelled 2' in header(out)
-        assert sections(out) == {
-            title: [no_rows_line(kind)] for title, kind in NO_ROWS_KIND_BY_SECTION.items()
-        }
+        assert_no_rows_report(out)
 
-    def test_a_row_whose_timestamp_does_not_parse_is_counted_skipped(self, tmp_path, capsys):
-        """The row is the writer's; its stored timestamp is garbled after the write, within the window's bounds."""
+    def test_an_undecodable_known_red_row_is_counted_per_type_and_the_other_sections_still_print(
+        self, tmp_path, capsys,
+    ):
+        """An over_known_red with no overflow, a release from an unknown source, a leak of an unknown class.
+
+        Beside them one verify passed over two known reds, of which its row listed one.
+        """
+        db = empty_events_db(tmp_path)
+        store = EventStore(db, run_id='rim')
+        passed_over = [CoveredCheck(None, f'tests/test_{n}.py::test_{n}', f'tests/test_{n}.py') for n in 'ab']
+        store.emit(EventType.merge_verify, task_id='t1', data={
+            'passed': True, 'over_known_red': covered_checks_field(passed_over, cap=1),
+        })
+        store.emit(EventType.merge_verify, task_id='t2', data={'passed': True, 'over_known_red': {'checks': []}})
+        store.emit(EventType.merge_main_red_release, task_id='t1', data={'source': 'NO_SUCH_SOURCE', 'release_count': 1})
+        store.emit(EventType.merge_schedule_leak, task_id='t1', data={
+            'transition': 'classified', 'leak_class': 'NO_SUCH_CLASS', 'cause_task_id': None,
+        })
+
+        out = run_readout(db, capsys)
+
+        assert f'{SKIPPED_PREFIX}merge_main_red_release 1, merge_schedule_leak 1, merge_verify 1' in header(out)
+        report = sections(out)
+        assert report['verifies that passed over a known red'] == [
+            '  verifies 1', '    tests/test_a.py::test_a: 1', '    not listed: 1',
+        ]
+        for title in (
+            'known-red releases, by source and by release count', 'leaks by class',
+            'landed requests named as a causing landing',
+        ):
+            assert report[title] == [no_rows_line(NO_ROWS_KIND_BY_SECTION[title])]
+
+    def test_a_row_whose_timestamp_does_not_parse_is_a_read_fault_naming_the_row(self, tmp_path, capsys):
+        """The row is the writer's; its stored timestamp is garbled after the write, within the window's bounds.
+
+        No producer writes such a row, so the read model names it rather than skipping it.
+        """
         db = empty_events_db(tmp_path)
         cancel = VerifyCancel(VerifyCancelCause.SHUTDOWN, started_at=0.0, host='local')
         row_id = EventStore(db, run_id='rim').emit(
@@ -233,12 +324,13 @@ class TestRim:
         with closing(sqlite3.connect(db)) as conn, conn:
             conn.execute('UPDATE events SET timestamp=? WHERE id=?', ('2026-12-14T12:00:00+00:00 garbled', row_id))
 
-        out = run_readout(db, capsys, now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC))
+        code = readout.main(['--db', str(db), '--window', '7d'], now=datetime(2026, 12, 14, 13, 0, tzinfo=UTC))
 
-        assert f'{SKIPPED_PREFIX}merge_verify_cancelled 1' in header(out)
-        assert sections(out)['verify time torn down behind a red batch, by batch size'] == [
-            no_rows_line('merge_verify_cancelled'),
-        ]
+        err = capsys.readouterr().err
+        assert code == 2
+        assert str(db.resolve()) in err
+        assert f'events row {row_id}' in err
+        assert 'Traceback' not in err
 
 
 def own_count(observation: dict[str, Any]) -> int:
@@ -269,14 +361,14 @@ class TestAScannedRedBatch:
 
         db = scene.events_db
         now = last_row_at(db) + timedelta(minutes=1)
-        out = sections(run_readout(db, capsys, window='1d', now=now))
+        out = sections(await asyncio.to_thread(run_readout, db, capsys, window='1d', now=now))
 
-        observations = scene_rows(db, EventType.merge_observation, now)
-        changes = scene_rows(db, EventType.merge_batch_state, now)
-        (scan,) = scene_rows(db, EventType.merge_scan, now)
+        observations = await scene_rows(db, EventType.merge_observation, now)
+        changes = await scene_rows(db, EventType.merge_batch_state, now)
+        (scan,) = await scene_rows(db, EventType.merge_scan, now)
 
         verifies = per_day(observations, lambda data: data['facts']['no_evidence'] != 'skipped')
-        finalized_rows = scene_rows(db, EventType.merge_finalized, now)
+        finalized_rows = await scene_rows(db, EventType.merge_finalized, now)
         landings = per_day(finalized_rows, lambda data: data['state'] == 'done')
         assert sum(verifies.values()) >= 2
         assert sum(landings.values()) == 3
@@ -308,18 +400,18 @@ class TestAScannedRedBatch:
         assert out['scans that settled nothing'] == ['  0 of 1 scans']
         assert out['absent on root, present on base'] == ['  0 of 1 scans had a base tree']
 
-        heartbeats = scene_rows(db, EventType.merge_heartbeat, now)
+        heartbeats = await scene_rows(db, EventType.merge_heartbeat, now)
         assert heartbeats, 'the lane wrote no merge_heartbeat row while requests were in its pipeline'
         assert out['queue depth by day'] == [
             f'  {day}  {readout.figures(mlt.compute_queue_depth(rows), "")}'
             for day, rows in sorted(rows_by_day(heartbeats).items())
         ]
 
-        queued, dequeued, verify_rows, finalized = (
-            scene_rows(db, event_type, now) for event_type in (
+        queued, dequeued, verify_rows, finalized = [
+            await scene_rows(db, event_type, now) for event_type in (
                 EventType.merge_queued, EventType.merge_dequeued, EventType.merge_verify, EventType.merge_finalized,
             )
-        )
+        ]
         leads = {
             day: mlt.compute_lead_time(queued, dequeued, verify_rows, rows, *utc_day_bounds(day))
             for day, rows in sorted(rows_by_day(finalized).items())
@@ -342,15 +434,17 @@ class TestAScannedRedBatch:
         db = scene.events_db
         now = last_row_at(db) + timedelta(minutes=1)
         (red,) = [
-            row for row in scene_rows(db, EventType.merge_observation, now)
+            row for row in await scene_rows(db, EventType.merge_observation, now)
             if row['data']['facts']['evidence'] == 'red' and own_count(row['data']) == 4
         ]
         cut = datetime.fromisoformat(red['timestamp']) + timedelta(microseconds=1)
 
-        until_the_verdict = sections(run_readout(
-            db, capsys, window=f'{(now - timedelta(days=1)).isoformat()}..{cut.isoformat()}', now=now,
+        until_the_verdict = sections(await asyncio.to_thread(
+            run_readout, db, capsys, window=f'{(now - timedelta(days=1)).isoformat()}..{cut.isoformat()}', now=now,
         ))
-        after_the_verdict = sections(run_readout(db, capsys, window=f'{cut.isoformat()}..{now.isoformat()}', now=now))
+        after_the_verdict = sections(await asyncio.to_thread(
+            run_readout, db, capsys, window=f'{cut.isoformat()}..{now.isoformat()}', now=now,
+        ))
 
         assert until_the_verdict['red batches'] == [
             '  by scan outcome:', '    no route recorded: 1',
@@ -416,9 +510,9 @@ class TestVerifiesPerLanding:
         moved_back = re_date(db, EventType.merge_finalized, timedelta(days=-1))
         now = last_row_at(db) + timedelta(minutes=1)
 
-        out = sections(run_readout(db, capsys, window='2d', now=now))
+        out = sections(await asyncio.to_thread(run_readout, db, capsys, window='2d', now=now))
 
-        observations = scene_rows(db, EventType.merge_observation, now, days=2)
+        observations = await scene_rows(db, EventType.merge_observation, now, days=2)
         (verdict_day,) = {day_of(row) for row in observations}
         (landing_day,) = {datetime.fromisoformat(at).date().isoformat() for at in moved_back}
         assert out['verifies per landing by day'] == [
@@ -436,7 +530,7 @@ SCAN_SECTIONS = (
 async def readout_of_scene(scene: Any, capsys: pytest.CaptureFixture[str]) -> dict[str, list[str]]:
     """The readout's sections over *scene*'s events db, for the day up to a minute after its last row."""
     now = last_row_at(scene.events_db) + timedelta(minutes=1)
-    return sections(run_readout(scene.events_db, capsys, window='1d', now=now))
+    return sections(await asyncio.to_thread(run_readout, scene.events_db, capsys, window='1d', now=now))
 
 
 @pytest.mark.asyncio
@@ -490,9 +584,9 @@ class TestBatchesThatSettleNothing:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        (scan,) = scene_rows(scene.events_db, EventType.merge_scan, now)
+        (scan,) = await scene_rows(scene.events_db, EventType.merge_scan, now)
         (scanned,) = [
-            row['data'] for row in scene_rows(scene.events_db, EventType.merge_observation, now)
+            row['data'] for row in await scene_rows(scene.events_db, EventType.merge_observation, now)
             if row['data']['observation_id'] == scan['data']['observation_id']
         ]
         assert (scan['data']['verdict']['outcome'], scanned['facts']['host']) == ('not_reproduced', 'local')
@@ -530,7 +624,7 @@ class TestBatchesThatSettleNothing:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        (scan,) = scene_rows(scene.events_db, EventType.merge_scan, now)
+        (scan,) = await scene_rows(scene.events_db, EventType.merge_scan, now)
         assert [tree['tree'] for tree in scan['data']['trees']][:3] == ['root', 'base', 'tip']
         assert out['absent on root, present on base'] == ['  1 of 1 scans had a base tree', f'    {T}: 1']
 
@@ -543,17 +637,17 @@ def tips_by_observation(rows: list[Row]) -> dict[str, dict[str, str | None]]:
     }
 
 
-def cleared_pairs(scene_db: Path, now: datetime) -> set[tuple[str, str | None]]:
+async def cleared_pairs(scene_db: Path, now: datetime) -> set[tuple[str, str | None]]:
     """(request id, tip) of every cleared verdict of a merge_scan row and every 'cleared' change row."""
-    tips = tips_by_observation(scene_rows(scene_db, EventType.merge_observation, now))
+    tips = tips_by_observation(await scene_rows(scene_db, EventType.merge_observation, now))
     scanned = {
         (request_id, tips[row['data']['observation_id']][request_id])
-        for row in scene_rows(scene_db, EventType.merge_scan, now)
+        for row in await scene_rows(scene_db, EventType.merge_scan, now)
         for request_id, verdict in row['data']['verdict']['members'].items() if verdict == 'cleared'
     }
     changed = {
         (row['data']['request_id'], row['data']['tip'])
-        for row in scene_rows(scene_db, EventType.merge_batch_state, now) if row['data']['change'] == 'cleared'
+        for row in await scene_rows(scene_db, EventType.merge_batch_state, now) if row['data']['change'] == 'cleared'
     }
     return scanned | changed
 
@@ -583,7 +677,7 @@ class TestCulpritsAndClearedLater:
         assert out['culprits returned unchanged and passed'] == ['  1 of 1 culprits: B2']
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
         assert out['cleared members later named culprit'] == [
-            f'  0 of {len(cleared_pairs(scene.events_db, now))} cleared',
+            f'  0 of {len(await cleared_pairs(scene.events_db, now))} cleared',
         ]
 
     async def test_a_cleared_member_later_named_culprit_at_the_same_tip_is_counted(self, tmp_path, capsys):
@@ -603,7 +697,7 @@ class TestCulpritsAndClearedLater:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        cleared = cleared_pairs(scene.events_db, now)
+        cleared = await cleared_pairs(scene.events_db, now)
         assert requests['B1'].request_id in {request_id for request_id, _tip in cleared}
         assert out['cleared members later named culprit'] == [
             f'  1 of {len(cleared)} cleared: {requests["B1"].request_id}',
@@ -660,7 +754,7 @@ class TestRulePlanFigures:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        observations = scene_rows(scene.events_db, EventType.merge_observation, now)
+        observations = await scene_rows(scene.events_db, EventType.merge_observation, now)
         planned = [row['data'] for row in observations if row['data']['rule_plan'] is not None]
         assert len(planned) >= 3
         newest_plan = read_merge_observation(planned[-1]).rule_plan
@@ -732,9 +826,9 @@ class TestTornDownAndCutShort:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        cancels = scene_rows(scene.events_db, EventType.merge_verify_cancelled, now)
+        cancels = await scene_rows(scene.events_db, EventType.merge_verify_cancelled, now)
         assert ('cascade', 2) in [(row['data']['cause'], row['data']['batch_size']) for row in cancels]
-        observations = scene_rows(scene.events_db, EventType.merge_observation, now)
+        observations = await scene_rows(scene.events_db, EventType.merge_observation, now)
         assert out['verify time torn down behind a red batch, by batch size'] == torn_down_lines(observations, cancels)
 
     async def test_with_no_cancel_of_a_recorded_size_no_share_is_printed(self, tmp_path, capsys):
@@ -753,7 +847,7 @@ class TestTornDownAndCutShort:
             run.put(*requests)
             statuses = [(await run.run.outcome(request)).status for request in requests]
         assert statuses == ['done', 'done']
-        assert not scene_rows(scene.events_db, EventType.merge_verify_cancelled, datetime.now(UTC) + timedelta(minutes=1))
+        assert not await scene_rows(scene.events_db, EventType.merge_verify_cancelled, datetime.now(UTC) + timedelta(minutes=1))
         unsized = VerifyCancel(VerifyCancelCause.SHUTDOWN, started_at=0.0, host='local')
         scene.events('parked-gate').emit(
             EventType.merge_verify_cancelled, task_id=requests[0].task_id, phase='merge',
@@ -798,6 +892,296 @@ class TestTornDownAndCutShort:
         out = await readout_of_scene(scene, capsys)
 
         now = last_row_at(scene.events_db) + timedelta(minutes=1)
-        builds = [row['data']['chain_build'] for row in scene_rows(scene.events_db, EventType.merge_observation, now)]
+        builds = [row['data']['chain_build'] for row in await scene_rows(scene.events_db, EventType.merge_observation, now)]
         assert {'reserved': 2, 'built': 1, 'truncated_reason': None} in builds
         assert out['builds cut short'] == ['  1 of 1 chained builds cut short', '    no reason recorded: 1']
+
+
+# ---------------------------------------------------------------------------
+# The lineage shadow's sections (task 13293)
+# ---------------------------------------------------------------------------
+
+#: A Tuesday of ISO week 2026-W50, and one of 2026-W51.
+W50 = datetime(2026, 12, 8, 10, 0, tzinfo=UTC)
+W51 = datetime(2026, 12, 15, 9, 0, tzinfo=UTC)
+LINEAGE_NOW = datetime(2026, 12, 16, 12, 0, tzinfo=UTC)
+
+
+@dataclasses.dataclass(frozen=True)
+class SeededDb:
+    """A tmp events db whose rows are written by their writers' data functions, then stamped *at*."""
+
+    path: Path
+    store: EventStore
+
+    @classmethod
+    def at(cls, tmp_path: Path) -> SeededDb:
+        path = empty_events_db(tmp_path)
+        return cls(path, EventStore(path, run_id='lineage-shadow'))
+
+    def emit(self, event_type: EventType, at: datetime, *, task_id: str | None = None,
+             data: dict[str, Any], duration_ms: int | None = None) -> None:
+        row_id = self.store.emit(event_type, task_id=task_id, phase='merge', data=data, duration_ms=duration_ms)
+        assert row_id is not None
+        with closing(sqlite3.connect(self.path)) as conn, conn:
+            conn.execute('UPDATE events SET timestamp=? WHERE id=?', (at.isoformat(), row_id))
+
+    def shadow(self, at: datetime, site: ShadowSite, finding: ShadowFinding, body: ShadowBody) -> None:
+        row = ShadowRow(site, finding, at.timestamp(), body)
+        self.emit(EventType.merge_lineage_shadow, at, data=merge_lineage_shadow_data(row))
+
+    def verify(self, at: datetime, task_id: str) -> None:
+        self.emit(EventType.merge_verify, at, task_id=task_id, data={'passed': True}, duration_ms=60_000)
+
+    def cancel(self, at: datetime, task_id: str, cause: VerifyCancelCause = VerifyCancelCause.CASCADE) -> None:
+        cancel = VerifyCancel(cause, started_at=0.0, host='local')
+        self.emit(
+            EventType.merge_verify_cancelled, at, task_id=task_id,
+            data=merge_verify_cancelled_data(cancel, now=30.0, window=VerifyDurationWindow(maxlen=8)),
+        )
+
+
+def dependent(task_id: str, *, running: bool) -> DependentRecord:
+    return DependentRecord(f'mr-{task_id}', task_id, running, started_at=0.0)
+
+
+def death(cause: DeathCause, detail: str | None, *dependents: DependentRecord) -> DeathDifference:
+    return DeathDifference('dead0commit', cause, detail, 'mr-owner', tuple(dependents))
+
+
+def cascade(task_id: str, *, running: bool, elapsed_secs: float | None) -> CascadeDifference:
+    return CascadeDifference('mr-head', ('head0commit',), f'mr-{task_id}', task_id, running, elapsed_secs)
+
+
+def launch(task_id: str, cause: DeathCause) -> LaunchDifference:
+    return LaunchDifference(f'mr-{task_id}', task_id, 'base0commit', 'dead0commit', cause, None, 'mr-owner')
+
+
+def not_judged(reason: NotJudgedReason) -> NotJudgedFinding:
+    return NotJudgedFinding(reason, 'mr-x', None)
+
+
+def two_weeks_of_shadow_rows(tmp_path: Path) -> SeededDb:
+    """Shadow rows in 2026-W50 and 2026-W51, with the verify rows their death rows' dependents join to."""
+    db = SeededDb.at(tmp_path)
+    diff, nj = ShadowFinding.DIFFERENCE, ShadowFinding.NOT_JUDGED
+    # W50: a red death with a matched running dependent (t1, 300 s later), a
+    # dependent not running (t2) and a running one with no later row (t3).
+    db.verify(W50 - timedelta(hours=1), 't1')
+    db.shadow(W50, ShadowSite.DEATH, diff, death(
+        DeathCause.RED, None,
+        dependent('t1', running=True), dependent('t2', running=False), dependent('t3', running=True),
+    ))
+    db.verify(W50 + timedelta(seconds=300), 't1')
+    db.verify(W50 + timedelta(seconds=400), 't2')
+    db.shadow(W50 + timedelta(hours=1), ShadowSite.CASCADE, diff, cascade('t5', running=True, elapsed_secs=120.5))
+    db.shadow(W50 + timedelta(hours=1), ShadowSite.CASCADE, diff, cascade('t6', running=False, elapsed_secs=50.0))
+    db.shadow(W50 + timedelta(hours=2), ShadowSite.LAUNCH, diff, launch('t7', DeathCause.LEDGER))
+    db.shadow(W50 + timedelta(hours=3), ShadowSite.BASE_CHOICE, nj, not_judged(NotJudgedReason.TRAIN))
+    # W51: a withdrawn link's death, its running dependent cancelled 600 s later.
+    db.shadow(W51, ShadowSite.DEATH, diff, death(DeathCause.LINK_DECIDED, 'withdrawn', dependent('t4', running=True)))
+    db.cancel(W51 + timedelta(seconds=600), 't4')
+    db.verify(W51 + timedelta(seconds=900), 't4')
+    db.shadow(W51 + timedelta(hours=1), ShadowSite.CASCADE, diff, cascade('t8', running=True, elapsed_secs=30.0))
+    db.shadow(W51 + timedelta(hours=1), ShadowSite.CASCADE, diff, cascade('t9', running=True, elapsed_secs=None))
+    db.shadow(W51 + timedelta(hours=2), ShadowSite.LAUNCH, diff, launch('t10', DeathCause.LINK_DECIDED))
+    db.shadow(W51 + timedelta(hours=2), ShadowSite.LAUNCH, diff, launch('t11', DeathCause.LINK_DECIDED))
+    db.shadow(W51 + timedelta(hours=3), ShadowSite.LAUNCH, nj, not_judged(NotJudgedReason.DOCS_LANE))
+    db.shadow(W51 + timedelta(hours=3), ShadowSite.LAUNCH, nj, not_judged(NotJudgedReason.GATE_PARKED))
+    db.shadow(W51 + timedelta(hours=4), ShadowSite.DETECTOR, ShadowFinding.FAILED, FailedFinding('KeyError', "'x'"))
+    db.emit(EventType.merge_lineage_shadow, W51 + timedelta(hours=5), data={'site': 'nowhere'})
+    return db
+
+
+class TestLineageShadowSections:
+    """Plain sync tests over a seeded db: the readout's reader refuses a thread running an event loop (INV-8)."""
+
+    def lineage_report(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> tuple[list[str], dict[str, list[str]]]:
+        out = run_readout(two_weeks_of_shadow_rows(tmp_path).path, capsys, window='14d', now=LINEAGE_NOW)
+        found = sections(out)
+        assert list(found)[-len(LINEAGE_SECTIONS):] == list(LINEAGE_SECTIONS)
+        return header(out), {title: counted(found[title]) for title in LINEAGE_SECTIONS}
+
+    def test_rows_are_counted_per_iso_week_by_site_and_finding(self, tmp_path, capsys):
+        _, report = self.lineage_report(tmp_path, capsys)
+
+        assert report['lineage shadow rows by week'] == [
+            '  2026-W50',
+            '    cascade difference: 2',
+            '    base_choice not_judged: 1',
+            '    death difference: 1',
+            '    launch difference: 1',
+            '  2026-W51',
+            '    cascade difference: 2',
+            '    launch difference: 2',
+            '    launch not_judged: 2',
+            '    death difference: 1',
+            '    detector failed: 1',
+        ]
+
+    def test_seconds_after_a_death_join_each_running_dependent_to_its_next_verify_row(self, tmp_path, capsys):
+        """t1's earlier verify and t2 (not running) do not count; t3 has no later row in the window."""
+        _, report = self.lineage_report(tmp_path, capsys)
+
+        assert report['verify seconds run after a base died, by cause'] == [
+            '  link_decided withdrawn: 600.0s, n 1',
+            '  red: 300.0s, n 1',
+            '  unmatched: 1',
+        ]
+
+    def test_the_cascade_seconds_sum_the_running_non_dependents_per_week(self, tmp_path, capsys):
+        _, report = self.lineage_report(tmp_path, capsys)
+
+        assert report['non-dependent verify seconds the cascade cancelled'] == [
+            '  2026-W50  120.5s, n 1',
+            '  2026-W51  30.0s, n 1',
+            '  elapsed not recorded: 1',
+        ]
+
+    def test_launches_on_a_dead_base_and_not_judged_rows_are_counted(self, tmp_path, capsys):
+        _, report = self.lineage_report(tmp_path, capsys)
+
+        assert report['launches on a lineage-dead base'] == ['  link_decided: 2', '  ledger: 1']
+        assert report['not judged'] == ['  docs_lane: 1', '  gate_parked: 1', '  train: 1']
+
+    def test_an_undecodable_shadow_row_is_counted_skipped(self, tmp_path, capsys):
+        lines, _ = self.lineage_report(tmp_path, capsys)
+
+        assert f'{SKIPPED_PREFIX}merge_lineage_shadow 1' in lines
+
+    def test_with_shadow_rows_but_none_of_a_kind_the_section_says_none(self, tmp_path, capsys):
+        """The shadow ran and wrote rows; a section none of them feeds records none, not 'no rows yet'."""
+        db = SeededDb.at(tmp_path)
+        db.shadow(W51, ShadowSite.DETECTOR, ShadowFinding.FAILED, FailedFinding('KeyError', "'x'"))
+
+        out = run_readout(db.path, capsys, window='14d', now=LINEAGE_NOW)
+
+        report = {title: counted(sections(out)[title]) for title in LINEAGE_SECTIONS}
+        assert report == {
+            'lineage shadow rows by week': ['  2026-W51', '    detector failed: 1'],
+            'base choices that differ from the lineage tip': ['  none'],
+            'verify seconds run after a base died, by cause': ['  none'],
+            'non-dependent verify seconds the cascade cancelled': ['  none'],
+            'launches on a lineage-dead base': ['  none'],
+            'not judged': ['  none'],
+        }
+
+    def lineage_section_of(
+        self, db: SeededDb, title: str, capsys: pytest.CaptureFixture[str],
+    ) -> list[str]:
+        return counted(sections(run_readout(db.path, capsys, window='14d', now=LINEAGE_NOW))[title])
+
+    def test_refusals_of_a_lineage_live_tip_are_counted_apart_by_chooser_and_reason(self, tmp_path, capsys):
+        """Today naming no tip where the lineage names one is a refusal; any other difference is not."""
+        db = SeededDb.at(tmp_path)
+        diff = ShadowFinding.DIFFERENCE
+        for chooser, today_tip, reason, lineage_tip in (
+            (Chooser.OFFER, None, 'tip_dead', 'sha-n'),
+            (Chooser.OFFER, None, 'tip_dead', 'sha-m'),
+            (Chooser.CLAIM, None, 'tip_dead', 'sha-n'),
+            (Chooser.DISPATCH, 'sha-a', 'live_tip', None),
+            (Chooser.DETECTOR, 'sha-a', 'live_tip', 'sha-b'),
+        ):
+            db.shadow(W51, ShadowSite.BASE_CHOICE, diff, BaseChoiceDifference(
+                chooser, None, today_tip, reason, lineage_tip, None if lineage_tip is None else 'mr-n',
+            ))
+        db.shadow(W51, ShadowSite.BASE_CHOICE, ShadowFinding.NOT_JUDGED, not_judged(NotJudgedReason.TRAIN))
+
+        assert self.lineage_section_of(db, 'base choices that differ from the lineage tip', capsys) == [
+            '  refused a lineage-live tip: 3',
+            '    offer tip_dead: 2',
+            '    claim tip_dead: 1',
+            '  other differences: 2',
+            '    detector live_tip: 1',
+            '    dispatch live_tip: 1',
+        ]
+
+    def test_a_verify_under_two_deaths_is_counted_once_under_the_earlier(self, tmp_path, capsys):
+        """A link withdrawn, then a red below it: one verify end, counted from the first death."""
+        db = SeededDb.at(tmp_path)
+        diff = ShadowFinding.DIFFERENCE
+        db.shadow(W51 + timedelta(seconds=100), ShadowSite.DEATH, diff, death(
+            DeathCause.RED, None, dependent('tx', running=True),
+        ))
+        db.shadow(W51, ShadowSite.DEATH, diff, death(
+            DeathCause.LINK_DECIDED, 'withdrawn', dependent('tx', running=True),
+        ))
+        db.verify(W51 + timedelta(seconds=500), 'tx')
+
+        assert self.lineage_section_of(db, 'verify seconds run after a base died, by cause', capsys) == [
+            '  link_decided withdrawn: 500.0s, n 1',
+            '  already counted under an earlier death: 1',
+        ]
+
+
+# ---------------------------------------------------------------------------
+# The known-red rows (rotating-schedule PRD 6.12 row 3, task 12442)
+# ---------------------------------------------------------------------------
+
+
+def expected_tally(counts: Counter[str], *, depth: int = 2) -> list[str]:
+    return [f'{"  " * depth}{label}: {count}' for label, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+async def readout_of_db(db: Path, capsys: pytest.CaptureFixture[str]) -> tuple[dict[str, list[str]], datetime]:
+    """The readout's sections over *db* for the day up to a minute after its last row, and that instant."""
+    now = last_row_at(db) + timedelta(minutes=1)
+    return sections(await asyncio.to_thread(run_readout, db, capsys, window='1d', now=now)), now
+
+
+def release_lines(rows: list[Row]) -> list[str]:
+    sources = Counter(row['data']['source'] for row in rows)
+    counts = Counter(str(row['data']['release_count']) for row in rows)
+    return ['  by source', *expected_tally(sources), '  by release count', *expected_tally(counts)]
+
+
+@pytest.mark.asyncio
+class TestKnownRedSections:
+
+    async def test_scenario_18_a_verify_passed_over_t_and_one_root_control_release(self, tmp_path, capsys):
+        ran = await scenario_18(tmp_path)
+        assert ran.outcomes['R'].status == 'done'
+
+        out, now = await readout_of_db(ran.scene.events_db, capsys)
+
+        verifies = [row['data'] for row in await scene_rows(ran.scene.events_db, EventType.merge_verify, now)]
+        over = [
+            data for data in verifies
+            if data['passed'] and (data['over_known_red']['checks'] or data['over_known_red']['overflow'])
+        ]
+        assert len(over) == 1
+        passed_over = Counter(check['test_id'] for data in over for check in data['over_known_red']['checks'])
+        assert passed_over == {T: 1}
+        assert out['verifies that passed over a known red'] == [f'  verifies {len(over)}', *expected_tally(passed_over)]
+        released = await scene_rows(ran.scene.events_db, EventType.merge_main_red_release, now)
+        assert [(row['data']['source'], row['data']['release_count']) for row in released] == [('ROOT_CONTROL', 1)]
+        assert out['known-red releases, by source and by release count'] == release_lines(released)
+
+    async def test_scenario_23_the_scan_s_releases_are_counted_by_source(self, tmp_path, capsys):
+        ran = await scenario_23(tmp_path)
+
+        out, now = await readout_of_db(ran.scene.events_db, capsys)
+
+        released = await scene_rows(ran.scene.events_db, EventType.merge_main_red_release, now)
+        assert Counter(row['data']['source'] for row in released) == {'SCAN': 3}
+        assert out['known-red releases, by source and by release count'] == release_lines(released)
+
+    async def test_scenario_36_leaks_by_class_and_the_causing_landing(self, tmp_path, capsys):
+        rig = await rig_of(tmp_path, ByShaRunner(red_from(3, LEAK_T, LEAK_W)))
+        await rig.arm(LEAK_T)
+        await rig.arm(LEAK_W)
+        await rig.tracker.run_pass()
+        await rig.tracker.run_pass()
+
+        out, now = await readout_of_db(rig.scene.db, capsys)
+
+        leaks = [row['data'] for row in await scene_rows(rig.scene.db, EventType.merge_schedule_leak, now)]
+        classified = [data for data in leaks if data['transition'] == 'classified']
+        by_class = Counter(data['leak_class'] for data in classified)
+        assert set(by_class) == {'SCHEDULE'}
+        assert out['leaks by class'] == expected_tally(by_class, depth=1)
+        caused = [data for data in classified if data['cause_task_id'] is not None]
+        assert {data['cause_task_id'] for data in caused} == {'103'}
+        assert out['landed requests named as a causing landing'] == [
+            f'  task 103: rows {len(caused)}  classes {",".join(sorted({d["leak_class"] for d in caused}))}',
+        ]

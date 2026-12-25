@@ -25,9 +25,10 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-# Copied from orchestrator/src/orchestrator/event_store.py::EventType.verify_admission_plan, not
-# imported: scripts/tests run under `uv run --project shared`, which installs no orchestrator.
-PLAN_EVENT_TYPE = 'verify_admission_plan'
+import _checkout as _checkout
+from _admission_plan_rows import plan_rows
+from shared.tasks_db_readonly import TaskDbUnreadable
+
 MEASURED_ORDER = 'arrival'
 MEASURED_OUTCOME = 'returned'
 SECS_PER_DAY = 86400.0
@@ -170,19 +171,8 @@ def _is_measured(payload: Mapping[str, Any]) -> bool:
     )
 
 
-def _plan_rows(db_path: Path) -> list[tuple[str, dict[str, Any]]]:
-    conn = sqlite3.connect(f'{db_path.resolve().as_uri()}?mode=ro', uri=True)
-    try:
-        rows = conn.execute(
-            'SELECT timestamp, data FROM events WHERE event_type = ? ORDER BY id', (PLAN_EVENT_TYPE,),
-        ).fetchall()
-    finally:
-        conn.close()
-    return [(timestamp, json.loads(data)) for timestamp, data in rows]
-
-
 def load_arrival_plans(db_path: Path) -> Sample:
-    kept = [(timestamp, payload) for timestamp, payload in _plan_rows(db_path) if _is_measured(payload)]
+    kept = [(timestamp, payload) for timestamp, payload in plan_rows(db_path) if _is_measured(payload)]
     plans = tuple(
         Plan(
             plan_id=payload['plan_id'],
@@ -445,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, db_path in args.db:
         try:
             reports.append(_report(name, db_path, args.resamples, args.seed))
-        except sqlite3.OperationalError as exc:
+        except (TaskDbUnreadable, sqlite3.Error) as exc:
             print(f'{db_path}: {exc}', file=sys.stderr)
             return 1
     print(json.dumps(reports, indent=2))

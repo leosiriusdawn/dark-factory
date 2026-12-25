@@ -17,6 +17,8 @@ from shared.testing import make_gate_mock
 from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
 from shared.usage_gate import AccountVerdict
 
+pytestmark = pytest.mark.security_invariant
+
 
 @pytest.fixture
 def pinned_claude(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> str:

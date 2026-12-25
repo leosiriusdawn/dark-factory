@@ -38,6 +38,7 @@ from _merge_pool_fixtures import PriorityTable
 from _merge_worker_drive import HEAVY_BARRIER_TEST_TIMEOUT
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.config import (
@@ -57,7 +58,6 @@ from orchestrator.merge_lane import (
     enqueue_merge_request,
 )
 from orchestrator.merge_pool_config import MergePoolConfig
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority, TaskPriorityLookup
 
@@ -361,7 +361,7 @@ class TestWaitingSetAtThePick:
         assert by_task['wb'] == {
             'request_id': left.request_id, 'task_id': 'wb', 'lane': 'normal',
             'tier': 'medium', 'pinned': False, 'first_enqueued_at': _FIRST_SUBMITTED,
-            'reserved': False, 'in_graph': True, 'rank': _RANK['medium'],
+            'reserved': False, 'in_scan': False, 'in_graph': True, 'rank': _RANK['medium'],
         }
         rounding = 0.001
         assert pick_not_before - _FIRST_SUBMITTED - rounding <= waited <= pick_not_after - _FIRST_SUBMITTED + rounding

@@ -1,38 +1,30 @@
-"""Async fetchers for task state via fused-memory MCP HTTP endpoint.
+"""Async readers of task state over fused-memory MCP.
 
-Replaces the legacy ``.taskmaster/tasks/tasks.json`` readers after the
-2026-05-02 SQLite cutover made fused-memory the sole owner of task state.
+Every read fails over across ``config.fused_memory_urls`` through
+``mcp_fanout.first_success`` (``git grep first_success
+dashboard/src/dashboard/data/tasks.py`` lists them). What a read answers
+depends on its kind:
 
-The dashboard's per-task wire shape is preserved here so consumers
-(``active_tasks``, ``orchestrator``, ``burndown``, ``merge_queue``)
-do not need to be re-keyed.
+- the list and count reads answer rows or values, or
+  ``{'offline': True, 'error': ...}``, which the caller turns into a
+  per-project skip plus a Tasks-tab banner;
+- the per-id reads (``fetch_task``, ``fetch_task_prose``, both through
+  ``tasks.py::_read_task``) answer typed values instead: the task,
+  :class:`TaskNotFound` or :class:`TaskReadOffline`;
+  ``fetch_metadata_projection`` answers its projection or
+  :class:`TaskReadOffline`. Never test those with ``.get('offline')``.
 
-Network errors are caught and surfaced as ``{'offline': True, 'error': ...}``;
-the caller turns that into a per-project skip plus a Tasks-tab banner.
+A structured MCP error is a soft failure: ``call`` raises ``ValueError`` and
+the read fails over to the next URL. ``_read_task`` instead RETURNS a missing
+task as :class:`TaskNotFound`, because that is a definitive answer, not a soft
+failure.
 
-Note: the six failover loops below raise ``ValueError`` from within their
-``_call`` closures on a "soft failure" (malformed/errored MCP result), which
-``mcp_fanout.first_success`` treats the same as a transport error — including
-invalidating that URL's cached session. Previously a soft failure here fell
-through with a bare ``continue`` and no session teardown; see
-``mcp_fanout``'s module docstring for why this normalization is intentional.
-``fetch_task_prose`` RETURNS one structured error instead of raising it: a
-missing task is a definitive answer, not a soft failure.
+Per-root reads compose their ``log_label`` through ``mcp_fanout.fanout_label``,
+so each root keeps its own failure streak.
 
-Five of those six loops (``fetch_tasks``, ``fetch_statuses``,
-``fetch_status_counts``, ``fetch_task_prose``, ``fetch_metadata_projection``)
-are parameterized by ``project_root``, so they compose
-their ``log_label`` through ``mcp_fanout.fanout_label`` to keep each root's
-failure streak on its own throttle key — one fused-memory URL serves every
-root, so a fixed literal label would let a healthy root's success clear a
-broken root's streak and re-arm its opening WARNING every poll cycle.
-``fetch_external_statuses`` is parameterized by a ``deps`` list rather than a
-root, so its fixed label is already a correct single key.
-
-Caching: none. Every read here is live; staleness is owned by
-``task_snapshot``'s unit TTL, the one cache a task datum has
-(one-datum-one-path PRD decision 20). ``fetch_task``'s caller owns its cache
-(``task_lookup``), because only the caller knows which answers may be held.
+Caching: none. Staleness is owned by ``task_snapshot``'s unit TTL, the one
+cache a task datum has; ``fetch_task``'s cache is owned by its caller,
+``task_lookup``.
 """
 
 from __future__ import annotations
@@ -46,12 +38,13 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 import httpx
+from shared.mcp_envelope import McpErrorType
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPage, walk_status_pages
 from shared.task_claimant import DEFAULT_CLAIMANT_HEARTBEAT_TTL, is_stranded
 
 from dashboard.config import DashboardConfig
+from dashboard.data.mcp_client import mcp_tool_call
 from dashboard.data.mcp_fanout import fanout_label, first_success
-from dashboard.data.memory import mcp_tool_call
 from dashboard.data.utils import resolve_now
 
 DEFAULT_PER_CALL_TIMEOUT = 2.0
@@ -63,7 +56,7 @@ recognisable across probe callers, and is the single source of the
 per-request term that ``active_tasks``'s whole-handler budget invariant
 reads (it must never be restated as a literal there).
 
-Strictly tighter than :func:`dashboard.data.memory.mcp_tool_call`'s own 10 s
+Strictly tighter than :func:`dashboard.data.mcp_client.mcp_tool_call`'s own 10 s
 default: this seam only ever narrows a budget, never widens one.
 """
 
@@ -74,7 +67,7 @@ COLD_SESSION_POSTS: tuple[str, ...] = (
 )
 """The JSON-RPC posts a COLD MCP session performs against ONE URL.
 
-The fact is :func:`dashboard.data.memory.mcp_tool_call`'s own — its docstring
+The fact is :func:`dashboard.data.mcp_client.mcp_tool_call`'s own — its docstring
 states that a cold session performs these three posts, which is why its
 *timeout* bounds each request and not the operation.
 
@@ -475,7 +468,7 @@ async def fetch_tasks(
     read raises ``ValueError`` before anything is sent.
 
     **Per-request budget.** *timeout* is threaded into
-    :func:`dashboard.data.memory.mcp_tool_call`, whose docstring is the
+    :func:`dashboard.data.mcp_client.mcp_tool_call`, whose docstring is the
     authority: it is a PER-HTTP-REQUEST budget bounding connect/read/write and
     pool acquisition, NOT a whole-operation bound. A cold session performs
     three posts (``initialize``, ``notifications/initialized``,
@@ -635,7 +628,7 @@ async def fetch_statuses(
     built, so a caller may mutate it freely.
 
     **Per-request budget.** *timeout* bounds ONE page request and is threaded
-    into :func:`dashboard.data.memory.mcp_tool_call` exactly as ``fetch_tasks``
+    into :func:`dashboard.data.mcp_client.mcp_tool_call` exactly as ``fetch_tasks``
     threads its own, defaulting to the same shared
     ``DEFAULT_PER_CALL_TIMEOUT``.  Left on ``mcp_tool_call``'s 10 s default a
     single page could alone exceed the per-project budget its caller's
@@ -731,8 +724,9 @@ async def _read_task(
 
     The single place the ``get_task`` wire answer is classified:
 
-    - fused-memory's ``TaskNotFoundError``, matched on its structured
-      ``error_type``, is RETURNED as :class:`TaskNotFound` from the per-URL
+    - fused-memory's not-found reply, matched on its declared wire code
+      ``McpErrorType.TASK_NOT_FOUND`` (``shared.mcp_envelope``) rather than an
+      exception class name, is RETURNED as :class:`TaskNotFound` from the per-URL
       call, not raised: ``first_success`` would treat a raised ``ValueError``
       as a soft failure and ask the next URL, reporting an absent task as an
       outage;
@@ -749,7 +743,7 @@ async def _read_task(
             client, url, 'get_task', {'id': str(task_id), 'project_root': root},
             timeout=timeout,
         )
-        if result.get('error_type') == 'TaskNotFoundError':
+        if result.get('error_type') == McpErrorType.TASK_NOT_FOUND:
             return TaskNotFound(str(result['error']))
         if 'error' in result or not result:
             raise ValueError(str(result.get('error', 'empty result')))

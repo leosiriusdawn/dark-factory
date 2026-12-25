@@ -65,6 +65,7 @@ REVIEWED_FUSED_MEMORY_STAGE_SAFE = frozenset(
         'get_pin_queue',
         'get_scheduler_state',
         'get_scheduler_events',
+        'refile_task_preview',
     )
 )
 

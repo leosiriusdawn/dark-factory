@@ -25,6 +25,7 @@ from uuid import uuid4
 import pytest
 import yaml
 from _campaign_gate_helpers import eval_base_config
+from _codex_login_fixture import codex_sol_candidate
 from _eval_diff_repo import repo_with_commit
 from _eval_workflow_cell import executor_task, stub_workflow_cell
 from _terminal_report_doubles import ended
@@ -34,7 +35,10 @@ from shared.testing_virtual_clock import virtual_clock_test
 from shared.wait_ledger import SpanKind, waiting
 
 from orchestrator import verify as verify_module
+from orchestrator.agents.codex_login import CodexAuth
+from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.agents.roles import IMPLEMENTER
 from orchestrator.agents.token_pricing import TokenUsage, price_tokens
 from orchestrator.config import (
     OrchestratorConfig,
@@ -207,6 +211,16 @@ def test_shadow_config_keeps_the_eval_profiles_deliberate_divergences(tmp_path: 
     assert shadow.judge_after_each_iteration is True
     assert shadow.strict_mcp_config is True
     assert shadow.fused_memory.url == FM_NULL_SENTINEL_URL
+
+
+@pytest.mark.usefixtures('code_default_config')
+def test_a_shadow_codex_cell_runs_on_the_chatgpt_login_where_production_runs_on_any(tmp_path: Path) -> None:
+    base = _production_shaped_base(tmp_path)
+
+    shadow = build_shadow_orch_config(codex_sol_candidate(), _shadow_fixture(tmp_path), base)
+
+    assert invocation_scope(shadow, IMPLEMENTER).codex_auth is CodexAuth.CHATGPT_LOGIN
+    assert invocation_scope(base, IMPLEMENTER).codex_auth is CodexAuth.ANY
 
 
 @pytest.mark.usefixtures('code_default_config')

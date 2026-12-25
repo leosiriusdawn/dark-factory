@@ -122,7 +122,7 @@ def _subjects(discover: Callable[[], dict[str, ModuleConfig]]) -> list[_Subject]
     assert not missing, (
         f'known scripts-bearing member(s) {sorted(missing)} were not discovered '
         f'as subjects (task 5267) — either the production walk '
-        f'(orchestrator.config._discover_module_configs) regressed, or the '
+        f'(orchestrator.config.discover_module_configs) regressed, or the '
         f'member lost its [tool.pyright] table or its scripts/*.py. The checks '
         f'below would pass vacuously on the shrunken set. Subjects: '
         f'{[s.prefix for s in subjects]}'

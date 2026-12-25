@@ -135,9 +135,10 @@ class TestPlanBuiltOn:
         [
             ({'train_member': True}, Refusal.TRAIN_MEMBER),
             ({'holds_keys': True}, Refusal.HOLDS_KEYS),
-            ({'escaped': True}, Refusal.STORM_ESCAPE),
+            ({'ordinary_only': Refusal.STORM_ESCAPE}, Refusal.STORM_ESCAPE),
+            ({'ordinary_only': Refusal.MAIN_REPLAY_CONFLICT}, Refusal.MAIN_REPLAY_CONFLICT),
         ],
-        ids=['train-member', 'holds-keys', 'escaped'],
+        ids=['train-member', 'holds-keys', 'storm-escape', 'main-replay-conflict'],
     )
     def test_a_start_on_queued_work_is_refused(self, facts_kwargs, refusal):
         s = _Attempts()('S')
@@ -168,12 +169,50 @@ class TestPlanBuiltOn:
 
         assert plan_built_on(facts) is Refusal.OWN_ATTEMPT_SEALED
 
-    def test_an_ordinary_plan_is_never_refused_for_train_keys_escape_or_memory(self):
-        facts = ClaimFacts('N', holds_keys=True, train_member=True, escaped=True)
+    @pytest.mark.parametrize('ordinary_only', [Refusal.STORM_ESCAPE, Refusal.MAIN_REPLAY_CONFLICT])
+    def test_an_ordinary_plan_is_never_refused_for_train_keys_ordinary_only_or_memory(
+        self, ordinary_only,
+    ):
+        facts = ClaimFacts('N', holds_keys=True, train_member=True, ordinary_only=ordinary_only)
 
         plan = plan_built_on(facts, remembered=lambda _attempts: True)
 
         assert isinstance(plan, BuiltOnPlan) and plan.ordinary
+
+    def test_a_main_replay_conflict_leaves_an_ordinary_plan_unchanged(self):
+        facts = ClaimFacts('N', ordinary_only=Refusal.MAIN_REPLAY_CONFLICT)
+
+        assert plan_built_on(facts) == BuiltOnPlan()
+
+    @pytest.mark.parametrize(
+        ('facts_kwargs', 'refusal'),
+        [
+            ({'switch_on': False}, Refusal.EARLY_START_OFF),
+            ({'paused': True}, Refusal.EARLY_START_PAUSED),
+            ({'train_member': True}, Refusal.TRAIN_MEMBER),
+            ({'holds_keys': True}, Refusal.HOLDS_KEYS),
+        ],
+        ids=['switch-off', 'paused', 'train-member', 'holds-keys'],
+    )
+    def test_earlier_reasons_answer_ahead_of_a_main_replay_conflict(self, facts_kwargs, refusal):
+        facts = ClaimFacts(
+            'N', sealed_holders=(_holder(_Attempts()('S')),),
+            ordinary_only=Refusal.MAIN_REPLAY_CONFLICT, **facts_kwargs,
+        )
+
+        assert plan_built_on(facts) is refusal
+
+    def test_a_main_replay_conflict_answers_ahead_of_a_remembered_refusal(self):
+        facts = ClaimFacts(
+            'N', sealed_holders=(_holder(_Attempts()('S')),),
+            ordinary_only=Refusal.MAIN_REPLAY_CONFLICT,
+        )
+
+        assert plan_built_on(facts, remembered=lambda _attempts: True) is Refusal.MAIN_REPLAY_CONFLICT
+
+    def test_ordinary_only_names_a_reason_that_restricts_to_ordinary_starts(self):
+        with pytest.raises(ValueError, match='holds_keys'):
+            ClaimFacts('N', ordinary_only=Refusal.HOLDS_KEYS)
 
     def test_with_the_switch_off_an_ordinary_plan_is_still_given(self):
         plan = plan_built_on(ClaimFacts('N', switch_on=False))
@@ -193,7 +232,7 @@ class TestPlanBuiltOn:
     def test_the_switch_off_refuses_ahead_of_every_other_start_refusal(self):
         facts = ClaimFacts(
             'N', sealed_holders=(_holder(_Attempts()('S')),),
-            train_member=True, holds_keys=True, escaped=True, switch_on=False,
+            train_member=True, holds_keys=True, ordinary_only=Refusal.STORM_ESCAPE, switch_on=False,
         )
 
         assert plan_built_on(facts, remembered=lambda _attempts: True) is Refusal.EARLY_START_OFF
@@ -268,23 +307,47 @@ class TestDependencyStartRefusal:
 
         assert dependency_start_refusal(_task(), sealed, checks, deterministic=False) is refusal
 
-    def test_an_escaped_task_is_refused_once_everything_else_passes(self):
+    @pytest.mark.parametrize('ordinary_only', [Refusal.STORM_ESCAPE, Refusal.MAIN_REPLAY_CONFLICT])
+    def test_an_ordinary_only_task_is_refused_once_everything_else_passes(self, ordinary_only):
         sealed = frozenset({'P'})
         passed, failed = {'P': ChecksAtCommit.PASSED}, {'P': ChecksAtCommit.FAILED}
 
         assert dependency_start_refusal(
-            _task(), sealed, passed, deterministic=False, escaped=True,
-        ) is Refusal.STORM_ESCAPE
+            _task(), sealed, passed, deterministic=False, ordinary_only=ordinary_only,
+        ) is ordinary_only
         assert dependency_start_refusal(
-            _task(), sealed, failed, deterministic=False, escaped=True,
+            _task(), sealed, failed, deterministic=False, ordinary_only=ordinary_only,
         ) is Refusal.DEPENDENCY_CHECK_FAILED
+
+    @pytest.mark.parametrize(
+        ('task', 'deterministic', 'refusal'),
+        [
+            (_task(), True, Refusal.NOT_CODE_TASK),
+            (_task(milestone=True), False, Refusal.HAS_MILESTONE),
+        ],
+        ids=['not-code-task', 'has-milestone'],
+    )
+    def test_the_task_itself_refuses_ahead_of_a_main_replay_conflict(self, task, deterministic, refusal):
+        passed = {'P': ChecksAtCommit.PASSED}
+
+        assert dependency_start_refusal(
+            task, frozenset({'P'}), passed, deterministic=deterministic,
+            ordinary_only=Refusal.MAIN_REPLAY_CONFLICT,
+        ) is refusal
+
+    def test_ordinary_only_names_a_reason_that_restricts_to_ordinary_starts(self):
+        with pytest.raises(ValueError, match='holds_keys'):
+            dependency_start_refusal(
+                _task(), frozenset({'P'}), {'P': ChecksAtCommit.PASSED}, deterministic=False,
+                ordinary_only=Refusal.HOLDS_KEYS,
+            )
 
     def test_the_wire_values(self):
         assert {refusal.value for refusal in QueuedWorkRefusal} == {
             'dependency_not_sealed', 'dependency_script_check', 'dependency_check_failed',
             'dependency_check_unread', 'not_code_task', 'has_milestone', 'train_member',
             'built_on_requester', 'holds_keys', 'own_attempt_sealed', 'storm_escape',
-            'remembered_refusal', 'early_start_off', 'early_start_paused',
+            'main_replay_conflict', 'remembered_refusal', 'early_start_off', 'early_start_paused',
         }
 
 

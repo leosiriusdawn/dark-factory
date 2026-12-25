@@ -12,11 +12,12 @@ from typing import Any
 
 import pytest
 from _deterministic_task_rows import PURE_GATE_METADATA
+from escalation.authority import COORDINATOR_IDENTITY
 from escalation.classify import (
     DONE_STEP_COMMIT_SUGGESTED_ACTION,
     SCOPE_DIVERGENCE_SUGGESTED_ACTION,
 )
-from escalation.models import Escalation, cascade_resolved_by
+from escalation.models import Escalation
 from escalation.queue import index_pending_l2_parents
 from shared.task_statuses import TaskStatus
 
@@ -466,9 +467,13 @@ class TestJudgeAClusterMemberByMember:
 
 class TestJudgeACoParentOrphan:
     @staticmethod
-    def _orphan(*, category: str, resolved_by: str) -> tuple[Escalation, MootEvidence]:
+    def _orphan(
+        *, category: str, resolved_by: str = COORDINATOR_IDENTITY,
+        cascade_parent_id: str | None,
+    ) -> tuple[Escalation, MootEvidence]:
         member = _member(
             'esc-3713-9', '3713', status='dismissed', resolved_by=resolved_by,
+            cascade_parent_id=cascade_parent_id,
         )
         l2 = _record(
             id='esc-3713-12', task_id='3713', level=2, category=category,
@@ -479,29 +484,32 @@ class TestJudgeACoParentOrphan:
     @pytest.mark.parametrize('state', [SubjectState.LIVE, SubjectState.DONE, None])
     @pytest.mark.parametrize('category', ['design_concern', 'task_failure'])
     def test_an_l2_whose_members_a_sibling_closed_is_closed(self, state, category):
-        l2, evidence = self._orphan(
-            category=category, resolved_by=cascade_resolved_by('esc-3713-10'),
-        )
+        l2, evidence = self._orphan(category=category, cascade_parent_id='esc-3713-10')
         if state is not None:
             evidence = replace(evidence, subjects={'3713': state})
 
         assert _verdict(l2, evidence) == (Verdict.CLOSE, MootReason.COPARENT_ORPHAN)
 
     @pytest.mark.parametrize(
-        'resolved_by', ['interactive', cascade_resolved_by('esc-3713-12')],
+        ('resolved_by', 'cascade_parent_id'),
+        [('interactive', None), (COORDINATOR_IDENTITY, 'esc-3713-12')],
         ids=['direct', 'own-cascade'],
     )
     def test_members_closed_otherwise_fall_through_to_the_subject_rules(
-        self, resolved_by,
+        self, resolved_by, cascade_parent_id,
     ):
-        l2, evidence = self._orphan(category='design_concern', resolved_by=resolved_by)
+        l2, evidence = self._orphan(
+            category='design_concern', resolved_by=resolved_by,
+            cascade_parent_id=cascade_parent_id,
+        )
         live = replace(evidence, subjects={'3713': SubjectState.LIVE})
 
         assert _verdict(l2, live) == (Verdict.HOLD, MootReason.SUBJECT_LIVE)
 
     def test_one_pending_member_means_no_orphan(self):
         closed = _member(
-            'm1', 'T1', status='dismissed', resolved_by=cascade_resolved_by('esc-x'),
+            'm1', 'T1', status='dismissed', resolved_by=COORDINATOR_IDENTITY,
+            cascade_parent_id='esc-x',
         )
         l2, evidence = _cluster(
             [closed, _member('m2', 'T2')], {'T1': SubjectState.LIVE, 'T2': SubjectState.LIVE},
@@ -562,7 +570,7 @@ class TestJudgeDeclaredPins:
     def test_a_pinned_co_parent_orphan_is_flagged(self):
         member = _member(
             'esc-3713-9', '3713', status='dismissed',
-            resolved_by=cascade_resolved_by('esc-3713-10'),
+            resolved_by=COORDINATOR_IDENTITY, cascade_parent_id='esc-3713-10',
         )
         l2 = _record(
             id='esc-3713-12', task_id='3713', level=2, category='design_concern',

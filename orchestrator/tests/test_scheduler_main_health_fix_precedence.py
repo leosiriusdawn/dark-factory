@@ -22,10 +22,10 @@ import pytest
 from _park_test_helpers import ParkWorld, event_data_for, make_task, park_world
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.pin_vocab import OverrideSource
 
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.main_health_fix_owner import SIGNATURE_KEY
-from orchestrator.overrides import OverrideSource
 from orchestrator.pin_reservation import PinOrder
 from orchestrator.scheduler import Scheduler
 

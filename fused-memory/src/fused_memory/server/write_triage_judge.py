@@ -66,8 +66,8 @@ from fused_memory.llm.transient_retry import (
     call_with_retries,
     transient_upstream_delay,
 )
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.routing.json_extract import extract_json
-from fused_memory.server.grouped_read import PARENT_ID_KEY
 
 # The per-store-cosine reader, IMPORTED rather than re-implemented (INV-5) —
 # the same import, for the same reason, that ``write_triage`` itself makes.
@@ -1046,6 +1046,19 @@ def _provider_credentials(memory_service: Any, provider: str) -> _ProviderCreden
         judge_url_set=judge_url is not None, judge_key_set=judge_key is not None,
     )
     return _ProviderCredentials(client_kwargs, serves_responses_api, route)
+
+
+def candidate_client_kwargs(memory_service: Any) -> dict[str, Any]:
+    """The judge route's OpenAI SDK kwargs, plan-route gated, for the shadow candidate.
+
+    The write-triage candidate (``server/triage_candidate.py::candidate_model_call``)
+    is an OpenAI Responses model, so this is the ``openai`` arm whatever the
+    judge's own provider: the same key and endpoint the judge would use there,
+    riding the plan route's gated client when that endpoint is the plan proxy.
+    Read once, by the rollout controller (``server/triage_controller.py``).
+    """
+    creds = _on_the_plan_route(_provider_credentials(memory_service, 'openai'), memory_service, 'openai')
+    return dict(creds.client_kwargs)
 
 
 class _JudgeReply(NamedTuple):

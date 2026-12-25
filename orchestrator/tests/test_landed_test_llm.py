@@ -2,7 +2,7 @@
 
 Each reader is driven through its public constructor with a recording
 ``invoke`` that answers with ``_eval_refusal.answered`` or
-``refused_agent_result``; no real CLI runs.
+``server_refused_agent_result``; no real CLI runs.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 from _eval_reader_doubles import RecordingRunner
-from _eval_refusal import answered, refused_agent_result
+from _eval_refusal import answered, server_refused_agent_result
 from _landed_test_rig import (
     CANDIDATE,
     CANDIDATE_CELL,
@@ -24,6 +24,7 @@ from _landed_test_rig import (
 )
 from shared.cli_result import AgentResult
 
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.evals.configs import CODEX_SOL_MODEL
 from orchestrator.evals.landed_test_llm import (
     AdapterAnswer,
@@ -173,7 +174,7 @@ class TestClaudeTestAdapter:
         assert outcome.stage is MeasurementStage.LANDED_TEST_ADAPTER
 
     async def test_a_transport_refusal_is_unmeasured_never_a_ruling(self, tree: Path):
-        invoke, _calls = _recording_invoke(refused_agent_result())
+        invoke, _calls = _recording_invoke(server_refused_agent_result())
 
         outcome = await ClaudeTestAdapter(invoke=invoke).adapt(_request(tree))
 
@@ -212,15 +213,14 @@ class TestCodexTestAuditor:
         assert set(entries) <= {'.git'}
         assert not Path(cwd).exists()
 
-    async def test_the_runner_strips_codex_credentials(self):
+    async def test_the_auditor_dispatches_on_the_chatgpt_login(self):
         inner = RecordingRunner()
         invoke, calls = _recording_invoke(answered(_marks((TEST_MUL, 'weakened'), (OTHER_TEST, 'not_weakened'))))
 
         await CodexTestAuditor(invoke=invoke, cli_runner=inner).audit(_audit_request())
-        await calls[0]['runner'](['codex'], Path('/x'), {'OPENAI_API_KEY': 'k', 'KEEP': '1'}, backend='codex', model='m')
 
-        ((_cmd, _cwd, env), _kwargs) = inner.calls[0]
-        assert env == {'KEEP': '1'}
+        assert calls[0]['codex_auth'] is CodexAuth.CHATGPT_LOGIN
+        assert calls[0]['runner'] is inner
 
     async def test_the_prompt_holds_originals_and_adaptations_and_no_arm_identity(self):
         invoke, calls = _recording_invoke(answered(_marks((TEST_MUL, 'weakened'), (OTHER_TEST, 'not_weakened'))))

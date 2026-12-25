@@ -146,8 +146,8 @@ To avoid racing the polite event-driven tier, the backstop holds a head
 start for Tier 1 measured as the LATER of two anchors: 30 minutes
 (`STALENESS_GRACE_SECS`) after the shared 8h fleet-deploy min-interval
 window OPENS, and 30 minutes after the newest watched commit. It
-additionally respects each unit's startup grace window and
-`is_unit_enabled` (an operator-disabled unit is left alone).
+additionally respects each unit's startup grace window and the enabled gate
+(an operator-disabled unit is left alone).
 
 The first anchor is the load-bearing one at an 8h boundary, and is the
 reason the min-interval clock — not mentioned elsewhere in this section —
@@ -180,7 +180,7 @@ e.g. after a suspected stale-code incident or before/after a deploy
 capstone.
 
 Note the verdict is a raw `start_epoch` vs. newest-watched-commit comparison
-only — it does **not** apply the restraint gates (`is_unit_enabled`,
+only — it does **not** apply the restraint gates (the enabled gate,
 startup grace, the min-interval clock cap, the min-interval-anchored head
 start, or the commit-age grace) that the actual staleness pass applies
 before restarting. A unit reported `stale` may be one the backstop correctly

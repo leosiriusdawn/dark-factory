@@ -42,7 +42,6 @@ from shared.project_layout import escalation_queue_dir
 from shared.usage_gate import UsageGate
 
 from fused_memory.config.schema import CuratorConfig, FusedMemoryConfig, TicketJanitorConfig
-from fused_memory.middleware.candidate_key import normalize_title
 from fused_memory.middleware.curation_deferral import DEDUPE_SKIPPED_KEY, BacklogKind, DeferReason
 from fused_memory.middleware.curator_types import (
     CandidateTask,
@@ -58,6 +57,7 @@ from fused_memory.middleware.ticket_janitor import TicketJanitor, curation_backl
 from fused_memory.middleware.ticket_store import ORPHAN_REPLAY_LIMIT, TicketStatus, TicketStore
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.server.main import _build_ticket_janitor
+from fused_memory.utils.candidate_key import normalize_title
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -270,7 +270,7 @@ async def _let_tiny_backoff_pass() -> None:
 
 _REWRITE = RewrittenTask(
     title='Existing task, widened', description='both asks', details='merged',
-    files_to_modify=['a.py'], priority='high',
+    files=['a.py'], priority='high',
 )
 
 

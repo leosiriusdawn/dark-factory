@@ -4,9 +4,10 @@ Answers, from one observation of the process tree, which ``claude`` process
 fired a hook event, whether it is the one ``spawn-claude.sh`` launched, and
 which pid a new session record's liveness should track.
 
-Imports only the stdlib and the stdlib-only ``session_identity``:
-``session_hooks.py`` imports this at module scope and runs from a bare shell
-with only ``PYTHONPATH=orchestrator/src``. Pinned by
+Imports only the stdlib and the stdlib-only ``shared.session.identity``, reached
+through the shared/src bootstrap below: ``session_hooks.py`` imports this at
+module scope and runs from a bare shell with only ``PYTHONPATH=orchestrator/src``.
+Pinned by
 ``orchestrator/tests/test_session_registry.py::TestStdlibOnlySelfContainment``.
 
 See ``docs/session-hook-ownership.md`` §Process-tree probes.
@@ -17,11 +18,19 @@ from __future__ import annotations
 import enum
 import logging
 import os
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from orchestrator import session_identity
+# Reach this checkout's stdlib-only shared leaves from a bare shell; rationale in
+# test_session_registry.py::TestStdlibOnlySelfContainment.
+if (
+    _CHECKOUT_SHARED_SRC := str(Path(__file__).resolve().parents[3] / 'shared' / 'src')
+) not in sys.path and Path(_CHECKOUT_SHARED_SRC).is_dir():
+    sys.path.append(_CHECKOUT_SHARED_SRC)
+
+from shared.session import identity as session_identity
 
 logger = logging.getLogger(__name__)
 

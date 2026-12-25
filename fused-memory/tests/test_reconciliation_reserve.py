@@ -65,6 +65,7 @@ from fused_memory.reconciliation.reserve_step_aside import (
     ReserveStepAside,
     StepAsideSite,
 )
+from fused_memory.reconciliation.run_context import RunRequest
 
 pytestmark = pytest.mark.medium
 
@@ -236,9 +237,9 @@ def record_stage_runs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     entered: list[str] = []
 
     async def fake_run(
-        self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+        self, events, watermark, prior_reports, run,
     ) -> StageReport:
-        entered.append(run_id)
+        entered.append(run.run_id)
         now = datetime.now(UTC)
         return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
 
@@ -332,7 +333,7 @@ class TestDrainSitesStepAside:
             await buffer_events(harness, 3)
             with (
                 patch(_ASSEMBLER_PATH, side_effect=one_event_per_chunk_assembler),
-                patch.object(harness, 'run_full_cycle', new=AsyncMock()) as run_full_cycle,
+                patch.object(harness, 'drive', new=AsyncMock()) as drive,
             ):
                 await BacklogIterator(
                     harness.config, harness.journal, harness.buffer, harness,
@@ -340,7 +341,7 @@ class TestDrainSitesStepAside:
 
             assert await harness.journal.get_recent_runs('test-project') == []
             assert (await harness.buffer.get_buffer_stats('test-project'))['size'] == 3
-        run_full_cycle.assert_not_awaited()
+        drive.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_a_refusal_between_chunks_stops_the_backlog_before_its_consolidation(
@@ -351,13 +352,17 @@ class TestDrainSitesStepAside:
             await buffer_events(harness, 3)
             reasons: list[str] = []
 
-            async def first_chunk_caps_the_pool(project_id: str, trigger_reason: str, **_: Any) -> None:
-                reasons.append(trigger_reason)
+            async def first_chunk_caps_the_pool(request: RunRequest) -> None:
+                # Models the driver's own drain: the chunk's ids, under its run id.
+                reasons.append(request.trigger_reason)
+                await harness.buffer.drain_by_ids(
+                    request.project_id, list(request.events.ids), run_id=request.run_id,
+                )
                 cap_all_but_reserve(gate)
 
             with (
                 patch(_ASSEMBLER_PATH, side_effect=one_event_per_chunk_assembler),
-                patch.object(harness, 'run_full_cycle', side_effect=first_chunk_caps_the_pool),
+                patch.object(harness, 'drive', side_effect=first_chunk_caps_the_pool),
             ):
                 await BacklogIterator(
                     harness.config, harness.journal, harness.buffer, harness,

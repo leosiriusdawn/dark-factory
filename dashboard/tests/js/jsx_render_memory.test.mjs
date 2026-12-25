@@ -1,5 +1,5 @@
-// MemoryTab's JSX render seams (task 9944): the plan route's line under the
-// stat tiles. The real .jsx renders in a jsdom window (dom_harness.mjs); every
+// MemoryTab's JSX render seams: the plan route's line under the stat tiles
+// (task 9944) and the Write queue tile's hint naming a failed path (task 9791). The real .jsx renders in a jsdom window (dom_harness.mjs); every
 // expected value comes from calling the classic-script helpers
 // (memory_readings.js, system_health.js), never from source text.
 //
@@ -37,14 +37,16 @@ const OK_ROUTE = Object.freeze({
 
 const EMPTY_SERIES = Object.freeze({ labels: [], values: [] });
 
+const IDLE_QUEUE = Object.freeze({ pending: 0, retry: 0, dead: 0, oldest_pending_age_seconds: null });
+
 // MEMORY_STATUS as redux_api.py::shape_memory serves it, holding only what
 // MemoryTab reads.
-function memoryStatus(planRoute) {
+function memoryStatus(planRoute, queueStats = wireDatum(IDLE_QUEUE)) {
   return {
     graphiti: { connected: true, node_count: 12, edge_count: 30, episode_count: 4, spark: EMPTY_SERIES },
     mem0: { connected: true, memory_count: 7, spark: EMPTY_SERIES },
     queue: {
-      stats: wireDatum({ pending: 0, retry: 0, dead: 0, oldest_pending_age_seconds: null }),
+      stats: queueStats,
       spark: EMPTY_SERIES,
     },
     plan_route: planRoute,
@@ -61,14 +63,19 @@ const MEMORY_OPS = Object.freeze({
   newest_hour_total: wireDatum(0),
 });
 
-function mountMemoryTab(harness, planRoute) {
+// The mounted MemoryTab's container, seeded with *planRoute* and *queueStats*.
+function mountMemoryTabContainer(harness, planRoute, queueStats) {
   const { window } = harness;
   seedDashboardData(window, {
-    MEMORY_STATUS: memoryStatus(planRoute),
+    MEMORY_STATUS: memoryStatus(planRoute, queueStats),
     MEMORY_OPS,
     __receipt: receiptsFor(window.DF_DATA_LOADER, ['MEMORY_STATUS', 'MEMORY_OPS']),
   });
-  const { container } = harness.mount(window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} });
+  return harness.mount(window.DF_TABS.MemoryTab, { projectFilter: [], onNavigate: () => {} }).container;
+}
+
+function mountMemoryTab(harness, planRoute) {
+  const container = mountMemoryTabContainer(harness, planRoute);
   const line = container.querySelector(`[data-testid="${PLAN_ROUTE_TESTID}"]`);
   assert.ok(line, `MemoryTab renders a [data-testid="${PLAN_ROUTE_TESTID}"] line`);
   return line;
@@ -120,4 +127,23 @@ test('tabs.jsx::MemoryTab renders an unread plan route as a hole titled by its r
   assert.equal(line.querySelector('span').getAttribute('title'), reason);
   assert.equal(expected.tone, 'warn');
   assert.equal(line.style.color, cssColour(window, 'warn'));
+});
+
+test('tabs.jsx::MemoryTab names a failed fused-memory path on the Write queue tile through queueHint', t => {
+  const harness = openWindow(t);
+  const { window } = harness;
+  const failed = 'http://localhost:9000';
+  const container = mountMemoryTabContainer(
+    harness,
+    wireDatum(OK_ROUTE),
+    wireDatum({ ...IDLE_QUEUE, oldest_pending_age_seconds: 12, failed_paths: [failed] }),
+  );
+
+  const label = [...container.querySelectorAll('.kpi .lbl')]
+    .find(el => el.textContent.startsWith('Write queue'));
+  assert.ok(label, 'MemoryTab renders a Write queue tile');
+  const { queueHint, writeQueue } = window.DF_MEMORY_READINGS;
+  const hint = queueHint(writeQueue(window.DF_DATA));
+  assert.equal(label.textContent, `Write queue · ${hint}`);
+  assert.ok(label.textContent.includes(failed), `the tile names ${failed}: ${label.textContent}`);
 });

@@ -13,7 +13,8 @@ sources that holds it:
    the Tasks tab already pays for — served with that rows datum's own
    provenance, so an active id is never older than the unit;
 2. a per-id cache holding only answers that cannot change under it — a
-   TERMINAL row, or "no such task" — for :data:`TERMINAL_ROW_TTL_SECONDS`;
+   TERMINAL row, or "no such task" — for the TTL of
+   ``ttl_cache.py::TASK_LOOKUP_POLICY``;
 3. one ``get_task`` per remaining id, through ``tasks.fetch_task``.
 
 The whole lookup is bounded as ONE operation by :data:`LOOKUP_BUDGET_SECONDS`.
@@ -38,7 +39,6 @@ from shared.task_statuses import TERMINAL
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.task_snapshot import acquire_snapshot
 from dashboard.data.tasks import (
     DEFAULT_PER_CALL_TIMEOUT,
@@ -48,6 +48,7 @@ from dashboard.data.tasks import (
     TaskRowRead,
     fetch_task,
 )
+from dashboard.data.ttl_cache import TASK_LOOKUP_POLICY, TTLCache, caches
 
 logger = logging.getLogger(__name__)
 
@@ -69,11 +70,12 @@ LOOKUP_CONCURRENCY = 4
 LOOKUP_MISS_CAP = 64
 """How many ``get_task`` misses one call reads at most, highest ids first."""
 
-TERMINAL_ROW_TTL_SECONDS = 600.0
-"""How long a terminal row or a not-found answer is held per id."""
+# A terminal row or a not-found answer is held per id for the TTL of
+# ``ttl_cache.py::TASK_LOOKUP_POLICY``, whose lock bound ``test_tasks_budget.py``
+# pins above :data:`LOOKUP_BUDGET_SECONDS`.
 
-FETCHED_ROW_FRESHNESS_BOUND_SECONDS = int(2 * TERMINAL_ROW_TTL_SECONDS)
-"""Twice the TTL, so a held row served at any age inside it is still fresh.
+FETCHED_ROW_FRESHNESS_BOUND_SECONDS = int(2 * TASK_LOOKUP_POLICY.ttl_seconds)
+"""Twice the per-id TTL, so a held row served at any age inside it is still fresh.
 
 The snapshot unit's rule (``task_snapshot.FRESHNESS_BOUND_SECONDS``): a bound
 below the TTL would make ``validate_datum`` refuse this module's own correct
@@ -98,14 +100,9 @@ class _Fetched:
         return isinstance(self.outcome, dict) and self.outcome.get('status') in TERMINAL
 
 
-_lookup_cache: TTLCache[_Fetched, TaskRef] = TTLCache(
-    ttl_seconds=lambda: TERMINAL_ROW_TTL_SECONDS
-)
-
-
 def _lookup_cache_clear() -> None:
     """Clear the per-id cache (test/admin hook)."""
-    _lookup_cache.clear()
+    caches().task_lookup.clear()
 
 
 def _unknown(reason: str) -> Datum[dict]:
@@ -159,9 +156,10 @@ async def _resolve(
     deadline spent there cannot blank it. An active row read afterwards still
     wins, because a held terminal id may since have been reopened.
     """
+    cache: TTLCache[_Fetched, TaskRef] = caches().task_lookup
     held = {
         ref: fetched for ref in wanted
-        if (fetched := _lookup_cache.get_fresh(ref)) is not None
+        if (fetched := cache.get_fresh(ref)) is not None
     }
     for ref, fetched in held.items():
         resolved[ref] = _datum_of(ref, fetched)
@@ -193,7 +191,7 @@ async def _resolve(
                 )
             return _Fetched(outcome, now)
 
-        fetched = await _lookup_cache.get_or_refresh(
+        fetched = await cache.get_or_refresh(
             ref, _refresh, cache_ok=_Fetched.holds_still,
         )
         resolved[ref] = _datum_of(ref, fetched)

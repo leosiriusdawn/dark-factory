@@ -77,8 +77,11 @@ has all three signals False, so recon still escalates it.
 
 **Pending deterministic pure gates (task 3751).** A third bare-orchestrator-lock
 false positive affects **pending** deterministic tasks of the PURE-GATE shape —
-``always_escalates`` truthy AND ``before_done`` absent (see
-:func:`is_pure_gate_metadata`).  ``DeterministicRunner`` dispatches such a task
+``always_escalates is True`` AND no truthy ``before_done``
+(``shared/src/shared/gate_declaration.py::GateDeclaration.is_pure_human_gate``),
+the same fields ``DeterministicRunner`` itself branches on
+(orchestrator/src/orchestrator/deterministic_runner.py section 3).
+``DeterministicRunner`` dispatches such a task
 through section 3 only: file one born-at-L2 escalation (deduped), stamp
 ``metadata.gate_escalated_at``, set status ``blocked``.  No script, no systemd,
 no ``git_ops`` — and, like every deterministic task, no worktree/branch ever.
@@ -99,13 +102,36 @@ work with zero git evidence to reveal it.  Restricting the exemption to the
 pure-gate subclass keeps it exactly as wide as the class of tasks that provably
 perform no side effects the bare lock could be evidence of (a short
 escalate-then-block write window does remain even for a pure gate — accepted
-residual risk, documented on :func:`is_pure_gate_metadata`).  Confirmed
+residual risk, documented below).  Confirmed
 incident: dark_factory task **3845** (a
 pending ``always_escalates`` deterministic gate with no ``before_done``, verified
 by direct ``get_task`` read) stalled 3+ consecutive reconciliation cycles (runs
 0e98f0ac, f112de8), listed in Stage 2's Live-Workflow Signals with ONLY the bare
 ``orchestrator`` signal, which permanently blocked its recon disposition; tasks
 3741/3749 were earlier observed instances of the same shape.
+
+That is a claim about EVIDENCE, not a claim that a pure gate is never
+mid-execution. A pending pure gate IS dispatch-eligible, and
+``Harness._run_deterministic_slot`` re-reads its status only once, at dispatch
+(task 2983's double-dispatch guard); the task stays ``'pending'`` for the whole
+runner call. A short write window therefore remains between the runner's
+escalation filing and its trailing ``set_task_status(task_id, 'blocked')``, and
+that trailing write does NOT re-check status first — so a recon-stage terminal
+write landing inside the window would be clobbered (the task resurrected out of
+``cancelled`` into ``blocked``, with an L2 gate escalation standing for a task
+recon just disposed of). Accepted residual risk: the window spans three writes
+with no blocking work between them, and rule 2 (task 2067) already accepts a
+comparable one for blocked deterministic tasks. There is no backstop guard in
+``DeterministicRunner`` today; hardening that trailing write is filed as a
+follow-up (ticket ``tkt_0RS7FXG7C9W0RSTP9FBWK61V5Y``, from task 3751).
+
+A truthy ``before_done`` deliberately DISQUALIFIES the shape: that path runs a
+blocking deploy/predicate script plus systemd inspection and fresh-PID
+verification while the task's status is still ``'pending'``, and has no git
+evidence to reveal that it is running, so the orchestrator lock is the only
+signal protecting it from a recon race. Callers classify a non-``Mapping``
+metadata blob as no declaration (``pure_gate=False``), which leaves the task
+live.
 
 **Pending normal tasks awaiting a dependency (task 8330).** For an unclaimed
 pending task awaiting an unmet dependency, rule 6 of
@@ -410,16 +436,16 @@ async def detect_live_workflow(
             ``task_kind`` also scopes rules 5 and 6 via ``pure_gate`` and
             ``unclaimed_awaiting_dependency`` (below).
         pure_gate: Whether the task's metadata has the ``DeterministicRunner``
-            PURE-GATE shape (``always_escalates`` truthy AND ``before_done``
-            absent), as classified by :func:`is_pure_gate_metadata` — passed in
-            by the callers that hold the task's metadata dict. When ``status ==
+            PURE-GATE shape, as classified by
+            ``shared/src/shared/gate_declaration.py::GateDeclaration.is_pure_human_gate``
+            — passed in by the callers that hold the task's metadata dict. When ``status ==
             'pending'`` AND ``task_kind == DETERMINISTIC_TASK_KIND`` AND this is
             truthy, the project-wide ``orchestrator_live`` signal is forced
             ``False`` (rule 5, task 3751): such a task's entire run is "file one
             escalation, stamp ``gate_escalated_at``, set blocked", so it
             performs no side effects the bare project lock could be evidence of
-            (a short escalate-then-block write window does remain — see
-            :func:`is_pure_gate_metadata`). ``None`` (the default) and
+            (a short escalate-then-block write window does remain — see the
+            module docstring). ``None`` (the default) and
             ``False`` are equivalent and
             leave the rule inert, so the detector is byte-for-byte unchanged for
             every caller that does not pass this kwarg — including a pending
@@ -914,58 +940,6 @@ def claimant_label(
     return ClaimantLabel.LIVE if is_live else ClaimantLabel.STALE
 
 
-def is_pure_gate_metadata(metadata: object) -> bool:
-    """Return True when *metadata* has the ``DeterministicRunner`` PURE-GATE shape.
-
-    The pure-gate shape is ``always_escalates`` truthy AND ``before_done``
-    absent/falsy — the same two metadata fields ``DeterministicRunner`` itself
-    branches on (orchestrator/src/orchestrator/deterministic_runner.py section
-    3), and the same pair ``shared.task_metadata.TaskMetadata.
-    _deterministic_invariants`` validates. Such a task's ENTIRE execution is
-    "file one born-at-L2 escalation (deduped), stamp ``metadata.
-    gate_escalated_at``, set status ``blocked``": no script, no systemd, no
-    ``git_ops`` (the runner is constructed without ``git_ops`` for this path,
-    precisely to prove it). It therefore performs no git/worktree/script side
-    effects at all, so the bare project-wide lock carries no per-task evidence
-    for it — which is what makes it safe to drop that lock while the task is
-    still ``pending`` (see rule 5 of :func:`_orchestrator_signal_ineligible`,
-    task 3751).
-
-    That is a claim about EVIDENCE, not a claim that the task is never
-    mid-execution. A pending pure gate IS dispatch-eligible, and
-    ``Harness._run_deterministic_slot`` re-reads its status only once, at
-    dispatch (task 2983's double-dispatch guard); the task stays ``'pending'``
-    for the whole runner call. A short write window therefore remains between
-    the runner's escalation filing and its trailing
-    ``set_task_status(task_id, 'blocked')``, and that trailing write does NOT
-    re-check status first — so a recon-stage terminal write landing inside the
-    window would be clobbered (the task resurrected out of ``cancelled`` into
-    ``blocked``, with an L2 gate escalation standing for a task recon just
-    disposed of). Accepted residual risk: the window spans three writes with no
-    blocking work between them, and rule 2 (task 2067) already accepts a
-    comparable one for blocked deterministic tasks. There is no backstop guard
-    in ``DeterministicRunner`` today; hardening that trailing write is filed as
-    a follow-up (ticket ``tkt_0RS7FXG7C9W0RSTP9FBWK61V5Y``, from task 3751).
-
-    A truthy ``before_done`` deliberately DISQUALIFIES the shape: that path runs
-    a blocking deploy/predicate script plus systemd inspection and fresh-PID
-    verification — minutes of real, side-effecting work — while the task's
-    status is still ``'pending'``, because ``Harness._run_deterministic_slot``
-    never flips a deterministic task to ``'in-progress'`` before invoking the
-    runner. Such a task has no git evidence to reveal that it is running, so the
-    orchestrator lock is the only signal protecting it from a recon race.
-
-    Fail-safe toward live: only POSITIVE evidence of the shape returns True. Any
-    non-``Mapping`` input (``None``, a string, an int, a list) returns False, so
-    an absent, malformed, or unparseable metadata blob leaves the task live
-    rather than suppressing its signal. Uses truthiness rather than ``is True``
-    because task metadata round-trips through JSON.
-    """
-    if not isinstance(metadata, Mapping):
-        return False
-    return bool(metadata.get('always_escalates')) and not metadata.get('before_done')
-
-
 def external_dependency_ids(task: Mapping) -> list[str]:
     """Return *task*'s ``metadata.external_deps`` ("project:id" strings), read with
     the scheduler's parser (``dependency_verdict.py::task_external_deps``).
@@ -1093,8 +1067,8 @@ def _orchestrator_signal_ineligible(
        inert.
     5. ``status == 'pending' and task_kind == DETERMINISTIC_TASK_KIND and
        pure_gate`` — a PENDING deterministic task of the PURE-GATE shape
-       (``always_escalates`` truthy AND ``before_done`` absent, classified by
-       :func:`is_pure_gate_metadata`), whose entire ``DeterministicRunner`` run
+       (classified by ``GateDeclaration.is_pure_human_gate``), whose entire
+       ``DeterministicRunner`` run
        is "file one born-at-L2 escalation, stamp ``gate_escalated_at``, set
        status blocked" — no script, no systemd, no ``git_ops``, and (like every
        deterministic task) no worktree/branch — so it performs no side effects
@@ -1102,8 +1076,8 @@ def _orchestrator_signal_ineligible(
        incident: task 3845 stalled 3+ recon cycles showing only the bare
        ``orchestrator`` signal). A short escalate-then-block write window does
        remain, and the runner's trailing ``blocked`` write does not re-check
-       status — accepted residual risk, documented in full on
-       :func:`is_pure_gate_metadata`. Unconditional on the git signals, like
+       status — accepted residual risk, documented in full in the module
+       docstring. Unconditional on the git signals, like
        rule 2. ``pure_gate`` defaults False, so this rule is inert for every
        caller that does not classify the task's metadata. It is evaluated
        before rule 4 in the body below purely for readability — the rules form

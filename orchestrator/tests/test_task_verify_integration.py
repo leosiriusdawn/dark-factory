@@ -94,7 +94,7 @@ from orchestrator.task_verify_spec import (
 )
 from orchestrator.verify import VerifyResult, admission_active, run_scoped_verification
 from orchestrator.verify_cancel import pgid_file, read_worktree_path, worktree_path_file
-from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
+from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
 from orchestrator.verify_checkpoint import green_checkpoint_at_tip
 from orchestrator.verify_runner import (
     ConcurrentDispatchError,
@@ -890,9 +890,10 @@ class TestHostHealthWithTheMergeWorker:
 _REMOTE_ALL: dict[str, Any] = {'verify_task_host_policy': 'remote_all'}
 _LINT, _TEST = 'lint', 'test'
 """The workstation-wide legs a workflow verify runs (the workflow config defines no modules)."""
+# Not disk_full: a host out of disk is benched in its own 'disk' class (task 7038).
 _INFRA = VerifyResult(
-    passed=False, test_output='', lint_output='', type_output='', summary='host out of space',
-    category=sorted(INFRA_TRANSIENT_CATEGORIES)[0],
+    passed=False, test_output='', lint_output='', type_output='', summary='transient host fault',
+    category=sorted(INFRA_TRANSIENT_CATEGORIES - {FailureCategory.DISK_FULL})[0],
 )
 _GREEN = VerifyResult(
     passed=True, test_output='', lint_output='', type_output='', summary='All checks passed',

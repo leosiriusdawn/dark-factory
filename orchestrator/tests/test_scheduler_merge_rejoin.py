@@ -20,6 +20,7 @@ from shared.merge_rejoin_record import (
     RejoinKind,
     RejoinStamp,
 )
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.claimant_lease import ClaimantLease, Ownership
@@ -27,7 +28,6 @@ from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideStore
 from orchestrator.restored_hold import RestoredHoldKind, WaitStartMismatch
 from orchestrator.scheduler import Scheduler, SetTaskStatusRejected
 

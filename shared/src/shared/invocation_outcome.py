@@ -23,13 +23,15 @@ reason string by :func:`auth_failure_reason`.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, tzinfo
 
+from shared.account_state import ACCOUNT_POOL_BACKENDS
 from shared.cli_result import (
     CLI_INPUT_REQUIRED_MARKERS,
     RESUME_REJECTED_MARKERS,
     AgentResult,
+    is_aware,
     is_server_error_status,
     is_zero_output_timeout,
 )
@@ -607,6 +609,53 @@ def _claude_cap_outcome(
     return None
 
 
+def _cap_tier_outcome(
+    result: AgentResult,
+    combined: str,
+    combined_lower: str,
+    *,
+    backend: str,
+    strict_confirm: bool,
+) -> CapHit | NearCap | None:
+    """The cap tier's CapHit or NearCap for a failed *result*, or None.
+
+    Its arms are tried in order: the codex/gemini text patterns, the claude
+    banner tier (``_claude_cap_outcome``), then a non-pool backend's
+    structured HTTP 429 (task 14767). A pool backend (``ACCOUNT_POOL_BACKENDS``)
+    gets no structured-429 arm: its CapHit fails the leased account over, and
+    a bare 429 is no evidence that account is capped.
+    """
+    # Backend-specific cap patterns checked first, ahead of the claude prefix
+    # logic below. codex's ChatGPT usage
+    # window names its reset ("try again at 1:07 PM"), read by _parse_resets_at.
+    if backend == 'codex':
+        pattern = _backend_cap_match(combined_lower, CODEX_CAP_PATTERNS, strict_confirm)
+        if pattern is not None:
+            return CapHit(resets_at=_parse_resets_at(combined), reason=f'Codex cap hit: {pattern}')
+    elif backend == 'gemini':
+        # No measured gemini cap text names a reset time, so none is parsed.
+        pattern = _backend_cap_match(combined_lower, GEMINI_CAP_PATTERNS, strict_confirm)
+        if pattern is not None:
+            return CapHit(resets_at=None, reason=f'Gemini cap hit: {pattern}')
+
+    # Claude cap/near-cap detection (banner prefixes behind a confirm guard,
+    # or the CLI's structured usage-limit field); see _claude_cap_outcome.
+    cap_outcome = _claude_cap_outcome(
+        combined,
+        combined_lower,
+        strict_confirm=strict_confirm,
+        has_usage_limit_field=result.api_error == USAGE_LIMIT_API_ERROR,
+    )
+    if cap_outcome is not None:
+        return cap_outcome
+
+    # A non-pool backend's own window refused the request: the retry loop
+    # waits that window out and touches no account (cli_invoke.decide).
+    if result.api_error_status == 429 and backend not in ACCOUNT_POOL_BACKENDS:
+        return CapHit(resets_at=None, reason=f'{backend} cap hit: HTTP 429')
+    return None
+
+
 def classify_invocation(
     result: AgentResult,
     *,
@@ -622,14 +671,20 @@ def classify_invocation(
     A result whose ``api_error`` is ``USAGE_LIMIT_API_ERROR`` is a CapHit in
     the cap tier whatever its banner text or ``strict_confirm``; the
     precedence order is otherwise unchanged.
+    A non-pool backend's structured HTTP 429 is a CapHit at the end of the
+    cap tier, while a claude/pi 429 still needs banner text, because a pool
+    CapHit fails an account over. Any CapHit takes a tz-aware
+    ``result.provider_retry_at`` as its ``resets_at``, outranking a reset
+    parsed from text.
     Reads only ``result`` (and ``backend`` / ``strict_confirm``) — no I/O,
     no gate mutation.
     """
-    # AuthFailed — narrow to {401, 403}. 429 is deliberately EXCLUDED: it
-    # carries a real cap-message body ("You're out of extra usage · resets
-    # ...") that the cap-hit tier recognises, so routing 429 here would skip
+    # AuthFailed — narrow to {401, 403}. 429 is deliberately EXCLUDED: it is
+    # a cap, which the cap tier recognises — for a pool backend by its real
+    # cap-message body ("You're out of extra usage · resets ..."), for any
+    # other backend by the status itself — so routing 429 here would skip
     # cap detection entirely and never trip AllAccountsCappedException
-    # (mirrors cli_invoke.py:799-805).
+    # (the retry loop's cap rows: shared/src/shared/cli_invoke.py::decide).
     if result.api_error_status in (401, 403):
         # Capture the response-body snippet: the numeric status alone cannot
         # distinguish OAuth revocation from expiry from an org-policy block.
@@ -698,27 +753,15 @@ def classify_invocation(
         if marker in combined_lower:
             return CliLocalError(marker=marker)
 
-    # Backend-specific cap patterns checked first, ahead of the claude prefix
-    # logic below (mirrors usage_gate.py:386-397). codex's ChatGPT usage
-    # window names its reset ("try again at 1:07 PM"), read by _parse_resets_at.
-    if backend == 'codex':
-        pattern = _backend_cap_match(combined_lower, CODEX_CAP_PATTERNS, strict_confirm)
-        if pattern is not None:
-            return CapHit(resets_at=_parse_resets_at(combined), reason=f'Codex cap hit: {pattern}')
-    elif backend == 'gemini':
-        # No measured gemini cap text names a reset time, so none is parsed.
-        pattern = _backend_cap_match(combined_lower, GEMINI_CAP_PATTERNS, strict_confirm)
-        if pattern is not None:
-            return CapHit(resets_at=None, reason=f'Gemini cap hit: {pattern}')
-
-    # Claude cap/near-cap detection (banner prefixes behind a confirm guard,
-    # or the CLI's structured usage-limit field); see _claude_cap_outcome.
-    cap_outcome = _claude_cap_outcome(
-        combined,
-        combined_lower,
-        strict_confirm=strict_confirm,
-        has_usage_limit_field=result.api_error == USAGE_LIMIT_API_ERROR,
+    # The cap tier: codex/gemini text, the claude banner tier, then a
+    # non-pool backend's structured 429; see _cap_tier_outcome.
+    cap_outcome = _cap_tier_outcome(
+        result, combined, combined_lower, backend=backend, strict_confirm=strict_confirm,
     )
+    if isinstance(cap_outcome, CapHit) and is_aware(result.provider_retry_at):
+        # The provider's own structured time is stronger evidence than a
+        # phrase scraped from prose.
+        return replace(cap_outcome, resets_at=result.provider_retry_at)
     if cap_outcome is not None:
         return cap_outcome
 

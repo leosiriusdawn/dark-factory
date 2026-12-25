@@ -286,7 +286,7 @@ class TestATrialSettlesOnlyFromTheJournal:
             assert evidence.record.stored_id == landed_id
             assert evidence.record.linked_parent_id == _PARENT_ID
             assert audit.scanned == 1
-            assert audit.missing_offers == 0
+            assert audit.gaps == {}
             assert audit.settled == {SettleOutcome.ALREADY_TERMINAL: 1}
             gaps = await reopened.gap_counts(trial.epoch_id)
             assert gaps.get(GapReason.MISSING_OFFER, 0) == 0

@@ -3,9 +3,9 @@
 This module is the ROUTE layer. The aggregation it calls lives in
 ``dashboard.data.merge_queue``, whose name it deliberately mirrors; the
 names imported below (``build_per_project_merge_queue``,
-``fetch_live_merge_queues``, ``resolve_active``, ``merge_task_refs``,
-``enrich_merges_with_titles``) all come from that data module, never from
-here. The runs.db readings pass through as the Datums the data module built;
+``fetch_live_merge_queues``, ``resolve_active``, ``resolve_verifying_now``,
+``merge_task_refs``, ``enrich_merges_with_titles``) all come from that data
+module, never from here. The runs.db readings pass through as the Datums the data module built;
 the shaper projects them for the wire. Row titles come from ``dashboard.data.task_lookup.lookup_tasks``: one
 call over every id the payload names, never a whole task tree.
 
@@ -20,9 +20,10 @@ import asyncio
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from shared.project_layout import runs_db
 
 from dashboard.api.clock import app_clock
-from dashboard.api.window import _parse_window, with_window
+from dashboard.api.window import parse_window, with_window
 from dashboard.config import DashboardConfig
 from dashboard.data import redux_api
 from dashboard.data.db import DbPool
@@ -34,9 +35,9 @@ from dashboard.data.merge_queue import (
     fetch_live_merge_queues,
     merge_task_refs,
     resolve_active,
+    resolve_verifying_now,
 )
 from dashboard.data.metrics import get_merge_active_series
-from dashboard.data.task_activity import RUNS_DB
 from dashboard.data.task_lookup import lookup_tasks
 from dashboard.project_dbs import roots_without_file
 
@@ -45,17 +46,17 @@ router = APIRouter()
 
 async def _project_runs_dbs(config: DashboardConfig, pool: DbPool) -> list[ProjectRunsDb]:
     """Each known root's runs.db, its path derived once for the pool's connection and the landing read."""
-    stores = [(str(root), root / RUNS_DB) for root in config.all_project_roots]
+    stores = [(str(root), runs_db(root)) for root in config.all_project_roots]
     return [ProjectRunsDb(label, await pool.get(path), path) for label, path in stores]
 
 
 @router.get('/api/v2/dashboard/merge-queue')
 async def api_merge_queue(request: Request) -> JSONResponse:
-    """MERGE_QUEUE — per-project depth/attempts/recent/in_queue/speculative/train_throughput/landing_rate."""
+    """MERGE_QUEUE — per-project depth/attempts/recent/in_queue/train_throughput/landing_rate/chains/verifies/verifying_now."""
     config: DashboardConfig = request.app.state.config
     labels = config.project_labels
     pool: DbPool = request.app.state.db
-    window = _parse_window(request.query_params)
+    window = parse_window(request.query_params)
     clock = app_clock(request.app)
     render_at = clock()
 
@@ -66,10 +67,10 @@ async def api_merge_queue(request: Request) -> JSONResponse:
             project_dbs,
             hours=window.days * 24,
             now=render_at,
-            runs_db_absent=roots_without_file(config, RUNS_DB),
+            runs_db_absent=roots_without_file(config, runs_db),
         ),
         get_merge_halt_status(http_client, config.escalation_urls),
-        fetch_live_merge_queues(http_client, config.escalation_urls),
+        fetch_live_merge_queues(http_client, config.escalation_urls, now=render_at),
     )
     metrics_db = await pool.get(config.metrics_db)
     active_sparks = {
@@ -98,6 +99,7 @@ async def api_merge_queue(request: Request) -> JSONResponse:
             'active': enrich_merges_with_titles(queues[pid].entries, pid, lookup),
             'in_queue': queues[pid].in_queue,
             'live_probe_configured': queues[pid].probe_configured,
+            'verifying_now': resolve_verifying_now(labels.of(pid), live_map),
             # ι=1894: the live metrics the probe carried, stashed for shaping
             'live_metrics': live_map.get(labels.of(pid), {}).get('metrics'),
         }

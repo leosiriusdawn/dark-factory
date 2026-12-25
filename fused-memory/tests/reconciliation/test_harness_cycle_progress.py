@@ -78,9 +78,9 @@ async def test_the_remediation_pass_advances_the_parent_cycle(
     seen: list[tuple[str, str, tuple]] = []
 
     async def recording_run(
-        self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+        self, events, watermark, prior_reports, run,
     ):
-        seen.append((self.stage_id.value, run_id, registry.progress_snapshot()))
+        seen.append((self.stage_id.value, run.run_id, registry.progress_snapshot()))
         now = datetime.now(UTC)
         items_flagged = findings if isinstance(self, IntegrityCheck) else []
         return StageReport(
@@ -123,11 +123,11 @@ async def test_a_check_in_the_cycle_tail_after_a_long_remediation_stage_files_no
     remediation_run_ids: set[str] = set()
 
     async def long_stage_run(
-        self, events, watermark, prior_reports, run_id, model=None, resume_session_id=None,
+        self, events, watermark, prior_reports, run,
     ):
-        remediation_run_ids.add(run_id)
+        remediation_run_ids.add(run.run_id)
         clock.advance(THRESHOLD + 60)
-        touch_transcript(harness.journal.data_dir, run_id, at=clock())
+        touch_transcript(harness.journal.data_dir, run.run_id, at=clock())
         now = datetime.now(UTC)
         items_flagged = findings if isinstance(self, IntegrityCheck) else []
         return StageReport(

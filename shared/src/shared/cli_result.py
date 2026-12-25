@@ -19,6 +19,7 @@ import json
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, TypeGuard
 
@@ -37,6 +38,7 @@ __all__ = [
     'AgentResult',
     'CliSubtype',
     'classify_cap_kill',
+    'is_aware',
     'is_cli_invocation_rejected',
     'is_server_error_status',
     'is_timed_out_with_progress',
@@ -75,6 +77,9 @@ class CliSubtype(StrEnum):
     # Minted by non-claude backends when the session store has no usable session.
     ERROR_NO_SESSION = 'error_no_session'
     ERROR_NO_ROOT_SESSION = 'error_no_root_session'
+    # Minted by a backend restricted to one login: it refused to spawn because
+    # that login is absent.
+    ERROR_CHATGPT_LOGIN_ABSENT = 'error_chatgpt_login_absent'
 
     def __repr__(self) -> str:
         return repr(self.value)
@@ -145,6 +150,14 @@ CLI_INPUT_REQUIRED_MARKERS = [
 RESUME_REJECTED_MARKERS = [
     'no conversation found with session id',
 ]
+
+
+def is_aware(moment: datetime | None) -> bool:
+    """Whether *moment* is a tz-aware datetime: the invariant of
+    ``AgentResult.provider_retry_at``, and the only reset the retry loop can
+    subtract its aware clock from (a naive one raises TypeError mid-wait)."""
+    return moment is not None and moment.tzinfo is not None and moment.utcoffset() is not None
+
 
 @dataclass
 class AgentResult:
@@ -280,6 +293,12 @@ class AgentResult:
     ``'usage_limit_reached'`` marks an account usage cap, which
     ``shared/src/shared/invocation_outcome.py::classify_invocation`` reads; it
     carries no reset time."""
+    provider_retry_at: datetime | None = None
+    """When the provider said its refusal lifts, UTC-aware (``is_aware``): an HTTP retry-after
+    taken against the run's completion, or a plan bucket's named reset. None
+    when it named none. A CapHit from
+    ``shared/src/shared/invocation_outcome.py::classify_invocation`` takes it
+    as ``resets_at``."""
     proc_tree: str = ''
     resume_fallbacks: int = 0
     resume_fallback_session_ids: tuple[str, ...] = ()
@@ -315,9 +334,14 @@ class AgentResult:
     """True when a prior total was supplied for this resume and the delta over
     it was rejected as implausible, so ``cost_usd`` fell back."""
     unregistered_mcp_servers: frozenset[str] = frozenset()
-    """Per-invocation MCP servers the caller required that the session's
-    transcript shows never registered. Stamped by the orchestrator; empty means
-    none missing or not checked."""
+    """Per-invocation MCP servers the caller required that never registered.
+    Three sources stamp it: the session transcript for the Claude CLI;
+    ZCode's run-home log for the zcode backend
+    (``orchestrator/src/orchestrator/agents/zcode_backend.py::unregistered_mcp_servers``);
+    and, with no log at all because zcode was never launched, a prestarted
+    server that never answered its readiness ping
+    (``orchestrator/src/orchestrator/agents/zcode_backend.py::mcp_not_ready_result``).
+    Empty means none missing or not checked."""
     failed_mcp_servers: tuple[FailedMcpServer, ...] = ()
     """The required MCP servers this process's transcript reported failed to
     connect. Set only when the watchdog ended the run for that reason

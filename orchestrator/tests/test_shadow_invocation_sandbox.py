@@ -32,7 +32,7 @@ from orchestrator.evals.snapshots import create_eval_worktree
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import build_workflow
 
-pytestmark = pytest.mark.medium
+pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
 
 _IMPL = EvalConfig('probe', 'claude', 'sonnet', 'high')
 

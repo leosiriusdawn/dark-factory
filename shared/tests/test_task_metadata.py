@@ -1,11 +1,11 @@
 """Tests for shared.task_metadata — versioned TaskMetadata v1 schema.
 
 Built bottom-up in TDD order (see plans/task-metadata-schema-prd.md §5):
-  - TestBeforeDone / TestDoneProvenance / TestMemoryHints / TestExternalDep /
-    TestRetryLedger: the five sub-models in isolation.
+  - TestBeforeDone / TestDoneProvenance / TestMemoryHints / TestRetryLedger:
+    the sub-models in isolation.
   - TestTaskMetadataFields: TaskMetadata's own fields + I1 round-trip.
   - TestDeterministicInvariants: the two named cross-field invariants.
-  - TestSubmodelRegistry: the W10 extension point.
+  - TestSliceTable: SLICES, the one static table of typed metadata slices.
   - TestMigrations: the versioned v0->v1 migration registry.
   - TestParseMetadataCore / TestParseMetadataFailurePolicy: parse_metadata's
     happy path and its direction/enforce failure-policy matrix.
@@ -14,102 +14,66 @@ Built bottom-up in TDD order (see plans/task-metadata-schema-prd.md §5):
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from typing import get_args
 
 import pytest
 from pydantic import BaseModel, ValidationError
 
 import shared.task_metadata as task_metadata_module
+from shared.cancel_dispositions import CANCEL_REASON_KEY, CancelDispositionEntry, CancelReasonRecord
+from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
+from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY, DeclaredScope
+from shared.defects import (
+    DEFECT_TEST_RETIREMENTS_METADATA_KEY,
+    DEFECTS_METADATA_KEY,
+    DefectDeclaration,
+    Retirement,
+)
+from shared.delivered_check import DeliveredCheckMeta, DeliveredChecksStamp
+from shared.deploy_state import DeployState
+from shared.early_start_mark import EARLY_START_METADATA_KEY, EarlyStartMark
+from shared.followup_hold_records import (
+    FINDING_SET_HOLD_METADATA_KEY,
+    FOLLOWUP_HOLD_METADATA_KEY,
+    FOLLOWUP_HOLDER_METADATA_KEY,
+    FindingSetHold,
+    FollowupHold,
+    FollowupHolder,
+)
+from shared.followup_items import FOLLOWUP_ITEMS_METADATA_KEY, FollowupItem
+from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord
+from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPending
+from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
+from shared.task_deferral import DeferralRecord
 from shared.task_metadata import (
     KNOWN_ROLE_NAMES,
+    SLICES,
+    TRIGGER_CHAIN_KEY,
     BeforeDone,
     DoneProvenance,
-    ExternalDep,
     MemoryHints,
     Milestone,
     Recurrence,
     RetryLedger,
     RoutingDecisionMirror,
     RoutingState,
-    SubmodelCardinality,
+    SliceCardinality,
+    SliceSpec,
     TaskMetadata,
+    TriggerChain,
     apply_migrations,
     parse_metadata,
-    register_metadata_submodel,
+    registered_slices,
     script_root_kind_conflict,
+    slice_table,
     validate_model_overrides,
 )
 
 pytestmark = [pytest.mark.whole_tree_guard]
-
-
-def _assert_only_test_owned_registry_keys(added: set[str]) -> None:
-    """Fail if a test registered a metadata key it does not own.
-
-    Registry keys are OWNED by the module that registers them (see
-    `register_metadata_submodel` in shared/src/shared/task_metadata.py).
-    Tests in this file must register `<name>_stub` keys only: registering a
-    production key collides with the real registrant in a cross-package
-    pytest co-run (task 3352), where that module was already imported and the
-    key is already bound to the real model.
-    """
-    assert all(key.endswith('_stub') for key in added), (
-        'tests in this file must register test-owned <name>_stub keys; got '
-        f'{sorted(added)} (registering a production key collides in a '
-        'cross-package pytest co-run — task 3352)'
-    )
-
-
-@pytest.fixture(autouse=True)
-def _reset_metadata_registry_state():
-    """Snapshot/restore task_metadata's module-global registry/cardinality/migrations.
-
-    register_metadata_submodel and the migration registry mutate module-global
-    dicts; without this, TestSubmodelRegistry / TestMigrations / the registry
-    portion of the parse_metadata tests would leak registrations into later
-    tests. Three dicts are covered: `_SUBMODEL_REGISTRY` (key -> model),
-    `_SUBMODEL_CARDINALITY` (key -> 'dict'|'list', task 4142) and
-    `_MIGRATIONS`. Uses getattr/hasattr defensively since all three are added
-    incrementally by later steps in this file's own TDD sequence.
-
-    The cardinality dict needs the same treatment as the registry: a test that
-    registers a stub with `cardinality='list'` would otherwise leak that entry
-    past teardown, and a later same-key registration with a different
-    cardinality raises spuriously — the same class of cross-test leak task 3352
-    fixed for the registry itself.
-
-    Teardown does two things: it restores the snapshot, AND it enforces key
-    ownership (task 3352) — every key a test ADDED to the registry must be a
-    test-owned `<name>_stub` key, never one a production module registers.
-    See _assert_only_test_owned_registry_keys.
-    """
-    had_registry = hasattr(task_metadata_module, '_SUBMODEL_REGISTRY')
-    registry_snapshot = dict(getattr(task_metadata_module, '_SUBMODEL_REGISTRY', {}))
-    had_cardinality = hasattr(task_metadata_module, '_SUBMODEL_CARDINALITY')
-    cardinality_snapshot = dict(getattr(task_metadata_module, '_SUBMODEL_CARDINALITY', {}))
-    had_migrations = hasattr(task_metadata_module, '_MIGRATIONS')
-    migrations_snapshot = dict(getattr(task_metadata_module, '_MIGRATIONS', {}))
-    yield
-    # Ordering is load-bearing in BOTH directions: `added` must be diffed
-    # BEFORE any restore (a post-restore diff is always empty, i.e. a silently
-    # vacuous guard), and the assertion must fire AFTER all three restores (an
-    # assertion raised before the _SUBMODEL_CARDINALITY / _MIGRATIONS restores
-    # would skip them and leak state into later tests).
-    added = set(getattr(task_metadata_module, '_SUBMODEL_REGISTRY', {})) - set(registry_snapshot)
-    if had_registry:
-        task_metadata_module._SUBMODEL_REGISTRY.clear()
-        task_metadata_module._SUBMODEL_REGISTRY.update(registry_snapshot)
-    if had_cardinality:
-        task_metadata_module._SUBMODEL_CARDINALITY.clear()
-        task_metadata_module._SUBMODEL_CARDINALITY.update(cardinality_snapshot)
-    if had_migrations:
-        task_metadata_module._MIGRATIONS.clear()
-        task_metadata_module._MIGRATIONS.update(migrations_snapshot)
-    if had_registry:
-        _assert_only_test_owned_registry_keys(added)
 
 
 class TestBeforeDone:
@@ -438,39 +402,6 @@ class TestMemoryHints:
     def test_wrong_element_type_rejected(self):
         with pytest.raises(ValidationError):
             MemoryHints(entities=[123])  # type: ignore[arg-type]
-
-
-class TestExternalDep:
-    def test_constructs_from_fields(self):
-        dep = ExternalDep(project_id='dark_factory', task_id='42')
-        assert dep.project_id == 'dark_factory'
-        assert dep.task_id == '42'
-
-    def test_parse_splits_wire_form(self):
-        dep = ExternalDep.parse('dark_factory:42')
-        assert dep.project_id == 'dark_factory'
-        assert dep.task_id == '42'
-
-    def test_render_reproduces_wire_form(self):
-        dep = ExternalDep(project_id='dark_factory', task_id='42')
-        assert dep.render() == 'dark_factory:42'
-
-    @pytest.mark.parametrize('wire', ['dark_factory:42', 'a:b', 'proj-1:99'])
-    def test_parse_render_round_trips(self, wire):
-        assert ExternalDep.parse(wire).render() == wire
-
-    def test_parse_strips_whitespace(self):
-        dep = ExternalDep.parse('  a:b ')
-        assert dep.project_id == 'a'
-        assert dep.task_id == 'b'
-
-    @pytest.mark.parametrize(
-        'malformed',
-        ['foo', ':42', 'foo:', 'a:b:c', '', '   '],
-    )
-    def test_parse_rejects_malformed(self, malformed):
-        with pytest.raises((ValueError, ValidationError)):
-            ExternalDep.parse(malformed)
 
 
 class TestRetryLedger:
@@ -1009,6 +940,9 @@ class TestModelOverridesShapeAuthority:
     def test_resettled_adjudicator_model_is_pinnable(self):
         assert validate_model_overrides({'resettled_adjudicator': 'sonnet'}) is None
 
+    def test_blocker_severity_checker_model_is_pinnable(self):
+        assert validate_model_overrides({'blocker_severity_checker': 'claude-fable-5-2'}) is None
+
     def test_leaf_owner_model_is_pinnable(self):
         assert 'leaf_owner' in KNOWN_ROLE_NAMES
         assert validate_model_overrides({'leaf_owner': 'opus'}) is None
@@ -1317,130 +1251,123 @@ class TestDeterministicInvariants:
         )
 
 
-class _DeployStateStub(BaseModel):
-    """Throwaway sub-model standing in for a future W10 registrant."""
+class _Stub(BaseModel):
+    """Throwaway slice model, injected into parse_metadata through ``slices=``."""
 
     phase: str
 
 
-# Test-owned registry key. Deliberately NOT the production 'deploy_state'
-# (registered by shared/deploy_state.py) — mirrors
-# TestListValuedSubmodelSlice._KEY = 'delivered_checks_stub'. See
-# _assert_only_test_owned_registry_keys above and task 3352.
-_DEPLOY_STATE_STUB_KEY = 'deploy_state_stub'
-
-# A second test-owned key, for rows that need a `cardinality='list'`
-# registration alongside the dict-shaped _DEPLOY_STATE_STUB_KEY one (a single
-# key cannot hold both — cardinality is immutable per key, task 4142).
-_CHECKS_STUB_KEY = 'cardinality_checks_stub'
+_INJECTED_KEY = 'injected_dict_slice'
 
 
-class TestSubmodelRegistry:
-    """The W10 extension point: register_metadata_submodel + _SUBMODEL_REGISTRY."""
+def _with_slice(
+    key: str, model: type[BaseModel], cardinality: SliceCardinality = 'dict'
+) -> Mapping[str, SliceSpec]:
+    """SLICES plus one injected test slice, passed as parse_metadata's ``slices=``."""
+    return slice_table(*SLICES.values(), SliceSpec(key, model, cardinality))
 
-    def test_register_new_key_stored_in_registry(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        assert (
-            task_metadata_module._SUBMODEL_REGISTRY[_DEPLOY_STATE_STUB_KEY] is _DeployStateStub
+
+_INJECTED_SLICES = _with_slice(_INJECTED_KEY, _Stub)
+
+
+def _untyped_caller_assigns(table, key, value):
+    """A caller pyright does not check: the one a read-only table must refuse at runtime."""
+    table[key] = value
+
+
+def _untyped_caller_builds(key, model, cardinality):
+    """A caller pyright does not check, such as a hand-built test table: the one SliceSpec's guard is for."""
+    return SliceSpec(key, model, cardinality)
+
+
+class TestSliceTable:
+    """SLICES: the one static table of typed metadata slices, and its injection seam."""
+
+    def test_registered_slices_is_the_table(self):
+        assert registered_slices() is SLICES
+
+    def test_the_table_is_read_only(self):
+        with pytest.raises(TypeError):
+            _untyped_caller_assigns(SLICES, 'x_stub', SliceSpec('x_stub', _Stub, 'dict'))
+
+    def test_a_slice_spec_is_frozen(self):
+        spec = SliceSpec('x_stub', _Stub, 'dict')
+        field_name = 'key'
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(spec, field_name, 'other')
+
+    def test_every_row_is_keyed_by_its_own_spec_key(self):
+        assert all(key == spec.key for key, spec in SLICES.items())
+
+    def test_the_table_pins_every_slice_model_and_cardinality(self):
+        assert {key: (spec.model, spec.cardinality) for key, spec in SLICES.items()} == {
+            'milestone': (Milestone, 'dict'),
+            'routing': (RoutingState, 'dict'),
+            MERGE_RETRY_PENDING_KEY: (MergeRetryPending, 'dict'),
+            MERGE_REJOIN_METADATA_KEY: (MergeRejoinRecord, 'dict'),
+            'recurrence': (Recurrence, 'dict'),
+            'deferral': (DeferralRecord, 'dict'),
+            'cancel_dispositions': (CancelDispositionEntry, 'list'),
+            CANCEL_REASON_KEY: (CancelReasonRecord, 'dict'),
+            STRAND_CONVERTED_METADATA_KEY: (StrandConverted, 'dict'),
+            DECLARED_SCOPE_METADATA_KEY: (DeclaredScope, 'dict'),
+            FOLLOWUP_HOLDER_METADATA_KEY: (FollowupHolder, 'dict'),
+            FOLLOWUP_HOLD_METADATA_KEY: (FollowupHold, 'dict'),
+            FINDING_SET_HOLD_METADATA_KEY: (FindingSetHold, 'dict'),
+            TRIGGER_CHAIN_KEY: (TriggerChain, 'dict'),
+            EARLY_START_METADATA_KEY: (EarlyStartMark, 'dict'),
+            'deploy_state': (DeployState, 'dict'),
+            DELIVERED_CHECKS_METADATA_KEY: (DeliveredCheckMeta, 'list'),
+            'delivered_checks_stamp': (DeliveredChecksStamp, 'dict'),
+            DEFECTS_METADATA_KEY: (DefectDeclaration, 'list'),
+            DEFECT_TEST_RETIREMENTS_METADATA_KEY: (Retirement, 'list'),
+            FOLLOWUP_ITEMS_METADATA_KEY: (FollowupItem, 'list'),
+        }
+
+    def test_an_injected_slice_validates_and_leaves_the_table_unchanged(self):
+        before = dict(registered_slices())
+        injected = _with_slice('x_stub', _Stub)
+        model, warnings = parse_metadata(
+            {'x_stub': {'phase': 'ran'}}, direction='write', enforce=True, slices=injected
         )
+        assert warnings == []
+        assert model.model_extra is not None
+        assert isinstance(model.model_extra['x_stub'], _Stub)
+        with pytest.raises(ValidationError):
+            parse_metadata({'x_stub': {}}, direction='write', enforce=True, slices=injected)
+        assert dict(registered_slices()) == before
+        assert 'x_stub' not in SLICES
 
-    def test_register_same_model_twice_is_idempotent(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)  # no raise
-        assert (
-            task_metadata_module._SUBMODEL_REGISTRY[_DEPLOY_STATE_STUB_KEY] is _DeployStateStub
+    def test_the_unknown_key_scan_reads_the_injected_table(self):
+        injected = _with_slice('injected_slice', _Stub)
+        blob = {'injected_slice': {'phase': 'ran'}}
+        _, injected_warnings = parse_metadata(
+            copy.deepcopy(blob),
+            direction='read',
+            slices=injected,
         )
+        _, default_warnings = parse_metadata(copy.deepcopy(blob), direction='read')
+        assert not any(w.code == 'unknown_key' for w in injected_warnings)
+        assert [(w.field, w.code) for w in default_warnings] == [('injected_slice', 'unknown_key')]
 
-    def test_register_different_model_same_key_raises(self):
-        class _OtherDeployStateStub(BaseModel):
-            phase: str
+    def test_an_unknown_cardinality_is_refused(self):
+        with pytest.raises(ValueError, match='set'):
+            _untyped_caller_builds('k', _Stub, 'set')
 
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        with pytest.raises(ValueError):
-            register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _OtherDeployStateStub)
+    def test_two_specs_with_one_key_are_refused(self):
+        with pytest.raises(ValueError, match="'milestone'"):
+            slice_table(*SLICES.values(), SliceSpec('milestone', _Stub, 'dict'))
 
-    def test_register_without_cardinality_records_dict_default(self):
-        # 'dict' is the FAIL-CLOSED default: it restores the behavior that
-        # held before parse_metadata grew its list branch, so an existing or
-        # future dict-shaped registrant needs no change (task 4142).
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        assert task_metadata_module._SUBMODEL_CARDINALITY[_DEPLOY_STATE_STUB_KEY] == 'dict'
-        # The registry's own value type is UNCHANGED — six `is`-identity
-        # assertions across four packages depend on it, which is why
-        # cardinality lives in a parallel dict rather than widening this one.
-        assert task_metadata_module._SUBMODEL_REGISTRY[_DEPLOY_STATE_STUB_KEY] is _DeployStateStub
-
-    def test_register_with_list_cardinality_records_list(self):
-        register_metadata_submodel(
-            _CHECKS_STUB_KEY, _DeployStateStub, cardinality='list'
-        )
-        assert task_metadata_module._SUBMODEL_CARDINALITY[_CHECKS_STUB_KEY] == 'list'
-        assert task_metadata_module._SUBMODEL_REGISTRY[_CHECKS_STUB_KEY] is _DeployStateStub
-
-    def test_submodel_cardinality_alias_is_importable_and_exported(self):
-        # Grounded in the alias RESOLVING (it is imported at module scope
-        # above, so a broken name fails collection) and in what it actually
-        # admits — a bare `'SubmodelCardinality' in __all__` string check
-        # would pass even if the name did not exist.
-        assert set(get_args(SubmodelCardinality)) == {'dict', 'list'}
-        assert 'SubmodelCardinality' in task_metadata_module.__all__
-
-    def test_reregistering_same_model_same_cardinality_is_idempotent(self):
-        register_metadata_submodel(_CHECKS_STUB_KEY, _DeployStateStub, cardinality='list')
-        register_metadata_submodel(_CHECKS_STUB_KEY, _DeployStateStub, cardinality='list')
-        assert task_metadata_module._SUBMODEL_CARDINALITY[_CHECKS_STUB_KEY] == 'list'
-        assert task_metadata_module._SUBMODEL_REGISTRY[_CHECKS_STUB_KEY] is _DeployStateStub
-
-    def test_reregistering_same_model_different_cardinality_raises(self):
-        # A key's cardinality is as immutable as its model: registration is a
-        # per-process, import-order-driven side effect, so last-writer-wins
-        # would make the ENFORCED shape depend on which module imported first.
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        with pytest.raises(ValueError) as exc_info:
-            register_metadata_submodel(
-                _DEPLOY_STATE_STUB_KEY, _DeployStateStub, cardinality='list'
-            )
-        message = str(exc_info.value)
-        assert _DEPLOY_STATE_STUB_KEY in message
-        # DIRECTION-sensitive fragments, not bare `'dict' in message` /
-        # `'list' in message` substring checks: those would still pass if the
-        # message swapped the recorded and the requested cardinality, which is
-        # the single distinction this message exists to draw.
-        assert "cardinality 'dict'" in message  # the RECORDED one
-        assert "as 'list'" in message  # the REQUESTED one
-
-    def test_cardinality_conflict_leaves_both_dicts_unmutated(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        with pytest.raises(ValueError):
-            register_metadata_submodel(
-                _DEPLOY_STATE_STUB_KEY, _DeployStateStub, cardinality='list'
-            )
-        # No partial write: the two dicts are parallel, so a raise AFTER
-        # mutating one is the one way this design could genuinely desync.
-        assert task_metadata_module._SUBMODEL_CARDINALITY[_DEPLOY_STATE_STUB_KEY] == 'dict'
-        assert task_metadata_module._SUBMODEL_REGISTRY[_DEPLOY_STATE_STUB_KEY] is _DeployStateStub
-
-    def test_model_conflict_leaves_both_dicts_unmutated(self):
-        class _OtherDeployStateStub(BaseModel):
-            phase: str
-
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        with pytest.raises(ValueError):
-            register_metadata_submodel(
-                _DEPLOY_STATE_STUB_KEY, _OtherDeployStateStub, cardinality='list'
-            )
-        assert task_metadata_module._SUBMODEL_REGISTRY[_DEPLOY_STATE_STUB_KEY] is _DeployStateStub
-        assert task_metadata_module._SUBMODEL_CARDINALITY[_DEPLOY_STATE_STUB_KEY] == 'dict'
+    def test_a_built_table_is_read_only_and_keyed_by_spec_key(self):
+        spec = SliceSpec('x_stub', _Stub, 'dict')
+        table = slice_table(spec)
+        assert dict(table) == {'x_stub': spec}
+        with pytest.raises(TypeError):
+            _untyped_caller_assigns(table, 'other', spec)
 
 
-class TestMilestoneRegistration:
-    """Milestone's registration with the W10 extension point + parse_metadata integration."""
-
-    def test_registered_at_import(self):
-        assert task_metadata_module._SUBMODEL_REGISTRY['milestone'] is Milestone
-
-    def test_registered_as_dict_cardinality(self):
-        assert task_metadata_module._SUBMODEL_CARDINALITY['milestone'] == 'dict'
+class TestMilestoneSlice:
+    """The ``milestone`` slice through parse_metadata."""
 
     def test_round_trip_no_warnings(self):
         model, warnings = parse_metadata(
@@ -1475,20 +1402,11 @@ class TestMilestoneRegistration:
             parse_metadata({'milestone': {'mode': 'delayed'}}, direction='write', enforce=True)
 
 
-class TestRecurrenceRegistration:
-    """``recurrence``'s registration with the W10 extension point + parse_metadata integration.
+class TestRecurrenceSlice:
+    """The ``recurrence`` slice through parse_metadata.
 
-    Task 4676 / PRD ``docs/prds/recurring-deterministic-tasks.md`` R-D4. The
-    cardinality pin lives HERE rather than in
-    TestProductionRegistrationCardinality for the reason that class's
-    docstring gives: cardinality is pinned in the suite that imports the
-    registering module, and this file imports ``shared.task_metadata``
-    directly.
-
-    These rows READ the production registration made at import time; none of
-    them calls ``register_metadata_submodel('recurrence', ...)``, because the
-    autouse fixture's teardown fails any test that adds a non-``_stub`` key
-    (task 3352).
+    Task 4676 / PRD ``docs/prds/recurring-deterministic-tasks.md`` R-D4. Its
+    SLICES row is pinned in TestSliceTable.
     """
 
     _CARRIER = {
@@ -1501,12 +1419,6 @@ class TestRecurrenceRegistration:
         },
         'recurrence': {'key': 'reify-closure-staleness', 'interval_secs': 86400},
     }
-
-    def test_registered_at_import(self):
-        assert task_metadata_module._SUBMODEL_REGISTRY['recurrence'] is Recurrence
-
-    def test_registered_as_dict_cardinality(self):
-        assert task_metadata_module._SUBMODEL_CARDINALITY['recurrence'] == 'dict'
 
     def test_carrier_round_trip_no_warnings(self):
         model, warnings = parse_metadata(copy.deepcopy(self._CARRIER), direction='write')
@@ -1564,10 +1476,10 @@ class TestRecurrenceRegistration:
         assert model.model_dump()['recurrence'] == [{'key': 'k', 'interval_secs': 86400}]
 
     def test_list_slice_write_enforce_raises_type_error(self):
-        """The task-4142 shape rejection registration buys under write+enforce.
+        """The task-4142 shape rejection the SLICES row buys under write+enforce.
 
         This is what covers ``update_task``, which never runs fused-memory's
-        deterministic-task guard: registering the key subjects the slice to
+        deterministic-task guard: the key's SLICES row subjects the slice to
         the cardinality gate at the write boundary regardless of caller.
         """
         with pytest.raises(TypeError):
@@ -1578,8 +1490,8 @@ class TestRecurrenceRegistration:
             )
 
 
-class TestRoutingRegistration:
-    """``routing``'s registration with the W10 extension point + parse_metadata integration."""
+class TestRoutingSlice:
+    """The ``routing`` slice through parse_metadata."""
 
     _VALID_ROUTING = {
         'latest': {
@@ -1592,12 +1504,6 @@ class TestRoutingRegistration:
         },
         'history': [],
     }
-
-    def test_registered_at_import(self):
-        assert task_metadata_module._SUBMODEL_REGISTRY['routing'] is RoutingState
-
-    def test_registered_as_dict_cardinality(self):
-        assert task_metadata_module._SUBMODEL_CARDINALITY['routing'] == 'dict'
 
     def test_round_trip_no_warnings(self):
         model, warnings = parse_metadata({'routing': self._VALID_ROUTING}, direction='write')
@@ -1615,26 +1521,6 @@ class TestRoutingRegistration:
         assert warnings[0].field == 'routing'
         assert warnings[0].code == 'invalid_submodel'
         assert model.model_dump()['routing'] == {'history': 'bad'}
-
-
-class TestProductionRegistrationCardinality:
-    """The declared shape of every production registrant this module can see.
-
-    Deliberately scoped to registrants THIS module imports. milestone and
-    routing are pinned inside their own classes above, leaving
-    merge_retry_pending here. The other two are pinned next to their own
-    registration, in the suite that actually imports the registering module —
-    otherwise the row asserts the fail-closed default against itself and can
-    never go red:
-      - delivered_checks (the ONE genuinely list-valued slice) —
-        shared/tests/test_capability_manifest.py;
-      - deploy_state (DELIBERATELY left undeclared, so it resolves through the
-        fail-closed 'dict' default) — orchestrator/tests/test_deploy_state.py,
-        which imports shared.deploy_state at module scope.
-    """
-
-    def test_merge_retry_pending_registered_as_dict(self):
-        assert task_metadata_module._SUBMODEL_CARDINALITY['merge_retry_pending'] == 'dict'
 
 
 class TestMigrations:
@@ -1781,30 +1667,28 @@ class TestParseMetadataCore:
         assert model.memory_hints.queries == ['Q']
         assert warnings == []
 
-    def test_registered_submodel_slice_validated_and_attached_no_warnings(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
+    def test_slice_validated_and_attached_no_warnings(self):
         model, warnings = parse_metadata(
-            {_DEPLOY_STATE_STUB_KEY: {'phase': 'rollout'}}, direction='write'
+            {_INJECTED_KEY: {'phase': 'rollout'}}, direction='write', slices=_INJECTED_SLICES
         )
-        slice_value = getattr(model, _DEPLOY_STATE_STUB_KEY)
-        assert isinstance(slice_value, _DeployStateStub)
+        slice_value = getattr(model, _INJECTED_KEY)
+        assert isinstance(slice_value, _Stub)
         assert slice_value.phase == 'rollout'
         assert warnings == []
 
-    def test_registered_submodel_round_trips_as_plain_dict_via_model_dump(self):
-        # model.deploy_state_stub is a _DeployStateStub instance (asserted
+    def test_slice_round_trips_as_plain_dict_via_model_dump(self):
+        # The injected slice's value is a _Stub instance (asserted
         # above), stored in TaskMetadata.__pydantic_extra__ since the key is
         # not a declared TaskMetadata field. I1 round-trip preservation
         # requires model_dump() to re-emit it as a plain dict — not leave a
         # BaseModel instance sitting in the "JSON-serializable blob" output.
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
         model, warnings = parse_metadata(
-            {_DEPLOY_STATE_STUB_KEY: {'phase': 'rollout'}}, direction='write'
+            {_INJECTED_KEY: {'phase': 'rollout'}}, direction='write', slices=_INJECTED_SLICES
         )
         assert warnings == []
         dumped = model.model_dump()
-        assert dumped[_DEPLOY_STATE_STUB_KEY] == {'phase': 'rollout'}
-        assert not isinstance(dumped[_DEPLOY_STATE_STUB_KEY], BaseModel)
+        assert dumped[_INJECTED_KEY] == {'phase': 'rollout'}
+        assert not isinstance(dumped[_INJECTED_KEY], BaseModel)
 
     def test_unknown_top_level_key_survives_round_trip(self):
         # x_-prefixed is the sanctioned silent namespace regardless of the
@@ -1826,7 +1710,7 @@ class TestParseMetadataFailurePolicy:
     TestParseMetadataCore covers only the paths that never warn. This class
     covers every path that must warn-and-accept (read, or write+enforce=False)
     or reject-loudly (write+enforce=True) instead of the old silent-``{}``
-    discard: unparseable JSON, an invalid typed/registered sub-model slice,
+    discard: unparseable JSON, an invalid typed field or slice,
     an unrecognised top-level key, and a deterministic cross-field invariant
     violation.
     """
@@ -1936,22 +1820,25 @@ class TestParseMetadataFailurePolicy:
         with pytest.raises(ValidationError):
             parse_metadata(blob, direction='write', enforce=True)
 
-    def test_invalid_registered_submodel_slice_write_enforce_raises(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
+    def test_invalid_slice_write_enforce_raises(self):
         with pytest.raises(ValidationError):
-            parse_metadata({_DEPLOY_STATE_STUB_KEY: {}}, direction='write', enforce=True)
+            parse_metadata(
+                {_INJECTED_KEY: {}},
+                direction='write',
+                enforce=True,
+                slices=_INJECTED_SLICES,
+            )
 
-    def test_invalid_registered_submodel_slice_warn_mode_accepts_raw(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
+    def test_invalid_slice_warn_mode_accepts_raw(self):
         model, warnings = parse_metadata(
-            {_DEPLOY_STATE_STUB_KEY: {}}, direction='write', enforce=False
+            {_INJECTED_KEY: {}}, direction='write', enforce=False, slices=_INJECTED_SLICES
         )
         assert len(warnings) == 1
         assert warnings[0].code == 'invalid_submodel'
-        assert warnings[0].field == _DEPLOY_STATE_STUB_KEY
-        assert model.model_dump()[_DEPLOY_STATE_STUB_KEY] == {}
+        assert warnings[0].field == _INJECTED_KEY
+        assert model.model_dump()[_INJECTED_KEY] == {}
 
-    # A registered slice whose *value* isn't a mapping at all (list/str/etc.)
+    # A slice whose *value* isn't a mapping at all (list/str/etc.)
     # can't be splatted as `submodel(**value)` — that raises TypeError, not
     # ValidationError. parse_metadata must absorb this the same way as any
     # other malformed sub-model, never raising outside write+enforce=True.
@@ -1961,36 +1848,45 @@ class TestParseMetadataFailurePolicy:
     # (`wrong_cardinality`), while every other non-mapping value (str, int, …)
     # stays on the untouched splat -> TypeError -> `invalid_submodel` path.
     # The warn-never-raise / retain-raw policy is identical for both.
-    def test_registered_submodel_slice_list_value_read_warns_never_raises(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        model, warnings = parse_metadata({_DEPLOY_STATE_STUB_KEY: [1, 2]}, direction='read')
+    def test_slice_list_value_read_warns_never_raises(self):
+        model, warnings = parse_metadata(
+            {_INJECTED_KEY: [1, 2]},
+            direction='read',
+            slices=_INJECTED_SLICES,
+        )
         assert len(warnings) == 1
         assert warnings[0].code == 'wrong_cardinality'
-        assert warnings[0].field == _DEPLOY_STATE_STUB_KEY
-        assert model.model_dump()[_DEPLOY_STATE_STUB_KEY] == [1, 2]
+        assert warnings[0].field == _INJECTED_KEY
+        assert model.model_dump()[_INJECTED_KEY] == [1, 2]
 
-    def test_registered_submodel_slice_scalar_value_read_warns_never_raises(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
-        model, warnings = parse_metadata({_DEPLOY_STATE_STUB_KEY: 'x'}, direction='read')
-        assert len(warnings) == 1
-        assert warnings[0].code == 'invalid_submodel'
-        assert warnings[0].field == _DEPLOY_STATE_STUB_KEY
-        assert model.model_dump()[_DEPLOY_STATE_STUB_KEY] == 'x'
-
-    def test_registered_submodel_slice_non_mapping_value_write_warn_mode_accepts(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
+    def test_slice_scalar_value_read_warns_never_raises(self):
         model, warnings = parse_metadata(
-            {_DEPLOY_STATE_STUB_KEY: 'x'}, direction='write', enforce=False
+            {_INJECTED_KEY: 'x'},
+            direction='read',
+            slices=_INJECTED_SLICES,
         )
         assert len(warnings) == 1
         assert warnings[0].code == 'invalid_submodel'
-        assert warnings[0].field == _DEPLOY_STATE_STUB_KEY
-        assert model.model_dump()[_DEPLOY_STATE_STUB_KEY] == 'x'
+        assert warnings[0].field == _INJECTED_KEY
+        assert model.model_dump()[_INJECTED_KEY] == 'x'
 
-    def test_registered_submodel_slice_non_mapping_value_write_enforce_raises(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
+    def test_slice_non_mapping_value_write_warn_mode_accepts(self):
+        model, warnings = parse_metadata(
+            {_INJECTED_KEY: 'x'}, direction='write', enforce=False, slices=_INJECTED_SLICES
+        )
+        assert len(warnings) == 1
+        assert warnings[0].code == 'invalid_submodel'
+        assert warnings[0].field == _INJECTED_KEY
+        assert model.model_dump()[_INJECTED_KEY] == 'x'
+
+    def test_slice_non_mapping_value_write_enforce_raises(self):
         with pytest.raises((ValidationError, TypeError)):
-            parse_metadata({_DEPLOY_STATE_STUB_KEY: [1, 2]}, direction='write', enforce=True)
+            parse_metadata(
+                {_INJECTED_KEY: [1, 2]},
+                direction='write',
+                enforce=True,
+                slices=_INJECTED_SLICES,
+            )
 
     # A RootModel submodel raises a bare ValueError, not ValidationError, when
     # the splatted mapping carries a `root` key beside any other key.
@@ -2079,6 +1975,18 @@ class TestParseMetadataFailurePolicy:
         dumped = model.model_dump()
         assert dumped['prd_path'] == blob['prd_path']
 
+    def test_the_refile_link_keys_emit_no_unknown_key_warning(self):
+        """Task 3124: a refile links its cancelled source and its destination
+        across projects through these two "<pid>:<id>" keys."""
+        from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
+
+        blob = {REFILED_AS_KEY: 'dark_factory:12', CROSS_REPO_REFILE_OF_KEY: 'reify:5638'}
+        model, warnings = parse_metadata(blob, direction='read')
+
+        assert [w for w in warnings if w.code == 'unknown_key'] == []
+        assert model.model_dump()['refiled_as'] == 'dark_factory:12'
+        assert model.model_dump()['cross_repo_refile_of'] == 'reify:5638'
+
     # Table-driven over the FULL _BLESSED_METADATA_KEYS frozenset (imported
     # directly), rather than the hand-maintained partial sample above. Every
     # key gets its own parametrized case, so a typo'd or accidentally-
@@ -2149,22 +2057,22 @@ class TestParseMetadataFailurePolicy:
         assert 'dedupe_skipped_control' in unknown_key_fields
 
     def test_recurrence_metadata_key_is_blessed(self):
-        """The recurring-chain link spec is deliberately blessed AND registered (task 4676).
+        """The recurring-chain link spec is deliberately blessed AND a SLICES row (task 4676).
 
         PRD ``docs/prds/recurring-deterministic-tasks.md`` R-D4 specifies
-        BOTH: ``recurrence`` is a registered submodel (so parse_metadata
-        types and validates the slice) and a Tier-A blessed key (so the
-        unknown-key scan skips it even if the registration is ever moved,
-        made lazy, or otherwise not yet in place when a blob is parsed) —
+        BOTH: ``recurrence`` is a typed slice (so parse_metadata types and
+        validates it) and a Tier-A blessed key (so the unknown-key scan skips
+        it even when a table without its row is parsed against) —
         and so that migrate_task_metadata_to_x_namespace.py refuses to
         x_-namespace it, which for a submodel-backed key with live readers
         is the correct refusal.
 
         Assertion 2 exists precisely because assertion-by-unknown_key-alone
-        cannot distinguish the blessing from the registration: a REGISTERED
-        key is already in known_fields and never reaches the unknown-key
-        scan, so the obvious spelling of this test would be born green. It
-        pops the registration to isolate the property the blessing buys.
+        cannot distinguish the blessing from the slice row: a key with a row
+        is already in known_fields and never reaches the unknown-key scan, so
+        the obvious spelling of this test would be born green. It parses
+        against a table without the row to isolate the property the blessing
+        buys.
 
         The parametrized
         test_every_blessed_metadata_key_individually_suppresses_unknown_key_warning
@@ -2172,17 +2080,15 @@ class TestParseMetadataFailurePolicy:
         the rationale, not the coverage.
         """
         # 1. Direct membership: the blessing is belt-and-braces over the
-        #    registration.
+        #    slice row.
         assert 'recurrence' in task_metadata_module._BLESSED_METADATA_KEYS
 
         # 2. The behaviour that membership buys, proven independently of the
-        #    registration. The autouse fixture snapshots and restores
-        #    _SUBMODEL_REGISTRY, and its ownership assertion inspects only
-        #    keys a test ADDED — so a pop is safe and is restored on
-        #    teardown. Do NOT re-register the production key (task 3352).
-        task_metadata_module._SUBMODEL_REGISTRY.pop('recurrence')
+        #    slice: parse over a table without the recurrence row.
         _, warnings = parse_metadata(
-            {'recurrence': {'key': 'k', 'interval_secs': 1}}, direction='read'
+            {'recurrence': {'key': 'k', 'interval_secs': 1}},
+            direction='read',
+            slices={k: v for k, v in SLICES.items() if k != 'recurrence'},
         )
         unknown_key_fields = {w.field for w in warnings if w.code == 'unknown_key'}
         assert 'recurrence' not in unknown_key_fields
@@ -2199,9 +2105,9 @@ class TestParseMetadataFailurePolicy:
         line. RED until ``'merge_lane'`` is added to
         ``_BLESSED_METADATA_KEYS``.
 
-        The blessing ground and the carrier census live in the frozenset
-        entry's own comment, which is their single in-repo copy; this
-        docstring cites it rather than restating the figures.
+        The blessing ground is the key's docs/task-authoring.md §8 Tier-A row
+        and the `merge_lane` paragraph below it; the carrier census is in
+        commit history, and this docstring does not restate the figures.
 
         The parametrized
         test_every_blessed_metadata_key_individually_suppresses_unknown_key_warning
@@ -2328,8 +2234,8 @@ class TestParseMetadataFailurePolicy:
     def test_merge_lane_stamp_metadata_key_is_blessed(self, key, value):
         """Merge-lane machine stamps are blessed rather than x_-renamed (task 5281).
 
-        Their census and rationale have one copy, the `_BLESSED_METADATA_KEYS`
-        comment in shared/src/shared/task_metadata.py.
+        Their rationale is their docs/task-authoring.md §8 Tier-A rows and the
+        "Known gaps" entry for them; their census is in commit history.
         """
         model, warnings = parse_metadata({key: value}, direction='read')
         offending = [w for w in warnings if w.code == 'unknown_key' and w.field == key]
@@ -2511,10 +2417,10 @@ class TestParseMetadataFailurePolicy:
         `always_escalates`. That is exactly the profile
         docs/task-authoring.md §8 "Promoting a convention" prescribes blessing
         for: a load-bearing, stable, machine-written convention with live code
-        readers. The point-in-time census behind the ruling is transcribed
-        ONCE, beside the frozenset entry in shared/src/shared/task_metadata.py,
-        and deliberately not restated here — a measurement kept in three
-        places ages into two stale copies.
+        readers. The point-in-time census behind the ruling is in commit
+        history (see docs/task-authoring.md §8 "Tier-A: blessed keys") and is
+        deliberately not restated here — a measurement kept in three places
+        ages into two stale copies.
 
         Blessed rather than promoted to a typed field, which is the non-obvious
         half: the note on `operational_mode` in shared/src/shared/task_metadata.py
@@ -2650,11 +2556,11 @@ class TestParseMetadataFailurePolicy:
         dead would be wrong in exactly the way those entries already warn
         against.
 
-        The census figures, the reader verdict and the bless-not-retire /
-        bless-not-type rulings are transcribed ONCE, beside the frozenset entry
-        in shared/src/shared/task_metadata.py, and deliberately not restated
-        here — a point-in-time measurement kept in three places ages into two
-        stale copies.
+        The reader verdict and the bless-not-retire / bless-not-type rulings
+        are its docs/task-authoring.md §8 Tier-A row and "Known gaps" entry;
+        the census figures are in commit history. None is restated here — a
+        point-in-time measurement kept in three places ages into two stale
+        copies.
 
         RED until 'related_tasks' is added to _BLESSED_METADATA_KEYS: on the
         base tree parse_metadata returns unknown_key for it (measured, not
@@ -2905,8 +2811,7 @@ class TestParseMetadataFailurePolicy:
 
 
 class _CheckStub(BaseModel):
-    """Throwaway list-element sub-model standing in for capability_manifest's
-    future DeliveredCheckMeta registration under 'delivered_checks'."""
+    """Throwaway list-element slice model, injected into parse_metadata through ``slices=``."""
 
     name: str
 
@@ -2914,7 +2819,7 @@ class _CheckStub(BaseModel):
 class TestListForDictOnlySliceRejected:
     """Task 4142: a LIST value for a dict-only slice is no longer silent.
 
-    Before this gate, parse_metadata's registry loop branched purely on
+    Before this gate, parse_metadata's slice loop branched purely on
     `isinstance(raw, list)`, so `{'milestone': [{...}]}` validated
     element-wise into a typed LIST of Milestones and returned ZERO warnings —
     invisible to both the `task_metadata.schema_warning` census and the
@@ -2964,27 +2869,30 @@ class TestListForDictOnlySliceRejected:
         assert model.model_dump()['milestone'] == [{'mode': 'delayed', 'after_secs': 604800}]
 
     def test_gate_is_generic_not_milestone_special_cased_warn(self):
-        # A test-owned key registered WITHOUT a cardinality gets the
-        # fail-closed 'dict' default and is gated identically.
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
+        # An injected test slice declared 'dict' is gated identically.
         model, warnings = parse_metadata(
-            {_DEPLOY_STATE_STUB_KEY: [{'phase': 'a'}]}, direction='write', enforce=False
+            {_INJECTED_KEY: [{'phase': 'a'}]},
+            direction='write',
+            enforce=False,
+            slices=_INJECTED_SLICES,
         )
         assert len(warnings) == 1
-        assert warnings[0].field == _DEPLOY_STATE_STUB_KEY
+        assert warnings[0].field == _INJECTED_KEY
         assert warnings[0].code == 'wrong_cardinality'
-        assert model.model_dump()[_DEPLOY_STATE_STUB_KEY] == [{'phase': 'a'}]
+        assert model.model_dump()[_INJECTED_KEY] == [{'phase': 'a'}]
 
     def test_gate_is_generic_not_milestone_special_cased_enforce(self):
-        register_metadata_submodel(_DEPLOY_STATE_STUB_KEY, _DeployStateStub)
         with pytest.raises(TypeError):
             parse_metadata(
-                {_DEPLOY_STATE_STUB_KEY: [{'phase': 'a'}]}, direction='write', enforce=True
+                {_INJECTED_KEY: [{'phase': 'a'}]},
+                direction='write',
+                enforce=True,
+                slices=_INJECTED_SLICES,
             )
 
     def test_well_shaped_dict_milestone_still_parses_clean(self):
         # The happy path is untouched — the gate only fires on a shape
-        # mismatch. (Mirrors TestListValuedSubmodelSlice's
+        # mismatch. (Mirrors TestListValuedSlice's
         # test_existing_dict_slice_milestone_unaffected, kept here so this
         # class states both sides of its own contract.)
         model, warnings = parse_metadata(
@@ -3007,15 +2915,12 @@ class TestNonListForListSliceRejected:
     garbage checks against a mark-done gate.
     """
 
-    _KEY = 'mirror_checks_stub'
-
-    def _register(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
+    _KEY = 'injected_list_slice'
+    _SLICES = _with_slice(_KEY, _CheckStub, 'list')
 
     def test_bare_mapping_write_warn_mode_warns_and_retains_raw(self):
-        self._register()
         model, warnings = parse_metadata(
-            {self._KEY: {'name': 'a'}}, direction='write', enforce=False
+            {self._KEY: {'name': 'a'}}, direction='write', enforce=False, slices=self._SLICES
         )
         assert len(warnings) == 1
         assert warnings[0].field == self._KEY
@@ -3025,58 +2930,63 @@ class TestNonListForListSliceRejected:
         assert not isinstance(dumped, BaseModel)
 
     def test_bare_mapping_write_enforce_raises_type_error(self):
-        self._register()
         with pytest.raises(TypeError):
-            parse_metadata({self._KEY: {'name': 'a'}}, direction='write', enforce=True)
+            parse_metadata(
+                {self._KEY: {'name': 'a'}},
+                direction='write',
+                enforce=True,
+                slices=self._SLICES,
+            )
 
     def test_bare_mapping_read_warns_and_never_raises(self):
-        self._register()
-        model, warnings = parse_metadata({self._KEY: {'name': 'a'}}, direction='read')
+        model, warnings = parse_metadata(
+            {self._KEY: {'name': 'a'}},
+            direction='read',
+            slices=self._SLICES,
+        )
         assert len(warnings) == 1
         assert warnings[0].code == 'wrong_cardinality'
         assert model.model_dump()[self._KEY] == {'name': 'a'}
 
     def test_scalar_value_write_warn_mode_warns(self):
-        self._register()
         _model, warnings = parse_metadata(
-            {self._KEY: 'not-a-list'}, direction='write', enforce=False
+            {self._KEY: 'not-a-list'}, direction='write', enforce=False, slices=self._SLICES
         )
         assert len(warnings) == 1
         assert warnings[0].code == 'wrong_cardinality'
 
     def test_well_formed_list_still_validates_with_zero_warnings(self):
         # Regression guard against over-tightening.
-        self._register()
         model, warnings = parse_metadata(
-            {self._KEY: [{'name': 'a'}]}, direction='write', enforce=True
+            {self._KEY: [{'name': 'a'}]}, direction='write', enforce=True, slices=self._SLICES
         )
         assert warnings == []
         assert all(isinstance(item, _CheckStub) for item in getattr(model, self._KEY))
 
 
-class TestListValuedSubmodelSlice:
-    """List-valued registered slice support in parse_metadata.
+class TestListValuedSlice:
+    """List-valued slice support in parse_metadata.
 
-    Pins the behavior needed by capability_manifest.DeliveredCheckMeta
+    Pins the behavior needed by shared.delivered_check.DeliveredCheckMeta
     (plans/capability-delivered-checks-prd.md §Contract): metadata
     .delivered_checks is a LIST, but the splat `submodel(**parsed[key])`
     only handles mapping slices (a list raises TypeError). dict-valued
     slices (milestone, deploy_state) must stay on the byte-identical
     unchanged path.
 
-    The list arm is no longer generic across every registered key: since
-    task 4142 it runs only for a slice whose registration DECLARED
-    `cardinality='list'`, which is why every registration below passes it.
+    The list arm is no longer generic across every slice: since task 4142
+    it runs only for a slice whose SliceSpec DECLARES `cardinality='list'`,
+    which is why the injected table below declares it.
     A list handed to a dict-only slice is a `wrong_cardinality` finding —
     see TestListForDictOnlySliceRejected above.
     """
 
-    _KEY = 'delivered_checks_stub'
+    _KEY = 'injected_list_slice'
+    _SLICES = _with_slice(_KEY, _CheckStub, 'list')
 
     def test_valid_list_slice_validated_and_typed_no_warnings(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
         model, warnings = parse_metadata(
-            {self._KEY: [{'name': 'a'}, {'name': 'b'}]}, direction='write'
+            {self._KEY: [{'name': 'a'}, {'name': 'b'}]}, direction='write', slices=self._SLICES
         )
         assert warnings == []
         slice_value = getattr(model, self._KEY)
@@ -3085,9 +2995,8 @@ class TestListValuedSubmodelSlice:
         assert [item.name for item in slice_value] == ['a', 'b']
 
     def test_valid_list_slice_round_trips_as_plain_dicts(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
         model, warnings = parse_metadata(
-            {self._KEY: [{'name': 'a'}, {'name': 'b'}]}, direction='write'
+            {self._KEY: [{'name': 'a'}, {'name': 'b'}]}, direction='write', slices=self._SLICES
         )
         assert warnings == []
         dumped = model.model_dump()[self._KEY]
@@ -3095,45 +3004,62 @@ class TestListValuedSubmodelSlice:
         assert all(not isinstance(item, BaseModel) for item in dumped)
 
     def test_empty_list_slice_validates_to_empty_list(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
-        model, warnings = parse_metadata({self._KEY: []}, direction='write')
+        model, warnings = parse_metadata({self._KEY: []}, direction='write', slices=self._SLICES)
         assert warnings == []
         assert getattr(model, self._KEY) == []
 
     def test_malformed_element_read_warns_and_retains_raw_list(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
-        model, warnings = parse_metadata({self._KEY: [{'name': 'a'}, {}]}, direction='read')
+        model, warnings = parse_metadata(
+            {self._KEY: [{'name': 'a'}, {}]},
+            direction='read',
+            slices=self._SLICES,
+        )
         assert len(warnings) == 1
         assert warnings[0].field == self._KEY
         assert warnings[0].code == 'invalid_submodel'
         assert model.model_dump()[self._KEY] == [{'name': 'a'}, {}]
 
     def test_malformed_element_write_enforce_raises(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
         with pytest.raises(ValidationError):
-            parse_metadata({self._KEY: [{'name': 'a'}, {}]}, direction='write', enforce=True)
+            parse_metadata(
+                {self._KEY: [{'name': 'a'}, {}]},
+                direction='write',
+                enforce=True,
+                slices=self._SLICES,
+            )
 
     def test_malformed_element_write_warn_mode_accepts_raw_list(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
-        model, warnings = parse_metadata({self._KEY: [{}]}, direction='write', enforce=False)
+        model, warnings = parse_metadata(
+            {self._KEY: [{}]},
+            direction='write',
+            enforce=False,
+            slices=self._SLICES,
+        )
         assert len(warnings) == 1
         assert warnings[0].code == 'invalid_submodel'
         assert model.model_dump()[self._KEY] == [{}]
 
     def test_non_mapping_element_in_list_read_warns_never_raises(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
-        model, warnings = parse_metadata({self._KEY: ['not-a-dict']}, direction='read')
+        model, warnings = parse_metadata(
+            {self._KEY: ['not-a-dict']},
+            direction='read',
+            slices=self._SLICES,
+        )
         assert len(warnings) == 1
         assert warnings[0].code == 'invalid_submodel'
         assert model.model_dump()[self._KEY] == ['not-a-dict']
 
     def test_non_mapping_element_in_list_write_enforce_raises(self):
-        register_metadata_submodel(self._KEY, _CheckStub, cardinality='list')
         with pytest.raises((ValidationError, TypeError)):
-            parse_metadata({self._KEY: ['not-a-dict']}, direction='write', enforce=True)
+            parse_metadata(
+                {self._KEY: ['not-a-dict']},
+                direction='write',
+                enforce=True,
+                slices=self._SLICES,
+            )
 
     def test_existing_dict_slice_milestone_unaffected(self):
-        # Regression guard: dict-valued registered slices (e.g. milestone)
+        # Regression guard: dict-valued slices (e.g. milestone)
         # must stay on the byte-identical submodel(**raw) path.
         model, warnings = parse_metadata(
             {'milestone': {'mode': 'delayed', 'after_secs': 604800}}, direction='write'
@@ -3147,24 +3073,6 @@ class TestListValuedSubmodelSlice:
         }
 
 
-class TestRegistryKeyOwnershipGuard:
-    """Task 3352: the autouse fixture's teardown key-ownership guard.
-
-    Replaces the deleted AST drift scan. The predicate is a plain function so
-    it has direct RED/GREEN coverage instead of shipping as a bare assert
-    buried in fixture teardown.
-    """
-
-    def test_production_key_addition_is_rejected(self):
-        with pytest.raises(AssertionError, match='deploy_state'):
-            _assert_only_test_owned_registry_keys({'deploy_state'})
-
-    def test_test_owned_stub_keys_are_accepted(self):
-        _assert_only_test_owned_registry_keys(
-            {_DEPLOY_STATE_STUB_KEY, TestListValuedSubmodelSlice._KEY}
-        )
-
-
 class TestFilesTaggedEmptyUnblessed:
     """The tagger's ``files_tagged_empty`` left with it; ``files_tagged_at`` stays blessed."""
 
@@ -3176,3 +3084,67 @@ class TestFilesTaggedEmptyUnblessed:
         fields = {w.field for w in warnings if w.code == 'unknown_key'}
         assert 'files_tagged_empty' in fields
         assert 'files_tagged_at' not in fields
+
+
+class TestWarningCarriesEnforcedException:
+    """A warn-mode finding carries the exception enforce mode raises for it.
+
+    The fused-memory write boundary validates a merged blob once in warn mode
+    and, under enforcement, raises the first in-scope fatal finding's own
+    exception; that only works if every fatal warning holds the very exception
+    ``enforce=True`` would have raised (same type, same message).
+    """
+
+    @pytest.mark.parametrize(
+        'blob,code',
+        [
+            pytest.param('{not json', 'unparseable_json', id='unparseable_json'),
+            pytest.param('[1, 2]', 'not_an_object', id='json_non_object'),
+            pytest.param(
+                {'milestone': [{'mode': 'delayed', 'after_secs': 604800}]},
+                'wrong_cardinality',
+                id='list_milestone',
+            ),
+            pytest.param({'milestone': {'mode': 'bogus'}}, 'invalid_submodel', id='bogus_milestone'),
+            pytest.param({'operational_mode': 'bogus'}, 'invalid_field', id='invalid_typed_field'),
+            pytest.param({'task_kind': 'deterministic'}, 'invalid_metadata', id='whole_model_invariant'),
+        ],
+    )
+    def test_fatal_warning_holds_the_enforce_mode_exception(self, blob, code):
+        _, warnings = parse_metadata(copy.deepcopy(blob), direction='write', enforce=False)
+        fatal = [w for w in warnings if w.code == code]
+        assert len(fatal) == 1, warnings
+        enforced = fatal[0].enforced_as
+        assert isinstance(enforced, BaseException)
+        with pytest.raises(type(enforced)) as excinfo:
+            parse_metadata(copy.deepcopy(blob), direction='write', enforce=True)
+        assert str(excinfo.value) == str(enforced)
+
+    def test_unknown_key_warning_carries_nothing_and_never_serialises_it(self):
+        _, warnings = parse_metadata({'not_a_known_key': 1}, direction='write', enforce=False)
+        assert [w.code for w in warnings] == ['unknown_key']
+        assert warnings[0].enforced_as is None
+        assert 'enforced_as' not in warnings[0].model_dump()
+
+    def test_fatal_warning_never_serialises_its_exception(self):
+        _, warnings = parse_metadata('{not json', direction='write', enforce=False)
+        assert 'enforced_as' not in warnings[0].model_dump()
+
+    @pytest.mark.parametrize(
+        'blob',
+        [pytest.param('{not json', id='unparseable_json'), pytest.param({'milestone': {'mode': 'bogus'}}, id='bogus_milestone')],
+    )
+    def test_a_read_finding_carries_no_exception(self, blob):
+        """Nothing enforces a read, so a read-direction finding holds no exception."""
+        _, warnings = parse_metadata(copy.deepcopy(blob), direction='read')
+        assert warnings and [w.enforced_as for w in warnings] == [None] * len(warnings)
+
+    @pytest.mark.parametrize(
+        'blob',
+        [pytest.param('{not json', id='unparseable_json'), pytest.param({'milestone': {'mode': 'bogus'}}, id='bogus_milestone')],
+    )
+    def test_a_carried_exception_holds_no_traceback(self, blob):
+        """A caught exception's traceback would pin parse_metadata's frame, and with it the warning."""
+        _, warnings = parse_metadata(copy.deepcopy(blob), direction='write', enforce=False)
+        enforced = warnings[0].enforced_as
+        assert enforced is not None and enforced.__traceback__ is None

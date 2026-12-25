@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from orchestrator.artifacts import PlanConfirmation, PlanState, TaskArtifacts
+from orchestrator.artifacts import ImplementerIteration, PlanConfirmation, PlanState, TaskArtifacts
 from orchestrator.mcp.plan_tools import _create_plan
 from orchestrator.quarantine_provenance import (
     NOT_RELOCATED,
@@ -53,7 +53,7 @@ def artifacts(lane: Path) -> TaskArtifacts:
     ta.init('42', 'T', 'd')
     ta.write_plan(json.loads(json.dumps(_PLAN)))
     ta.set_review_counters(amendment_rounds_total=1, review_cycles_total=2)
-    ta.append_iteration_log({'iteration': 1, 'summary': 'did a thing'})
+    ta.append_iteration_entry(ImplementerIteration(iteration=1, summary='did a thing'))
     ta.ensure_lane_symlinks()
     return ta
 

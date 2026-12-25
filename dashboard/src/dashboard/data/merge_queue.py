@@ -1,13 +1,18 @@
 """Async queries for merge queue operational metrics.
 
-Reads from data/orchestrator/runs.db (events table written by MergeWorker via
-EventStore) to produce merge queue statistics.
+Reads a project's orchestrator runs.db (the events table the MergeWorker
+writes through EventStore) through the shared read model's merge-lane
+constructors, shared/src/shared/runs_read/merge_lane.py, so the window, the
+event types, timestamp parsing and the malformed-row rule have that module as
+their one home and this one holds no SQL. A row the producer could not have
+written fails its leg, naming the row, rather than being skipped or counted
+under a label of its own.
 
 Note on queue_depth_timeseries approximation
 --------------------------------------------
 The events table only records completions: ``EventStore.emit()`` is called
 synchronously *after* an attempt finishes.  We therefore approximate
-"queue depth" as the count of ``merge_attempt`` events per bucket, its width
+"queue depth" as the count of merge attempts per bucket, its width
 chosen from ``BUCKET_LADDER`` by the window length (throughput proxy), *not*
 true in-flight queue depth.  The MergeWorker's in-flight queue state is
 in-memory and not persisted to the events table.
@@ -16,7 +21,7 @@ in-memory and not persisted to the events table.
 from __future__ import annotations
 
 import asyncio
-import json
+import functools
 import logging
 import math
 import sqlite3
@@ -25,19 +30,43 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, TypedDict, TypeVar
 
 import aiosqlite
 import httpx
+from shared.chain_telemetry import ChainTelemetry
 from shared.quality_series.landings import UnrecognisedTrainEvent, recorded_landing_instants
-from shared.tasks_db_readonly import TaskDbUnreadable, connect_ro
+from shared.run_events import EventType
+from shared.runs_read.events import EventRow
+from shared.runs_read.merge_lane import (
+    MergeAttemptRow,
+    MergeVerifyActivity,
+    TrainThroughputCounts,
+    chain_telemetry_in_window,
+    merge_attempts_in_window,
+    merge_verify_activity_in_window,
+    train_lifecycle_events,
+    train_throughput_counts,
+)
+from shared.runs_read.query import (
+    Absent,
+    Read,
+    RunsQuery,
+    Unreadable,
+    open_runs_db,
+    read_runs_db_async,
+    run_query_async,
+)
+from shared.tasks_db_readonly import TaskDbUnreadable
 
 from dashboard.data.chart_utils import ChartData
 from dashboard.data.datum import Datum, DatumState, map_datum, unknown_datum
-from dashboard.data.db import with_db
-from dashboard.data.mcp_fanout import describe_exc
-from dashboard.data.memory import enclosing_deadline, mcp_tool_call
+from dashboard.data.escalation_probe import probe_escalation_urls
+from dashboard.data.mcp_fanout import FanoutFailureKind, PreformattedFanoutError, describe_exc
+from dashboard.data.merge_chains import ReplyUnreadable, VerifyingNow, project_verifying_now
 from dashboard.data.stats_utils import percentile
 from dashboard.data.task_lookup import FETCHED_ROW_FRESHNESS_BOUND_SECONDS, TaskRef
 from dashboard.data.utils import parse_utc, resolve_now, safe_gather_result
@@ -57,7 +86,7 @@ def _ts_sort_key(entry: dict) -> datetime:
     except (TypeError, ValueError):
         return datetime.min.replace(tzinfo=UTC)
 
-# How many of a window's merge_attempt rows the Recent-merges table shows
+# How many of a window's merge attempts the Recent-merges table shows
 # (PRD open question 5). Measured 19 / 228 / 982 / 4901 events at
 # 24h / 7d / 30d / all, so the cap never bites at the default 24h and bites
 # from 7d — which is when "showing N of M" carries information.
@@ -80,10 +109,63 @@ live probe is stamped, so it must outlast the same fan-out — hence the same
 number, held once.
 """
 
+TRAIN_EVENTS_CAP = 50
+"""How many of a window's train lifecycle events the Train events table shows."""
+
+RECENT_VERIFY_ROWS_CAP = 20
+"""How many rows of EACH verify-activity type the Recent verifies list shows.
+
+Per type: merge verifies, cancelled verifies and voided verdicts each get
+this many. What bounds it is the ``/merge-queue?window=all`` payload budget
+(dashboard/src/dashboard/payload_budgets.json), which every listed row counts
+against.
+"""
+
 
 def _no_runs_db() -> Datum[Any]:
     """The reading of every runs.db leg for a project with no runs.db open."""
     return unknown_datum('no runs.db is open for this project', RUNS_DB_READ_FRESHNESS_BOUND_SECONDS)
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectRunsDb:
+    """One project's runs.db: the pool's connection to it, None when unopened, and the file it is.
+
+    The connection and the path name one file, so the connection legs and
+    the landing read cannot read two different runs.dbs, and an unreadable
+    store's reason names the file that failed.
+    """
+
+    label: str
+    db: aiosqlite.Connection | None
+    path: Path
+
+
+_Value = TypeVar('_Value')
+
+
+async def _read_leg(
+    store: ProjectRunsDb, query: RunsQuery[_Value], what: str, now: datetime,
+) -> Datum[_Value]:
+    """*query* answered on *store*'s pooled connection as one leg's Datum, FRESH at *now*.
+
+    With no connection open the leg is unknown saying so; an unreadable store
+    is unknown naming *what* was read and the failure. A malformed row
+    propagates (shared/src/shared/runs_read/query.py: a decode error is
+    loud), and the per-project build serves that leg unknown naming the row.
+    """
+    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
+    if store.db is None:
+        return _no_runs_db()
+    match await read_runs_db_async(store.db, query, path=store.path):
+        case Read(value=value):
+            return Datum(value, now, DatumState.FRESH, None, bound)
+        case Unreadable(path=path, reason=reason, error_type=error_type):
+            return unknown_datum(
+                f'the {what} could not be read from runs.db at {path}: {error_type}: {reason}', bound,
+            )
+        case Absent(path=path):
+            return unknown_datum(f'no runs.db file exists at {path}', bound)
 
 # ---------------------------------------------------------------------------
 # Adaptive bucket ladder: (max_hours | None, bucket_minutes)
@@ -103,34 +185,12 @@ TRAILING_WINDOW_LADDER: tuple[tuple[int | None, int], ...] = (
 )
 """(max_window_hours | None, trailing_minutes): how far back each landing-rate point counts.
 
-Every window ``dashboard/src/dashboard/api/window.py::_WINDOW_DAYS`` offers is longer than
+Every window ``dashboard/src/dashboard/api/window.py::WINDOW_DAYS`` offers is longer than
 its tier's trailing window, so the newest point is not the window mean. The ladder alone does
 not hold this (a window of 6 h or less would count its whole span);
 ``dashboard/tests/test_merge_queue_data.py::TestTrailingLandingRates::test_every_offered_window_is_longer_than_its_trailing_window``
 enforces it for each offered window.
 """
-
-
-def _cutoff_iso(hours: int, *, now: datetime | None = None) -> str:
-    """Return ISO-format cutoff datetime for the given look-back window (hours).
-
-    The returned string has a ``+00:00`` UTC offset.  All query functions
-    compare stored timestamps against this string using SQLite's lexicographic
-    ordering (``timestamp >= ?``).  This works correctly for timestamps stored
-    in UTC format (as produced by ``datetime.now(UTC).isoformat()``), but may
-    silently include or exclude rows whose timestamps carry a non-UTC offset
-    such as ``+05:00``.  The correct long-term fix is to normalise timestamps
-    to UTC at write time; this is a pre-existing pattern shared by all query
-    functions in this module.
-
-    Args:
-        hours: Look-back window in hours.
-        now: Reference timestamp. When None (the default), ``datetime.now(UTC)``
-            is used. Pass an explicit value to get deterministic results or to
-            share a single timestamp across concurrent per-DB calls.
-    """
-    effective_now = resolve_now(now)
-    return (effective_now - timedelta(hours=hours)).isoformat()
 
 
 def _bucket_minutes_for_window(hours: int) -> int:
@@ -189,12 +249,87 @@ def _align_bucket(t: datetime, bucket_min: int) -> datetime:
     return epoch + timedelta(seconds=aligned_sec)
 
 
+
+# ---------------------------------------------------------------------------
+# 0. The merge-attempt window: one read behind depth, outcomes and recent
+# ---------------------------------------------------------------------------
+
+def _depth_buckets(hours: int, now: datetime) -> tuple[int, datetime, datetime]:
+    """The depth series' bucket width in minutes, its first bucket's start and its last's."""
+    bucket_min = _bucket_minutes_for_window(hours)
+    return (
+        bucket_min,
+        _align_bucket(now - timedelta(hours=hours), bucket_min),
+        _align_bucket(now, bucket_min),
+    )
+
+
+async def merge_attempt_window(
+    store: ProjectRunsDb,
+    *,
+    hours: int = 24,
+    now: datetime | None = None,
+) -> Datum[list[MergeAttemptRow]]:
+    """Every merge attempt from the depth series' first bucket start on, in id order, read ONCE.
+
+    The first bucket starts at or before ``now - hours``, so this one read
+    serves every merge-attempt leg: :func:`depth_of` projects the depth
+    series, and :func:`attempts_of` and :func:`recent_of` the outcome chart,
+    the latency and the recent table over the rows from ``now - hours`` on.
+    No two of them can see different windows, and the dashboard decodes the
+    window once per project rather than once per leg.
+
+    FRESH at *now* when read. With no runs.db, or when the read fails, the
+    Datum is UNKNOWN with a reason saying which, and so is every projection.
+    """
+    effective_now = resolve_now(now)
+    _, first_bucket, _ = _depth_buckets(hours, effective_now)
+    return await _read_leg(
+        store, merge_attempts_in_window(since=first_bucket), 'merge attempts', effective_now,
+    )
+
+
+def _in_window(rows: list[MergeAttemptRow], *, hours: int, now: datetime) -> list[MergeAttemptRow]:
+    """*rows* stamped at or after ``now - hours``: the attempts the outcome chart and recent table count."""
+    since = now - timedelta(hours=hours)
+    return [row for row in rows if row.timestamp >= since]
+
+
 # ---------------------------------------------------------------------------
 # 1. Queue depth timeseries (adaptive BUCKET_LADDER bins)
 # ---------------------------------------------------------------------------
 
+def depth_of(
+    window: Datum[list[MergeAttemptRow]], *, hours: int, now: datetime,
+) -> Datum[ChartData]:
+    """The depth series of :func:`merge_attempt_window`'s *window*, read for *hours* at *now*.
+
+    See :func:`queue_depth_timeseries` for the series; an unknown window is an
+    unknown series.
+    """
+    bucket_min, cutoff_aligned, now_aligned = _depth_buckets(hours, now)
+    num_buckets = (now_aligned - cutoff_aligned) // timedelta(minutes=bucket_min) + 1
+    labels = [
+        (cutoff_aligned + timedelta(minutes=bucket_min * i)).isoformat()
+        for i in range(num_buckets)
+    ]
+
+    def series(rows: list[MergeAttemptRow]) -> ChartData:
+        counts: dict[str, int] = dict.fromkeys(labels, 0)
+        for row in rows:
+            bucket = _align_bucket(row.timestamp, bucket_min).isoformat()
+            # The window is matched on the stored text, so a row whose offset is
+            # not UTC can pass it from outside the series; it is not counted.
+            if row.timestamp <= now and bucket in counts:
+                counts[bucket] += 1
+        values: list[int | float] = [counts[label] for label in labels]
+        return {'labels': labels, 'values': values}
+
+    return map_datum(window, series)
+
+
 async def queue_depth_timeseries(
-    db: aiosqlite.Connection | None,
+    store: ProjectRunsDb,
     *,
     hours: int = 24,
     now: datetime | None = None,
@@ -212,10 +347,12 @@ async def queue_depth_timeseries(
     * ``hours > 720`` → 1440-min buckets (≤ 3 651 points, covers window=all)
 
     Buckets span ``[_align_bucket(now - hours, bm), _align_bucket(now, bm)]``
-    inclusive.  The current bucket is always included.
+    inclusive.  The current bucket is always included. The attempts counted
+    are those from the first bucket's start through *now* inclusive: a row
+    stamped after *now* is outside the window even inside the last bucket.
 
     Args:
-        db: aiosqlite connection, or None (no runs.db is open for the project).
+        store: The project's runs.db; its connection None when none is open.
         hours: Look-back window in hours (default 24).
         now: Reference timestamp for bucket alignment.  When None (the default),
             ``datetime.now(UTC)`` is used.  Pass an explicit value in tests to
@@ -227,63 +364,9 @@ async def queue_depth_timeseries(
         runs.db, or when the read fails, the Datum is UNKNOWN with a reason
         saying which: an unread series counted nothing.
     """
-    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-    if db is None:
-        return _no_runs_db()
-
-    async def _query(conn: aiosqlite.Connection) -> Datum[ChartData]:
-        effective_now = resolve_now(now)
-        cutoff = effective_now - timedelta(hours=hours)
-
-        # Determine adaptive bucket width for this window
-        bucket_min = _bucket_minutes_for_window(hours)
-
-        # Align both ends to bucket boundaries using epoch-based flooring
-        cutoff_aligned = _align_bucket(cutoff, bucket_min)
-        now_aligned = _align_bucket(effective_now, bucket_min)
-
-        # Generate buckets from cutoff_aligned through now_aligned inclusive
-        num_buckets = (now_aligned - cutoff_aligned) // timedelta(minutes=bucket_min) + 1
-        buckets = [
-            cutoff_aligned + timedelta(minutes=bucket_min * i)
-            for i in range(num_buckets)
-        ]
-
-        # Fetch all merge_attempt events in the window.
-        # Upper bound is effective_now (not now_aligned) to avoid excluding
-        # events in [now_aligned, effective_now) that belong to the last bucket.
-        rows = await conn.execute_fetchall(
-            "SELECT timestamp FROM events "
-            "WHERE event_type = 'merge_attempt' AND timestamp >= ? AND timestamp <= ?",
-            (cutoff_aligned.isoformat(), effective_now.isoformat()),
-        )
-
-        # Build count map keyed by ISO bucket label
-        counts: dict[str, int] = {b.isoformat(): 0 for b in buckets}
-        for row in rows:
-            ts_str = row['timestamp']
-            try:
-                ts = datetime.fromisoformat(ts_str)
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=UTC)
-                # Floor to the adaptive bucket
-                bucket = _align_bucket(ts, bucket_min)
-                key = bucket.isoformat()
-                if key in counts:
-                    counts[key] += 1
-            except (ValueError, TypeError):
-                continue
-
-        labels = [b.isoformat() for b in buckets]
-        values: list[int | float] = [counts[lbl] for lbl in labels]
-        series: ChartData = {'labels': labels, 'values': values}
-        return Datum(series, effective_now, DatumState.FRESH, None, bound)
-
-    return await with_db(
-        db, _query,
-        unknown_datum('the merge_attempt depth series could not be read from runs.db', bound),
-    )
-
+    effective_now = resolve_now(now)
+    window = await merge_attempt_window(store, hours=hours, now=effective_now)
+    return depth_of(window, hours=hours, now=effective_now)
 
 # ---------------------------------------------------------------------------
 # 1b. Landing rate — landings/day over the trailing window ending at each point
@@ -333,7 +416,7 @@ def trailing_landing_rates(
 
 def _landing_instants(path: Path, *, after: datetime, until: datetime) -> tuple[datetime, ...]:
     """When each landing *path*'s runs.db records in (after, until] landed, oldest first."""
-    conn = connect_ro(path)
+    conn = open_runs_db(path)
     try:
         return recorded_landing_instants(conn, after=after, until=until)
     finally:
@@ -364,6 +447,7 @@ async def landing_rate(
     return Datum(series, effective_now, DatumState.FRESH, None, bound)
 
 
+
 # ---------------------------------------------------------------------------
 # 2. Merge attempts — one window read behind the outcome chart and the latency
 # ---------------------------------------------------------------------------
@@ -380,8 +464,9 @@ class MergeAttempts:
     can never disagree on whether the window was read.
 
     Attributes:
-        outcomes: Every attempt counted by outcome; an unrecorded outcome
-            counts as ``'unknown'``.
+        outcomes: Every attempt counted by its recorded outcome string; a
+            retired code no OutcomeKind member names counts under its own
+            string.
         durations: The attempts' positive ``duration_ms`` values, sorted
             ascending. Attempts with a NULL or zero duration are counted in
             :attr:`outcomes` and absent here.
@@ -424,16 +509,32 @@ class MergeAttempts:
         }
 
 
+def _attempts_record(rows: list[MergeAttemptRow]) -> MergeAttempts:
+    durations = sorted(
+        float(row.duration_ms) for row in rows
+        if row.duration_ms is not None and row.duration_ms > 0
+    )
+    outcomes = Counter(str(row.outcome) for row in rows)
+    return MergeAttempts(outcomes=dict(outcomes), durations=tuple(durations))
+
+
+def attempts_of(
+    window: Datum[list[MergeAttemptRow]], *, hours: int, now: datetime,
+) -> Datum[MergeAttempts]:
+    """The :class:`MergeAttempts` of *window*'s attempts from ``now - hours`` on; unknown stays unknown."""
+    return map_datum(window, lambda rows: _attempts_record(_in_window(rows, hours=hours, now=now)))
+
+
 async def merge_attempts(
-    db: aiosqlite.Connection | None,
+    store: ProjectRunsDb,
     *,
     hours: int = 24,
     now: datetime | None = None,
 ) -> Datum[MergeAttempts]:
-    """Read every merge_attempt in the window with ONE query.
+    """Every merge attempt in the window, from :func:`merge_attempt_window`'s one read.
 
     Args:
-        db: aiosqlite connection, or None (no runs.db is open for the project).
+        store: The project's runs.db; its connection None when none is open.
         hours: Look-back window in hours (default 24).
         now: Reference timestamp for the cutoff. When None, ``datetime.now(UTC)``
             is used. Pass an explicit value to share a timestamp with sibling calls.
@@ -443,29 +544,9 @@ async def merge_attempts(
         a readable empty window is an empty record. With no runs.db, or when
         the read fails, the Datum is UNKNOWN with a reason saying which.
     """
-    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-    if db is None:
-        return _no_runs_db()
-
-    async def _query(conn: aiosqlite.Connection) -> Datum[MergeAttempts]:
-        rows = await conn.execute_fetchall(
-            "SELECT json_extract(data, '$.outcome') AS outcome, duration_ms "
-            "FROM events "
-            "WHERE event_type = 'merge_attempt' AND timestamp >= ?",
-            (_cutoff_iso(hours, now=now),),
-        )
-        outcomes = Counter(row['outcome'] or 'unknown' for row in rows)
-        durations = sorted(
-            float(row['duration_ms']) for row in rows
-            if row['duration_ms'] is not None and row['duration_ms'] > 0
-        )
-        record = MergeAttempts(outcomes=dict(outcomes), durations=tuple(durations))
-        return Datum(record, resolve_now(now), DatumState.FRESH, None, bound)
-
-    return await with_db(
-        db, _query,
-        unknown_datum('the merge_attempt events could not be read from runs.db', bound),
-    )
+    effective_now = resolve_now(now)
+    window = await merge_attempt_window(store, hours=hours, now=effective_now)
+    return attempts_of(window, hours=hours, now=effective_now)
 
 
 # ---------------------------------------------------------------------------
@@ -473,200 +554,172 @@ async def merge_attempts(
 # ---------------------------------------------------------------------------
 
 class RecentMerges(TypedDict):
-    """The newest merge_attempt rows of a window, and how many the window holds."""
+    """The newest merge attempts of a window, and how many the window holds."""
 
     rows: list[dict]
     total: Datum[int]
 
 
+def _recent_row(row: MergeAttemptRow) -> dict:
+    return {
+        'task_id': row.task_id,
+        'run_id': row.run_id,
+        'outcome': str(row.outcome),
+        'duration_ms': row.duration_ms,
+        'timestamp': row.timestamp.isoformat(),
+    }
+
+
+def recent_of(
+    window: Datum[list[MergeAttemptRow]], *, limit: int, hours: int, now: datetime,
+) -> RecentMerges:
+    """The newest ``limit`` of *window*'s attempts from ``now - hours`` on, plus how many there are.
+
+    See :func:`recent_merges` for the shape. Raises ValueError for a
+    ``limit`` below 1.
+    """
+    if limit < 1:
+        raise ValueError(f'recent_merges limit must be at least 1, got {limit}')
+    in_window = map_datum(window, lambda rows: _in_window(rows, hours=hours, now=now))
+    newest = list(reversed(in_window.value or []))[:limit]
+    return {'rows': [_recent_row(row) for row in newest], 'total': map_datum(in_window, len)}
+
+
 async def recent_merges(
-    db: aiosqlite.Connection | None,
+    store: ProjectRunsDb,
     *,
     limit: int,
     hours: int,
     now: datetime | None = None,
 ) -> RecentMerges:
-    """The newest ``limit`` merge_attempt events of the window, plus the window's total.
+    """The newest ``limit`` merge attempts of the window, plus the window's total.
 
-    ``total`` comes from ``COUNT(*) OVER ()`` in the same statement as the
-    rows. The window function is evaluated before ``LIMIT``, so it counts
-    every event in the window, and ``len(rows) <= total`` holds by
-    construction — no second query can see a different window.
+    The rows and ``total`` come from :func:`merge_attempt_window`'s one
+    read, so ``total`` counts every attempt in the window and ``len(rows) <=
+    total`` holds by construction — no second query can see a different
+    window. Newest is by id: the producer appends, so a later attempt has a
+    higher id.
 
     Args:
-        db: Async SQLite connection, or None (no runs.db is open for the
-            project: no rows, and an unknown total).
-        limit: Maximum number of rows to return. Must be at least 1: with
-            ``LIMIT 0`` no row carries the window total, so it would read 0.
-        hours: Look-back window in hours. Only events with
+        store: The project's runs.db; its connection None when none is open
+            (no rows, and an unknown total).
+        limit: Maximum number of rows to return. Must be at least 1: a
+            smaller limit would show no row of a window it counts.
+        hours: Look-back window in hours. Only attempts with
             ``timestamp >= now - hours`` are included.
         now: Reference timestamp for the cutoff window (default:
             ``datetime.now(UTC)``).
 
     Returns ``{'rows': [...], 'total': Datum[int]}``, each row a
     ``{'task_id', 'run_id', 'outcome', 'duration_ms', 'timestamp'}`` dict,
-    newest first. ``total`` is FRESH at *now* when the window was read — a
-    readable empty window is a measured zero — and UNKNOWN, beside no rows,
-    when there is no runs.db or the read fails.
+    newest first, its outcome the recorded string and its timestamp ISO
+    text. ``total`` is FRESH at *now* when the window was read — a readable
+    empty window is a measured zero — and UNKNOWN, beside no rows, when
+    there is no runs.db or the read fails.
 
     Raises:
         ValueError: ``limit`` is less than 1.
     """
     if limit < 1:
         raise ValueError(f'recent_merges limit must be at least 1, got {limit}')
-    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-    if db is None:
-        return {'rows': [], 'total': _no_runs_db()}
+    effective_now = resolve_now(now)
+    window = await merge_attempt_window(store, hours=hours, now=effective_now)
+    return recent_of(window, limit=limit, hours=hours, now=effective_now)
 
-    async def _query(conn: aiosqlite.Connection) -> RecentMerges:
-        rows = list(await conn.execute_fetchall(
-            "SELECT task_id, run_id, "
-            "       json_extract(data, '$.outcome') AS outcome, "
-            "       duration_ms, timestamp, "
-            "       COUNT(*) OVER () AS total "
-            "FROM events "
-            "WHERE event_type = 'merge_attempt' "
-            "  AND timestamp >= ? "
-            "ORDER BY timestamp DESC "
-            "LIMIT ?",
-            (_cutoff_iso(hours, now=now), limit),
-        ))
-        return {
-            'rows': [
-                {
-                    'task_id': row['task_id'],
-                    'run_id': row['run_id'],
-                    'outcome': row['outcome'],
-                    'duration_ms': row['duration_ms'],
-                    'timestamp': row['timestamp'],
-                }
-                for row in rows
-            ],
-            'total': Datum(
-                rows[0]['total'] if rows else 0, resolve_now(now), DatumState.FRESH, None, bound,
-            ),
-        }
 
-    unread: RecentMerges = {
-        'rows': [],
-        'total': unknown_datum('the merge_attempt events could not be read from runs.db', bound),
+# ---------------------------------------------------------------------------
+# 4b. Train lifecycle events — the Train events table
+# ---------------------------------------------------------------------------
+
+class TrainEventBadge(StrEnum):
+    """The badge class a Train events row is drawn with (``badge <value>`` in tabs.jsx)."""
+
+    ok = 'ok'
+    bad = 'bad'
+    warn = 'warn'
+    info = 'info'
+
+
+TRAIN_EVENT_BADGE: Mapping[EventType, TrainEventBadge] = MappingProxyType({
+    EventType.train_started: TrainEventBadge.info,
+    EventType.train_member_deferred: TrainEventBadge.warn,
+    EventType.train_merged: TrainEventBadge.ok,
+    EventType.train_derailed: TrainEventBadge.bad,
+})
+"""The badge of each train lifecycle event type; a test holds it total over
+shared/src/shared/runs_read/merge_lane.py::TRAIN_LIFECYCLE."""
+
+_NO_DETAIL = '—'
+
+
+def train_event_detail(event_type: EventType | str, data: Mapping[str, object]) -> str:
+    """The Train events table's detail text for one event of *event_type* carrying *data*.
+
+    A deferral names its reason and a derailment its reason (a dash when
+    unrecorded); any other event names its members when it lists any.
+    """
+    if event_type == EventType.train_member_deferred:
+        return f"deferred: {data.get('deferred_reason') or _NO_DETAIL}"
+    if event_type == EventType.train_derailed:
+        return f"reason: {data.get('derail_reason') or _NO_DETAIL}"
+    members = data.get('member_task_ids')
+    if isinstance(members, list) and members:
+        return f"members: {', '.join(str(member) for member in members)}"
+    return _NO_DETAIL
+
+
+def _train_event_row(event: EventRow) -> dict:
+    kind = event.event_type
+    badge = TRAIN_EVENT_BADGE.get(kind, TrainEventBadge.info) if isinstance(kind, EventType) else TrainEventBadge.info
+    return {
+        'task_id': event.task_id,
+        'run_id': event.run_id,
+        'event_type': str(kind),
+        'timestamp': event.timestamp.isoformat(),
+        'data': dict(event.data),
+        'badge': badge.value,
+        'detail': train_event_detail(kind, event.data),
     }
-    return await with_db(db, _query, unread)
 
 
 async def recent_train_events(
-    db: aiosqlite.Connection | None,
+    store: ProjectRunsDb,
     *,
-    limit: int = 50,
+    limit: int = TRAIN_EVENTS_CAP,
     hours: int = 168,
     now: datetime | None = None,
 ) -> list[dict]:
-    """Most recent train_* lifecycle events, newest first.
+    """The window's most recent train lifecycle events, newest first.
 
     Args:
-        db: Async SQLite connection, or None (returns []).
+        store: The project's runs.db; its connection None when none is open
+            (returns []).
         limit: Maximum number of rows to return.
         hours: Look-back window in hours (default 168 = 7 days).
         now: Reference timestamp for the cutoff window (default:
             ``datetime.now(UTC)``).
 
-    Returns list of {'task_id', 'run_id', 'event_type', 'timestamp', 'data'} dicts
-    where 'data' is a parsed dict.
+    Returns a list of ``{'task_id', 'run_id', 'event_type', 'timestamp',
+    'data', 'badge', 'detail'}`` dicts: the timestamp ISO text, ``data`` a
+    dict, ``badge`` a :class:`TrainEventBadge` value and ``detail``
+    :func:`train_event_detail`'s text, so the client spells no event type.
+
+    Raises:
+        sqlite3.Error, SchemaTooOld: the store could not be read; the
+            per-project build serves the table empty.
     """
-    if db is None:
+    if store.db is None:
         return []
-
-    async def _query(conn: aiosqlite.Connection) -> list[dict]:
-        since = _cutoff_iso(hours, now=now)
-        sql = (
-            "SELECT task_id, run_id, event_type, timestamp, data "
-            "FROM events "
-            "WHERE event_type IN ("
-            "  'train_started', 'train_member_deferred', "
-            "  'train_merged', 'train_derailed'"
-            ") "
-            "  AND timestamp >= ? "
-            "ORDER BY timestamp DESC "
-            "LIMIT ?"
-        )
-        rows = list(await conn.execute_fetchall(sql, (since, limit)))
-        return [
-            {
-                'task_id': row['task_id'],
-                'run_id': row['run_id'],
-                'event_type': row['event_type'],
-                'timestamp': row['timestamp'],
-                'data': json.loads(row['data'] or '{}'),
-            }
-            for row in rows
-        ]
-
-    return await with_db(db, _query, [])
-
-
-# ---------------------------------------------------------------------------
-# 5. Speculative stats
-# ---------------------------------------------------------------------------
-
-async def speculative_stats(
-    db: aiosqlite.Connection | None,
-    *,
-    hours: int = 24,
-    now: datetime | None = None,
-) -> Datum[dict]:
-    """Hit/discard counts and hit rate for speculative merge events.
-
-    Args:
-        db: aiosqlite connection, or None (no runs.db is open for the project).
-        hours: Look-back window in hours (default 24).
-        now: Reference timestamp for the cutoff. When None, ``datetime.now(UTC)``
-            is used. Pass an explicit value to share a timestamp with sibling calls.
-
-    Returns:
-        One ``Datum`` over ``{'hit_count', 'discard_count', 'total',
-        'hit_rate'}``, FRESH at *now* when the window was read. ``hit_rate`` is
-        None for a zero-attempt window, which has no rate. With no runs.db, or
-        when the read fails, the Datum is UNKNOWN with a reason saying which —
-        never measured-looking zeros.
-    """
-    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-    if db is None:
-        return _no_runs_db()
-
-    async def _query(conn: aiosqlite.Connection) -> Datum[dict]:
-        since = _cutoff_iso(hours, now=now)
-        rows = await conn.execute_fetchall(
-            "SELECT event_type, COUNT(*) AS cnt "
-            "FROM events "
-            "WHERE event_type IN ('speculative_merge', 'speculative_discard') "
-            "  AND timestamp >= ? "
-            "GROUP BY event_type",
-            (since,),
-        )
-        hit_count = 0
-        discard_count = 0
-        for row in rows:
-            if row['event_type'] == 'speculative_merge':
-                hit_count = row['cnt']
-            else:
-                discard_count = row['cnt']
-        total = hit_count + discard_count
-        stats = {
-            'hit_count': hit_count,
-            'discard_count': discard_count,
-            'total': total,
-            'hit_rate': hit_count / total if total > 0 else None,
-        }
-        return Datum(stats, resolve_now(now), DatumState.FRESH, None, bound)
-
-    return await with_db(
-        db, _query,
-        unknown_datum('the speculative-merge events could not be read from runs.db', bound),
+    effective_now = resolve_now(now)
+    events = await run_query_async(
+        store.db,
+        train_lifecycle_events(since=effective_now - timedelta(hours=hours), limit=limit),
     )
+    return [_train_event_row(event) for event in events]
 
 
 # ---------------------------------------------------------------------------
-# 5b. Train throughput stats
+# 5. Train throughput stats
 # ---------------------------------------------------------------------------
 
 class TrainThroughput(TypedDict):
@@ -684,29 +737,62 @@ class TrainThroughput(TypedDict):
     improved: bool
 
 
+def _train_throughput(counts: TrainThroughputCounts) -> TrainThroughput:
+    trains_landed = counts.trains_landed
+    tasks_landed_via_trains = counts.tasks_landed_via_trains
+    train_verifies_per_landed_task = (
+        trains_landed / tasks_landed_via_trains if tasks_landed_via_trains > 0 else 0.0
+    )
+    baseline_solo_landed = counts.solo_done
+    baseline_verifies_per_landed_task = 1.0 if baseline_solo_landed > 0 else 0.0
+    verifies_per_landed_task_delta = baseline_verifies_per_landed_task - train_verifies_per_landed_task
+    train_cas_retry_rate = (
+        counts.train_cas_retries / tasks_landed_via_trains if tasks_landed_via_trains > 0 else 0.0
+    )
+    baseline_cas_retry_rate = (
+        counts.solo_cas_retries / baseline_solo_landed if baseline_solo_landed > 0 else 0.0
+    )
+    # Only report improved=True when there is a real baseline to compare against.
+    # A window with trains but no solo merges has no baseline and should not
+    # report improved=False as a false regression signal.
+    improved = baseline_solo_landed > 0 and trains_landed > 0 and verifies_per_landed_task_delta > 0
+    return {
+        'trains_landed': trains_landed,
+        'tasks_landed_via_trains': tasks_landed_via_trains,
+        'train_verifies_per_landed_task': train_verifies_per_landed_task,
+        'baseline_solo_landed': baseline_solo_landed,
+        'baseline_verifies_per_landed_task': baseline_verifies_per_landed_task,
+        'verifies_per_landed_task_delta': verifies_per_landed_task_delta,
+        'train_cas_retry_rate': train_cas_retry_rate,
+        'baseline_cas_retry_rate': baseline_cas_retry_rate,
+        'cas_retry_rate_delta': baseline_cas_retry_rate - train_cas_retry_rate,
+        'improved': improved,
+    }
+
+
 async def train_throughput_stats(
-    db: aiosqlite.Connection | None,
+    store: ProjectRunsDb,
     *,
     hours: int = 24,
     now: datetime | None = None,
 ) -> Datum[TrainThroughput]:
-    """Throughput amortisation metrics derived from the events table.
+    """Throughput amortisation metrics over the window's train landings and merge attempts.
 
-    Reads train_merged + merge_attempt rows in the look-back window and computes:
-    - trains_landed: count of train_merged events
-    - tasks_landed_via_trains: Σ len(member_task_ids) over train_merged rows
+    The counts are shared/src/shared/runs_read/merge_lane.py::TrainThroughputCounts:
+    - trains_landed: landed trains
+    - tasks_landed_via_trains: Σ members over the landed trains
     - train_verifies_per_landed_task: trains_landed / tasks_landed_via_trains
       (one union verify per landed train; 0.0 when no trains)
-    - baseline_solo_landed: count of merge_attempt(outcome='done', train_id IS NULL)
+    - baseline_solo_landed: done merge attempts that carry no train
     - baseline_verifies_per_landed_task: 1.0 when any solo landed, else 0.0
     - verifies_per_landed_task_delta: baseline − train (positive = amortisation win)
-    - train_cas_retry_rate: train cas_retry count / tasks_landed_via_trains
-    - baseline_cas_retry_rate: solo cas_retry count / baseline_solo_landed
+    - train_cas_retry_rate: train cas_retry attempts / tasks_landed_via_trains
+    - baseline_cas_retry_rate: solo cas_retry attempts / baseline_solo_landed
     - cas_retry_rate_delta: baseline − train
-    - improved: True when verifies_per_landed_task_delta > 0
+    - improved: True when verifies_per_landed_task_delta > 0 over a real baseline
 
     Args:
-        db: aiosqlite connection, or None (no runs.db is open for the project).
+        store: The project's runs.db; its connection None when none is open.
         hours: Look-back window in hours (default 24).
         now: Reference timestamp. When None, uses datetime.now(UTC).
 
@@ -715,121 +801,77 @@ async def train_throughput_stats(
         — a readable empty window is measured zeros. With no runs.db, or when
         the read fails, the Datum is UNKNOWN with a reason saying which.
     """
-    bound = RUNS_DB_READ_FRESHNESS_BOUND_SECONDS
-    if db is None:
-        return _no_runs_db()
+    effective_now = resolve_now(now)
+    read = await _read_leg(
+        store, train_throughput_counts(since=effective_now - timedelta(hours=hours)),
+        'train throughput', effective_now,
+    )
+    return map_datum(read, _train_throughput)
 
-    async def _query(conn: aiosqlite.Connection) -> Datum[TrainThroughput]:
-        since = _cutoff_iso(hours, now=now)
-        # --- train_merged rows ---
-        train_merged_rows = list(await conn.execute_fetchall(
-            "SELECT data, timestamp FROM events "
-            "WHERE event_type = 'train_merged' AND timestamp >= ?",
-            (since,),
-        ))
-        trains_landed = len(train_merged_rows)
-        tasks_landed_via_trains = 0
-        for row in train_merged_rows:
-            try:
-                data = json.loads(row['data'] or '{}')
-                members = data.get('member_task_ids') or []
-                if not isinstance(members, list):
-                    logger.warning(
-                        "train_throughput_stats: member_task_ids is not a list "
-                        "(got %s) at timestamp=%s; skipping row",
-                        type(members).__name__,
-                        row['timestamp'],
-                    )
-                    continue
-                tasks_landed_via_trains += len(members)
-            except Exception as exc:
-                logger.warning(
-                    "train_throughput_stats: failed to parse train_merged data "
-                    "at timestamp=%s: %s; skipping row",
-                    row['timestamp'],
-                    exc,
-                )
 
-        train_verifies_per_landed_task = (
-            trains_landed / tasks_landed_via_trains
-            if tasks_landed_via_trains > 0
-            else 0.0
-        )
+# ---------------------------------------------------------------------------
+# 6. Deep-chain telemetry, summarised by shared/src/shared/chain_telemetry.py
+# ---------------------------------------------------------------------------
 
-        # --- baseline solo merge_attempt(outcome='done', train_id IS NULL) ---
-        solo_rows = list(await conn.execute_fetchall(
-            "SELECT COUNT(*) AS cnt FROM events "
-            "WHERE event_type = 'merge_attempt' "
-            "  AND json_extract(data, '$.outcome') = 'done' "
-            "  AND json_extract(data, '$.train_id') IS NULL "
-            "  AND timestamp >= ?",
-            (since,),
-        ))
-        baseline_solo_landed = solo_rows[0]['cnt'] if solo_rows else 0
-        baseline_verifies_per_landed_task = 1.0 if baseline_solo_landed > 0 else 0.0
+async def chains_in_window(
+    store: ProjectRunsDb,
+    *,
+    hours: int = 24,
+    now: datetime | None = None,
+) -> Datum[ChainTelemetry]:
+    """Summarise the window's deep merge-ahead chains with ONE query.
 
-        verifies_per_landed_task_delta = (
-            baseline_verifies_per_landed_task - train_verifies_per_landed_task
-        )
+    The read is shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window,
+    the windowed reader the orchestrator digest shares: both payload types
+    over the one cutoff, so the items-landed numerator and the deep-verify
+    denominator cover the same span, and every rule (the deep threshold,
+    both rates, the legacy label) is
+    shared/src/shared/chain_telemetry.py::summarize_chain_telemetry's.
 
-        # --- CAS-retry rates ---
-        train_retry_rows = list(await conn.execute_fetchall(
-            "SELECT COUNT(*) AS cnt FROM events "
-            "WHERE event_type = 'merge_attempt' "
-            "  AND json_extract(data, '$.outcome') = 'cas_retry' "
-            "  AND json_extract(data, '$.train_id') IS NOT NULL "
-            "  AND timestamp >= ?",
-            (since,),
-        ))
-        train_retries = train_retry_rows[0]['cnt'] if train_retry_rows else 0
-        train_cas_retry_rate = (
-            train_retries / tasks_landed_via_trains
-            if tasks_landed_via_trains > 0
-            else 0.0
-        )
+    Args:
+        store: The project's runs.db; its connection None when none is open.
+        hours: Look-back window in hours (default 24).
+        now: Reference timestamp for the cutoff. When None, ``datetime.now(UTC)``
+            is used. Pass an explicit value to share a timestamp with sibling calls.
 
-        solo_retry_rows = list(await conn.execute_fetchall(
-            "SELECT COUNT(*) AS cnt FROM events "
-            "WHERE event_type = 'merge_attempt' "
-            "  AND json_extract(data, '$.outcome') = 'cas_retry' "
-            "  AND json_extract(data, '$.train_id') IS NULL "
-            "  AND timestamp >= ?",
-            (since,),
-        ))
-        solo_retries = solo_retry_rows[0]['cnt'] if solo_retry_rows else 0
-        baseline_cas_retry_rate = (
-            solo_retries / baseline_solo_landed
-            if baseline_solo_landed > 0
-            else 0.0
-        )
+    Returns:
+        One ``Datum[ChainTelemetry]``, FRESH at *now* when the window was read.
+        A window with no deep verifies is a measured record with null rates.
+        With no runs.db, or when the read fails, the Datum is UNKNOWN with a
+        reason saying which.
+    """
+    effective_now = resolve_now(now)
+    return await _read_leg(
+        store, chain_telemetry_in_window(since=effective_now - timedelta(hours=hours)),
+        'deep-chain telemetry', effective_now,
+    )
 
-        cas_retry_rate_delta = baseline_cas_retry_rate - train_cas_retry_rate
-        # Only report improved=True when there is a real baseline to compare against.
-        # A window with trains but no solo merges has no baseline and should not
-        # report improved=False as a false regression signal.
-        improved = (
-            baseline_solo_landed > 0
-            and trains_landed > 0
-            and verifies_per_landed_task_delta > 0
-        )
 
-        stats: TrainThroughput = {
-            'trains_landed': trains_landed,
-            'tasks_landed_via_trains': tasks_landed_via_trains,
-            'train_verifies_per_landed_task': train_verifies_per_landed_task,
-            'baseline_solo_landed': baseline_solo_landed,
-            'baseline_verifies_per_landed_task': baseline_verifies_per_landed_task,
-            'verifies_per_landed_task_delta': verifies_per_landed_task_delta,
-            'train_cas_retry_rate': train_cas_retry_rate,
-            'baseline_cas_retry_rate': baseline_cas_retry_rate,
-            'cas_retry_rate_delta': cas_retry_rate_delta,
-            'improved': improved,
-        }
-        return Datum(stats, resolve_now(now), DatumState.FRESH, None, bound)
+# ---------------------------------------------------------------------------
+# 6b. Recent verifies — the Recent verifies list
+# ---------------------------------------------------------------------------
 
-    return await with_db(
-        db, _query,
-        unknown_datum('the train_merged and merge_attempt events could not be read from runs.db', bound),
+async def recent_verifies(
+    store: ProjectRunsDb,
+    *,
+    hours: int = 24,
+    now: datetime | None = None,
+) -> Datum[MergeVerifyActivity]:
+    """The window's newest merge verifies, cancelled verifies and voided verdicts, with totals.
+
+    ONE bounded statement,
+    shared/src/shared/runs_read/merge_lane.py::merge_verify_activity_in_window:
+    at most :data:`RECENT_VERIFY_ROWS_CAP` rows of each type, newest first,
+    and each type's exact window total, on one snapshot. FRESH at *now*;
+    unknown with no runs.db or an unreadable store.
+    """
+    effective_now = resolve_now(now)
+    return await _read_leg(
+        store,
+        merge_verify_activity_in_window(
+            since=effective_now - timedelta(hours=hours), per_type=RECENT_VERIFY_ROWS_CAP,
+        ),
+        'merge verifies', effective_now,
     )
 
 
@@ -908,17 +950,12 @@ def _leg_or_unread(result: _Leg | BaseException, unread: Callable[[str], _Leg], 
     return result
 
 
-@dataclass(frozen=True, slots=True)
-class ProjectRunsDb:
-    """One project's runs.db: the pool's connection to it, None when unopened, and the file it is.
-
-    The connection and the path name one file, so the connection legs and
-    the landing read cannot read two different runs.dbs.
-    """
-
-    label: str
-    db: aiosqlite.Connection | None
-    path: Path
+def _projected(project: Callable[[], _Leg], unread: Callable[[str], _Leg], label: str) -> _Leg:
+    """``project()``, or — when it raises — its leg's unread reading, as :func:`_leg_or_unread` serves."""
+    try:
+        return project()
+    except Exception as exc:
+        return _leg_or_unread(exc, unread, label)
 
 
 def _unread_project(unread: Datum[Any], *, runs_db_present: bool) -> dict:
@@ -928,10 +965,11 @@ def _unread_project(unread: Datum[Any], *, runs_db_present: bool) -> dict:
         'attempts': unread,
         'recent': [],
         'recent_total': unread,
-        'speculative': unread,
         'train_events': [],
         'train_throughput': unread,
         'landing_rate': unread,
+        'chains': unread,
+        'verifies': unread,
         'runs_db_present': runs_db_present,
     }
 
@@ -949,15 +987,22 @@ async def build_per_project_merge_queue(
     per-project gathers also run concurrently across projects via a single
     top-level :func:`asyncio.gather`.
 
-    ``recent`` is the newest :data:`RECENT_MERGES_CAP` merge_attempt rows in
+    ``recent`` is the newest :data:`RECENT_MERGES_CAP` merge attempts in
     the same ``hours`` window every other leg uses, and ``recent_total`` is
     how many that window holds (see :func:`recent_merges`).
 
-    ``depth_timeseries``, ``attempts``, ``recent_total``, ``speculative``,
-    ``train_throughput`` and ``landing_rate`` are Datums: a ``db=None`` project, a
-    leg that raises, or a project whose whole build fails serves them UNKNOWN
-    with a reason rather than zeros that read as measured. ``landing_rate``
-    reads the file at the project's ``path``, not through the connection.
+    ``depth_timeseries``, ``attempts`` and ``recent`` with ``recent_total``
+    are projections of ONE :func:`merge_attempt_window` read per project.
+
+    ``depth_timeseries``, ``attempts``, ``recent_total``, ``train_throughput``,
+    ``landing_rate``, ``chains`` and ``verifies`` are Datums: a ``db=None`` project, an
+    unreadable store, a leg that raises (a malformed row among them, named in
+    the reason), or a project whose whole build fails serves them UNKNOWN
+    with a reason rather than zeros that read as measured. A raising
+    merge-attempt read is a hole in all three of its projections; a raising
+    projection, in its own field only. A train-events leg that raises serves
+    no rows. ``landing_rate`` reads the file at the project's ``path``, not
+    through the connection.
 
     Args:
         project_dbs: Each project's runs.db, labelled ``str(root)``.
@@ -968,13 +1013,15 @@ async def build_per_project_merge_queue(
             for a ``db=None`` project; a label it omits is never assumed absent.
 
     Returns:
-        Dict ``{pid: {depth_timeseries, attempts, recent, recent_total, speculative, train_events, train_throughput, landing_rate, runs_db_present}}``,
+        Dict ``{pid: {depth_timeseries, attempts, recent, recent_total, train_events, train_throughput, landing_rate, chains, verifies, runs_db_present}}``,
         where ``depth_timeseries`` is a ``Datum[ChartData]``, ``attempts`` a
         ``Datum[MergeAttempts]``
         (the shaper projects its outcome chart and latency), ``recent_total``
-        a ``Datum[int]``, ``speculative`` a ``Datum[dict]``,
-        ``train_throughput`` a ``Datum[TrainThroughput]`` and ``landing_rate``
-        a ``Datum[LandingRateSeries]``. ``runs_db_present``
+        a ``Datum[int]``,
+        ``train_throughput`` a ``Datum[TrainThroughput]``, ``landing_rate``
+        a ``Datum[LandingRateSeries]``, ``chains`` a
+        ``Datum[ChainTelemetry]`` and ``verifies`` a
+        ``Datum[MergeVerifyActivity]`` (see :func:`recent_verifies`). ``runs_db_present``
         is False only for a project with no runs.db file, which keeps that
         project out of the client's runs.db totals.
     """
@@ -988,12 +1035,11 @@ async def build_per_project_merge_queue(
         try:
             connection_legs, rate_r = await asyncio.gather(
                 asyncio.gather(
-                    queue_depth_timeseries(db, hours=hours, now=now),
-                    merge_attempts(db, hours=hours, now=now),
-                    recent_merges(db, limit=RECENT_MERGES_CAP, hours=hours, now=now),
-                    speculative_stats(db, hours=hours, now=now),
-                    recent_train_events(db, hours=hours, now=now),
-                    train_throughput_stats(db, hours=hours, now=now),
+                    merge_attempt_window(project, hours=hours, now=now),
+                    recent_train_events(project, hours=hours, now=now),
+                    train_throughput_stats(project, hours=hours, now=now),
+                    chains_in_window(project, hours=hours, now=now),
+                    recent_verifies(project, hours=hours, now=now),
                     return_exceptions=True,
                 ),
                 landing_rate(None if db is None else project.path, hours=hours, now=now),
@@ -1001,30 +1047,43 @@ async def build_per_project_merge_queue(
             )
             if isinstance(connection_legs, BaseException):
                 raise connection_legs
-            depth_r, attempts_r, recent_r, spec_r, train_r, throughput_r = connection_legs
-            depth = _leg_or_unread(depth_r, _unread_leg(pid, 'merge depth'), f'{pid}/depth')
-            attempts = _leg_or_unread(attempts_r, _unread_leg(pid, 'merge attempts'), f'{pid}/attempts')
+            window_r, train_r, throughput_r, chains_r, verifies_r = connection_legs
+            window = _leg_or_unread(
+                window_r, _unread_leg(pid, 'merge attempts'), f'{pid}/merge_attempts',
+            )
+            depth = _projected(
+                lambda: depth_of(window, hours=hours, now=now),
+                _unread_leg(pid, 'merge depth'), f'{pid}/depth',
+            )
+            attempts = _projected(
+                lambda: attempts_of(window, hours=hours, now=now),
+                _unread_leg(pid, 'merge attempts'), f'{pid}/attempts',
+            )
             unread_total = _unread_leg(pid, 'recent merges')
-            recent = _leg_or_unread(
-                recent_r,
+            recent = _projected(
+                lambda: recent_of(window, limit=RECENT_MERGES_CAP, hours=hours, now=now),
                 lambda cause: {'rows': [], 'total': unread_total(cause)},
                 f'{pid}/recent',
             )
-            spec = _leg_or_unread(spec_r, _unread_leg(pid, 'speculative-merge stats'), f'{pid}/speculative')
             train_events_list = safe_gather_result(train_r, [], f'{pid}/train_events')
             train_throughput = _leg_or_unread(
                 throughput_r, _unread_leg(pid, 'train throughput'), f'{pid}/train_throughput',
             )
             rate = _leg_or_unread(rate_r, _unread_leg(pid, 'landing rate'), f'{pid}/landing_rate')
+            chains = _leg_or_unread(chains_r, _unread_leg(pid, 'deep-chain telemetry'), f'{pid}/chains')
+            verifies = _leg_or_unread(
+                verifies_r, _unread_leg(pid, 'merge verifies'), f'{pid}/verifies',
+            )
             return pid, {
                 'depth_timeseries': depth,
                 'attempts': attempts,
                 'recent': recent['rows'],
                 'recent_total': recent['total'],
-                'speculative': spec,
                 'train_events': train_events_list,
                 'train_throughput': train_throughput,
                 'landing_rate': rate,
+                'chains': chains,
+                'verifies': verifies,
                 'runs_db_present': True,
             }
         except Exception as exc:
@@ -1049,48 +1108,61 @@ async def build_per_project_merge_queue(
 _LIVE_DEFAULT_PER_CALL_TIMEOUT = 2.0
 
 
-async def _probe_live_one(
-    client: httpx.AsyncClient,
-    base_url: str,
-    timeout: float,
-) -> dict:
-    """Probe one orchestrator's get_merge_queue tool; return a result dict.
+def _verifying_now_unknown(why: str) -> Datum[VerifyingNow]:
+    return unknown_datum(
+        f'the live get_merge_queue probe failed: {why}', LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
+    )
 
-    On transport/timeout failure (or when the tool result itself contains an
-    'error' key, meaning the orchestrator/worker is not running), returns
-    {entries: [], reachable: False, error: <message>}.  An authoritative empty
-    queue (entries=[], no error) returns {entries: [], reachable: True}.
 
-    *timeout* bounds the probe at two complementary layers: it is threaded
-    into ``mcp_tool_call`` so it reaches ``client.post`` (bounding
-    connect/read/write *and pool acquisition* on the shared client), while
-    the enclosing ``asyncio.wait_for`` still bounds the operation as a whole
-    — a cold session performs three posts, so the per-request layer alone
-    would permit roughly 3x *timeout*. That enclosing bound sits at
-    ``memory.py::enclosing_deadline(timeout)``, strictly above the
-    per-request budget, so the transport's own exception is not pre-empted.
+def _verifying_now_of(result: Mapping[str, object], now: datetime) -> Datum[VerifyingNow]:
+    """The "Verifying now" reading of one reachable reply, stamped at *now*.
+
+    The projection is ``dashboard/src/dashboard/data/merge_chains.py::project_verifying_now``;
+    a reply it cannot read is ``unknown`` with its reason, which names the key.
     """
     try:
-        result = await asyncio.wait_for(
-            mcp_tool_call(client, base_url, 'get_merge_queue', {}, timeout=timeout),
-            timeout=enclosing_deadline(timeout),
-        )
-    except (TimeoutError, httpx.HTTPError, OSError, ValueError) as exc:
-        detail = describe_exc(exc)
-        logger.debug('get_merge_queue failed for %s: %s', base_url, detail)
-        return {'entries': [], 'reachable': False, 'error': detail, 'metrics': None}
-    # Guard against unexpected non-dict results (e.g. a list)
-    if not isinstance(result, dict):
-        return {'entries': [], 'reachable': False, 'error': 'unexpected result type', 'metrics': None}
-    # Orchestrator/worker not running → result dict has an 'error' key
-    if 'error' in result:
-        return {'entries': [], 'reachable': False, 'error': result['error'], 'metrics': None}
-    raw_entries = result.get('entries') or []
+        reading = project_verifying_now(result)
+    except ReplyUnreadable as exc:
+        return unknown_datum(exc.reason, LIVE_QUEUE_FRESHNESS_BOUND_SECONDS)
+    return Datum(reading, now, DatumState.FRESH, None, LIVE_QUEUE_FRESHNESS_BOUND_SECONDS)
+
+
+def project_live_queue(reply: object, *, now: datetime) -> dict:
+    """The live queue one ``get_merge_queue`` reply carries, stamped at *now*.
+
+    Returns ``{entries, reachable: True, metrics, verifying_now}``; an
+    authoritative empty queue has ``entries == []``. ``verifying_now`` is the
+    same reply's "Verifying now" Datum (PRD ``plans/merge-chain-visibility-prd.md``
+    D20). Raises ``ValueError`` for a reply it cannot read: a non-object, an
+    ``error`` (the orchestrator's text, verbatim) or a non-object entry.
+    """
+    if not isinstance(reply, dict):
+        raise ValueError(f'get_merge_queue replied with a {type(reply).__name__}, not an object')
+    if 'error' in reply:
+        raise PreformattedFanoutError(str(reply['error']))
+    raw_entries = reply.get('entries') or []
+    for index, entry in enumerate(raw_entries):
+        if not isinstance(entry, dict):
+            raise ValueError(
+                f'get_merge_queue entry {index} is a {type(entry).__name__}, not an object',
+            )
     return {
         'entries': [_normalize_entry(e) for e in raw_entries],
         'reachable': True,
         # ι=1894: carry through the live metrics emitted by SpeculativeMergeWorker
-        'metrics': result.get('metrics'),
+        'metrics': reply.get('metrics'),
+        'verifying_now': _verifying_now_of(reply, now),
+    }
+
+
+def _unreachable(failure: FanoutFailureKind, error: str) -> dict:
+    return {
+        'entries': [],
+        'reachable': False,
+        'error': error,
+        'failure': failure.value,
+        'metrics': None,
+        'verifying_now': _verifying_now_unknown(error),
     }
 
 
@@ -1099,26 +1171,24 @@ async def fetch_live_merge_queues(
     escalation_urls: dict[str, str],
     *,
     per_call_timeout: float = _LIVE_DEFAULT_PER_CALL_TIMEOUT,
+    now: datetime | None = None,
 ) -> dict[str, dict]:
-    """Fan out get_merge_queue to every escalation URL concurrently.
+    """Ask every escalation URL for get_merge_queue concurrently.
 
-    Returns ``{project_label: {entries, reachable, [error]}}``.  Keys match
-    the labels from ``config.escalation_urls`` (project label —
-    ``dashboard/project_labels.py::ProjectLabels``).  Failures
-    (transport errors, timeouts, or orchestrator/worker down) produce
-    ``{entries: [], reachable: False, error: ...}`` — an authoritative empty
-    queue produces ``{entries: [], reachable: True}``.
+    Returns ``{project_label: {entries, reachable, metrics, verifying_now}}``,
+    keyed as ``config.escalation_urls`` (project label —
+    ``dashboard/project_labels.py::ProjectLabels``). A label that could not be
+    read is ``{entries: [], reachable: False, error, failure, metrics: None,
+    verifying_now: unknown}``. Every reading is stamped at *now*, resolved once
+    here so the whole fan-out shares the caller's instant.
     """
-    if not escalation_urls:
-        return {}
-    labels = list(escalation_urls.keys())
-    urls = [escalation_urls[lbl] for lbl in labels]
-    base_urls = [u.removesuffix('/mcp').rstrip('/') for u in urls]
-    results = await asyncio.gather(
-        *(_probe_live_one(client, base, per_call_timeout) for base in base_urls),
-        return_exceptions=False,
+    probed_at = resolve_now(now)
+    readings = await probe_escalation_urls(
+        client, escalation_urls, 'get_merge_queue', {},
+        functools.partial(project_live_queue, now=probed_at),
+        per_call_timeout=per_call_timeout,
     )
-    return dict(zip(labels, results, strict=True))
+    return {label: reading.value_or(_unreachable) for label, reading in readings.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1135,6 +1205,15 @@ class ActiveQueue:
     in_queue: Datum[int]
     entries: list[dict]
     probe_configured: bool
+
+
+def _no_probe_reason(label: str) -> str:
+    """Why *label* has no live reading: no probe is configured for it.
+
+    The one wording :func:`resolve_active` and :func:`resolve_verifying_now`
+    both serve, since both read the same absent probe.
+    """
+    return f'no live get_merge_queue probe is configured for {label}'
 
 
 def resolve_active(
@@ -1158,10 +1237,7 @@ def resolve_active(
     live = live_map.get(label)
     if live is None:
         return ActiveQueue(
-            unknown_datum(
-                f'no live get_merge_queue probe is configured for {label}',
-                LIVE_QUEUE_FRESHNESS_BOUND_SECONDS,
-            ),
+            unknown_datum(_no_probe_reason(label), LIVE_QUEUE_FRESHNESS_BOUND_SECONDS),
             [],
             probe_configured=False,
         )
@@ -1174,6 +1250,22 @@ def resolve_active(
         )
     why = f'the live get_merge_queue probe for {label} failed: {live.get("error")}'
     return ActiveQueue(_last_sample(history, why), [], probe_configured=True)
+
+
+def resolve_verifying_now(
+    label: str, live_map: Mapping[str, Mapping[str, Any]],
+) -> Datum[VerifyingNow]:
+    """*label*'s "Verifying now" Datum: its probe's, or ``unknown`` with no probe.
+
+    *live_map* is :func:`fetch_live_merge_queues`' answer, whose every result
+    carries ``verifying_now``. No history backs it: no chain history is
+    persisted (PRD ``plans/merge-chain-visibility-prd.md`` D20), so a failed
+    probe stays ``unknown`` rather than serving a last sample.
+    """
+    live = live_map.get(label)
+    if live is None:
+        return unknown_datum(_no_probe_reason(label), LIVE_QUEUE_FRESHNESS_BOUND_SECONDS)
+    return live['verifying_now']
 
 
 def _last_sample(history: Mapping[str, Sequence[Any]], why: str) -> Datum[int]:

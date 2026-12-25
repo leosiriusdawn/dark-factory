@@ -68,9 +68,14 @@ def frontier_tip(entries: Sequence[InflightEntry]) -> str | None:
     return None
 
 
-def _verify_alive(entry: InflightEntry) -> bool:
+def _can_still_land(entry: InflightEntry) -> bool:
+    """Whether *entry* can still land on a verdict: its vouch, or its own verify running or green."""
+    if entry.gate is not None:
+        return False
+    if entry.lands_on_vouch:
+        return True
     task = entry.verify_task
-    if entry.gate is not None or task is None or task.cancelled():
+    if task is None or task.cancelled():
         return False
     if not task.done():
         return True
@@ -101,7 +106,7 @@ def _owner_refusal(
 ) -> RemergeReason | None:
     """Why the entry at *at* cannot anchor a successor, or None when it can:
     its successor base is dead, an entry up to it breaks the chain or is
-    vacated, or its own verify is no longer alive."""
+    vacated, or it can no longer land on a verdict."""
     if entry_successor_base(frontier[at]) in dead_bases:
         return RemergeReason.TIP_DEAD
     chain = frontier[:at + 1]
@@ -109,7 +114,7 @@ def _owner_refusal(
         return RemergeReason.TIP_DEAD
     if any(entry.vacated for entry in chain):
         return RemergeReason.TIP_VACATED
-    if not _verify_alive(frontier[at]):
+    if not _can_still_land(frontier[at]):
         return RemergeReason.TIP_VERIFY_DEAD
     return None
 
@@ -162,8 +167,9 @@ def choose_remerge_base(
 ) -> RemergeBase:
     """Anchor on the newest live *frontier* entry, else fall to main with the reason.
 
-    Live means: its successor base is not main and not dead, its verify is
-    alive, and every entry up to it is chain-intact and not vacated.
+    Live means: its successor base is not main and not dead, it can still
+    land on a verdict (its vouch, or its own verify running or green), and
+    every entry up to it is chain-intact and not vacated.
     *frontier* is ordered oldest first.  A live tip still falls to main when
     no permit is available, since a stacked item must hold one.
     """

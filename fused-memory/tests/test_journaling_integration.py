@@ -20,9 +20,9 @@ from fused_memory.backends.llm_token_usage import (
     AttributingTokenUsageTracker,
     measure_llm_tokens,
 )
-from fused_memory.middleware import dead_letter_escalator
 from fused_memory.models.enums import MemoryCategory
 from fused_memory.models.memory import ClassificationResult
+from fused_memory.services import dead_letter_escalator
 from fused_memory.services.queued_writes import QueuedMem0Fact
 from fused_memory.services.write_journal import WriteJournal
 from fused_memory.utils.validation import InputValidationError

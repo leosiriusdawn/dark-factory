@@ -761,7 +761,7 @@ class TestTheUuidPrefixOverrideNeverReachesPersistence:
                 'id': '7',
                 'project_root': _PROJECT_ROOT,
                 'description': description,
-                'metadata': _overriding(as_json=as_json),
+                'metadata': _overriding(as_json=as_json), 'metadata_mode': 'merge',
             },
         )
 

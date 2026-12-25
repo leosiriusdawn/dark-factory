@@ -24,7 +24,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
@@ -53,6 +53,7 @@ from orchestrator.merge_lane.types import (
 )
 from orchestrator.merge_lane.vouching_verdict import LandingAttribution, VouchingVerdict
 from orchestrator.merge_lane.worker import GroupMergeRequest, MergeRequest, patch_content_contained
+from orchestrator.task_priority import TaskPriority
 
 pytestmark = pytest.mark.medium
 
@@ -622,6 +623,22 @@ class TestRecoveryFinalizesAProvenLanding:
         assert store.load() == []
         assert _drop_log_verdicts(caplog) == [True]
 
+    async def test_a_proven_landing_reports_the_restart_recovery_route(
+        self, tmp_path: Path,
+    ) -> None:
+        """The journal does not carry the request's route, so recovery's row
+        names the door every recovered request reports (task 7925)."""
+        config, store, req = _journaled_on_main(tmp_path)
+        event_store = EventStore(tmp_path / 'runs.db', 'run-restart')
+
+        await _recover_journal(
+            store, config, _git_ops_with_on_main('task/7810', _LANDED_SHA),
+            event_store, {req.task_id: _landed_row(req.task_id, req.request_id)}.get,
+        )
+
+        [row] = event_store.fetch_events_by_type(EventType.merge_finalized)
+        assert (row['data']['state'], row['data']['source']) == ('done', 'restart-recovery')
+
     @pytest.mark.parametrize(
         ('row_is_this_requests', 'advanced_on_main', 'with_lookup', 'with_event_store'),
         [
@@ -726,6 +743,36 @@ class TestRecoveryFinalizesAProvenLanding:
 # ---------------------------------------------------------------------------
 
 
+async def _recovered_queued_rows(
+    tmp_path: Path,
+    *,
+    registry: InFlightMergeRegistry | None,
+    task_ids: tuple[str, ...],
+    **recover_kwargs: Any,
+) -> list[dict]:
+    """The merge_queued rows ``recover_pending_merges`` writes for one journaled
+    request per *task_ids*, called with *recover_kwargs*."""
+    config = _real_config(tmp_path)
+    wt = tmp_path / 'wt'
+    wt.mkdir()
+    store = MergeQueueStore(tmp_path / 'merge_queue.json')
+    for task_id in task_ids:
+        store.record(_make_req(task_id, task_id, wt, config))
+    event_store = EventStore(tmp_path / 'runs.db', 'run-recovery')
+
+    await recover_pending_merges(
+        store, asyncio.Queue(), _git_ops_with_on_main(), config, event_store=event_store,
+        main_branch='main', branch_prefix='task/', registry=registry,
+        enqueue_merge_request=enqueue_merge_request,
+        select_recovery_winner=select_recovery_winner,
+        **recover_kwargs,
+    )
+    return [
+        row.get('data') or {}
+        for row in event_store.fetch_events_by_type_all_runs(EventType.merge_queued)
+    ]
+
+
 @pytest.mark.asyncio
 class TestRecoveryRecordsThePipelineDepth:
     """Every recovered request's merge_queued row carries the merge worker's
@@ -733,25 +780,10 @@ class TestRecoveryRecordsThePipelineDepth:
     phase 2b alike."""
 
     async def _recover(self, tmp_path: Path, *, registry: InFlightMergeRegistry | None) -> list[dict]:
-        config = _real_config(tmp_path)
-        wt = tmp_path / 'wt'
-        wt.mkdir()
-        store = MergeQueueStore(tmp_path / 'merge_queue.json')
-        for task_id in ('5622a', '5622b'):
-            store.record(_make_req(task_id, task_id, wt, config))
-        event_store = EventStore(tmp_path / 'runs.db', 'run-5622')
-
-        await recover_pending_merges(
-            store, asyncio.Queue(), _git_ops_with_on_main(), config, event_store=event_store,
-            main_branch='main', branch_prefix='task/', registry=registry,
-            enqueue_merge_request=enqueue_merge_request,
-            select_recovery_winner=select_recovery_winner,
+        return await _recovered_queued_rows(
+            tmp_path, registry=registry, task_ids=('5622a', '5622b'),
             pipeline_depth=lambda: 9,
         )
-        return [
-            row.get('data') or {}
-            for row in event_store.fetch_events_by_type_all_runs(EventType.merge_queued)
-        ]
 
     async def test_phase_2a_without_a_registry(self, tmp_path: Path) -> None:
         rows = await self._recover(tmp_path, registry=None)
@@ -762,6 +794,28 @@ class TestRecoveryRecordsThePipelineDepth:
         rows = await self._recover(tmp_path, registry=InFlightMergeRegistry())
 
         assert [row['queue_depth'] for row in rows] == [9, 9]
+
+
+@pytest.mark.asyncio
+class TestRecoveryRecordsTheTaskTier:
+    """Every recovered request's merge_queued row carries its task's tier
+    (task 10118), on the no-registry phase 2a and the registry phase 2b alike."""
+
+    async def _recover(self, tmp_path: Path, *, registry: InFlightMergeRegistry | None) -> list[dict]:
+        return await _recovered_queued_rows(
+            tmp_path, registry=registry, task_ids=('42',),
+            task_priority=lambda task_id: TaskPriority(tier='high', pinned=False, base_tier='high'),
+        )
+
+    async def test_phase_2a_without_a_registry(self, tmp_path: Path) -> None:
+        [row] = await self._recover(tmp_path, registry=None)
+
+        assert (row['tier'], row['pinned']) == ('high', False)
+
+    async def test_phase_2b_with_a_registry(self, tmp_path: Path) -> None:
+        [row] = await self._recover(tmp_path, registry=InFlightMergeRegistry())
+
+        assert (row['tier'], row['pinned']) == ('high', False)
 
 
 # ---------------------------------------------------------------------------
@@ -1085,10 +1139,11 @@ class TestRecoverPendingMergesRegistryDedup:
         PEER (never a second enqueued work item), its journal record is removed,
         and it is counted as coalesced.
 
-        Also locks suggestion-2 alias correctness: on the acquire-False path
-        BOTH the winner and the loser alias onto the ACTUAL in-flight primary's
-        request_id — not the winner's — matching
-        ``coalesce_or_enqueue_merge_request`` (a durable poll on any coalesced id
+        Also locks suggestion-2 correctness: on the acquire-False path BOTH
+        the winner and the loser are absorbed by the ACTUAL in-flight
+        primary — they appear in its entry's absorbed_request_ids, which its
+        merge_finalized row publishes — not by the winner, matching
+        ``dedupe_merge_request`` (a durable poll on any coalesced id
         must resolve to the real primary outcome)."""
         config = _real_config(tmp_path)
         wt = tmp_path / 'wt'
@@ -1108,20 +1163,13 @@ class TestRecoverPendingMergesRegistryDedup:
             request_id='mr-preexisting', source='mcp', snapshot_tip='sha-same',
         )
 
-        # Capture retention.record_alias(alias_id, primary_request_id) calls.
-        aliases: list[tuple[str, str]] = []
-
-        class _FakeRetention:
-            def record_alias(self, alias_id: str, primary_request_id: str) -> None:
-                aliases.append((alias_id, primary_request_id))
-
         git_ops = self._make_git_ops(full_branch='task/5326')
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
 
         report = await recover_pending_merges(
             store, queue, git_ops, config, event_store=None,
             main_branch='main', branch_prefix='task/',
-            registry=registry, retention=_FakeRetention(),
+            registry=registry,
             enqueue_merge_request=enqueue_merge_request,
             select_recovery_winner=select_recovery_winner,
         )
@@ -1138,6 +1186,14 @@ class TestRecoverPendingMergesRegistryDedup:
         assert len(entry.waiters) == 3, (
             f'Expected primary+2 peers; got {len(entry.waiters)}'
         )
+
+        # Suggestion-2: winner AND loser are absorbed by the ACTUAL primary
+        # ('mr-preexisting'), never by the winner's own request_id.
+        absorbed = entry.absorbed_request_ids()
+        assert set(absorbed) == {req1.request_id, req2.request_id}, (
+            f'both recovered ids must be absorbed by the pre-existing primary; got {absorbed}'
+        )
+        assert 'mr-preexisting' not in absorbed
 
         # Both recovered journal records were removed (winner + loser).
         remaining_ids = {r.request_id for r in store.load()}
@@ -1156,13 +1212,6 @@ class TestRecoverPendingMergesRegistryDedup:
         assert all(f.done() and f.result() is sentinel for f in peer_futures), (
             'both coalesced requesters must resolve with the primary outcome'
         )
-
-        # Suggestion-2: winner AND loser alias onto the ACTUAL primary
-        # ('mr-preexisting'), never onto the winner's own request_id.
-        assert set(aliases) == {
-            (req1.request_id, 'mr-preexisting'),
-            (req2.request_id, 'mr-preexisting'),
-        }, f'both recovered ids must alias onto the pre-existing primary; got {aliases}'
 
 
 # ---------------------------------------------------------------------------

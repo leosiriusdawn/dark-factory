@@ -1004,6 +1004,17 @@ tainted. The ladder, in order:
 
 - `cap_hit`, `auth_failed`, `model_not_found`: refused before the model answered.
 - An `OK` outcome is never a refusal.
+- `mcp_unregistered`: a required per-invocation MCP server (plan-tools,
+  verdict-tools) never registered, so the candidate lacked its contract tools
+  from turn one. Three sources stamp `AgentResult.unregistered_mcp_servers`:
+  the Claude session transcript (`session_mcp_registration.py`), ZCode's
+  run-home log (`zcode_backend.py::unregistered_mcp_servers`), and a
+  prestarted server that never answered its readiness ping, in which case
+  zcode is never launched and no log exists
+  (`zcode_backend.py::mcp_not_ready_result`). It ranks above
+  `api_error`, `server_error`, `wedge` and `launch_failed` for the reason
+  `shared/agent_failure.py::classify_agent_failure` ranks it second: the
+  missing server explains every later symptom of the run.
 - `api_error`: a body-less HTTP 429. 429 is excluded from `AuthFailed` because it
   normally carries a cap body; without this arm a body-less one would go
   unmarked. It precedes the wedge tier, so a 429 that also timed out with zero
@@ -1013,8 +1024,18 @@ tainted. The ladder, in order:
   CLI is a provider outage, not a local wedge (the 2026-07-29 incident).
 - `wedge`: a full timeout with zero transcript turns produced no answer at all;
   scoring it `0.0` would be the fabricated zero this exists to remove.
-- Anything else (`NearCap`, `CliLocalError`, an unclassified failure) is not a
-  refusal.
+- `launch_failed`: the CLI child exited before any model turn — empty stdout
+  (or the claude CLI's input-required rejection), not timed out, no transcript
+  turns, the shape
+  `orchestrator/src/orchestrator/zero_work_failure.py::is_zero_work_failure`
+  defines. Its reason is the first stderr line mentioning `error` (a crashed
+  JS runtime prints its stack frames and version banner after the error),
+  else the last stderr line. It ranks last, so a cap, auth,
+  model-not-found, 429 or 5xx signal on the same result keeps its own cause
+  (task 14739).
+- Anything else (`NearCap`, a `CliLocalError` on a run that produced output,
+  an unclassified failure) is not a refusal. A `CliLocalError` marker on a
+  zero-work run is the `launch_failed` tier.
 
 The runner adds the causes no `AgentResult` can show: `timeout`,
 `cap_exhausted` (every account stayed capped past the shared cap-wait patience),
@@ -1105,7 +1126,9 @@ refusals. A record has stage `workflow` and names the role in its reason:
 
 There is one stage rather than one per role, because role names are
 open-ended (`reviewer_<name>` comes from config). An ordinary content failure,
-such as a debugger that ran and did not fix the tests, yields no record.
+such as a debugger that ran and did not fix the tests, yields no record. A
+role whose child died before any model turn is recorded as `launch_failed`, so
+it taints the cell like any other refusal.
 
 **Stamping.** `metrics.py::workflow_taint_stamps` turns the records into
 `invocation_errors` (the records, or `None`) and `cap_tainted`.
@@ -1762,7 +1785,8 @@ architect is invoked and its attempt recorded as a frozen `ArchitectAttempt`:
 outcome, plan, declines, usage, resolved architect cost and, when something
 went wrong, one architect `Unmeasured`. The reference diff is read
 (`read_reference_diff`). `classify_attempt` decides how the plan is scored.
-The plan judge is asked (`judge_plan`) only when that decision is `JUDGE`.
+The plan judge is asked (`judge_plan`) only when that decision is `JUDGE`,
+and it is handed the cell's usage gate, the one the architect rode (task 14765).
 `assemble_metrics` builds the persisted `EvalMetrics`, and
 `log_architect_cell` writes the route's warning and the completion line.
 `classify_attempt` and `assemble_metrics` are pure. Every effect boundary of a
@@ -1862,7 +1886,7 @@ Per row, and why the line falls there (the general recorded-vs-tainted
 argument is in "Unmeasured cells: typed causes" above):
 
 - A transport refusal (cap hit, auth failure, model not found, body-less 429,
-  5xx, zero-output wedge), cap exhaustion or a harness error, with no scorable
+  5xx, zero-output wedge, launch failure), cap exhaustion or a harness error, with no scorable
   plan, is tainted. The candidate was never asked, and charging a schedule,
   a configuration or our own crash to it would be a fabricated score. "No
   scorable plan" covers an absent artifact and the header-only stub
@@ -1927,20 +1951,23 @@ Code: `orchestrator/src/orchestrator/evals/eval_gate.py`
 and `reviewer_trial/__main__.py::campaign`.
 
 **Why an eval invoke is gated at all (eval-revival φ).** Ungated, a capped
-account refuses the architect outright and the cell is recorded `cap_tainted`,
-so it is excluded from the reported mean. The 2026-07-28 architect wave lost
-about 40% of its cells that way (37 blocked). Exclusion is not neutral: the
-costlier candidate runs longer, is more cap-exposed, and so loses more cells
-than its cheaper rival. The surviving cells are then a biased sample, and the
-comparison the campaign exists to make is silently wrong. Failing over to a
-healthy account measures the candidate instead of the schedule.
+login is waited out at its reset by the retry loop and re-dispatched (task
+14766, Leo's rule of 2026-12-20: an invocation never ends on a cap; see
+`shared/src/shared/cli_invoke.py`'s module docstring). Before that rule an
+ungated cap refused the architect outright and the cell was recorded
+`cap_tainted`: the 2026-07-28 architect wave lost about 40% of its cells that
+way (37 blocked), and since the costlier candidate runs longer and is more
+cap-exposed, the surviving cells were a biased sample. Gating now buys
+failover to a healthy account: a shorter wall clock, and less cap exposure
+for the costlier candidate, rather than the difference between measured and
+refused.
 
 **One builder.** `build_eval_usage_gate` is the single construction every eval
 entry point uses. It replaced three byte-identical copies, the shape that
 drifts: the zero-account degrade below would otherwise have had to be
 remembered in three places. It comes back ungated (`None`) three ways, all
-warn-and-degrade rather than raise. Losing failover costs cells, but raising
-costs the whole campaign, for a reason that has nothing to do with the
+warn-and-degrade rather than raise. Losing failover costs wall clock (a cap
+waits out its reset), but raising costs the whole campaign, for a reason that has nothing to do with the
 candidate under test.
 
 1. `usage_cap.enabled=False`. This is a real production configuration: a
@@ -1965,7 +1992,8 @@ candidate under test.
 
 **The three readings of a `usage_gate=` argument (`InjectedGate`, task 4427).**
 A `UsageGate` is a live gate a campaign owner handed down. `None` is a campaign
-owner that is deliberately ungated: run without failover and do not build one.
+owner with no account pool: run without failover (a cap is still waited out
+by the retry loop) and do not build one.
 `GATE_UNSET`, the default, means nobody supplied anything: build a gate and own
 it. A plain `None` default cannot express this, because `build_eval_usage_gate`
 legitimately returns `None` three ways. A campaign whose gate degraded would
@@ -1995,9 +2023,16 @@ touches nothing.
   complete by then, so a failing `shutdown()` logs and never turns a finished
   result into a raise.
 
-In the architect cell the owned gate wraps only the `invoke_with_cap_retry`
-call, the one call that uses it. A harness error before the invoke therefore
-builds no gate at all.
+In the architect cell the gate spans the whole cell
+(`runner.py::run_architect_eval`). The architect's `invoke_with_cap_retry` and
+the plan judge's `measured_call` both ride it, so a capped judge fails over on
+the cell's cap state instead of only waiting out its login's reset (task
+14765). An owned gate is therefore built before the worktree is cut, even for
+a cell that fails before its invoke. Building it also sits outside the
+architect call's harness-error handling, so a gate factory that raises
+propagates out of the cell and no cell is persisted. The production factory,
+`eval_gate.py::build_eval_usage_gate`, catches its own construction failure
+and degrades to `None`, so only an injected factory can raise here.
 
 **One gate per campaign (`campaign_usage_gate`).** A campaign is any loop that
 runs several cells in one process. It builds through `owned_usage_gate`, so

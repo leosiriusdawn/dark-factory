@@ -279,11 +279,11 @@ class TestFetchTasksNarrowing:
         """
         import inspect
 
-        import dashboard.data.memory as memory_mod
+        import dashboard.data.mcp_client as mcp_client_mod
         import dashboard.data.tasks as tasks_mod
 
         mcp_default = inspect.signature(
-            memory_mod.mcp_tool_call
+            mcp_client_mod.mcp_tool_call
         ).parameters['timeout'].default
         assert isinstance(mcp_default, (int, float))
         assert mcp_default > tasks_mod.DEFAULT_PER_CALL_TIMEOUT, (

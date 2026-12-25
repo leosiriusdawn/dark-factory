@@ -25,29 +25,9 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import assert_never
 
-# Self-bootstrap for standalone `python scripts/legibility/census.py` runs
-# -- must run BEFORE the `legibility.*` imports below, since a direct
-# script invocation puts only scripts/legibility/ (not scripts/) on
-# sys.path. Skipped under pytest/normal package import: __name__ is
-# 'legibility.census' or 'census', never '__main__' (mirrors
-# sampling.py:37-38).
-if __name__ == '__main__':
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-# Bind `shared` and `orchestrator` to the SAME checkout as this script via a
-# __file__-relative path, never the MAIN checkout an editable install puts on
-# sys.path (tasks 2881/2882/3329). Unconditional, not inside the `__main__`
-# guard above, so it holds under pytest and package import too;
-# `orchestrator.agents.code_quality` renders the synthesis prompt's quality
-# definition (docs/quality-findings-contract.md §10).
-_SHARED_SRC = Path(__file__).resolve().parents[2] / "shared" / "src"
-if str(_SHARED_SRC) not in sys.path:
-    sys.path.insert(0, str(_SHARED_SRC))
-_ORCH_SRC = Path(__file__).resolve().parents[2] / "orchestrator" / "src"
-if str(_ORCH_SRC) not in sys.path:
-    sys.path.insert(0, str(_ORCH_SRC))
-
-from legibility import (  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import _checkout as _checkout
+from legibility import (
     alarm,
     census_headroom,
     census_identity,
@@ -68,7 +48,7 @@ from legibility import (  # noqa: E402
     synthesis,
     task_store,
 )
-from orchestrator.agents import code_quality  # noqa: E402
+from orchestrator.agents import code_quality
 
 logger = logging.getLogger("legibility.census")
 

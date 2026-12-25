@@ -83,10 +83,13 @@ def mcp_server(memory_service, task_interceptor):
 
 _COLD_START = {
     'skip_counts': {},
+    'passed_over_counts': {},
     'parks': {},
     'park_stacks': {},
     'pin_reservations': {},
     'effective_priorities': {},
+    'pin_orders': {},
+    'base_tiers': {},
     'pin_queue': [],
     'start_first_queue': [],
     'overrides': {},
@@ -223,7 +226,14 @@ class TestGetSchedulerStateTool:
         age = result.pop('snapshot_age_s')
         assert isinstance(age, float)
         assert age > 0
-        expected = {**_COLD_START, **synthetic}
+        expected = {
+            **_COLD_START,
+            **synthetic,
+            'pin_queue': [{'task_id': 'T3', 'order': 1, 'source': None}],
+            'overrides': {'T1': {'boost_tier': 'high', 'pinned': False,
+                                 'reserve_now': False, 'ttl_until': None,
+                                 'source': None, 'pin_order': None}},
+        }
         del expected['snapshot_age_s']
         assert result == expected
 

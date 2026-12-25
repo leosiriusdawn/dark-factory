@@ -60,7 +60,7 @@ tasks:
         verdict: PASS
         delivered_check:
           kind: grep
-          pattern: "orchestrator-startup-crash-loop"
+          pattern: "Sentinel\\.ORCHESTRATOR_STARTUP_CRASH_LOOP"
           paths: ["orchestrator/src/orchestrator/"]
           expect: present
       - name: "runs-startup-completed-at-column"

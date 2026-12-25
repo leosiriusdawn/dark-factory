@@ -42,9 +42,9 @@ from fused_memory.maintenance.overtaken_claim_server import (
     TaskFactsView,
     TaskLookup,
 )
-from fused_memory.memory_metadata import declaration
+from fused_memory.memory_metadata import child_parent_id, declaration
 from fused_memory.models.enums import MEM0_PRIMARY, MemoryCategory
-from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY, child_parent_id
+from fused_memory.server.grouped_read import CONTESTED_METADATA_KEY
 from fused_memory.utils.referent_resolution import qualified_referent
 
 AGENT_ID = 'overtaken-claims-adjudicator'

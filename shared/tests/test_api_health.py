@@ -992,3 +992,137 @@ class TestStaleEvidence:
             assert gate.is_degraded is True
         assert isinstance(opened, Open)
         assert opened.stats.failures == 8, 'the carried evidence was rewritten by a read'
+
+
+class TestRetune:
+    """task 3327 step-1: a LIVE gate takes new thresholds without losing its state.
+
+    The orchestrator's ``api_health`` config block is hot-reloadable, but the
+    gate copies its thresholds at construction.  ``retune`` is how a reloaded
+    threshold reaches the live breaker; reconstructing the gate instead would
+    discard a tripped state and its window.
+    """
+
+    async def test_lowered_min_failures_trips_on_the_next_report(self) -> None:
+        gate, _mono, _wall = _gate()
+        # 4 failures across 3 tasks: rate and breadth breached, count (8) is not.
+        state = await _report_failures(gate, 4)
+        assert isinstance(state, Closed)
+
+        gate.retune(
+            window_secs=600.0,
+            min_failures=4,
+            min_distinct_tasks=3,
+            failure_rate_threshold=0.5,
+        )
+        assert gate.min_failures == 4
+        # The window survived the retune: one more 5xx makes 5 >= 4.
+        state = await _report_failures(gate, 1)
+        assert isinstance(state, Open)
+
+    async def test_an_open_gate_stays_open_with_its_original_since(self) -> None:
+        gate, _mono, wall = _gate()
+        opened = await _report_failures(gate, 8)
+        assert isinstance(opened, Open)
+        wall.advance(300)
+
+        gate.retune(
+            window_secs=120.0,
+            min_failures=20,
+            min_distinct_tasks=5,
+            failure_rate_threshold=0.9,
+        )
+
+        state = gate.state()
+        assert isinstance(state, Open)
+        assert state.since == opened.since
+        assert gate.is_degraded is True
+
+    async def test_retune_leaves_close_after_successes_alone(self) -> None:
+        gate, _mono, _wall = _gate(close_after_successes=3)
+        gate.retune(
+            window_secs=600.0,
+            min_failures=8,
+            min_distinct_tasks=3,
+            failure_rate_threshold=0.5,
+        )
+        assert gate.close_after_successes == 3
+
+    @pytest.mark.parametrize(
+        ('kwargs', 'param', 'value'),
+        [
+            ({'window_secs': 0.0}, 'window_secs', '0.0'),
+            ({'window_secs': -1.0}, 'window_secs', '-1.0'),
+            ({'min_failures': 0}, 'min_failures', '0'),
+            ({'min_distinct_tasks': 0}, 'min_distinct_tasks', '0'),
+            ({'failure_rate_threshold': 0.0}, 'failure_rate_threshold', '0.0'),
+            ({'failure_rate_threshold': 1.5}, 'failure_rate_threshold', '1.5'),
+        ],
+    )
+    def test_rejects_what_the_constructor_rejects_and_keeps_old_values(
+        self, kwargs: dict, param: str, value: str
+    ) -> None:
+        gate, _mono, _wall = _gate()
+        full = {
+            'window_secs': 300.0,
+            'min_failures': 5,
+            'min_distinct_tasks': 2,
+            'failure_rate_threshold': 0.75,
+            **kwargs,
+        }
+        with pytest.raises(ValueError, match=param) as exc_info:
+            gate.retune(**full)
+        assert value in str(exc_info.value)
+        # Validation happens BEFORE assignment: nothing changed, not even the
+        # valid leaves passed alongside the bad one.
+        assert gate.window_secs == 600.0
+        assert gate.min_failures == 8
+        assert gate.min_distinct_tasks == 3
+        assert gate.failure_rate_threshold == 0.5
+
+
+class TestAttachCostStore:
+    """task 3327 step-1: a gate built without a store gains forensics later.
+
+    The harness builds its gate in ``__init__`` but its CostStore opens only at
+    run start, so the store is attached after construction.
+    """
+
+    async def test_attached_store_receives_api_error_rows(self, tmp_path: Path) -> None:
+        gate, _mono, _wall = _gate()
+        await _report_failures(gate, 1)  # before attach: nowhere to write
+
+        store = CostStore(tmp_path / 'costs.db')
+        await store.open()
+        try:
+            gate.attach_cost_store(store, project_id='dark_factory', run_id='run-late')
+            await gate.report(
+                ServerError(status=529), task_id='t4', account='max-a', role='implementer'
+            )
+            await _report_ok(gate)
+            rows = await store.account_events_in_window(
+                '2000-01-01T00:00:00+00:00',
+                '2099-01-01T00:00:00+00:00',
+                event_type='api_error',
+            )
+        finally:
+            await store.close()
+        assert len(rows) == 1
+        assert rows[0]['account_name'] == 'max-a'
+        assert rows[0]['project_id'] == 'dark_factory'
+        assert rows[0]['run_id'] == 'run-late'
+        assert json.loads(rows[0]['details'])['task_id'] == 't4'
+
+
+class TestApiHealthReporterProtocol:
+    """task 3327 step-1: the gate satisfies the reporter shape the executor depends on."""
+
+    def test_gate_is_an_api_health_reporter(self) -> None:
+        from shared.api_health import ApiHealthReporter
+
+        assert isinstance(ApiHealthGate(), ApiHealthReporter)
+
+    def test_reporter_is_exported(self) -> None:
+        import shared.api_health as mod
+
+        assert 'ApiHealthReporter' in mod.__all__

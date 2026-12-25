@@ -8,7 +8,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from escalation.models import Escalation
+from escalation.filing import (
+    FilingFailed,
+    FilingOnLoopThread,
+    SentinelSubject,
+    subject_for,
+)
+from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 
 from orchestrator.offline_lane_escalations import (
@@ -97,6 +103,23 @@ def test_unlanded_red_is_a_blocking_level_one_record_on_the_sentinel(queue: Esca
     assert escalation_id.startswith('esc-__offline_lane__nightly-deep-')
 
 
+def test_the_persisted_id_parses_as_the_registered_offline_lane_prefix(queue: EscalationQueue):
+    record = _record(queue, file_unlanded_red(queue, _red()))
+
+    assert subject_for(record.task_id) == SentinelSubject(Sentinel.OFFLINE_LANE, 'nightly-deep')
+
+
+@pytest.mark.asyncio
+async def test_filing_on_the_event_loop_thread_is_refused_and_writes_nothing(
+    queue: EscalationQueue,
+):
+    """The blocking write never runs on a loop thread: every caller hops it to a worker."""
+    with pytest.raises(FilingOnLoopThread):
+        file_unlanded_red(queue, _red())
+
+    assert queue.get_pending() == []
+
+
 def test_unlanded_red_names_the_task_status_nodes_time_and_record_dirs(queue: EscalationQueue):
     record = _record(queue, file_unlanded_red(queue, _red()))
 
@@ -137,8 +160,11 @@ def test_queue_errors_propagate(tmp_path: Path):
     shutil.rmtree(queue_dir)
     queue_dir.write_text('not a directory')
 
-    with pytest.raises(OSError):
+    with pytest.raises(FilingFailed) as raised:
         file_unlanded_red(queue, _red())
+
+    assert isinstance(raised.value.__cause__, OSError)
+    assert raised.value.subject == sentinel_task_id(COMMAND)
 
 
 def test_stuck_filing_is_a_blocking_level_one_infra_record_on_the_sentinel(

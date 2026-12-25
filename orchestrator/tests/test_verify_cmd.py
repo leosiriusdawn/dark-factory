@@ -50,7 +50,7 @@ from _verify_config_corpus import (
 )
 
 from orchestrator import verify
-from orchestrator.config import _discover_module_configs
+from orchestrator.config import discover_module_configs
 from orchestrator.verify_cmd import (
     _CHAIN_OPERATOR_TOKENS,
     _EMITTED_VALUE_FLAGS,
@@ -2433,6 +2433,95 @@ class TestWithJunitxml:
         assert with_junitxml(cmd, '/abs/attempt/junit.xml') == cmd
 
 
+class TestWithIgnored:
+    """``with_ignored(cmd, paths)`` leaves repo-relative test files out of a
+    structured pytest command with ``--ignore <path>`` pairs, each rendered
+    relative to the directory the command runs in (task 12428).
+    """
+
+    _MODULE = 'uv run --directory orchestrator pytest tests/ --tb=short -q --timeout=300'
+    _ROOT = (
+        'uv run --project shared pytest tests/scripts/ scripts/tests/ --tb=short -q '
+        '--timeout=300 --import-mode=importlib -n auto --dist loadgroup'
+    )
+
+    def test_module_form_renders_paths_relative_to_module_directory(self):
+        from orchestrator.verify_cmd import with_ignored
+
+        cmd = parse_config_command(self._MODULE)
+        out = with_ignored(cmd, ['orchestrator/tests/test_b.py', 'orchestrator/tests/sub/test_c.py'])
+
+        assert render(out) == (
+            'cd orchestrator && uv run pytest --tb=short -q --timeout=300 '
+            '--ignore tests/test_b.py --ignore tests/sub/test_c.py tests/'
+        )
+        assert out.uv_project == cmd.uv_project
+        assert out.cwd_rel == cmd.cwd_rel
+        assert out.targets == ('tests/',)
+
+    def test_root_form_renders_paths_unchanged_and_keeps_every_flag(self):
+        from orchestrator.verify_cmd import with_ignored
+
+        cmd = parse_config_command(self._ROOT)
+        out = with_ignored(cmd, ['tests/scripts/test_x.py'])
+
+        assert render(out) == (
+            'uv run --project shared pytest --tb=short -q --timeout=300 '
+            '--import-mode=importlib -n auto --dist loadgroup '
+            '--ignore tests/scripts/test_x.py tests/scripts/ scripts/tests/'
+        )
+        assert out.targets == ('tests/scripts/', 'scripts/tests/')
+
+    @pytest.mark.parametrize('raw, paths', [
+        (_MODULE, ['orchestrator/tests/test_b.py', 'orchestrator/tests/sub/test_c.py']),
+        (_ROOT, ['tests/scripts/test_x.py', 'scripts/tests/test_y.py']),
+    ])
+    def test_round_trip_keeps_targets_and_binds_every_ignore(self, raw, paths):
+        from orchestrator.verify_cmd import with_ignored
+
+        cmd = parse_config_command(raw)
+        reparsed = parse_config_command(render(with_ignored(cmd, paths)))
+
+        assert reparsed.targets == cmd.targets
+        flags = reparsed.base_flags
+        ignored = [flags[i + 1] for i, flag in enumerate(flags) if flag == '--ignore']
+        assert len(ignored) == len(paths)
+        assert not set(reparsed.targets) & set(ignored)
+
+    def test_empty_paths_returns_cmd_itself(self):
+        from orchestrator.verify_cmd import with_ignored
+
+        cmd = parse_config_command(self._MODULE)
+        assert with_ignored(cmd, []) is cmd
+
+    @pytest.mark.parametrize('raw', [
+        'cd shared && uv run pytest tests/ --tb=short -q && '
+        'cd ../escalation && uv run pytest tests/ -q',
+        'mypy src/',
+        'ruff check .',
+    ])
+    def test_unstructured_pytest_opaque_and_ruff_returned_unchanged(self, raw):
+        from orchestrator.verify_cmd import with_ignored
+
+        cmd = parse_config_command(raw)
+        out = with_ignored(cmd, ['tests/test_b.py'])
+        assert out is cmd
+        assert render(out) == render(cmd)
+
+    def test_later_value_flags_keep_every_ignore_pair_adjacent(self):
+        from orchestrator.verify_cmd import with_ignored
+
+        cmd = parse_config_command(self._MODULE)
+        paths = ['orchestrator/tests/test_b.py', 'orchestrator/tests/sub/test_c.py']
+        out = with_pytest_timeout(with_junitxml(with_ignored(cmd, paths), '/abs/j.xml'), 600)
+        reparsed = parse_config_command(render(out))
+
+        flags = reparsed.base_flags
+        pairs = [(flags[i], flags[i + 1]) for i, flag in enumerate(flags) if flag == '--ignore']
+        assert pairs == [('--ignore', 'tests/test_b.py'), ('--ignore', 'tests/sub/test_c.py')]
+        assert reparsed.targets == ('tests/',)
+
+
 class TestRenderInvariantAsserts:
     """render() defensively asserts P1 and P3 against a hand-constructed
 
@@ -3920,7 +4009,7 @@ class TestLiveModuleTestCommandTargetsExistOnDisk:
     def _swept() -> list[tuple[str, str, VerifyCmd]]:
         """``[(prefix, test_command, parsed)]`` for every module config with one."""
         swept = []
-        for prefix, module_config in _discover_module_configs(REPO_ROOT).items():
+        for prefix, module_config in discover_module_configs(REPO_ROOT).items():
             command = module_config.test_command
             if not command:
                 continue
@@ -4172,3 +4261,60 @@ class TestWithCollectOnly:
         cmd = parse_config_command(raw)
 
         assert with_collect_only(cmd) is cmd
+
+
+class TestWithMarkerExpression:
+    """``with_marker_expression`` makes a structured pytest command select by one
+    marker expression (task 10240's security_invariant collection probe)."""
+
+    @staticmethod
+    def _m_values(cmd) -> list[str]:
+        flags = cmd.base_flags
+        assert not any(f.startswith('-m') and f != '-m' for f in flags), flags
+        return [value for flag, value in zip(flags, flags[1:], strict=False) if flag == '-m']
+
+    def test_a_structured_pytest_command_gains_the_expression(self):
+        from orchestrator.verify_cmd import with_marker_expression
+
+        cmd = parse_config_command('pytest tests/ -q')
+
+        out = with_marker_expression(cmd, 'security_invariant')
+
+        assert self._m_values(out) == ['security_invariant']
+        assert out.targets == cmd.targets
+
+    @pytest.mark.parametrize(
+        'raw', ["pytest -m 'not slow' tests/", 'pytest -mnot_slow tests/'],
+        ids=['separate-value', 'attached-value'],
+    )
+    def test_an_existing_expression_is_replaced_not_doubled(self, raw):
+        from orchestrator.verify_cmd import with_marker_expression
+
+        out = with_marker_expression(parse_config_command(raw), 'security_invariant')
+
+        assert self._m_values(out) == ['security_invariant']
+        assert out.targets == ('tests/',)
+
+    def test_the_expression_survives_a_render_parse_round_trip_bound_to_m(self):
+        from orchestrator.verify_cmd import with_marker_expression
+
+        scoped = scope_to(parse_config_command('pytest tests/'), ['pkg/tests/test_a.py::test_x'])
+
+        reparsed = parse_config_command(
+            render(with_marker_expression(scoped, 'security_invariant')),
+        )
+
+        assert self._m_values(reparsed) == ['security_invariant']
+        assert 'security_invariant' not in reparsed.targets
+        assert reparsed.targets == ('pkg/tests/test_a.py::test_x',)
+
+    @pytest.mark.parametrize(
+        'raw', ['make test', 'pytest tests/ && echo done', 'ruff check src'],
+        ids=['opaque', 'raw-retained-pytest-chain', 'non-pytest-tool'],
+    )
+    def test_anything_else_comes_back_unchanged(self, raw):
+        from orchestrator.verify_cmd import with_marker_expression
+
+        cmd = parse_config_command(raw)
+
+        assert with_marker_expression(cmd, 'security_invariant') is cmd

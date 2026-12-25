@@ -59,9 +59,9 @@ The ingredients stay public — :data:`MCP_POST_HEADERS`,
 non-``tools/call`` request or a hand-built envelope.
 
 ``shared.mcp_session``'s ``McpSession`` and ``SyncMcpSession`` (the
-session-handshake transports) and ``dashboard.data.memory``'s ``McpSession``
-consume :data:`MCP_POST_HEADERS`, :func:`mcp_endpoint_url` and
-:func:`decode_mcp_response_body`, so none of them holds a copy.
+session-handshake transports) consume :data:`MCP_POST_HEADERS`,
+:func:`mcp_endpoint_url` and :func:`decode_mcp_response_body`, so neither
+holds a copy.
 
 Public API::
 

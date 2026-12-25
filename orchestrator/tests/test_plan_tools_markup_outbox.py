@@ -13,6 +13,7 @@ docstring), over a real main checkout and linked lane.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ from orchestrator.mcp import (
     plan_markup_stamp,
     plan_tools,
 )
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 pytestmark = pytest.mark.medium
 
@@ -122,7 +124,9 @@ async def refuse_a_decision(server: FastMCP) -> dict[str, Any]:
 class TestOutboxModeSpoolsTheResidue:
     @pytest.mark.asyncio
     async def test_the_refusal_names_the_spooled_entry(self, lane):
-        payload = await refuse_a_decision(plan_tools.create_server(lane.artifacts, markup_outbox=True))
+        payload = await refuse_a_decision(plan_tools.create_server(
+            lane.artifacts, markup_outbox=True, channels=MarkupChannels.production(),
+        ))
 
         assert payload['error_type'] == 'mcp_markup_unrepairable'
         assert payload['escalation_id'] is None
@@ -134,7 +138,9 @@ class TestOutboxModeSpoolsTheResidue:
 
     @pytest.mark.asyncio
     async def test_nothing_reaches_the_queue_and_the_fact_journal_stays_direct(self, lane):
-        await refuse_a_decision(plan_tools.create_server(lane.artifacts, markup_outbox=True))
+        await refuse_a_decision(plan_tools.create_server(
+            lane.artifacts, markup_outbox=True, channels=MarkupChannels.production(),
+        ))
 
         assert not escalation_queue_dir(lane.checkout).exists()
         facts = lane.journal_facts()
@@ -143,9 +149,13 @@ class TestOutboxModeSpoolsTheResidue:
 
     @pytest.mark.asyncio
     async def test_delivery_files_the_spooled_residue_into_the_queue(self, lane):
-        await refuse_a_decision(plan_tools.create_server(lane.artifacts, markup_outbox=True))
+        await refuse_a_decision(plan_tools.create_server(
+            lane.artifacts, markup_outbox=True, channels=MarkupChannels.production(),
+        ))
 
-        report = plan_tools.deliver_markup_outbox(lane.artifacts)
+        # Off the loop, as the orchestrator relays it: the filing door refuses
+        # a blocking filing on a thread running an event loop.
+        report = await asyncio.to_thread(plan_tools.deliver_markup_outbox, lane.artifacts)
 
         assert report == markup_outbox.OutboxDelivery(filed=1, kept=0, rejected=0)
         (filed,) = lane.pending_residue()
@@ -156,7 +166,9 @@ class TestOutboxModeSpoolsTheResidue:
 class TestTheDefaultModeFilesDirectly:
     @pytest.mark.asyncio
     async def test_the_residue_is_queued_and_no_outbox_is_made(self, lane):
-        payload = await refuse_a_decision(plan_tools.create_server(lane.artifacts))
+        payload = await refuse_a_decision(plan_tools.create_server(
+            lane.artifacts, channels=MarkupChannels.production(),
+        ))
 
         assert isinstance(payload['escalation_id'], str)
         assert 'residue_spool_path' not in payload

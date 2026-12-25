@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Final, Protocol
 
+from shared.declared_files import DECLARED_FILES_KEY, declared_files
 from shared.declared_scope import DECLARED_SCOPE_METADATA_KEY
 from shared.followup_hold_records import FOLLOWUP_HOLD_METADATA_KEY, FOLLOWUP_HOLDER_METADATA_KEY
 from shared.followup_items import FollowupBundleInvalid, FollowupItem, merge_items, task_items
@@ -79,7 +80,6 @@ logger = logging.getLogger(__name__)
 __all__ = ['HeldTask', 'PackSweep', 'PoolPlan', 'TaskRows', 'plan_pool']
 
 _METADATA_SOURCE: Final = 'pack_sweep'
-_FILES_KEYS: Final = ('files', 'files_to_modify')
 _REVIEW_SUGGESTIONS: Final = 'review_suggestions'
 _MEMBER_METADATA_KEYS: Final = (
     FOLLOWUP_HOLD_METADATA_KEY,
@@ -87,7 +87,7 @@ _MEMBER_METADATA_KEYS: Final = (
     'source',
     'spawn_context',
     'spawned_from',
-    *_FILES_KEYS,
+    DECLARED_FILES_KEY,
     'followup_items',
     'suggestion_hash',
     'escalation_id',
@@ -167,15 +167,6 @@ def _task_ids(values: object) -> frozenset[int]:
     return frozenset(task_id for value in values if (task_id := _task_id(value)) is not None)
 
 
-def _files(metadata: Mapping[str, Any]) -> tuple[str, ...]:
-    """The task's files as the curator reads them: ``files``, else ``files_to_modify``."""
-    for key in _FILES_KEYS:
-        files = metadata.get(key)
-        if isinstance(files, list) and files:
-            return tuple(path for path in files if _non_blank(path))
-    return ()
-
-
 def _items(title: str, files: tuple[str, ...], metadata: Mapping[str, Any]) -> tuple[FollowupItem, ...]:
     try:
         return task_items(title=title, files=files, metadata=metadata)
@@ -241,7 +232,7 @@ def _held_task(
         return None
     metadata = _metadata(row)
     title, description, details = (_text(row.get(key)) for key in ('title', 'description', 'details'))
-    files = _files(metadata)
+    files = declared_files(metadata)
     items = _items(title, files, metadata)
     scope = declared_scope_of(metadata)
     declines, decline_reason = _rider_ledger(metadata)
@@ -395,7 +386,7 @@ def _rewrite(
         title=title,
         description=description,
         details=details,
-        files_to_modify=sorted({path for task in tasks for path in task.files}),
+        files=sorted({path for task in tasks for path in task.files}),
         priority=tasks[0].priority,
     )
 

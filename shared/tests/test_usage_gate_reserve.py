@@ -32,6 +32,7 @@ from shared.account_reserve import (
     ReserveConfig,
     ReserveRefusal,
     ReserveState,
+    ReserveWait,
     WorkClass,
     WorkClassSource,
     WorkKind,
@@ -1186,7 +1187,123 @@ class TestTransitionsWakeTheWait:
         await gate.shutdown()
 
 
+LOW_OTHER_TASK = WorkClass(
+    kind=WorkKind.TASK, project_id='dark_factory', tier='low', task_id='9', role='implementer'
+)
+
+
+class TestReserveWaitsListsEachWaiter:
+    """``reserve_waits`` lists each caller in a reserve wait now, and ``reserve_waiters`` counts it."""
+
+    async def test_with_no_caller_waiting_the_list_is_empty(self, tmp_path: Path) -> None:
+        gate, _ = refused_state(tmp_path)
+
+        assert gate.reserve_waits == ()
+        assert gate.reserve_waiters == 0
+
+    async def test_a_refused_caller_is_listed_with_its_refusal(self, tmp_path: Path) -> None:
+        gate, _ = refused_state(tmp_path)
+
+        waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
+        try:
+            await let_run()
+
+            assert gate.reserve_waits == (
+                ReserveWait(caller=LOW, refused=ReserveRefusal(RESERVE, RELEASE_AT)),
+            )
+            assert gate.reserve_waiters == len(gate.reserve_waits)
+        finally:
+            await cancel(waiter)
+
+    async def test_two_refused_callers_are_both_listed(self, tmp_path: Path) -> None:
+        gate, _ = refused_state(tmp_path)
+
+        first = asyncio.create_task(gate.before_invoke(work_class=LOW))
+        second = asyncio.create_task(gate.before_invoke(work_class=LOW_OTHER_TASK))
+        try:
+            await let_run()
+
+            assert {wait.caller.task_id for wait in gate.reserve_waits} == {'7', '9'}
+            assert gate.reserve_waiters == 2
+        finally:
+            await cancel(first)
+            await cancel(second)
+
+    async def test_cancelling_a_waiter_removes_only_its_entry(self, tmp_path: Path) -> None:
+        gate, _ = refused_state(tmp_path)
+        first = asyncio.create_task(gate.before_invoke(work_class=LOW))
+        second = asyncio.create_task(gate.before_invoke(work_class=LOW_OTHER_TASK))
+        try:
+            await let_run()
+
+            await cancel(first)
+
+            assert [wait.caller.task_id for wait in gate.reserve_waits] == ['9']
+            await cancel(second)
+            assert gate.reserve_waits == ()
+            assert gate.reserve_waiters == 0
+        finally:
+            await cancel(first)
+            await cancel(second)
+
+    @virtual_clock_test
+    async def test_each_pass_lists_the_class_it_read(self, tmp_path: Path) -> None:
+        gate, _ = refused_state(tmp_path)
+        answers = [LOW]
+        waiter = asyncio.create_task(gate.before_invoke(work_class=lambda: answers[-1]))
+        try:
+            await let_run()
+            assert [wait.caller for wait in gate.reserve_waits] == [LOW]
+
+            answers.append(LOW_OTHER_TASK)
+            await asyncio.sleep(301)
+
+            assert not waiter.done()
+            assert [wait.caller for wait in gate.reserve_waits] == [LOW_OTHER_TASK]
+        finally:
+            await cancel(waiter)
+
+    @virtual_clock_test
+    async def test_each_pass_lists_the_release_it_read(self, tmp_path: Path) -> None:
+        clock = FakeClock()
+        gate, _ = refused_state(tmp_path, clock)
+        waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
+        try:
+            await let_run()
+            assert [wait.refused for wait in gate.reserve_waits] == [
+                ReserveRefusal(RESERVE, RELEASE_AT)
+            ]
+
+            clock.advance(timedelta(days=8))
+            await asyncio.sleep(301)
+
+            assert not waiter.done()
+            assert [wait.refused for wait in gate.reserve_waits] == [
+                ReserveRefusal(RESERVE, NEXT_WEEK_RELEASE_AT)
+            ]
+        finally:
+            await cancel(waiter)
+
+    @virtual_clock_test
+    async def test_a_served_waiter_leaves_the_list(self, tmp_path: Path) -> None:
+        gate = make_reopening_gate(tmp_path, 'max-d')
+        cap_all_but(gate, 'max-d', RESERVE)
+        cap(gate, 'max-d')
+        waiter = asyncio.create_task(gate.before_invoke(work_class=LOW))
+        await let_run()
+        assert [wait.caller for wait in gate.reserve_waits] == [LOW]
+
+        lease = await asyncio.wait_for(waiter, timeout=3)
+
+        assert lease is not None and lease.name == 'max-d'
+        assert gate.reserve_waits == ()
+        assert gate.reserve_waiters == 0
+        await gate.shutdown()
+
+
 CAP_BANNER = "You've hit your usage limit for Claude Pro. Your plan resets in 3 hours."
+
+
 def succeeded(cost_usd: float) -> AgentResult:
     """A successful attempt costing *cost_usd*."""
     return AgentResult(success=True, output='done', cost_usd=cost_usd)

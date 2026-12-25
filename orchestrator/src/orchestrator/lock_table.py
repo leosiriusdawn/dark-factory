@@ -76,6 +76,19 @@ class UncontestedAcquisition:
 
 
 @dataclass(frozen=True)
+class AdditionalAcquisition:
+    """One all-or-nothing widen: granted, or refused, naming each key another task holds, seals or parks."""
+
+    granted: bool
+    blockers: tuple[Blocker, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.granted and self.blockers:
+            named = sorted(blocker.module for blocker in self.blockers)
+            raise ValueError(f'lock keys {named} cannot be both granted and blocked')
+
+
+@dataclass(frozen=True)
 class Edge:
     """*attempt* is built on *built_on*: its base contains that attempt's branch tip.
 
@@ -1421,7 +1434,16 @@ class ModuleLockTable:
         return withdrawn
 
     def try_acquire_additional(self, task_id: str, additional: list[str]) -> bool:
-        """Non-blocking attempt to expand lock set for a task, counted with its recorded edges; adds none."""
+        """The bool view of :meth:`acquire_additional`."""
+        return self.acquire_additional(task_id, additional).granted
+
+    def acquire_additional(
+        self, task_id: str, additional: list[str]
+    ) -> AdditionalAcquisition:
+        """Non-blocking widen of *task_id*'s lock set, counted with its recorded edges; adds no edge.
+
+        A refusal names exactly what :meth:`blockers` names for the new keys (INV-5).
+        """
         depth = self._config.lock_depth
         current = self._held.get(task_id, set())
         new_modules = [
@@ -1430,13 +1452,15 @@ class ModuleLockTable:
             if normalize_lock(m, depth) not in current
         ]
         if not new_modules:
-            return True
+            return AdditionalAcquisition(granted=True)
         if not self._admits(task_id, new_modules, built_on=self._requester_built_on(task_id)):
-            return False
+            return AdditionalAcquisition(
+                granted=False, blockers=tuple(self.blockers(task_id, new_modules))
+            )
 
         self._write_held(task_id, current | set(new_modules))
         logger.info(f'Task {task_id} expanded locks: {new_modules}')
-        return True
+        return AdditionalAcquisition(granted=True)
 
     def held_modules(self, task_id: str) -> frozenset[str]:
         """The modules *task_id* holds now, as an immutable snapshot. A READ."""

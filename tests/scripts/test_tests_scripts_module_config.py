@@ -22,7 +22,7 @@ carries the runs that may be.
 
 Registering a real module config makes the list non-empty, which is by itself
 sufficient to bypass the fallback builder entirely. These tests assert that
-routing against the PRODUCTION functions (``_discover_module_configs``,
+routing against the PRODUCTION functions (``config.discover_module_configs``,
 ``derive_modules``, ``OrchestratorConfig.for_module``,
 ``derive_verify_plan``, ``_executed_module_configs_from_plan``) rather than
 reimplementations, so the guard cannot drift from the routing it protects.
@@ -39,9 +39,9 @@ from collections.abc import Callable
 
 import pytest
 import yaml
-from module_budget_family import min_budget
 from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.module_charter import derive_modules
+from verify_budget_policy import min_budget
 
 from orchestrator import verify_budget
 
@@ -115,7 +115,7 @@ def test_tests_scripts_is_a_registered_module_config(
     # (1) Discovery registers it at all.
     assert MODULE_PREFIX in discovered, (
         f'{MODULE_PREFIX}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk (task 3350). Without it, a diff '
+        f'config.discover_module_configs walk (task 3350). Without it, a diff '
         f'confined to {MODULE_PREFIX}/ leaves module_configs EMPTY, which is the '
         'sole trigger for _build_fallback_config — whose __fallback__ branch '
         'hands back the whole-fleet test_command that measured 1800.66s / '
@@ -310,7 +310,7 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
     dependency exists at all.
 
     The post-fix GREEN is reachable rather than assumed, measured at that same
-    base: ``_discover_module_configs``, ``derive_verify_plan`` and
+    base: ``config.discover_module_configs``, ``derive_verify_plan`` and
     ``verify._executed_module_configs_from_plan`` are all unaffected by the
     poisoned env — they read this module's own yaml and the config they are
     handed, never ``ORCH_CONFIG_PATH``.
@@ -392,12 +392,12 @@ def test_executed_for_touched_is_hermetic_against_the_ambient_orch_config_path(
 # produced it, and the sizing rule are recorded ONCE, in the MEASUREMENT
 # PROVENANCE block above verify_command_timeout_secs in
 # tests/scripts/orchestrator.yaml. Read them there rather than copying them here.
-MEASURED_SUITE_WORST_SECS = 735.0351408086717
+MEASURED_SUITE_WORST_SECS = 843.4122545998544
 # DERIVED from the measurement above, never hand-set beside it, so the two
-# cannot silently diverge again — see module_budget_family.min_budget's docstring
-# for the rot that motivated this and
-# test_min_module_budget_is_derived_from_the_measured_worst_run for the guard
-# that makes it a property here.
+# cannot silently diverge again — see the docstring of
+# test_min_module_budget_is_derived_from_the_measured_worst_run below for the
+# rot that motivated this (task 3703) and for the guard that makes it a
+# property here.
 #
 # CORRECTED IN PLACE (task 4320): this used to call a LOCAL `_min_budget` copy
 # defined a few lines above, one of three spellings of a single derivation
@@ -417,10 +417,10 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
     had since recorded a 233.50s worst run of the VERBATIM command this module
     declares — so the yaml's own worst figure was gated by NOTHING, and the two
     sibling guards could only NAME the staleness in their comment blocks
-    (``test_scripts_module_config.py``'s ``MIN_MODULE_BUDGET_SECS`` comment and
-    ``module_budget_family.min_budget``'s docstring, which inherited it from
-    ``test_module_verify_budgets.py``, both call it
-    out verbatim) rather than fail on it. Deriving the floor is what turns that
+    (``test_scripts_module_config.py``'s ``MIN_MODULE_BUDGET_SECS`` comment and,
+    at the time, the shared ``min_budget`` helper's docstring, which inherited
+    it from ``test_module_verify_budgets.py``, both called it out verbatim)
+    rather than fail on it. Deriving the floor is what turns that
     from a documented observation into a property.
 
     SCOPE (task 3703 amendment pass, CORRECTED IN PLACE by task 4320). This
@@ -434,7 +434,7 @@ def test_min_module_budget_is_derived_from_the_measured_worst_run() -> None:
     claimed here."
 
     THAT FOLLOW-UP IS TASK 4320 AND IT LANDED. There is no local copy any more:
-    ``min_budget`` is imported from ``module_budget_family``, the family's one
+    ``min_budget`` is imported from ``verify_budget_policy``, the family's one
     implementation, and ``test_module_verify_budgets.py::
     test_the_budget_family_derives_every_floor_from_one_canonical_expression``
     reads EVERY member's published pair and evaluates each floor expression in a

@@ -214,6 +214,16 @@ class ProbeDecision:
     cold_fill: ColdFill | None = None
     flake_gate_secs: float | None = None
     cache_entry_age_secs: float | None = None
+    #: Repo-relative test ids main failed in the probe's run and again in its confirm gate's isolated re-run,
+    #: as that re-run named them; only an inherited decision carries any. Not part of the event row.
+    failed_twice_on_main: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.failed_twice_on_main and not self.inherited:
+            raise ValueError(
+                'a probe decision carries ids main failed twice only when inherited: '
+                f'verdict={self.verdict.value}, failed_twice_on_main={sorted(self.failed_twice_on_main)!r}',
+            )
 
     @property
     def inherited(self) -> bool:

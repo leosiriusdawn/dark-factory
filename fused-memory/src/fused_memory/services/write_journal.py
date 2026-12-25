@@ -19,7 +19,7 @@ import json
 import logging
 import time
 import uuid as uuid_mod
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -37,6 +37,8 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
+from fused_memory.memory_metadata import PARENT_ID_KEY, related_note_reference
+from fused_memory.services import related_note_index
 from fused_memory.services.read_rollup import (
     COUNT_READ_SQL,
     NON_PER_ROW_OPERATION_READ_PREDICATE,
@@ -531,11 +533,6 @@ def decode_mem0_intent_write_method(intent: Mapping[str, Any]) -> Mem0WriteMetho
     return Mem0WriteMethod(intent.get('write_method'))
 
 
-#: The journaled-metadata key naming an attach's parent; the same spelling as
-#: ``server/grouped_read.py::PARENT_ID_KEY``, which a services module cannot import.
-_INTENT_PARENT_ID_KEY = 'parent_id'
-
-
 @dataclass(frozen=True, slots=True)
 class JournaledIntent:
     """One ``mem0_intents`` row as a receipt reads it: ids, never text.
@@ -548,6 +545,8 @@ class JournaledIntent:
     status: Mem0IntentStatus
     memory_ids: tuple[str, ...] | None
     parent_id: str | None
+    #: The earlier record the intent's related-note reference names; ``None`` when it carries none or a malformed one.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -563,13 +562,19 @@ class Mem0WriteReceipt:
 
 @dataclass(frozen=True, slots=True)
 class JournaledAdd:
-    """One MCP explicit-category ``add_memory`` intent, as :meth:`WriteJournal.scan_mcp_adds` reads it."""
+    """One add intent, as :meth:`WriteJournal.scan_mcp_and_interrupted_adds` reads it.
+
+    The scan returns MCP explicit-category ``add_memory`` adds plus
+    interrupted adds of any source: intents whose write_ops row never landed.
+    """
 
     rowid: int
     write_op_id: str
     project_id: str | None
     category: str | None
     created_at: datetime
+    #: Whether the write's write_ops row exists; False marks an interrupted add.
+    write_op_logged: bool
 
 
 #: The receipt read is bounded: a write_op_id carries one intent, or two on
@@ -592,10 +597,33 @@ class UndecodableJournalRow(ValueError):
         self.cause = cause
 
 
+#: ``authorize()``: whether a gated Mem0 intent may commit, asked inside the unit that inserts it.
+IntentAuthorization = Callable[[], Awaitable[bool]]
+
+
+class Mem0IntentNotCommitted(RuntimeError):
+    """A gated Mem0 intent was not committed, so its write must not reach Mem0 (:meth:`WriteJournal.log_mem0_intent`)."""
+
+    def __init__(self, intent_id: str, write_op_id: str, why: str) -> None:
+        super().__init__(f'mem0 intent {intent_id} of write_op_id={write_op_id} not committed: {why}')
+        self.intent_id = intent_id
+        self.write_op_id = write_op_id
+
+
+class Mem0IntentRefused(Mem0IntentNotCommitted):
+    """The intent's authorization answered no."""
+
+
+class Mem0IntentNotDurable(Mem0IntentNotCommitted):
+    """The authorization or the insert failed; the unit rolled back."""
+
+
 def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledIntent:
     try:
         raw_ids = row['memory_ids']
-        parent = decode_mem0_intent_metadata(row).get(_INTENT_PARENT_ID_KEY)
+        metadata = decode_mem0_intent_metadata(row)
+        parent = metadata.get(PARENT_ID_KEY)
+        reference = related_note_reference(metadata)
         ids = None if raw_ids is None else json.loads(raw_ids)
         if ids is not None and (
             not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
@@ -605,6 +633,7 @@ def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledInte
             status=Mem0IntentStatus(row['status']),
             memory_ids=None if ids is None else tuple(ids),
             parent_id=parent if isinstance(parent, str) else None,
+            related_earlier_id=None if reference is None else reference.earlier_id,
         )
     except (ValueError, TypeError, AttributeError) as exc:
         raise UndecodableJournalRow(write_op_id, type(exc).__name__) from exc
@@ -626,11 +655,20 @@ class Mem0RetryBacklog:
 class WriteJournal:
     """Two-layer write journal backed by SQLite (WAL mode)."""
 
-    def __init__(self, data_dir: Path | str):
+    def __init__(
+        self,
+        data_dir: Path | str,
+        *,
+        index_clock: related_note_index.IndexClock = related_note_index.index_clock,
+    ):
+        """*index_clock* stamps the related-note index store's rows and incidents (:meth:`related_note_index_store`)."""
         self.data_dir = Path(data_dir)
         self._access: AtomicConnection | None = None
         self._dropped: collections.Counter[str] = collections.Counter()
         self._pruned_below: dict[str, str] = {}
+        self._related_note_index_store = related_note_index.RelatedNoteIndexStore(
+            self._require_access, clock=index_clock,
+        )
 
     @property
     def db_path(self) -> Path:
@@ -647,6 +685,7 @@ class WriteJournal:
             await db.executescript(SCHEMA_SQL)
             await db.executescript(READ_OP_COUNTS_SCHEMA_SQL)
             await db.executescript(REJECTED_WRITES_SCHEMA_SQL)
+            await db.executescript(related_note_index.RELATED_NOTE_INDEX_SCHEMA_SQL)
         await self._migrate()
         logger.info(f'Write journal initialized at {db_path}')
 
@@ -707,6 +746,10 @@ class WriteJournal:
         if self._access is None:
             raise RuntimeError('WriteJournal not initialized — call initialize() first')
         return self._access
+
+    def related_note_index_store(self) -> related_note_index.RelatedNoteIndexStore:
+        """The related-note index over this journal's connection (``services/related_note_index.py``)."""
+        return self._related_note_index_store
 
     async def _migrate(self) -> None:
         """Add columns introduced after initial schema (idempotent)."""
@@ -1266,6 +1309,7 @@ class WriteJournal:
         metadata: dict | None = None,
         payload_digest: str | None,
         write_method: Mem0WriteMethod,
+        authorize: IntentAuthorization | None = None,
     ) -> None:
         """Write-ahead a Mem0 write intent.
 
@@ -1278,9 +1322,18 @@ class WriteJournal:
 
         Fire-and-forget: logs loudly (ERROR) on failure but never raises — a
         journaling hiccup must not fail an otherwise-good write.
+
+        With *authorize* the intent is REQUIRED instead: *authorize* is awaited
+        inside the write unit, before the insert, so whatever it checks still
+        holds when the intent commits (the write-triage live override,
+        ``server/triage_writer.py``). A refusal raises :class:`Mem0IntentRefused`
+        and any failure :class:`Mem0IntentNotDurable`; either way nothing is
+        written and the caller must not write to Mem0.
         """
         try:
             async with self._require_access().write() as db:
+                if authorize is not None and not await authorize():
+                    raise Mem0IntentRefused(intent_id, write_op_id, 'authorization refused')
                 await db.execute(
                     """INSERT INTO mem0_intents
                        (id, write_op_id, causation_id, project_id, agent_id,
@@ -1302,7 +1355,11 @@ class WriteJournal:
                         datetime.now(UTC).isoformat(),
                     ),
                 )
+        except Mem0IntentRefused:
+            raise
         except Exception as e:
+            if authorize is not None:
+                raise Mem0IntentNotDurable(intent_id, write_op_id, type(e).__name__) from e
             logger.error(f'Failed to log mem0_intent {intent_id}: {e}')
 
     async def resolve_mem0_intent(
@@ -1321,6 +1378,15 @@ class WriteJournal:
         ``memory_ids`` records the ids a landing stored (task 14596); ``None``
         leaves the column NULL, meaning "not named".
 
+        A COMPLETED stamp naming exactly one stored id also indexes the intent's
+        related-note reference (``memory_metadata.RELATED_NOTE``) under that
+        id, in the same transaction, when the reference is scoped to the
+        intent's project (``services/related_note_index.py``). Every landing,
+        a retried one included, resolves here, so the index is keyed on the
+        actual standalone id. The index step runs under a savepoint: a fault in
+        it is rolled back to the savepoint, counted in :meth:`journal_drop_stats`
+        as ``related_note_index`` and logged, and never un-stamps the landing.
+
         Fire-and-forget — logs loudly on failure and returns ``False``, never
         raises.
         """
@@ -1338,15 +1404,66 @@ class WriteJournal:
         if expected_status is not None:
             sql += ' AND status = ?'
             params = (*params, expected_status)
+        index_source_id = (
+            memory_ids[0]
+            if status == Mem0IntentStatus.COMPLETED
+            and memory_ids is not None
+            and len(memory_ids) == 1
+            else None
+        )
         try:
             async with self._require_access().write() as db:
                 cursor = await db.execute(sql, params)
-                return cursor.rowcount == 1
+                resolved = cursor.rowcount == 1
+                if resolved and index_source_id is not None:
+                    await self._index_related_note(db, intent_id, source_id=index_source_id)
+                return resolved
         except Exception as e:
             logger.error(
                 f'Failed to resolve mem0_intent {intent_id} -> {status}: {e}'
             )
             return False
+
+    async def _index_related_note(self, db: aiosqlite.Connection, intent_id: str, *, source_id: str) -> None:
+        """Index the reference a just-completed intent carries, under a savepoint of the resolving transaction.
+
+        A fault in the step is rolled back to the savepoint, counted as a lost
+        ``related_note_index`` row and logged, so the COMPLETED stamp still
+        commits. A failure of the savepoint statements themselves propagates.
+        """
+        await db.execute('SAVEPOINT related_note_index')
+        try:
+            await self._read_and_index_related_note(db, intent_id, source_id=source_id)
+        except Exception as exc:
+            await db.execute('ROLLBACK TO related_note_index')
+            self._dropped['related_note_index'] += 1
+            # Class name only: a message could carry record text.
+            logger.error(
+                'related-note reference not indexed (index fault %s): intent=%s source=%s',
+                type(exc).__name__, intent_id, source_id,
+            )
+        await db.execute('RELEASE related_note_index')
+
+    async def _read_and_index_related_note(
+        self, db: aiosqlite.Connection, intent_id: str, *, source_id: str,
+    ) -> None:
+        cursor = await db.execute(
+            'SELECT metadata, project_id FROM mem0_intents WHERE id = ?', (intent_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return
+        try:
+            metadata = decode_mem0_intent_metadata(dict(row))
+        except ValueError:
+            logger.warning(
+                'related-note reference not indexed (intent metadata does not decode): '
+                'intent=%s source=%s', intent_id, source_id,
+            )
+            return
+        await self._related_note_index_store.index_reference(
+            db, metadata, intent_id=intent_id, source_id=source_id, project_id=row['project_id'],
+        )
 
     async def schedule_mem0_retry(
         self, intent_id: str, *, reason: str, retry_at: datetime
@@ -1581,10 +1698,10 @@ class WriteJournal:
             write_op_success=None if write_op is None else bool(write_op[0]),
         )
 
-    async def scan_mcp_adds(
+    async def scan_mcp_and_interrupted_adds(
         self, *, after_rowid: int, created_before: datetime, limit: int,
     ) -> list[JournaledAdd]:
-        """Up to *limit* MCP explicit-category ``add_memory`` intents after *after_rowid*, in rowid order.
+        """Up to *limit* MCP explicit-category adds and interrupted adds after *after_rowid*, in rowid order.
 
         Only ``add``-method intents created before *created_before* whose
         write_ops row is ``add_memory`` from ``mcp_tool`` with
@@ -1593,15 +1710,17 @@ class WriteJournal:
         the write_ops row only on exit, and neither startup recovery nor the
         Mem0 retry worker logs one, so a write a process death interrupted
         has its intent and nothing else; read by its own scope it stays
-        visible to the missing-producer audit (PRD
+        visible to the journal audit as an interrupted write (PRD
         ``plans/write-triage-shadow-prd.md`` §1: process death is a visible
         gap). Such an intent cannot show it came from the MCP tool, so a
-        non-MCP add interrupted the same way is read too. One bounded left
-        join on write_ops by id. Raises on a read error.
+        non-MCP add interrupted the same way is read too; its row carries
+        ``write_op_logged`` False. One bounded left join on write_ops by id.
+        Raises on a read error.
         """
         rows = await self._require_access().read_all(
             'SELECT mi.rowid AS rowid, mi.write_op_id, mi.project_id, mi.category, '
-            'mi.created_at FROM mem0_intents mi LEFT JOIN write_ops wo ON wo.id = mi.write_op_id '
+            'mi.created_at, wo.id IS NOT NULL AS write_op_logged '
+            'FROM mem0_intents mi LEFT JOIN write_ops wo ON wo.id = mi.write_op_id '
             'WHERE mi.rowid > ? AND mi.created_at < ? AND mi.write_method = ? '
             "AND ((wo.id IS NULL AND mi.project_id IS NOT NULL AND mi.category IS NOT NULL) "
             "OR (wo.operation = 'add_memory' AND wo.source = 'mcp_tool' "
@@ -1621,6 +1740,7 @@ class WriteJournal:
                 project_id=row['project_id'],
                 category=row['category'],
                 created_at=datetime.fromisoformat(row['created_at']),
+                write_op_logged=bool(row['write_op_logged']),
             )
             for row in rows
         ]

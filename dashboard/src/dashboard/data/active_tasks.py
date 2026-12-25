@@ -171,7 +171,7 @@ RuntimeStatus = Literal[
 # layers are complementary, not redundant (the same two-layer note
 # ``dashboard/src/dashboard/data/task_runtime.py``'s module docstring carries).
 TASKS_PER_PROJECT_BUDGET = 14.0
-"""Shipped per-root deadline of the Tasks tab and census projection; shorter than ``mcp_fanout.LOCK_ACQUIRE_TIMEOUT_SECONDS``.
+"""Shipped per-root deadline of the Tasks tab and census projection; shorter than the lock bound of ``ttl_cache.py::TASK_SNAPSHOT_POLICY``.
 
 The collectors read it only through ``TASKS_BUDGET.per_project``, copied at import, so patching this name changes nothing: pass ``budget=`` instead.
 """
@@ -197,7 +197,7 @@ The collectors read it only through ``TASKS_BUDGET.per_project``, copied at impo
 #
 # Raising any one of these constants requires re-checking the others — they
 # are mutually constrained, and ``test_tasks_budget.py`` enforces that.
-# None of them may be raised toward ``memory.mcp_tool_call``'s 10 s default.
+# None of them may be raised toward ``mcp_client.mcp_tool_call``'s 10 s default.
 #
 # AFTER-STATE, measured 2026-09-07 (task 4884 step-20), same method as the
 # before-numbers above: caches cleared, then a cold ``GET

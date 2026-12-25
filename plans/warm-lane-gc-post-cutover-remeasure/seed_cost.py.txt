@@ -1,0 +1,156 @@
+# Task 7866, section "Seed cost".
+# One-off evidence. Run after gc_arms.py.txt: python3 -I seed_cost.py.txt
+# Inputs: /tmp/7866-verify-runs.jsonl; /tmp/7866-seedrec-{timer,syslog,orch-pre,orch-post}.jsonl, each made by
+#   python3 /home/leo/src/reify/scripts/seed_timing_record.py extract <extract> (exit status checked; see README);
+#   /tmp/7866-gen670-find.txt (find <base>/target.gen.670 -mindepth 1); /tmp/7866-orch-{pre,post}.log;
+#   /tmp/7866-gc.json; reify runs.db (ro).
+import re, json, sqlite3, collections, statistics as st, datetime as dt, bisect
+
+U = dt.timezone.utc
+def T(s): return dt.datetime.fromisoformat(s).astimezone(U).timestamp()
+def iso(t): return dt.datetime.fromtimestamp(t, U).strftime('%Y-%m-%dT%H:%M:%SZ')
+PRE0 = T('2026-12-08T16:57:15+00:00'); POST0 = T('2026-12-15T19:55:28+00:00')
+WIN = {'PRE': (PRE0, PRE0 + 7 * 86400), 'POST': (POST0, POST0 + 7 * 86400)}
+def win_of(t):
+    for w, (a, b) in WIN.items():
+        if a <= t < b: return w
+def pct(xs, q):
+    xs = sorted(xs)
+    if not xs: return float('nan')
+    k = q * (len(xs) - 1); f = int(k); c = min(f + 1, len(xs) - 1)
+    return xs[f] + (xs[c] - xs[f]) * (k - f)
+def fmt(xs): return f'n={len(xs)} p50 {pct(xs,.5):.0f} p99 {pct(xs,.99):.0f}' if xs else 'n=0'
+def lane_class(lane):
+    b = lane.rstrip('/').rsplit('/', 1)[-1]
+    for p in ('_lane-', '_spec-', '_mainprobe-'):
+        if b.startswith(p): return p + ('N' if p != '_mainprobe-' else '*')
+    return 'other'
+
+# ---- ledger: runs (for concurrency) and first record per seed_id ----
+runs = []; seeds = {}
+for l in open('/tmp/7866-verify-runs.jsonl', errors='replace'):
+    try: r = json.loads(l)
+    except Exception: continue
+    runs.append((r['started_at'], r['ended_at'], r['lane'], r.get('role'), (r.get('lane_seed') or {}) is not None and r.get('lane_seed') is not None))
+    ls = r.get('lane_seed')
+    if ls and ls.get('seed', {}).get('seed_id'):
+        s = ls['seed']
+        seeds.setdefault(s['seed_id'], dict(lane=s['lane_dir'], mode=s.get('mode'), start=s['started_at'], end=s['exited_at'],
+                                            gen=(s.get('base_gen') or '').rsplit('.', 1)[-1] or None))
+runs.sort()
+def concurrency(a, b):
+    # ledger verify runs whose interval overlaps [a, b]
+    return sum(1 for s, e, *_ in runs if s < b and e > a)
+
+print('== (1) whole-seed duration, ledger distinct seed_id, selected by exited_at ==')
+whole = collections.defaultdict(list)
+for sid, s in seeds.items():
+    w = win_of(s['end'])
+    if not w: continue
+    d = s['end'] - s['start']
+    s['whole'] = d; s['win'] = w
+    whole[(w, 'all')].append(d); whole[(w, lane_class(s['lane']))].append(d); whole[(w, 'mode:' + str(s['mode']))].append(d)
+for k in sorted({k[1] for k in whole}):
+    print(f'{k:22s} PRE {fmt(whole[("PRE", k)]):28s} POST {fmt(whole[("POST", k)])}')
+for w in WIN:
+    print(w, 'base gens of window seeds:', sorted(collections.Counter(s["gen"] for s in seeds.values() if s.get("win") == w).items(), key=str))
+
+print('\n== (2) clone vs post-clone, REIFY_SEED_TIMING records (deduped on (lane, started_at)) ==')
+rec = {}
+src_n = {}
+for f in ('/tmp/7866-seedrec-timer.jsonl', '/tmp/7866-seedrec-syslog.jsonl', '/tmp/7866-seedrec-orch-pre.jsonl', '/tmp/7866-seedrec-orch-post.jsonl'):
+    n = 0
+    for l in open(f):
+        r = json.loads(l); n += 1; rec.setdefault((r['lane'], r['started_at']), dict(r, src=f.rsplit('-', 1)[-1]))
+    src_n[f] = n
+print('records per source:', src_n, 'distinct', len(rec))
+for w, (a, b) in WIN.items():
+    R = [r for r in rec.values() if a <= r['started_at'] < b]
+    cl = [r['clone_secs'] for r in R]; post = [r['seed_secs'] - r['clone_secs'] for r in R]; tot = [r['seed_secs'] for r in R]
+    print(f'{w}: records {len(R)} (by source {collections.Counter(r["src"] for r in R)}), first {iso(min(r["started_at"] for r in R)) if R else "-"}, last {iso(max(r["started_at"] for r in R)) if R else "-"}')
+    if R:
+        print(f'   clone {fmt(cl)}; post-clone {fmt(post)}; whole {fmt(tot)}; gens {sorted(collections.Counter(r["base_gen"] for r in R).items())}')
+        print(f'   lane classes {collections.Counter(lane_class(r["lane"]) for r in R)}')
+outside = [r for r in rec.values() if not win_of(r['started_at'])]
+print('records outside both windows:', len(outside), 'started', iso(min(r['started_at'] for r in outside)) if outside else '-', '->', iso(max(r['started_at'] for r in outside)) if outside else '-')
+
+print('\n== (3) ms per entry by verify-concurrency stratum ==')
+entries = {'670': sum(1 for _ in open('/tmp/7866-gen670-find.txt'))}
+print('entries per gen present at the snapshot:', entries)
+strata = collections.defaultdict(list)
+for sid, s in seeds.items():
+    if not s.get('win'): continue
+    c = concurrency(s['start'], s['end']); s['conc'] = c
+    k = min(c, 3)
+    if s['gen'] in entries:
+        strata[(s['win'], k)].append(1000 * s['whole'] / entries[s['gen']])
+    strata[(s['win'], 'whole', k)].append(s['whole'])
+for w in WIN:
+    for k in (0, 1, 2, 3):
+        print(f'{w} stratum {k if k < 3 else ">=3"}: whole-seed {fmt(strata[(w, "whole", k)])}; '
+              f'whole ms/entry (gen.670 only) {fmt(strata[(w, k)]) if strata[(w, k)] else "n=0"}')
+gens_used = collections.Counter(s['gen'] for s in seeds.values() if s.get('win'))
+print("gens that served window seeds:", sorted(gens_used.items(), key=str), '; missing at snapshot:', sorted((g for g in gens_used if g not in entries), key=str))
+# clone ms/entry where a record exists and its gen is present
+for w, (a, b) in WIN.items():
+    R = [r for r in rec.values() if a <= r['started_at'] < b and str(r['base_gen']) in entries]
+    print(f'{w}: clone ms/entry records with gen present: {len(R)}')
+
+# cross-check concurrency against runs.db verify_admission_heartbeat holders (5-minute samples)
+db = sqlite3.connect('file:/home/leo/src/reify/data/orchestrator/runs.db?mode=ro', uri=True)
+hb = []
+for ts, data in db.execute("select timestamp, data from events where event_type='verify_admission_heartbeat' and timestamp>=? and timestamp<?",
+                           (iso(PRE0)[:-1], iso(POST0 + 7 * 86400)[:-1])):
+    try: hb.append((T(ts), len(json.loads(data).get('holders') or [])))
+    except Exception: pass
+hb.sort(); HT = [t for t, _ in hb]
+agree = collections.Counter()
+for sid, s in seeds.items():
+    if not s.get('win'): continue
+    mid = (s['start'] + s['end']) / 2; i = bisect.bisect_left(HT, mid)
+    if 0 <= i < len(HT) and abs(HT[i] - mid) <= 300:
+        agree[(min(s['conc'], 3), min(hb[i][1], 3))] += 1
+print('heartbeat cross-check (ledger overlap stratum, heartbeat holders) counts:', sorted(agree.items()), 'heartbeats', len(hb))
+
+print('\n== (4) seed-lock and lane-lock timeouts (orchestrator journal) ==')
+LINE = re.compile(r'^(\S+) \S+ (\S+?)\[(\d+)\]: (.*)$')
+PAT = [('seed_lock_timeout_rc124', r'_seed_warm_lane: timed out after'),
+       ('spec_seed_wait_rc124', r'acquire_spec_lane: \S+: seed waited .*rc=124'),
+       ('acquire_lane_lock_refused', r'acquire_warm_lane: lane lock \S+ held by another consumer'),
+       ('steal_retry_lock_contended', r'steal-retry .*sentinel=lane_lock_contended')]
+G = json.load(open('/tmp/7866-gc.json'))
+passes = [(p['start'], p['end']) for p in G['passes']]; truns = [(r['start'], r['end']) for r in G['timer_runs']]
+lock = collections.defaultdict(list)
+for f in ('/tmp/7866-orch-pre.log', '/tmp/7866-orch-post.log'):
+    for raw in open(f, errors='replace'):
+        m = LINE.match(raw.rstrip('\n'))
+        if not m: continue
+        t = T(m.group(1)); msg = m.group(4)
+        for k, p in PAT:
+            if re.search(p, msg):
+                w = win_of(t)
+                if w:
+                    gc = ('orch' if any(s <= t <= e for s, e in passes) else '') + ('timer' if any(s <= t <= e for s, e in truns) else '')
+                    lane = re.search(r'(_lane-\d+|_spec-\d+|_mainprobe-\w+|_iact-[\w-]+)', msg)
+                    lock[(w, k)].append((iso(t), lane.group(1) if lane else '?', gc or 'no GC pass'))
+                break
+for w in WIN:
+    for k, _ in PAT:
+        L = lock[(w, k)]
+        print(f'{w} {k}: {len(L)} ({len(L)/7:.2f}/day) {L[:12]}')
+
+print('\n== (5) cold-fallback verifies ==')
+for w, (a, b) in WIN.items():
+    R = db.execute("select timestamp, data from events where event_type='cold_build_fallback' and timestamp>=? and timestamp<?",
+                   (iso(a)[:-1], iso(b)[:-1])).fetchall()
+    c = collections.Counter(); L = []
+    for ts, d in R:
+        d = json.loads(d); c[(d.get('site'), d.get('reason'), d.get('detail'))] += 1; L.append((ts[:19], d.get('site'), d.get('detail')))
+    print(f'{w}: cold_build_fallback {len(R)} ({len(R)/7:.2f}/day) {dict(c)} {L}')
+    M = [x for x in runs if a <= x[0] < b and re.search(r'/_merge-[0-9a-f]+$', x[2])]
+    print(f'{w}: ledger rows in _merge-<hex> lanes: {len(M)} ({len(M)/7:.2f}/day), unseeded (lane_seed null): {sum(1 for x in M if not x[4])}')
+# overlap of each lock event with a GC pass, against the pass duty cycle
+for w in WIN:
+    for k, _ in PAT:
+        L = lock[(w, k)]
+        if L: print(f'{w} {k}: overlapping a GC pass {sum(1 for x in L if x[2] != "no GC pass")} of {len(L)}; distinct lanes {len({x[1] for x in L})}')

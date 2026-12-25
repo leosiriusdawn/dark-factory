@@ -25,6 +25,7 @@ from shared.cancel_dispositions import (
     CancelReasonKind,
     parse_reason_record,
 )
+from shared.task_transitions import ActorClass
 
 from fused_memory.config.reload import apply_reload
 from fused_memory.config.schema import FusedMemoryConfig
@@ -227,6 +228,25 @@ async def test_a_refusal_is_journalled_as_a_failed_status_write(stack: Stack) ->
     assert 'unknown_kind' in rows[1]['error']
 
 
+@pytest.mark.asyncio
+async def test_a_done_row_answers_the_cancel_reason_gate_before_the_backend_verdict(
+    stack: Stack,
+) -> None:
+    # D7 (task 9248): the interceptor holds no transition gate, so the
+    # cancel-reason gate answers a reasonless done->cancelled first, and only
+    # the corrected retry meets the backend's terminal-exit refusal.
+    task_id = await stack.seed('done', 'T')
+
+    bare = await _cancel(stack, task_id)
+    _assert_required(bare, task_id)
+    await _assert_untouched(stack, task_id, 'done')
+
+    reasoned = await _cancel(stack, task_id, cancel_reason={'kind': 'moot'})
+    assert reasoned['success'] is False, reasoned
+    assert reasoned['error'] == 'terminal_exit_rejected', reasoned
+    await _assert_untouched(stack, task_id, 'done')
+
+
 # --- the kill switch: enforcement off --------------------------------------------
 
 
@@ -336,7 +356,7 @@ async def test_fold_and_moot_children_carry_the_reason_their_disposition_gives(
 async def test_a_late_call_needs_no_reason_and_its_moot_child_gets_one(stack: Stack) -> None:
     parent = await stack.seed('pending', 'P')
     child = await stack.seed('pending', 'C2', dependencies=[parent])
-    await stack.backend.set_task_status(parent, 'cancelled', stack.root)
+    await stack.backend.set_task_status(parent, 'cancelled', stack.root, actor=ActorClass.HUMAN)
 
     result = await _cancel(stack, parent, children={child: {'action': 'moot', 'reason': 'gone'}})
 

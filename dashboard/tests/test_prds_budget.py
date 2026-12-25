@@ -27,6 +27,7 @@ from dashboard.data import (
     task_snapshot,
     tasks,
 )
+from dashboard.data.ttl_cache import LINEAGE_FAILED_READS_POLICY, LINEAGE_POLICY
 
 _PRDS_ENDPOINT = '/api/v2/dashboard/prds'
 
@@ -100,8 +101,19 @@ def test_the_confirmation_and_documents_stages_fit_after_the_snapshot_reads() ->
 
 def test_the_lineage_read_releases_its_slot_before_the_next_refresh() -> None:
     cold_read = len(tasks.COLD_SESSION_POSTS) * task_lineage.LINEAGE_PER_CALL_TIMEOUT
-    assert task_lineage.LINEAGE_TTL_SECONDS < task_lineage.LINEAGE_FRESHNESS_BOUND_SECONDS
-    assert cold_read <= task_lineage.LINEAGE_READ_TIMEOUT < task_lineage.LINEAGE_TTL_SECONDS
+    assert LINEAGE_POLICY.ttl_seconds < task_lineage.LINEAGE_FRESHNESS_BOUND_SECONDS
+    assert cold_read <= task_lineage.LINEAGE_READ_TIMEOUT < LINEAGE_POLICY.ttl_seconds
+
+
+def test_a_slow_lineage_read_is_joined_not_re_run() -> None:
+    """Both lineage caches' lock bounds outlast the whole read.
+
+    A request queued behind a read still in flight then waits for it rather
+    than bypassing the lock and running a read of its own.
+    """
+    read = task_lineage.LINEAGE_READ_TIMEOUT
+    assert read < LINEAGE_POLICY.lock_acquire_timeout_seconds
+    assert read < LINEAGE_FAILED_READS_POLICY.lock_acquire_timeout_seconds
 
 
 def test_a_stand_in_view_states_the_loosest_input_bound() -> None:
@@ -117,7 +129,7 @@ def test_a_stand_in_view_states_the_loosest_input_bound() -> None:
 
 
 def test_the_open_question_1_figures_are_pinned() -> None:
-    assert task_lineage.LINEAGE_TTL_SECONDS == 300
+    assert LINEAGE_POLICY.ttl_seconds == 300
     assert task_lineage.LINEAGE_FRESHNESS_BOUND_SECONDS == 900
     assert task_lineage.LINEAGE_PER_CALL_TIMEOUT == 15.0
     assert prds.PRDS_BUDGET.total == 20.0

@@ -38,8 +38,6 @@ from pathlib import Path
 from typing import Any, Protocol, TypeVar
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-from orchestrator import fleet_files
-
 # Reach this checkout's stdlib-only shared leaves from a bare shell; rationale in
 # test_session_registry.py::TestStdlibOnlySelfContainment.
 if (
@@ -48,6 +46,7 @@ if (
     sys.path.append(_CHECKOUT_SHARED_SRC)
 
 from shared.safe_io import atomic_write_text
+from shared.session import fleet_files
 
 PROTOCOL_VERSION = '2025-06-18'
 SOFTWARE_ID = 'dark-factory-spawn-t3-lane'

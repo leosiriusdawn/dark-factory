@@ -27,8 +27,8 @@ A shell caller's side of the contract:
   PROGRAM from stdin and the heredoc IS stdin, so a pipe into it is silently
   discarded (task 5398).
 * The heredoc puts the script's own directory on sys.path, so this module
-  resolves from the SCRIPT's checkout, never the config's, and binds `shared`
-  from that same checkout.
+  resolves from the SCRIPT's checkout, never the config's, and binds that
+  same checkout's members, `shared` among them.
 * The heredoc runs under `<scripts>/../.venv/bin/python3` when that exists,
   else `python3`. The transport, `shared.mcp_session`, needs httpx, so this
   module imports only stdlib at load time and turns a missing transport into
@@ -79,11 +79,14 @@ def load_transport():
     ImportError when this interpreter cannot run it.
 
     httpx is imported first, so an interpreter without it is known before
-    `shared` is bound to this script's own checkout.
+    this script's own checkout is bound (scripts/_checkout.py). Module load
+    stays stdlib-only, so an older venvless python3 still gets the remedy.
     """
     import httpx
-    if (shared_src := str(Path(__file__).resolve().parents[1] / "shared" / "src")) not in sys.path:
-        sys.path.insert(0, shared_src)
+
+    # isort: split
+    import _checkout as _checkout
+
     from shared import mcp_session
     return mcp_session, httpx
 

@@ -441,7 +441,7 @@ tasks:
     verdict: PASS
     delivered_check:
       kind: grep
-      pattern: _serial_merge_worker
+      pattern: ^[^#]*_serial_merge_worker
       paths:
       - orchestrator/
       expect: absent

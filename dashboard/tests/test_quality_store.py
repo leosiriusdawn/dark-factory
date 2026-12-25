@@ -56,7 +56,7 @@ from dashboard.data.quality_store import (
     upsert_landing_rows,
     write_marker_state,
 )
-from dashboard.loops import _QualityStore
+from dashboard.loops import QualityStore
 
 T0 = datetime(2026, 11, 2, 9, 0, tzinfo=UTC)
 SAMPLED_AT = T0 + timedelta(days=1)
@@ -148,7 +148,7 @@ def _train_member(task_id: str, *, execute_iterations: int | None = 3) -> Landin
 
 @pytest.fixture
 async def conn(tmp_path: Path) -> AsyncIterator[aiosqlite.Connection]:
-    store = _QualityStore(tmp_path / 'quality.db')
+    store = QualityStore(tmp_path / 'quality.db')
     await store.open()
     try:
         yield store.connection
@@ -752,12 +752,12 @@ async def test_opening_a_beta_era_store_reshapes_its_markers_and_keeps_its_landi
     path = tmp_path / 'quality.db'
     row = _train_member('102')
     sample = _value_sample('p', T0)
-    async with _QualityStore(path) as store:
+    async with QualityStore(path) as store:
         await _store_rows(store.connection, [row])
         await _insert_samples(store.connection, [sample])
     _make_beta_era(path)
 
-    async with _QualityStore(path) as store:
+    async with QualityStore(path) as store:
         conn = store.connection
         assert await _tables(conn) == QUALITY_TABLES
         assert {'marker_id', 'label', 'source'} <= await _columns(conn, 'markers_derived')
@@ -773,10 +773,10 @@ async def test_opening_a_current_store_again_changes_nothing(tmp_path: Path) -> 
     path = tmp_path / 'quality.db'
     state = _derived_state()
     row = _train_member('102')
-    async with _QualityStore(path) as store:
+    async with QualityStore(path) as store:
         await _store_rows(store.connection, [row])
         await _write(store.connection, state)
 
-    async with _QualityStore(path) as store:
+    async with QualityStore(path) as store:
         assert await read_marker_state(store.connection, DF) == _stored(state)
         assert await read_landing_rows(store.connection, 'p') == [row]

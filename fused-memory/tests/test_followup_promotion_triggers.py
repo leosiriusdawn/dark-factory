@@ -483,7 +483,7 @@ _REWRITE = RewrittenTask(
     title='Harden the retry path',
     description='Fold the retry follow-ups into one task.',
     details='- retry timeout\n- retry budget',
-    files_to_modify=[_FILE],
+    files=[_FILE],
     priority='low',
 )
 
@@ -671,7 +671,7 @@ async def test_an_update_writing_external_deps_promotes_the_held_task(
     dependent = await two_projects.other.seed('Ship the retry budget', {'files': [_FILE]}, status='pending')
 
     _ok(await two_projects.other.call(
-        'update_task', id=dependent, metadata=json.dumps({'external_deps': [f'proj:{held}']}),
+        'update_task', id=dependent, metadata=json.dumps({'external_deps': [f'proj:{held}']}), metadata_mode='merge',
     ))
 
     await _assert_promoted_from(two_projects, held, dependent)

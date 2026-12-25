@@ -23,7 +23,7 @@ from typing import Any, NamedTuple, Protocol, TextIO
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[4] / 'shared' / 'src'))
 
-from shared import mcp_post, mcp_unknown_arguments, merge_carrier_hold, task_statuses
+from shared import mcp_envelope, mcp_post, mcp_unknown_arguments, merge_carrier_hold, task_statuses
 
 CHECKOUT_ROOT = Path(__file__).resolve().parents[4]
 
@@ -1131,7 +1131,6 @@ def read_rulings(home: Home) -> tuple[Mapping[str, Any], ...]:
 
 
 MCP_CLIENT_NAME = 'review-all-program'
-_TASK_NOT_FOUND = 'TaskNotFoundError'
 #: Arguments the reader sends to probe for a server capability; a server that
 #: refuses one as undeclared lacks the capability (INV-11).
 _CAPABILITY_ARGUMENTS: frozenset[str] = frozenset({'include_rows'})
@@ -1353,7 +1352,7 @@ class StoreReader:
         try:
             payload = self._session.call_tool('get_task', arguments)
         except _ToolRefused as refused:
-            if refused.error_type == _TASK_NOT_FOUND:
+            if refused.error_type == mcp_envelope.McpErrorType.TASK_NOT_FOUND:
                 return None
             raise
         return _task_row(payload, 'id', 'updatedAt')

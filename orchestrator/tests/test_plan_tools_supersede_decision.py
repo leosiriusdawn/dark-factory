@@ -13,6 +13,7 @@ import pytest
 
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.mcp.plan_tools import (
     _add_design_decision,
     _add_plan_step,
@@ -142,7 +143,7 @@ def test_add_design_decision_reports_the_new_entry_s_index(artifacts):
 @pytest.mark.asyncio
 async def test_the_tool_is_registered(artifacts):
     _seed_plan(artifacts)
-    server = plan_tools.create_server(artifacts)
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
     tool = await server.get_tool('supersede_design_decision')
     assert tool is not None
 

@@ -18,15 +18,21 @@ kwargs-capture pattern that step reuses).
 
 from __future__ import annotations
 
-import dataclasses
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from _dispatch_argv import UNCALLED_BUILTINS, assert_uncalled_builtins_denied, claude_argv
+from _codex_login_fixture import exported_codex_home, write_chatgpt_login
+from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
+from escalation.models import IDENTITY_HEADER
+from escalation.queue import EscalationQueue
+from shared.backends import Backend
+from shared.claude_argv import no_mcp_servers_config
 
+from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.resettled_adjudicator import RESETTLED_ADJUDICATOR
 from orchestrator.agents.review_briefing import ReviewBriefing
@@ -44,8 +50,9 @@ from orchestrator.agents.write_set import compute_write_set
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.git_ops import GitOps
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
 from orchestrator.scheduler import TaskAssignment
-from orchestrator.workflow import TaskWorkflow
+from orchestrator.workflow import TaskWorkflow, compose_invocation_mcp_config
 
 pytestmark = pytest.mark.medium
 
@@ -201,6 +208,36 @@ class TestShippedRoleCapabilityDeclarations:
 
         assert ROLES['judge'].strict_mcp_scope is True
 
+    def test_role_without_mcp_families_is_strictly_scoped(self):
+        """A role that declares no family and grants no mcp__ tool has an
+        empty MCP surface, so it is strictly scoped to zero servers."""
+
+        role = AgentRole(name='probe', system_prompt='x', mcp_families=frozenset())
+
+        assert role.strict_mcp_scope is True
+
+    def test_no_family_role_with_an_ambient_mcp_grant_is_not_strict(self):
+        """Only an ambient server can serve an mcp__ grant outside every
+        family, so such a role must keep the ambient .mcp.json."""
+
+        role = AgentRole(
+            name='probe', system_prompt='x', mcp_families=frozenset(),
+            allowed_tools=['mcp__context7__resolve'],
+        )
+
+        assert role.strict_mcp_scope is False
+
+    def test_no_family_role_composes_the_zero_server_config(self, tmp_path):
+        role = AgentRole(name='probe', system_prompt='x', mcp_families=frozenset())
+
+        config = compose_invocation_mcp_config(
+            role, mcp=None, escalation_url=None, escalation_identity=None,
+            cwd=tmp_path, task_root=tmp_path,
+            strict_mcp_config=role.strict_mcp_scope, sandboxed=False,
+        )
+
+        assert config == no_mcp_servers_config()
+
     def test_simple_task_has_both_families(self):
         """Explicit regression guard for reify esc-4943-54: simple_task's
         prompt embeds escalation/memory instructions AND requires a
@@ -312,42 +349,6 @@ class TestInverseCapabilityInvariant:
         )
 
 
-class TestEveryRoleDeniesTheUncalledBuiltins:
-    """Construction appends the six built-ins no dispatched role calls to
-    every role's disallowed_tools (task 10451)."""
-
-    def test_a_bare_role_denies_all_six(self):
-        role = AgentRole(name='probe', system_prompt='x')
-
-        assert set(role.disallowed_tools) == UNCALLED_BUILTINS
-
-    def test_a_role_own_denies_come_first_in_order(self):
-        role = AgentRole(name='probe', system_prompt='x', disallowed_tools=['Edit', 'Write'])
-
-        assert role.disallowed_tools[:2] == ['Edit', 'Write']
-        assert set(role.disallowed_tools[2:]) == UNCALLED_BUILTINS
-        assert len(role.disallowed_tools) == 2 + len(UNCALLED_BUILTINS)
-
-    def test_dataclasses_replace_adds_no_duplicate(self):
-        role = AgentRole(name='probe', system_prompt='x', disallowed_tools=['Edit'])
-
-        for copy in (
-            dataclasses.replace(role),
-            dataclasses.replace(role, disallowed_tools=role.disallowed_tools),
-        ):
-            assert copy.disallowed_tools == role.disallowed_tools
-
-    @pytest.mark.parametrize(
-        'role',
-        [*ROLES.values(), RESETTLED_ADJUDICATOR],
-        ids=[*ROLES, RESETTLED_ADJUDICATOR.name],
-    )
-    def test_every_shipped_role_denies_all_six(self, role):
-        missing = sorted(UNCALLED_BUILTINS - set(role.disallowed_tools))
-
-        assert not missing, f'{role.name}: disallowed_tools lacks {missing!r}'
-
-
 # ---------------------------------------------------------------------------
 # TestInvokeDerivesGatingFromRole fixtures — mirrors
 # test_workflow_status_on_resume.py's git_repo/config/git_ops/task_assignment
@@ -397,7 +398,34 @@ def task_assignment() -> TaskAssignment:
     )
 
 
-async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
+async def _probe_workflow(config, git_ops, task_assignment, mcp=None, escalation_queue=None):
+    """Create the task's worktree and a TaskWorkflow over it; return (workflow, cwd)."""
+    wt_info = await git_ops.create_worktree(task_assignment.task_id)
+    workflow = TaskWorkflow(
+        assignment=task_assignment,
+        config=config,
+        git_ops=git_ops,
+        scheduler=FakeScheduler(),  # type: ignore[arg-type]
+        briefing=FakeBriefing(),  # type: ignore[arg-type]
+        mcp=mcp if mcp is not None else FakeMcp(),
+        escalation_queue=escalation_queue,
+    )
+    workflow.artifacts = None
+    return workflow, wt_info.path
+
+
+async def _sandboxed_workflow(config, git_ops, task_assignment, mcp=None, escalation_queue=None):
+    """A sandbox-enabled TaskWorkflow over a real linked worktree; returns (workflow, cwd)."""
+    config.sandbox.enabled = True
+    return await _probe_workflow(config, git_ops, task_assignment, mcp, escalation_queue)
+
+
+async def _dispatch(workflow, role, cwd) -> None:
+    """The one call into the workflow's dispatch seam, ``TaskWorkflow._invoke``."""
+    await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+
+
+async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None, escalation_queue=None):
     """Build a TaskWorkflow, patch invoke_with_cap_retry, invoke workflow._invoke(role, ...).
 
     Returns (call_kwargs, workflow, cwd) — the kwargs invoke_with_cap_retry
@@ -407,33 +435,55 @@ async def _invoke_probe(role, config, git_ops, task_assignment, mcp=None):
     ``mcp`` defaults to a bare ``FakeMcp()`` (empty mcpServers); callers may
     pass a fake that pre-populates a server (e.g. ``_FakeMcpWithFusedMemory``)
     to distinguish "server added alongside an existing one" from "server is
-    the only one".
+    the only one". ``escalation_queue`` wires one, so the 'orchestrator'
+    family's escalation server is composed.
     """
-    wt_info = await git_ops.create_worktree(task_assignment.task_id)
-    cwd = wt_info.path
-
-    config.sandbox.enabled = True
-
-    workflow = TaskWorkflow(
-        assignment=task_assignment,
-        config=config,
-        git_ops=git_ops,
-        scheduler=FakeScheduler(),  # type: ignore[arg-type]
-        briefing=FakeBriefing(),  # type: ignore[arg-type]
-        mcp=mcp if mcp is not None else FakeMcp(),
+    workflow, cwd = await _sandboxed_workflow(
+        config, git_ops, task_assignment, mcp, escalation_queue,
     )
-    workflow.artifacts = None
 
     with patch(
         'orchestrator.workflow.invoke_with_cap_retry',
         new_callable=AsyncMock,
         return_value=AgentResult(success=True, output=''),
     ) as mock_cap_retry:
-        await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+        await _dispatch(workflow, role, cwd)
 
     assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
     assert mock_cap_retry.await_args is not None, 'await_args must be set after one await'
     return mock_cap_retry.await_args.kwargs, workflow, cwd
+
+
+@pytest.mark.asyncio
+class TestInvokeSendsTheDispatchedEscalationIdentity:
+    """_invoke names the dispatched agent to the escalation server, in its
+    escalation entry and in the env the ambient .mcp.json expands (task 9817,
+    S2 PRD mu, rows 26/26a)."""
+
+    async def test_orchestrator_family_role_entry_and_env_carry_its_id(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        role = ROLES['architect']
+        call_kwargs, _workflow, _cwd = await _invoke_probe(
+            role, config, git_ops, task_assignment,
+            mcp=McpLifecycle(config), escalation_queue=EscalationQueue(tmp_path / 'esc'),
+        )
+
+        agent_id = f'claude-task-{task_assignment.task_id}-{role.name}'
+        escalation_entry = call_kwargs['mcp_config']['mcpServers']['escalation']
+        assert escalation_entry['headers'] == {IDENTITY_HEADER: agent_id}
+        assert call_kwargs['env_overrides'][ESCALATION_IDENTITY_ENV] == agent_id
+
+    async def test_role_without_the_family_still_names_itself_in_env(
+        self, config, git_ops, task_assignment,
+    ):
+        role = ROLES['judge']
+        config.role_env_overrides = {role.name: {'PROBE_KEY': 'probe'}}
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        env = call_kwargs['env_overrides']
+        assert env[ESCALATION_IDENTITY_ENV] == f'claude-task-{task_assignment.task_id}-{role.name}'
+        assert env['PROBE_KEY'] == 'probe'
 
 
 class _FakeMcpWithFusedMemory(FakeMcp):
@@ -444,7 +494,9 @@ class _FakeMcpWithFusedMemory(FakeMcp):
     because FakeMcp.mcp_config_json is normally empty".
     """
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict:
         return {'mcpServers': {'fused-memory': {'type': 'http', 'url': 'http://x/mcp'}}}
 
 
@@ -688,6 +740,65 @@ class TestInvokeDerivesGatingFromRole:
         )
 
 
+@pytest.fixture
+def codex_layout(tmp_path: Path, monkeypatch) -> Path:
+    """A hermetic codex home in the symlinked ChatGPT layout, exported as CODEX_HOME."""
+    return exported_codex_home(tmp_path, monkeypatch)
+
+
+@pytest.mark.asyncio
+class TestInvokeGrantsACodexRoleItsCodexHome:
+    """Task 7003: a codex-backed sandboxed role is granted, and gets pre-created,
+    the enumerated codex-home rows (plans/os-sandbox-codex-home-writer-audit.md)."""
+
+    async def test_a_codex_implementer_carries_the_codex_rows(
+        self, config, git_ops, task_assignment, codex_layout: Path,
+    ):
+        config.backends.implementer = 'codex'
+
+        call_kwargs, _workflow, cwd = await _invoke_probe(
+            ROLES['implementer'], config, git_ops, task_assignment,
+        )
+
+        expected = compute_write_set(
+            cwd, task_id=task_assignment.task_id, backend=Backend.CODEX,
+        ).writable_paths()
+        root = codex_layout.resolve()
+        assert call_kwargs['sandbox_extras'] == [str(p) for p in expected]
+        assert str(root / 'auth.lock') in call_kwargs['sandbox_extras']
+        assert str(root / 'thread-writer-locks') in call_kwargs['sandbox_extras']
+        for name in ('sessions', 'thread-writer-locks', 'tmp', 'shell_snapshots'):
+            assert (root / name).is_dir()
+        assert (root / 'auth.lock').is_file()
+
+    async def test_a_regular_file_chatgpt_login_refuses_before_any_spawn(
+        self, config, git_ops, task_assignment, tmp_path: Path, monkeypatch,
+    ):
+        """The seam where the refresh-token burn is prevented: no dispatch reaches the CLI."""
+        write_chatgpt_login(tmp_path / 'codex-home')
+        monkeypatch.setenv('CODEX_HOME', str(tmp_path / 'codex-home'))
+        config.backends.implementer = 'codex'
+        workflow, cwd = await _sandboxed_workflow(config, git_ops, task_assignment)
+
+        with (
+            patch('orchestrator.workflow.invoke_with_cap_retry', new_callable=AsyncMock) as mock_cap_retry,
+            pytest.raises(ValueError, match='os-sandbox-codex-home-writer-audit'),
+        ):
+            await _dispatch(workflow, ROLES['implementer'], cwd)
+
+        mock_cap_retry.assert_not_awaited()
+
+    async def test_a_claude_implementer_carries_no_codex_row(
+        self, config, git_ops, task_assignment, codex_layout: Path,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(
+            ROLES['implementer'], config, git_ops, task_assignment,
+        )
+
+        root = codex_layout.resolve()
+        assert not [p for p in call_kwargs['sandbox_extras'] if Path(p).is_relative_to(root)]
+
+
 @pytest.mark.asyncio
 class TestInvokeScopesSelfContainedRolesStrictly:
     """A role whose every MCP server _invoke spawns per invocation runs with
@@ -779,15 +890,32 @@ class TestInvokeScopesSelfContainedRolesStrictly:
             f"them. Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
         )
 
-    async def test_family_less_role_keeps_the_ambient_merge(
+    async def test_family_less_role_is_strictly_scoped_to_zero_servers(
         self, config, git_ops, task_assignment,
     ):
         role = AgentRole(name='probe_bare', system_prompt='x', allowed_tools=[])
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
+        assert call_kwargs['strict_mcp_config'] is True, (
+            'A role declaring no MCP family and granting no mcp__ tool has an '
+            'empty MCP surface, so it must not inherit the ambient .mcp.json '
+            '(task 12182). '
+            f"Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
+        )
+        assert call_kwargs['mcp_config'] == no_mcp_servers_config()
+
+    async def test_family_less_role_with_an_ambient_grant_keeps_the_ambient_merge(
+        self, config, git_ops, task_assignment,
+    ):
+        role = AgentRole(
+            name='probe_bare_ambient', system_prompt='x',
+            allowed_tools=['mcp__ambient-probe__*'],
+        )
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
         assert call_kwargs['strict_mcp_config'] is False, (
-            'A role declaring no MCP family has no per-invocation server, so its '
-            'only MCP surface is the ambient one; strict scoping would remove it. '
+            'The role grants mcp__ambient-probe__*, which only the ambient config '
+            'serves; strict scoping would silently strip a granted tool. '
             f"Got strict_mcp_config={call_kwargs['strict_mcp_config']!r}."
         )
 
@@ -822,23 +950,68 @@ def _roles_invoke_dispatches() -> list:
             for briefing in ReviewBriefing for role in reviewers_for(briefing)
         ),
         (RESETTLED_ADJUDICATOR.name, RESETTLED_ADJUDICATOR),
+        (BLOCKER_SEVERITY_CHECKER.name, BLOCKER_SEVERITY_CHECKER),
     ]
     unique = {id(role): pytest.param(role, id=label) for label, role in labelled}
     return list(unique.values())
 
 
+def _tool_using_dispatches() -> list:
+    """The _roles_invoke_dispatches roles that do not deny '*'.
+
+    A '*' role's wildcard registry filter (`--tools ''`) supersedes the six
+    names; TestResettledAdjudicatorSpawn pins that argv instead.
+    """
+    return [p for p in _roles_invoke_dispatches() if '*' not in p.values[0].disallowed_tools]
+
+
 @pytest.mark.asyncio
 class TestInvokeArgvDeniesTheUncalledBuiltins:
     """The deny reaches the CLI argv TaskWorkflow._invoke's kwargs render to,
-    not only the role attribute (task 10451)."""
+    not only the role attribute (task 10451); invoke_agent adds it (task 14135)."""
 
-    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    @pytest.mark.parametrize('role', _tool_using_dispatches())
     async def test_dispatched_argv_denies_the_uncalled_builtins(
         self, role, config, git_ops, task_assignment,
     ):
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
-        assert_uncalled_builtins_denied(claude_argv(call_kwargs), role.name)
+        assert_uncalled_builtins_denied(await invoke_agent_argv(call_kwargs), role.name)
+
+
+@pytest.mark.asyncio
+class TestInvokeArgvCarriesTheRoleToolSurface:
+    """The per-role tool-surface deny reaches the dispatched argv
+    (plans/tool-surface-slimming-prd.md §5 rows 7-8, task 14137)."""
+
+    async def test_the_implementer_argv_hides_curation_and_keeps_its_tools(
+        self, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(
+            IMPLEMENTER, config, git_ops, task_assignment,
+        )
+        denied = flag_values(await invoke_agent_argv(call_kwargs), '--disallowed-tools')
+
+        assert 'mcp__fused-memory__delete_memory' in denied
+        assert 'mcp__fused-memory__consolidate_memories' in denied
+        for kept in (
+            'mcp__fused-memory__add_memory',
+            'mcp__fused-memory__search',
+            'mcp__fused-memory__submit_task',
+            'mcp__escalation__escalate_blocker',
+        ):
+            assert kept not in denied, kept
+
+    @pytest.mark.parametrize(('role', 'glob_denied'), [
+        (ARCHITECT, False), (REVIEWER_COMPREHENSIVE, True),
+    ], ids=['architect', 'reviewer_comprehensive'])
+    async def test_glob_is_denied_only_where_unused(
+        self, role, glob_denied, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+        denied = flag_values(await invoke_agent_argv(call_kwargs), '--disallowed-tools')
+
+        assert ('Glob' in denied) is glob_denied
 
 
 @pytest.mark.asyncio
@@ -866,3 +1039,94 @@ class TestInvokeForwardsClaudeMdSwitch:
         call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
 
         assert call_kwargs['claude_md_in_system_prompt'] is expected
+
+
+class TestWildcardDenyRoleScope:
+    """A role denying every tool has no MCP surface to keep, and edits nothing (task 14135)."""
+
+    def test_a_wildcard_deny_role_is_strict_and_edits_nothing(self):
+        # The ambient mcp__ grant makes this role non-strict without '*' (the
+        # control below), so strictness here comes from denies_every_tool.
+        role = AgentRole(
+            name='probe', system_prompt='x',
+            allowed_tools=['mcp__ambient-probe__*'], disallowed_tools=['*'],
+        )
+
+        assert role.strict_mcp_scope is True
+        assert role.edits_files is False
+
+    def test_an_ambient_grant_role_without_the_wildcard_stays_non_strict(self):
+        role = AgentRole(name='probe_bare', system_prompt='x', allowed_tools=['mcp__ambient-probe__*'])
+
+        assert role.strict_mcp_scope is False
+
+
+@pytest.mark.asyncio
+class TestResettledAdjudicatorSpawn:
+    """The adjudicator spawns as an MCP-closed, no-tool judge (task 14135),
+    keeping task 4277's isolation without the project's strict_mcp_config opt-in
+    (the config fixture sets it False)."""
+
+    async def _adjudicate_kwargs(self, config, git_ops, task_assignment) -> dict:
+        workflow, cwd = await _probe_workflow(config, git_ops, task_assignment)
+        workflow.worktree = cwd
+        suggestion = {
+            'severity': 'suggestion', 'location': 'lib/x.py:1', 'category': 'coverage',
+            'description': 'd', 'suggested_fix': 'f',
+        }
+        with patch(
+            'orchestrator.workflow.invoke_with_cap_retry',
+            new_callable=AsyncMock,
+            return_value=AgentResult(
+                success=True, output='',
+                structured_output={'decisions': [{'index': 0, 'decision': 'not_settled'}]},
+            ),
+        ) as mock_cap_retry:
+            await workflow._adjudicate_resettled([suggestion], [])
+
+        assert mock_cap_retry.await_args is not None, 'adjudicator never dispatched'
+        return dict(mock_cap_retry.await_args.kwargs)
+
+    async def test_the_dispatch_is_mcp_closed_with_a_schema(
+        self, config, git_ops, task_assignment,
+    ):
+        kwargs = await self._adjudicate_kwargs(config, git_ops, task_assignment)
+
+        assert kwargs['mcp_config'] == no_mcp_servers_config()
+        assert kwargs['strict_mcp_config'] is True
+        assert kwargs['output_schema'] is not None
+
+    async def test_the_argv_is_the_no_tool_judge_shape(self, config, git_ops, task_assignment):
+        argv = await invoke_agent_argv(
+            await self._adjudicate_kwargs(config, git_ops, task_assignment),
+        )
+
+        assert argv[argv.index('--tools') + 1] == ''
+        assert '--strict-mcp-config' in argv
+        assert '--json-schema' in argv
+        assert '--disallowed-tools' not in argv
+        assert '--allowed-tools' not in argv
+
+
+@pytest.mark.asyncio
+class TestInvokeForwardsCodexAuth:
+    """TaskWorkflow._invoke forwards the config's codex_auth to every role it dispatches (task 14423)."""
+
+    @pytest.mark.usefixtures('code_default_config')
+    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    async def test_the_default_config_lets_codex_use_any_credential(
+        self, role, config, git_ops, task_assignment,
+    ):
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert call_kwargs['codex_auth'] is CodexAuth.ANY
+
+    @pytest.mark.parametrize('role', _roles_invoke_dispatches())
+    async def test_a_chatgpt_login_config_holds_every_role_to_it(
+        self, role, config, git_ops, task_assignment,
+    ):
+        config.codex_auth = CodexAuth.CHATGPT_LOGIN
+
+        call_kwargs, _workflow, _cwd = await _invoke_probe(role, config, git_ops, task_assignment)
+
+        assert call_kwargs['codex_auth'] is CodexAuth.CHATGPT_LOGIN

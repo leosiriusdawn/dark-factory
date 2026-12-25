@@ -18,9 +18,6 @@ def pid_alive(value: object) -> bool:
       cannot be signalled), means alive.
     - ProcessLookupError, any other OSError, or OverflowError (a value no C
       pid_t can hold) means dead.
-
-    scripts/orchestrator-watchdog.py keeps a forced stdlib copy, pinned by
-    tests/scripts/test_watchdog_pid_alive_parity.py.
     """
     if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
         return False

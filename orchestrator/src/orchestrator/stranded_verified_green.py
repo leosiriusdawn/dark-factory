@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +39,7 @@ from orchestrator.artifacts import (
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.lane_lifecycle import LaneRecord, LaneState
 from orchestrator.task_runtime import _derive_phase
+from orchestrator.task_write import TaskMetadataWriter
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -50,8 +51,10 @@ if TYPE_CHECKING:
         MergeRoute,
         QueuedBranch,
     )
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger(__name__)
+
 
 __all__ = [
     'DURABLE_MERGE_FAILURE_STATUSES',
@@ -63,6 +66,7 @@ __all__ = [
     'merge_request_marker_is_fresh',
     'submit_verified_green_merge_request',
 ]
+
 
 DURABLE_MERGE_FAILURE_STATUSES: frozenset[str] = frozenset({
     'conflict', 'blocked', 'error', 'unknown_branch',
@@ -327,7 +331,8 @@ async def submit_verified_green_merge_request(
     route: MergeRoute,
     marker_key: str,
     done_callback: Callable[[asyncio.Future[MergeOutcome]], None],
-    update_task: Callable[[str, dict[str, Any]], Awaitable[Any]],
+    update_task: TaskMetadataWriter,
+    task_priority: TaskPriorityLookup | None,
     hold: IntakeHold | None = None,
     pipeline_depth: Callable[[], int] | None = None,
 ) -> MergeRequest:
@@ -352,6 +357,10 @@ async def submit_verified_green_merge_request(
     *pipeline_depth*, when given, is the merge worker's pipeline-depth
     accessor, recorded on merge_queued as ``queue_depth`` (task 5622).
 
+    *task_priority* is the scheduler's tier lookup, recorded on merge_queued
+    as ``tier``, ``base_tier`` and ``pinned`` (task 10118); it is required so
+    no caller can leave it out silently.
+
     Returns the submitted ``MergeRequest`` (callers read ``.request_id``).
     """
     from orchestrator.merge_lane import enqueue_merge_request
@@ -375,6 +384,7 @@ async def submit_verified_green_merge_request(
     req.result.add_done_callback(done_callback)
     await enqueue_merge_request(
         merge_queue, req, event_store, hold=hold, pipeline_depth=pipeline_depth,
+        task_priority=task_priority,
     )
 
     try:
@@ -387,6 +397,7 @@ async def submit_verified_green_merge_request(
                     'submitted_at': datetime.now(UTC).isoformat(),
                 },
             },
+            metadata_mode='merge',
         )
     except Exception:
         logger.warning(

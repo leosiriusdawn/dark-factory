@@ -28,7 +28,7 @@ _REWRITE = RewrittenTask(
     title='Retire the src/app legacy shim',
     description='Fold both shim retirements into one task.',
     details='- drop the shim\n- drop its callers',
-    files_to_modify=['src/app/legacy_shim.py', 'src/app/caller.py'],
+    files=['src/app/legacy_shim.py', 'src/app/caller.py'],
     priority='medium',
 )
 

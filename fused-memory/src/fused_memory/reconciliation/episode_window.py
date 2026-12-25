@@ -41,7 +41,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from fused_memory.models.reconciliation import ReconciliationRun, StageId, StageReport
+from fused_memory.models.reconciliation import ReconciliationRun, StageId
 
 UNFINISHED_WRITE_START_STAT = 'stage1_unfinished_graphiti_write_start'
 
@@ -77,8 +77,8 @@ def recorded_unfinished_write_start(run: ReconciliationRun) -> datetime | None:
     ``unfinished_write_start_stat`` encodes: ignoring it would anchor at
     ``run.started_at`` and silently drop the episode it was recorded to keep.
     """
-    report = run.stage_reports.get(StageId.memory_consolidator.value)
-    if not isinstance(report, StageReport):
+    report = run.stage_reports.get(StageId.memory_consolidator)
+    if report is None:
         return None
     encoded = report.stats.get(UNFINISHED_WRITE_START_STAT)
     if encoded is None:

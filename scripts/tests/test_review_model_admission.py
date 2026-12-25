@@ -11,6 +11,8 @@ import audit_model_admission
 import escalation_ladder
 import pytest
 import review_model_admission
+from orchestrator.merge_lane import DROPPED_PLAN_TARGETS_REASON_PREFIX
+from shared.route_rejection import RejectionLayer, RejectionReason, RouteRejection
 
 FABLE = 'claude-fable-5-1'
 APPLY = datetime(2026, 9, 12, 6, 43, 16, tzinfo=UTC)
@@ -51,31 +53,6 @@ def _record(**overrides):
         'dispatch_max_turns': 100,
     }
     return audit_model_admission.InvocationRecord(**{**fields, **overrides})
-
-
-# --- nearest_rank ---
-
-
-def test_nearest_rank_of_nothing_is_none():
-    assert review_model_admission.nearest_rank([], 50) is None
-
-
-def test_nearest_rank_of_one_value_is_that_value():
-    assert review_model_admission.nearest_rank([7.5], 95) == 7.5
-
-
-@pytest.mark.parametrize(('pct', 'expected'), [(50, 10), (95, 19)])
-def test_nearest_rank_over_one_to_twenty(pct, expected):
-    assert review_model_admission.nearest_rank(list(range(1, 21)), pct) == expected
-
-
-def test_nearest_rank_p95_of_eighteen_is_the_maximum():
-    """ceil(0.95 * 18) = 18: on the D6 merger arm's n, p95 IS the worst run."""
-    assert review_model_admission.nearest_rank(list(range(1, 19)), 95) == 18
-
-
-def test_nearest_rank_does_not_depend_on_input_order():
-    assert review_model_admission.nearest_rank([5, 1, 4, 2, 3], 50) == 3
 
 
 # --- summarize_outcomes ---
@@ -151,7 +128,8 @@ def test_an_empty_arm_summarizes_to_zeros_and_unknown_percentiles():
 # --- merger integrity: the drop guard and conflict re-opens ---
 
 UNTIL = APPLY + timedelta(days=1)
-DROP_REASON = 'Merge commit is missing plan target files: scripts/foo.py'
+# Formatted as orchestrator/src/orchestrator/merge_lane/worker.py formats it.
+DROP_REASON = f'{DROPPED_PLAN_TARGETS_REASON_PREFIX}: scripts/foo.py'
 
 
 def _finalized(runs_db, timestamp, *, task_id, state, reason=None):
@@ -347,27 +325,45 @@ def test_the_peak_is_none_when_nothing_ran(runs_db):
     ) is None
 
 
-def _rejection(reason, resolved_model):
+def _refused(
+    reason: RejectionReason, model: str | None = FABLE,
+    layer: RejectionLayer = RejectionLayer.CONFIG,
+) -> RouteRejection:
+    return RouteRejection(layer, reason, model)
+
+
+def _rejection(*rejections, resolved_model, legacy=False, task_id='4377'):
     return audit_model_admission.RoutingRejection(
-        timestamp=_at(hours=1), task_id='4377', role='merger',
-        resolved_model=resolved_model, reasons=(reason,),
+        timestamp=_at(hours=1), task_id=task_id, role='merger',
+        resolved_model=resolved_model, rejections=rejections, legacy=legacy,
     )
 
 
 def test_ceiling_trips_are_the_ceiling_rejections_with_their_fall_through():
+    structured_trip = _refused(RejectionReason.CEILING_EXHAUSTED)
+    legacy_trip = _refused(RejectionReason.CEILING_EXHAUSTED, model=None)
     rejections = (
-        _rejection('config:model-not-in-allowlist', 'opus'),
-        _rejection('config:model-ceiling-exhausted', 'opus'),
-        _rejection('policy_rule:model-capacity-exhausted', 'sonnet'),
+        _rejection(_refused(RejectionReason.NOT_IN_ALLOWLIST), resolved_model='opus'),
+        _rejection(
+            _refused(RejectionReason.CAPACITY_EXHAUSTED, layer=RejectionLayer.POLICY_RULE),
+            structured_trip,
+            resolved_model='opus', task_id='4378',
+        ),
+        _rejection(
+            _refused(RejectionReason.NOT_IN_ALLOWLIST, model=None), legacy_trip,
+            resolved_model='sonnet', legacy=True, task_id='4379',
+        ),
     )
     scan = audit_model_admission.RoutingScan(
         selections=(), rejections=rejections, skipped_rows=0,
+        legacy_rows=1, undecodable_entries=0,
     )
 
     assert review_model_admission.model_rejections(scan) == rejections
     trips = review_model_admission.ceiling_trips(scan)
-    assert [(t.reasons, t.resolved_model) for t in trips] == [
-        (('config:model-ceiling-exhausted',), 'opus'),
+    assert [(t.task_id, t.rejections, t.resolved_model, t.legacy) for t in trips] == [
+        ('4378', (structured_trip,), 'opus', False),
+        ('4379', (legacy_trip,), 'sonnet', True),
     ]
 
 
@@ -396,13 +392,21 @@ BASE = APPLY - timedelta(days=30)
 DAYS, BASELINE_DAYS = 14, 30
 
 
-def _decision_payload(*, role, model, routing_tier=0, max_turns=100, rejected=()):
-    """The `routing_decision` keys the scans read, as the producer spells them."""
+def _decision_payload(*, role, model, routing_tier=0, max_turns=100, rejections=()):
+    """The `routing_decision` keys the scans read, as the post-λ producer spells them."""
     return {
         'role': role, 'model': model, 'source_layer': 'config', 'rule_id': None,
-        'rejected': list(rejected), 'routing_tier': routing_tier, 'max_turns': max_turns,
-        'budget_usd': 8.0,
+        'rejected': [r.render() for r in rejections],
+        'rejections': [r.to_dict() for r in rejections],
+        'routing_tier': routing_tier, 'max_turns': max_turns, 'budget_usd': 8.0,
     }
+
+
+def _legacy_decision_payload(*, role, model, rejected=(), **kwargs):
+    """A pre-λ `routing_decision` payload: `rejected` strings and no `rejections` key."""
+    payload = _decision_payload(role=role, model=model, **kwargs)
+    del payload['rejections']
+    return {**payload, 'rejected': list(rejected)}
 
 
 def _run(conn, *, model, role, task_id, start, minutes, cost_usd, turns=20,
@@ -488,7 +492,7 @@ def scenario(runs_db, tmp_path):
     runs_db.seed_event(
         _at(days=6), 'routing_decision', task_id='305', role='steward',
         data=_decision_payload(role='steward', model='opus',
-                               rejected=['config:model-ceiling-exhausted']),
+                               rejections=[_refused(RejectionReason.CEILING_EXHAUSTED)]),
     )
     runs_db.seed_account_event(account_name='max-e', event_type='cap_hit',
                                created_at=_at(days=2),
@@ -615,11 +619,36 @@ def test_the_review_carries_integrity_ladder_cost_and_leakage_sections(runs_db, 
     assert result.peak_24h is not None
     assert (result.peak_24h.total_usd, result.peak_24h.at_or_over_ceiling) == (6.0, False)
     assert [r.task_id for r in result.model_rejections] == ['305']
-    assert [(t.task_id, t.resolved_model) for t in result.ceiling_trips] == [('305', 'opus')]
+    assert [(t.task_id, t.resolved_model, t.rejections) for t in result.ceiling_trips] == [
+        ('305', 'opus', (_refused(RejectionReason.CEILING_EXHAUSTED),)),
+    ]
+    assert (result.legacy_rows, result.undecodable_entries) == (0, 0)
     assert result.scoped_hits == (('max-e', 1, _at(days=2)),)
     assert [r.service for r in result.restarts] == ['orchestrator']
     assert result.containment.unexpected_roles == ('implementer',)
     assert dict((u.role, u.count) for u in result.containment.by_role)['merger'] == 2
+
+
+def _seed_legacy_ceiling_trip(runs_db):
+    runs_db.seed_event(
+        _at(days=7), 'routing_decision', task_id='306', role='steward',
+        data=_legacy_decision_payload(
+            role='steward', model='opus',
+            rejected=['config:model-ceiling-exhausted', 'config:bogus'],
+        ),
+    )
+
+
+def test_the_review_carries_the_scan_s_legacy_and_undecodable_counts(runs_db, scenario):
+    _seed_legacy_ceiling_trip(runs_db)
+
+    result = _review(runs_db, scenario)
+
+    assert (result.legacy_rows, result.undecodable_entries) == (1, 1)
+    assert [(t.task_id, t.legacy, t.rejections) for t in result.ceiling_trips] == [
+        ('305', False, (_refused(RejectionReason.CEILING_EXHAUSTED),)),
+        ('306', True, (_refused(RejectionReason.CEILING_EXHAUSTED, model=None),)),
+    ]
 
 
 SCOPED_CAP_LEAF = 'usage_cap.scoped_cap_models'
@@ -750,6 +779,20 @@ def test_section_3_renders_the_startup_witness_beside_the_service_restart_events
     assert all(f'in {window}' in section[i] for i in captions)
     rows = [section.index(row) for row in (startup_row, join_row, restart_row)]
     assert captions[0] < rows[0] < captions[1] < rows[1] < captions[2] < rows[2]
+
+
+def test_section_3_names_the_refused_model_and_counts_legacy_rows(runs_db, scenario):
+    _seed_legacy_ceiling_trip(runs_db)
+
+    markdown = review_model_admission.render_markdown(_review(runs_db, scenario))
+
+    section = markdown.split('### 3.')[1].split('### 4.')[0]
+    refused = {(row['task'], row['refused model']) for row in _table_rows(section)
+               if 'refused model' in row}
+    assert ('305', FABLE) in refused
+    assert ('306', audit_model_admission.UNATTRIBUTED_LEGACY) in refused
+    assert 'Legacy rows: 1 ' in section
+    assert 'undecodable rejection entries: 1' in section
 
 
 def _cli(runs_db_path, escalations, *extra):

@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
+from shared.mcp_envelope import error_envelope
+
 from fused_memory.reconciliation.flag_identity import normalize_description
 
 logger = logging.getLogger(__name__)
@@ -51,14 +53,16 @@ async def safe_get_task(taskmaster: Any, task_id: Any, project_root: str) -> Any
     A result the backend returns (task dict and error dict alike) passes
     through untouched, and ``(task_id, project_root)`` are forwarded
     positionally in that order. ANY exception becomes
-    ``{'error': str(exc), 'error_type': type(exc).__name__}``, so a classifier
-    reads the raised path exactly as it reads the MCP wrapper's own error-dict
-    path, and callers can use a PLAIN ``asyncio.gather``.
+    ``shared/src/shared/mcp_envelope.py::error_envelope``'s
+    ``{'error', 'error_type'}`` dict, carrying the exception's declared
+    ``McpErrorType`` code, so a classifier reads the raised path exactly as it
+    reads the MCP wrapper's own error-dict path, and callers can use a PLAIN
+    ``asyncio.gather``.
     """
     try:
         return await taskmaster.get_task(task_id, project_root)
     except Exception as exc:
-        return {'error': str(exc), 'error_type': type(exc).__name__}
+        return error_envelope(exc)
 
 
 async def safe_get_task_or_none(

@@ -72,6 +72,8 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.pytest_markers import (
     COST_CLASS_MARKER_NAMES,
     OFF_GATE_COST_CLASS_MARKER_NAMES,
+    LocatedPytestConfig,
+    NoPytestConfig,
     addopts_tokens,
     applies_any_marker_anywhere,
     deselecting_expression_for_targets,
@@ -79,7 +81,9 @@ from orchestrator.pytest_markers import (
     expression_definitely_selects,
     guaranteed_marker_names,
     locate_pytest_config,
+    lookup_pytest_config,
     marker_names_applied_anywhere,
+    marker_provably_unregistered,
     module_level_marker_names,
     per_item_marker_names,
     resolve_marker_expression,
@@ -267,6 +271,58 @@ _INI_OPTIONS = '[tool.pytest.ini_options]\naddopts = "-q"\n'
 _ROOT_INI_OPTIONS = '[tool.pytest.ini_options]\naddopts = "--import-mode=importlib"\n'
 
 
+class TestRegisteredMarkerNames:
+    """``registered_marker_names`` reads the marker names a pyproject registers, the
+    static opt-in gate of the merge gate's security_invariant probe (task 10240)."""
+
+    def test_a_pyprojects_registered_markers_yield_their_bare_names(self) -> None:
+        from orchestrator.pytest_markers import registered_marker_names
+
+        text = (
+            '[tool.pytest.ini_options]\n'
+            'markers = [\n'
+            '    "security_invariant: the test guards a security invariant",\n'
+            '    "defect(ref): the test reproduces a declared defect",\n'
+            '    "  spaced : padded entry",\n'
+            '    7,\n'
+            ']\n'
+        )
+
+        assert registered_marker_names('pyproject.toml', text) == frozenset(
+            {'security_invariant', 'defect', 'spaced'},
+        )
+
+    def test_a_nested_pyproject_path_is_read_by_its_file_name(self) -> None:
+        from orchestrator.pytest_markers import registered_marker_names
+
+        text = '[tool.pytest.ini_options]\nmarkers = ["slow: slow"]\n'
+
+        assert registered_marker_names('orchestrator/pyproject.toml', text) == frozenset({'slow'})
+
+    def test_a_pyproject_without_markers_yields_an_empty_set(self) -> None:
+        from orchestrator.pytest_markers import registered_marker_names
+
+        text = '[tool.pytest.ini_options]\naddopts = "-q"\n'
+
+        assert registered_marker_names('pyproject.toml', text) == frozenset()
+
+    @pytest.mark.parametrize(
+        ('config_name', 'text'),
+        [
+            ('pyproject.toml', '[tool.pytest.ini_options\nmarkers = ['),
+            ('pyproject.toml', None),
+            ('pytest.ini', '[pytest]\nmarkers =\n    security_invariant: x\n'),
+            ('tox.ini', '[pytest]\nmarkers =\n    security_invariant: x\n'),
+            ('setup.cfg', '[tool:pytest]\nmarkers =\n    security_invariant: x\n'),
+        ],
+        ids=['malformed-toml', 'no-text', 'pytest-ini', 'tox-ini', 'setup-cfg'],
+    )
+    def test_anything_it_cannot_read_is_unknown(self, config_name, text) -> None:
+        from orchestrator.pytest_markers import registered_marker_names
+
+        assert registered_marker_names(config_name, text) is None
+
+
 class TestLocatePytestConfig:
     """``locate_pytest_config(start_dir, read)``: pytest's own config walk, bounded at the reader root.
 
@@ -359,6 +415,92 @@ class TestLocatePytestConfig:
         read = _RecordingReader({'pyproject.toml': _ROOT_INI_OPTIONS})
         locate_pytest_config('a/b', read)
         assert {path.rpartition('/')[0] for path in read.paths} == {'a/b', 'a', ''}
+
+
+#: One fixture per lookup outcome: (start_dir, tree, expected lookup).
+_LOOKUP_FOUND = (
+    'sub',
+    {'sub/pyproject.toml': _INI_OPTIONS, 'pyproject.toml': _ROOT_INI_OPTIONS},
+    LocatedPytestConfig(path='sub/pyproject.toml', text=_INI_OPTIONS),
+)
+_LOOKUP_NONE_IN_TREE = ('a/b', {'pyproject.toml': '[tool.ruff]\n'}, NoPytestConfig.NONE_IN_TREE)
+_LOOKUP_MALFORMED = (
+    'sub',
+    {'sub/pyproject.toml': '[tool.pytest.ini_options\naddopts = ', 'pyproject.toml': _ROOT_INI_OPTIONS},
+    NoPytestConfig.MALFORMED,
+)
+_LOOKUP_REFUSED = ('/abs/x', {'pyproject.toml': _ROOT_INI_OPTIONS}, NoPytestConfig.REFUSED)
+
+
+class TestLookupPytestConfig:
+    """``lookup_pytest_config(start_dir, read)``: the one config walk, with a structured outcome.
+
+    It tells apart the three absences ``locate_pytest_config``'s None conflates:
+    nothing inside the tree declares config, a malformed pyproject on the walk,
+    and a start_dir the walk refuses (task 10240 review fix).
+    """
+
+    def test_a_declaring_file_is_found_with_the_text_the_walk_read(self):
+        start_dir, tree, _ = _LOOKUP_FOUND
+        assert lookup_pytest_config(start_dir, _RecordingReader(tree)) == LocatedPytestConfig(
+            path='sub/pyproject.toml', text=_INI_OPTIONS,
+        )
+
+    def test_reaching_the_reader_root_with_no_declaring_file_is_none_in_tree(self):
+        start_dir, tree, _ = _LOOKUP_NONE_IN_TREE
+        assert lookup_pytest_config(start_dir, _RecordingReader(tree)) is NoPytestConfig.NONE_IN_TREE
+
+    def test_a_malformed_pyproject_is_malformed_even_under_a_declaring_root(self):
+        start_dir, tree, _ = _LOOKUP_MALFORMED
+        assert lookup_pytest_config(start_dir, _RecordingReader(tree)) is NoPytestConfig.MALFORMED
+
+    @pytest.mark.parametrize('start_dir', ['/abs/x', '..', '../x'])
+    def test_an_absolute_or_escaping_start_dir_is_refused_without_a_read(self, start_dir):
+        read = _RecordingReader({'pyproject.toml': _ROOT_INI_OPTIONS})
+        assert lookup_pytest_config(start_dir, read) is NoPytestConfig.REFUSED
+        assert read.paths == []
+
+    @pytest.mark.parametrize(
+        ('start_dir', 'tree', 'expected'),
+        [_LOOKUP_FOUND, _LOOKUP_NONE_IN_TREE, _LOOKUP_MALFORMED, _LOOKUP_REFUSED],
+        ids=['found', 'none-in-tree', 'malformed', 'refused'],
+    )
+    def test_locate_pytest_config_is_the_lookups_path_projection(self, start_dir, tree, expected):
+        projected = expected.path if isinstance(expected, LocatedPytestConfig) else None
+        assert lookup_pytest_config(start_dir, _RecordingReader(tree)) == expected
+        assert locate_pytest_config(start_dir, _RecordingReader(tree)) == projected
+
+
+class TestMarkerProvablyUnregistered:
+    """``marker_provably_unregistered(lookup, marker)``: True only on positive proof
+    that the config pytest reads registers no such marker (task 10240 review fix)."""
+
+    @pytest.mark.parametrize(
+        ('lookup', 'expected'),
+        [
+            pytest.param(
+                LocatedPytestConfig('pyproject.toml', '[tool.pytest.ini_options]\nmarkers = ["slow: x"]\n'),
+                True, id='pyproject-registers-other-markers',
+            ),
+            pytest.param(
+                LocatedPytestConfig(
+                    'pyproject.toml',
+                    '[tool.pytest.ini_options]\nmarkers = ["slow: x", "security_invariant: y"]\n',
+                ),
+                False, id='pyproject-registers-the-marker',
+            ),
+            pytest.param(LocatedPytestConfig('sub/pytest.ini', '[pytest]\n'), False, id='ini-style-not-read'),
+            pytest.param(
+                LocatedPytestConfig('pyproject.toml', '[tool.pytest]\naddopts = ["-q"]\n'),
+                False, id='native-toml-mode',
+            ),
+            pytest.param(NoPytestConfig.NONE_IN_TREE, True, id='none-in-tree'),
+            pytest.param(NoPytestConfig.MALFORMED, False, id='malformed'),
+            pytest.param(NoPytestConfig.REFUSED, False, id='refused'),
+        ],
+    )
+    def test_only_positive_proof_counts(self, lookup, expected):
+        assert marker_provably_unregistered(lookup, 'security_invariant') is expected
 
 
 # ---------------------------------------------------------------------------

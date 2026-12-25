@@ -31,7 +31,7 @@ _REWRITE = RewrittenTask(
     title='Harden the src/app request path',
     description='Fold the request-path follow-ups into one task.',
     details='- retry timeout\n- tenant cache key\n- lock release',
-    files_to_modify=['src/app/a.py', 'src/app/b.py', 'src/app/c.py', 'src/app/d.py'],
+    files=['src/app/a.py', 'src/app/b.py', 'src/app/c.py', 'src/app/d.py'],
     priority='medium',
 )
 _AUDIT_FIELDS = (
@@ -83,7 +83,7 @@ def _item_keys(metadata: dict[str, Any]) -> list[str]:
 
 def _combine_stamp() -> dict[str, Any]:
     return derive_declared_scope(
-        _REWRITE.files_to_modify, _REWRITE.description, _REWRITE.details, basis='combine',
+        _REWRITE.files, _REWRITE.description, _REWRITE.details, basis='combine',
     ).model_dump()
 
 

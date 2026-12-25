@@ -42,10 +42,34 @@
 # shared/tests/test_usage_gate_scope_attribution.py,
 # shared/tests/test_concurrency.py and shared/tests/test_usage_gate.py onto the
 # gate's public seam, removing their wall-clock waits; those entries left.
+# Task 6718 moved orchestrator/tests/test_overrides.py to
+# shared/tests/test_scheduler_overrides.py, with the override-store pragma tests
+# of orchestrator/tests/test_sqlite_pragmas.py.  It dropped the sleep from the
+# moved test_overrides.py race test, which now runs as a plain two-thread smoke
+# test, and turned the pragma-class copy of that race test into a non-waiting
+# lock probe; both entries left.
+# Task 9167 moved the escalation release_workflow tests into
+# orchestrator/tests/test_ops_tools.py, where their six sites run on
+# virtual_clock_test; that entry left.
+# Task 9783 moved the mcp_tool_call budget test into dashboard/tests/test_mcp_client.py
+# under a timing mark, so dashboard/tests/test_memory.py dropped from 7 to 6.
+# Task 9807 moved the TTLCache tests out of dashboard/tests/test_mcp_fanout.py into
+# dashboard/tests/test_ttl_cache.py, on virtual_clock_test, so test_mcp_fanout.py
+# dropped from 33 to 4.
+# Task 9802 replaced the per-file mock escalation servers with
+# dashboard/tests/_dashboard_helpers.py::PerPortMcpHandler, whose latency knobs
+# carry a timing mark, and moved the probe-generic deadline tests onto
+# virtual_clock_test in dashboard/tests/test_escalation_probe.py: the
+# test_escalations_data.py, test_merge_halt.py and test_merge_queue_data.py
+# entries left, and test_task_runtime.py dropped from 3 to 1.  Every test
+# that drives a PerPortMcpHandler latency knob past a probe deadline runs on
+# virtual_clock_test, so the handler's mark hides no real-clock wait.
+# Task 9884 deleted dashboard/tests/test_charts_axis_labels.py (its one site was the
+# node subprocess timeout) and with it that entry.
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
-    'orchestrator/tests/test_merge_queue.py': 25,
+    'orchestrator/tests/test_merge_queue.py': 24,
     'orchestrator/tests/test_steward_outcome.py': 35,
     'orchestrator/tests/test_verify_boundary_harness.py': 30,
     'orchestrator/tests/test_deterministic_runner.py': 29,
@@ -191,7 +215,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_deterministic_runner_default_script_runner.py': 1,
     'orchestrator/tests/test_deterministic_task.py': 1,
     'orchestrator/tests/test_digest.py': 1,
-    'orchestrator/tests/test_dry_run_unblock.py': 1,
     'orchestrator/tests/test_ephemeral_worktree.py': 1,
     'orchestrator/tests/test_eval_architect_steps.py': 1,
     'orchestrator/tests/test_eval_cli_layering.py': 1,
@@ -223,7 +246,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_merge_speculation.py': 1,
     'orchestrator/tests/test_merge_verify_survivor_barrier.py': 1,
     'orchestrator/tests/test_offline_lane_records.py': 1,
-    'orchestrator/tests/test_overrides.py': 1,
     'orchestrator/tests/test_plan_markup_stamp.py': 1,
     'orchestrator/tests/test_prompt_opt_package_imports.py': 1,
     'orchestrator/tests/test_pyright_gate_for_workflow_e2e.py': 1,
@@ -235,7 +257,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'orchestrator/tests/test_session_hooks_bash.py': 1,
     'orchestrator/tests/test_session_ownership_probes.py': 1,
     'orchestrator/tests/test_singleton_lock.py': 1,
-    'orchestrator/tests/test_sqlite_pragmas.py': 1,
     'orchestrator/tests/test_supervision_composition_integration_gate.py': 1,
     'orchestrator/tests/test_systemd_inspect.py': 1,
     'orchestrator/tests/test_verify_admission_wiring.py': 1,
@@ -319,7 +340,6 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'fused-memory/tests/test_eval_write_triage_judge.py': 1,
     'fused-memory/tests/test_eval_write_triage_reranker_arms.py': 1,
     'fused-memory/tests/test_followup_hold.py': 1,
-    'fused-memory/tests/test_followup_items_submit.py': 1,
     'fused-memory/tests/test_graphiti_backend_with_driver.py': 1,
     'fused-memory/tests/test_graphiti_degradation_probe.py': 1,
     'fused-memory/tests/test_graphiti_token_probe.py': 1,
@@ -389,13 +409,12 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'shared/tests/test_strand_conversion.py': 1,
     'shared/tests/test_uuid_prefix_guard.py': 1,
     # dashboard/tests
-    'dashboard/tests/test_mcp_fanout.py': 33,
+    'dashboard/tests/test_mcp_fanout.py': 4,
     'dashboard/tests/test_db.py': 20,
-    'dashboard/tests/test_healthz_deadline.py': 9,
     'dashboard/tests/test_task_lineage.py': 8,
-    'dashboard/tests/test_memory.py': 7,
+    'dashboard/tests/test_healthz_deadline.py': 7,
+    'dashboard/tests/test_memory.py': 6,
     'dashboard/tests/test_active_tasks.py': 6,
-    'dashboard/tests/test_merge_queue_data.py': 6,
     'dashboard/tests/test_healthz_data_plane.py': 5,
     'dashboard/tests/test_metrics_curator.py': 5,
     'dashboard/tests/test_durability.py': 4,
@@ -405,7 +424,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_quality_snapshots.py': 3,
     'dashboard/tests/test_served_read.py': 3,
     'dashboard/tests/test_task_lookup.py': 3,
-    'dashboard/tests/test_task_runtime.py': 3,
+    'dashboard/tests/test_task_runtime.py': 1,
     'dashboard/tests/test_task_snapshot.py': 3,
     'dashboard/tests/_canned_mcp.py': 2,
     'dashboard/tests/test_api_prds.py': 2,
@@ -414,18 +433,12 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_quality_marker_sampler.py': 2,
     'dashboard/tests/test_saturated_pool_is_diagnosable.py': 2,
     'dashboard/tests/_browser_abort.py': 1,
-    'dashboard/tests/_cache_buster_helpers.py': 1,
     'dashboard/tests/_payload_budget_history.py': 1,
     'dashboard/tests/_payload_fleet.py': 1,
     'dashboard/tests/_prd_lanes_tree.py': 1,
-    'dashboard/tests/test_boundary_js.py': 1,
-    'dashboard/tests/test_cache_buster_freshness.py': 1,
-    'dashboard/tests/test_charts_axis_labels.py': 1,
     'dashboard/tests/test_datum_access_paths.py': 1,
-    'dashboard/tests/test_escalations_data.py': 1,
     'dashboard/tests/test_fixture_isolation.py': 1,
     'dashboard/tests/test_mcp_fanout_ambiguous_failure.py': 1,
-    'dashboard/tests/test_merge_halt.py': 1,
     'dashboard/tests/test_metrics_loop_harness.py': 1,
     'dashboard/tests/test_payload_budgets.py': 1,
     'dashboard/tests/test_quality_api.py': 1,
@@ -434,11 +447,10 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_task_prose.py': 1,
     'dashboard/tests/test_tasks_read_record.py': 1,
     # escalation/tests
-    'escalation/tests/test_server_chokepoint.py': 31,
+    'escalation/tests/test_server_chokepoint.py': 28,
     'escalation/tests/test_queue.py': 19,
     'escalation/tests/test_watcher.py': 11,
     'escalation/tests/test_server.py': 8,
-    'escalation/tests/test_release_workflow.py': 6,
     'escalation/tests/test_prefix_resolver_client.py': 4,
     'escalation/tests/test_serve_escalation_mcp_fixture.py': 3,
     'escalation/tests/conftest.py': 2,

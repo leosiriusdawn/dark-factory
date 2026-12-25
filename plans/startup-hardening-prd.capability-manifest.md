@@ -14,7 +14,7 @@ each check gates something.
 | β | loop launched after `finish_startup` | grep `_launch_merge_worker_loop` in `harness.py` | PASS |
 | β | enqueue without a consumer | `self._merge_queue: asyncio.Queue` in `Harness.__init__`; `_recover_pending_merges` enqueues via `enqueue_merge_request` — present on main | PASS |
 | β | stop-guard invariant | `_stop_merge_worker` already gates on `_merge_worker_task is not None` — present; β pins it with a test | PASS |
-| γ | journal + quarantine | grep `orchestrator-startup-crash-loop` in `orchestrator/src/orchestrator/` | PASS |
+| γ | journal + quarantine | grep `Sentinel\.ORCHESTRATOR_STARTUP_CRASH_LOOP` in `orchestrator/src/orchestrator/` | PASS |
 | γ | runs columns | grep `startup_completed_at` and `exit_reason` in `run_store.py`; `add_column_if_missing_sync` present on main | PASS |
 | γ | born-at-L2 from the harness | `Escalation(level=2, severity='critical')` via the queue — the dirty-tree guard files exactly this today | PASS |
 | δ | NRestarts read | grep `NRestarts` in `scripts/orchestrator-watchdog.py` (0 today) | PASS |

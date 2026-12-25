@@ -12,6 +12,8 @@ import os
 import pytest
 from df_pytest_isolation import ISOLATION_ENV_MARKERS
 
+pytestmark = pytest.mark.security_invariant
+
 PLANTED_SECRET = 'ORCH_SUITE_SCRUB_PROBE_API_KEY'
 
 
