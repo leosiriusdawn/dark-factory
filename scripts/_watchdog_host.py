@@ -15,7 +15,7 @@ import urllib.request
 from collections.abc import Mapping, Sequence
 
 import _checkout as _checkout
-from _supervision import Page, TierSpec, TierState, UnitState
+from _supervision import Page, RemovalProbe, TierSpec, TierState, UnitState
 from _systemd import JournalLog, Runner, Systemd, default_runner
 from _watchdog_crash_loop import (
     CRASH_LOOP_SUBMIT_TIMEOUT_SECS,
@@ -24,6 +24,7 @@ from _watchdog_crash_loop import (
     watchdog_uv_bin,
 )
 from _watchdog_state import atomic_write_json, read_clock_epoch, read_json_state
+from _watched_module_removals import removals_since
 from shared.fleet_coordination import FleetFile, LeaseReading, Tier, classify, resolve
 
 STATE_SCHEMA = 1
@@ -175,6 +176,14 @@ def state_to_json(state: TierState) -> dict[str, object]:
     }
 
 
+class _CollectedWarnings:
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+
+    def warning(self, msg: str) -> None:
+        self.lines.append(msg)
+
+
 class WatchdogHost:
     """The orchestrator watchdog's Host: systemd, ss, HTTP, git, the clocks, its state files and pages."""
 
@@ -240,6 +249,12 @@ class WatchdogHost:
             )
             return None
         return int(stdout) if stdout.isdecimal() else None
+
+    def removed_modules_since(self, epoch: float, paths: Sequence[str]) -> RemovalProbe:
+        """The watched modules HEAD's mainline removed since *epoch*; the probe's warnings are returned, not journaled."""
+        warnings = _CollectedWarnings()
+        removals = removals_since(self._repo_dir, epoch, paths, warnings, run=self._run)
+        return RemovalProbe(removals, tuple(warnings.lines))
 
     def read_clock(self, file: FleetFile) -> float | None:
         path = resolve(file, self._environ)
