@@ -270,6 +270,8 @@ class TerminalOutcomeRecord:
     row of a red ruled stale names both tips."""
     conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.conflict_evidence` into the row (task 5733)."""
+    route: MergeRoute | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeRequest.route` into the row as ``source`` (task 7925)."""
 
     @classmethod
     def of_outcome(
@@ -282,6 +284,7 @@ class TerminalOutcomeRecord:
         generation: int,
         outcome: MergeOutcome,
         lane: MergeLaneName | None,
+        route: MergeRoute | None,
     ) -> TerminalOutcomeRecord:
         """The record of a request that resolved with *outcome*."""
         return cls(
@@ -299,6 +302,7 @@ class TerminalOutcomeRecord:
             lane=lane,
             stale_candidate=outcome.stale_candidate,
             conflict_evidence=outcome.conflict_evidence,
+            route=route,
         )
 
     def merge_finalized_data(
@@ -321,6 +325,7 @@ class TerminalOutcomeRecord:
             'reason': self.reason,
             'landed_via_chain': self.landed_via_chain,
             'lane': self.lane,
+            'source': None if self.route is None else self.route.value,
             'absorbed_request_ids': absorbed_request_ids,
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),

@@ -446,6 +446,7 @@ def _terminal_record(req: MergeRequest, fut: asyncio.Future) -> TerminalOutcomeR
         'snapshot_tip': req.snapshot_tip,
         'generation': req.generation,
         'lane': req.lane,
+        'route': req.route,
     }
     if fut.cancelled():
         return TerminalOutcomeRecord(state='abandoned', **identity)

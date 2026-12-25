@@ -45,7 +45,6 @@ from orchestrator.merge_lane.queue_store import (
     reconstruct_merge_request,
 )
 from orchestrator.merge_lane.suspension import MERGE_WORKER_SHUTDOWN_REASON
-from orchestrator.merge_lane.vouching_verdict import LandingAttribution
 from orchestrator.merge_lane.types import (
     HeldElsewhere,
     InFlightMergeRegistry,
@@ -57,6 +56,7 @@ from orchestrator.merge_lane.types import (
     QueuedBranch,
     WaiterRecord,
 )
+from orchestrator.merge_lane.vouching_verdict import LandingAttribution
 
 pytestmark = pytest.mark.medium
 

@@ -306,7 +306,7 @@ def _finalized_data(outcome: MergeOutcome) -> dict[str, Any]:
     """The ``merge_finalized`` payload a request settled with *outcome* writes."""
     record = TerminalOutcomeRecord.of_outcome(
         request_id='mr-1', task_id=TASK_ID, branch=f'task/{TASK_ID}', snapshot_tip=None,
-        generation=1, outcome=outcome, lane=None,
+        generation=1, outcome=outcome, lane=None, route=None,
     )
     return record.merge_finalized_data(absorbed_request_ids=[], queue_to_land_secs=None)
 
