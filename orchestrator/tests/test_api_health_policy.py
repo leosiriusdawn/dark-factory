@@ -647,6 +647,23 @@ class TestWatcherRotationDeferral:
         assert is_api_attributed(_l1(cause=RequeueCause.REVIEWER_TRANSIENT)) is False
         assert is_api_attributed(_l1(category='design_concern', cause=None)) is False
 
+    def test_the_outages_own_api_degraded_record_is_api_attributed(self) -> None:
+        """The narrative record carries no retry_cap_trip; its category alone attributes it."""
+        record = _l1(category='api_degraded', cause=None)
+        assert record.level == 1 and record.retry_cap_trip is None
+        assert is_api_attributed(record) is True
+
+    @pytest.mark.asyncio
+    async def test_a_lone_api_degraded_l1_defers_the_rotation_until_the_gate_closes(self) -> None:
+        policy, _gate, _config, _wall = _policy()
+        await _storm(policy)
+        record = _l1(category='api_degraded', cause=None)
+        assert policy.defers_watcher_rotation([record]) is True
+
+        await _ok(policy, 2)
+
+        assert policy.defers_watcher_rotation([record]) is False
+
     @pytest.mark.asyncio
     async def test_deferred_while_degraded_and_every_l1_is_api_attributed(self) -> None:
         policy, _gate, _config, _wall = _policy()
