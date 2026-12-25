@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _fake_task_store import additive_union
 from _git_fixtures import RepoSeed, seed_repo
 from _lane_episode_fakes import Clock
 from _orch_helpers import (
@@ -601,6 +602,8 @@ class FakeTaskStore:
                 return {'statuses': {i: self.tasks[i]['status'] for i in map(str, arguments['ids']) if i in self.tasks}}
             case 'find_tasks_by_metadata':
                 return self.found(arguments)
+            case 'update_task':
+                return self.updated(arguments)
             case 'commit_planning':
                 return self.committed(str(arguments['task_ids']).split(','), arguments['target_status'])
             case _:
@@ -638,20 +641,41 @@ class FakeTaskStore:
         return {'data': copy.deepcopy(self.tasks[task_id])}
 
     def found(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
-        statuses = arguments.get('statuses')
+        """A ``value`` matches by equality or membership; no ``value`` is a presence lookup."""
+        statuses, key = arguments.get('statuses'), arguments['key']
         matches = [
             task for task in self.tasks.values()
             if (statuses is None or task['status'] in statuses)
-            and metadata_holds(task['metadata'].get(arguments['key']), arguments.get('value'))
+            and key in task['metadata']
+            and ('value' not in arguments or metadata_holds(task['metadata'][key], arguments['value']))
         ]
         offset, limit = arguments.get('offset', 0), arguments.get('limit', 100)
         page = matches[offset:offset + limit]
         return {
-            'results': [{'task_id': int(task['id']), 'status': task['status']} for task in page],
+            'results': [self._row(task, key, bool(arguments.get('include_value'))) for task in page],
             'pagination': {
                 'offset': offset, 'limit': limit, 'returned': len(page), 'has_more': offset + len(page) < len(matches),
             },
         }
+
+    @staticmethod
+    def _row(task: Mapping[str, Any], key: str, include_value: bool) -> dict[str, Any]:
+        row: dict[str, Any] = {'task_id': int(task['id']), 'status': task['status']}
+        if include_value:
+            row['matched_value'] = copy.deepcopy(task['metadata'][key])
+        return row
+
+    def updated(self, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """A metadata write: ``additive`` unions (the stored scalar wins), ``merge`` is shallow."""
+        task = self.tasks.get(str(arguments['id']))
+        if task is None:
+            return {'error': f'Task {arguments["id"]} not found', 'error_type': 'TaskNotFoundError'}
+        incoming = copy.deepcopy(arguments['metadata'])
+        stored = task['metadata']
+        task['metadata'] = (
+            additive_union(stored, incoming) if arguments['metadata_mode'] == 'additive' else {**stored, **incoming}
+        )
+        return {'success': True, 'task_id': task['id']}
 
     def committed(self, task_ids: Sequence[str], target_status: str) -> dict[str, Any]:
         for task_id in task_ids:

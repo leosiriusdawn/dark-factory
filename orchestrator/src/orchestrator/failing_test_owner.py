@@ -116,6 +116,7 @@ class OwnerFound:
 @dataclass(frozen=True)
 class LookupFailed:
     reason: str
+    cause: Exception | None = None
 
 
 def _id_order(owner: OwnerFound) -> tuple[int, str]:
@@ -176,9 +177,9 @@ async def find_open_owners(
             FAILING_TEST_KEYS, None, OPEN_STATUSES, include_value=True,
         )
     except Exception as exc:
-        return LookupFailed(f'owner lookup raised: {exc!r}')
+        return LookupFailed(f'owner lookup raised: {exc!r}', exc)
     if error is not None:
-        return LookupFailed(f'owner lookup failed: {error}')
+        return LookupFailed(f'owner lookup failed: {error}', error)
     return match_owners(rows, tests)
 
 
