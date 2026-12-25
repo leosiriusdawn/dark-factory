@@ -334,7 +334,7 @@ class TestStewardResumeDeliversContinuationPrompt:
 class TestStewardInvokeWithCapRetryWiring:
     """_invoke_with_session must delegate the main session to the shared
     ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``build_prompt``
-    and ``max_cap_retries`` hooks and doing ONLY session-id bookkeeping itself.
+    hook and doing ONLY session-id bookkeeping itself.
 
     These tests patch ``invoke_with_cap_retry`` directly so the wiring contract
     is asserted independent of the retry loop's own behavior (that behavior —
@@ -351,7 +351,6 @@ class TestStewardInvokeWithCapRetryWiring:
     ):
         """No prior session: resume_session_id must be absent from the call."""
         from orchestrator.agents.roles import STEWARD
-        from orchestrator.steward import _MAX_CAP_RETRIES
 
         esc = _make_escalation()
         mcp_config = mock_mcp.mcp_config_json()
@@ -381,7 +380,10 @@ class TestStewardInvokeWithCapRetryWiring:
         # to invoke_agent.  The forwarding + per-attempt tick are covered by
         # TestStewardCapHitBackoff against the real cap-retry loop.
         assert kwargs['invoke_fn'] == steward._invoke_agent_counted
-        assert kwargs['max_cap_retries'] == _MAX_CAP_RETRIES
+        # The steward takes the shared default cap patience (task 14772): a
+        # cap is waited out, never cut short by a steward-local bound.
+        assert 'max_cap_retries' not in kwargs
+        assert 'cap_wait_sanity_secs' not in kwargs
         assert kwargs['backend'] == mock_config.backends.steward
         assert kwargs['config_dir'] == steward._config_dir
         assert callable(kwargs['build_prompt'])
@@ -812,6 +814,36 @@ class TestStewardCapHitBackoff:
             f'signal is a separate counter, not a redefinition; '
             f'got {steward.metrics.invocations}'
         )
+
+    async def test_a_cap_storm_past_sixteen_hits_is_waited_out(
+        self, steward, mock_briefing,
+    ):
+        """A cap storm of 17 hits ends in the real answer, not an exception.
+
+        Leo's 2026-12-20 rule (task 14766): a capped pool is waited out, never
+        recorded as a failure.  An AllAccountsCappedException escaping here
+        would land in ``_run_loop``'s generic error path, where three in a row
+        stop the steward.
+        """
+        esc = _make_escalation()
+        steward.escalation_queue.get.return_value = esc
+        steward.usage_gate = _make_invoke_slot_gate(
+            cap_effects=[True] * 17 + [False],
+        )
+
+        with (
+            patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
+            patch('asyncio.sleep', new_callable=AsyncMock),
+        ):
+            mock_invoke.side_effect = [
+                *(_make_capped_result() for _ in range(17)),
+                _make_result(session_id='sess-new'),
+            ]
+            await steward._handle_escalation(esc)
+
+        assert mock_invoke.call_count == 18
+        assert steward._session_id == 'sess-new'
+        assert steward.metrics.invocations == 1
 
     async def test_preserves_session_on_cap_hit(self, steward, mock_briefing):
         """Cap hit with session_id → session preserved, resume on next account."""
