@@ -63,6 +63,12 @@ a verified git toplevel is refused on its own without stopping the others. A
 root whose sweep raises gets an ``error`` report line and the others are still
 swept; only that run exits 1 (:func:`main`).
 
+``--predicate`` is the one exception, and the gate of the
+orphaned-worktree-reclaim recurrence chain (OPERATIONS.md
+§"Orphaned-worktree reclaim (04:00)"): it prints a summary line
+(:class:`RunVerdict`) after the per-root reports and exits 1 when any root
+failed a removal, was refused or raised. Skips stay routine there too.
+
 Usage
 -----
   # Dry-run: scan + classify + log would-reclaim, remove/commit nothing, exit 0.
@@ -77,6 +83,9 @@ Usage
 
   # Deterministic age reference clock (tests / reproducible runs).
   python3 scripts/reclaim_orphaned_worktrees.py --now 1000000000
+
+  # Gate mode: reclaim, then print the run summary last; exit 1 if unclean.
+  python3 scripts/reclaim_orphaned_worktrees.py --predicate
 
 This module imports only the stdlib, shared's stdlib-only layout leaf and the
 stdlib-only scripts/git_env.py, by design: it does NOT import/construct
@@ -804,7 +813,8 @@ def build_parser() -> argparse.ArgumentParser:
     whose parking dir defaults to ``<repo>/.worktrees-orphaned``);
     ``--min-age-hours`` is the age floor (non-positive => reclaim
     nothing); ``--check`` is a dry-run flag; ``--now`` overrides the age
-    reference clock (epoch seconds) for deterministic runs.
+    reference clock (epoch seconds) for deterministic runs; ``--predicate``
+    adds the run summary line and its gate exit code (:func:`main`).
     """
     parser = argparse.ArgumentParser(
         prog='reclaim_orphaned_worktrees.py',
@@ -854,6 +864,15 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             'Age reference clock in epoch seconds (default: the current time). '
             'Pin it for deterministic age-based reclaim in tests.'
+        ),
+    )
+    parser.add_argument(
+        '--predicate',
+        action='store_true',
+        help=(
+            'Gate mode: after the per-root reports, print a summary JSON line '
+            'last and exit 1 when any root failed a removal, was refused or '
+            'raised (skips do not fail it).'
         ),
     )
     return parser
@@ -931,6 +950,54 @@ def build_error_report(target: SweepTarget, err: Exception) -> dict:
         'root': str(target.parking_root),
         'error': f'{type(err).__name__}: {err}',
     }
+
+
+@dataclass(frozen=True)
+class RunVerdict:
+    """The ``--predicate`` verdict over one run's reports (pure value object).
+
+    Each ``*_roots`` tuple holds the ``repo`` of every root in that state, in
+    sweep order: ``failed_roots`` counted a failed removal, ``refused_roots``
+    could not be verified as a repository root, and ``error_roots`` raised (an
+    error line, which carries no counts). ``reclaimed`` and ``skipped`` are
+    summed over the other roots. A skip is the data-loss guard working, so it
+    is reported but never makes the run unclean.
+    """
+
+    roots: int
+    failed_roots: tuple[str, ...]
+    refused_roots: tuple[str, ...]
+    error_roots: tuple[str, ...]
+    reclaimed: int
+    skipped: int
+
+    @property
+    def clean(self) -> bool:
+        return not (self.failed_roots or self.refused_roots or self.error_roots)
+
+    def as_json(self) -> dict:
+        return {
+            'clean': self.clean,
+            'roots': self.roots,
+            'failed_roots': list(self.failed_roots),
+            'refused_roots': list(self.refused_roots),
+            'error_roots': list(self.error_roots),
+            'reclaimed': self.reclaimed,
+            'skipped': self.skipped,
+        }
+
+
+def run_verdict(reports: list[dict]) -> RunVerdict:
+    """Summarise the reports :func:`build_report` and :func:`build_error_report` built."""
+    swept = [report for report in reports if 'error' not in report]
+    return RunVerdict(
+        roots=len(reports),
+        failed_roots=tuple(report['repo'] for report in swept if report['failed'] > 0),
+        refused_roots=tuple(report['repo'] for report in swept if report['refused_target']),
+        error_roots=tuple(report['repo'] for report in reports if 'error' in report),
+        reclaimed=sum(report['reclaimed'] for report in swept),
+        skipped=sum(report['skipped'] for report in swept),
+    )
 
 
 def sweep_root(
@@ -1038,6 +1105,11 @@ def main(argv: list[str] | None = None) -> int:
     - 1 with a traceback when no roots are listed and
       ``default_project_root`` raises ``CheckoutRootError``, before any root is
       touched.
+
+    ``--predicate`` turns the run into the gate of the orphaned-worktree-reclaim
+    recurrence chain: after the per-root lines it prints :func:`run_verdict`'s
+    summary as the LAST stdout line and returns 1 when any root failed a
+    removal, was refused or raised, else 0. Usage errors still exit 2.
     """
     logging.basicConfig(level=logging.INFO)
     parser = build_parser()
@@ -1062,6 +1134,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     exit_code = 0
+    reports = []
     for target in targets:
         try:
             report = sweep_root(
@@ -1080,6 +1153,11 @@ def main(argv: list[str] | None = None) -> int:
             )
             exit_code = 1
         print(json.dumps(report), flush=True)
+        reports.append(report)
+    if args.predicate:
+        verdict = run_verdict(reports)
+        print(json.dumps(verdict.as_json()), flush=True)
+        return 0 if verdict.clean else 1
     return exit_code
 
 

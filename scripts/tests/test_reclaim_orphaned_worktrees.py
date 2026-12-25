@@ -1604,3 +1604,206 @@ def test_cli_parking_root_without_repo_is_a_usage_error(tmp_path):
     assert result.returncode == 2, f"stdout={result.stdout!r} stderr={result.stderr!r}"
     assert "--repo" in result.stderr
     assert result.stdout == ""
+
+
+# ---------------------------------------------------------------------------
+# --predicate: the run verdict that gates the orphaned-worktree-reclaim chain
+# ---------------------------------------------------------------------------
+
+def _built_report(
+    repo: str, *, reclaimed: int = 0, skipped: int = 0, failed: int = 0, refused: bool = False
+) -> dict:
+    """One root's report from the module's own build_report, with that many paths per outcome."""
+    root = Path(repo)
+
+    def paths(kind: str, count: int) -> list[Path]:
+        return [root / PARKING_ROOT_NAME / f"{kind}-{n}-{TS_OLD}" for n in range(count)]
+
+    outcome = row.ReclaimOutcome(
+        reclaimed=paths("reclaimed", reclaimed),
+        skipped=paths("skipped", skipped),
+        failed=paths("failed", failed),
+        refused=refused,
+    )
+    return row.build_report(
+        repo=root,
+        parking_root=root / PARKING_ROOT_NAME,
+        now=NOW,
+        check=False,
+        min_age_hours=48.0,
+        scanned=[],
+        decision=row.ReclaimDecision(),
+        outcome=outcome,
+        pruned=not refused,
+    )
+
+
+def _error_report(repo: str) -> dict:
+    return row.build_error_report(
+        row.SweepTarget(Path(repo), Path(repo) / PARKING_ROOT_NAME), RuntimeError("x")
+    )
+
+
+def test_run_verdict_names_each_unclean_root_in_its_own_list_in_input_order():
+    reports = [
+        _built_report("/r1", reclaimed=2, skipped=1),
+        _built_report("/r2", reclaimed=1, failed=1),
+        _built_report("/r3", skipped=3, refused=True),
+        _error_report("/r4"),
+        _built_report("/r5", reclaimed=4, failed=2),
+    ]
+
+    verdict = row.run_verdict(reports)
+
+    assert verdict.roots == 5
+    assert verdict.failed_roots == ("/r2", "/r5")
+    assert verdict.refused_roots == ("/r3",)
+    assert verdict.error_roots == ("/r4",)
+    assert verdict.reclaimed == 7
+    assert verdict.skipped == 4
+    assert verdict.clean is False
+
+
+def test_run_verdict_counts_skips_without_failing_the_gate():
+    verdict = row.run_verdict(
+        [_built_report("/r1", reclaimed=1, skipped=2), _built_report("/r2", skipped=1)]
+    )
+
+    assert verdict.clean is True
+    assert verdict.skipped == 3
+    assert verdict.failed_roots == verdict.refused_roots == verdict.error_roots == ()
+
+
+@pytest.mark.parametrize(
+    "unclean",
+    [
+        _built_report("/bad", failed=1),
+        _built_report("/bad", refused=True),
+        _error_report("/bad"),
+    ],
+    ids=["failed", "refused", "error"],
+)
+def test_run_verdict_is_unclean_when_any_one_root_failed_was_refused_or_raised(unclean):
+    verdict = row.run_verdict([_built_report("/ok", reclaimed=1), unclean])
+
+    assert verdict.clean is False
+    assert "/bad" in verdict.failed_roots + verdict.refused_roots + verdict.error_roots
+
+
+def test_run_verdict_of_no_reports_is_clean_with_zero_roots():
+    verdict = row.run_verdict([])
+
+    assert verdict.clean is True
+    assert verdict.roots == 0
+    assert verdict.reclaimed == verdict.skipped == 0
+
+
+def test_run_verdict_as_json_carries_exactly_the_summary_keys():
+    verdict = row.run_verdict(
+        [_built_report("/r1", reclaimed=1, skipped=1), _built_report("/r2", refused=True)]
+    )
+
+    assert json.loads(json.dumps(verdict.as_json())) == {
+        "clean": False,
+        "roots": 2,
+        "failed_roots": [],
+        "refused_roots": ["/r2"],
+        "error_roots": [],
+        "reclaimed": 1,
+        "skipped": 1,
+    }
+
+
+def test_run_verdict_is_frozen():
+    verdict = row.run_verdict([_built_report("/r1")])
+
+    for field in dataclasses.fields(verdict):
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(verdict, field.name, 99)
+
+
+def _refused_and_reclaimable_roots(tmp_path: Path) -> tuple[Path, Path]:
+    """A git repo holding one old parking, and a plain directory the sweep refuses."""
+    repo = _repo_under(tmp_path, "r1")
+    _add_parking(repo, f"2920-{TS_OLD}")
+    not_a_repo = tmp_path / "plain"
+    not_a_repo.mkdir()
+    return repo, not_a_repo
+
+
+def test_cli_predicate_fails_on_a_refused_root_and_prints_the_summary_last(tmp_path):
+    repo, not_a_repo = _refused_and_reclaimable_roots(tmp_path)
+
+    result = _run_cli(
+        "--predicate", "--now", str(CLI_NOW), "--min-age-hours", "48",
+        env=_roots_env([repo, not_a_repo]),
+    )
+
+    assert result.returncode == 1, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    *per_root, summary = _reports(result.stdout)
+    assert [report["repo"] for report in per_root] == [str(repo), str(not_a_repo)]
+    assert per_root[0]["reclaimed"] == 1
+    assert per_root[1]["refused_target"] is True
+    assert summary["clean"] is False
+    assert summary["roots"] == 2
+    assert summary["refused_roots"] == [str(not_a_repo)]
+    assert summary["failed_roots"] == summary["error_roots"] == []
+    assert summary["reclaimed"] == 1
+
+
+def test_cli_predicate_passes_when_every_root_swept_clean(tmp_path):
+    repo, _not_a_repo = _refused_and_reclaimable_roots(tmp_path)
+
+    result = _run_cli(
+        "--predicate", "--now", str(CLI_NOW), "--min-age-hours", "48",
+        env=_roots_env([repo]),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report, summary = _reports(result.stdout)
+    assert report["repo"] == str(repo)
+    assert summary["clean"] is True
+    assert summary["roots"] == 1
+    assert summary["reclaimed"] == 1
+
+
+def test_cli_predicate_fails_when_a_root_counts_a_failed_removal(tmp_path):
+    repo, _not_a_repo = _refused_and_reclaimable_roots(tmp_path)
+
+    result = _run_cli(
+        "--repo", str(repo), "--predicate", "--now", str(CLI_NOW), "--min-age-hours", "48",
+        env=_env_with_git_worktree_failing(tmp_path, "remove"),
+    )
+
+    assert result.returncode == 1, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report, summary = _reports(result.stdout)
+    assert report["failed"] == 1
+    assert summary["clean"] is False
+    assert summary["failed_roots"] == [str(repo)]
+
+
+def test_cli_without_predicate_exits_0_on_a_refused_root_with_no_summary_line(tmp_path):
+    repo, not_a_repo = _refused_and_reclaimable_roots(tmp_path)
+
+    result = _run_cli(
+        "--now", str(CLI_NOW), "--min-age-hours", "48", env=_roots_env([repo, not_a_repo])
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    reports = _reports(result.stdout)
+    assert [report["repo"] for report in reports] == [str(repo), str(not_a_repo)]
+    assert reports[1]["refused_target"] is True
+
+
+def test_cli_without_predicate_exits_0_on_a_failed_removal_with_no_summary_line(tmp_path):
+    repo, _not_a_repo = _refused_and_reclaimable_roots(tmp_path)
+
+    result = _run_cli(
+        "--repo", str(repo), "--now", str(CLI_NOW), "--min-age-hours", "48",
+        env=_env_with_git_worktree_failing(tmp_path, "remove"),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    reports = _reports(result.stdout)
+    assert [report["repo"] for report in reports] == [str(repo)]
+    assert reports[0]["failed"] == 1

@@ -20,7 +20,12 @@ Natural home: ``scripts/legibility/`` alongside ``check_trickle_liveness.sh``
 / ``inventory.py`` / ``nightly.py``, whose conventions this module mirrors —
 a direct-run bind of ``scripts/`` and then of this checkout through
 ``_checkout``, dependency-injection seams, and a
-``main() -> exit-code`` CLI a systemd/watcher probe can surface.
+``main() -> exit-code`` CLI a probe can surface.
+
+``--predicate`` is the gate of the legibility-transcript-check-<project>
+recurrence chains, which run this detector nightly: a finding passes once its
+own escalate_info landed; an unposted finding, a failed preventer guard or a
+crash fails the link (:func:`predicate_exit_code`).
 
 Registry enumeration composes existing public ``session_records`` helpers
 (``sessions_dir`` + ``read_record``, skipping missing/corrupt like the
@@ -30,6 +35,7 @@ contract file — see the plan's design decisions.
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import re
 import sys
@@ -615,16 +621,17 @@ def post_findings(
 
 
 # ---------------------------------------------------------------------------
-# run_check — the timer-invocable check + its CheckResult + main() CLI
+# run_check — the nightly check + its CheckResult + main() CLI
 # ---------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class CheckResult:
     """The outcome of one :func:`run_check` pass.
 
-    ``exit_code`` is the authoritative loud signal (0 healthy, 1 = at least
-    one lost session OR — under ``--check-preventer`` — a failed preventer
-    guard) a systemd/watcher probe surfaces. ``missing`` is the finding list,
+    ``exit_code`` is the detector's verdict: 0 healthy, 1 = at least one lost
+    session OR — under ``--check-preventer`` — a failed preventer guard.
+    :func:`main` returns it without ``--predicate``; with it, main returns
+    :func:`predicate_exit_code` instead. ``missing`` is the finding list,
     ``skipped_unbound_orphans`` the :func:`count_skipped_unbound_orphans`
     count (reported, never alarmed on), ``escalated`` whether the best-effort
     POST succeeded, ``force_persistence_ok`` the preventer verdict (``None``
@@ -724,8 +731,9 @@ def run_check(
 
     ``exit_code`` is 1 iff there is at least one lost session OR (under
     *check_preventer*) the guard fails; else 0. Escalation failure never
-    changes the exit code (the non-zero code is the authoritative signal),
-    and neither does the skipped-unbound-orphan count, which is only reported.
+    changes ``exit_code`` (it is recorded in ``escalated``, which
+    :func:`predicate_exit_code` reads), and neither does the
+    skipped-unbound-orphan count, which is only reported.
     """
     if now is None:
         now = datetime.now(UTC)
@@ -767,15 +775,47 @@ def run_check(
     )
 
 
+def predicate_exit_code(result: CheckResult) -> int:
+    """The ``--predicate`` gate: 0 when the detector reached a verdict and every finding reached its alarm.
+
+    A finding whose escalate_info landed passes; an unposted finding or a
+    failed preventer guard returns 1. The finding itself does not fail the
+    gate: it names a session that already ran, and the detector re-finds it
+    for the whole lookback, so failing on it could never be remedied.
+    """
+    posted = not result.missing or result.escalated
+    return 0 if posted and result.force_persistence_ok is not False else 1
+
+
+def predicate_verdict(result: CheckResult) -> dict[str, int | bool]:
+    """The counts ``--predicate`` prints as its last stdout line: no session ids or paths."""
+    return {
+        'missing': len(result.missing),
+        'escalated': result.escalated,
+        'skipped_unbound_orphans': result.skipped_unbound_orphans,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint — what a systemd ``ExecStart`` / operator / watcher runs.
+    """CLI entrypoint, run by the chains' predicate launcher and by hand.
 
     Mirrors ``nightly.py``'s ``run`` subcommand flags. Exactly one of
-    ``--config`` or ``--project-id`` identifies the project. Prints the
-    one-line reason (to stderr on a non-zero exit, stdout otherwise) and
-    returns :attr:`CheckResult.exit_code`. Uses the alarm's default poster —
-    a down escalation server is swallowed best-effort, the non-zero exit
-    remains the authoritative loud signal.
+    ``--config`` or ``--project-id`` identifies the project. ``--now`` (epoch
+    seconds, default the current time) is the clock the lookback window ends
+    at. Prints the one-line reason (to stderr when
+    :attr:`CheckResult.exit_code` is non-zero, stdout otherwise). Uses the
+    alarm's default poster, whose failure to post is recorded in
+    :attr:`CheckResult.escalated` rather than raised.
+
+    Without ``--predicate`` it returns :attr:`CheckResult.exit_code`: 1 on any
+    finding or a failed preventer guard, whether or not the finding was
+    posted. ``--predicate`` makes it the gate of the
+    legibility-transcript-check-<project> recurrence chains: it also prints
+    :func:`predicate_verdict` as the last stdout line and returns
+    :func:`predicate_exit_code` instead, so a link passes once each finding's
+    own escalate_info landed, and fails on an unposted finding, a failed
+    preventer guard or a crash. The chain's rationale is OPERATIONS.md
+    §"Nightly legibility transcript check (04:00)".
     """
     parser = argparse.ArgumentParser(
         prog='check_transcript_persistence.py',
@@ -798,8 +838,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help='Registry lookback window in hours (default: 48).',
     )
     parser.add_argument(
+        '--now', default=None, type=float,
+        help='The clock the lookback window ends at, in epoch seconds (default: the current time).',
+    )
+    parser.add_argument(
         '--check-preventer', action='store_true',
         help='Also assert spawn-claude.sh exports CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1.',
+    )
+    parser.add_argument(
+        '--predicate', action='store_true',
+        help=(
+            'Gate mode: print the verdict counts as the last stdout line; exit 0 when '
+            'every finding was posted, 1 on an unposted finding or a failed preventer.'
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -811,10 +862,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         project_id=args.project_id,
         projects_root=args.projects_root,
         fleet_root=args.fleet_root,
+        now=datetime.fromtimestamp(args.now, UTC) if args.now is not None else None,
         lookback=timedelta(hours=args.lookback_hours),
         check_preventer=args.check_preventer,
     )
     print(result.reason, file=sys.stderr if result.exit_code else sys.stdout)
+    if args.predicate:
+        print(json.dumps(predicate_verdict(result)), flush=True)
+        return predicate_exit_code(result)
     return result.exit_code
 
 

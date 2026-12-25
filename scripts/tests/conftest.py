@@ -48,12 +48,15 @@ copies in the flag-marker and reclaim wrapper suites, and a fake `systemctl`
 modelling the verbs the timer installers call, replacing the installer suites'
 private copies. Its `unit_values` reads a committed systemd unit's directives
 through the production parser, replacing those suites' hand-rolled parsers.
+`fake_fused_memory_unit` (task 4681) is the fake fused-memory.service the
+reclaim wrapper and reclaim predicate suites both read their roots from.
 """
 import asyncio
 import json
 import os
 import sqlite3
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1101,6 +1104,33 @@ def fake_recorder(tmp_path):
     return _install
 
 
+@pytest.fixture
+def fake_fused_memory_unit(tmp_path, monkeypatch, fake_recorder):
+    """A fake `systemctl` first on PATH whose `show` answers as fused-memory.service; returns its installer.
+
+    For the suites that run scripts/lib/known_project_roots.sh through a
+    wrapper. Any inherited DASHBOARD_KNOWN_PROJECT_ROOTS is deleted and a unit
+    declaring no roots is installed at once, so no row reaches the host's real
+    systemctl. ``install(environment_line)`` answers `show` with that line
+    instead, starting a fresh call log; build the line with
+    scripts/tests/fused_memory_unit_environment.py::unit_environment_line.
+    """
+    from fused_memory_unit_environment import unit_environment_line
+
+    bin_dir = tmp_path / 'systemctl-bin'
+
+    def _install(environment_line: str) -> FakeRecorder:
+        return fake_recorder(
+            'systemctl', bin_dir=bin_dir, exit_code=1,
+            replies={'show': {'stdout': environment_line, 'exit_code': 0}},
+        )
+
+    _install(unit_environment_line())
+    monkeypatch.setenv('PATH', f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv('DASHBOARD_KNOWN_PROJECT_ROOTS', raising=False)
+    return _install
+
+
 # ---------------------------------------------------------------------------
 # Shared fake systemctl for the timer installers (task 5285).
 #
@@ -1131,11 +1161,21 @@ def main(argv):
         for unit in units:
             if unit not in state['enabled_timers']:
                 state['enabled_timers'].append(unit)
+    unknown = [unit for unit in units if unit not in state['enabled_timers']]
+    if verb == 'disable' and os.environ.get('FAKE_SYSTEMCTL_IGNORE_DISABLE') != '1':
+        state['enabled_timers'] = [u for u in state['enabled_timers'] if u not in units]
     with open(STATE_PATH, 'w') as f:
         json.dump(state, f)
 
+    if verb == 'daemon-reload' and os.environ.get('FAKE_SYSTEMCTL_FAIL_DAEMON_RELOAD') == '1':
+        print('Failed to reload daemon: Access denied', file=sys.stderr)
+        return 1
     if verb in ('daemon-reload', 'enable'):
         return 0
+    if verb == 'disable':
+        for unit in unknown:
+            print('Failed to disable unit: Unit file %s does not exist.' % unit, file=sys.stderr)
+        return 1 if unknown else 0
     if verb == 'start':
         if os.environ.get('FAKE_SYSTEMCTL_FAIL_START') == '1':
             unit = units[0] if units else '<unit>'
@@ -1147,6 +1187,9 @@ def main(argv):
         print(os.environ.get('FAKE_SYSTEMCTL_WORKDIR', ''))
         return 0
     if verb == 'list-timers':
+        if os.environ.get('FAKE_SYSTEMCTL_FAIL_LIST_TIMERS') == '1':
+            print('Failed to connect to bus: No medium found', file=sys.stderr)
+            return 1
         enabled = state['enabled_timers']
         if os.environ.get('FAKE_SYSTEMCTL_OMIT_LIST_TIMERS') == '1':
             enabled = []
@@ -1169,16 +1212,24 @@ class FakeTimerSystemctl:
     into ``calls()``. ``daemon-reload`` succeeds. ``enable`` marks each
     non-flag argument enabled. ``list-timers`` prints one line per enabled
     unit, then ``N timers listed.``. ``show`` prints $FAKE_SYSTEMCTL_WORKDIR.
-    ``start`` succeeds. Any other verb exits 1, so an installer that starts
-    calling a new verb fails loudly.
+    ``start`` succeeds. ``disable`` (``--now`` ignored) un-lists each non-flag
+    unit and exits 0, or 1 when one was not listed, systemd's "does not exist"
+    for a unit already removed. Any other verb exits 1, so an installer that
+    starts calling a new verb fails loudly.
 
-    Two env vars, read per call, inject faults. FAKE_SYSTEMCTL_OMIT_LIST_TIMERS=1
+    Five env vars, read per call, inject faults. FAKE_SYSTEMCTL_OMIT_LIST_TIMERS=1
     makes ``list-timers`` list nothing. FAKE_SYSTEMCTL_FAIL_START=1 makes
     ``start`` print systemd's own ``Job for <unit> failed.`` wording and exit 1.
     That text shares a stream with the script under test's own stderr, so a
     test must assert on a token only that script prints.
+    FAKE_SYSTEMCTL_IGNORE_DISABLE=1 makes ``disable`` record the call and exit
+    as usual but leave the unit listed, a timer that survived its disable.
+    FAKE_SYSTEMCTL_FAIL_DAEMON_RELOAD=1 and FAKE_SYSTEMCTL_FAIL_LIST_TIMERS=1
+    make ``daemon-reload`` and ``list-timers`` print a systemd-style error and
+    exit 1.
 
-    State persists across calls until ``reset()``.
+    State persists across calls until ``reset()``, which can start with
+    *enabled_timers* already listed.
     """
 
     def __init__(self, bin_dir: Path, state_path: Path):
@@ -1189,8 +1240,8 @@ class FakeTimerSystemctl:
     def calls(self) -> list[list[str]]:
         return json.loads(self._state_path.read_text())['calls']
 
-    def reset(self) -> None:
-        self._state_path.write_text(json.dumps({'calls': [], 'enabled_timers': []}))
+    def reset(self, enabled_timers: Sequence[str] = ()) -> None:
+        self._state_path.write_text(json.dumps({'calls': [], 'enabled_timers': list(enabled_timers)}))
 
 
 @pytest.fixture
