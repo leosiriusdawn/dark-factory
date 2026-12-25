@@ -19,7 +19,15 @@ The cast:
   and works while UP;
 - a review member, whose branch is already implemented at dispatch, so its
   plan is pre-satisfied and the real review arm runs; every reviewer meets the
-  529 kill while DOWN and passes while UP.
+  529 kill while DOWN and passes while UP;
+- a steward-eligible member, arriving at ``T_ARRIVE`` after the trip, whose
+  implementer meets a mid-session 529 on every iteration while DOWN, so its
+  iterations-exhausted block is 5xx-attributed and its steward is deferred.
+
+Only the steward-eligible member has a steward factory. Its stewards resolve
+the pending L0, and each factory call records whether the gate was degraded.
+Every other member has none, so an unexpected block files an L1 the gate's
+census catches.
 
 The run advances on a fixed tick. Each tick runs waves: a wave records what is
 due, asks ``acquire_next`` for assignments until it returns None, starts each as
@@ -43,14 +51,17 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 from _api_outage_sim import (
+    PROVIDER_529_ERROR,
     CliScript,
     OutageTaskStore,
     SimClock,
@@ -70,7 +81,7 @@ from _api_outage_sim import (
     stub_verify_passing,
 )
 from _poll_responsive import poll_responsive
-from _workflow_helpers import agent_side_artifacts
+from _workflow_helpers import _make_resolving_steward, agent_side_artifacts
 from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from shared.cost_store import API_ERROR_EVENT_TYPE, CostStore
@@ -78,6 +89,7 @@ from shared.scheduler_state import RequeueCooldown
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import reviewers_for
+from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp.verdict_tools import SCHEMA_VERSION
@@ -88,6 +100,8 @@ from orchestrator.workflow import build_workflow as real_build_workflow
 
 __all__ = [
     'ApiErrorRow',
+    'Settle',
+    'StewardCall',
     'StormCast',
     'StormDispatch',
     'StormLedger',
@@ -97,6 +111,7 @@ __all__ = [
 
 SEED = 3330
 TICK_SECS = 60.0
+T_ARRIVE = 2 * TICK_SECS
 T_UP = 1_200.0
 _MAX_TICKS = 120
 # expires_at is rounded to the microsecond and the scheduler's deadline is not, so a
@@ -105,6 +120,7 @@ _JUMP_MARGIN_SECS = 1.0
 
 _EXECUTE_IDS = ('9401', '9402', '9403', '9404')
 _REVIEW_ID = '9405'
+_STEWARD_ID = '9406'
 
 _ROWS_FROM = '1970-01-01T00:00:00+00:00'
 _ROWS_TO = '9999-12-31T23:59:59+00:00'
@@ -114,15 +130,16 @@ _ROWS_TO = '9999-12-31T23:59:59+00:00'
 class StormCast:
     execute: tuple[str, ...]
     review: str
+    steward: str
 
     @property
     def all_ids(self) -> tuple[str, ...]:
-        return (*self.execute, self.review)
+        return (*self.execute, self.review, self.steward)
 
     @property
     def expected_blocks(self) -> frozenset[str]:
         """The members whose block is part of the scenario; nobody else may be written blocked."""
-        return frozenset()
+        return frozenset({self.steward})
 
 
 @dataclass(frozen=True)
@@ -139,9 +156,27 @@ class Wave:
 
 
 @dataclass(frozen=True)
+class Settle:
+    """The end of one wave's settling: who was deferring a steward, and the gate then."""
+
+    wave_index: int
+    deferring: frozenset[str]
+    gate_degraded: bool
+
+
+@dataclass(frozen=True)
+class StewardCall:
+    gate_degraded: bool
+
+
+@dataclass(frozen=True)
 class StormDispatch:
+    """One dispatch's report; ``agent_calls`` counts this dispatch's own calls per role."""
+
     task_id: str
     started_at: float
+    provider_up_at_start: bool
+    agent_calls: Mapping[str, int]
     report: TaskReport
     transient_requeue_count: int
     cooldown: RequeueCooldown | None
@@ -164,7 +199,9 @@ class StormLedger:
     cast: StormCast
     park_stop_wired: bool
     waves: tuple[Wave, ...]
+    settles: tuple[Settle, ...]
     dispatches: tuple[StormDispatch, ...]
+    steward_calls: Mapping[str, tuple[StewardCall, ...]]
     api_errors: tuple[ApiErrorRow, ...]
     api_degraded: tuple[Escalation, ...]
     escalations: tuple[Escalation, ...]
@@ -191,6 +228,7 @@ async def run_full_storm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sto
 class _MemberKind(StrEnum):
     EXECUTE = 'execute'
     REVIEW = 'review'
+    STEWARD = 'steward'
 
 
 class _Provider(Enum):
@@ -255,6 +293,20 @@ def _pass_verdict(role: str, session_id: str) -> dict:
     }
 
 
+def _mid_session_529_result() -> AgentResult:
+    """A session that ran some turns and then met the provider's 529: no kill, no timeout."""
+    return AgentResult(
+        success=False,
+        output=f'working on step-1\n{PROVIDER_529_ERROR}',
+        timed_out=False,
+        turns=4,
+        cost_usd=0.05,
+        duration_ms=30_000,
+        transcript_turns=4,
+        api_error_status=529,
+    )
+
+
 def _healthy_review_result() -> AgentResult:
     return AgentResult(
         success=True, output='review complete', timed_out=False, turns=8, cost_usd=0.2,
@@ -270,23 +322,30 @@ class _ProviderBoundary:
     reviewers: frozenset[str]
     provider: _Provider = _Provider.DOWN
     artifacts: dict[str, TaskArtifacts] = field(default_factory=dict)
+    calls: Counter[tuple[str, str]] = field(default_factory=Counter)
     unexpected: list[tuple[str, str]] = field(default_factory=list)
+
+    def calls_by_role(self, task_id: str) -> dict[str, int]:
+        return {role: n for (tid, role), n in self.calls.items() if tid == task_id}
 
     async def __call__(self, **kwargs: object) -> AgentResult:
         spawn_env = kwargs['spawn_env']
         assert isinstance(spawn_env, Mapping), f'invoke_agent got no spawn identity: {spawn_env!r}'
         task_id, role = str(spawn_env['CLAUDE_SPAWN_TASK_ID']), str(spawn_env['CLAUDE_SPAWN_ROLE'])
         member = self.members[task_id]
+        self.calls[task_id, role] += 1
         if member.kind is _MemberKind.EXECUTE and role == 'implementer':
-            return self._implementer(task_id)
+            return self._implementer(task_id, incident_529_result)
+        if member.kind is _MemberKind.STEWARD and role == 'implementer':
+            return self._implementer(task_id, _mid_session_529_result)
         if member.kind is _MemberKind.REVIEW and role in self.reviewers:
             return self._reviewer(role, Path(str(kwargs['cwd'])), str(kwargs['session_id']))
         self.unexpected.append((task_id, role))
         raise AssertionError(f'task {task_id}: unexpected {role} invocation for a {member.kind} member')
 
-    def _implementer(self, task_id: str) -> AgentResult:
+    def _implementer(self, task_id: str, down: Callable[[], AgentResult]) -> AgentResult:
         if self.provider is _Provider.DOWN:
-            return incident_529_result()
+            return down()
         self.artifacts[task_id].update_step_status('step-1', 'done')
         return healthy_implementer_result()
 
@@ -295,6 +354,20 @@ class _ProviderBoundary:
             return incident_529_result()
         agent_side_artifacts(cwd).write_verdict(role, _pass_verdict(role, session_id))
         return _healthy_review_result()
+
+
+class _RecordingStewardFactory:
+    """A member's steward factory: each call records the gate's state, and its stewards
+    resolve the member's pending L0s."""
+
+    def __init__(self, queue: EscalationQueue, task_id: str, policy: ApiHealthPolicy) -> None:
+        self._steward = _make_resolving_steward(queue, task_id)
+        self._policy = policy
+        self.calls: list[StewardCall] = []
+
+    def __call__(self, worktree: Path, config_dir: Path) -> object:
+        self.calls.append(StewardCall(gate_degraded=self._policy.gate.is_degraded))
+        return self._steward(worktree, config_dir)
 
 
 class _WorkflowFactory:
@@ -307,11 +380,13 @@ class _WorkflowFactory:
     def __init__(
         self,
         members: Mapping[str, _Member],
+        stewards: Mapping[str, _RecordingStewardFactory],
         boundary: _ProviderBoundary,
         dispatch_root: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         self._members = members
+        self._stewards = stewards
         self._boundary = boundary
         self._dispatch_root = dispatch_root
         self._monkeypatch = monkeypatch
@@ -329,7 +404,7 @@ class _WorkflowFactory:
         else:
             lane.mkdir(parents=True)
         wf = real_build_workflow(**{
-            **kwargs, 'steward_factory': None,
+            **kwargs, 'steward_factory': self._stewards.get(member.task_id),
             'initial_plan': plan, 'initial_plan_origin': 'injected',
         })
         stub_lane_setup(wf, self._monkeypatch, self._setup(wf, lane))
@@ -356,10 +431,11 @@ def _head(checkout: Path) -> str:
 
 class _Simulation:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.cast = StormCast(execute=_EXECUTE_IDS, review=_REVIEW_ID)
+        self.cast = StormCast(execute=_EXECUTE_IDS, review=_REVIEW_ID, steward=_STEWARD_ID)
         self.members = (
             *(_Member(tid, _MemberKind.EXECUTE) for tid in _EXECUTE_IDS),
             _Member(_REVIEW_ID, _MemberKind.REVIEW),
+            _Member(_STEWARD_ID, _MemberKind.STEWARD, arrives_at=T_ARRIVE),
         )
         by_id = {m.task_id: m for m in self.members}
         self.config = package_default_config(tmp_path, reviewer_stagger_secs=0.0)
@@ -375,10 +451,16 @@ class _Simulation:
         self.scheduler = self.harness.scheduler
         reviewers = frozenset(r.name for r in reviewers_for(self.config.review.reviewer_briefing))
         self.boundary = _ProviderBoundary(by_id, reviewers)
-        factory = _WorkflowFactory(by_id, self.boundary, tmp_path / 'dispatches', monkeypatch)
+        self.stewards = {
+            _STEWARD_ID: _RecordingStewardFactory(self.queue, _STEWARD_ID, self.policy),
+        }
+        factory = _WorkflowFactory(
+            by_id, self.stewards, self.boundary, tmp_path / 'dispatches', monkeypatch,
+        )
         monkeypatch.setattr('orchestrator.harness.build_workflow', factory)
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', self.boundary)
         self.waves: list[Wave] = []
+        self.settles: list[Settle] = []
         self.dispatches: list[StormDispatch] = []
         self.in_flight: dict[str, asyncio.Task[StormDispatch]] = {}
         self.tripped = False
@@ -395,6 +477,11 @@ class _Simulation:
                 self.clock.advance_to(self.clock.now + TICK_SECS)
             if self.clock.now >= T_UP:
                 self.boundary.provider = _Provider.UP
+            if self.clock.now == T_ARRIVE:
+                assert self.policy.gate.is_degraded, (
+                    f'scenario premise: the storm tripped the gate by T_ARRIVE ({T_ARRIVE}s); '
+                    f'state={self.policy.gate.state()!r}'
+                )
             await self._waves()
             if self._finished():
                 return
@@ -449,14 +536,27 @@ class _Simulation:
             if task.done():
                 del self.in_flight[tid]
                 self.dispatches.append(task.result())
+        self.settles.append(Settle(
+            wave_index=len(self.waves) - 1,
+            deferring=self.policy.deferring_task_ids(),
+            gate_degraded=self.policy.gate.is_degraded,
+        ))
 
     async def _dispatch(self, assignment: TaskAssignment) -> StormDispatch:
         task_id = assignment.task_id
         started_at = self.clock.now
+        provider_up = self.boundary.provider is _Provider.UP
+        calls_before = self.boundary.calls_by_role(task_id)
         report = await dispatch(self.harness, assignment)
+        calls_after = self.boundary.calls_by_role(task_id)
         return StormDispatch(
             task_id=task_id,
             started_at=started_at,
+            provider_up_at_start=provider_up,
+            agent_calls=MappingProxyType({
+                role: n - calls_before.get(role, 0)
+                for role, n in calls_after.items() if n > calls_before.get(role, 0)
+            }),
             report=report,
             transient_requeue_count=self.scheduler.transient_requeue_count(task_id),
             cooldown=self.scheduler.get_state_snapshot().requeue_cooldowns.get(task_id),
@@ -499,7 +599,9 @@ class _Simulation:
             cast=self.cast,
             park_stop_wired=self.scheduler.callbacks.on_park_stop_trip is not None,
             waves=tuple(self.waves),
+            settles=tuple(self.settles),
             dispatches=tuple(self.dispatches),
+            steward_calls={tid: tuple(f.calls) for tid, f in self.stewards.items()},
             api_errors=api_errors,
             api_degraded=tuple(self.queue.get_by_task(Sentinel.API_DEGRADED)),
             escalations=self._all_escalations(),
