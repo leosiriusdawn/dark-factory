@@ -24,6 +24,14 @@ The cast:
   implementer meets a mid-session 529 on every iteration while DOWN, so its
   iterations-exhausted block is 5xx-attributed and its steward is deferred.
 
+A pending API-attributed L1, seeded before the first tick for a task outside
+the cast, stands for an earlier run's cap exhaust, so a watcher rotation is
+due throughout. One pass of the real watcher supervisor loop runs at two
+checkpoints: the first settle that finds the steward-eligible member deferring
+(gate degraded), and the end of the run (gate Closed, nothing in flight). Each
+pass stops at the loop's first sleep. The watcher's own invocation reaches the
+same provider boundary through ``orchestrator.harness.invoke_agent``.
+
 Only the steward-eligible member has a steward factory. Its stewards resolve
 the pending L0, and each factory call records whether the gate was degraded.
 Every other member has none, so an unexpected block files an L1 the gate's
@@ -58,6 +66,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from pathlib import Path
 from types import MappingProxyType
+from unittest.mock import patch
 
 import pytest
 from _api_outage_sim import (
@@ -82,6 +91,7 @@ from _api_outage_sim import (
 )
 from _poll_responsive import poll_responsive
 from _workflow_helpers import _make_resolving_steward, agent_side_artifacts
+from escalation.actionable_l1 import actionable_l1s
 from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from shared.cost_store import API_ERROR_EVENT_TYPE, CostStore
@@ -93,6 +103,7 @@ from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig
 from orchestrator.mcp.verdict_tools import SCHEMA_VERSION
+from orchestrator.requeue_cause import RequeueCause
 from orchestrator.run_reports import TaskReport
 from orchestrator.scheduler import TaskAssignment
 from orchestrator.workflow import TaskWorkflow
@@ -106,6 +117,8 @@ __all__ = [
     'StormDispatch',
     'StormLedger',
     'Wave',
+    'WatcherCall',
+    'WatcherPass',
     'run_full_storm',
 ]
 
@@ -121,6 +134,7 @@ _JUMP_MARGIN_SECS = 1.0
 _EXECUTE_IDS = ('9401', '9402', '9403', '9404')
 _REVIEW_ID = '9405'
 _STEWARD_ID = '9406'
+_SEEDED_L1_TASK_ID = '9399'
 
 _ROWS_FROM = '1970-01-01T00:00:00+00:00'
 _ROWS_TO = '9999-12-31T23:59:59+00:00'
@@ -170,6 +184,25 @@ class StewardCall:
 
 
 @dataclass(frozen=True)
+class WatcherCall:
+    provider_up: bool
+    success: bool
+
+
+@dataclass(frozen=True)
+class WatcherPass:
+    """One pass of the real watcher supervisor loop, stopped at its first sleep."""
+
+    label: str
+    gate_degraded_at_start: bool
+    deferring_at_start: frozenset[str]
+    actionable_l1_ids: frozenset[str]
+    watcher_calls: tuple[WatcherCall, ...]
+    sleeps: tuple[float, ...]
+    gate_degraded_at_end: bool
+
+
+@dataclass(frozen=True)
 class StormDispatch:
     """One dispatch's report; ``agent_calls`` counts this dispatch's own calls per role."""
 
@@ -211,6 +244,9 @@ class StormLedger:
     paused_at_end: bool
     gate_state_at_end: str
     seeded_l1_id: str | None
+    seeded_l1_at_start: Escalation | None
+    seeded_l1_at_end: Escalation | None
+    watcher_passes: tuple[WatcherPass, ...]
 
     def dispatches_of(self, task_id: str) -> tuple[StormDispatch, ...]:
         return tuple(d for d in self.dispatches if d.task_id == task_id)
@@ -323,6 +359,7 @@ class _ProviderBoundary:
     provider: _Provider = _Provider.DOWN
     artifacts: dict[str, TaskArtifacts] = field(default_factory=dict)
     calls: Counter[tuple[str, str]] = field(default_factory=Counter)
+    watcher_calls: list[WatcherCall] = field(default_factory=list)
     unexpected: list[tuple[str, str]] = field(default_factory=list)
 
     def calls_by_role(self, task_id: str) -> dict[str, int]:
@@ -342,6 +379,13 @@ class _ProviderBoundary:
             return self._reviewer(role, Path(str(kwargs['cwd'])), str(kwargs['session_id']))
         self.unexpected.append((task_id, role))
         raise AssertionError(f'task {task_id}: unexpected {role} invocation for a {member.kind} member')
+
+    async def watcher(self, **kwargs: object) -> AgentResult:
+        """The escalation watcher's rotation: healthy while UP; a call while DOWN is recorded too."""
+        up = self.provider is _Provider.UP
+        result = AgentResult(success=True, output='') if up else incident_529_result()
+        self.watcher_calls.append(WatcherCall(provider_up=up, success=result.success))
+        return result
 
     def _implementer(self, task_id: str, down: Callable[[], AgentResult]) -> AgentResult:
         if self.provider is _Provider.DOWN:
@@ -459,6 +503,10 @@ class _Simulation:
         )
         monkeypatch.setattr('orchestrator.harness.build_workflow', factory)
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', self.boundary)
+        monkeypatch.setattr('orchestrator.harness.invoke_agent', self.boundary.watcher)
+        self.seeded_l1_id = self._seed_api_l1()
+        self.seeded_l1_at_start = self.queue.get(self.seeded_l1_id)
+        self.watcher_passes: list[WatcherPass] = []
         self.waves: list[Wave] = []
         self.settles: list[Settle] = []
         self.dispatches: list[StormDispatch] = []
@@ -484,6 +532,7 @@ class _Simulation:
                 )
             await self._waves()
             if self._finished():
+                await self._watcher_pass('restored')
                 return
         unfinished = sorted(tid for tid, s in self.store.statuses().items() if s != 'done')
         raise AssertionError(
@@ -540,6 +589,62 @@ class _Simulation:
             wave_index=len(self.waves) - 1,
             deferring=self.policy.deferring_task_ids(),
             gate_degraded=self.policy.gate.is_degraded,
+        ))
+        if not self.watcher_passes and self.cast.steward in self.policy.deferring_task_ids():
+            await self._watcher_pass('degraded')
+
+    def _seed_api_l1(self) -> str:
+        """An earlier run's provider-5xx cap exhaust, still pending: a watcher rotation is due."""
+        cap = self.config.transient_requeue_cap
+        esc = Escalation(
+            id=self.queue.make_id(_SEEDED_L1_TASK_ID),
+            task_id=_SEEDED_L1_TASK_ID,
+            agent_role='scheduler',
+            severity='blocking',
+            category='retry_cap_exhausted',
+            summary='transient requeue cap spent on provider 5xx in an earlier run',
+            level=1,
+            retry_cap_trip={
+                'requeue_cause': RequeueCause.PROVIDER_SERVER_ERROR.value,
+                'cap': cap,
+                'requeue_count': cap,
+            },
+        )
+        self.queue.submit(esc)
+        return esc.id
+
+    async def _watcher_pass(self, label: str) -> None:
+        """One real supervisor-loop pass, stopped at its first sleep.
+
+        Patching the module-level ``asyncio.sleep`` is safe only at a settled
+        checkpoint: the only coroutine then in flight is a deferring steward,
+        which waits on an event and never sleeps.
+        """
+        calls_before = len(self.boundary.watcher_calls)
+        gate_degraded = self.policy.gate.is_degraded
+        deferring = self.policy.deferring_task_ids()
+        actionable = frozenset(
+            esc.id for esc in actionable_l1s(self.queue.get_pending(), now=self.clock.wall())
+        )
+        sleeps: list[float] = []
+
+        async def first_sleep_stops_the_loop(duration: float) -> None:
+            sleeps.append(duration)
+            raise asyncio.CancelledError()
+
+        with (
+            patch('orchestrator.harness.asyncio.sleep', first_sleep_stops_the_loop),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await self.harness._watcher_supervisor_loop(wall_clock=self.clock.wall)
+        self.watcher_passes.append(WatcherPass(
+            label=label,
+            gate_degraded_at_start=gate_degraded,
+            deferring_at_start=deferring,
+            actionable_l1_ids=actionable,
+            watcher_calls=tuple(self.boundary.watcher_calls[calls_before:]),
+            sleeps=tuple(sleeps),
+            gate_degraded_at_end=self.policy.gate.is_degraded,
         ))
 
     async def _dispatch(self, assignment: TaskAssignment) -> StormDispatch:
@@ -612,7 +717,10 @@ class _Simulation:
             final_status=self.store.statuses(),
             paused_at_end=self.scheduler.is_paused,
             gate_state_at_end=type(self.policy.gate.state()).__name__,
-            seeded_l1_id=None,
+            seeded_l1_id=self.seeded_l1_id,
+            seeded_l1_at_start=self.seeded_l1_at_start,
+            seeded_l1_at_end=self.queue.get(self.seeded_l1_id),
+            watcher_passes=tuple(self.watcher_passes),
         )
 
 
