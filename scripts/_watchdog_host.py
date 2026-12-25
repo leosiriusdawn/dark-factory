@@ -19,6 +19,7 @@ from _supervision import Page, TierSpec, TierState, UnitState
 from _systemd import JournalLog, Runner, Systemd, default_runner
 from _watchdog_crash_loop import (
     CRASH_LOOP_SUBMIT_TIMEOUT_SECS,
+    UnitRestartHistory,
     crash_loop_queue_dir,
     watchdog_uv_bin,
 )
@@ -85,6 +86,47 @@ def _epochs(raw: object, name: str) -> dict[str, float]:
     return epochs
 
 
+def _sample(raw: object, name: str) -> tuple[int, int]:
+    if not isinstance(raw, list) or len(raw) != 2:
+        raise StateFormatError(f"{name} is {raw!r}, not an [epoch, count] pair")
+    epoch, count = _count(raw[0], f"{name}[0]"), _count(raw[1], f"{name}[1]")
+    if epoch is None or count is None:
+        raise StateFormatError(f"{name} is {raw!r}, not an [epoch, count] pair")
+    return epoch, count
+
+
+def _history_from_json(raw: object, name: str) -> UnitRestartHistory:
+    if raw is None:
+        return UnitRestartHistory()
+    if not isinstance(raw, dict):
+        raise StateFormatError(f"{name} is {raw!r}, not an object")
+    samples = raw.get("samples", [])
+    if not isinstance(samples, list):
+        raise StateFormatError(f"{name}.samples is {samples!r}, not a list")
+    paged = raw.get("start_limit_paged", False)
+    if not isinstance(paged, bool):
+        raise StateFormatError(f"{name}.start_limit_paged is {paged!r}, not a bool")
+    return UnitRestartHistory(
+        samples=tuple(
+            _sample(sample, f"{name}.samples[{index}]") for index, sample in enumerate(samples)
+        ),
+        sampling_since=_count(raw.get("sampling_since"), f"{name}.sampling_since"),
+        last_escalation_epoch=_count(
+            raw.get("last_escalation_epoch"), f"{name}.last_escalation_epoch"
+        ),
+        start_limit_paged=paged,
+    )
+
+
+def _history_to_json(history: UnitRestartHistory) -> dict[str, object]:
+    return {
+        "samples": [list(sample) for sample in history.samples],
+        "sampling_since": history.sampling_since,
+        "last_escalation_epoch": history.last_escalation_epoch,
+        "start_limit_paged": history.start_limit_paged,
+    }
+
+
 def _unit_from_json(unit: str, raw: object) -> UnitState:
     if not isinstance(raw, dict):
         raise StateFormatError(f"unit {unit!r} is {raw!r}, not an object")
@@ -94,6 +136,9 @@ def _unit_from_json(unit: str, raw: object) -> UnitState:
         streak_updated=_number(raw.get("streak_updated"), f"{unit}.streak_updated"),
         last_revive=_number(raw.get("last_revive"), f"{unit}.last_revive"),
         quiet_logged=_epochs(raw.get("quiet_logged"), f"{unit}.quiet_logged"),
+        restart_history=_history_from_json(
+            raw.get("restart_history"), f"{unit}.restart_history"
+        ),
     )
 
 
@@ -121,6 +166,7 @@ def state_to_json(state: TierState) -> dict[str, object]:
                 "streak_updated": entry.streak_updated,
                 "last_revive": entry.last_revive,
                 "quiet_logged": dict(entry.quiet_logged),
+                "restart_history": _history_to_json(entry.restart_history),
             }
             for unit, entry in state.units.items()
         },

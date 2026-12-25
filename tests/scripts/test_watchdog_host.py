@@ -29,6 +29,7 @@ from _supervision import (
     UnitState,
 )
 from _systemd import RunResult, Systemd, default_runner
+from _watchdog_crash_loop import UnitRestartHistory
 from _watchdog_host import WatchdogHost
 from _watchdog_state import stamp_clock
 from fake_uv import recorded_argvs, write_fake_uv
@@ -206,6 +207,62 @@ class TestTierStateFile:
         assert host.read_state(SPEC) == state
         assert json.loads(Path(state_environ["FM_WATCHDOG_STATE"]).read_text())["schema"] == 1
         assert lines == []
+
+    def test_a_crash_loop_history_reads_back_equal(self, state_environ: dict[str, str]) -> None:
+        lines: list[str] = []
+        host = host_for(lines, environ=state_environ)
+        history = UnitRestartHistory(
+            samples=((1_900_000_000, 3), (1_900_000_060, 4)),
+            sampling_since=1_900_000_000,
+            last_escalation_epoch=1_900_000_060,
+            start_limit_paged=True,
+        )
+        state = TierState(units={"orchestrator-reify.service": UnitState(restart_history=history)})
+
+        assert host.write_state(SPEC, state) is True
+        assert host.read_state(SPEC) == state
+        assert lines == []
+
+    def test_a_unit_entry_without_history_keys_reads_an_empty_history(
+        self, state_environ: dict[str, str]
+    ) -> None:
+        Path(state_environ["FM_WATCHDOG_STATE"]).write_text(
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"streak": 1}}})
+        )
+        lines: list[str] = []
+
+        state = host_for(lines, environ=state_environ).read_state(SPEC)
+
+        assert state.units["fused-memory.service"] == UnitState(streak=1)
+        assert state.units["fused-memory.service"].restart_history == UnitRestartHistory()
+        assert lines == []
+
+    @pytest.mark.parametrize(
+        "history",
+        [
+            {"samples": "3 restarts"},
+            {"samples": [[1_900_000_000]]},
+            {"samples": [[1_900_000_000, 3, 4]]},
+            {"samples": [[1_900_000_000, -1]]},
+            {"samples": [["1900000000", 3]]},
+            {"sampling_since": -5},
+            {"last_escalation_epoch": "yesterday"},
+            {"start_limit_paged": "yes"},
+            "not an object",
+        ],
+    )
+    def test_a_malformed_crash_loop_history_is_empty_state_with_one_warning(
+        self, state_environ: dict[str, str], history: object
+    ) -> None:
+        path = Path(state_environ["FM_WATCHDOG_STATE"])
+        path.write_text(
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"restart_history": history}}})
+        )
+        lines: list[str] = []
+
+        assert host_for(lines, environ=state_environ).read_state(SPEC) == TierState.empty()
+        (line,) = lines
+        assert line.startswith("WARNING:") and str(path) in line
 
     def test_a_missing_file_is_empty_state_silently(self, state_environ: dict[str, str]) -> None:
         lines: list[str] = []

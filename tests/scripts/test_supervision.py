@@ -17,6 +17,7 @@ from _supervision import (
     Gate,
     HttpOk,
     InstalledSockets,
+    LivenessCoverage,
     LivenessPolicy,
     Page,
     PortAndActiveState,
@@ -35,14 +36,17 @@ from _supervision import (
     TierDecision,
     TierSpec,
     TierState,
+    UnitCoverage,
     UnitDecision,
     UnitOutcome,
     UnitState,
+    liveness_coverage,
     liveness_pass,
     report,
     staleness_pass,
 )
 from _systemd import Phase, Registration, ReviveOutcome
+from _watchdog_crash_loop import AlarmKind, CrashLoopAlarm
 from fake_watchdog_host import NO_LEASE, Answers, FakeHost, held_lease
 from shared.fleet_coordination import (
     FM_DEPLOY_CLOCK,
@@ -94,6 +98,42 @@ def liveness_spec(
         ),
         staleness=None,
     )
+
+
+FLEET = Tier.ORCHESTRATOR_FLEET.value
+FLEET_GLOB = "orchestrator-*.socket"
+FLEET_A, FLEET_B, FLEET_C, FLEET_D = (
+    f"orchestrator-{name}.service" for name in ("alpha", "bravo", "charlie", "delta")
+)
+FLEET_PORTS = {FLEET_A: 8201, FLEET_B: 8202, FLEET_C: 8203, FLEET_D: 8204}
+
+_TIER_FIELDS = frozenset(field.name for field in dataclasses.fields(TierSpec))
+
+
+def fleet_liveness_spec(**overrides: object) -> TierSpec:
+    """An orchestrator-fleet-shaped liveness spec; each override replaces a TierSpec or LivenessPolicy field."""
+    liveness = LivenessPolicy(probe=PortAndActiveState(), streak=INSTANT, revive=FM_REVIVE)
+    spec = TierSpec(
+        name=FLEET,
+        units=InstalledSockets(FLEET_GLOB),
+        startup_grace_secs=120,
+        state_file=SUPERVISION_STATE[FLEET],
+        lease_tier=Tier.ORCHESTRATOR_FLEET,
+        liveness=liveness,
+        staleness=None,
+    )
+    tier_fields = {key: value for key, value in overrides.items() if key in _TIER_FIELDS}
+    policy_fields = {key: value for key, value in overrides.items() if key not in _TIER_FIELDS}
+    return dataclasses.replace(
+        spec, **tier_fields, liveness=dataclasses.replace(liveness, **policy_fields)
+    )
+
+
+def fleet_host(*units: str, disabled: tuple[str, ...] = ()) -> FakeHost:
+    host = FakeHost()
+    for unit in units:
+        host.install_socket(unit, FLEET_PORTS[unit], enabled=unit not in disabled)
+    return host
 
 
 def running_host(*units: str) -> FakeHost:
@@ -376,6 +416,531 @@ class TestLivenessGates:
         assert tick(spec, host).kind is UnitOutcome.REVIVED
 
 
+class TestInstalledSocketsRow17:
+    def test_each_installed_sockets_service_is_checked_in_socket_order(self) -> None:
+        spec = fleet_liveness_spec()
+        host = fleet_host(FLEET_A, FLEET_B, FLEET_C, disabled=(FLEET_C,))
+
+        decisions = liveness_pass(spec, host)
+
+        assert [(d.tier, d.unit, d.kind) for d in decisions] == [
+            (FLEET, FLEET_A, UnitOutcome.HEALTHY),
+            (FLEET, FLEET_B, UnitOutcome.HEALTHY),
+            (FLEET, FLEET_C, UnitOutcome.SKIPPED_DISABLED),
+        ]
+        assert host.called("installed_sockets") == [(FLEET_GLOB,)]
+
+    def test_a_socket_installed_between_passes_is_checked_on_the_next_pass(self) -> None:
+        spec = fleet_liveness_spec()
+        host = fleet_host(FLEET_A, FLEET_B, FLEET_C)
+        first = liveness_pass(spec, host)
+
+        host.install_socket(FLEET_D, FLEET_PORTS[FLEET_D])
+        second = liveness_pass(spec, host)
+
+        assert [d.unit for d in first] == [FLEET_A, FLEET_B, FLEET_C]
+        assert [(d.unit, d.kind) for d in second][-1] == (FLEET_D, UnitOutcome.HEALTHY)
+        assert len(host.called("installed_sockets")) == 2
+
+    def test_a_raising_enumeration_is_one_error_at_the_units_gate_and_acts_on_nothing(
+        self,
+    ) -> None:
+        spec = fleet_liveness_spec()
+        host = fleet_host(FLEET_A)
+        host.raising["installed_sockets"] = OSError("systemctl list-unit-files broke")
+
+        decisions = liveness_pass(spec, host)
+
+        assert [(d.unit, d.kind, d.gate) for d in decisions] == [
+            (FLEET_GLOB, UnitOutcome.ERROR, Gate.UNITS)
+        ]
+        assert "list-unit-files broke" in decisions[0].detail
+        assert host.mutating_calls == 0
+        (line,) = host.lines
+        assert FLEET in line and FLEET_GLOB in line
+
+    def test_an_empty_enumeration_journals_one_tier_line_naming_the_glob_and_acts_on_nothing(
+        self,
+    ) -> None:
+        """The real Systemd never raises: a failed list-unit-files arrives here as no sockets."""
+        spec, host = fleet_liveness_spec(), FakeHost()
+        host.systemd.sockets = []
+
+        assert liveness_pass(spec, host) == ()
+
+        (line,) = host.lines
+        assert line.startswith("WARNING: ") and FLEET in line and FLEET_GLOB in line
+        assert "no installed socket" in line
+        assert host.mutating_calls == 0
+
+
+def uninstall(host: FakeHost, unit: str) -> None:
+    host.systemd.sockets = [socket for socket in host.systemd.sockets if socket.service != unit]
+
+
+class TestUninstalledUnitState:
+    """A unit gone from the enumeration keeps its state until every window the row reads has passed."""
+
+    RETENTION_SECS = SKIP_LOG_INTERVAL_SECS
+
+    def revived_then_uninstalled(self) -> tuple[TierSpec, FakeHost]:
+        spec = crash_loop_spec(revive_cap=ReviveCap(900))
+        host = fleet_host(FLEET_A, FLEET_B)
+        restarts(host, FLEET_A, 0)
+        restarts(host, FLEET_B, 0)
+        host.listening[FLEET_PORTS[FLEET_B]] = False
+        liveness_pass(spec, host)
+        assert host.states[FLEET].units[FLEET_B].last_revive == host.now()
+        uninstall(host, FLEET_B)
+        return spec, host
+
+    def test_it_is_kept_while_any_window_it_feeds_is_open(self) -> None:
+        spec, host = self.revived_then_uninstalled()
+        host.advance(self.RETENTION_SECS)
+
+        decisions = liveness_pass(spec, host)
+
+        assert [d.unit for d in decisions] == [FLEET_A]
+        assert FLEET_B in host.states[FLEET].units
+
+    def test_it_is_forgotten_once_every_window_has_passed(self) -> None:
+        spec, host = self.revived_then_uninstalled()
+        host.advance(self.RETENTION_SECS + TICK_SECS)
+
+        liveness_pass(spec, host)
+
+        assert set(host.states[FLEET].units) == {FLEET_A}
+
+    def test_an_empty_enumeration_forgets_nothing(self) -> None:
+        spec, host = self.revived_then_uninstalled()
+        host.systemd.sockets = []
+        host.advance(self.RETENTION_SECS + TICK_SECS)
+
+        assert liveness_pass(spec, host) == ()
+        assert set(host.states[FLEET].units) == {FLEET_A, FLEET_B}
+
+
+def active_state_reads(host: FakeHost) -> list[tuple[object, ...]]:
+    return [args for args in host.called("show") if "ActiveState" in args]
+
+
+class TestPortAndActiveStateProbe:
+    def test_a_down_port_revives_without_reading_the_active_state(self) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = False
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.REVIVED
+        assert "port-down" in decision.detail
+        assert str(FLEET_PORTS[FLEET_A]) in decision.detail
+        assert host.systemd.revives == [(FLEET_A, True, True)]
+        assert active_state_reads(host) == []
+
+    @pytest.mark.parametrize("active_state", ["inactive", "failed"])
+    def test_a_dead_active_state_behind_a_listening_port_revives(self, active_state: str) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A)
+        host.systemd.props[FLEET_A]["ActiveState"] = active_state
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.REVIVED
+        assert f"'{active_state}'" in decision.detail
+        assert str(FLEET_PORTS[FLEET_A]) in decision.detail
+        assert host.systemd.revives == [(FLEET_A, True, True)]
+        assert active_state_reads(host) == [(FLEET_A, "ActiveState")]
+
+    @pytest.mark.parametrize("active_state", ["active", "activating", "deactivating", "reloading", None])
+    def test_a_live_or_transitional_active_state_is_healthy(self, active_state: str | None) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A)
+        if active_state is not None:
+            host.systemd.props[FLEET_A]["ActiveState"] = active_state
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.HEALTHY
+        assert host.systemd.revives == []
+        assert host.lines == []
+
+    def test_a_port_probe_that_cannot_run_reads_up(self) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = None
+        host.systemd.props[FLEET_A]["ActiveState"] = "active"
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.HEALTHY
+        assert host.systemd.revives == []
+
+    def test_each_unit_is_probed_on_its_own_sockets_port(self) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A, FLEET_B)
+
+        liveness_pass(spec, host)
+
+        assert host.called("port_listening") == [(FLEET_PORTS[FLEET_A],), (FLEET_PORTS[FLEET_B],)]
+
+    def test_over_static_units_it_is_refused(self) -> None:
+        spec = liveness_spec(streak=INSTANT, probe=PortAndActiveState())
+        host = running_host()
+        host.listening[PORT] = False
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.ERROR
+        assert decision.gate is Gate.SPEC
+        assert "PortAndActiveState" in decision.detail
+        assert host.mutating_calls == 0
+
+
+CRASH_LOOP = CrashLoopPolicy(
+    count=5,
+    window_secs=1800,
+    page_sentinel="orchestrator-crash-loop-",
+    agent_role="crash-loop-test-role",
+    severity="crash-loop-test-severity",
+    category="crash-loop-test-category",
+)
+CRASH_SENTINEL_A = f"orchestrator-crash-loop-{FLEET_A}"
+
+
+def crash_loop_spec(**overrides: object) -> TierSpec:
+    return fleet_liveness_spec(crash_loop=CRASH_LOOP, **overrides)
+
+
+def restarts(host: FakeHost, unit: str, n_restarts: int, result: str = "success") -> None:
+    host.systemd.props[unit].update({"NRestarts": str(n_restarts), "Result": result})
+
+
+def crash_pass(spec: TierSpec, host: FakeHost, *, advance: float = 600) -> UnitDecision:
+    (decision,) = liveness_pass(spec, host)
+    host.advance(advance)
+    return decision
+
+
+class TestCrashLoopGateRows20:
+    def test_a_restart_burst_inside_the_window_pages_once(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        restarts(host, FLEET_A, 0)
+        first = crash_pass(spec, host)
+        restarts(host, FLEET_A, 5)
+        second = crash_pass(spec, host)
+        third = crash_pass(spec, host)
+
+        alarm = CrashLoopAlarm(FLEET_A, AlarmKind.RESTART_RATE, 5, 1800)
+        assert host.pages == [
+            Page(
+                sentinel=CRASH_SENTINEL_A,
+                severity=CRASH_LOOP.severity,
+                category=CRASH_LOOP.category,
+                agent_role=CRASH_LOOP.agent_role,
+                summary=alarm.summary(),
+                detail=alarm.detail(),
+            )
+        ]
+        assert [first.kind, second.kind, third.kind] == [UnitOutcome.HEALTHY] * 3
+        assert len(host.called("port_listening")) == 3
+        assert any("filed" in line and CRASH_SENTINEL_A in line for line in host.lines)
+
+    def test_a_burst_inside_the_startup_grace_still_pages_once_row_20b(self) -> None:
+        spec = crash_loop_spec()
+        host = FakeHost()
+        host.install_socket(FLEET_A, FLEET_PORTS[FLEET_A], ago_secs=30)
+        restarts(host, FLEET_A, 0)
+        crash_pass(spec, host)
+        host.start_unit(FLEET_A, ago_secs=30)
+        restarts(host, FLEET_A, 5)
+
+        decision = crash_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.IN_GRACE
+        assert [page.sentinel for page in host.pages] == [CRASH_SENTINEL_A]
+
+    def test_start_limit_hit_pages_once_and_is_never_revived(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = False
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+
+        first = crash_pass(spec, host, advance=TICK_SECS)
+        second = crash_pass(spec, host, advance=TICK_SECS)
+
+        assert first.kind is second.kind is UnitOutcome.CRASH_LOOP_PAGED
+        assert first.gate is Gate.CRASH_LOOP
+        assert "start-limit-hit" in first.detail and CRASH_SENTINEL_A in first.detail
+        assert [page.sentinel for page in host.pages] == [CRASH_SENTINEL_A]
+        assert host.pages[0].summary == CrashLoopAlarm(
+            FLEET_A, AlarmKind.START_LIMIT_HIT, 0, 1800
+        ).summary()
+        assert host.called("revive") == []
+
+    def test_start_limit_hit_hold_line_is_journaled_once_per_skip_log_interval(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = False
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+
+        crash_pass(spec, host, advance=TICK_SECS)
+        paging_lines = list(host.lines)
+        host.lines.clear()
+        for _ in range(SKIP_LOG_INTERVAL_SECS // TICK_SECS - 1):
+            crash_pass(spec, host, advance=TICK_SECS)
+        inside_interval = list(host.lines)
+        crash_pass(spec, host, advance=TICK_SECS)
+
+        assert len(paging_lines) == 2
+        assert any(UnitOutcome.CRASH_LOOP_PAGED.value in line for line in paging_lines)
+        assert inside_interval == []
+        (line,) = host.lines
+        assert UnitOutcome.CRASH_LOOP_PAGED.value in line and FLEET_A in line
+        assert host.called("revive") == []
+
+    def test_a_result_other_than_start_limit_hit_revives_a_down_port(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = False
+        restarts(host, FLEET_A, 0, "exit-code")
+
+        assert crash_pass(spec, host).kind is UnitOutcome.REVIVED
+        assert host.pages == []
+
+    def test_a_disabled_unit_is_still_sampled_and_paged(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A, disabled=(FLEET_A,))
+        restarts(host, FLEET_A, 0)
+        crash_pass(spec, host)
+        restarts(host, FLEET_A, 5)
+
+        decision = crash_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.SKIPPED_DISABLED
+        assert [page.sentinel for page in host.pages] == [CRASH_SENTINEL_A]
+
+    def test_a_failed_start_limit_hit_page_retries_after_the_window_not_before(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+        host.page_fails = True
+        first_attempt = host.now()
+
+        crash_pass(spec, host, advance=TICK_SECS)
+        assert any("NOT filed" in line for line in host.lines)
+        while host.now() - first_attempt < CRASH_LOOP.window_secs:
+            crash_pass(spec, host, advance=TICK_SECS)
+        pages_inside_window = len(host.pages)
+        crash_pass(spec, host, advance=TICK_SECS)
+
+        assert pages_inside_window == 1
+        assert len(host.pages) == 2
+
+    def test_a_raising_page_still_persists_the_attempt(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+        host.raising["file_page"] = OSError("escalation submit exploded")
+        attempted_at = int(host.now())
+
+        first = crash_pass(spec, host, advance=TICK_SECS)
+        lines_after_first = list(host.lines)
+        crash_pass(spec, host, advance=TICK_SECS)
+
+        assert first.kind is UnitOutcome.ERROR and first.gate is Gate.CRASH_LOOP
+        (line,) = lines_after_first
+        assert "escalation submit exploded" in line
+        assert len(host.called("file_page")) == 1
+        history = host.states[FLEET].units[FLEET_A].restart_history
+        assert history.last_escalation_epoch == attempted_at
+
+    @pytest.mark.parametrize("unknown_to_show", [False, True])
+    def test_an_unreadable_restart_status_samples_nothing_and_pages_nothing(
+        self, unknown_to_show: bool
+    ) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        if unknown_to_show:
+            del host.systemd.props[FLEET_A]
+
+        for _ in range(3):
+            crash_pass(spec, host)
+
+        assert host.pages == []
+        assert FLEET_A not in host.states.get(FLEET, TierState()).units
+
+    def test_the_samples_persist_in_the_tier_state_between_passes(self) -> None:
+        spec, host = crash_loop_spec(), fleet_host(FLEET_A)
+        restarts(host, FLEET_A, 3)
+        sampled_at = int(host.now())
+        crash_pass(spec, host)
+        restarts(host, FLEET_A, 4)
+        crash_pass(spec, host)
+
+        history = host.states[FLEET].units[FLEET_A].restart_history
+        assert history.samples == ((sampled_at, 3), (sampled_at + 600, 4))
+        assert history.sampling_since == sampled_at
+        assert host.pages == []
+
+
+def coverage_of(host: FakeHost) -> list[tuple[str, LivenessCoverage]]:
+    covered = liveness_coverage(crash_loop_spec(), host)
+    assert all(isinstance(entry, UnitCoverage) for entry in covered)
+    return [(entry.unit, entry.coverage) for entry in covered]
+
+
+def assert_read_only(host: FakeHost) -> None:
+    assert host.mutating_calls == 0
+    assert host.called("read_state") == []
+    assert host.called("port_listening") == host.called("http_status") == []
+    assert active_state_reads(host) == []
+
+
+class TestLivenessCoverageRow17:
+    def test_each_installed_unit_is_probed_or_disabled_in_socket_order(self) -> None:
+        host = fleet_host(FLEET_A, FLEET_B, FLEET_C, disabled=(FLEET_C,))
+
+        first = coverage_of(host)
+        host.install_socket(FLEET_D, FLEET_PORTS[FLEET_D])
+        second = coverage_of(host)
+
+        assert first == [
+            (FLEET_A, LivenessCoverage.PROBED),
+            (FLEET_B, LivenessCoverage.PROBED),
+            (FLEET_C, LivenessCoverage.DISABLED),
+        ]
+        assert second[-1] == (FLEET_D, LivenessCoverage.PROBED)
+        assert_read_only(host)
+
+    def test_a_unit_inside_its_startup_grace_is_in_grace(self) -> None:
+        host = FakeHost()
+        host.install_socket(FLEET_A, FLEET_PORTS[FLEET_A], ago_secs=30)
+
+        assert coverage_of(host) == [(FLEET_A, LivenessCoverage.IN_GRACE)]
+        assert_read_only(host)
+
+    @pytest.mark.parametrize("state", [LeaseState.LIVE, LeaseState.OVERRUN])
+    def test_a_unit_in_the_held_fleet_lease_is_leased(self, state: LeaseState) -> None:
+        host = fleet_host(FLEET_A, FLEET_B)
+        host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+            FLEET_A, tier=Tier.ORCHESTRATOR_FLEET, state=state, started_ts=host.now()
+        )
+
+        assert coverage_of(host) == [
+            (FLEET_A, LivenessCoverage.LEASED),
+            (FLEET_B, LivenessCoverage.PROBED),
+        ]
+        assert_read_only(host)
+
+    def test_a_start_limit_hit_unit_is_start_limit_hit(self) -> None:
+        host = fleet_host(FLEET_A, FLEET_B)
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+
+        assert coverage_of(host) == [
+            (FLEET_A, LivenessCoverage.START_LIMIT_HIT),
+            (FLEET_B, LivenessCoverage.PROBED),
+        ]
+        assert_read_only(host)
+
+    def test_a_unit_whose_reads_raise_is_unknown_with_one_warning(self) -> None:
+        host = fleet_host(FLEET_A, FLEET_B)
+        host.systemd.failing_units[FLEET_A] = RuntimeError("is-enabled broke")
+
+        covered = coverage_of(host)
+
+        assert covered == [
+            (FLEET_A, LivenessCoverage.UNKNOWN),
+            (FLEET_B, LivenessCoverage.PROBED),
+        ]
+        (line,) = host.lines
+        assert line.startswith("WARNING:") and FLEET_A in line and "is-enabled broke" in line
+        assert_read_only(host)
+
+    def test_an_empty_enumeration_covers_nothing_with_one_warning_naming_the_glob(self) -> None:
+        host = FakeHost()
+        host.systemd.sockets = []
+
+        assert coverage_of(host) == []
+        (line,) = host.lines
+        assert line.startswith("WARNING: ") and FLEET_GLOB in line
+        assert "no installed socket" in line
+        assert_read_only(host)
+
+    def test_a_raising_enumeration_covers_nothing_with_one_warning_naming_the_error(self) -> None:
+        host = fleet_host(FLEET_A)
+        host.raising["installed_sockets"] = OSError("systemctl list-unit-files broke")
+
+        assert coverage_of(host) == []
+        (line,) = host.lines
+        assert line.startswith("WARNING: ") and "list-unit-files broke" in line
+        assert_read_only(host)
+
+
+PARITY_SPEC = crash_loop_spec(revive_cap=ReviveCap(900))
+PROBED_GATES = frozenset({Gate.PROBE, Gate.STREAK, Gate.REVIVE_CAP, Gate.REVIVE})
+COVERAGE_OF_A_SKIP_AT = {
+    Gate.CRASH_LOOP: LivenessCoverage.START_LIMIT_HIT,
+    Gate.ENABLED: LivenessCoverage.DISABLED,
+    Gate.STARTUP_GRACE: LivenessCoverage.IN_GRACE,
+    Gate.LEASE: LivenessCoverage.LEASED,
+}
+
+
+def _disabled(host: FakeHost) -> None:
+    host.systemd.enabled.discard(FLEET_A)
+
+
+def _young(host: FakeHost) -> None:
+    host.start_unit(FLEET_A, ago_secs=30)
+
+
+def _leased(host: FakeHost) -> None:
+    host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+        FLEET_A, tier=Tier.ORCHESTRATOR_FLEET, started_ts=host.now()
+    )
+
+
+def _start_limit_hit(host: FakeHost) -> None:
+    restarts(host, FLEET_A, 0, "start-limit-hit")
+
+
+def _port_down(host: FakeHost) -> None:
+    host.listening[FLEET_PORTS[FLEET_A]] = False
+
+
+def _dead_behind_its_socket(host: FakeHost) -> None:
+    host.systemd.props[FLEET_A]["ActiveState"] = "failed"
+
+
+def _recently_revived(host: FakeHost) -> None:
+    host.states[FLEET] = TierState(units={FLEET_A: UnitState(last_revive=host.now() - 60)})
+
+
+PARITY_SCENARIOS = {
+    "healthy": ((), Gate.PROBE),
+    "disabled": ((_disabled,), Gate.ENABLED),
+    "in-grace": ((_young,), Gate.STARTUP_GRACE),
+    "leased": ((_leased,), Gate.LEASE),
+    "start-limit-hit": ((_start_limit_hit,), Gate.CRASH_LOOP),
+    "start-limit-hit-and-disabled": ((_start_limit_hit, _disabled), Gate.CRASH_LOOP),
+    "leased-and-disabled": ((_leased, _disabled), Gate.ENABLED),
+    "port-down": ((_port_down,), Gate.REVIVE),
+    "dead-behind-its-socket": ((_dead_behind_its_socket,), Gate.REVIVE),
+    "dead-and-capped": ((_port_down, _recently_revived), Gate.REVIVE_CAP),
+}
+
+
+class TestCoverageMatchesThePass:
+    """liveness_coverage restates the pass's gate order; this is what fails when the two drift."""
+
+    @pytest.mark.parametrize("scenario", list(PARITY_SCENARIOS))
+    def test_coverage_names_the_gate_this_ticks_pass_stops_at(self, scenario: str) -> None:
+        arrange, stopped_at = PARITY_SCENARIOS[scenario]
+        host = fleet_host(FLEET_A)
+        for step in arrange:
+            step(host)
+
+        (covered,) = liveness_coverage(PARITY_SPEC, host)
+        (decision,) = liveness_pass(PARITY_SPEC, host)
+
+        assert decision.gate is stopped_at, decision
+        expected = (
+            LivenessCoverage.PROBED
+            if decision.gate in PROBED_GATES
+            else COVERAGE_OF_A_SKIP_AT[decision.gate]
+        )
+        assert covered == UnitCoverage(FLEET_A, expected)
+
+
 class TestIsolationAndRefusal:
     def test_an_exception_in_one_unit_is_an_error_and_the_next_unit_still_runs(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"))
@@ -401,8 +966,6 @@ class TestIsolationAndRefusal:
                     storm_escape=StormEscape(3, 3600, True, "ceiling", "orchestrator-watchdog"),
                 ),
             ),
-            ("CrashLoopPolicy", liveness_spec(streak=INSTANT, crash_loop=CrashLoopPolicy(5, 1800, "crash-loop-"))),
-            ("PortAndActiveState", liveness_spec(streak=INSTANT, probe=PortAndActiveState())),
             ("HttpOk", liveness_spec(streak=INSTANT, probe=HttpOk("http://127.0.0.1:8080/health", 5))),
         ],
     )
@@ -420,15 +983,17 @@ class TestIsolationAndRefusal:
         assert host.systemd.revives == []
         assert len(host.lines) == 1
 
-    def test_an_installed_sockets_unit_source_is_refused(self) -> None:
-        spec = dataclasses.replace(liveness_spec(), units=InstalledSockets("orchestrator-*.socket"))
-        host = running_host()
+    def test_installed_sockets_with_a_staleness_policy_is_refused(self) -> None:
+        spec = dataclasses.replace(staleness_spec(), units=InstalledSockets(FLEET_GLOB))
+        host = stale_host()
+        host.install_socket(FLEET_A, FLEET_PORTS[FLEET_A])
 
-        decisions = liveness_pass(spec, host)
+        decision = staleness_pass(spec, host)
 
-        assert [d.kind for d in decisions] == [UnitOutcome.ERROR]
-        assert "InstalledSockets" in decisions[0].detail
+        assert decision.kind is StalenessOutcome.ERROR
+        assert "InstalledSockets" in decision.detail
         assert host.mutating_calls == 0
+        assert host.systemd.registrations == []
 
     def test_a_raising_state_read_is_an_error_for_every_unit_and_acts_on_nothing(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"), streak=INSTANT)

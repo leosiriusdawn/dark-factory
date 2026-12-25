@@ -5690,33 +5690,47 @@ Three restart mechanisms act on the orchestrator fleet. They're
 deliberately kept orthogonal — don't conflate them when debugging a
 restart:
 
-- **Liveness = brokenness.** `main()`'s pass over the **`WATCHED`
-  orchestrator units** revives a dead unit on either of two signals. It is
-  capped to one revive per unit per `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS`
-  (900s), on per-unit clocks under `data/orchestrator/liveness-restart/`, and
-  the one cap covers both signals. It is not gated by any fleet-wide clock and
-  never stamps one. The port-probe signal (wedged or port-down) is
-  unchanged. Under systemd socket activation each unit's escalation port is
+- **Liveness = brokenness.** The fleet tier's liveness row
+  (`scripts/orchestrator-watchdog.py::FLEET_TIER`, run by
+  `scripts/_supervision.py`'s liveness pass) walks the service of **every
+  installed `orchestrator-*.socket` unit**, so a new project's orchestrator
+  is supervised once its socket is installed and enabled, with no watchdog
+  edit. A tick whose enumeration finds no socket journals one WARNING naming
+  the glob (`orchestrator-fleet: no installed socket matches
+  orchestrator-*.socket, ...`), since that is also how a failed
+  `list-unit-files` arrives. Each unit is probed on its socket's port and revived on the first
+  dead tick (streak 1) on either of two signals: the port is not listening,
+  or the port listens but the unit's ActiveState is `inactive` or `failed`
+  (`scripts/_supervision.py::DEAD_ACTIVE_STATES`). The second signal exists
+  because under systemd socket activation each unit's escalation port is
   held by its own `.socket` unit, so it can keep reading LISTEN across a
-  dead service; `main()` therefore also asks systemd's ActiveState
-  (`_unit_active_state()`) whenever the port IS up, and revives on
-  `inactive`/`failed` (`UNIT_DEAD_ACTIVE_STATES`) exactly as it would a down
-  port — a transitional state (`activating`/`deactivating`/`reloading`) is
-  never treated as dead, since a unit mid-restart can take up to 90s to
-  settle. Reviving no longer calls `systemctl stop`: `restart_unit()` is
-  `reset-failed` (targeting the unit AND, when systemd reports it loaded,
-  its `.socket` sibling) then `restart --no-block`, so a revive never
-  closes a socket-activated unit's
-  listening socket out from under an open MCP connection. A single
-  wedged-unit revive is not a fleet deploy. A unit in
-  `Result=start-limit-hit` is **not** revived: no `reset-failed`, no restart.
-  It stays down with its crash-loop page open (see "Crash loop" below). The
-  cap is sized so a unit that dies again straight after each revive is revived
-  at most four times an hour, not once per 60s tick, while a genuinely wedged
-  unit still waits at most 15 minutes after an earlier revive. This cap and
-  the start-limit-hit hold are scoped to those units: `fused-memory.service`
-  is deliberately kept out of `WATCHED` and has had its own streak-gated,
-  rate-capped liveness pass since task 3764 — see
+  dead service. A transitional state (`activating`/`deactivating`/`reloading`)
+  is never treated as dead, since a unit mid-restart can take up to 90s to
+  settle. Neither signal sees a hung service behind a held socket: the
+  socket keeps the port listening and the service stays `active`, so it
+  reads healthy (task 9854, S24 ε, adds the probe for it). A revive is
+  `scripts/_systemd.py::Systemd.revive`: `reset-failed`
+  (targeting the unit AND, when systemd reports it loaded, its `.socket`
+  sibling) then `restart --no-block`, never `systemctl stop`, so a revive
+  never closes a socket-activated unit's listening socket out from under an
+  open MCP connection. Revives are capped to one per unit per
+  `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` (900s), and the one cap covers
+  both signals. Its clock is each unit's `UnitState.last_revive` in the fleet
+  tier's state file (`SUPERVISION_STATE['orchestrator-fleet']`,
+  `data/orchestrator/watchdog-orchestrator-fleet.json`, override
+  `ORCH_WATCHDOG_STATE`). A unit whose socket is uninstalled keeps its entry
+  there until every window the row reads it over has passed (1800s at the
+  defaults), and the next tick whose enumeration finds any socket then drops
+  it. Liveness is not gated by any fleet-wide clock and
+  never stamps one. A single unit's revive is not a fleet deploy. A unit
+  in `Result=start-limit-hit` is **not** revived: no `reset-failed`, no
+  restart. It stays down with its crash-loop page open (see "Crash loop"
+  below). The cap is sized so a unit that dies again straight after each
+  revive is revived at most four times an hour, not once per 60s tick, while
+  a genuinely dead unit still waits at most 15 minutes after an earlier
+  revive. This cap and the start-limit-hit hold belong to the fleet row:
+  `fused-memory.service` is its own tier row, with a streak-gated,
+  rate-capped liveness policy since task 3764. See
   [fused-memory liveness revive](#fused-memory-liveness-revive) below.
 - **Staleness = a scheduled fleet deploy.** The watchdog's staleness pass
   is the backstop: *intended* to cap the fleet at one redeploy per 72 hours
@@ -5752,11 +5766,11 @@ restart:
   shared 8-hour clock. Since task 5371 it passes `--drain` too (it is still
   disabled by config until task 5020).
 
-**Crash loop (task 8270).** On every tick `main()` reads
-`systemctl --user show -p NRestarts,Result` for every `WATCHED` unit before
-the enabled and startup-grace gates, because the grace window is what hid the
-2026-10-26 loop. Disabled units are sampled too. The samples are kept in
-`data/orchestrator/watchdog-restart-rate.json`. The watchdog files one
+**Crash loop (task 8270).** On every tick the fleet row's crash-loop gate
+reads `systemctl --user show -p NRestarts,Result` for every installed unit
+before the enabled and startup-grace gates, because the grace window is what
+hid the 2026-10-26 loop. Disabled units are sampled too. The samples are kept
+in each unit's entry of the fleet tier's state file. The watchdog files one
 born-at-L2 `critical` escalation, task `orchestrator-crash-loop-<unit>`
 (agent role `orchestrator-watchdog`, category `infra_issue`), into
 dark-factory's `data/escalations` via `escalation submit` when either holds:
@@ -5779,10 +5793,12 @@ filed until the unit leaves start-limit-hit. To find the cause, read
 `journalctl --user -u <unit>`, then the project's runs.db `exit_reason` /
 `startup_completed_at` columns (startup-hardening task γ). Once the cause is fixed, restore the unit with
 `systemctl --user reset-failed <unit> && systemctl --user start <unit>`.
-`WATCHED` is the detector's unit set; the `--report` RESTARTS column covers
-every running orchestrator unit. Code:
-`scripts/_watchdog_crash_loop.py::crash_loop_pass`; the reader is
-`scripts/orchestrator-watchdog.py::_unit_restart_status`.
+The installed sockets are the detector's unit set; the `--report` RESTARTS
+column covers every running orchestrator unit. Code: the engine's crash-loop
+gate in `scripts/_supervision.py`, which calls
+`scripts/_watchdog_crash_loop.py::observe_unit` and pages through
+`Host.file_page`; the NRestarts/Result parser is
+`scripts/_watchdog_crash_loop.py::restart_status`.
 
 Env knobs for the crash-loop detector and the orchestrator revive cap. All
 are read with a fallback, so a typo'd value cannot crash the oneshot watchdog:
@@ -5791,11 +5807,14 @@ are read with a fallback, so a typo'd value cannot crash the oneshot watchdog:
 |---|---|---|
 | `ORCH_RESTART_RATE_ALARM_COUNT` | `5` | **Clamped to >=1.** `0` would page every unit on zero growth. |
 | `ORCH_RESTART_RATE_ALARM_WINDOW_SECS` | `1800` | **Clamped to >=1.** Also the one-page-per-unit dedup window. |
-| `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `900` | Disables the per-unit revive cap, without even reading the clock. |
-| `ORCH_RESTART_RATE_STATE` | `data/orchestrator/watchdog-restart-rate.json` | Path override for the detector's samples (not a duration). |
+| `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `900` | Disables the per-unit revive cap. |
 | `ORCH_CRASH_LOOP_QUEUE_DIR` | `data/escalations` | Path override for the queue pages are filed into (not a duration). |
-| `ORCH_LIVENESS_RESTART_CLOCK_DIR` | `data/orchestrator/liveness-restart` | Path override for the per-unit revive clocks (not a duration). |
 | `ORCH_WATCHDOG_UV_BIN` | `/home/leo/.local/bin/uv` | The uv that runs `escalation submit`. Absolute, because the watchdog unit sets no PATH. |
+
+The samples and the revive clocks both live in the fleet tier's state file.
+The first tick after the deploy that moved them there started that file from
+empty state, so `data/orchestrator/watchdog-restart-rate.json` and
+`data/orchestrator/liveness-restart/` are no longer read.
 
 **Module-removal fast path (task 7198).** A watched commit that deletes or
 renames a `.py` module under `orchestrator/src`, `escalation/src` or
@@ -6185,8 +6204,9 @@ address. What each kind means and how to clear it is in the
 The fused-memory tier is supervised by `scripts/_supervision.py`: one
 liveness pass and one staleness pass over a frozen `TierSpec` row, run on an
 injected host (`scripts/_watchdog_host.py::WatchdogHost` in production).
-The orchestrator fleet and the dashboard watchdog move onto the same passes
-in later S24 tasks. The passes keep three invariants:
+The orchestrator fleet's liveness runs on the same liveness pass, as the
+`FLEET_TIER` row; its staleness and the dashboard watchdog move onto the
+passes in later S24 tasks. The passes keep three invariants:
 
 - **I5 — liveness is not a deploy.** `liveness_pass` never reads or stamps a
   deploy clock and never registers a redeploy; `staleness_pass` never
@@ -6213,15 +6233,16 @@ page and error, a failing check below the streak threshold, and every skip
 for a lease or a cap. Quiet outcomes are silent (`healthy`,
 `skipped-disabled`, `no-commit`, `fresh`) or journaled at most once per
 `SKIP_LOG_INTERVAL_SECS` (1800 s) through a last-logged epoch kept in the
-tier's state (`in-grace`, `min-interval`, `head-start`). A healthy
-fused-memory tick therefore writes no line at all.
+tier's state (`in-grace`, `min-interval`, `head-start`, and on a tick that
+attempts no page the fleet's start-limit-hit hold). A healthy tick of either
+tier therefore writes no line at all.
 
 ### fused-memory liveness revive
 
 `fused-memory.service` is the `FM_TIER` row in
 `scripts/orchestrator-watchdog.py`, whose liveness half is run by
 `scripts/_supervision.py::liveness_pass` on the same 60s timer tick,
-immediately after `main()`. It is **not** one of the three fleet mechanisms
+immediately after the fleet row's. It is **not** one of the three fleet mechanisms
 above: it targets a single unit, never invokes `restart-all-orchestrators.sh`,
 and never touches the shared fleet clock. Its kill decision is bounded on two
 independent axes — a detection streak and a revive rate cap — described
@@ -6305,7 +6326,7 @@ interval above it. An instance does not "exhibit" a lifetime; sizing
 arguments phrased that way are reasoning about the wrong object.
 
 The cap is *shorter* than the staleness pass's 8h deploy cadence but never
-*absent*, and that matters: `restart_unit` runs `systemctl reset-failed`,
+*absent*, and that matters: `scripts/_systemd.py::Systemd.revive` runs `systemctl reset-failed`,
 which defeats systemd's own `StartLimitBurst` backstop, so an uncapped
 lane would re-restart a permanently-unstartable unit (bad config, missing
 dependency, corrupt venv) every ~180s forever.
@@ -7380,9 +7401,23 @@ newest-watched-commit / verdict columns, per unit:
   clock), fleet-wide, in hours; `unknown` if the clock has never been
   stamped.
 - **RESTARTS** — the unit's systemd `NRestarts/Result` as one token, `?`
-  where a field could not be read, placed just left of VERDICT. NRestarts
+  where a field could not be read, placed just left of LIVENESS. NRestarts
   counts only `Restart=` restarts and resets on any manual start; see "Crash
   loop" above for what the watchdog does with it.
+- **LIVENESS** — what this tick's fleet liveness pass would do with the
+  unit, placed just left of VERDICT: `probed`, `disabled`, `in-grace`,
+  `leased` (an in-flight sweep is restarting it), `start-limit-hit` (left
+  down for a human) or `unknown` (a read failed, journaled). `unwatched`
+  means the unit has no installed `orchestrator-*.socket`, so the watchdog
+  never probes it. When the enumeration finds no socket at all, every row
+  reads `unknown` instead, because a failed `systemctl list-unit-files`
+  arrives as an empty list. It comes from the same installed-socket enumeration and
+  gates the liveness pass walks. An installed unit that is not running still
+  gets a row, after the running ones, because an enabled-but-dead unit is the
+  one liveness revives. Its VERDICT is `not-running`, never `stale`, and it
+  never makes `--report` exit 1: systemd keeps a stopped unit's last start
+  time, so comparing it would point at a redeploy when the unit needs a
+  revive.
 - **MERGE-IDLE** — the unit's current heartbeat classification
   (`idle` / `busy` / `stale` / `absent`) — the same classification the
   drain gate itself uses.
@@ -7396,7 +7431,7 @@ The fused-memory section follows the unit table, one line printed by
     fused-memory: fused-memory.service liveness (port 8002 + /alive): healthy | streak: none | LIVENESS-RESTART-AGE: unknown | DEPLOY-AGE: 3.1h | staleness: fresh
 
 It is **informational only and never alters `--report`'s exit code**, which
-stays the fleet table's (0 = all fresh, 1 = at least one stale unit), even
+stays the fleet table's (0 = no running unit is stale, 1 = at least one is), even
 when fm reads raw-stale, as it does for up to 8 h after most closure merges.
 Every field degrades independently to `unknown`, and the failed read is
 journaled:
@@ -7447,18 +7482,6 @@ Run `--report` before manually restarting a unit, to check whether an
 upcoming fleet deploy is likely to be held up by an in-flight merge, to
 see why fused-memory has (or has not) been revived, or to check that the
 installed dashboard units match their committed copies.
-
-### Known gap: the watched list is hardcoded
-
-The watchdog's `WATCHED` list — which (port, systemd-unit-name) pairs it
-probes — is a **hardcoded Python list** in
-`scripts/orchestrator-watchdog.py`, one entry per project. Onboarding a new
-project's supervised unit onto watchdog coverage means editing that list
-by hand (and updating the drift test that cross-checks it against each
-project's configured escalation port) — it is not auto-discovered from
-registered projects. This is fine and common to skip entirely (a unit can
-rely on `Restart=on-failure` alone without watchdog coverage) — see
-[SETUP.md](SETUP.md) for adding a project to the watched list.
 
 ### Soak signal to monitor
 
@@ -7674,7 +7697,7 @@ critical path — so a cold cache degrades to the previous behaviour exactly.
 | A fused-memory offline-lane pass is recorded as an outage on a line starting `falkordb: ` (with the container stopped, measured: `falkordb: connect: ConnectionError`), or a fused-memory test session under the lane exits 4 at start with `the scratch FalkorDB at redis://localhost:6380 is not reachable` | The scratch FalkorDB (compose service `falkordb-scratch`, `127.0.0.1:6380`) is not running. Docker restarts it on its own unless someone stopped it, and nothing else starts it; see [§8 The scratch FalkorDB](#the-scratch-falkordb) | `docker compose -f /home/leo/src/dark-factory/fused-memory/docker/docker-compose.yml up -d --no-deps falkordb-scratch`, then `docker exec docker-falkordb-scratch-1 redis-cli ping`. If `GRAPH.LIST` there lacks `evalmem_lme_ref_incumbent_a`, seed it with `scripts/seed_scratch_reference_graph.py`. The next lane pass runs normally |
 | All work across the fleet stalls; every account shows capped | The multi-account usage gate is **all-or-nothing per scope**: capacity in a scope only frees up once at least one account is uncapped for it | Check account-level cap/reset times; this self-heals once any single account resets — it is not a per-request failure to retry individually |
 | A burst of zero-output invocations across many tasks at once | Usually a transient upstream 5xx (529 overloaded), not a real failure. Since task 3316 an execute-phase zero-output result carrying a 5xx requeues through the scheduler's transient lane instead of blocking | Read the task's evidence under its TASK root, `<worktree base>/.task-meta/task-<id>/` (for this repo `.worktrees/.task-meta/task-<id>/`; path owner `orchestrator/src/orchestrator/artifacts.py::TaskArtifacts.zero_output_evidence_path`): execute writes `zero_output_evidence-iter<N>.json` and planning writes `zero_output_evidence-plan<N>.json`, and both carry `proc_tree` (its WCHAN column shows where a local wedge is blocked). A `ZERO_OUTPUT_HANG_REASON` block's detail names the exact glob. `api_error_status` in 500-599, with the provider's error in `output_tail`, is a provider outage: wait it out, and do not switch accounts or treat it as a code regression. `api_error_status: null` with `transcript_turns: 0` is a local wedge: read `proc_tree` and `stderr_tail`. Check host health via PSI (`full` pressure), not load average |
-| Every open Claude session's fused-memory MCP calls fail at once, each within a second, with the harness's `Unable to connect. Is the computer able to access the url?`; on Claude Code ≥2.1.280 the server's tools can then be withdrawn from the session until a manual `/mcp` | Port 8002 is **closed**: the request never reaches the server, so no backing store is involved, and nothing is worktree-specific (8002 is host-global). Under socket activation a `restart`, a watchdog revive (`scripts/orchestrator-watchdog.py::restart_unit`) or a crash keeps 8002 bound, and a client waits rather than being refused. The port closes only on a deliberate `systemctl --user stop`/`disable` of `fused-memory.service` (its `ExecStopPost` stops the socket), on the port-change stop-then-start, when a crash loop exhausts the service's `StartLimitBurst` (systemd fails the socket with result `service-start-limit-hit`; the crash is in `journalctl --user -u fused-memory.service`), or on a host where `fused-memory.socket` is not installed — see [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts) and [§8 fused-memory liveness revive](#fused-memory-liveness-revive). Before 2026-09-29 every restart closed it for the whole restart; the 2026-09-19 sighting (codebook `entry-cand-20260919-3`) was two calls refused during a watchdog revive's 40s start | Check that `systemctl --user show fused-memory.service -p TriggeredBy` prints `TriggeredBy=fused-memory.socket`; if it does not, install the socket per [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts). Prefer `restart` over `stop` then `start`. Run `/mcp` in any session whose fused-memory tools were withdrawn, then retry the failed call: its payload never left the client. A **manual** stop or restart of fused-memory still needs explicit operator sign-off, because it is one shared process and affects the whole fleet, not one project |
+| Every open Claude session's fused-memory MCP calls fail at once, each within a second, with the harness's `Unable to connect. Is the computer able to access the url?`; on Claude Code ≥2.1.280 the server's tools can then be withdrawn from the session until a manual `/mcp` | Port 8002 is **closed**: the request never reaches the server, so no backing store is involved, and nothing is worktree-specific (8002 is host-global). Under socket activation a `restart`, a watchdog revive (`scripts/_systemd.py::Systemd.revive`) or a crash keeps 8002 bound, and a client waits rather than being refused. The port closes only on a deliberate `systemctl --user stop`/`disable` of `fused-memory.service` (its `ExecStopPost` stops the socket), on the port-change stop-then-start, when a crash loop exhausts the service's `StartLimitBurst` (systemd fails the socket with result `service-start-limit-hit`; the crash is in `journalctl --user -u fused-memory.service`), or on a host where `fused-memory.socket` is not installed — see [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts) and [§8 fused-memory liveness revive](#fused-memory-liveness-revive). Before 2026-09-29 every restart closed it for the whole restart; the 2026-09-19 sighting (codebook `entry-cand-20260919-3`) was two calls refused during a watchdog revive's 40s start | Check that `systemctl --user show fused-memory.service -p TriggeredBy` prints `TriggeredBy=fused-memory.socket`; if it does not, install the socket per [§8 Socket activation](#socket-activation-mcp-ports-survive-restarts). Prefer `restart` over `stop` then `start`. Run `/mcp` in any session whose fused-memory tools were withdrawn, then retry the failed call: its payload never left the client. A **manual** stop or restart of fused-memory still needs explicit operator sign-off, because it is one shared process and affects the whole fleet, not one project |
 | An agent reports `get_task` answering `error_type: ReadDeadlineExceeded`, or `journalctl --user -u fused-memory.service` shows `get_task read deadline exceeded` | The read stalled in the named `stage` for longer than `server.read_deadline_seconds` (default: `fused-memory/src/fused_memory/config/schema.py::ServerConfig.read_deadline_seconds`), and the server answered before the client's own 60 s timeout (`fused-memory/src/fused_memory/server/read_deadline.py::ReadDeadlineExceeded`). A `loop_overshoot_s` near 0 means the read was awaiting. In `task_store.read_row` it was queued behind the per-project read connection's lock, typically held by a large concurrent `get_tasks`. In `task_store.read_connection` it was a cold connection bring-up or migration, which carries on past the deadline and is cached for the retry. A large `loop_overshoot_s` means synchronous work blocked the event loop itself | The read is safe to retry, so a one-off needs nothing. The WARNING line carries every completed stage's timing. For a large overshoot, read the adjacent `loop_lag` WARNINGs to find what blocked the loop. `server.read_deadline_seconds` is restart-only: keep it below 60 s, or Claude Code clients give up first with a bare `The operation timed out.` |
 | `Permission denied` reading `/proc/<pid>/environ` while diagnosing a systemd --user unit's `PATH` or environment, or a unit failing `ENOENT` on a binary that `which` finds | That pid is the user manager, whose environ is readable or not depending on its capabilities, and is the wrong layer anyway. Or the unit is `DRIFTED`: it still has the environment of its last start | [§3 Inspecting a unit's live environment](#inspecting-a-units-live-environment) |
 | `escalation-watcher-auto` rotations respawn continuously while the L1 queue shows only `esc-task-path-guard*` records, and each rotation resolves nothing | The path-scope guard files its rejection / advisory audit records at `level=1` under a **synthetic anchor** `task_id` — no such task exists. Until the record reaches a terminal state it stays `pending`, and the supervisor's pre-boot precheck (`orchestrator/src/orchestrator/harness.py::_watcher_has_actionable_l1`) counts any pending un-promoted L1 whose triage stamp is not current as actionable, so it keeps spawning rotations. The respawn symptom therefore comes from UNSTAMPED records: a `stamp_triage` hides a record from the precheck for up to `escalation/src/escalation/triage_ack.py::TRIAGE_ACK_STALENESS` (6 h), after which a rotation's carve-out closes it | Expected, and clears on the first rotation that actually reaches the record — the watcher's `scope_violation` recipe has an audit-only branch that closes these `close_only`/`benign` (see `skills/escalation-watcher-auto/SKILL.md`). **Do not `stamp_triage` these records**: a stamp reaches no terminal state, so the record only sits uncleared, hidden from the precheck, until the stamp goes stale, and a rotation that does run before then drops it at the drain filter before the auto-close branch is consulted. The recipe carves these out of that skip; a rotation running an older copy will not. If they persist beyond that, check the drain-filter carve-out is present, then compare the branch's tokens against `_ANCHOR_TASK_ID` / `_AGENT_ROLE` in `fused-memory/src/fused_memory/middleware/scope_violation_escalator.py` for producer drift. Do **not** "fix" this by re-gating the producer — the guard is the census, and the one deliberate bypass (`routing_override_reason`) already returns before any verdict or escalation fires (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._path_guard_or_skip`), so there is nothing left to gate |

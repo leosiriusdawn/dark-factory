@@ -165,9 +165,10 @@ def test_unit_parity_verdict_tooling_failure_is_unknown_and_never_raises(
 ) -> None:
     """A checker that cannot run is 'unknown', never an exception.
 
-    Same never-raises contract as the watchdog's probe_port and log(): a
-    tooling failure in an observational pass must not abort the tick it runs
-    on.
+    Same never-raises contract as
+    scripts/_watchdog_host.py::WatchdogHost.port_listening and the watchdog's
+    log(): a tooling failure in an observational pass must not abort the tick
+    it runs on.
     """
     monkeypatch.setattr(subprocess, "run", _checker_run([], raises=error))
 
@@ -685,7 +686,7 @@ def test_cli_report_exit_code_is_unchanged_by_a_drifted_parity_row(
     code means to its existing callers.
     """
     wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "report", lambda: report_rc)
+    monkeypatch.setattr(wdog, "report", lambda _host: report_rc)
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(parity, "unit_parity_verdict", lambda _repo_dir: ("drift", _DRIFT_REPORT))
 
@@ -702,11 +703,10 @@ def test_cli_report_runs_no_mutating_pass_including_unit_parity(
     read-only doctor contract even though the check itself is read-only.
     """
     wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "report", lambda: 0)
+    monkeypatch.setattr(wdog, "report", lambda _host: 0)
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(parity, "unit_parity_verdict", lambda _repo_dir: ("parity", ""))
     for name in (
-        "main",
         "staleness_pass",
         "unit_parity_pass",
     ):
@@ -715,9 +715,11 @@ def test_cli_report_runs_no_mutating_pass_including_unit_parity(
             name,
             lambda *_, name=name: pytest.fail(f"{name}() must not run under --report"),
         )
+    host = FakeHost()
 
-    assert wdog._cli(["--report"], host=FakeHost()) == 0
+    assert wdog._cli(["--report"], host=host) == 0
     assert _row_verdict(_parity_row(capsys.readouterr().out)) == "parity"
+    assert host.mutating_calls == 0, "no supervision pass may run under --report"
 
 
 def test_print_unit_parity_degrades_to_unknown_on_an_unexpected_failure(
@@ -731,7 +733,7 @@ def test_print_unit_parity_degrades_to_unknown_on_an_unexpected_failure(
     wdog = _load_watchdog()
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    monkeypatch.setattr(wdog, "report", lambda: 0)
+    monkeypatch.setattr(wdog, "report", lambda _host: 0)
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
 
     def boom(_repo_dir: str) -> tuple[str, str]:

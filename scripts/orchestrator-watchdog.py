@@ -1,34 +1,21 @@
 #!/usr/bin/env python3
 """Orchestrator escalation-MCP watchdog.
 
-For each enabled orchestrator (dark-factory + reify): probes its escalation-MCP
-TCP port via ``ss``, and revives it via ``systemctl --user reset-failed`` →
-``restart --no-block`` on either of two dead signals — the port is not
-listening, or (under systemd socket activation) the port
-IS listening but the unit's own ActiveState says it is dead. Either signal
-covers BOTH failure modes:
-
-  * **Wedged** (alive-but-hung): the unit is active but the port stopped
-    answering — systemd Restart= won't fire. The watchdog forces a restart.
-  * **Dead-but-enabled** (e.g. a boot-race dependency-cancel that systemd
-    never retries): the unit is inactive. Pre-socket-activation this always meant the port
-    wasn't listening either; under socket activation each unit's escalation
-    port is held by a systemd ``.socket`` unit independent of the service, so
-    a dead-but-enabled unit's port can still read LISTEN — see
-    ``UNIT_DEAD_ACTIVE_STATES`` / ``_unit_active_state()``. Either way
-    ``reset-failed`` + ``restart --no-block`` revives it. This is what
-    self-heals the 2026-05-27 powercut failure mode. A unit that exhausted
-    StartLimitBurst (Result=start-limit-hit) is instead left down and paged
-    (task 8270; OPERATIONS.md §8).
-
-restart_unit() deliberately never calls ``systemctl stop``: each socket-
-activated unit's ``ExecStopPost`` hook closes its socket only when the unit
-has a genuine ``stop`` job, so a watchdog-issued stop would sever every open
-MCP connection through the ~50s restart takes to come back — see
-restart_unit()'s own docstring.
-
-Disabled units are skipped — disabling is explicit operator intent. Runs as a
-oneshot systemd service on a 60-second timer.
+Liveness is the FLEET_TIER row, run by scripts/_supervision.py's liveness
+pass over every installed ``orchestrator-*.socket`` unit's service: a new
+project's orchestrator is supervised once its socket is installed and
+enabled, with no list to edit here. Each unit is probed on its socket's
+port and revived through scripts/_systemd.py::Systemd.revive when the port
+is not listening, or when the port listens (socket activation holds it
+across a dead service) but the unit's ActiveState is in
+scripts/_supervision.py::DEAD_ACTIVE_STATES. That covers a lost socket and a
+dead-but-enabled service, such as the 2026-05-27 powercut's boot-race
+dependency-cancel. It does not see a hung service behind a held socket: the
+socket keeps the port listening and the service stays ActiveState=active, so
+the probe reads it healthy (task 9854, S24 ε, is the probe for that). A unit
+in Result=start-limit-hit is left down and paged
+(task 8270). Disabled units are skipped, since disabling is explicit operator
+intent. Runs as a oneshot systemd service on a 60-second timer.
 
 Each timer tick also runs a fleet-wide staleness pass (staleness_pass()):
 any running orchestrator-*.service unit whose realtime start time predates
@@ -64,19 +51,23 @@ import _checkout as _checkout
 # own directory at sys.path[0]; never run this file via `python -m` or `-I`.
 import _supervision as supervision
 from _supervision import SKIP_LOG_INTERVAL_SECS
-from _systemd import JournalLog, Registration, ReviveOutcome, Systemd
+from _systemd import JournalLog, Registration, Systemd
 from _triage_watchdog import print_triage_status, triage_watchdog_pass
 from _watchdog_crash_loop import (
+    CRASH_LOOP_AGENT_ROLE,
+    CRASH_LOOP_CATEGORY,
     CRASH_LOOP_SENTINEL_PREFIX,
-    UNKNOWN_RESTART_STATUS,
+    CRASH_LOOP_SEVERITY,
+    RESTART_RATE_ALARM_COUNT,
+    RESTART_RATE_ALARM_WINDOW_SECS,
+    RESTART_STATUS_PROPS,
     UnitRestartStatus,
-    crash_loop_pass,
+    restart_status,
     watchdog_uv_bin,
 )
 from _watchdog_dashboard_parity import print_unit_parity, unit_parity_pass
 from _watchdog_host import WatchdogHost
 from _watchdog_state import (
-    min_interval_remaining_secs,
     read_clock_epoch,
     stamp_clock,
     within_min_interval,
@@ -95,19 +86,6 @@ from shared.fleet_coordination import (
     report_line,
     resolve,
 )
-
-# (port, systemd unit name) pairs to watch.  Port values match each
-# orchestrator's configured escalation.port (guarded by the drift test in
-# tests/scripts/test_orchestrator_watchdog.py).
-WATCHED = [
-    (8102, "orchestrator-dark-factory.service"),
-    (8100, "orchestrator-reify.service"),
-    (8106, "orchestrator-my-solar-challenge.service"),
-    (8105, "orchestrator-know-live.service"),
-    (8101, "orchestrator-autopilot-video.service"),
-    (8107, "orchestrator-solar-challenge-platform.service"),
-    (8108, "orchestrator-pump-web-ui.service"),
-]
 
 # Skip the port probe for a unit that started within this many seconds.
 # Prevents the watchdog from stop→starting an orchestrator that is still
@@ -130,7 +108,7 @@ WATCHDOG_UNIT_NAME = "orchestrator-watchdog.service"
 
 # fused-memory is the one shared MCP server every orchestrator depends on. It
 # is supervised by the FM_TIER row below, run by scripts/_supervision.py's
-# passes; it is not a WATCHED unit. Its liveness probe fetches /alive, a
+# passes, as the orchestrator fleet is by FLEET_TIER. Its liveness probe fetches /alive, a
 # zero-I/O route served by the same asyncio loop as /health, so a hung loop
 # still fails it while a slow backing store does not (task 3765). /health
 # stays the readiness signal behind --report's recon-busy line.
@@ -272,23 +250,14 @@ except (KeyError, ValueError):
 # The orchestrator liveness revive cap (task 8270): the per-unit sibling of
 # FM_LIVENESS_RESTART_MIN_INTERVAL_SECS, so a wedged unit is still revived
 # within this interval while a crash-looping one is revived at most once per
-# it. Sizing: OPERATIONS.md §8. <=0 disables the cap; env-with-fallback.
+# it. Sizing: OPERATIONS.md §8. <=0 disables the cap; env-with-fallback. The
+# cap's clock is each unit's UnitState.last_revive in FLEET_TIER's state file.
 try:
     ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS = int(
         os.environ["ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS"]
     )
 except (KeyError, ValueError):
     ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS = 900
-
-# That cap's OWN clocks, one file per unit: a separate family from every
-# deploy clock in both directions (I5, the same
-# reasoning as fused-memory's revive cap), stamped only by a liveness revive
-# and read only by its cap.
-ORCH_LIVENESS_RESTART_CLOCK_DIR = os.environ.get(
-    "ORCH_LIVENESS_RESTART_CLOCK_DIR",
-    os.path.join(REPO_DIR, "data", "orchestrator", "liveness-restart"),
-)
-
 
 
 def _fm_redeploy_argv() -> tuple[str, ...]:
@@ -334,36 +303,38 @@ FM_TIER = supervision.TierSpec(
 )
 
 
+# The orchestrator fleet's liveness as one supervision row over every installed
+# orchestrator-*.socket unit; OPERATIONS.md §8 "Fleet redeploy & watchdog".
+FLEET_TIER = supervision.TierSpec(
+    name=Tier.ORCHESTRATOR_FLEET.value,
+    units=supervision.InstalledSockets("orchestrator-*.socket"),
+    startup_grace_secs=STARTUP_GRACE_SECS,
+    state_file=SUPERVISION_STATE[Tier.ORCHESTRATOR_FLEET.value],
+    lease_tier=Tier.ORCHESTRATOR_FLEET,
+    liveness=supervision.LivenessPolicy(
+        probe=supervision.PortAndActiveState(),
+        streak=supervision.Streak(1, 300),
+        revive=supervision.Revive(no_block=True, reset_socket=True),
+        revive_cap=supervision.ReviveCap(ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS),
+        crash_loop=supervision.CrashLoopPolicy(
+            count=RESTART_RATE_ALARM_COUNT,
+            window_secs=RESTART_RATE_ALARM_WINDOW_SECS,
+            page_sentinel=CRASH_LOOP_SENTINEL_PREFIX,
+            agent_role=CRASH_LOOP_AGENT_ROLE,
+            severity=CRASH_LOOP_SEVERITY,
+            category=CRASH_LOOP_CATEGORY,
+        ),
+    ),
+    staleness=None,
+)
+
+
 log = JournalLog("orchestrator-watchdog")
 
 
 def _systemd_reader() -> Systemd:
     """A Systemd whose failure warnings go to the module's journal as it is at call time."""
     return Systemd(warn=log.warning)
-
-
-def probe_port(port: int) -> bool:
-    """True unless ``ss`` positively shows nothing listening on *port*; a probe that cannot run reads as up.
-
-    The parse and its failure lines are scripts/_watchdog_host.py::WatchdogHost.port_listening's.
-    """
-    return WatchdogHost(repo_dir=REPO_DIR, log=log).port_listening(port) is not False
-
-
-def restart_unit(unit: str) -> ReviveOutcome:
-    """Revive *unit*: ``reset-failed`` it and its socket, then queue ``restart --no-block``.
-
-    Never stops the unit (scripts/_systemd.py::Systemd.revive). ``reset-failed``
-    clears the start-rate limit on both the service and its socket-activation
-    sibling, so a rate-limited unit is not a silent no-op on the restart. The
-    socket is named only when systemd reports it loaded.
-    ``--no-block`` returns once the job is queued, because a blocking restart
-    of a ``Type=notify`` unit can take most of this oneshot's 60s tick; callers
-    log "restart issued", never "restart complete". main() never reaches this
-    for an orchestrator unit in start-limit-hit: it leaves that unit down for a
-    human (task 8270). The fused-memory tier revives through scripts/_supervision.py.
-    """
-    return _systemd_reader().revive(unit, no_block=True, reset_socket=True)
 
 
 def _unit_start_elapsed_secs(unit: str) -> float | None:
@@ -644,211 +615,9 @@ def _stamp_fm_deploy_clock() -> None:
     stamp_clock(FM_DEPLOY_CLOCK_PATH, log)
 
 
-def _orch_liveness_restart_clock_path(unit: str) -> str:
-    return os.path.join(ORCH_LIVENESS_RESTART_CLOCK_DIR, f"{unit}.json")
-
-
-def _orch_liveness_revive_wait_secs(unit: str) -> float:
-    """Seconds before *unit* may be liveness-revived again; 0.0 when it may be now."""
-    path = _orch_liveness_restart_clock_path(unit)
-    return min_interval_remaining_secs(
-        ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS,
-        lambda: read_clock_epoch(path, f"{unit} liveness restart clock", log),
-    )
-
-
-def _stamp_orch_liveness_restart_clock(unit: str) -> bool:
-    """Arm *unit*'s liveness revive cap; True iff it landed.
-
-    The return value is load-bearing: nothing else rebuilds this clock, so
-    the caller must say loudly when the cap is unarmed.
-    """
-    return stamp_clock(_orch_liveness_restart_clock_path(unit), log)
-
-
-def _unit_active_state(unit: str) -> str | None:
-    """*unit*'s systemd ActiveState, or None when the probe fails.
-
-    The signal main() needs under socket activation (module docstring): each
-    unit's escalation port is held by its own ``.socket`` unit, so probe_port()
-    alone cannot tell a dead-but-enabled unit from a live one holding its
-    socket. Every caller reads None as "not dead", so a tooling hiccup never
-    manufactures a restart.
-    """
-    show = _systemd_reader().show(unit, "ActiveState")
-    return None if show is None else show.text("ActiveState")
-
-
 def _unit_restart_status(unit: str) -> UnitRestartStatus:
-    """Return *unit*'s systemd NRestarts and Result; None in a field that cannot be read.
-
-    NRestarts counts only Restart= restarts and is flushed by any manual start
-    (task 5739 constraint 6); _watchdog_crash_loop.py::restart_growth counts
-    through the flush.
-    """
-    show = _systemd_reader().show(unit, "NRestarts", "Result")
-    if show is None:
-        return UNKNOWN_RESTART_STATUS
-    return UnitRestartStatus(n_restarts=show.integer("NRestarts"), result=show.text("Result"))
-
-
-# ActiveState values under which an enabled unit counts as dead even while its
-# escalation port still listens (systemd socket activation — module
-# docstring). Deliberately NOT derived from _systemd.IN_FLIGHT_ACTIVE_STATES:
-# that set answers a different question ("is a TRANSIENT
-# registration unit still in flight") and its vocabulary reads "deactivating"
-# as NOT in-flight (task 4131's own parametrization pins this negative) — the
-# wrong direction here, since a unit mid-stop (an orchestrator's stop can take
-# up to 90s) must NOT be revived out from under itself. This set instead names
-# the dead states directly; every other ActiveState — "active", "activating",
-# "deactivating", "reloading", anything unrecognised, and None — is "not dead"
-# by omission, which is what keeps every transitional state safe without
-# having to enumerate them.
-UNIT_DEAD_ACTIVE_STATES = frozenset({"inactive", "failed"})
-
-
-def main(
-    read_status: Callable[[str], UnitRestartStatus] = _unit_restart_status,
-) -> None:
-    """Sample every watched unit's restart status, then revive each dead one.
-
-    Phase one, crash_loop_pass (scripts/_watchdog_crash_loop.py), reads every
-    WATCHED unit's NRestarts/Result through *read_status* and pages a crash
-    loop. It runs before every liveness gate by construction, enabled and
-    startup grace included, because the grace window is what hid the
-    2026-10-26 loop. Phase two hands each unit and its status to
-    _revive_if_dead inside a per-unit guard, so one unit's failure cannot
-    leave the rest unprobed.
-    """
-    statuses = crash_loop_pass(
-        [unit for _port, unit in WATCHED],
-        read_status,
-        repo_dir=REPO_DIR,
-        log=log,
-    )
-    for port, unit in WATCHED:
-        try:
-            _revive_if_dead(port, unit, statuses.get(unit, UNKNOWN_RESTART_STATUS))
-        except Exception as exc:
-            log(f"watchdog error for {unit} (port {port}): {exc}")
-
-
-def _revive_if_dead(port: int, unit: str, status: UnitRestartStatus) -> None:
-    """Probe one watched unit; restart it on either of two dead signals.
-
-    ``probe_port`` reads LISTEN False — the original signal: a wedged-but-
-    active unit, or a dead-but-enabled one whose port was never (re)bound.
-
-    Under systemd socket activation an escalation port is held by its own
-    ``.socket`` unit independent of the service, so it can keep reading
-    LISTEN across a dead service (module docstring) — probe_port() alone can
-    no longer prove liveness. ``_unit_active_state()`` is therefore consulted
-    whenever the port IS up: an ActiveState of ``inactive`` or ``failed``
-    (``UNIT_DEAD_ACTIVE_STATES``) revives the unit exactly as a down port
-    would. A transitional ActiveState — ``active``, ``activating``,
-    ``deactivating``, ``reloading`` — is never treated as dead: a unit
-    mid-restart (an orchestrator stop can take up to 90s) is not dead, it is
-    working.
-
-    Either signal takes the same revive path — restart_unit()'s
-    reset-failed + restart --no-block — gated by the same is_unit_enabled /
-    STARTUP_GRACE_SECS / in-flight-fleet-lease checks and the same per-unit
-    revive cap (ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS, task 8270), and the
-    log line names which signal fired.
-
-    One exception (task 4755): every unit in the held lease's current_units
-    is skipped, because a unit an in-flight sweep is restarting is
-    indistinguishable from a dead one to either probe.
-
-    A unit whose *status* is start-limit-hit is never revived (task 8270):
-    systemd gave up on it, and crash_loop_pass has paged it for a human.
-    """
-    if not is_unit_enabled(unit):
-        # Disabled (or unknown) — respect operator intent, skip silently.
-        return
-    elapsed = _unit_start_elapsed_secs(unit)
-    if elapsed is not None and elapsed < STARTUP_GRACE_SECS:
-        log(
-            f"{unit} started {elapsed:.0f}s ago; "
-            f"skipping probe (grace window {STARTUP_GRACE_SECS}s)"
-        )
-        return
-
-    port_up = probe_port(port)
-    if port_up:
-        # Socket activation keeps the port LISTEN-ing across a dead
-        # service, so a live port no longer proves a live process —
-        # ask systemd directly. This runs on every healthy tick (the
-        # cost socket activation adds); the lease read below stays
-        # lazy regardless.
-        state = _unit_active_state(unit)
-        if state not in UNIT_DEAD_ACTIVE_STATES:
-            return
-        reason = (
-            f"ActiveState={state!r} while escalation port {port} "
-            "still listens (socket activation)"
-        )
-    else:
-        # A down port means this unit is wedged, dead — or being
-        # restarted right now by an in-flight fleet sweep, which the
-        # probe cannot tell apart from the other two precisely BECAUSE
-        # the sweep is restarting it. Measured: the probe cancelled the
-        # sweep's own restart jobs ("Job for ... canceled"), twice
-        # escalating to code=killed status=9/KILL.
-        reason = f"escalation port {port} not listening"
-
-    if status.start_limit_hit:
-        # The hold lasts until a human acts, possibly days, so bucket the line
-        # on wall-clock time like the skip lines — see SKIP_LOG_INTERVAL_SECS.
-        if time.time() % SKIP_LOG_INTERVAL_SECS < 120:
-            log(
-                f"{unit} {reason}, but systemd reports Result=start-limit-hit; leaving "
-                f"it down for a human (crash-loop page {CRASH_LOOP_SENTINEL_PREFIX}{unit}); "
-                "not running reset-failed or restart"
-            )
-        return
-
-    # The lease read is LAZY — it happens only HERE, after a dead
-    # signal has already fired, so an all-healthy tick (the
-    # overwhelmingly common case) costs zero extra I/O, and the
-    # read is maximally fresh at the decision point.
-    #
-    # Scoped to the held lease's current_units and nothing else: I5 (liveness is not
-    # gated by any deploy clock and never stamps one; it is capped only
-    # by its own per-unit revive clock, task 8270 — brokenness is not a
-    # scheduled deploy) must survive for every OTHER unit. A blanket
-    # liveness disable for the ~80 minutes of a sweep would leave a
-    # genuinely wedged unit unattended for over an hour.
-    reading = _sweep_in_flight(Tier.ORCHESTRATOR_FLEET)
-    if reading is not None and reading.lease is not None and unit in reading.lease.current_units:
-        log(
-            f"{unit} {reason}, but an "
-            f"in-flight fleet redeploy ({_render_reading(reading)}) "
-            "is restarting this unit; skipping the liveness restart"
-        )
-        return
-    wait = _orch_liveness_revive_wait_secs(unit)
-    if wait > 0:
-        log(
-            f"{unit} {reason}, but a liveness revive is capped to one per "
-            f"{ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS}s per unit; "
-            f"{wait:.0f}s remain; skipping"
-        )
-        return
-    # Covers wedged-active, dead-enabled (boot-race cancelled), and
-    # dead-but-socket-held: restart_unit's reset-failed + restart --no-block
-    # sequence revives every case.
-    log(f"{unit} {reason}; restarting")
-    try:
-        log(restart_unit(unit).describe())
-    finally:
-        # Armed on the raising path too (task 4131).
-        if not _stamp_orch_liveness_restart_clock(unit):
-            log(
-                f"{unit} liveness revive cap could NOT be armed; further revives "
-                f"are unbounded until {_orch_liveness_restart_clock_path(unit)} "
-                "is writable"
-            )
+    """*unit*'s systemd NRestarts and Result for --report's RESTARTS column; None in a field that cannot be read."""
+    return restart_status(_systemd_reader().show(unit, *RESTART_STATUS_PROPS))
 
 
 def _register_transient_unit(
@@ -1083,13 +852,9 @@ def staleness_pass() -> None:
     Delegation (task 2396): once ANY eligible unit is found stale, the
     per-unit loop below no longer restarts it directly — instead the whole
     fleet-wide restart is delegated ONCE, after the loop, to
-    _delegate_fleet_restart(). restart_unit() remains used ONLY by main()
-    (liveness is not gated by any deploy clock and never stamps one; it is
-    capped only by its own per-unit revive clock, task 8270 — I5:
-    brokenness is not a scheduled deploy). Task 4755 added the single
-    exception, and it is deliberately narrow: main() skips the liveness
-    restart of every unit in the held lease's current_units, because a unit mid-restart is indistinguishable from a wedged one to a
-    port probe. Every other unit, and every other tick, is unchanged.
+    _delegate_fleet_restart(). Per-unit revives are FLEET_TIER's liveness
+    pass alone (I5: liveness is not gated by any deploy clock and never
+    stamps one; brokenness is not a scheduled deploy).
     """
     mode = _staleness_mode()
     if mode is None:
@@ -1129,7 +894,7 @@ def staleness_pass() -> None:
             # properties out of a combined call.
             elapsed = _unit_start_elapsed_secs(unit)
             if elapsed is not None and elapsed < STARTUP_GRACE_SECS:
-                # None => grace does not apply, proceed (mirrors main()).
+                # None => grace does not apply, proceed.
                 continue
             start_epoch = _unit_start_epoch(unit)
             if start_epoch is None:
@@ -1201,7 +966,7 @@ def _classify_unit_heartbeat(unit: str, now: float) -> str:
     classify() (task 2397, γ) via a lazy import, so this column predicts
     restart-all-orchestrators.sh's drain gate exactly rather than risking a
     reimplementation drifting from it. report() (doctor mode) is the ONLY
-    caller — the liveness/staleness timer path (main() / staleness_pass())
+    caller — the liveness/staleness timer path (the passes / staleness_pass())
     never imports drain_check at all.
 
     Fail-soft: any exception (drain_check missing/unimportable, an
@@ -1329,19 +1094,22 @@ def _format_verify_host_benches(units: list[str]) -> list[str]:
     return lines or ["VERIFY-HOST-BENCHES: none"]
 
 
-def report() -> int:
-    """Print a per-unit staleness table for the running fleet; return 1 iff any unit is stale.
+def report(host: supervision.Host) -> int:
+    """Print a per-unit staleness table for the fleet; return 1 iff any running unit is stale.
 
     Read-only doctor mode (I7): performs zero mutating systemctl calls, only
     the same reads staleness_pass uses (list-units / show / git log) via
     _enumerate_running_units, _newest_watched_commit_epoch, and
-    _unit_start_epoch. The row set is the dynamically-enumerated running
-    fleet — decoupled from the static WATCHED liveness port list (PRD Open
-    Question 3).
+    _unit_start_epoch. The rows are the running fleet, then each installed
+    ``orchestrator-*.socket`` unit that is not running, in socket order.
 
     A unit's verdict is 'unknown' (not 'stale') when either epoch is
     undeterminable; an 'unknown' verdict does not force a non-zero exit —
-    only a confirmed-stale unit does.
+    only a confirmed-stale unit does. An installed unit that is not running
+    reads 'not-running' and never moves the exit code: systemd keeps its last
+    start timestamp, so comparing it would call a dead unit 'stale', yet
+    staleness_pass only restarts running units, and a dead one is the
+    liveness pass's to revive.
 
     IMPORTANT: the verdict reflects raw start_epoch-vs-commit_epoch staleness
     only. It does NOT evaluate the is_unit_enabled, STARTUP_GRACE_SECS,
@@ -1382,6 +1150,14 @@ def report() -> int:
     Restart= restarts and resets on any manual start; OPERATIONS.md §8,
     "Crash loop", says what the detector does with it.
 
+    LIVENESS is what this tick's FLEET_TIER liveness pass would do with the
+    unit, from scripts/_supervision.py::liveness_coverage on *host*: the same
+    installed-socket enumeration and gates the pass walks. ``unwatched`` marks
+    a unit with no installed socket. When the enumeration found no socket at
+    all, every row reads ``unknown`` instead, since the real Systemd reports a
+    failed ``list-unit-files`` as no sockets. It sits between RESTARTS and
+    VERDICT.
+
     FLEET-LEASE is one LINE per tier above the table (task 4755, PRD C2),
     orchestrator-fleet then fused-memory, not a column: each is one fact about
     a whole tier. shared/src/shared/fleet_coordination.py::report_line renders
@@ -1399,7 +1175,13 @@ def report() -> int:
     and issues zero mutating systemctl calls (I8).
     """
     commit_epoch = _newest_watched_commit_epoch()
-    units = _enumerate_running_units()
+    running = _enumerate_running_units()
+    coverage = {
+        covered.unit: covered.coverage.value
+        for covered in supervision.liveness_coverage(FLEET_TIER, host)
+    }
+    units = [*running, *(unit for unit in coverage if unit not in running)]
+    unenumerated = "unwatched" if coverage else "unknown"
     now = time.time()
     deploy_age_str = _render_age_hours(_read_last_fleet_deploy_epoch())
 
@@ -1412,19 +1194,21 @@ def report() -> int:
     )
     for tier in Tier:
         print(report_line(tier, now=now, log=log))
-    for line in _format_verify_host_benches(units):
+    for line in _format_verify_host_benches(running):
         print(line)
     print(
         f"{'UNIT':<50} {'START':<24} {'CODE-SHA':<14} {'NEWEST WATCHED COMMIT':<24} "
-        f"{'RESTARTS':<20} {'VERDICT':<10} {'DEPLOY-AGE':<12} {'MERGE-IDLE':<12} "
-        "WOULD-DEFER"
+        f"{'RESTARTS':<20} {'LIVENESS':<16} {'VERDICT':<12} {'DEPLOY-AGE':<12} "
+        f"{'MERGE-IDLE':<12} WOULD-DEFER"
     )
 
     any_stale = False
     for unit in units:
         start_epoch = _unit_start_epoch(unit)
         start_str = _format_epoch(start_epoch)
-        if start_epoch is None or commit_epoch is None:
+        if unit not in running:
+            verdict = "not-running"
+        elif start_epoch is None or commit_epoch is None:
             verdict = "unknown"
         elif start_epoch < commit_epoch:
             verdict = "stale"
@@ -1435,10 +1219,11 @@ def report() -> int:
         would_defer = "yes" if merge_verdict == "busy" else "no"
         code_sha = _unit_code_sha(unit)
         restarts = _unit_restart_status(unit).render()
+        liveness = coverage.get(unit, unenumerated)
         print(
             f"{unit:<50} {start_str:<24} {code_sha:<14} {commit_str:<24} "
-            f"{restarts:<20} {verdict:<10} {deploy_age_str:<12} {merge_verdict:<12} "
-            f"{would_defer}"
+            f"{restarts:<20} {liveness:<16} {verdict:<12} {deploy_age_str:<12} "
+            f"{merge_verdict:<12} {would_defer}"
         )
 
     return 1 if any_stale else 0
@@ -1492,8 +1277,8 @@ def _fused_memory_recon_busy_verdict() -> str:
 def _cli(argv: list[str] | None = None, *, host: supervision.Host | None = None) -> int:
     """Dispatch the CLI: ``--stamp-fm-deploy-clock`` / ``--report`` / timer path.
 
-    With no *argv*, reads ``sys.argv[1:]``. *host* is what the fused-memory
-    tier's passes run on, the real WatchdogHost unless a caller injects one.
+    With no *argv*, reads ``sys.argv[1:]``. *host* is what the supervision
+    passes run on, the real WatchdogHost unless a caller injects one.
 
     ``--stamp-fm-deploy-clock`` (checked first) stamps fused-memory's deploy
     clock and returns 0, running nothing else: FM_TIER's redeploy chains it
@@ -1504,7 +1289,7 @@ def _cli(argv: list[str] | None = None, *, host: supervision.Host | None = None)
     write-triage rows, and returns report()'s own exit code. No timer-path
     pass runs under it, so it mutates nothing (I7).
 
-    Otherwise the timer path: the liveness passes (main(), then the
+    Otherwise the timer path: the liveness passes (FLEET_TIER's, then the
     fused-memory tier's), the scheduled staleness passes (the fleet's, then
     the fused-memory tier's), then unit_parity_pass and triage_watchdog_pass,
     and returns 0. Revives run ahead of deploys (I5) and the observational
@@ -1514,18 +1299,18 @@ def _cli(argv: list[str] | None = None, *, host: supervision.Host | None = None)
     if "--stamp-fm-deploy-clock" in argv:
         _stamp_fm_deploy_clock()
         return 0
-    fm_host = host if host is not None else WatchdogHost(repo_dir=REPO_DIR, log=log)
+    host = host if host is not None else WatchdogHost(repo_dir=REPO_DIR, log=log)
     if "--report" in argv:
-        rc = report()
-        supervision.report([FM_TIER], fm_host, sys.stdout)
+        rc = report(host)
+        supervision.report([FM_TIER], host, sys.stdout)
         print(f"{FUSED_MEMORY_UNIT} recon-busy: {_fused_memory_recon_busy_verdict()}")
         print_unit_parity(REPO_DIR, log)
         print_triage_status(REPO_DIR, log)
         return rc
-    main()
-    supervision.liveness_pass(FM_TIER, fm_host)
+    supervision.liveness_pass(FLEET_TIER, host)
+    supervision.liveness_pass(FM_TIER, host)
     staleness_pass()
-    supervision.staleness_pass(FM_TIER, fm_host)
+    supervision.staleness_pass(FM_TIER, host)
     unit_parity_pass(REPO_DIR, log)
     triage_watchdog_pass(REPO_DIR, log, uv_bin=watchdog_uv_bin())
     return 0
