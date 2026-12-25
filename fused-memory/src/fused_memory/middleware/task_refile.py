@@ -3,8 +3,17 @@
 fused-memory is the one process holding every project's task backend and the
 known-projects map, so it is where a task can be copied into another project,
 its dependents re-pointed and the source cancelled. :meth:`TaskRefile.preview`
-reports what a refile would do and writes nothing; the tools that expose it are
-bound in ``fused_memory/server/refile_tools.py``.
+reports what a refile would do and writes nothing; :meth:`TaskRefile.refile`
+does it. The tools that expose them are bound in
+``fused_memory/server/refile_tools.py``.
+
+A refile spans two projects and several writes, so it is resumed from ground
+truth rather than from a journal: the destination is found by its
+``cross_repo_refile_of`` marker, each later step is skipped once the stores show
+it landed, and re-running the same call is both the resume and the confirmation.
+It never reports success while the source still has a pending escalation: it
+lists them with the arguments that close them on the source project's server,
+and closing them is the caller's.
 
 Every read goes through the TaskInterceptor, so the refile sees exactly what the
 task tools see. The link between the two tasks is the pair of metadata keys in
@@ -14,7 +23,7 @@ task tools see. The link between the two tasks is the pair of metadata keys in
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -33,17 +42,19 @@ from shared.cancel_dispositions import (
 )
 from shared.escalation_endpoint import ORCHESTRATOR_CONFIG_NAME, escalation_url_for_root
 from shared.external_dep import ExternalDep
+from shared.mcp_envelope import write_failure_reason
 from shared.project_layout import escalation_queue_dir
 from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
 from shared.task_statuses import TERMINAL, TaskStatus
 
 from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.backends.task_backend_types import MetadataLookupResult
+from fused_memory.middleware.deferral_gate import StatusWriteScope
 from fused_memory.models.scope import resolve_project_id
 
 __all__ = [
-    'NEW_TASK_PLACEHOLDER', 'REFILEABLE_STATUSES', 'RefilePlan', 'RefileRefusalCode',
-    'RefileWarningCode', 'TaskRefile',
+    'NEW_TASK_PLACEHOLDER', 'REFILEABLE_STATUSES', 'RefileOutcome', 'RefilePlan',
+    'RefileRefusalCode', 'RefileStep', 'RefileWarningCode', 'TaskRefile',
 ]
 
 NEW_TASK_PLACEHOLDER: Final = '<new>'
@@ -71,6 +82,29 @@ class RefileRefusalCode(StrEnum):
 
 class RefileWarningCode(StrEnum):
     ESCALATION_ENDPOINT_UNKNOWN = 'escalation_endpoint_unknown'
+    POSSIBLE_SCOPE_MISMATCH = 'possible_scope_mismatch'
+
+
+class RefileOutcome(StrEnum):
+    COMPLETE = 'complete'
+    AWAITING_ESCALATION_CLOSURE = 'awaiting_escalation_closure'
+    FAILED = 'failed'
+    REFUSED = 'refused'
+
+
+class RefileStep(StrEnum):
+    """The saga's writes, in the order they run."""
+
+    CREATE_DESTINATION = 'create_destination'
+    ADD_DEPENDENCIES = 'add_dependencies'
+    COMMIT_DESTINATION = 'commit_destination'
+    VERIFY_DESTINATION = 'verify_destination'
+    REPOINT_DEPENDENTS = 'repoint_dependents'
+    STAMP_SOURCE = 'stamp_source'
+    CANCEL_SOURCE = 'cancel_source'
+
+
+_SCOPE_MISMATCH_KEY: Final = 'possible_scope_mismatch'
 
 
 @dataclass(frozen=True)
@@ -84,8 +118,8 @@ class Notice:
         return {'code': self.code.value, 'detail': self.detail}
 
 
-class RefileReader(Protocol):
-    """The TaskInterceptor reads a refile makes."""
+class RefileStore(Protocol):
+    """The TaskInterceptor reads and writes a refile makes."""
 
     async def get_task(self, task_id: str, project_root: str, tag: str | None = None) -> dict: ...
 
@@ -104,6 +138,34 @@ class RefileReader(Protocol):
         statuses: list[str] | None = None,
     ) -> MetadataLookupResult: ...
 
+    async def submit_task(self, project_root: str, *, agent_id: str | None = None, **kwargs: Any) -> dict: ...
+
+    async def add_dependency(self, task_id: str, depends_on: str, project_root: str) -> dict: ...
+
+    async def remove_dependency(self, task_id: str, depends_on: str, project_root: str) -> dict: ...
+
+    async def set_task_status(
+        self,
+        task_id: str,
+        status: str,
+        project_root: str,
+        tag: str | None = None,
+        *,
+        claimant_run_id: str | None = ...,
+        heartbeat_at: str | None = ...,
+        agent_id: str | None = None,
+        scope: StatusWriteScope = StatusWriteScope.STATUS,
+        children: dict | None = None,
+        cancel_reason: dict | None = None,
+    ) -> dict: ...
+
+    async def update_task(
+        self, task_id: str, project_root: str, *, agent_id: str | None = None,
+        metadata_mode: Any = None, **kwargs: Any,
+    ) -> dict: ...
+
+    async def index_committed_tasks(self, tasks: list[dict], project_root: str) -> None: ...
+
 
 @dataclass(frozen=True)
 class Endpoint:
@@ -116,6 +178,9 @@ class Endpoint:
     def ref(self) -> str:
         task = NEW_TASK_PLACEHOLDER if self.task_id is None else str(self.task_id)
         return f'{self.project_id}:{task}'
+
+    def at(self, task_id: int) -> Endpoint:
+        return Endpoint(self.project_id, self.project_root, task_id)
 
     def spelled_from(self, project_id: str) -> str:
         """This task as an edge from a task in *project_id*: bare at home, qualified abroad."""
@@ -194,7 +259,7 @@ class RefilePlan:
 
     def to_reply(self, outcome: str) -> dict[str, Any]:
         return {
-            'outcome': 'refused' if self.refusals else outcome,
+            'outcome': RefileOutcome.REFUSED.value if self.refusals else str(outcome),
             'refusals': [refusal.to_json() for refusal in self.refusals],
             'source': {
                 'project_id': self.source.project_id,
@@ -229,9 +294,34 @@ class RefilePlan:
 class TaskRefile:
     """The refile saga over one TaskInterceptor and the known-projects map."""
 
-    def __init__(self, reader: RefileReader, known_projects: Mapping[str, str]) -> None:
-        self._reader = reader
+    def __init__(self, store: RefileStore, known_projects: Mapping[str, str]) -> None:
+        self._store = store
         self._known_projects = known_projects
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    async def refile(
+        self, *, source_root: str, source_task_id: int, dest_root: str, reason: str,
+        agent_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Move the source into the destination, or resume and confirm a move already begun.
+
+        Refuses, writing nothing, wherever :meth:`preview` would. One source's
+        refiles run one at a time, so a concurrent call finds the first one's
+        destination rather than creating a second.
+        """
+        key = f'{resolve_project_id(source_root)}:{source_task_id}'
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            plan = await self.plan(
+                source_root=source_root, source_task_id=source_task_id,
+                dest_root=dest_root, reason=reason,
+            )
+            if plan.refusals:
+                return plan.to_reply(RefileOutcome.REFUSED)
+            run = _RefileRun(self._store, self._known_projects, plan, agent_id)
+            try:
+                return await run.execute()
+            except _StepFailed as failed:
+                return run.failure_reply(failed)
 
     async def preview(
         self, *, source_root: str, source_task_id: int, dest_root: str, reason: str,
@@ -256,7 +346,7 @@ class TaskRefile:
             ))
             return RefilePlan(source, destination, tuple(refusals))
         try:
-            task = await self._reader.get_task(str(source_task_id), source_root)
+            task = await self._store.get_task(str(source_task_id), source_root)
         except TaskNotFoundError:
             refusals.append(Notice(
                 RefileRefusalCode.SOURCE_NOT_FOUND, f'{source.ref()} does not exist',
@@ -313,7 +403,7 @@ class TaskRefile:
 
     async def _found_destination(self, source: Endpoint, destination: Endpoint) -> Endpoint:
         """The destination a previous refile of *source* created, found by its marker."""
-        found = await self._reader.find_tasks_by_metadata(
+        found = await self._store.find_tasks_by_metadata(
             destination.project_root, CROSS_REPO_REFILE_OF_KEY, source.ref(),
         )
         live = [row['task_id'] for row in found['results'] if row['status'] != TaskStatus.CANCELLED]
@@ -322,7 +412,7 @@ class TaskRefile:
         return Endpoint(destination.project_id, destination.project_root, min(live))
 
     async def _children(self, source: Endpoint, refusals: list[Notice]) -> tuple[ChildRow, ...]:
-        answer = await self._reader.get_cancel_children(str(source.task_id), source.project_root)
+        answer = await self._store.get_cancel_children(str(source.task_id), source.project_root)
         if 'error' in answer:
             refusals.append(Notice(RefileRefusalCode.CHILDREN_UNREADABLE, str(answer['error'])))
             return ()
@@ -353,7 +443,7 @@ class TaskRefile:
 
     async def _is_live(self, task_id: str, project_root: str) -> bool:
         try:
-            dep = await self._reader.get_task(task_id, project_root)
+            dep = await self._store.get_task(task_id, project_root)
         except TaskNotFoundError:
             return False
         return dep.get('status') not in TERMINAL
@@ -422,3 +512,211 @@ def _repoint(row: ChildRow, source: Endpoint, destination: Endpoint) -> Repoint:
         add=destination.spelled_from(row.project_id),
         remove=source.spelled_from(row.project_id),
     )
+
+
+class _StepFailed(Exception):
+    """A saga write that did not land; *reply* is what the store answered."""
+
+    def __init__(self, step: RefileStep, reply: object) -> None:
+        super().__init__(f'{step.value}: {reply!r}')
+        self.step = step
+        self.reply = reply
+
+
+class _RefileRun:
+    """One pass of the saga over *plan*, skipping each step the stores show has landed."""
+
+    def __init__(
+        self, store: RefileStore, known_projects: Mapping[str, str], plan: RefilePlan,
+        agent_id: str | None,
+    ) -> None:
+        self._store = store
+        self._known_projects = known_projects
+        self._plan = plan
+        self._agent_id = agent_id
+        self._destination = plan.destination
+        self._landed: list[RefileStep] = []
+        self._warnings = list(plan.warnings)
+
+    @property
+    def _source(self) -> Endpoint:
+        return self._plan.source
+
+    async def execute(self) -> dict[str, Any]:
+        destination_task = await self._ensure_destination()
+        destination_task = await self._ensure_committed(destination_task)
+        self._verify(destination_task)
+        repointed, repend_required = await self._repoint_dependents()
+        source_task = await self._store.get_task(str(self._source.task_id), self._source.project_root)
+        await self._stamp_source(source_task)
+        await self._cancel_source(source_task)
+        open_escalations = await asyncio.to_thread(_pending_escalations, self._source)
+        outcome = (
+            RefileOutcome.AWAITING_ESCALATION_CLOSURE if open_escalations else RefileOutcome.COMPLETE
+        )
+        return {
+            'outcome': outcome.value,
+            **({'success': True} if outcome == RefileOutcome.COMPLETE else {}),
+            **self._identity(),
+            'landed': [step.value for step in self._landed],
+            'dropped_metadata_keys': self._plan.dropped_metadata_keys,
+            'repointed': [row.to_json() for row in repointed],
+            'repend_required': [row.to_json() for row in repend_required],
+            'open_escalations': [
+                _escalation_json(record, self._source, self._destination)
+                for record in open_escalations
+            ],
+            'escalation_server': {
+                'project_root': self._source.project_root, 'url': self._plan.escalation_url,
+            },
+            'warnings': [warning.to_json() for warning in self._warnings],
+        }
+
+    def failure_reply(self, failed: _StepFailed) -> dict[str, Any]:
+        return {
+            'outcome': RefileOutcome.FAILED.value,
+            'step': failed.step.value,
+            'reply': failed.reply,
+            'landed': [step.value for step in self._landed],
+            **self._identity(),
+        }
+
+    def _identity(self) -> dict[str, Any]:
+        return {
+            'source_ref': self._source.ref(),
+            'dest_project_id': self._destination.project_id,
+            'dest_task_id': self._destination.task_id,
+            'dest_ref': self._destination.ref() if self._destination.task_id is not None else None,
+        }
+
+    async def _write(self, step: RefileStep, write: Awaitable[object]) -> Any:
+        try:
+            reply = await write
+        except Exception as raised:  # the saga reports what landed rather than raising past it
+            raise _StepFailed(step, {'error': str(raised), 'error_type': type(raised).__name__}) from raised
+        if write_failure_reason(reply) is not None:
+            raise _StepFailed(step, reply)
+        return reply
+
+    async def _read_destination(self) -> dict:
+        assert self._destination.task_id is not None
+        return await self._store.get_task(str(self._destination.task_id), self._destination.project_root)
+
+    async def _ensure_destination(self) -> dict:
+        if self._destination.task_id is None:
+            draft = {name: value for name, value in self._plan.draft.items() if value is not None}
+            created = await self._write(RefileStep.CREATE_DESTINATION, self._store.submit_task(
+                self._destination.project_root, agent_id=self._agent_id, planning_mode=True, **draft,
+            ))
+            self._destination = self._destination.at(int(created['task_id']))
+            self._landed.append(RefileStep.CREATE_DESTINATION)
+        return await self._read_destination()
+
+    async def _ensure_committed(self, task: dict) -> dict:
+        """A destination still under its planning hold gets its dependencies, then is released."""
+        if task.get('status') != TaskStatus.DEFERRED:
+            return task
+        destination_id = str(self._destination.task_id)
+        root = self._destination.project_root
+        missing = [dep for dep in self._plan.dependencies if not _has_edge(task, dep)]
+        for dep in missing:
+            await self._write(
+                RefileStep.ADD_DEPENDENCIES, self._store.add_dependency(destination_id, dep, root),
+            )
+        if missing:
+            self._landed.append(RefileStep.ADD_DEPENDENCIES)
+        await self._write(RefileStep.COMMIT_DESTINATION, self._store.set_task_status(
+            destination_id, TaskStatus.PENDING.value, root,
+            agent_id=self._agent_id, scope=StatusWriteScope.COMMIT_PLANNING,
+        ))
+        committed = await self._read_destination()
+        await self._store.index_committed_tasks([committed], root)
+        self._landed.append(RefileStep.COMMIT_DESTINATION)
+        return committed
+
+    def _verify(self, task: dict) -> None:
+        """No source write happens unless the destination reads back as this refile's."""
+        metadata = task.get('metadata') or {}
+        if (
+            metadata.get(CROSS_REPO_REFILE_OF_KEY) != self._source.ref()
+            or task.get('status') == TaskStatus.CANCELLED
+        ):
+            raise _StepFailed(RefileStep.VERIFY_DESTINATION, {
+                'error': f'{self._destination.ref()} does not read back as the live refile of '
+                         f'{self._source.ref()}',
+                'status': task.get('status'),
+                CROSS_REPO_REFILE_OF_KEY: metadata.get(CROSS_REPO_REFILE_OF_KEY),
+            })
+        if _SCOPE_MISMATCH_KEY in metadata:
+            self._warnings.append(Notice(
+                RefileWarningCode.POSSIBLE_SCOPE_MISMATCH,
+                f"the path guard stamped {self._destination.ref()} {_SCOPE_MISMATCH_KEY}: its copied "
+                "text names paths it judged foreign to the destination; dispatch is not blocked",
+            ))
+
+    async def _live_children(self) -> tuple[ChildRow, ...]:
+        answer = await self._store.get_cancel_children(
+            str(self._source.task_id), self._source.project_root, agent_id=self._agent_id,
+        )
+        if 'error' in answer:
+            raise _StepFailed(RefileStep.REPOINT_DEPENDENTS, answer)
+        return CancelChildrenView.model_validate(answer).children
+
+    async def _repoint_dependents(self) -> tuple[list[Repoint], list[Repoint]]:
+        """Each dependent gains its edge onto the destination before it loses the source's."""
+        repointed: list[Repoint] = []
+        repend_required: list[Repoint] = []
+        for row in await self._live_children():
+            if row.relation == ChildRelation.SPAWNED_FROM:
+                continue
+            move = _repoint(row, self._source, self._destination)
+            root = self._known_projects[row.project_id]
+            await self._write(
+                RefileStep.REPOINT_DEPENDENTS, self._store.add_dependency(str(row.id), move.add, root),
+            )
+            await self._write(
+                RefileStep.REPOINT_DEPENDENTS, self._store.remove_dependency(str(row.id), move.remove, root),
+            )
+            repointed.append(move)
+            if row.status == TaskStatus.BLOCKED:
+                repend_required.append(move)
+        if repointed:
+            self._landed.append(RefileStep.REPOINT_DEPENDENTS)
+        return repointed, repend_required
+
+    async def _stamp_source(self, source_task: Mapping[str, Any]) -> None:
+        if (source_task.get('metadata') or {}).get(REFILED_AS_KEY) == self._destination.ref():
+            return
+        await self._write(RefileStep.STAMP_SOURCE, self._store.update_task(
+            str(self._source.task_id), self._source.project_root, agent_id=self._agent_id,
+            metadata={REFILED_AS_KEY: self._destination.ref()}, metadata_mode='merge',
+        ))
+        self._landed.append(RefileStep.STAMP_SOURCE)
+
+    async def _cancel_source(self, source_task: Mapping[str, Any]) -> None:
+        """Cancelled with kind 'refiled'; every child still live is kept on the source."""
+        if source_task.get('status') == TaskStatus.CANCELLED:
+            return
+        assert self._plan.reason is not None
+        keep = {
+            'action': 'keep',
+            'reason': f'spawned from {self._source.ref()}, which was refiled as {self._destination.ref()}',
+        }
+        children = {row.key: keep for row in await self._live_children()}
+        await self._write(RefileStep.CANCEL_SOURCE, self._store.set_task_status(
+            str(self._source.task_id), TaskStatus.CANCELLED.value, self._source.project_root,
+            agent_id=self._agent_id, children=children or None,
+            cancel_reason=self._plan.reason.model_dump(mode='json', exclude_defaults=True),
+        ))
+        self._landed.append(RefileStep.CANCEL_SOURCE)
+
+
+def _has_edge(task: Mapping[str, Any], dep: str) -> bool:
+    """Whether *task* already depends on *dep*, spelled as add_dependency takes it."""
+    if ':' not in dep:
+        return dep in {str(existing) for existing in task.get('dependencies') or ()}
+    wanted = ExternalDep.parse(dep).render()
+    return wanted in {
+        ExternalDep.parse(str(wire)).render()
+        for wire in (task.get('metadata') or {}).get(_EXTERNAL_DEPS_KEY) or ()
+    }

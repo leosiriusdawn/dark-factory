@@ -67,8 +67,8 @@ FUSED_MEMORY_TOOLS: tuple[str, ...] = (
     'get_task', 'get_task_facts', 'get_tasks', 'get_ticket', 'get_wal_status',
     'list_tickets', 'lookup_defect_ref', 'merge_entities', 'propose_consolidation',
     'reassign_edge', 'rebuild_candidate_key_index', 'rebuild_entity_summaries',
-    'record_defect_outcome', 'redact_episode_content', 'refile_task_preview',
-    'refresh_entity_summary',
+    'record_defect_outcome', 'redact_episode_content', 'refile_task',
+    'refile_task_preview', 'refresh_entity_summary',
     'reload_config', 'remove_dependency', 'remove_task', 'rename_entity',
     'reorder_pin_queue', 'replay_dead_letters', 'replay_event_dead_letters',
     'replay_to_graphiti', 'request_park_eviction', 'resolve_ticket',
@@ -146,8 +146,9 @@ OPERATOR_ONLY: Mapping[str, str] = MappingProxyType({
         'trigger_reconciliation', 'unhalt_reconciliation',
     )),
     **_reasons(_FM, _OPERATOR_LEVER, (
-        'clear_task_priority_override', 'reorder_pin_queue', 'request_park_eviction',
-        'set_task_claimant', 'set_task_priority_override', 'stamp_legacy_cancel_reason',
+        'clear_task_priority_override', 'refile_task', 'reorder_pin_queue',
+        'request_park_eviction', 'set_task_claimant', 'set_task_priority_override',
+        'stamp_legacy_cancel_reason',
     )),
     **_reasons(_ESC, _OPERATOR_LEVER, (
         'clear_verify_host_quarantine', 'evict_workflow', 'halt_merge_queue',

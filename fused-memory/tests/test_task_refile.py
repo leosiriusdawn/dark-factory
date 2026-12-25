@@ -87,7 +87,7 @@ async def _seed_source(project: Project, **fields: Any) -> str:
 
 
 async def _world(build_stack: StackBuilder, **build: Any) -> World:
-    stack = await build_stack(other_projects=1, register_roots=True, **build)
+    stack = await build_stack(other_projects=1, register_roots=True, curator=False, **build)
     dest = stack.others[0]
     live_dep = await stack.seed('pending', 'L')
     done_dep = await stack.seed('done', 'D')

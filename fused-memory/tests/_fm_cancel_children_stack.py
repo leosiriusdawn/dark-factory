@@ -266,6 +266,7 @@ class StackFactory:
         register_roots: bool = False,
         backstop: bool = False,
         reason_enforce: bool = False,
+        curator: bool = True,
     ) -> Stack:
         """The factories let a test inject a subclass; ``other_projects`` adds that many more
         git checkouts served by the same store, and ``register_roots`` names every project's
@@ -276,7 +277,9 @@ class StackFactory:
         ``reason_enforce`` sets the stack config's ``cancel_reason.enforce`` (task 8264), so
         a cancel that names no ``cancel_reason`` is refused. The default is off whatever the
         tracked config.yaml ships (on since task 14073), so a stack built with the default lets a
-        reasonless cancel land; pass ``reason_enforce=True`` to model production."""
+        reasonless cancel land; pass ``reason_enforce=True`` to model production.
+        ``curator=False`` turns the curator off: its corpus lives in Qdrant, which a medium
+        test may not reach, so a planning commit's best-effort indexing is then a no-op."""
         base = self._base / f'stack{self._built}'
         self._built += 1
         base.mkdir()
@@ -299,6 +302,7 @@ class StackFactory:
         self._closers.append(ticket_store.close)
         config = FusedMemoryConfig()
         config.cancel_reason.enforce = reason_enforce
+        config.curator.enabled = curator
         project = Project(root, backend)
         policy: BacklogPolicy | None = None
         known_projects: dict[str, str] | None = None

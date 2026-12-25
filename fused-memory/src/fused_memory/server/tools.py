@@ -9614,6 +9614,7 @@ def create_mcp_server(
 
     register_refile_tools(
         mcp, TaskRefile(task_interceptor, _kp), normalize_root=_normalize_project_root,
+        resolve_agent=lambda agent_id, ctx: _resolve_identity(agent_id, None, ctx)[0].raw,
     )
 
     def _reject_if_ticket_id(name: str, value: object) -> dict | None:
