@@ -34,7 +34,7 @@ def _cross_device_replace(_src: str, _dst: str) -> None:
 # Atomic JSON state files: atomic_write_json / read_json_state (task 3764)
 #
 # Task 3764 added THREE more persisted-state writers/readers to a watchdog that
-# already had two (_stamp_fm_deploy_clock / _read_last_fm_deploy_epoch).
+# already had two (the fm deploy clock's stamp and its reader).
 # Without extraction the ~20-line makedirs/mkstemp/os.replace/unlink-on-error
 # dance would have been copy-pasted a third and fourth time. The extraction is
 # behaviour-preserving; the deploy-clock suite in
@@ -122,7 +122,7 @@ def test_atomic_write_json_reports_whether_the_write_landed(
     """The writer returns True only after the rename succeeded, False otherwise.
 
     Fail-soft is not the same as fail-safe: one caller
-    (scripts/orchestrator-watchdog.py::_stamp_fm_liveness_restart_clock) ARMS a
+    (scripts/orchestrator-watchdog.py::_stamp_orch_liveness_restart_clock) ARMS a
     cap, so it must be able to tell a landed write from a swallowed failure
     rather than assume the former.
     """
@@ -180,7 +180,7 @@ def test_read_json_state_non_object_body_returns_none_and_logs(
     loses its clock or streak — indistinguishable in consequence from a
     corrupt file, and therefore a genuine degradation that must leave journal
     evidence. Before the task-3764 extraction this case raised TypeError on
-    ``raw["ts"]`` inside _read_last_fm_deploy_epoch and WAS logged; a silent
+    ``raw["ts"]`` inside the fm deploy clock's reader and WAS logged; a silent
     None here would make the fm deploy backstop and the liveness restart cap
     both vanish with nothing in the journal to explain it.
     """

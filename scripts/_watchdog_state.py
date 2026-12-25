@@ -38,7 +38,7 @@ def atomic_write_json(path: str, payload: dict, log: LogSink) -> bool:
     """Atomically write *payload* as JSON to *path*; return True iff it landed.
 
     The shared write primitive behind every piece of persisted watchdog state
-    (every clock, and the fm liveness streak) — extracted
+    (every clock, and each supervision tier's state file) — extracted
     in task 3764 so the mkdir/mktemp/write/rename dance is defined ONCE rather
     than copy-pasted per state file. Python analogue of
     restart-all-orchestrators.sh's stamp_fleet_deploy_clock: mkdir -p, mktemp a
@@ -49,16 +49,15 @@ def atomic_write_json(path: str, payload: dict, log: LogSink) -> bool:
     (the temp file, if created, is unlinked) rather than raised. A persistence
     hiccup must never crash the Type=oneshot watchdog or abort the rest of the
     tick. Every caller's contract must therefore tolerate the write silently
-    not having happened — see
-    scripts/orchestrator-watchdog.py::_record_fm_liveness_failure, where a
-    failed write means the streak counter cannot accumulate and so fails SAFE
-    (toward never restarting).
+    not having happened — see scripts/_watchdog_host.py::WatchdogHost.write_state,
+    where a failed write of a tier's state means its streak cannot accumulate
+    and so fails SAFE (toward never restarting).
 
     RETURNS True only after the rename succeeded. Fail-soft is not the same as
     fail-safe: for most callers a missed write is benign, but for one it is
-    not — scripts/orchestrator-watchdog.py::_stamp_fm_liveness_restart_clock
-    ARMS a cap, so a silently-missed write leaves the liveness revive
-    unbounded. Such callers must inspect this value and say so loudly; the log
+    not — the tier state written after a revive ARMS its cap
+    (scripts/_supervision.py::liveness_pass), so a silently-missed write leaves
+    the liveness revive unbounded. Such callers must inspect this value and say so loudly; the log
     line here alone is one line among healthy ticks and is not sufficient
     signal on its own.
     """
@@ -102,8 +101,7 @@ def read_json_state(path: str, log: LogSink) -> dict | None:
     partially-overwritten or hand-edited file) is logged for the same reason:
     it is indistinguishable in consequence from a corrupt one, since every
     caller then loses its state. Before the task-3764 extraction this case
-    raised TypeError inside
-    scripts/orchestrator-watchdog.py::_read_last_fm_deploy_epoch and WAS
+    raised TypeError inside the fm deploy clock's reader and WAS
     logged; letting it become a silent None would have made the deploy
     backstop and the liveness cap both vanish with zero journal evidence.
     """
@@ -190,7 +188,7 @@ def stamp_clock(path: str, log: LogSink) -> bool:
     False. Callers whose SAFETY depends on the stamp landing (rather than
     merely their convenience) must inspect that value and say so at their own
     call site — see
-    scripts/orchestrator-watchdog.py::_stamp_fm_liveness_restart_clock.
+    scripts/orchestrator-watchdog.py::_stamp_orch_liveness_restart_clock.
 
     Every clock this serves gets the fields uniformly, whether or not it is
     one of the guarded paths: a schema that diverged between siblings is
