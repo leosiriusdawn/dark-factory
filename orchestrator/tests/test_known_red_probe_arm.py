@@ -60,6 +60,13 @@ T = file_check('t')
 NON_COLLECTING = FileCheck(Check(CheckKind.TEST, None, 'tests/test_f.py'), 'pkg/tests/test_f.py')
 
 
+def _run_id(check: FileCheck) -> str:
+    """The repo-relative id main's confirm re-run names *check* by."""
+    run_id = check.run_check.test_id
+    assert run_id is not None
+    return run_id
+
+
 def _red(*checks: FileCheck) -> VerifyResult:
     ids = [check.test_id for check in checks]
     return VerifyResult(
@@ -137,7 +144,7 @@ class _Scene:
         preexisting = answer is MainProbeAnswer.PREEXISTING
         verdict = MainProbeVerdict(
             answer, MAIN if preexisting else '',
-            failed_twice_on_main=frozenset(c.run_check.test_id for c in checks) if preexisting else frozenset(),
+            failed_twice_on_main=frozenset(_run_id(c) for c in checks) if preexisting else frozenset(),
         )
         with patch(
             'orchestrator.merge_lane.main_health_probe.main_probe_verdict', new=AsyncMock(return_value=verdict),
@@ -440,7 +447,7 @@ class TestArmConfirmed:
         scene = await make_book(tmp_path)
 
         verdict = MainProbeVerdict(
-            MainProbeAnswer.PREEXISTING, MAIN, failed_twice_on_main=frozenset({T.run_check.test_id}),
+            MainProbeAnswer.PREEXISTING, MAIN, failed_twice_on_main=frozenset({_run_id(T)}),
         )
 
         await arm_from_probe(scene.book, (T,), verdict, FIX_TASK)
