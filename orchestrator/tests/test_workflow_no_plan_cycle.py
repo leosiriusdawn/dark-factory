@@ -12,13 +12,19 @@ crashing.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
-from _workflow_helpers import FakeMetadataBackend, assert_escalated_naming_the_lost_counter
+from _workflow_helpers import (
+    FakeMetadataBackend,
+    assert_escalated_naming_the_lost_counter,
+    wire_metadata_backend,
+)
+from _write_authority_floor import metadata_with_write_authority_records
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -520,3 +526,24 @@ async def test_a_refused_counter_write_escalates_to_human(tmp_path: Path):
 
     assert outcome == WorkflowOutcome.BLOCKED
     assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'no-plan cycle counter')
+
+
+@pytest.mark.asyncio
+async def test_counter_write_on_a_task_carrying_defect_records_lands(tmp_path: Path):
+    """The counter write must not carry the write-authority records the store refuses."""
+    f = _make(
+        project_root=tmp_path, main_sha='SHA-A', metadata=metadata_with_write_authority_records(),
+    )
+    backend = FakeMetadataBackend()
+    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    before = copy.deepcopy(backend.blob)
+
+    await f.wf._handle_no_plan_failure('no plan', detail='')
+
+    f.mark_blocked.assert_awaited_once()
+    awaited = f.mark_blocked.await_args
+    assert awaited is not None
+    assert awaited.args[0] == 'no plan'
+    assert awaited.kwargs.get('escalate_to_human') is not True
+    assert backend.blob['retry_ledger']['consecutive_no_plan_failures'] == 1
+    assert {k: v for k, v in backend.blob.items() if k != 'retry_ledger'} == before
