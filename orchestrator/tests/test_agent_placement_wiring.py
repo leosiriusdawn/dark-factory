@@ -119,7 +119,7 @@ class TestInvokeAgent:
         [call] = runner.calls
         assert call['placement'] is placement
 
-    async def test_an_unsandboxed_claude_spawn_without_a_placement_passes_none_on(self, tmp_path):
+    async def test_an_unsandboxed_claude_spawn_without_a_placement_carries_no_placement_key(self, tmp_path):
         recorder = AsyncMock(return_value=AgentResult(success=True, output='ok'))
         with patch('orchestrator.agents.invoke.invoke_claude_agent', new=recorder):
             await invoke_agent(prompt='p', system_prompt='s', cwd=tmp_path)

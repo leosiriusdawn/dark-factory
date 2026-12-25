@@ -64,5 +64,5 @@ def test_names_the_rule_never_builds_are_rejected(name: str) -> None:
     assert not is_project_slice_name(name)
 
 
-def test_agent_children_inside_a_service_are_named_with_the_c5_prefix() -> None:
+def test_the_agent_child_prefix_is_pinned_as_an_on_disk_contract() -> None:
     assert AGENT_CHILD_PREFIX == 'agent-'

@@ -93,7 +93,9 @@ def delegated_orchestrator_service() -> Iterator[tuple[str, str]]:
     """Yield (project_id, the service's ControlGroup) of a transient orchestrator-shaped user service.
 
     The service is delegated the memory controller and runs its process in
-    ``daemon/``, as the committed orchestrator units do. It is stopped at exit.
+    ``daemon/``, as the committed orchestrator units do. At exit it is stopped,
+    and so is the project slice systemd made for it: a leftover
+    ``df-dftest10462_*.slice`` is a project slice name to the load recorder.
     """
     project_id = f'dftest10462_{secrets.token_hex(4)}'
     unit = f'orchestrator-{project_id}-{secrets.token_hex(4)}.service'
@@ -114,8 +116,9 @@ def delegated_orchestrator_service() -> Iterator[tuple[str, str]]:
         yield project_id, control_group
     finally:
         if started:
-            with contextlib.suppress(Exception):
-                subprocess.run(
-                    ['systemctl', '--user', 'stop', unit],
-                    capture_output=True, timeout=_SYSTEMD_CALL_TIMEOUT_SECS,
-                )
+            for transient in (unit, project_slice_name(project_id)):
+                with contextlib.suppress(Exception):
+                    subprocess.run(
+                        ['systemctl', '--user', 'stop', transient],
+                        capture_output=True, timeout=_SYSTEMD_CALL_TIMEOUT_SECS,
+                    )
