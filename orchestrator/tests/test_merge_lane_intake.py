@@ -17,17 +17,20 @@ rebased-twin and force-push arms (``TestC3SubmitGateQueued``).
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard, get_args
 
 import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
+from escalation.merge_status_answer import map_terminal_state
+from shared.merge_state import SUBMIT_TERMINAL, MergeState, MergeSubmitStatus
 
 import orchestrator.merge_lane as facade
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -38,7 +41,7 @@ from orchestrator.merge_lane.intake import (
     dedupe_merge_request,
     register_and_enqueue_merge_request,
 )
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence
+from orchestrator.merge_lane.outcome_facts import ConflictBase, ConflictEvidence
 from orchestrator.merge_lane.queue_store import (
     JournaledMergeQueue,
     MergeQueueStore,
@@ -51,12 +54,15 @@ from orchestrator.merge_lane.types import (
     MergeDispatchResult,
     MergeHold,
     MergeOutcome,
+    MergeOutcomeStatus,
     MergeRequest,
     MergeRoute,
+    OperatorMergeCancel,
     QueuedBranch,
     WaiterRecord,
 )
 from orchestrator.merge_lane.vouching_verdict import LandingAttribution
+from orchestrator.merge_verify_facts import BaseRelation
 from orchestrator.task_priority import TaskPriority
 
 pytestmark = pytest.mark.medium
@@ -1201,7 +1207,10 @@ async def test_a_twin_whose_enqueue_fails_is_not_recorded(
 # (I) A conflicted request's merge_finalized row names its paths (task 5733)
 # ---------------------------------------------------------------------------
 
-_CONFLICT_KEYS = {'conflicted_paths', 'conflicted_paths_total', 'counterpart_task_ids'}
+_CONFLICT_KEYS = {
+    'conflicted_paths', 'conflicted_paths_total', 'counterpart_task_ids',
+    'conflict_base_sha', 'conflict_base_relation', 'conflict_base_depth',
+}
 
 
 async def finalized_row(
@@ -1263,3 +1272,229 @@ async def test_a_row_without_evidence_carries_no_conflict_keys(
     )
 
     assert _CONFLICT_KEYS.isdisjoint(row), row
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_row_records_its_base(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    outcome = MergeOutcome.conflicted(
+        details='d',
+        evidence=ConflictEvidence(conflicted_paths=('a.py', 'b.py')),
+        base=ConflictBase('c' * 40, BaseRelation.STACKED, 2),
+    )
+
+    row = await finalized_row(config, events, outcome, 'mr-conflict-base')
+
+    assert row['conflict_base_sha'] == 'c' * 40
+    assert row['conflict_base_relation'] == 'stacked'
+    assert row['conflict_base_depth'] == 2
+    assert row['conflicted_paths'] == ['a.py', 'b.py']
+    assert row['reason'] == outcome.reason
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_base_of_unknown_relation_records_it_null(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    outcome = MergeOutcome.conflicted(
+        details='d', evidence=None, base=ConflictBase('d' * 40, None, 0),
+    )
+
+    row = await finalized_row(config, events, outcome, 'mr-conflict-unrelated')
+
+    assert 'conflict_base_relation' in row, row
+    assert row['conflict_base_relation'] is None
+
+
+# ---------------------------------------------------------------------------
+# (J) Every non-landed terminal record states its reason (task 10719)
+# ---------------------------------------------------------------------------
+
+
+class RecordingFinalizedSink:
+    """A finalized sink that keeps every payload it is handed."""
+
+    def __init__(self) -> None:
+        self.payloads: list[Mapping[str, Any]] = []
+
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
+        self.payloads.append(payload)
+
+
+Resolution = Callable[[MergeRequest, InFlightMergeRegistry], object]
+"""A way to settle a request the registry holds: resolve, cancel, raise or detach it."""
+
+
+def resolved_with(outcome: MergeOutcome) -> Resolution:
+    return lambda req, _registry: req.result.set_result(outcome)
+
+
+def cancelled_with(message: object = None) -> Resolution:
+    return lambda req, _registry: req.result.cancel(message)
+
+
+def raised(error: BaseException) -> Resolution:
+    return lambda req, _registry: req.result.set_exception(error)
+
+
+def last_waiter_detached(req: MergeRequest, registry: InFlightMergeRegistry) -> object:
+    return registry.detach(req.branch.bare_id, req.request_id)
+
+
+@dataclasses.dataclass(frozen=True)
+class Finalized:
+    """One settled request, its merge_finalized row and its finalized-sink payload."""
+
+    request: MergeRequest
+    row: dict
+    payload: Mapping[str, Any]
+
+
+async def finalized_and_sunk(
+    config: OrchestratorConfig, events: RecordingEvents, resolve_with: Resolution,
+) -> Finalized:
+    """A workflow request registered and enqueued, then settled by *resolve_with*."""
+    registry = InFlightMergeRegistry()
+    req = merge_request(config, request_id='mr-settled')
+    await register_and_enqueue_merge_request(asyncio.Queue(), req, events, registry)
+    resolve_with(req, registry)
+    await settle()
+    sink = RecordingFinalizedSink()
+    intake.notify_merge_finalized(sink, req, req.result)
+    [row] = events.data_of(EventType.merge_finalized)
+    [payload] = sink.payloads
+    return Finalized(req, row, payload)
+
+
+@pytest.mark.asyncio
+async def test_an_operator_cancel_records_it_as_the_cause(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    finalized = await finalized_and_sunk(
+        config, events, cancelled_with(OperatorMergeCancel('mr-operator')),
+    )
+
+    assert finalized.row['state'] == 'abandoned'
+    assert 'merge_cancel' in finalized.row['reason']
+    assert 'mr-operator' in finalized.row['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_last_waiter_detached_records_the_detach(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    finalized = await finalized_and_sunk(config, events, last_waiter_detached)
+
+    assert finalized.request.result.cancelled()
+    assert finalized.row['state'] == 'abandoned'
+    assert finalized.request.request_id in finalized.row['reason']
+    assert 'detach' in finalized.row['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_bare_cancel_records_that_no_cause_was_stated(
+    config: OrchestratorConfig, tmp_path: Path,
+) -> None:
+    async def reason_of(name: str, resolve_with: Resolution) -> str:
+        finalized = await finalized_and_sunk(config, RecordingEvents(tmp_path / name), resolve_with)
+        assert finalized.row['state'] == 'abandoned'
+        return finalized.row['reason']
+
+    bare = await reason_of('bare', cancelled_with())
+    operator = await reason_of('operator', cancelled_with(OperatorMergeCancel('mr-operator')))
+    detached = await reason_of('detached', last_waiter_detached)
+
+    assert bare
+    assert bare not in (operator, detached)
+
+
+@pytest.mark.asyncio
+async def test_a_raised_request_records_the_exception_text(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    finalized = await finalized_and_sunk(config, events, raised(RuntimeError('worker exploded')))
+
+    assert finalized.row['state'] == 'error'
+    assert 'RuntimeError' in finalized.row['reason']
+    assert 'worker exploded' in finalized.row['reason']
+
+
+@pytest.mark.asyncio
+async def test_an_exception_with_no_text_records_its_type(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    finalized = await finalized_and_sunk(config, events, raised(RuntimeError()))
+
+    assert finalized.row['reason'] == 'RuntimeError'
+
+
+def is_outcome_status(value: str) -> TypeGuard[MergeOutcomeStatus]:
+    return value in get_args(MergeOutcomeStatus)
+
+
+def bare_outcome(status: MergeSubmitStatus) -> MergeOutcome:
+    """An outcome of *status* that states nothing else: no reason, no superseding id."""
+    value = status.value
+    assert is_outcome_status(value), f'{value!r} is terminal but no MergeOutcome status'
+    return MergeOutcome(value)
+
+
+def terminal_statuses(*, landed: bool) -> list[MergeSubmitStatus]:
+    """The terminal submit statuses merge_status shows as done (*landed*) or as not done."""
+    return sorted(
+        status for status in SUBMIT_TERMINAL
+        if (map_terminal_state(status) is MergeState.done) is landed
+    )
+
+
+NON_LANDED_RESOLUTIONS: dict[str, Resolution] = {
+    **{status.value: resolved_with(bare_outcome(status)) for status in terminal_statuses(landed=False)},
+    'cancelled': cancelled_with(),
+    'detached': last_waiter_detached,
+    'raised': raised(RuntimeError('x')),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('resolution', sorted(NON_LANDED_RESOLUTIONS))
+async def test_no_non_landed_terminal_record_has_a_null_reason(
+    config: OrchestratorConfig, events: RecordingEvents, resolution: str,
+) -> None:
+    finalized = await finalized_and_sunk(config, events, NON_LANDED_RESOLUTIONS[resolution])
+
+    assert isinstance(finalized.row['reason'], str) and finalized.row['reason'], finalized.row
+    assert finalized.payload['reason'] == finalized.row['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_record_that_states_no_reason_is_logged_as_an_invariant_gap(
+    config: OrchestratorConfig, events: RecordingEvents, caplog: pytest.LogCaptureFixture,
+) -> None:
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        finalized = await finalized_and_sunk(config, events, resolved_with(MergeOutcome('blocked')))
+
+    gaps = [r.getMessage() for r in caplog.records if 'terminal record invariant' in r.getMessage()]
+    assert gaps, caplog.text
+    assert all(finalized.request.request_id in gap for gap in gaps), gaps
+
+
+@pytest.mark.asyncio
+async def test_a_superseded_record_names_what_superseded_it(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    finalized = await finalized_and_sunk(
+        config, events, resolved_with(MergeOutcome('superseded', superseded_by='mr-next')),
+    )
+
+    assert 'mr-next' in finalized.row['reason']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', terminal_statuses(landed=True))
+async def test_a_landed_record_without_a_stated_reason_keeps_it_null(
+    config: OrchestratorConfig, events: RecordingEvents, status: MergeSubmitStatus,
+) -> None:
+    finalized = await finalized_and_sunk(config, events, resolved_with(bare_outcome(status)))
+
+    assert finalized.row['reason'] is None

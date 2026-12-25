@@ -14,7 +14,9 @@ from _git_fixtures import seed_repo
 from _merge_lane_fakes import (
     FakeVerifier,
     fails,
+    hangs_until,
     lane_scene_config,
+    lane_state,
     make_lane,
     merge_through_lane,
     running_lane,
@@ -26,11 +28,14 @@ from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.outcome_facts import (
+    MAX_REASON_CONFLICTED_PATHS,
     MAX_RECORDED_CONFLICTED_PATHS,
+    ConflictBase,
     ConflictEvidence,
     MergeBlockCategory,
 )
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_verify_facts import BaseRelation
 
 pytestmark = pytest.mark.medium
 
@@ -132,6 +137,56 @@ class TestOutcomeFacts:
 
         assert outcome.block_category is MergeBlockCategory.MERGE_ERROR
         assert outcome.conflict_evidence is None
+
+    def test_a_conflict_base_rejects_a_negative_depth(self) -> None:
+        with pytest.raises(ValueError, match=r'depth.*-1'):
+            ConflictBase(sha='a' * 40, relation=BaseRelation.MAIN, depth=-1)
+
+    def test_a_conflicted_outcome_states_its_base_and_paths(self) -> None:
+        evidence = ConflictEvidence(conflicted_paths=('a.py',))
+        base = ConflictBase('b' * 40, BaseRelation.STACKED, 2)
+
+        outcome = MergeOutcome.conflicted(details='d', evidence=evidence, base=base)
+
+        assert (outcome.status, outcome.conflict_details) == ('conflict', 'd')
+        assert outcome.conflict_evidence == evidence
+        assert outcome.conflict_base == base
+        for fact in ('b' * 40, 'stacked', '2', 'a.py'):
+            assert fact in outcome.reason, (fact, outcome.reason)
+
+    def test_a_conflict_git_could_not_name_still_states_its_base(self) -> None:
+        base = ConflictBase('c' * 40, BaseRelation.MAIN, 0)
+
+        outcome = MergeOutcome.conflicted(details='d', evidence=None, base=base)
+
+        assert outcome.reason
+        assert 'c' * 40 in outcome.reason
+
+    def test_a_conflict_on_no_known_base_still_states_its_paths(self) -> None:
+        evidence = ConflictEvidence(conflicted_paths=('a.py',))
+
+        outcome = MergeOutcome.conflicted(details='d', evidence=evidence, base=None)
+
+        assert outcome.conflict_base is None
+        assert 'unknown base' in outcome.reason
+        assert 'a.py' in outcome.reason
+
+    def test_a_large_conflict_names_a_few_paths_and_its_total(self) -> None:
+        paths = tuple(f'path{i:02d}.py' for i in range(MAX_REASON_CONFLICTED_PATHS + 7))
+        base = ConflictBase('e' * 40, BaseRelation.MAIN, 0)
+
+        reason = conflict_reason_of(paths, base)
+
+        for named in paths[:MAX_REASON_CONFLICTED_PATHS]:
+            assert named in reason, (named, reason)
+        assert paths[MAX_REASON_CONFLICTED_PATHS] not in reason, reason
+        assert str(len(paths)) in reason
+        assert 'conflicted_paths' in reason
+
+
+def conflict_reason_of(paths: tuple[str, ...], base: ConflictBase) -> str:
+    evidence = ConflictEvidence(conflicted_paths=paths)
+    return MergeOutcome.conflicted(details='d', evidence=evidence, base=base).reason
 
 
 @pytest.mark.asyncio
@@ -295,3 +350,68 @@ class TestConflictFinalizationRecordsPaths:
         assert outcome.conflict_evidence is None
         assert 'conflicted_paths' not in data, data
         assert 'conflicted_paths_total' not in data, data
+        assert outcome.reason
+        assert outcome.conflict_base is not None
+
+    async def test_the_conflict_outcome_states_the_main_it_conflicted_on(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', run_id='run-conflict-base')
+
+        outcome, _ = await _conflict_through_lane(git_ops, config, store)
+        main = await git_ops.get_main_sha()
+
+        # conf-a has landed and nothing is in verify when conf-b merges.
+        assert outcome.conflict_base == ConflictBase(main, BaseRelation.MAIN, 0)
+        assert main in outcome.reason
+        assert 'clash.py' in outcome.reason
+
+    async def test_a_conflict_stacked_on_a_verifying_predecessor_records_that_base(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', run_id='run-conflict-stacked')
+        release_first = asyncio.Event()
+        first_verifying = asyncio.Event()
+        verifier = FakeVerifier(
+            scripts={'stack-a': hangs_until(release_first, entered=first_verifying)},
+        )
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        lane = make_lane(git_ops, queue, verifier=verifier, event_store=store)
+        first = await _prepare(git_ops, config, 'stack-a', 'clash.py', 'x = 1\n')
+        second = await _prepare(git_ops, config, 'stack-b', 'clash.py', 'x = 2\n')
+        # As in _conflict_through_lane: no ref for the conflict graph to probe.
+        subprocess.run(
+            ['git', 'branch', '-m', 'task/stack-b', 'parked/stack-b'],
+            cwd=second.worktree, check=True, capture_output=True,
+        )
+
+        async with running_lane(lane) as run:
+            await queue.put(first)
+            await run.reaches(first_verifying, label='stack-a verifying', unresolved=(first,))
+            await queue.put(second)
+            # Released only once stack-b's conflict is decided, so main still
+            # trails the stack-a merge commit stack-b was attempted on.
+            await run.until(
+                lambda: (
+                    speculative_merge_depths(store, 'stack-b') != []
+                    and lane_state(lane, second.request_id) != 'merging'
+                ),
+                label='stack-b decided on the frontier', unresolved=(first, second),
+            )
+            release_first.set()
+            assert (await run.outcome(first)).status == 'done'
+            outcome = await run.outcome(second)
+
+        assert outcome.status == 'conflict', outcome
+        base = outcome.conflict_base
+        assert base is not None
+        assert (base.relation, base.depth) == (BaseRelation.STACKED, 1), base
+        assert speculative_merge_depths(store, 'stack-b')[0] == str(base.depth)
+
+
+def speculative_merge_depths(store: EventStore, task_id: str) -> list[object]:
+    """The depth each ``speculative_merge`` event of *task_id* recorded, oldest first."""
+    return [
+        row['data']['depth'] for row in store.fetch_events_by_type(EventType.speculative_merge)
+        if row['task_id'] == task_id
+    ]

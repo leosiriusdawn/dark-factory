@@ -8,6 +8,8 @@ from typing import Any
 
 from escalation.categories import EscalationCategory
 
+from orchestrator.merge_verify_facts import BaseRelation
+
 
 class MergeBlockCategory(StrEnum):
     """The escalation category the workflow files a generic blocked merge under.
@@ -57,6 +59,72 @@ def conflict_event_payload(evidence: ConflictEvidence | None) -> dict[str, Any]:
     if evidence is None:
         return {}
     return evidence.to_event_payload()
+
+
+@dataclass(frozen=True)
+class ConflictBase:
+    """The commit a conflicted merge was attempted on.
+
+    ``relation`` is how that commit stood to main and the in-flight frontier
+    when the conflict was detected, ``None`` when main could not be read.
+    ``depth`` is the verify-frontier depth the merge was attempted at: 0 for a
+    merge on main.
+    """
+
+    sha: str
+    relation: BaseRelation | None
+    depth: int
+
+    def to_event_payload(self) -> dict[str, Any]:
+        """The runs.db fields a conflict row carries about its base; the relation is null when unknown."""
+        return {
+            'conflict_base_sha': self.sha,
+            'conflict_base_relation': None if self.relation is None else self.relation.value,
+            'conflict_base_depth': self.depth,
+        }
+
+    def __post_init__(self) -> None:
+        if not self.sha or self.depth < 0:
+            raise ValueError(
+                'ConflictBase needs a non-empty sha and a depth >= 0: '
+                f'sha={self.sha!r}, depth={self.depth!r}'
+            )
+
+
+def conflict_base_payload(base: ConflictBase | None) -> dict[str, Any]:
+    """The fields *base* adds to a merge event's data; none when the outcome is not a conflict."""
+    if base is None:
+        return {}
+    return base.to_event_payload()
+
+
+MAX_REASON_CONFLICTED_PATHS = 5
+"""How many paths a conflict's one-line reason names; ``conflicted_paths`` carries the list."""
+
+
+def conflict_reason(base: ConflictBase | None, evidence: ConflictEvidence | None) -> str:
+    """The one-line reason a conflict outcome states, rendered from its *base* and *evidence*."""
+    return f'merge conflict on {_base_text(base)} in {_conflicted_paths_text(evidence)}'
+
+
+def _base_text(base: ConflictBase | None) -> str:
+    if base is None:
+        return 'an unknown base'
+    relation = 'unknown' if base.relation is None else base.relation.value
+    return f'base {base.sha} (relation {relation}, depth {base.depth})'
+
+
+def _conflicted_paths_text(evidence: ConflictEvidence | None) -> str:
+    if evidence is None or not evidence.conflicted_paths:
+        return 'paths git could not name'
+    total = len(evidence.conflicted_paths)
+    shown = ', '.join(evidence.conflicted_paths[:MAX_REASON_CONFLICTED_PATHS])
+    if total > MAX_REASON_CONFLICTED_PATHS:
+        return (
+            f'{total} paths, {shown} and {total - MAX_REASON_CONFLICTED_PATHS} more '
+            '(conflicted_paths lists them)'
+        )
+    return f'{total} path{"" if total == 1 else "s"}: {shown}'
 
 
 @dataclass(frozen=True)

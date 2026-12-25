@@ -215,7 +215,7 @@ from orchestrator.merge_lane.main_health_probe import (
     spawn_main_health_probe,
 )
 from orchestrator.merge_lane.member_redrive import MemberRedriveOutcome, MemberRedriver
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence
+from orchestrator.merge_lane.outcome_facts import ConflictBase, ConflictEvidence
 from orchestrator.merge_lane.ports import (
     NULL_FINALIZED_SINK,
     NULL_UNAWAITED_LANDING_SINK,
@@ -376,7 +376,9 @@ from orchestrator.merge_lane.vouching_verdict import (
 from orchestrator.merge_pool_config import MergePoolConfig
 from orchestrator.merge_test_schedule import record as schedule_record
 from orchestrator.merge_verify_facts import (
+    BaseRelation,
     ChainDepthReason,
+    classify_base_relation,
 )
 from orchestrator.narrow_gate_class import GateMiss
 from orchestrator.narrow_gate_delta import train_exclusions
@@ -1723,6 +1725,46 @@ async def _screen_merged_item(
     return Decided(decision.outcome)
 
 
+def _speculative_frontier(
+    worker: _TrainMergeHost, *, speculative: bool,
+) -> SpeculativeMergeWorker | None:
+    """The worker whose verify frontier a *speculative* merge stacks on, else ``None``.
+
+    ``speculative=True`` is only ever passed for a SpeculativeMergeWorker
+    caller; the isinstance check is a static-typing narrowing, not a
+    behavioural gate.
+    """
+    return worker if speculative and isinstance(worker, SpeculativeMergeWorker) else None
+
+
+async def _conflict_base(
+    sha: str, frontier: SpeculativeMergeWorker | None, depth: int,
+) -> ConflictBase | None:
+    """The commit *sha* a conflicted merge was attempted on, related to main and *frontier*.
+
+    *frontier* is the worker whose verify frontier a speculative merge was
+    stacked on at *depth*. With none, the merge was built on main HEAD
+    (``merge_to_main`` with no ``base_sha``), so it is MAIN by construction
+    rather than re-read against a main that may have moved since.
+
+    Recording the base never costs the conflict its outcome: with no *sha*
+    there is no base, and a main that cannot be read leaves the relation
+    unknown.
+    """
+    if not sha:
+        return None
+    if frontier is None:
+        return ConflictBase(sha, BaseRelation.MAIN, 0)
+    stacked_on, rebased_heads = frontier._frontier_base_commits()
+    relation = classify_base_relation(
+        sha,
+        main_sha=(await frontier._main_sha_or_empty('conflict base relation')) or None,
+        stacked_on=stacked_on,
+        rebased_heads=rebased_heads,
+    )
+    return ConflictBase(sha, relation, depth)
+
+
 async def classify_and_merge(
     worker: _TrainMergeHost,
     req: MergeRequest,
@@ -1902,10 +1944,11 @@ async def classify_and_merge(
             )
             return Decided(MergeOutcome('already_merged'))
 
-    # 3. Merge (speculative or normal).  speculative=True is only ever passed
-    # for a SpeculativeMergeWorker caller; the isinstance check is a static-
-    # typing narrowing, not a behavioural gate.
-    if speculative and isinstance(worker, SpeculativeMergeWorker):
+    # 3. Merge (speculative or normal).
+    frontier = _speculative_frontier(worker, speculative=speculative)
+    depth = 0
+    if frontier is not None:
+        depth = frontier._verify_frontier_depth()
         # NOTE: _emit_speculative str-converts every data value (see its
         # `{k: str(v) ...}` coercion below), so depth lands here as a str
         # (e.g. "2") — unlike the merge_verify event's depth (dispatch, in
@@ -1914,9 +1957,8 @@ async def classify_and_merge(
         # accept a str depth defensively, for foreign/legacy runs.db rows; a
         # consumer aggregating depth across both event types must not assume
         # a single type.
-        worker._emit_speculative(
-            EventType.speculative_merge, req.task_id, base_sha=base_sha,
-            depth=worker._verify_frontier_depth(),
+        frontier._emit_speculative(
+            EventType.speculative_merge, req.task_id, base_sha=base_sha, depth=depth,
         )
     merge_result = await git_ops.merge_to_main(
         req.worktree, req.branch.full_name, base_sha=base_sha if speculative else None,
@@ -1949,10 +1991,10 @@ async def classify_and_merge(
                 worker._note_conflict_detected(req.request_id)
             if merge_result.merge_worktree:
                 await git_ops.cleanup_merge_worktree(merge_result.merge_worktree)
+            base = await _conflict_base(merge_result.pre_merge_sha or base_sha, frontier, depth)
             return Decided(
-                MergeOutcome(
-                    'conflict', conflict_details=merge_result.details,
-                    conflict_evidence=evidence,
+                MergeOutcome.conflicted(
+                    details=merge_result.details, evidence=evidence, base=base,
                 ),
                 merge_result=merge_result,
             )

@@ -1,0 +1,12 @@
+{
+  "task_id": "10719",
+  "reason": "Review amendment: a conflict whose base sha is unknown now renders 'an unknown base' in its reason instead of raising, so recording the base can never cost the conflict its outcome (one new None branch in outcome_facts.py::_base_text).",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/outcome_facts.py",
+      "baseline": 12,
+      "current": 13
+    }
+  ]
+}

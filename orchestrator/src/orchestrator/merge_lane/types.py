@@ -32,9 +32,11 @@ from typing import (
     assert_never,
 )
 
+from escalation.merge_status_answer import map_terminal_state
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 from shared.merge_outcomes import OutcomeKind as OutcomeKind
+from shared.merge_state import MergeState
 
 from orchestrator.branch_stack import PreStackTip
 from orchestrator.config import package_defaults_config
@@ -44,10 +46,13 @@ from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.outcome_facts import (
+    ConflictBase,
     ConflictEvidence,
     MergeBlockCategory,
     StaleCandidate,
+    conflict_base_payload,
     conflict_event_payload,
+    conflict_reason,
 )
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
@@ -147,6 +152,27 @@ def _cancel_args(future: asyncio.Future | None) -> tuple[Any, ...]:
     except asyncio.CancelledError as cancelled:
         return cancelled.args
     return ()
+
+
+NO_STATED_CANCEL_CAUSE = 'cancelled with no stated cause'
+
+
+def abandoned_reason(future: asyncio.Future) -> str:
+    """The reason a cancelled *future*'s terminal record states: its cancel message's cause."""
+    args = _cancel_args(future)
+    if not args:
+        return NO_STATED_CANCEL_CAUSE
+    match args[0]:
+        case OperatorMergeCancel() | LastWaiterDetached() as typed:
+            return typed.describe()
+        case message:
+            return f'cancelled: {message}'
+
+
+def raised_reason(error: BaseException) -> str:
+    """The reason the terminal record of a future that raised *error* states."""
+    text = str(error)
+    return f'{type(error).__name__}: {text}' if text else type(error).__name__
 
 
 @dataclass
@@ -256,7 +282,7 @@ class TerminalOutcomeRecord:
     generation: int = field(default=1, kw_only=True)
     """Generation of the merge request that produced this record (γ2 provenance)."""
     reason: str | None = field(default=None, kw_only=True)
-    """MergeOutcome.reason for failure outcomes (empty string normalized to None)."""
+    """Why the request settled as it did; ``None`` only on a landed state, never on one merge_status shows as not done."""
     landed_via_chain: int | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) into the row:
     ``1`` when a deep merge-ahead chain walk landed this item, or it was an
@@ -270,8 +296,24 @@ class TerminalOutcomeRecord:
     row of a red ruled stale names both tips."""
     conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.conflict_evidence` into the row (task 5733)."""
+    conflict_base: ConflictBase | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.conflict_base` into the row (task 10719)."""
     route: MergeRoute | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeRequest.route` into the row as ``source`` (task 7925)."""
+
+    def __post_init__(self) -> None:
+        self.reason = self.reason or None
+        if self.reason is not None or map_terminal_state(self.state) is MergeState.done:
+            return
+        if self.superseded_by is not None:
+            self.reason = f'superseded by {self.superseded_by}'
+            return
+        self.reason = f'no reason was stated for this {self.state!r} outcome'
+        logger.warning(
+            'terminal record invariant: a non-landed %r record states no reason '
+            '(request_id=%s task_id=%s)',
+            self.state, self.request_id, self.task_id,
+        )
 
     @classmethod
     def of_outcome(
@@ -296,12 +338,13 @@ class TerminalOutcomeRecord:
             merge_sha=outcome.merge_sha,
             superseded_by=outcome.superseded_by,
             generation=generation,
-            reason=outcome.reason or None,
+            reason=outcome.reason,
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
             lane=lane,
             stale_candidate=outcome.stale_candidate,
             conflict_evidence=outcome.conflict_evidence,
+            conflict_base=outcome.conflict_base,
             route=route,
         )
 
@@ -311,7 +354,10 @@ class TerminalOutcomeRecord:
         """The ``merge_finalized`` payload: the one serializer of this record.
 
         A red ruled stale adds ``stale_verified_tip`` and ``stale_live_tip``
-        (:meth:`StaleCandidate.to_event_payload`); every other row is unchanged.
+        (:meth:`StaleCandidate.to_event_payload`); a conflict adds
+        ``conflict_base_sha``, ``conflict_base_relation`` and
+        ``conflict_base_depth`` (:meth:`ConflictBase.to_event_payload`); every
+        other row is unchanged.
         """
         stale = {} if self.stale_candidate is None else self.stale_candidate.to_event_payload()
         return {
@@ -331,6 +377,7 @@ class TerminalOutcomeRecord:
             **finalized_fields(self.vouched_by),
             **stale,
             **conflict_event_payload(self.conflict_evidence),
+            **conflict_base_payload(self.conflict_base),
         }
 
 
@@ -546,7 +593,8 @@ class InFlightMergeRegistry:
         Returns the remaining waiter count (0 when the last waiter detaches).
 
         When the count reaches zero the entry is considered abandoned:
-        ``primary_future`` is cancelled (if not already done), which fires
+        ``primary_future`` is cancelled (if not already done) with a
+        :class:`LastWaiterDetached` message naming *request_id*, which fires
         the existing acquire-time release done-callback (slot freed) and
         makes the existing ``_request_abandoned`` checkpoint return True at
         the next worker poll — dropping the queued work with ZERO worker code
@@ -581,7 +629,7 @@ class InFlightMergeRegistry:
         if not entry.waiters:
             pf = entry.primary_future
             if pf is not None and not pf.done():
-                pf.cancel()
+                pf.cancel(LastWaiterDetached(request_id))
         return len(entry.waiters)
 
     def re_snapshot(self, branch: str, new_tip: str) -> bool:
@@ -826,6 +874,19 @@ class OperatorMergeCancel:
     @classmethod
     def carried_by(cls, error: asyncio.CancelledError) -> OperatorMergeCancel | None:
         return next((arg for arg in error.args if isinstance(arg, cls)), None)
+
+    def describe(self) -> str:
+        return f"cancelled by an operator's merge_cancel of {self.request_id}"
+
+
+@dataclass(frozen=True)
+class LastWaiterDetached:
+    """The message :meth:`InFlightMergeRegistry.detach` cancels a primary future with when its last waiter detaches."""
+
+    request_id: str
+
+    def describe(self) -> str:
+        return f'abandoned: its last waiter, {self.request_id}, detached'
 
 
 @dataclass
@@ -1280,11 +1341,14 @@ class GroupMergeRequest(MergeRequest):
     declared train, whose tip workflow re-fires it."""
 
 
+MergeOutcomeStatus: TypeAlias = Literal['done', 'conflict', 'blocked', 'already_merged', 'wip_halted', 'done_wip_recovery', 'wip_recovery_no_advance', 'unmerged_state', 'stash_failed', 'unknown_branch', 'superseded', 'error']
+
+
 @dataclass
 class MergeOutcome:
     """Result delivered to the caller via the Future."""
 
-    status: Literal['done', 'conflict', 'blocked', 'already_merged', 'wip_halted', 'done_wip_recovery', 'wip_recovery_no_advance', 'unmerged_state', 'stash_failed', 'unknown_branch', 'superseded', 'error']
+    status: MergeOutcomeStatus
     reason: str = ''
     conflict_details: str = ''
     recovery_branch: str | None = None
@@ -1362,6 +1426,8 @@ class MergeOutcome:
     a needs-rebase bounce conflicted on, recorded into runs.db; ``None`` when
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
+    conflict_base: ConflictBase | None = None
+    """The commit the merge was attempted on; set only on a ``conflict`` outcome, by :meth:`conflicted`, and ``None`` there when no sha named it."""
     stale_candidate: StaleCandidate | None = None
     """The tip a red verify merged and the tip its branch has moved to since,
     set only on a ``blocked`` red whose branch has moved past the verified tip
@@ -1370,6 +1436,19 @@ class MergeOutcome:
     vouched_by: VouchingVerdict | None = None
     """The verify this request landed on when it was not its own, else
     ``None`` (task 7810). Set only through :meth:`landed_on`."""
+
+    @classmethod
+    def conflicted(
+        cls, *, details: str, evidence: ConflictEvidence | None, base: ConflictBase | None,
+    ) -> MergeOutcome:
+        """The one constructor of a ``conflict`` outcome: its facts, and the reason rendered from them."""
+        return cls(
+            'conflict',
+            reason=conflict_reason(base, evidence),
+            conflict_details=details,
+            conflict_evidence=evidence,
+            conflict_base=base,
+        )
 
     def landed_on(self, verdict: VouchingVerdict | None) -> MergeOutcome:
         """This outcome, landed on *verdict*'s green rather than its own verify.
