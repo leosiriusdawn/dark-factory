@@ -6337,9 +6337,7 @@ that fused-memory loads. The coordinator is built by
   import closure, pinned by `tests/scripts/test_watched_paths_import_closure.py`.
 - **Interval.** At most one restart per `fused_memory_restart_min_interval_secs`,
   default `shared/src/shared/fleet_coordination.py::FM_ON_MERGE_MIN_INTERVAL_SECS`
-  (14,400 s, 4 h). The field is restart-only. Force-fire never bypasses it.
-  S24 theta lowers it to 1 h once task 9521 confirms that the stop fix (task
-  9493) is in effect on this host.
+  (3,600 s, 1 h). The field is restart-only. Force-fire never bypasses it.
 - **Clock.** `data/fused-memory/last_on_merge_restart_fused_memory.json`
   (env `FM_ON_MERGE_CLOCK`), stamped on each fire and read fail-open. It is
   separate from the watchdog's 8 h fm staleness clock, which stays the backstop.
