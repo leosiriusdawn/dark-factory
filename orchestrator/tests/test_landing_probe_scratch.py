@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 from _landing_probe_repo import TEST_MOD, ProbeRepo
-from _orch_helpers import git_env_with_ceiling
+from _orch_helpers import git_env_with_ceiling, wait_responsive
 
 from orchestrator.landing_probe.landing_diff import ModifiedTestFile
 from orchestrator.landing_probe.scratch import ProvisionFailed, scratch_checkout
@@ -139,7 +139,7 @@ class TestRemoval:
                 await asyncio.Event().wait()
 
         task = asyncio.create_task(body())
-        await asyncio.wait_for(entered.wait(), _TIMEOUT_S)
+        await wait_responsive(entered.wait(), timeout=_TIMEOUT_S, label='scratch checkout entered')
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

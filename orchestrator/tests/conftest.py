@@ -120,13 +120,13 @@ from orchestrator.config import (  # noqa: E402
     EscalationConfig,
     FusedMemoryConfig,
     GitConfig,
+    LandingTestProbeConfig,
     OrchestratorConfig,
     ProgressAgeConfig,
     ReviewConfig,
     SandboxConfig,
     TaskMetaGcConfig,
 )
-from orchestrator.landing_probe.settings import LandingTestProbeConfig  # noqa: E402
 from orchestrator.merge_lane import worker  # noqa: E402
 
 # Belt-and-braces direct assignment: defeats any import-order race where
