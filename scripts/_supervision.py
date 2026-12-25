@@ -51,6 +51,14 @@ class StaticUnits:
 class InstalledSockets:
     glob: str
 
+    def __post_init__(self) -> None:
+        if not self.glob.endswith(".socket"):
+            raise ValueError(f"InstalledSockets glob {self.glob!r} must end in .socket")
+
+    @property
+    def service_glob(self) -> str:
+        return self.glob.removesuffix(".socket") + ".service"
+
 
 UnitSource = StaticUnits | InstalledSockets
 
@@ -371,8 +379,6 @@ class Host(Protocol):
 def unsupported(spec: TierSpec) -> tuple[str, ...]:
     """The spec elements this engine cannot honour yet; a pass over such a spec acts on nothing."""
     found: list[str] = []
-    if isinstance(spec.units, InstalledSockets) and spec.staleness is not None:
-        found.append("InstalledSockets")
     if spec.liveness is not None:
         probe = spec.liveness.probe
         if not isinstance(probe, PortAndHttp | PortAndActiveState):
@@ -443,6 +449,14 @@ def _targets(spec: TierSpec, host: Host) -> tuple[UnitTarget, ...]:
         UnitTarget(socket.service, socket.port)
         for socket in host.systemd.installed_sockets(spec.units.glob)
     )
+
+
+def _staleness_units(spec: TierSpec, host: Host) -> tuple[str, ...]:
+    """The units a staleness pass walks: every static unit, or the installed sockets' services that are running."""
+    if isinstance(spec.units, StaticUnits):
+        return spec.units.units
+    running = set(host.systemd.running_units(spec.units.service_glob))
+    return tuple(target.unit for target in _targets(spec, host) if target.unit in running)
 
 
 def _warn_if_none_installed(spec: TierSpec, host: Host, targets: tuple[UnitTarget, ...]) -> None:
@@ -961,6 +975,15 @@ class _StalenessResult:
     page_attempted: bool
 
 
+@dataclass(frozen=True)
+class _UnitReading:
+    """One walked unit's enabled flag and, when enabled, its start properties."""
+
+    unit: str
+    enabled: bool
+    show: UnitShow | None
+
+
 class _StalenessCheck:
     """One tier's staleness evaluation: the gate it reaches, the state it leaves behind, and whether it paged."""
 
@@ -971,6 +994,7 @@ class _StalenessCheck:
         self.state, self.now = prior, now
         self.gate = Gate.LEASE_OVERRUN
         self.page_attempted = False
+        self._readings: tuple[_UnitReading, ...] | None = None
 
     def decision(
         self, kind: StalenessOutcome, detail: str, stale_units: tuple[str, ...] = ()
@@ -1053,19 +1077,45 @@ class _StalenessCheck:
             )
         return None
 
+    def _unit_readings(self) -> tuple[_UnitReading, ...]:
+        if self._readings is None:
+            self._readings = self._read_units()
+        return self._readings
+
+    def _read_units(self) -> tuple[_UnitReading, ...]:
+        readings = (self._read_unit(unit) for unit in _staleness_units(self.spec, self.host))
+        return tuple(reading for reading in readings if reading is not None)
+
+    def _read_unit(self, unit: str) -> _UnitReading | None:
+        """The unit's reading; None, with one line naming the gate, when a read raises."""
+        gate = Gate.ENABLED
+        try:
+            if not self.host.systemd.is_enabled(unit):
+                return _UnitReading(unit, False, None)
+            gate = Gate.STARTUP_GRACE
+            show = self.host.systemd.show(unit, _START_MONOTONIC, self.policy.start_property.value)
+        except Exception as exc:
+            self.host.log(
+                render_unit_decision(
+                    UnitDecision(
+                        self.spec.name, unit, UnitOutcome.ERROR, gate,
+                        f"{_exception_text(exc)}; left out of this staleness pass",
+                    )
+                )
+            )
+            return None
+        return _UnitReading(unit, True, show)
+
     def _stale_units(self, commit: int) -> tuple[tuple[str, int], ...]:
         prop = self.policy.start_property.value
         stale: list[tuple[str, int]] = []
-        for target in _targets(self.spec, self.host):
-            unit = target.unit
-            if not self.host.systemd.is_enabled(unit):
-                continue
-            show = self.host.systemd.show(unit, _START_MONOTONIC, prop)
+        for reading in self._unit_readings():
+            show = reading.show
             if show is None or _elapsed_in_startup_grace(show, self.spec, self.host) is not None:
                 continue
             start = show.epoch(prop)
             if start is not None and start < commit:
-                stale.append((unit, start))
+                stale.append((reading.unit, start))
         return tuple(stale)
 
     def _recheck(self, stale_units: tuple[str, ...]) -> TierDecision | None:
@@ -1150,8 +1200,10 @@ def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
     Gate order: lease overrun page (the pass continues), min interval on the
     tier clock, head start, held lease, newest commit and its grace, per-unit
     enabled / startup grace / start property, then a re-check of the min
-    interval and the lease immediately before the one registration. A state
-    read that raises is an error at gate state and acts on nothing.
+    interval and the lease immediately before the one registration. The units
+    are the static ones, or the installed sockets' services that are running;
+    a unit whose reads raise is journaled once and left out. A state read that
+    raises is an error at gate state and acts on nothing.
     """
     policy = spec.staleness
     if policy is None:
