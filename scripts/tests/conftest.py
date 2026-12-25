@@ -48,6 +48,8 @@ copies in the flag-marker and reclaim wrapper suites, and a fake `systemctl`
 modelling the verbs the timer installers call, replacing the installer suites'
 private copies. Its `unit_values` reads a committed systemd unit's directives
 through the production parser, replacing those suites' hand-rolled parsers.
+`fake_fused_memory_unit` (task 4681) is the fake fused-memory.service the
+reclaim wrapper and reclaim predicate suites both read their roots from.
 """
 import asyncio
 import json
@@ -1098,6 +1100,33 @@ def fake_recorder(tmp_path):
         path.chmod(0o755)
         return FakeRecorder(path, state_path)
 
+    return _install
+
+
+@pytest.fixture
+def fake_fused_memory_unit(tmp_path, monkeypatch, fake_recorder):
+    """A fake `systemctl` first on PATH whose `show` answers as fused-memory.service; returns its installer.
+
+    For the suites that run scripts/lib/known_project_roots.sh through a
+    wrapper. Any inherited DASHBOARD_KNOWN_PROJECT_ROOTS is deleted and a unit
+    declaring no roots is installed at once, so no row reaches the host's real
+    systemctl. ``install(environment_line)`` answers `show` with that line
+    instead, starting a fresh call log; build the line with
+    scripts/tests/fused_memory_unit_environment.py::unit_environment_line.
+    """
+    from fused_memory_unit_environment import unit_environment_line
+
+    bin_dir = tmp_path / 'systemctl-bin'
+
+    def _install(environment_line: str) -> FakeRecorder:
+        return fake_recorder(
+            'systemctl', bin_dir=bin_dir, exit_code=1,
+            replies={'show': {'stdout': environment_line, 'exit_code': 0}},
+        )
+
+    _install(unit_environment_line())
+    monkeypatch.setenv('PATH', f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.delenv('DASHBOARD_KNOWN_PROJECT_ROOTS', raising=False)
     return _install
 
 

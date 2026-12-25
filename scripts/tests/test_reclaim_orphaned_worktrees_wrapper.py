@@ -5,7 +5,8 @@ S24 eta).
 The wrapper reads the fleet's roots from the installed fused-memory.service
 through scripts/lib/known_project_roots.sh, then execs the stdlib-only reclaim
 script that sits beside it. An autouse fixture puts a fake `systemctl` first
-on PATH. Its `show` answer is an Environment line from
+on PATH (scripts/tests/conftest.py::fake_fused_memory_unit). Its `show` answer
+is an Environment line from
 scripts/tests/fused_memory_unit_environment.py::unit_environment_line, and the
 fixture deletes any inherited DASHBOARD_KNOWN_PROJECT_ROOTS, so no row reads
 the host's unit. The RECLAIM_ORPHANED_WT_CMD seam points at a
@@ -31,25 +32,15 @@ _UNIT_ROOTS = "/srv/a,/srv/b"
 
 
 @pytest.fixture(autouse=True)
-def fake_unit(tmp_path, monkeypatch, fake_recorder):
-    """A fake `systemctl` first on PATH, its unit declaring two roots; returns its installer.
+def fake_unit(fake_fused_memory_unit):
+    """The conftest fake fused-memory.service, its unit declaring two roots; returns its installer.
 
     _run_wrapper copies os.environ, so every row inherits the fake and none
     reaches the host's real systemctl. A row calls the installer with another
-    Environment line; re-installing starts a fresh call log.
+    Environment line.
     """
-    bin_dir = tmp_path / "systemctl-bin"
-
-    def _install(environment_line: str = unit_environment_line(f"{_ROOTS_VAR}={_UNIT_ROOTS}")):
-        return fake_recorder(
-            "systemctl", bin_dir=bin_dir, exit_code=1,
-            replies={"show": {"stdout": environment_line, "exit_code": 0}},
-        )
-
-    _install()
-    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
-    monkeypatch.delenv(_ROOTS_VAR, raising=False)
-    return _install
+    fake_fused_memory_unit(unit_environment_line(f"{_ROOTS_VAR}={_UNIT_ROOTS}"))
+    return fake_fused_memory_unit
 
 
 def _run_wrapper(fake_recorder, *args, exit_code=0, extra_env=None):
