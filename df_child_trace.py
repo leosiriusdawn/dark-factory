@@ -8,8 +8,11 @@ module is the one reader of the tracer's output: :func:`read_given` turns strace
 access as the program gave its path, with the program its process last executed, and
 :func:`parse_trace` is A7's projection of it into df_access_classes values, every path normalized
 by text. A line it cannot read whole is kept as unparsed, never guessed into an access. :func:`build_shim` compiles the shim
-(df_child_trace_shim.c beside this file), also as ``python df_child_trace.py --build-shim DIR``, and
-:func:`resolve` proves a built shim, strace and ptrace work together before any child is wrapped.
+(df_child_trace_shim.c beside this file) through :func:`compile_c`, also as ``python df_child_trace.py
+--build-shim DIR``; :func:`probe_tracer` proves a built shim, strace and ptrace work together, and
+:func:`resolve` adds that the hook has its place, before any child is wrapped. :func:`strace_command`
+is the one builder of strace's command line, for A7's hook and for A8's test units, whose C client
+fills in :func:`strace_template`'s sentinels.
 """
 from __future__ import annotations
 
@@ -49,9 +52,20 @@ STRACE_OPTIONS = (
 )
 #: The variable naming the lock the shim holds in the tracer for its whole life; strace's env only.
 LOCK_ENV = 'DF_CHILD_TRACE_LOCK'
+#: The variable naming the file the shim reports its tracer's own CPU time to; strace's env only.
+CPU_ENV = 'DF_CHILD_TRACE_CPU'
+#: strace_template's whole-token sentinels: the trace file, the -E that restores the traced
+#: program's LD_PRELOAD, the lock, the CPU report and the command (which stands for all its tokens).
+TRACE_TOKEN = '<trace>'
+PRELOAD_TOKEN = '<preload>'
+LOCK_TOKEN = '<lock>'
+CPU_TOKEN = '<cpu>'
+COMMAND_TOKEN = '<command>'
+_ARGV0_TOKEN = '<argv0>'
 SHIM_SOURCE = Path(__file__).with_name('df_child_trace_shim.c')
 _COMPILERS = ('cc', 'gcc')
-_COMPILE_FLAGS = ('-shared', '-fPIC', '-O2')
+_SHIM_FLAGS = ('-shared', '-fPIC', '-O2')
+_SHIM_LIBRARIES = ('-ldl',)
 _PROBE_TARGET = '/bin/true'
 _PROBE_TIMEOUT_SECONDS = 60
 _PRELOAD_ENV = 'LD_PRELOAD'
@@ -108,6 +122,7 @@ _ESCAPE = re.compile(r'\\(x[0-9a-fA-F]{2}|[0-7]{1,3}|[\\"ntrvf])')
 _SIMPLE_ESCAPES = MappingProxyType({'\\': 0x5C, '"': 0x22, 'n': 0x0A, 't': 0x09, 'r': 0x0D, 'v': 0x0B, 'f': 0x0C})
 _DESCRIPTOR = re.compile(r'(AT_FDCWD|-?\d+)(?:<(.*)>)?')
 _FAMILY = re.compile(r'sa_family=(AF_[A-Z0-9]+)')
+_CPU_LINE = re.compile(rb'\d+ (\d+\.\d+) (\d+\.\d+)')
 _INET_PORT = re.compile(r'sin6?_port=htons\((\d+)\)')
 _INET_HOST = re.compile(r'(?:inet_addr\(|inet_pton\(AF_INET6, )"([^"]*)"')
 _UNIX_PATH = re.compile(r'sun_path=(@?)("(?:[^"\\]|\\.)*"(?:\.\.\.)?)')
@@ -688,6 +703,76 @@ Claim = Callable[[FrameType | None], Sink | None]
 _Arg = str | bytes | os.PathLike[str] | os.PathLike[bytes]
 
 
+@dataclass(frozen=True)
+class StraceTemplate:
+    """strace's command line with whole-token sentinels where each run's values go: its argv
+    tokens, and the variables (name, value) added to strace's environment."""
+
+    argv: tuple[str, ...]
+    env: tuple[tuple[str, str], ...]
+
+
+def strace_template(tracer: Tracer, *, also_trace: Sequence[str], cpu_report: bool) -> StraceTemplate:
+    """The command line strace_command builds, for a caller that fills in TRACE_TOKEN,
+    PRELOAD_TOKEN, LOCK_TOKEN, CPU_TOKEN and COMMAND_TOKEN itself, each a whole token, and adds
+    nothing of its own. It runs the command as given, with no --argv0."""
+    return _strace_tokens(tracer, also_trace=also_trace, cpu_report=cpu_report, argv0=False)
+
+
+def strace_command(
+    tracer: Tracer, trace: TracePaths, command: Sequence[bytes], *, preload: bytes | None, argv0: bytes | None = None,
+    also_trace: Sequence[str] = (), cpu_report: Path | None = None,
+) -> tuple[list[bytes], dict[bytes, bytes]]:
+    """The argv that runs *command* under strace, and the variables to add to strace's own
+    environment. *preload* is the traced program's own LD_PRELOAD (None: unset), which reaches it
+    through -E while the shim is strace's only; *also_trace* widens the traced set for this use;
+    *cpu_report* names the file the shim reports the tracer's CPU to, a variable strace removes
+    from the traced program's environment."""
+    template = _strace_tokens(tracer, also_trace=also_trace, cpu_report=cpu_report is not None,
+                              argv0=argv0 is not None)
+    restore = _PRELOAD_ENV.encode() if preload is None else _PRELOAD_ENV.encode() + b'=' + preload
+    tokens = {
+        TRACE_TOKEN: [os.fsencode(trace.trace)], PRELOAD_TOKEN: [restore], _ARGV0_TOKEN: [argv0 or b''],
+        COMMAND_TOKEN: list(command),
+    }
+    values = {LOCK_TOKEN: os.fsencode(trace.lock), CPU_TOKEN: os.fsencode(cpu_report or '')}
+    argv = [filled for token in template.argv for filled in tokens.get(token, [os.fsencode(token)])]
+    return argv, {os.fsencode(name): values.get(value, os.fsencode(value)) for name, value in template.env}
+
+
+def _strace_tokens(tracer: Tracer, *, also_trace: Sequence[str], cpu_report: bool, argv0: bool) -> StraceTemplate:
+    options = tuple(
+        option + ''.join(f',{name}' for name in also_trace) if option.startswith('trace=') else option
+        for option in STRACE_OPTIONS
+    )
+    cpu = ('-E', CPU_ENV) if cpu_report else ()
+    named = ('--argv0', _ARGV0_TOKEN) if argv0 else ()
+    argv = (
+        str(tracer.strace), *options, '-o', TRACE_TOKEN, '-E', PRELOAD_TOKEN, '-E', LOCK_ENV, *cpu, *named,
+        '--', COMMAND_TOKEN,
+    )
+    env = ((_PRELOAD_ENV, str(tracer.shim)), (LOCK_ENV, LOCK_TOKEN), *(((CPU_ENV, CPU_TOKEN),) if cpu_report else ()))
+    return StraceTemplate(argv, env)
+
+
+def read_tracer_cpu(report: Path) -> float | None:
+    """The user plus system seconds the shim reported for the tracer's processes, one line each;
+    None when the report is absent, empty or not whole, as when a tracer was killed."""
+    try:
+        data = report.read_bytes()
+    except FileNotFoundError:
+        return None
+    if not data.endswith(b'\n'):
+        return None
+    total = 0.0
+    for line in data.splitlines():
+        matched = _CPU_LINE.fullmatch(line)
+        if matched is None:
+            return None
+        total += float(matched.group(1)) + float(matched.group(2))
+    return total
+
+
 def wrapped_spawn(
     args: Sequence[_Arg], executable_list: Sequence[bytes], cwd: _Arg | None, env_list: Sequence[bytes] | None,
     tracer: Tracer, trace: TracePaths,
@@ -700,17 +785,12 @@ def wrapped_spawn(
     if isinstance(executable, Unwrapped):
         return executable
     env = list(env_list) if env_list is not None else [key + b'=' + value for key, value in os.environb.items()]
-    preload = _env_value(env, _PRELOAD_ENV.encode())
-    restore = _PRELOAD_ENV.encode() if preload is None else _PRELOAD_ENV.encode() + b'=' + preload
-    strace = os.fsencode(tracer.strace)
-    wrapped = [
-        strace, *(os.fsencode(option) for option in STRACE_OPTIONS), b'-o', os.fsencode(trace.trace),
-        b'-E', restore, b'-E', LOCK_ENV.encode(), b'--argv0', os.fsencode(args[0]), b'--', executable,
-        *(os.fsencode(arg) for arg in args[1:]),
-    ]
-    added = {_PRELOAD_ENV.encode(): os.fsencode(tracer.shim), LOCK_ENV.encode(): os.fsencode(trace.lock)}
+    wrapped, added = strace_command(
+        tracer, trace, [executable, *(os.fsencode(arg) for arg in args[1:])],
+        preload=_env_value(env, _PRELOAD_ENV.encode()), argv0=os.fsencode(args[0]),
+    )
     kept = [entry for entry in env if entry.partition(b'=')[0] not in added]
-    return wrapped, (strace,), kept + [key + b'=' + value for key, value in added.items()]
+    return wrapped, (wrapped[0],), kept + [key + b'=' + value for key, value in added.items()]
 
 
 def _resolved(executable_list: Sequence[bytes], cwd: _Arg | None) -> bytes | Unwrapped:
@@ -1041,38 +1121,87 @@ class ShimNotBuilt:
     reason: str
 
 
-def build_shim(directory: Path, *, path: str | None = None) -> BuiltShim | ShimNotBuilt:
-    """Compiles SHIM_SOURCE into *directory* under a name carrying the source's digest, with the
-    first of cc and gcc found on *path* (default: this process's PATH); an existing build of the
-    same source is reused, and a new one is renamed into place whole."""
+@dataclass(frozen=True)
+class Compiled:
+    """A compiled C program or library, by its absolute path."""
+
+    path: Path
+
+
+@dataclass(frozen=True)
+class NotCompiled:
+    """Why a C source could not be compiled."""
+
+    reason: str
+
+
+def compile_c(
+    source: Path, directory: Path, *, flags: Sequence[str], defines: Mapping[str, str], suffix: str,
+    path: str | None = None, libraries: Sequence[str] = (),
+) -> Compiled | NotCompiled:
+    """Compiles *source* into *directory* with the first of cc and gcc found on *path* (default:
+    this process's PATH), each of *defines* a C string literal. The output is named by the digest
+    of the source, the flags, the defines and the libraries, so an existing build is reused and
+    a changed one never is; a new one is renamed into place whole."""
     search = os.environ.get('PATH', os.defpath) if path is None else path
     compiler = next((found for name in _COMPILERS if (found := shutil.which(name, path=search)) is not None), None)
     if compiler is None:
-        return ShimNotBuilt(f"no C compiler ({' or '.join(_COMPILERS)}) on PATH {search!r}")
-    source = SHIM_SOURCE.read_bytes()
-    target = directory.absolute() / f'df_child_trace_shim-{hashlib.sha256(source).hexdigest()[:16]}.so'
+        return NotCompiled(f"no C compiler ({' or '.join(_COMPILERS)}) on PATH {search!r}")
+    arguments = (*flags, *(f'-D{name}={_c_string(value)}' for name, value in sorted(defines.items())))
+    digest = hashlib.sha256(source.read_bytes())
+    for part in (*arguments, '--', *libraries, '--', suffix):
+        digest.update(b'\0' + os.fsencode(part))
+    target = directory.absolute() / f'{source.stem}-{digest.hexdigest()[:16]}{suffix}'
     if target.is_file():
-        return BuiltShim(target)
+        return Compiled(target)
     directory.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(f'.{target.name}.{os.getpid()}.partial')
     compiled = subprocess.run(
-        [compiler, *_COMPILE_FLAGS, '-o', str(partial), str(SHIM_SOURCE), '-ldl'],
+        [compiler, *arguments, '-o', str(partial), str(source), *libraries],
         capture_output=True, text=True, check=False,
     )
     if compiled.returncode != 0:
         partial.unlink(missing_ok=True)
-        return ShimNotBuilt(f'{compiler} exited {compiled.returncode}: {_first_line(compiled.stderr)}')
+        return NotCompiled(f'{compiler} exited {compiled.returncode}: {_first_line(compiled.stderr)}')
     os.replace(partial, target)
-    return BuiltShim(target)
+    return Compiled(target)
+
+
+def _c_string(value: str) -> str:
+    """*value* as a C string literal: printable ASCII as itself; the quote and the backslash
+    escaped; every other byte, and the '?' a trigraph starts with, in octal."""
+    return '"' + ''.join(_c_character(byte) for byte in os.fsencode(value)) + '"'
+
+
+def _c_character(byte: int) -> str:
+    if byte in b'"\\':
+        return '\\' + chr(byte)
+    if 0x20 <= byte < 0x7F and byte != ord('?'):
+        return chr(byte)
+    return f'\\{byte:03o}'
+
+
+def build_shim(directory: Path, *, path: str | None = None) -> BuiltShim | ShimNotBuilt:
+    """Compiles SHIM_SOURCE into *directory* through compile_c, with the first of cc and gcc found
+    on *path* (default: this process's PATH)."""
+    compiled = compile_c(SHIM_SOURCE, directory, flags=_SHIM_FLAGS, defines={}, suffix='.so', path=path,
+                         libraries=_SHIM_LIBRARIES)
+    return BuiltShim(compiled.path) if isinstance(compiled, Compiled) else ShimNotBuilt(compiled.reason)
 
 
 def resolve(shim: Path, *, strace: Path = STRACE) -> Tracer | NotTracing:
+    """probe_tracer's Tracer, once this interpreter's subprocess module has the _fork_exec the
+    hook replaces; otherwise NotTracing, saying why."""
+    if _FORK_EXEC not in vars(subprocess):
+        return NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
+    return probe_tracer(shim, strace=strace)
+
+
+def probe_tracer(shim: Path, *, strace: Path = STRACE) -> Tracer | NotTracing:
     """A Tracer only when one probe run of *strace*, with the tracer's own -DD --seccomp-bpf and
     *shim* preloaded, exits 0 and its shim created the lock: so strace, ptrace, the seccomp
     filter and the shim all work here. Otherwise NotTracing, saying why; a refused ptrace lands
     here rather than in a child's result."""
-    if _FORK_EXEC not in vars(subprocess):
-        return NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
     if not _is_executable_file(os.fsencode(strace)):
         return NotTracing(f'{strace} is not an executable file')
     if not shim.is_file():
