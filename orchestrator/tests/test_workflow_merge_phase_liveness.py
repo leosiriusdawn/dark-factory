@@ -168,7 +168,7 @@ def _first_read_fails_then(
 
 
 def _fake_run(*, head: str = 'HEAD-SHA', rc: int = 0):
-    """Return an async stand-in for orchestrator.workflow._run (git rev-parse)."""
+    """Return an async stand-in for orchestrator.workflow.run_in_worktree_triple (git rev-parse)."""
 
     async def _run(cmd, cwd=None, **kwargs):
         if rc == 0:
@@ -602,7 +602,7 @@ def _stub_past_merge_entry(wf: TaskWorkflow, monkeypatch) -> None:
     async def fake_run(cmd, **kwargs):
         return 0, 'branch_head_sha\n', ''
 
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
     monkeypatch.setattr(
         'orchestrator.workflow.run_scoped_verification',
         AsyncMock(return_value=_PASSING_VERIFY_RESULT),
@@ -840,7 +840,7 @@ class TestRetryLoopReStamp:
         async def fake_run(cmd, **kwargs):
             return 0, 'branch_head_sha\n', ''
 
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
         monkeypatch.setattr(
             'orchestrator.workflow.run_scoped_verification',
             AsyncMock(return_value=_PASSING_VERIFY_RESULT),

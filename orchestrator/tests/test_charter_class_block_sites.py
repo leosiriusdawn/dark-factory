@@ -207,7 +207,7 @@ def _arm_plan_files_gate(
         if cmd[:2] == ['git', 'cherry']:
             return 0, '- 1111111\n', ''
         return 0, 'branch_head_sha\n', ''
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
     monkeypatch.setattr(
         'orchestrator.merge_lane.gates._check_plan_files_touched_in_branch',
         _CheckSequence([PlanFilesTouchedResult(not_touched=['a.py'])]),

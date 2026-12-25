@@ -82,7 +82,7 @@ def _arm_gate(
             rc, out = cherry
             return rc, out, ''
         return 0, 'branch_head_sha\n', ''
-    monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+    monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
     check_seq = _CheckSequence([PlanFilesTouchedResult(not_touched=['a.py'])])
     monkeypatch.setattr(

@@ -208,7 +208,7 @@ async def test_post_rebase_reverify_carries_task_id_and_event_store(tmp_path, mo
     verify = AsyncMock(side_effect=_StopMergePhase)
     monkeypatch.setattr('orchestrator.workflow.run_scoped_verification', verify)
     monkeypatch.setattr(
-        'orchestrator.workflow._run', AsyncMock(return_value=(0, 'headsha\n', '')),
+        'orchestrator.workflow.run_in_worktree_triple', AsyncMock(return_value=(0, 'headsha\n', '')),
     )
 
     with pytest.raises(_StopMergePhase):
@@ -234,7 +234,7 @@ async def test_default_merge_phase_records_no_admission_plan(tmp_path, monkeypat
     monkeypatch.setattr(workflow.git_ops, 'get_main_sha', AsyncMock(return_value='mainsha'))
     monkeypatch.setattr(workflow.git_ops, 'rebase_onto_main', AsyncMock(return_value=True))
     monkeypatch.setattr(
-        'orchestrator.workflow._run', AsyncMock(return_value=(0, 'headsha\n', '')),
+        'orchestrator.workflow.run_in_worktree_triple', AsyncMock(return_value=(0, 'headsha\n', '')),
     )
     submit = AsyncMock(side_effect=_StopMergePhase)
     monkeypatch.setattr(workflow, '_submit_to_merge_queue', submit)

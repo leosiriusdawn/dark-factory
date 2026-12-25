@@ -1996,7 +1996,7 @@ class TestSubmitToMergeQueueAlreadyLanded:
         """
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         async def fake_check(*a, **k):
             return PlanFilesTouchedResult(not_touched=['a.py'])
@@ -2283,7 +2283,7 @@ class TestAlreadyLandedLadderWithRealMarkBlocked:
 
         async def fake_run(cmd, **kwargs):
             return 0, 'fake_head_sha\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         async def fake_check(*a, **k):
             return PlanFilesTouchedResult(not_touched=['a.py'])
@@ -2484,7 +2484,7 @@ class TestLandedButPinnedZombieLoop:
 
         async def fake_run(cmd, **kwargs):
             return 0, f'{parked}\n', ''
-        monkeypatch.setattr('orchestrator.workflow._run', fake_run)
+        monkeypatch.setattr('orchestrator.workflow.run_in_worktree_triple', fake_run)
 
         async def fake_check(*a, **k):
             # The REAL gate's verdict for this shape: the empty range touches
