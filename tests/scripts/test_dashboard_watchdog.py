@@ -202,8 +202,8 @@ class Dashboard:
     def state(self) -> UnitState:
         return self.host.states.get("dashboard", TierState.empty()).units.get(self.unit, UnitState())
 
-    def seed(self, **fields: object) -> None:
-        self.host.states["dashboard"] = TierState(units={self.unit: UnitState(**fields)})
+    def seed(self, state: UnitState) -> None:
+        self.host.states["dashboard"] = TierState(units={self.unit: state})
 
     def tick(self, *answers: int | None) -> None:
         for answer in answers:
@@ -252,7 +252,7 @@ def test_b1_healthy_steady_state_never_actuates_or_journals(dash: Dashboard) -> 
 @pytest.mark.parametrize("seeded", [False, True])
 def test_b1_healthy_ticks_never_write_the_state_file(dash: Dashboard, seeded: bool) -> None:
     if seeded:
-        dash.seed(revive_epochs=recent(dash, 1))
+        dash.seed(UnitState(revive_epochs=recent(dash, 1)))
 
     dash.tick(*[UP] * 10)
 
@@ -260,7 +260,7 @@ def test_b1_healthy_ticks_never_write_the_state_file(dash: Dashboard, seeded: bo
 
 
 def test_b1_a_healthy_tick_clears_a_seeded_streak(dash: Dashboard) -> None:
-    dash.seed(streak=2, streak_updated=NOW - TICK_SECS)
+    dash.seed(UnitState(streak=2, streak_updated=NOW - TICK_SECS))
 
     dash.tick(UP)
 
@@ -353,7 +353,7 @@ def test_b5_a_freshly_started_unit_is_not_probed(mod: types.ModuleType) -> None:
 
 def test_b5_grace_clears_a_seeded_streak(mod: types.ModuleType) -> None:
     dash = Dashboard(mod, started_ago=10)
-    dash.seed(streak=2, streak_updated=NOW - TICK_SECS)
+    dash.seed(UnitState(streak=2, streak_updated=NOW - TICK_SECS))
 
     dash.tick(DOWN)
 
@@ -399,7 +399,7 @@ def test_b6_a_slow_deep_endpoint_never_revives_a_serving_dashboard(dash: Dashboa
 
 
 def test_b4_at_the_ceiling_it_pages_once_and_stops_reviving(dash: Dashboard) -> None:
-    dash.seed(revive_epochs=recent(dash, dash.mod.MAX_RESTARTS))
+    dash.seed(UnitState(revive_epochs=recent(dash, dash.mod.MAX_RESTARTS)))
 
     dash.fail_streak()
     assert dash.revives == []
@@ -412,9 +412,9 @@ def test_b4_at_the_ceiling_it_pages_once_and_stops_reviving(dash: Dashboard) -> 
 
 
 def test_b4_the_window_is_rolling(dash: Dashboard) -> None:
-    dash.seed(
+    dash.seed(UnitState(
         revive_epochs=recent(dash, dash.mod.MAX_RESTARTS, age_secs=dash.mod.RATE_WINDOW_SECS + 60)
-    )
+    ))
 
     dash.fail_streak()
 
@@ -425,7 +425,7 @@ def test_b4_the_window_is_rolling(dash: Dashboard) -> None:
 def test_b4_one_fewer_than_the_ceiling_still_revives_and_that_revive_escalates_next_time(
     dash: Dashboard,
 ) -> None:
-    dash.seed(revive_epochs=recent(dash, dash.mod.MAX_RESTARTS - 1))
+    dash.seed(UnitState(revive_epochs=recent(dash, dash.mod.MAX_RESTARTS - 1)))
 
     dash.fail_streak()
     assert len(dash.revives) == 1
@@ -437,7 +437,7 @@ def test_b4_one_fewer_than_the_ceiling_still_revives_and_that_revive_escalates_n
 
 
 def test_b4_page_identity_is_the_dashboards(dash: Dashboard) -> None:
-    dash.seed(revive_epochs=recent(dash, dash.mod.MAX_RESTARTS))
+    dash.seed(UnitState(revive_epochs=recent(dash, dash.mod.MAX_RESTARTS)))
 
     dash.fail_streak()
 
@@ -451,11 +451,11 @@ def test_b4_page_identity_is_the_dashboards(dash: Dashboard) -> None:
 
 
 def open_seed(dash: Dashboard) -> None:
-    dash.seed(
+    dash.seed(UnitState(
         revive_epochs=recent(dash, dash.mod.MAX_RESTARTS),
         escape_open=True,
         last_page={dash.mod.ESCALATION_TASK_SENTINEL: dash.host.now() - 60},
-    )
+    ))
 
 
 def test_recovery_closes_the_episode_with_one_line(dash: Dashboard) -> None:
@@ -564,7 +564,7 @@ def test_i5_an_unwritable_state_never_revives(dash: Dashboard) -> None:
 
 def test_i5_a_failed_page_still_stops_revives(dash: Dashboard) -> None:
     dash.host.page_fails = True
-    dash.seed(revive_epochs=recent(dash, dash.mod.MAX_RESTARTS))
+    dash.seed(UnitState(revive_epochs=recent(dash, dash.mod.MAX_RESTARTS)))
 
     dash.tick(*[DOWN] * 6)
 
