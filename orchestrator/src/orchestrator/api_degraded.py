@@ -2,6 +2,19 @@
 
 Source contract: ``plans/server-side-api-error-handling-prd.md`` C4 and its
 resolved open question 4 (an L1, promoted to L2 at the escape), task 3328.
+
+Each orchestrator process keeps one record for the provider outage, under the
+``__api_degraded__`` sentinel in its own queue, in place of a per-task L1
+storm.  The gate's trip files an L1 that needs no action.  Once the outage
+outlives ``api_health.max_open_before_l2_hours``, the same escape clock at
+which steward suppression ends
+(``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy``), a
+born-at-L2 that pages a human supersedes it.  When the gate closes, or the
+breaker is disabled, every record it filed resolves benign, together with any
+watcher wrapper of them.  The gate lives in memory and restarts Closed, so at
+startup :meth:`ApiDegradedLifecycle.resolve_prior_run` resolves what an
+earlier process left open.  The lifecycle is driven only by the outage each
+report hands it, so it never promotes on stale evidence.
 """
 
 from __future__ import annotations
@@ -49,6 +62,10 @@ _L2_ALARM = BornAtL2Alarm(
 _RECOVERED = (
     'provider recovered: the api_health gate closed on consecutive successful '
     'invocations, or api_health.enabled was set false'
+)
+_RESTARTED = (
+    'orchestrator restarted: its in-memory api_health gate restarted closed, so this '
+    'record would never see the gate close; a renewed outage files a fresh record'
 )
 
 
@@ -154,6 +171,17 @@ class ApiDegradedLifecycle:
                 'api_degraded lifecycle could not reach the escalation queue; '
                 'retrying at the next report', exc_info=True,
             )
+
+    def resolve_prior_run(self, queue: EscalationQueue) -> None:
+        """Resolve every record an earlier process left pending.  Never raises."""
+        try:
+            _resolve_all_own(queue, _RESTARTED)
+        except Exception:
+            logger.warning(
+                'api_degraded records of a prior run could not be resolved', exc_info=True,
+            )
+            return
+        self._open = self._promoted = False
 
     @staticmethod
     def _file_l1(
