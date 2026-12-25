@@ -22,7 +22,9 @@ from shared.capability_manifest import sidecar_for, sidecar_path
 
 from orchestrator.delivered_check_owner import (
     derive_check_owner,
+    render_check_descriptor,
     render_check_owner,
+    render_declaration_sites,
     verify_check_owner,
 )
 
@@ -362,3 +364,77 @@ class TestRenderCheckOwner:
             ]
             assert len(re_pend) == 1
             assert [i for i, line in enumerate(lines) if '5542' in line] == re_pend
+
+
+_SIDECAR_STATES = [
+    (
+        {'path': _SIDECAR_PATH, 'on_main': 'declares'},
+        f'Sidecar: {_SIDECAR_PATH} declares it too on main; a correction edits both.',
+    ),
+    (
+        {'path': _SIDECAR_PATH, 'on_main': 'does_not_declare'},
+        f"Sidecar: {_SIDECAR_PATH} (from task 5405's prd_path) does not declare it on "
+        'main; the task metadata is the only site.',
+    ),
+    (
+        {'path': _SIDECAR_PATH, 'on_main': 'unverified'},
+        f"Sidecar: {_SIDECAR_PATH} (from task 5405's prd_path) could not be read on "
+        'main; check it before editing.',
+    ),
+    (
+        None,
+        'Sidecar: none (task 5405 has no prd_path naming a sidecar in this project); '
+        'the task metadata is the only site.',
+    ),
+]
+
+
+class TestRenderDeclarationSites:
+    @pytest.mark.parametrize(('sidecar', 'sidecar_line'), _SIDECAR_STATES,
+                             ids=['declares', 'does_not_declare', 'unverified', 'no-sidecar'])
+    def test_renders_the_declared_in_line_then_the_sidecar_line(self, sidecar, sidecar_line) -> None:
+        owner: DeliveredCheckOwner = {'task_id': _DEP_ID, 'check_name': _CHECK_NAME, 'sidecar': sidecar}
+
+        assert render_declaration_sites(owner) == (
+            f"Declared in: task 5405 metadata.delivered_checks, entry {_CHECK_NAME!r}.\n"
+            f'{sidecar_line}'
+        )
+
+    @pytest.mark.parametrize(('sidecar', 'sidecar_line'), _SIDECAR_STATES,
+                             ids=['declares', 'does_not_declare', 'unverified', 'no-sidecar'])
+    def test_carries_no_dependent_specific_line(self, sidecar, sidecar_line) -> None:
+        owner: DeliveredCheckOwner = {'task_id': _DEP_ID, 'check_name': _CHECK_NAME, 'sidecar': sidecar}
+
+        rendered = render_declaration_sites(owner)
+
+        assert 're-pended' not in rendered
+        assert 'stale-premise' not in rendered
+        assert 'Exception:' not in rendered
+
+    @pytest.mark.parametrize(('sidecar', 'sidecar_line'), _SIDECAR_STATES,
+                             ids=['declares', 'does_not_declare', 'unverified', 'no-sidecar'])
+    def test_render_check_owner_still_carries_the_block_verbatim(self, sidecar, sidecar_line) -> None:
+        owner: DeliveredCheckOwner = {'task_id': _DEP_ID, 'check_name': _CHECK_NAME, 'sidecar': sidecar}
+
+        assert render_declaration_sites(owner) in render_check_owner(owner, dependent_id='5542')
+
+
+class TestRenderCheckDescriptor:
+    def test_a_grep_check_names_its_pattern_then_paths_and_expect(self) -> None:
+        check = {'name': 'c', 'kind': 'grep', 'pattern': 'TOKEN', 'paths': ['src/a.py'], 'expect': 'present'}
+
+        assert render_check_descriptor(check) == [
+            'pattern: TOKEN', "paths: ['src/a.py']", 'expect: present',
+        ]
+
+    def test_a_path_check_is_its_own_subject_and_prints_paths_once(self) -> None:
+        check = {'name': 'c', 'kind': 'path', 'paths': ['src/a.py'], 'expect': 'absent'}
+
+        assert render_check_descriptor(check) == ["paths: ['src/a.py']", 'expect: absent']
+
+    def test_a_script_check_names_its_script_and_args(self) -> None:
+        check = {'name': 'c', 'kind': 'script', 'script': 'checks/p.sh', 'args': ['-v']}
+
+        assert render_check_descriptor(check) == [
+            'script: checks/p.sh', "args: ['-v']", 'paths: []', 'expect: None',
+        ]

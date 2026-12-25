@@ -104,6 +104,7 @@ from orchestrator import (
     abandon_cascade,
     critical_gate,
     cross_repo_gate,
+    delivered_check_flip_report,
     delivered_check_owner,
     pure_gate_resolution,
     queued_work_later_start,
@@ -975,6 +976,10 @@ _WATCHER_DISALLOWED_TOOLS: list[str] = declare_surface('watcher', visible=_WATCH
 # (task 2119) and imported above verbatim; re-bound to this name so existing
 # `from orchestrator.harness import _deterministic_deploy_health_verdict`
 # call sites (incl. tests) keep working unchanged.
+
+
+async def _discard_result(awaitable: Awaitable[object]) -> None:
+    await awaitable
 
 
 async def _recon_inspect_unit(unit: str) -> dict:
@@ -13692,11 +13697,31 @@ class Harness:
         the diff fetch below, since it needs only the fact that ``main``
         advanced, not the changed-file list — it must fire on every landed
         advance even when the diff fetch errors (which skips the coordinators).
+        So is the background delivered-check flip report
+        (``orchestrator/src/orchestrator/delivered_check_flip_report.py``).
 
         First of all, the landing may make a review checkpoint due.
         """
         self._note_review_landing()
         await self._note_offline_lane(task_id, base_sha, head_sha)
+        try:
+            if self.config.delivered_checks.enabled:
+                self._spawn_background(_discard_result(
+                    delivered_check_flip_report.report_check_flips(
+                        merging_task_id=task_id,
+                        base_sha=base_sha,
+                        head_sha=head_sha,
+                        tasks=self.scheduler,
+                        escalations=self._escalation_queue,
+                        project_root=self.config.project_root,
+                        check_timeout_secs=self.config.delivered_checks.check_timeout_secs,
+                    )
+                ))
+        except Exception:
+            logger.warning(
+                '_note_merge_all: delivered-check flip report not started for %s..%s',
+                base_sha[:12], head_sha[:12], exc_info=True,
+            )
 
         prefetched_diff, err = await self.git_ops.get_merge_diff_files(base_sha, head_sha)
         if err is not None:

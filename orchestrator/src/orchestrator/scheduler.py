@@ -40,7 +40,6 @@ from shared.cancel_dispositions import (
     CancelChildrenView,
     ChildRow,
 )
-from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.cli_invoke import is_server_error_status
 from shared.declared_checks import declared_checks
 from shared.locking import (
@@ -125,7 +124,7 @@ from orchestrator.config import (
     PsiAdmissionConfig,
     coerce_tier,
 )
-from orchestrator.delivered_check_owner import derive_check_owner
+from orchestrator.delivered_check_owner import derive_check_owner, render_check_descriptor
 from orchestrator.delivered_check_premise_warn import PremiseRecheckWarner
 from orchestrator.delivered_checks import (
     ChecksAtCommit,
@@ -1044,9 +1043,9 @@ def _build_delivered_check_escalation(
     site (:meth:`Scheduler._compute_delivered_check_cache`) rather than
     passed in from delta's minimal per-tick ``fail_detail_by_dep`` shape,
     so the escalation can name the pattern/script/args/paths/expect that
-    delta's dispatch-gate cache does not persist. The per-kind subject
-    field comes from ``shared.capability_manifest.CHECK_SUBJECT_FIELD``,
-    so a new check kind never renders a field its descriptor lacks.
+    delta's dispatch-gate cache does not persist. The descriptor lines
+    come from
+    ``orchestrator/delivered_check_owner.py::render_check_descriptor``.
 
     Renders the failure only. The check's owner, declaration sites, remedy and
     re-pend line are appended at filing time by
@@ -1065,18 +1064,7 @@ def _build_delivered_check_escalation(
         f'Delivered check {name!r} (kind={kind}) failed against main@{sha12}.',
         f'Dependency: task {dep_id} (status={dep_status}).',
     ]
-    # Name the field the descriptor ACTUALLY has. The former grep/script
-    # binary emitted a bare `pattern: None` for any third kind, into a body
-    # that routes straight to a human.
-    subject_field = CHECK_SUBJECT_FIELD.get(kind or '', 'pattern')
-    if subject_field != 'paths':
-        # kind='path' is its own subject, and `paths:` is already emitted
-        # unconditionally below — printing it twice would be its own defect.
-        lines.append(f'{subject_field}: {check.get(subject_field)}')
-    if kind == 'script':
-        lines.append(f'args: {check.get("args", [])}')
-    lines.append(f'paths: {check.get("paths", [])}')
-    lines.append(f'expect: {check.get("expect")}')
+    lines.extend(render_check_descriptor(check))
     lines.append('observed: FAILED')
     detail = '\n'.join(lines)
     return summary, detail
@@ -2688,6 +2676,8 @@ class Scheduler:
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: Literal[False] = False,
     ) -> list[dict]: ...
     @overload
@@ -2695,12 +2685,16 @@ class Scheduler:
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: Literal[True],
     ) -> list[dict] | None: ...
     async def get_tasks(
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: bool = False,
     ) -> list[dict] | None:
         """Fetch tasks from fused-memory/taskmaster.
@@ -2711,6 +2705,8 @@ class Scheduler:
                 argument is omitted and the server returns the full task tree —
                 byte-identical to the previous behaviour.  Pass
                 ``ACTIVE_TASK_STATUSES`` on hot paths to shrink the payload.
+            ids: Optional task ids to restrict the read to; omitted when ``None``.
+            fields: Optional field projection (e.g. ``'metadata.prd_path'``); omitted when ``None``.
             distinguish_failure: When True, a read FAILURE (exception or parse
                 error) returns ``None`` instead of the legacy fail-safe ``[]`` —
                 letting the caller distinguish "fm is unreadable" from "the
@@ -2722,6 +2718,10 @@ class Scheduler:
             arguments: dict = {'project_root': self._project_root}
             if statuses is not None:
                 arguments['statuses'] = list(statuses)
+            if ids is not None:
+                arguments['ids'] = list(ids)
+            if fields is not None:
+                arguments['fields'] = list(fields)
             result = await self.dispatch_tool(
                 'get_tasks',
                 arguments,

@@ -18,14 +18,16 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _review_reports import review_report
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import DeliveredChecksConfig, OrchestratorConfig
 from orchestrator.harness import Harness
 from orchestrator.review_cadence import ReviewMode
 from orchestrator.review_checkpoint import ReviewCheckpoint, ReviewOutcome, ReviewReport
 
 
 def _harness_with_review(tmp_path: Path, review: ReviewReport) -> Harness:
-    harness = Harness(OrchestratorConfig(project_root=tmp_path))
+    harness = Harness(OrchestratorConfig(
+        project_root=tmp_path, delivered_checks=DeliveredChecksConfig(enabled=False),
+    ))
     harness.git_ops.get_merge_diff_files = AsyncMock(return_value=([], None))
     stand_in = MagicMock(spec_set=ReviewCheckpoint)
     stand_in.due_review.return_value = ReviewMode.FOCUSED

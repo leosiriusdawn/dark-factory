@@ -71,15 +71,17 @@ __all__ = [
     'DeliveredCheckResult',
     'DeliveredChecksBlock',
     'DeliveredChecksVerdict',
+    'Runner',
     'descriptor_digest',
     'evaluate_delivered_checks_at',
     'gate_mark_done_on_delivered_checks',
     'run_delivered_check',
+    'run_delivered_check_bounded',
     'verify_delivered_checks_on_main',
 ]
 
 # (returncode, stdout, stderr) — matches orchestrator.git_ops._run's shape.
-_Runner = Callable[..., Awaitable[tuple[int, str, str]]]
+Runner = Callable[..., Awaitable[tuple[int, str, str]]]
 
 
 class DeliveredCheckResult(Enum):
@@ -135,7 +137,7 @@ async def run_delivered_check(
     *,
     project_root: str | Path,
     ref: str = GATE_REF,
-    runner: _Runner = git_ops._run,
+    runner: Runner = git_ops._run,
 ) -> DeliveredCheckResult:
     """Evaluate a single delivered-check descriptor. Never raises.
 
@@ -179,7 +181,7 @@ async def _run_grep_check(
     *,
     project_root: str | Path,
     ref: str,
-    runner: _Runner,
+    runner: Runner,
 ) -> DeliveredCheckResult:
     """``git -C <project_root> grep -E -e <pattern> <ref> [-- <paths...>]``.
 
@@ -219,7 +221,7 @@ async def _run_path_check(
     *,
     project_root: str | Path,
     ref: str,
-    runner: _Runner,
+    runner: Runner,
 ) -> DeliveredCheckResult:
     """One ``git ls-tree`` probe per entry in ``meta.paths``.
 
@@ -251,7 +253,7 @@ async def _run_script_check(
     meta: DeliveredCheckMeta,
     *,
     project_root: str | Path,
-    runner: _Runner,
+    runner: Runner,
 ) -> DeliveredCheckResult:
     """``<project_root>/<script> <args>``, cwd=project_root, bounded by
     ``meta.timeout_secs`` via ``asyncio.wait_for``.
@@ -284,13 +286,13 @@ async def _run_script_check(
     return DeliveredCheckResult.DELIVERED if rc == 0 else DeliveredCheckResult.FAILED
 
 
-async def _run_bounded(
+async def run_delivered_check_bounded(
     check: dict[str, Any],
     *,
     project_root: str | Path,
     ref: str,
     timeout_secs: float,
-    runner: _Runner,
+    runner: Runner,
 ) -> DeliveredCheckResult:
     """:func:`run_delivered_check` bounded by *timeout_secs*; a hung check is ERRORED. Never raises."""
     try:
@@ -315,7 +317,7 @@ async def verify_delivered_checks_on_main(
     project_root: str | Path,
     main_sha: str,
     check_timeout_secs: float,
-    runner: _Runner = git_ops._run,
+    runner: Runner = git_ops._run,
 ) -> DeliveredChecksVerdict:
     """Run a whole ``metadata.delivered_checks`` list against ``main_sha`` and
     collapse the per-check results into one :class:`DeliveredChecksVerdict`.
@@ -402,7 +404,7 @@ async def verify_delivered_checks_on_main(
     async def _run_one(
         check: dict[str, Any],
     ) -> tuple[dict[str, Any], DeliveredCheckResult]:
-        result = await _run_bounded(
+        result = await run_delivered_check_bounded(
             check, project_root=project_root, ref=main_sha,
             timeout_secs=check_timeout_secs, runner=runner,
         )
@@ -488,7 +490,7 @@ async def evaluate_delivered_checks_at(
     commit: str,
     project_root: str | Path,
     check_timeout_secs: float,
-    runner: _Runner = git_ops._run,
+    runner: Runner = git_ops._run,
 ) -> ChecksAtCommit:
     """The declared checks of *metadata* read against *commit*'s tree. Never raises.
 
@@ -502,7 +504,7 @@ async def evaluate_delivered_checks_at(
     if declared.unreadable:
         return ChecksAtCommit.FAILED
     results = await asyncio.gather(*(
-        _run_bounded(
+        run_delivered_check_bounded(
             check, project_root=project_root, ref=commit,
             timeout_secs=check_timeout_secs, runner=runner,
         )
@@ -566,7 +568,7 @@ async def gate_mark_done_on_delivered_checks(
     main_sha: str | None = None,
     enabled: bool = True,
     log: logging.Logger = logger,
-    runner: _Runner = git_ops_module._run,
+    runner: Runner = git_ops_module._run,
 ) -> DeliveredChecksBlock | None:
     """The ONE shared mark-done decision for every attribution-shaped stamp
     seam (task 3057). Never raises.
