@@ -32,6 +32,7 @@ from _flake_ledger_fakes import FakeLedgerTaskClient, RecordingQueue
 from escalation.queue import EscalationQueue
 
 from orchestrator import flake_debt_drain, flake_recorder
+from orchestrator.failing_test_owner import FailingTest, owner_metadata
 from orchestrator.flake_debt_drain import run_drain_pass
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
@@ -759,6 +760,7 @@ def _metadata(row) -> dict:
         'flake_debt_test': row.test_id,
         'flake_debt_open_count': row.open_count,
         'flake_debt_opened_at': row.opened_at,
+        **owner_metadata([FailingTest.parse(row.test_id)]),
     }
 
 
