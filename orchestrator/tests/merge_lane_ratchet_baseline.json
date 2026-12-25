@@ -3340,7 +3340,6 @@
     "orchestrator/tests/test_offline_lane_pass.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_offline_lane_policy_reload.py": {"patch_targets": [], "private_reads": 1},
     "orchestrator/tests/test_offline_lane_records.py": {"patch_targets": [], "private_reads": 0},
-    "orchestrator/tests/test_one_owner_per_failing_test.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_one_step_variant_boundary.py": {"patch_targets": [], "private_reads": 0},
     "orchestrator/tests/test_ops_tools.py": {"patch_targets": [], "private_reads": 26},
     "orchestrator/tests/test_orphan_reaper.py": {"patch_targets": [], "private_reads": 23},
