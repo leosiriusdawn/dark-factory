@@ -29,7 +29,12 @@ from _fm_cancel_children_stack import (
     assert_nothing_written,
     store_snapshot,
 )
+from escalation.categories import EscalationCategory
+from escalation.models import MOOT_TERMINAL_SUBJECT, Escalation
+from escalation.queue import EscalationQueue
 from shared.cancel_dispositions import REASON_MAX_CHARS
+from shared.escalation_endpoint import ORCHESTRATOR_CONFIG_NAME
+from shared.project_layout import escalation_queue_dir
 from shared.task_refile import CROSS_REPO_REFILE_OF_KEY
 from shared.task_transitions import ActorClass
 
@@ -234,3 +239,88 @@ async def test_an_empty_or_overlong_reason_is_refused(
 ) -> None:
     world = await _world(build_stack)
     await _refused(world, 'reason_invalid', reason=reason)
+
+
+# --- the source's escalations ------------------------------------------------------
+
+
+def _queue(project: Project) -> EscalationQueue:
+    return EscalationQueue(escalation_queue_dir(project.root))
+
+
+def _file(project: Project, task_id: str, *, level: int, summary: str) -> Escalation:
+    queue = _queue(project)
+    record = Escalation(
+        id=queue.make_id(task_id), task_id=task_id, agent_role='implementer',
+        severity='blocking', category=EscalationCategory.SCOPE_VIOLATION,
+        summary=summary, level=level,
+    )
+    queue.submit(record)
+    return record
+
+
+def _seed_escalations(world: World) -> list[Escalation]:
+    """S's two pending records in A, a resolved one, and B's record for the same id."""
+    pending = [
+        _file(world.a, world.source, level=0, summary='the files live in project B'),
+        _file(world.a, world.source, level=1, summary='promoted: still misfiled'),
+    ]
+    resolved = Escalation(
+        id=_queue(world.a).make_id(world.source), task_id=world.source, agent_role='implementer',
+        severity='blocking', category=EscalationCategory.SCOPE_VIOLATION, summary='old',
+    )
+    _queue(world.a).submit_resolved(
+        resolved, 'answered', resolved_by='interactive', resolution_class='addressed',
+    )
+    _file(world.dest, world.source, level=0, summary="project B's own task with S's id")
+    return pending
+
+
+def _write_escalation_port(project: Project, port: int) -> None:
+    (Path(project.root) / ORCHESTRATOR_CONFIG_NAME).write_text(f'escalation:\n  port: {port}\n')
+
+
+@pytest.mark.asyncio
+async def test_the_preview_lists_only_the_sources_pending_escalations_with_their_close(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack)
+    pending = _seed_escalations(world)
+    _write_escalation_port(world.a, 18123)
+
+    reply = await _preview(world)
+
+    listed = sorted(reply['open_escalations'], key=lambda row: row['id'])
+    assert [
+        (row['id'], row['level'], row['category'], row['summary']) for row in listed
+    ] == sorted(
+        (record.id, record.level, EscalationCategory.SCOPE_VIOLATION.value, record.summary)
+        for record in pending
+    )
+    for row in listed:
+        close = dict(row['close'])
+        assert f'{world.dest.project_id}:{_NEW}' in close.pop('resolution')
+        assert close == {
+            'escalation_id': row['id'],
+            'action': 'close_only',
+            'resolution_class': MOOT_TERMINAL_SUBJECT,
+            'project_root': world.a.root,
+        }
+    assert reply['escalation_server'] == {
+        'project_root': world.a.root, 'url': 'http://127.0.0.1:18123/mcp',
+    }
+    assert 'escalation_endpoint_unknown' not in _codes({'refusals': reply['warnings']})
+
+
+@pytest.mark.asyncio
+async def test_a_source_without_an_escalation_endpoint_is_warned_about(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack)
+    _seed_escalations(world)
+
+    reply = await _preview(world)
+
+    assert len(reply['open_escalations']) == 2
+    assert reply['escalation_server'] == {'project_root': world.a.root, 'url': None}
+    assert 'escalation_endpoint_unknown' in _codes({'refusals': reply['warnings']})
