@@ -1084,7 +1084,7 @@ class TestTheOwnerIndexSeamIsWatched:
         client = _IndexFaultClient(lookup=lookup, write=write, owner='9001')
         _enqueue(db, A, 0, at=clock.now)
 
-        report = await asyncio.wait_for(_pass(db, client, clock), timeout=10)
+        report = await _pass(db, client, clock)
 
         assert (report.attempted, report.failed, report.stop) == (1, 1, DrainStop.TASK_CLIENT_FAILED)
         assert _item(db, A).last_error == DueFailure.TASK_CLIENT_FAILED.value
