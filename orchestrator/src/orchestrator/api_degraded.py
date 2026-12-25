@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Final
 from escalation.categories import EscalationCategory
 from escalation.models import Escalation, Sentinel
 
+from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
 
 if TYPE_CHECKING:
@@ -25,6 +26,7 @@ __all__ = [
     'API_DEGRADED_SENTINEL',
     'ApiDegradedLifecycle',
     'api_degraded_l1',
+    'api_degraded_l2_text',
 ]
 
 logger = logging.getLogger(__name__)
@@ -34,6 +36,15 @@ API_DEGRADED_ROLE: Final = 'orchestrator-api-health'
 """In the harness sentinel namespace, so the born-at-L2 promotion may be filed under it."""
 
 _SUMMARY_LIMIT = 200
+
+_L2_ALARM = BornAtL2Alarm(
+    root_cause=API_DEGRADED_SENTINEL,
+    task_id=API_DEGRADED_SENTINEL,
+    role=API_DEGRADED_ROLE,
+    category=EscalationCategory.API_DEGRADED,
+    suggested_action='check_provider_status',
+    created_reason='api_degraded_open_past_l2_bound',
+)
 
 _RECOVERED = (
     'provider recovered: the api_health gate closed on consecutive successful '
@@ -81,16 +92,41 @@ def api_degraded_l1(
     )
 
 
+def api_degraded_l2_text(outage: ProviderOutage) -> tuple[str, str]:
+    """The born-at-L2's summary and detail once the outage has outlived its escape."""
+    summary = (
+        f'Provider degraded past the L2 bound since {outage.since.isoformat()}: '
+        f'{_stats_phrase(outage)}'
+    )
+    detail = '\n'.join([
+        f'The provider-health gate (api_health) has stayed degraded since '
+        f'{outage.since.isoformat()}, past {outage.escape_at.isoformat()} '
+        '(api_health.max_open_before_l2_hours after the trip).',
+        f'Latest evidence: {_stats_phrase(outage)} in the last {outage.stats.window_secs:.0f}s.',
+        '',
+        'Steward suppression has ended: the stewards of 5xx blocks now start. Dispatch stays '
+        'throttled to one probe while the gate is degraded.',
+        'This record resolves itself when the gate closes on two consecutive successful '
+        'invocations.',
+        'Operator kill switch: set api_health.enabled false (green tier, hot-reloadable) to '
+        'turn the breaker and every open-state effect off; the next invocation then resolves '
+        'this record.',
+    ])
+    return summary, detail
+
+
 class ApiDegradedLifecycle:
     """One process's ``api_degraded`` record, driven by each report's outage.
 
     Its whole state is whether this process has a record open for the current
-    outage.  Queue I/O happens only on a transition, and a failed transition
-    leaves that state as it was, so the next report retries it.
+    outage, and whether that record has been promoted.  Queue I/O happens only
+    on a transition, and a failed transition leaves that state as it was, so
+    the next report retries it.
     """
 
     def __init__(self) -> None:
         self._open = False
+        self._promoted = False
 
     def observe(
         self,
@@ -106,11 +142,13 @@ class ApiDegradedLifecycle:
         try:
             if outage is None:
                 _resolve_all_own(queue, _RECOVERED)
-                self._open = False
+                self._open = self._promoted = False
                 return
             if not self._open:
                 self._file_l1(queue, outage, filing_claimant_run_id)
                 self._open = True
+            if outage.escape_reached and not self._promoted:
+                self._promoted = self._promote(queue, outage, event_store, filing_claimant_run_id)
         except Exception:
             logger.warning(
                 'api_degraded lifecycle could not reach the escalation queue; '
@@ -130,6 +168,34 @@ class ApiDegradedLifecycle:
         )
         queue.submit(l1)
         logger.warning('api_degraded L1 %s filed: %s', l1.id, l1.summary)
+
+    @staticmethod
+    def _promote(
+        queue: EscalationQueue,
+        outage: ProviderOutage,
+        event_store: EventStore | None,
+        filing_claimant_run_id: str | None,
+    ) -> bool:
+        """Take or file the born-at-L2, then supersede the L1 with it; whether it is in place."""
+        l2_id = queue.find_pending_l2_by_root_cause(API_DEGRADED_SENTINEL)
+        if l2_id is None:
+            summary, detail = api_degraded_l2_text(outage)
+            filed = file_deduped_born_at_l2(
+                queue, _L2_ALARM, summary=summary, detail=detail,
+                event_store=event_store, filing_claimant_run_id=filing_claimant_run_id,
+            )
+            l2_id = None if filed is None else filed.id
+        if l2_id is None:
+            return False
+        for record in queue.get_by_task(
+            API_DEGRADED_SENTINEL, status='pending', level=1, agent_role=API_DEGRADED_ROLE,
+        ):
+            queue.resolve(
+                record.id,
+                f'superseded by {l2_id}: the provider is still degraded at the escape',
+                resolved_by=API_DEGRADED_ROLE, resolution_class='benign',
+            )
+        return True
 
 
 def _resolve_all_own(queue: EscalationQueue, resolution: str) -> None:
