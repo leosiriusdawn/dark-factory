@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import yaml
+from _verify_cache_test_units import build, run, rust_unit
 from click.testing import CliRunner
 
 from orchestrator.cli import main
 from orchestrator.verify_cache import keys, registry
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import store as units
 from orchestrator.verify_evidence import UnitTier
 
 _MODULE_KEY = keys.UnitKey.of('module:alpha:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:alpha', 'a' * 40)))
@@ -143,3 +148,129 @@ class TestVerifyCacheStatus:
         assert result.exit_code == 1, result.output
         assert 'Error:' in result.output, result.output
         assert '--config is required' in result.output, result.output
+
+
+def _units_status(cfg: Path, *flags: str):
+    return CliRunner().invoke(main, ['verify-cache', 'units', 'status', '--config', str(cfg), *flags])
+
+
+def _class_line(output: str, unit_class: str) -> str:
+    [line] = [line for line in output.splitlines() if line.startswith(f'{unit_class}:')]
+    return line
+
+
+def _record_runs(project: Path, *runs: docs.RecordedRun) -> None:
+    asyncio.run(units.TestUnitStore.of(project).record_runs(runs, host='runner-1', evidence_event_id=7, run_id='r'))
+
+
+class TestUnitsStatus:
+    """`orchestrator verify-cache units status` (plans/verify-result-cache-prd-a8-recorded-runs.md leaf A)."""
+
+    def test_an_empty_project_has_nothing_recorded_yet_and_creates_nothing(self, tmp_path):
+        result = _units_status(_config(tmp_path))
+
+        assert result.exit_code == 0, result.output
+        assert str(registry.registry_db_path(tmp_path)) in result.output, result.output
+        for unit_class in docs.TestUnitClass:
+            assert _class_line(result.output, unit_class) == f'{unit_class}: log — nothing recorded yet'
+        assert not (tmp_path / 'data').exists(), result.output
+
+    def test_json_says_nothing_recorded_yet_for_an_empty_project(self, tmp_path):
+        result = _units_status(_config(tmp_path), '--json')
+
+        assert result.exit_code == 0, result.output
+        status = json.loads(result.output)
+        assert status['nothing_recorded_yet'] is True
+        assert status['registry'] == str(registry.registry_db_path(tmp_path))
+        assert {name: (entry['state'], entry['nothing_recorded_yet']) for name, entry in status['classes'].items()} \
+            == {unit_class.value: ('log', True) for unit_class in docs.TestUnitClass}
+
+    def test_a_class_with_recordings_shows_its_state_and_counts(self, tmp_path):
+        now = datetime.now(UTC)
+        _record_runs(tmp_path, run(ran_at=now), run(rust_unit('beam::plate'), ran_at=now),
+                     run(rust_unit('beam::plate'), ran_at=now - timedelta(hours=1)))
+        asyncio.run(units.TestUnitStore.of(tmp_path).record_builds(
+            [build(built_at=now)], host='runner-1', evidence_event_id=7, run_id='r'))
+
+        result = _units_status(_config(tmp_path))
+
+        assert result.exit_code == 0, result.output
+        line = _class_line(result.output, 'rust')
+        assert line.startswith('rust: log;'), line
+        assert 'recordings 3 of 2 units, builds 1, pins 0' in line, line
+        assert 'nothing recorded yet' not in line, line
+        assert _class_line(result.output, 'infra') == 'infra: log — nothing recorded yet'
+
+    def test_json_counts_a_class_with_recordings(self, tmp_path):
+        _record_runs(tmp_path, run(ran_at=datetime.now(UTC)))
+
+        status = json.loads(_units_status(_config(tmp_path), '--json').output)
+
+        rust = status['classes']['rust']
+        assert (rust['recordings'], rust['units'], rust['builds'], rust['nothing_recorded_yet']) == (1, 1, 0, False)
+        assert status['nothing_recorded_yet'] is False
+
+    def test_a_class_with_a_record_and_no_rows_shows_zero_counts_not_nothing_recorded(self, tmp_path):
+        since = datetime.now(UTC).replace(microsecond=0) - timedelta(days=2)
+        record = units.ClassRecord(
+            unit_class=docs.TestUnitClass.INFRA, state=docs.ClassState.ON, state_since=since, period_start=since,
+            merge_verifies=11, checks=140, missed_inputs=(), returns_to_log=(), filings=(),
+            inhibition=units.Inhibition(units.InhibitionReason.ECONOMICS, since),
+        )
+        asyncio.run(units.TestUnitStore.of(tmp_path).write_class_record(record))
+
+        result = _units_status(_config(tmp_path))
+
+        line = _class_line(result.output, 'infra')
+        assert line.startswith(f'infra: on since {since.isoformat()};'), line
+        assert 'recordings 0 of 0 units' in line, line
+        assert f'clean period since {since.isoformat()}: 11 merge verifies, 140 checks' in line, line
+        assert f'inhibited (economics) since {since.isoformat()}' in line, line
+        assert 'nothing recorded yet' not in line, line
+
+    def test_each_pin_prints_with_its_task_and_age(self, tmp_path):
+        unit = rust_unit('beam::cantilever')
+        pin = units.Pin(
+            subject_kind=units.PinSubject.TEST_UNIT, subject=unit, unit_class=docs.TestUnitClass.RUST,
+            divergence=docs.DivergenceKind.MISSED_INPUT, task=units.TaskRef('dark_factory', 15451),
+            pinned_at=datetime.now(UTC) - timedelta(days=2, minutes=1),
+        )
+        asyncio.run(units.TestUnitStore.of(tmp_path).write_pin(pin))
+        asyncio.run(units.TestUnitStore.of(tmp_path).write_pin(dataclasses.replace(
+            pin, subject=rust_unit('beam::plate'), task=None, pinned_at=datetime.now(UTC) - timedelta(hours=3))))
+
+        result = _units_status(_config(tmp_path))
+
+        assert result.exit_code == 0, result.output
+        assert 'pins 2' in _class_line(result.output, 'rust'), result.output
+        lines = result.output.splitlines()
+        assert f'  pin test_unit {unit}: missed_input, task dark_factory#15451, 2d old' in lines, result.output
+        assert f'  pin test_unit {rust_unit("beam::plate")}: missed_input, not filed, 3h old' in lines, result.output
+
+    def test_each_host_prints_its_canary_and_streak(self, tmp_path):
+        failing = datetime.now(UTC).replace(microsecond=0)
+        store = units.TestUnitStore.of(tmp_path)
+        asyncio.run(store.write_host_record(units.HostRecord('runner-1', failing, None, 0)))
+        asyncio.run(store.write_host_record(units.HostRecord('runner-2', None, failing, 2)))
+
+        result = _units_status(_config(tmp_path))
+
+        lines = result.output.splitlines()
+        assert f'host runner-1: canary passed {failing.isoformat()}; 0 verifies in a row without the cache' in lines
+        assert f'host runner-2: canary FAILING since {failing.isoformat()}; 2 verifies in a row without the cache' \
+            in lines
+
+    def test_an_unreadable_registry_claims_no_counts(self, tmp_path):
+        db_path = registry.registry_db_path(tmp_path)
+        db_path.parent.mkdir(parents=True)
+        db_path.write_bytes(b'this is not a sqlite database' * 64)
+
+        text = _units_status(_config(tmp_path))
+        status = json.loads(_units_status(_config(tmp_path), '--json').output)
+
+        assert text.exit_code == 0, text.output
+        assert 'UNREADABLE' in text.output, text.output
+        assert 'nothing recorded yet' not in text.output, text.output
+        assert not any(line.startswith('rust:') for line in text.output.splitlines()), text.output
+        assert 'not a database' in status['unreadable']
+        assert 'classes' not in status
