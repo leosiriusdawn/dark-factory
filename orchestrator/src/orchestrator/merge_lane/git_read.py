@@ -12,8 +12,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from orchestrator.git_ops import GitOps, _run
-from orchestrator.git_run import GitQueryError
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import GitQueryError, run_in_worktree_triple
 
 
 class GitReadFailed(GitQueryError):
@@ -29,7 +29,7 @@ async def git_read_in(
     cwd: Path, command: list[str], *, input_text: str | None = None,
 ) -> str:
     """*command*'s stdout, run in *cwd*; a non-zero exit raises :class:`GitReadFailed`."""
-    rc, out, err = await _run(command, cwd=cwd, input_text=input_text)
+    rc, out, err = await run_in_worktree_triple(command, cwd=cwd, input_text=input_text)
     if rc != 0:
         raise GitReadFailed(command, err)
     return out
@@ -54,7 +54,7 @@ async def resolve_commit_or_none_in(cwd: Path, rev: str) -> str | None:
     Any other git failure raises :class:`GitReadFailed`.
     """
     command = ['git', 'rev-parse', '--verify', '--quiet', '--end-of-options', f'{rev}^{{commit}}']
-    rc, out, err = await _run(command, cwd=cwd)
+    rc, out, err = await run_in_worktree_triple(command, cwd=cwd)
     if rc == 0:
         return out.strip()
     if rc == 1:
@@ -72,7 +72,7 @@ async def is_ancestor_or_raise(
     for callers that must report why git could not answer.
     """
     command = ['git', 'merge-base', '--is-ancestor', ancestor, descendant]
-    rc, _, err = await _run(command, cwd=git_ops.project_root)
+    rc, _, err = await run_in_worktree_triple(command, cwd=git_ops.project_root)
     if rc in (0, 1):
         return rc == 0
     raise GitReadFailed(command, err)

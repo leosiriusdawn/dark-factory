@@ -222,8 +222,8 @@ from shared.storm_counter import StormCounter
 
 from orchestrator.branch_stack import StackRecordState
 from orchestrator.config import RecoveryEmissionConfig
-from orchestrator.git_ops import CitationPatternInvalid, _run, task_citation_pattern
-from orchestrator.git_run import GitQueryError
+from orchestrator.git_ops import CitationPatternInvalid, task_citation_pattern
+from orchestrator.git_run import GitQueryError, run_in_worktree_triple
 from orchestrator.merge_lane.branch_landing import branch_landing_membership
 from orchestrator.merge_lane.git_read import git_read
 
@@ -257,7 +257,7 @@ async def _classify_patch_containment(
     head: str, upstream: str, git_ops: GitOps, *, limit: str | None = None,
 ) -> PatchContainment:
     """``git cherry <upstream> <head> [<limit>]``: *limit* drops every commit it reaches."""
-    rc, out, _ = await _run(
+    rc, out, _ = await run_in_worktree_triple(
         ['git', 'cherry', upstream, head, *([limit] if limit is not None else [])],
         cwd=git_ops.project_root,
     )

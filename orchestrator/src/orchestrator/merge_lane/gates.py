@@ -37,7 +37,8 @@ from shared.storm_counter import StormCounter
 
 from orchestrator import plan_descope
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps, _run
+from orchestrator.git_ops import _INDEX_LOCK_STALE_FLOOR_S, GitOps
+from orchestrator.git_run import run_in_worktree_triple
 from orchestrator.index_lock_liveness import GitProcessScan, diagnose_index_lock
 from orchestrator.merge_lane.branch_range import (
     BranchRange,
@@ -838,7 +839,7 @@ async def _resolve_second_parent(git_ops: GitOps, sha: str) -> str | None:
     next tier (``merged_branch_tip`` or ``req.snapshot_tip``).
     """
     try:
-        rc, out, _err = await _run(
+        rc, out, _err = await run_in_worktree_triple(
             ['git', 'rev-parse', f'{sha}^2'],
             cwd=git_ops.project_root,
         )
@@ -883,7 +884,7 @@ async def _commit_is_linear(git_ops: GitOps, sha: str) -> bool:
     legacy HEAD check to avoid masking a real drop).
     """
     try:
-        rc, out, _err = await _run(
+        rc, out, _err = await run_in_worktree_triple(
             ['git', 'rev-list', '--parents', '-n', '1', sha],
             cwd=git_ops.project_root,
         )
@@ -1596,7 +1597,7 @@ async def _rename_pairs(
     Returns ``None`` — never a partial list — on rc != 0, so every caller
     can tell "git could not answer" from "git answered: no renames".
     """
-    rc, out, err = await _run(
+    rc, out, err = await run_in_worktree_triple(
         ['git', 'diff', '-M', '--name-status', from_ref, to_ref],
         cwd=git_ops.project_root,
     )
@@ -1669,17 +1670,17 @@ async def _branch_delta_survives(
     branch hunk's three context lines yields a flag (measured: an edit
     three lines away still reverse-applies cleanly).  A blob that is not
     valid UTF-8 — binary, or text in a legacy encoding — cannot reach step
-    3 at all, because ``_run`` decodes stdout strictly; the read is
+    3 at all, because ``run_in_worktree_triple`` decodes stdout strictly; the read is
     therefore guarded and flags.  (Step 3 is reached only when step 2
     failed, i.e. main also edited it — a binary file the branch alone
     touched suppresses at step 2 without a read.)  A third follows from
-    ``_run`` stripping stdout: a patch whose final context line carries
+    ``run_in_worktree_triple`` stripping stdout: a patch whose final context line carries
     trailing whitespace loses it and will not apply — again a flag, never
     a silent suppression.  A fourth is step 2's asymmetry: OID equality
     proves survival but inequality proves nothing, so it may only
     short-circuit toward True.
     """
-    rc, patch, err = await _run(
+    rc, patch, err = await run_in_worktree_triple(
         ['git', 'diff', f'{before[0]}:{before[1]}', f'{after[0]}:{after[1]}'],
         cwd=git_ops.project_root,
     )
@@ -1691,7 +1692,7 @@ async def _branch_delta_survives(
             rc, err.strip(), task_id or '<unknown>',
         )
         return False
-    rc, _oid, err = await _run(
+    rc, _oid, err = await run_in_worktree_triple(
         ['git', 'rev-parse', '--verify', f'{merged[0]}:{merged[1]}'],
         cwd=git_ops.project_root,
     )
@@ -1710,7 +1711,7 @@ async def _branch_delta_survives(
     # ``--quiet`` implies ``--exit-code`` and prints nothing, so this asks
     # "are these two blobs identical?" without decoding either — the one
     # question about an undecodable payload that can still be answered.
-    rc, _out, _err = await _run(
+    rc, _out, _err = await run_in_worktree_triple(
         ['git', 'diff', '--quiet',
          f'{after[0]}:{after[1]}', f'{merged[0]}:{merged[1]}'],
         cwd=git_ops.project_root,
@@ -1719,7 +1720,7 @@ async def _branch_delta_survives(
         return True
 
     try:
-        rc, blob, err = await _run(
+        rc, blob, err = await run_in_worktree_triple(
             ['git', 'show', f'{merged[0]}:{merged[1]}'],
             cwd=git_ops.project_root,
         )
@@ -1741,7 +1742,7 @@ async def _branch_delta_survives(
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
-        # ``_run`` returns ``stdout.decode().strip()``, and ``git apply``
+        # ``run_in_worktree_triple`` returns ``stdout.decode().strip()``, and ``git apply``
         # rejects a patch with no final newline as "corrupt patch at line
         # N".  Re-terminate rather than reaching for an unstripped runner.
         (tmp / 'delta.patch').write_text(patch + '\n')
@@ -1752,7 +1753,7 @@ async def _branch_delta_survives(
         staged = tmp / after[1]
         staged.parent.mkdir(parents=True, exist_ok=True)
         staged.write_text(blob)
-        rc, _, _ = await _run(
+        rc, _, _ = await run_in_worktree_triple(
             ['git', 'apply', '--check', '-R', '-p1', 'delta.patch'], cwd=tmp,
         )
     return rc == 0
@@ -1879,7 +1880,7 @@ async def _check_plan_targets_in_tree(
 
     # Shared baseline: what the branch and main diverged from.  Subtracting
     # main-side change below is anchored here.
-    rc, base_out, base_err = await _run(
+    rc, base_out, base_err = await run_in_worktree_triple(
         ['git', 'merge-base', task_head, main_sha],
         cwd=git_ops.project_root,
     )
@@ -1896,7 +1897,7 @@ async def _check_plan_targets_in_tree(
     # Files the branch itself ADDED or MODIFIED since the merge-base.  A
     # legitimately-dropped path the branch never touched (e.g. sibling-moved
     # on main) is absent here, so the intersection below excludes it.
-    rc, changed_out, changed_err = await _run(
+    rc, changed_out, changed_err = await run_in_worktree_triple(
         [
             'git', 'diff', '--name-only', '--no-renames',
             '--diff-filter=AM', base, task_head,
@@ -1913,7 +1914,7 @@ async def _check_plan_targets_in_tree(
         return DropGuardResult()
     branch_changed = {ln.strip() for ln in changed_out.splitlines() if ln.strip()}
 
-    rc, out, err = await _run(
+    rc, out, err = await run_in_worktree_triple(
         [
             'git', 'diff', '--name-only', '--no-renames',
             '--diff-filter=D', task_head, merge_commit_sha,
@@ -2034,7 +2035,7 @@ async def resolve_already_landed_branch(
     failing closed: it would propagate out of the already-failing
     ``_submit_to_merge_queue`` arm and take down the entire merge submission
     for what is a purely advisory recognition step.  And the probes really do
-    raise: ``_run`` raises ``git_run.py::WorktreeMissing`` when ``cwd`` is gone, and
+    raise: ``run_in_worktree_triple`` raises ``git_run.py::WorktreeMissing`` when ``cwd`` is gone, and
     every ``git_ops`` probe can surface an unexpected error of its own.
 
     ``asyncio.CancelledError`` is re-raised: cancellation is not a git error
@@ -2175,7 +2176,7 @@ async def _resolve_already_landed_branch(
         return None
 
     # --- signal 1: the range is measurably EMPTY ---------------------------
-    rc, out, err = await _run(
+    rc, out, err = await run_in_worktree_triple(
         ['git', 'rev-list', '--count', f'{base_sha}..{branch_head}'],
         cwd=git_ops.project_root,
     )
@@ -2227,7 +2228,7 @@ async def _resolve_already_landed_branch(
     # revert of one.  Defence in depth: see `_REVERT_SUBJECT_RE` for why
     # neither probe answers with a revert today, and why a revert that did
     # answer would pass every later signal.
-    rc, subject, err = await _run(
+    rc, subject, err = await run_in_worktree_triple(
         ['git', 'log', '-1', '--format=%s', landed_sha],
         cwd=git_ops.project_root,
     )
@@ -2516,7 +2517,7 @@ async def _rename_pair_for(
     :func:`_resolve_renamed_plan_path`, which fails CLOSED on it rather
     than falling through to the basename heuristic on unmeasured evidence.
     """
-    rc, del_out, del_err = await _run(
+    rc, del_out, del_err = await run_in_worktree_triple(
         ['git', 'log', '--diff-filter=D', '-1', '--format=%H', branch_head, '--', path],
         cwd=git_ops.project_root,
     )
@@ -2534,7 +2535,7 @@ async def _rename_pair_for(
     if not del_sha:
         return None
 
-    rc, show_out, show_err = await _run(
+    rc, show_out, show_err = await run_in_worktree_triple(
         ['git', 'show', '--name-status', '-M', '--format=', del_sha],
         cwd=git_ops.project_root,
     )
@@ -2578,7 +2579,7 @@ async def _path_existed_in_branch_history(
     Fails CLOSED: a git error returns ``False``, so the heuristic is not
     consulted on evidence we could not measure.
     """
-    rc, out, err = await _run(
+    rc, out, err = await run_in_worktree_triple(
         ['git', 'log', '-1', '--format=%H', branch_head, '--', norm],
         cwd=git_ops.project_root,
     )
@@ -2953,7 +2954,7 @@ async def _check_plan_files_touched_in_branch(
         nonlocal tree_listing, tree_listing_failed
         if tree_listing is not None or tree_listing_failed:
             return tree_listing
-        rc, out, err = await _run(
+        rc, out, err = await run_in_worktree_triple(
             ['git', 'ls-tree', '-r', '--name-only', branch_head],
             cwd=git_ops.project_root,
         )
@@ -2994,7 +2995,7 @@ async def _check_plan_files_touched_in_branch(
         # existence oracle: cat-file returns 128 for BOTH a missing path
         # and a bad rev, so it cannot distinguish "the declared path is
         # stale" from "we could not measure anything".
-        rc, ls_out, ls_err = await _run(
+        rc, ls_out, ls_err = await run_in_worktree_triple(
             ['git', 'ls-tree', branch_head, '--', norm],
             cwd=git_ops.project_root,
         )
@@ -3109,7 +3110,7 @@ async def _attribute_rebase_drops(
     if branch is None or not entries:
         return {}
     try:
-        dropped = await RebaseDropLedger(git_ops.project_root, _run).dropped_of(branch)
+        dropped = await RebaseDropLedger(git_ops.project_root, run_in_worktree_triple).dropped_of(branch)
     except Exception as exc:
         logger.warning(
             'plan-files-touched: could not read rebase drops task_id=%s branch=%s: %s',
@@ -3616,7 +3617,7 @@ async def _check_post_merge_equivalence(
         )
         return []
     else:
-        rc, head_out, head_err = await _run(
+        rc, head_out, head_err = await run_in_worktree_triple(
             ['git', 'rev-parse', 'HEAD'], cwd=task_worktree,
         )
         if rc != 0:
@@ -3632,7 +3633,7 @@ async def _check_post_merge_equivalence(
     # Determine the branch's touched set against the merge-base with the
     # PRE-merge main tip (main_sha).  Using main_sha rather than advanced_sha
     # lets us subtract main-side change below and stays rebase-robust.
-    rc, mb_out, mb_err = await _run(
+    rc, mb_out, mb_err = await run_in_worktree_triple(
         ['git', 'merge-base', branch_head, main_sha],
         cwd=git_ops.project_root,
     )
@@ -3646,7 +3647,7 @@ async def _check_post_merge_equivalence(
         return []
     base_sha = mb_out.strip()
 
-    rc, touched_out, touched_err = await _run(
+    rc, touched_out, touched_err = await run_in_worktree_triple(
         [
             'git', 'diff', '--name-only', '--no-renames',
             base_sha, branch_head,
@@ -3676,7 +3677,7 @@ async def _check_post_merge_equivalence(
     # advanced main past main_sha, main_touched may be a subset of what main
     # really changed, making the gate slightly more conservative (a rare
     # re-introduced FP) but never masking a drop — the safe direction.
-    rc, main_touched_out, main_touched_err = await _run(
+    rc, main_touched_out, main_touched_err = await run_in_worktree_triple(
         [
             'git', 'diff', '--name-only', '--no-renames',
             base_sha, main_sha,
@@ -3705,7 +3706,7 @@ async def _check_post_merge_equivalence(
         return []
 
     # Compare branch_head vs advanced_sha restricted to the surviving paths.
-    rc, out, err = await _run(
+    rc, out, err = await run_in_worktree_triple(
         [
             'git', 'diff', '--name-only', '--no-renames',
             branch_head, advanced_sha, '--', *compare_set,
@@ -3810,7 +3811,7 @@ async def _rebase_delta_touched_overlap(
         return _OVERLAP_GIT_ERROR_SENTINEL
 
     # 1. Resolve branch HEAD
-    rc, head_out, head_err = await _run(
+    rc, head_out, head_err = await run_in_worktree_triple(
         ['git', 'rev-parse', 'HEAD'], cwd=task_worktree,
     )
     if rc != 0:
@@ -3823,7 +3824,7 @@ async def _rebase_delta_touched_overlap(
     branch_head = head_out.strip()
 
     # 2. merge-base(branch_head, rebased_from) → common fork point
-    rc, mb_out, mb_err = await _run(
+    rc, mb_out, mb_err = await run_in_worktree_triple(
         ['git', 'merge-base', branch_head, rebased_from],
         cwd=git_ops.project_root,
     )
@@ -3838,7 +3839,7 @@ async def _rebase_delta_touched_overlap(
     base = mb_out.strip()
 
     # 3. branch_touched: files the branch changed since the fork point
-    rc, bt_out, bt_err = await _run(
+    rc, bt_out, bt_err = await run_in_worktree_triple(
         [
             'git', 'diff', '--name-only', '--no-renames',
             base, branch_head,
@@ -3859,7 +3860,7 @@ async def _rebase_delta_touched_overlap(
         return []
 
     # 4. intervening: files changed on main from rebased_from to rebased_onto
-    rc, iv_out, iv_err = await _run(
+    rc, iv_out, iv_err = await run_in_worktree_triple(
         [
             'git', 'diff', '--name-only', '--no-renames',
             rebased_from, rebased_onto,
@@ -3979,7 +3980,7 @@ async def _same_tree(git_ops: GitOps, a: str, b: str) -> bool:
     """
     if not a or not b:
         return False
-    rc, out, _ = await _run(
+    rc, out, _ = await run_in_worktree_triple(
         ['git', 'rev-parse', f'{a}^{{tree}}', f'{b}^{{tree}}'],
         cwd=git_ops.project_root,
     )
