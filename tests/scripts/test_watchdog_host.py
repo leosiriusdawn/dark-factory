@@ -96,6 +96,7 @@ def closed_port() -> int:
         return probe.getsockname()[1]
 
 
+@pytest.mark.medium
 class TestHttpStatus:
     @pytest.mark.parametrize("status", [200, 503])
     def test_any_http_answer_is_its_status(self, status: int) -> None:
@@ -270,6 +271,7 @@ PAGE = Page(
 )
 
 
+@pytest.mark.medium
 class TestFilePage:
     @pytest.fixture
     def queue_dir(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -317,6 +319,7 @@ def git(repo: Path, *args: str, when: int) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, env=env)
 
 
+@pytest.mark.medium
 class TestNewestCommitEpoch:
     def test_the_newest_commit_touching_the_paths_is_its_committer_epoch(
         self, tmp_path: Path
