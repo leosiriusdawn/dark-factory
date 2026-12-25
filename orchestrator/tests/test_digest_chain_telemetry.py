@@ -59,8 +59,14 @@ def _in_window(hour: int) -> str:
     return f'2026-05-10T{hour:02d}:00:00+00:00'
 
 
-def _read(db_path: Path) -> ChainTelemetry:
+def _read_result(db_path: Path) -> ChainTelemetry | None:
     return asyncio.run(digest.chain_telemetry_in_window(db_path, _WINDOW_START, _WINDOW_END))
+
+
+def _read(db_path: Path) -> ChainTelemetry:
+    telemetry = _read_result(db_path)
+    assert telemetry is not None, 'the chain telemetry read failed'
+    return telemetry
 
 
 def _row_id(db_path: Path, data: str) -> int:
@@ -114,9 +120,12 @@ class TestChainTelemetryInWindow:
         assert telemetry.items_landed_via_chain == 1, f'{telemetry=}'
 
     def test_other_event_types_are_ignored(self, tmp_path: Path) -> None:
+        # A merge_attempt is read for its main_health_red rows only, so its
+        # verify-shaped keys count nowhere.
         db_path = tmp_path / 'events.db'
         _seed_chain_events_db(db_path, [
-            (_in_window(1), 'run-a', 'merge_attempt', {'chain_items': 2, 'passed': True}),
+            (_in_window(1), 'run-a', 'merge_attempt',
+             {'outcome': 'done', 'chain_items': 2, 'passed': True}),
             (_in_window(2), 'run-a', 'speculative_merge', {'landed_via_chain': 1}),
         ])
         assert _read(db_path) == ChainTelemetry(), f'{_read(db_path)=}'
@@ -135,24 +144,26 @@ class TestChainTelemetryInWindow:
         assert _read(db_path) == ChainTelemetry()
         assert not db_path.exists(), 'chain_telemetry_in_window must not create a stub DB file'
 
-    def test_schema_less_db_returns_neutral_value_with_one_warning(
+    def test_schema_less_db_reads_as_unavailable_with_one_warning(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
+        # A failed read is not an empty window: None, never ChainTelemetry().
         db_path = tmp_path / 'schema-less.db'
         sqlite3.connect(str(db_path)).close()
         with caplog.at_level(logging.WARNING, logger='orchestrator.digest'):
-            telemetry = _read(db_path)
-        assert telemetry == ChainTelemetry(), f'{telemetry=}'
+            telemetry = _read_result(db_path)
+        assert telemetry is None, f'{telemetry=}'
         warnings = _digest_warnings(caplog)
         assert len(warnings) == 1, f'{[r.message for r in warnings]}'
 
     @pytest.mark.parametrize('corrupt', ['{not json', '[2, 3]'], ids=['unparseable', 'not-an-object'])
-    def test_corrupt_payload_reads_neutral_and_warns_naming_the_row(
+    def test_corrupt_payload_reads_as_unavailable_and_warns_naming_the_row(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture, corrupt: str,
     ) -> None:
         # The read model owns the malformed-row rule once: a row the producer
         # could not have written is named, never skipped (amendment
-        # esc-10621-2 (a)). The digest maps it to its neutral section.
+        # esc-10621-2 (a)). The digest maps it to an unavailable section, so
+        # a failed read cannot pass for a clean window.
         db_path = tmp_path / 'events.db'
         _seed_chain_events_db(db_path, [
             (_in_window(1), 'run-a', 'merge_verify', {'chain_items': 2, 'passed': True}),
@@ -161,8 +172,8 @@ class TestChainTelemetryInWindow:
         ])
         corrupt_id = _row_id(db_path, corrupt)
         with caplog.at_level(logging.WARNING, logger='orchestrator.digest'):
-            telemetry = _read(db_path)
-        assert telemetry == ChainTelemetry(), f'{telemetry=}'
+            telemetry = _read_result(db_path)
+        assert telemetry is None, f'{telemetry=}'
         warnings = _digest_warnings(caplog)
         assert len(warnings) == 1, f'{[r.getMessage() for r in warnings]}'
         assert f'events row {corrupt_id}' in warnings[0].getMessage(), warnings[0].getMessage()
@@ -187,7 +198,7 @@ def _section(md: str) -> str:
     return md.split(_SECTION, 1)[1].split('\n## ', 1)[0]
 
 
-def _render(telemetry: ChainTelemetry) -> str:
+def _render(telemetry: ChainTelemetry | None) -> str:
     inputs = _make_digest_inputs()
     inputs.chain_telemetry = telemetry
     return digest.render_digest_markdown(inputs)
@@ -237,6 +248,21 @@ class TestRenderDigestChainTelemetrySection:
         assert re.search(r'^- Items landed per deep verify: n/a$', section, re.MULTILINE), section
         assert re.search(r'^- Deep-fail rate: n/a$', section, re.MULTILINE), section
         assert re.search(r'^- Excluded legacy depth>=2 events: 0$', section, re.MULTILINE), section
+
+    def test_a_failed_read_renders_unavailable_not_zero(self, tmp_path: Path) -> None:
+        # A malformed merge_attempt names its row in the read model; the
+        # digest must not then print the canary stop-rule line as 0 of 0.
+        db_path = tmp_path / 'events.db'
+        _seed_canary_rows(db_path)
+        _seed_chain_events_db(db_path, [(_in_window(7), 'run-a', 'merge_attempt', {'task': 't'})])
+
+        section = _section(_render(_read_result(db_path)))
+
+        assert _line(
+            section, r'^_unavailable: chain telemetry could not be read .*; the orchestrator log names why_$',
+        ), section
+        assert not _line(section, r'^- '), section
+        assert not _line(section, r'^_none_$'), section
 
     def test_section_sits_between_rollup_and_stale_lanes(self) -> None:
         md = _render(ChainTelemetry())
