@@ -9473,12 +9473,12 @@ class Scheduler:
     async def _persist_files_metadata(
         self, task_id: str, files: list[str],
     ) -> frozenset[str] | None:
-        """Persist file-level paths as ``metadata['files']`` via a
-        Stage-2-preserving read-modify-write.
+        """Persist file-level paths as ``metadata['files']`` alone, in merge mode.
 
-        Sibling keys attached by Stage-2 reconciliation (``memory_hints``,
-        ``_causation_id``) survive because the merge policy is
-        ``{**fresh_md, 'files': honest}`` — existing keys win except ``files``.
+        Merge mode keeps every key the payload omits: Stage-2's
+        ``memory_hints`` and ``_causation_id``, and the passthrough-only
+        records fused-memory refuses to receive through ``update_task``
+        (``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_PASSTHROUGH_ONLY_REFUSALS``).
 
         ``files`` must be file-level paths (not depth-coarsened module paths).
         Directory entries are stripped via ``sanitize_files_for_persist`` so that the
@@ -9494,8 +9494,6 @@ class Scheduler:
         have already applied the in-memory narrowing should continue even when
         the durable write fails (reconcile/next-plan will retry).
         """
-        fresh = await self.get_task(task_id)
-        fresh_md = (fresh.get('metadata') or {}) if isinstance(fresh, dict) else {}
         honest = sanitize_files_for_persist(files)
         dropped = sorted(set(files) - set(honest))
         if dropped:
@@ -9509,9 +9507,8 @@ class Scheduler:
                 'ies' if len(dropped) > 1 else 'y',
                 dropped,
             )
-        merged = {**fresh_md, 'files': honest}
         try:
-            await self.update_task(task_id, merged, metadata_mode='merge')
+            await self.update_task(task_id, {'files': honest}, metadata_mode='merge')
         except MetadataWriteFailed as exc:
             logger.warning(
                 'Task %s: metadata.files persist failed (non-critical — '
@@ -9775,8 +9772,8 @@ class Scheduler:
             # widen cannot leave metadata.files under-declared.  Mirrors commit
             # 4e6e501cc5's _write_module_cache hoist (below).  Best-effort:
             # in-memory refinement already applied; return True even on update
-            # failure.  Shares the same read-modify-write logic as the requeue
-            # branch (see _persist_files_metadata below).
+            # failure.  The same persist as the requeue branch
+            # (_persist_files_metadata).
             recorded = await self._persist_files_metadata(task_id, files_to_persist)
             # Emit set_to_plan to signal the DURABLE persist (lock_released
             # above signals the in-memory release; this signals durability).
@@ -9845,13 +9842,6 @@ class Scheduler:
         logger.warning(
             f'Task {task_id} needs modules {needed} but locks unavailable. Requeuing.'
         )
-        # Read-modify-write so memory_hints / _causation_id attached by Stage-2
-        # reconciliation survive the blast-radius-failure files write (task 1511).
-        # get_task already swallows MCP errors → None, so the isinstance guard
-        # degrades gracefully to the prior {'files': files_to_persist} write
-        # (see _persist_files_metadata).  This is intentionally backend-only —
-        # the scheduler holds no per-task in-memory metadata to merge with.
-        # Merge policy: {**fresh_md, 'files': honest} — Stage-2 sibling keys survive.
         recorded = await self._persist_files_metadata(task_id, files_to_persist)
         # Cache expanded modules in memory so _get_modules uses them on retry
         self._write_module_cache(task_id, needed_modules, source_files=recorded)

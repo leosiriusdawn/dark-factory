@@ -347,7 +347,7 @@ class FakeMetadataBackend:
     - the scheduler-side ``metadata.files`` persist that
       ``scheduler.py::Scheduler.handle_blast_radius_expansion(persist_files=...)``
       performs via ``scheduler.py::Scheduler._persist_files_metadata``, whose
-      ``merged = {**fresh_md, 'files': honest}`` (where
+      merge-mode ``{'files': honest}`` (where
       ``honest = sanitize_files_for_persist(files)``) is reached from BOTH the
       successful-refinement branch and the lock-conflict/requeue branch
       (task 2868) of ``handle_blast_radius_expansion``.  The only non-persist
@@ -360,12 +360,7 @@ class FakeMetadataBackend:
       exactly as stored.  A refused write is recorded and leaves the blob
       untouched, like a set ``refusal`` below.
 
-    NOT modelled: the write-authority floor on the blast-radius persist.
-    ``_persist_files_metadata`` sends that whole ``merged`` blob in merge mode,
-    so production refuses it on a task carrying a passthrough-only key and
-    keeps the old ``files`` until task 15389 narrows it to ``{'files': honest}``.
-    This fake persists ``files`` either way, which is the post-15389 behaviour.
-    Also not modelled: the status-owned (``deferral``, ``cancel_reason``) and
+    NOT modelled: the status-owned (``deferral``, ``cancel_reason``) and
     ``declared_scope`` floors, because an unchanged echo of those passes in
     production too; the corrupt-existing-blob guard (``'merge'``/``'additive'``
     raise ``TaskmasterError`` rather than clobber a non-dict blob), the legacy
