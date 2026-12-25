@@ -21,6 +21,8 @@ from orchestrator.merge_lane.harness_gate_would_take import (
 from orchestrator.narrow_gate_class import ChangedPath
 from orchestrator.verify import VerifyResult
 
+pytestmark = pytest.mark.medium
+
 _HARNESS_GLOBS = ('tests/infra/*', 'scripts/*', 'hooks/*')
 
 

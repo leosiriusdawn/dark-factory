@@ -42,6 +42,7 @@ from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
     Any,
+    Final,
     Generic,
     Literal,
     NamedTuple,
@@ -4884,6 +4885,9 @@ def _no_tests_ran_verdict(
     return _no_tests_ran_fail(result, py_files)
 
 
+PIPELINE_GUARD_SCRIPT: Final = Path('scripts/verify-pipeline-guard.sh')
+
+
 async def _verify_pipeline_guard_requires_full_gate(
     worktree: Path,
     changed_files: list[str],
@@ -4912,7 +4916,7 @@ async def _verify_pipeline_guard_requires_full_gate(
     Mirrors GitOps._provision_reify_debug_port (the canonical cross-repo seam).
     """
     try:
-        script = worktree / 'scripts' / 'verify-pipeline-guard.sh'
+        script = worktree / PIPELINE_GUARD_SCRIPT
         if not script.exists() or not changed_files:
             return False
         from orchestrator.git_ops import _run  # lazy, mirrors verify_failure_is_preexisting_on_main

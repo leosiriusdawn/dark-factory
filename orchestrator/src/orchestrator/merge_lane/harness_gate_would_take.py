@@ -5,18 +5,23 @@ shared/src/shared/run_events.py::EventType.merge_gate_would_take.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Final
 
+from shared.git_async import GitResult, run_git
+
 from orchestrator.merge_lane.shadow import parse_per_test_results, select_failed_run_all_members
-from orchestrator.verify import VerifyResult
+from orchestrator.narrow_gate_class import ChangedPath, shape_miss
+from orchestrator.verify import PIPELINE_GUARD_SCRIPT, VerifyResult
 
 MANIFEST_PATH: Final = Path('scripts/harness-lane-paths.txt')
 WOULD_TAKE_HARNESS_GATE: Final = 'harness_gate'
 LIST_CAP: Final = 100
+GUARD_TIMEOUT_SECS: Final = 60.0
 
 
 class RedClass(StrEnum):
@@ -89,3 +94,76 @@ def _red_class(passed: bool, nextest_failures: list[str], run_all_failures: list
     if run_all_failures:
         return RedClass.RUN_CLASS
     return RedClass.UNDETERMINED
+
+
+@dataclass(frozen=True)
+class HarnessOnlyDiff:
+    """A delta every path of which is harness and none of which the pipeline guard lists."""
+
+    changed_paths: tuple[str, ...]
+    allowlist: HarnessAllowlist
+    guard_requires_full_gate: bool | None
+    guard_match: str
+
+    def event_data(self) -> dict[str, object]:
+        return {
+            'manifest': str(MANIFEST_PATH),
+            'include': list(self.allowlist.include),
+            'exclude': list(self.allowlist.exclude),
+            'changed_paths': list(self.changed_paths[:LIST_CAP]),
+            'changed_count': len(self.changed_paths),
+            'guard_requires_full_gate': self.guard_requires_full_gate,
+            'guard_match': self.guard_match,
+        }
+
+
+async def classify_harness_delta(
+    root: Path,
+    delta: Sequence[ChangedPath],
+    allowlist: HarnessAllowlist,
+    *,
+    guard_timeout_secs: float = GUARD_TIMEOUT_SECS,
+) -> HarnessOnlyDiff | None:
+    """The delta as a HarnessOnlyDiff, or None unless every check holds; pure checks run before any fork."""
+    if not delta or not all(_is_harness_change(change, allowlist) for change in delta):
+        return None
+    paths = tuple(sorted(change.path for change in delta))
+    if not all((root / path).is_file() for path in paths):
+        return None
+    listed = await _listed_paths(root, guard_timeout_secs)
+    if listed is None or listed.intersection(paths):
+        return None
+    requires_full_gate, match = await _literal_guard_answer(root, paths, guard_timeout_secs)
+    return HarnessOnlyDiff(paths, allowlist, requires_full_gate, match)
+
+
+def _is_harness_change(change: ChangedPath, allowlist: HarnessAllowlist) -> bool:
+    return shape_miss(change) is None and allowlist.admits(change.path)
+
+
+async def _listed_paths(root: Path, timeout: float) -> frozenset[str] | None:
+    result = await _run_guard(root, ['--list'], timeout)
+    if result is None or not result.ok:
+        return None
+    return frozenset(line.strip() for line in result.stdout.splitlines() if line.strip())
+
+
+async def _literal_guard_answer(root: Path, paths: Sequence[str], timeout: float) -> tuple[bool | None, str]:
+    result = await _run_guard(root, ['requires-full-gate', *paths], timeout)
+    if result is None or result.timed_out:
+        return None, ''
+    if result.returncode == 0:
+        return True, next(iter(result.stdout.splitlines()), '')
+    if result.returncode == 1:
+        return False, ''
+    return None, ''
+
+
+async def _run_guard(root: Path, args: Sequence[str], timeout: float) -> GitResult | None:
+    script = root / PIPELINE_GUARD_SCRIPT
+    if not script.is_file():
+        return None
+    try:
+        return await run_git([str(script), *args], cwd=root, timeout=timeout, bounded=False, input_text='')
+    except OSError:
+        return None
