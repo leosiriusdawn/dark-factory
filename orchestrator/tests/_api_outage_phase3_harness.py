@@ -22,7 +22,13 @@ The cast:
   529 kill while DOWN and passes while UP;
 - a steward-eligible member, arriving at ``T_ARRIVE`` after the trip, whose
   implementer meets a mid-session 529 on every iteration while DOWN, so its
-  iterations-exhausted block is 5xx-attributed and its steward is deferred.
+  iterations-exhausted block is 5xx-attributed and its steward is deferred;
+- two watchdog members, whose implementer calls run through the REAL
+  ``invoke_agent`` and the real CLI watchdog against a scripted child
+  (``_scaled_watchdog_cli``): one, present from t=0, starts its session and
+  then goes silent under the 529 on every DOWN dispatch; the other, arriving at
+  ``T_ARRIVE``, wedges before startup on its first dispatch whatever the
+  provider, and follows the provider after that.
 
 A pending API-attributed L1, seeded before the first tick for a task outside
 the cast, stands for an earlier run's cap exhaust, so a watcher rotation is
@@ -32,7 +38,8 @@ checkpoints: the first settle that finds the steward-eligible member deferring
 pass stops at the loop's first sleep. The watcher's own invocation reaches the
 same provider boundary through ``orchestrator.harness.invoke_agent``.
 
-Only the steward-eligible member has a steward factory. Its stewards resolve
+Only the steward-eligible member and the wedging watchdog member have a
+steward factory. Its stewards resolve
 the pending L0, and each factory call records whether the gate was degraded.
 Every other member has none, so an unexpected block files an L1 the gate's
 census catches.
@@ -66,6 +73,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum, StrEnum
 from pathlib import Path
 from types import MappingProxyType
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -80,6 +88,7 @@ from _api_outage_sim import (
     healthy_implementer_result,
     incident_529_result,
     one_step_plan,
+    open_config_dir,
     open_lane,
     package_default_config,
     seed_task_branch,
@@ -90,6 +99,7 @@ from _api_outage_sim import (
     stub_verify_passing,
 )
 from _poll_responsive import poll_responsive
+from _scaled_watchdog_cli import CliChild, ScaledWatchdogCli, WatchdogRun
 from _workflow_helpers import _make_resolving_steward, agent_side_artifacts
 from escalation.actionable_l1 import actionable_l1s
 from escalation.models import Escalation, Sentinel
@@ -98,6 +108,7 @@ from shared.cost_store import API_ERROR_EVENT_TYPE, CostStore
 from shared.scheduler_state import RequeueCooldown
 
 from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.invoke import invoke_agent as real_invoke_agent
 from orchestrator.agents.roles import reviewers_for
 from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.artifacts import TaskArtifacts
@@ -116,6 +127,7 @@ __all__ = [
     'StormCast',
     'StormDispatch',
     'StormLedger',
+    'WatchdogInvocation',
     'Wave',
     'WatcherCall',
     'WatcherPass',
@@ -134,6 +146,8 @@ _JUMP_MARGIN_SECS = 1.0
 _EXECUTE_IDS = ('9401', '9402', '9403', '9404')
 _REVIEW_ID = '9405'
 _STEWARD_ID = '9406'
+_WATCHDOG_STARTED_ID = '9407'
+_WATCHDOG_WEDGED_ID = '9408'
 _SEEDED_L1_TASK_ID = '9399'
 
 _ROWS_FROM = '1970-01-01T00:00:00+00:00'
@@ -145,15 +159,17 @@ class StormCast:
     execute: tuple[str, ...]
     review: str
     steward: str
+    watchdog_a: str
+    watchdog_b: str
 
     @property
     def all_ids(self) -> tuple[str, ...]:
-        return (*self.execute, self.review, self.steward)
+        return (*self.execute, self.review, self.steward, self.watchdog_a, self.watchdog_b)
 
     @property
     def expected_blocks(self) -> frozenset[str]:
         """The members whose block is part of the scenario; nobody else may be written blocked."""
-        return frozenset({self.steward})
+        return frozenset({self.steward, self.watchdog_b})
 
 
 @dataclass(frozen=True)
@@ -203,6 +219,14 @@ class WatcherPass:
 
 
 @dataclass(frozen=True)
+class WatchdogInvocation:
+    """One implementer call the real watchdog supervised, and what ``invoke_agent`` returned."""
+
+    run: WatchdogRun
+    result: AgentResult
+
+
+@dataclass(frozen=True)
 class StormDispatch:
     """One dispatch's report; ``agent_calls`` counts this dispatch's own calls per role."""
 
@@ -210,6 +234,7 @@ class StormDispatch:
     started_at: float
     provider_up_at_start: bool
     agent_calls: Mapping[str, int]
+    watchdog_runs: tuple[WatchdogInvocation, ...]
     report: TaskReport
     transient_requeue_count: int
     cooldown: RequeueCooldown | None
@@ -234,6 +259,7 @@ class StormLedger:
     waves: tuple[Wave, ...]
     settles: tuple[Settle, ...]
     dispatches: tuple[StormDispatch, ...]
+    watchdog_runs: tuple[WatchdogInvocation, ...]
     steward_calls: Mapping[str, tuple[StewardCall, ...]]
     api_errors: tuple[ApiErrorRow, ...]
     api_degraded: tuple[Escalation, ...]
@@ -257,7 +283,10 @@ async def run_full_storm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sto
     simulation = _Simulation(tmp_path, monkeypatch)
     async with CostStore(tmp_path / 'runs.db') as cost_store:
         simulation.attach_cost_store(cost_store)
-        await simulation.run()
+        try:
+            await simulation.run()
+        finally:
+            await simulation.cancel_in_flight()
         return await simulation.ledger(cost_store)
 
 
@@ -265,6 +294,12 @@ class _MemberKind(StrEnum):
     EXECUTE = 'execute'
     REVIEW = 'review'
     STEWARD = 'steward'
+    WATCHDOG_STARTED = 'watchdog_started'
+    WATCHDOG_WEDGED = 'watchdog_wedged'
+
+    @property
+    def runs_the_real_cli(self) -> bool:
+        return self in (_MemberKind.WATCHDOG_STARTED, _MemberKind.WATCHDOG_WEDGED)
 
 
 class _Provider(Enum):
@@ -356,16 +391,22 @@ class _ProviderBoundary:
 
     members: Mapping[str, _Member]
     reviewers: frozenset[str]
+    cli: ScaledWatchdogCli
     provider: _Provider = _Provider.DOWN
     artifacts: dict[str, TaskArtifacts] = field(default_factory=dict)
+    dispatch_counts: Counter[str] = field(default_factory=Counter)
     calls: Counter[tuple[str, str]] = field(default_factory=Counter)
+    watchdog_runs: list[WatchdogInvocation] = field(default_factory=list)
     watcher_calls: list[WatcherCall] = field(default_factory=list)
     unexpected: list[tuple[str, str]] = field(default_factory=list)
 
     def calls_by_role(self, task_id: str) -> dict[str, int]:
         return {role: n for (tid, role), n in self.calls.items() if tid == task_id}
 
-    async def __call__(self, **kwargs: object) -> AgentResult:
+    def watchdog_runs_of(self, task_id: str) -> tuple[WatchdogInvocation, ...]:
+        return tuple(w for w in self.watchdog_runs if w.run.task_id == task_id)
+
+    async def __call__(self, **kwargs: Any) -> AgentResult:
         spawn_env = kwargs['spawn_env']
         assert isinstance(spawn_env, Mapping), f'invoke_agent got no spawn identity: {spawn_env!r}'
         task_id, role = str(spawn_env['CLAUDE_SPAWN_TASK_ID']), str(spawn_env['CLAUDE_SPAWN_ROLE'])
@@ -375,6 +416,14 @@ class _ProviderBoundary:
             return self._implementer(task_id, incident_529_result)
         if member.kind is _MemberKind.STEWARD and role == 'implementer':
             return self._implementer(task_id, _mid_session_529_result)
+        if member.kind is _MemberKind.WATCHDOG_WEDGED and role == 'implementer':
+            if self.dispatch_counts[task_id] == 1:
+                return await self._supervised(task_id, CliChild.PRE_STARTUP_WEDGE, kwargs)
+            return self._implementer(task_id, incident_529_result)
+        if member.kind is _MemberKind.WATCHDOG_STARTED and role == 'implementer':
+            if self.provider is _Provider.DOWN:
+                return await self._supervised(task_id, CliChild.STARTED_THEN_SILENT_529, kwargs)
+            return self._implementer(task_id, incident_529_result)
         if member.kind is _MemberKind.REVIEW and role in self.reviewers:
             return self._reviewer(role, Path(str(kwargs['cwd'])), str(kwargs['session_id']))
         self.unexpected.append((task_id, role))
@@ -385,6 +434,15 @@ class _ProviderBoundary:
         up = self.provider is _Provider.UP
         result = AgentResult(success=True, output='') if up else incident_529_result()
         self.watcher_calls.append(WatcherCall(provider_up=up, success=result.success))
+        return result
+
+    async def _supervised(self, task_id: str, child: CliChild, kwargs: dict[str, Any]) -> AgentResult:
+        """The call run by the real ``invoke_agent`` against a scripted child under the real watchdog."""
+        before = len(self.cli.runs_of(task_id))
+        result = await real_invoke_agent(**kwargs, runner=self.cli.runner(task_id, child))
+        runs = self.cli.runs_of(task_id)[before:]
+        assert len(runs) == 1, f'task {task_id}: one invoke_agent call made {len(runs)} watchdog runs'
+        self.watchdog_runs.append(WatchdogInvocation(run=runs[0], result=result))
         return result
 
     def _implementer(self, task_id: str, down: Callable[[], AgentResult]) -> AgentResult:
@@ -447,11 +505,12 @@ class _WorkflowFactory:
             plan['steps'][0] |= {'status': 'done', 'commit': _head(lane)}
         else:
             lane.mkdir(parents=True)
+        self._boundary.dispatch_counts[member.task_id] += 1
         wf = real_build_workflow(**{
             **kwargs, 'steward_factory': self._stewards.get(member.task_id),
             'initial_plan': plan, 'initial_plan_origin': 'injected',
         })
-        stub_lane_setup(wf, self._monkeypatch, self._setup(wf, lane))
+        stub_lane_setup(wf, self._monkeypatch, self._setup(wf, lane, member))
         stub_recovery_probes(wf, self._monkeypatch)
         stub_verify_passing(wf, self._monkeypatch)
         if member.kind is not _MemberKind.REVIEW:
@@ -459,10 +518,12 @@ class _WorkflowFactory:
         stub_merge_landing(wf, self._monkeypatch)
         return wf
 
-    def _setup(self, wf: TaskWorkflow, lane: Path):
+    def _setup(self, wf: TaskWorkflow, lane: Path, member: _Member):
         async def setup_worktree_and_artifacts(branch_name: str) -> None:
             # The substrate's CliScript is never called: the boundary is below it.
             self._boundary.artifacts[wf.task_id] = open_lane(wf, lane, CliScript({}))
+            if member.kind.runs_the_real_cli:
+                open_config_dir(wf, lane)
 
         return setup_worktree_and_artifacts
 
@@ -475,11 +536,16 @@ def _head(checkout: Path) -> str:
 
 class _Simulation:
     def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.cast = StormCast(execute=_EXECUTE_IDS, review=_REVIEW_ID, steward=_STEWARD_ID)
+        self.cast = StormCast(
+            execute=_EXECUTE_IDS, review=_REVIEW_ID, steward=_STEWARD_ID,
+            watchdog_a=_WATCHDOG_STARTED_ID, watchdog_b=_WATCHDOG_WEDGED_ID,
+        )
         self.members = (
             *(_Member(tid, _MemberKind.EXECUTE) for tid in _EXECUTE_IDS),
             _Member(_REVIEW_ID, _MemberKind.REVIEW),
             _Member(_STEWARD_ID, _MemberKind.STEWARD, arrives_at=T_ARRIVE),
+            _Member(_WATCHDOG_STARTED_ID, _MemberKind.WATCHDOG_STARTED),
+            _Member(_WATCHDOG_WEDGED_ID, _MemberKind.WATCHDOG_WEDGED, arrives_at=T_ARRIVE),
         )
         by_id = {m.task_id: m for m in self.members}
         self.config = package_default_config(tmp_path, reviewer_stagger_secs=0.0)
@@ -494,9 +560,10 @@ class _Simulation:
         self.policy.attach_general_run_slots(self.config.max_concurrent_tasks)
         self.scheduler = self.harness.scheduler
         reviewers = frozenset(r.name for r in reviewers_for(self.config.review.reviewer_briefing))
-        self.boundary = _ProviderBoundary(by_id, reviewers)
+        self.boundary = _ProviderBoundary(by_id, reviewers, ScaledWatchdogCli(monkeypatch))
         self.stewards = {
-            _STEWARD_ID: _RecordingStewardFactory(self.queue, _STEWARD_ID, self.policy),
+            tid: _RecordingStewardFactory(self.queue, tid, self.policy)
+            for tid in (_STEWARD_ID, _WATCHDOG_WEDGED_ID)
         }
         factory = _WorkflowFactory(
             by_id, self.stewards, self.boundary, tmp_path / 'dispatches', monkeypatch,
@@ -539,6 +606,12 @@ class _Simulation:
             f'the storm did not finish within {_MAX_TICKS} ticks: {unfinished} unfinished, '
             f'{sorted(self.in_flight)} in flight'
         )
+
+    async def cancel_in_flight(self) -> None:
+        """A run that failed part-way leaves no dispatch pending past the test."""
+        for task in self.in_flight.values():
+            task.cancel()
+        await asyncio.gather(*self.in_flight.values(), return_exceptions=True)
 
     def _finished(self) -> bool:
         return not self.in_flight and all(s == 'done' for s in self.store.statuses().values())
@@ -652,6 +725,7 @@ class _Simulation:
         started_at = self.clock.now
         provider_up = self.boundary.provider is _Provider.UP
         calls_before = self.boundary.calls_by_role(task_id)
+        watchdog_before = len(self.boundary.watchdog_runs_of(task_id))
         report = await dispatch(self.harness, assignment)
         calls_after = self.boundary.calls_by_role(task_id)
         return StormDispatch(
@@ -662,6 +736,7 @@ class _Simulation:
                 role: n - calls_before.get(role, 0)
                 for role, n in calls_after.items() if n > calls_before.get(role, 0)
             }),
+            watchdog_runs=self.boundary.watchdog_runs_of(task_id)[watchdog_before:],
             report=report,
             transient_requeue_count=self.scheduler.transient_requeue_count(task_id),
             cooldown=self.scheduler.get_state_snapshot().requeue_cooldowns.get(task_id),
@@ -706,6 +781,7 @@ class _Simulation:
             waves=tuple(self.waves),
             settles=tuple(self.settles),
             dispatches=tuple(self.dispatches),
+            watchdog_runs=tuple(self.boundary.watchdog_runs),
             steward_calls={tid: tuple(f.calls) for tid, f in self.stewards.items()},
             api_errors=api_errors,
             api_degraded=tuple(self.queue.get_by_task(Sentinel.API_DEGRADED)),

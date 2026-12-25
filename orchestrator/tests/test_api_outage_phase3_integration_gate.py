@@ -237,7 +237,9 @@ def _assert_row_13a(ledger: StormLedger) -> None:
         )
         [invocation] = dispatch.watchdog_runs
         run, result = invocation.run, invocation.result
-        bound = run.server_error_startup_grace_secs / run.factor
+        extension = run.server_error_startup_grace_secs
+        assert extension is not None, 'premise: the watchdog received no 5xx startup extension'
+        bound = extension / run.factor
         assert (run.kill.regime, run.kill.bound_secs) == (KillRegime.SERVER_ERROR_STARTUP_GRACE, bound), (
             f'row 13(a): a started session is killed at the 5xx extension ({bound}s), got {run.kill}'
         )
