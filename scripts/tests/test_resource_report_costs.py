@@ -321,3 +321,129 @@ class TestVerifyCosts:
             '55.0', '5.0', '9.0', '10.0', '500.0', 'MiB', '900.0', 'MiB', '1000.0', 'MiB',
         ]
         assert table_row(text, 'merge', 'lint', 'host-b')[:5] == ['merge', 'lint', 'host-b', '2', 'exit=2']
+
+
+def agent_row(source: dict[str, Any], role: str, model: str) -> dict[str, Any]:
+    return next(row for row in source['rows'] if (row['role'], row['model']) == (role, model))
+
+
+def within(hours: int) -> datetime:
+    return NOW - timedelta(hours=hours)
+
+
+class TestAgentCosts:
+    @pytest.fixture
+    def root(self, tmp_path: Path) -> Path:
+        root = project_root(tmp_path, 'dark-factory')
+        write_agent_attempts(root, [
+            *(
+                AgentAttempt('implementer', 'opus', within(k), measured(2 * k, k * GiB))
+                for k in (1, 2, 3)
+            ),
+            AgentAttempt('implementer', 'opus', within(4), measured(8, 4 * GiB, CgroupCapture.LINGERING)),
+            AgentAttempt(
+                'reviewer_comprehensive', 'sonnet', within(5),
+                AttemptResources.unavailable('agent cgroup unreadable'),
+            ),
+        ])
+        return root
+
+    def test_rows_group_by_role_and_model_with_nearest_rank_figures(self, root, capsys):
+        agents = project(costs_json(capsys, root), root)['agents']
+
+        assert agents['state'] == 'rows'
+        assert [(row['role'], row['model']) for row in agents['rows']] == [
+            ('implementer', 'opus'),
+            ('reviewer_comprehensive', 'sonnet'),
+        ]
+        assert agent_row(agents, 'implementer', 'opus') == {
+            'role': 'implementer',
+            'model': 'opus',
+            'runs': 4,
+            'captures': {'exit': 3, 'lingering': 1},
+            'cpu_seconds': {'total': 20.0, 'p50': 4.0, 'p90': 8.0, 'max': 8.0},
+            'memory_peak_bytes': {'p50': 2 * GiB, 'p90': 4 * GiB, 'max': 4 * GiB},
+        }
+        reviewer = agent_row(agents, 'reviewer_comprehensive', 'sonnet')
+        assert (reviewer['runs'], reviewer['captures']) == (1, {'unavailable': 1})
+        assert reviewer['cpu_seconds'] == {'total': None, 'p50': None, 'p90': None, 'max': None}
+        assert reviewer['memory_peak_bytes'] == {'p50': None, 'p90': None, 'max': None}
+        assert agents['cpu_seconds_total'] == 20.0
+
+    def test_an_unavailable_attempt_prints_no_figure(self, root, capsys):
+        text = source_text(run_costs(capsys, root), root, AGENTS)
+
+        cells = table_row(text, 'reviewer_comprehensive', 'sonnet')
+        assert cells[2:4] == ['1', 'unavailable=1']
+        assert cells[-7:] == ['n/a'] * 7
+
+    def test_a_discarded_attempt_is_counted_beside_the_returned_one(self, tmp_path, capsys):
+        root = project_root(tmp_path, 'dark-factory')
+        write_agent_attempts(root, [
+            AgentAttempt(
+                'implementer', 'opus', within(2), measured(3, GiB),
+                invocation_id='call-1', attempt=1, returned=False,
+            ),
+            AgentAttempt(
+                'implementer', 'opus', within(1), measured(5, GiB),
+                invocation_id='call-1', attempt=2, returned=True,
+            ),
+        ])
+
+        agents = project(costs_json(capsys, root), root)['agents']
+
+        row = agent_row(agents, 'implementer', 'opus')
+        assert row['runs'] == 2
+        assert row['cpu_seconds']['total'] == 8.0
+
+    def test_unplaced_attempts_are_counted_beside_measured_rows_and_in_none(self, root, capsys):
+        write_agent_attempts(
+            root, [AgentAttempt('implementer', 'opus', within(h), None) for h in (6, 7)]
+        )
+
+        out = run_costs(capsys, root)
+        agents = project(costs_json(capsys, root), root)['agents']
+
+        assert agents['unplaced'] == 2
+        assert agent_row(agents, 'implementer', 'opus')['runs'] == 4
+        assert sum(row['runs'] for row in agents['rows']) == 5
+        assert '2 unplaced attempts' in source_text(out, root, AGENTS).splitlines()[0]
+
+    def test_only_attempts_completed_since_the_start_are_counted(self, root, capsys):
+        write_agent_attempts(
+            root, [AgentAttempt('implementer', 'opus', NOW - timedelta(days=8), measured(100, GiB))]
+        )
+
+        agents = project(costs_json(capsys, root), root)['agents']
+
+        assert agent_row(agents, 'implementer', 'opus')['runs'] == 4
+
+    def test_a_stored_reading_that_breaks_its_invariant_is_skipped(self, root, capsys):
+        write_agent_attempts(
+            root, [AgentAttempt('implementer', 'opus', within(1), measured(9, GiB), invocation_id='broken')]
+        )
+        conn = sqlite3.connect(runs_db(root))
+        try:
+            conn.execute("UPDATE invocations SET cpu_usec = NULL WHERE invocation_id = 'broken'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        out = run_costs(capsys, root)
+        agents = project(costs_json(capsys, root), root)['agents']
+
+        assert agents['skipped'] == 1
+        assert agent_row(agents, 'implementer', 'opus')['runs'] == 4
+        assert '1 skipped' in source_text(out, root, AGENTS).splitlines()[0]
+
+    def test_the_text_gives_the_attempts_and_cpu_and_labels_the_peak(self, root, capsys):
+        text = source_text(run_costs(capsys, root), root, AGENTS)
+
+        assert text.splitlines()[0] == (
+            f'  {AGENTS}: 5 since {format_utc(NOW - timedelta(days=7))}, CPU 20.0 s'
+        )
+        assert 'peak memory includes file cache' in text
+        assert table_row(text, 'implementer', 'opus') == [
+            'implementer', 'opus', '4', 'exit=3,lingering=1',
+            '20.0', '4.0', '8.0', '8.0', '2.00', 'GiB', '4.00', 'GiB', '4.00', 'GiB',
+        ]
