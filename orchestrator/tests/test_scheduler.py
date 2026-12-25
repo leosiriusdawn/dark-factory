@@ -10317,6 +10317,65 @@ class TestGetTasksStatusesParam:
         )
 
 
+class TestGetTasksIdsAndFields:
+    """get_tasks(ids=..., fields=...) forwards each as a list; None omits the key."""
+
+    @staticmethod
+    def _envelope(tasks: list) -> dict:
+        import json as _json
+        return {
+            'result': {
+                'content': [
+                    {'type': 'text', 'text': _json.dumps({'tasks': tasks})}
+                ]
+            }
+        }
+
+    @pytest.fixture
+    def scheduler(self) -> Scheduler:
+        config = OrchestratorConfig(max_per_module=1)
+        scheduler = Scheduler(config)
+        scheduler.finish_startup()
+        return scheduler
+
+    @staticmethod
+    def _sent_arguments(dispatch: AsyncMock) -> dict:
+        return dispatch.call_args[0][1]
+
+    @pytest.mark.asyncio
+    async def test_ids_and_fields_are_forwarded_as_lists_in_order(self, scheduler: Scheduler):
+        dispatch = AsyncMock(return_value=self._envelope([]))
+        scheduler.dispatch_tool = dispatch
+        await scheduler.get_tasks(ids=iter(['3', '5']), fields=('id', 'status'))
+        arguments = self._sent_arguments(dispatch)
+        assert arguments['ids'] == ['3', '5']
+        assert arguments['fields'] == ['id', 'status']
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kwargs', [{}, {'ids': None, 'fields': None}])
+    async def test_absent_or_none_omits_both_keys(self, scheduler: Scheduler, kwargs: dict):
+        dispatch = AsyncMock(return_value=self._envelope([]))
+        scheduler.dispatch_tool = dispatch
+        await scheduler.get_tasks(**kwargs)
+        arguments = self._sent_arguments(dispatch)
+        assert 'ids' not in arguments
+        assert 'fields' not in arguments
+
+    @pytest.mark.asyncio
+    async def test_all_three_filters_compose_with_distinguish_failure(self, scheduler: Scheduler):
+        dispatch = AsyncMock(return_value=self._envelope([{'id': 3, 'status': 'done'}]))
+        scheduler.dispatch_tool = dispatch
+        tasks = await scheduler.get_tasks(
+            statuses=['done'], ids=['3'], fields=['metadata.prd_path'], distinguish_failure=True,
+        )
+        arguments = self._sent_arguments(dispatch)
+        assert arguments['statuses'] == ['done']
+        assert arguments['ids'] == ['3']
+        assert arguments['fields'] == ['metadata.prd_path']
+        assert tasks is not None
+        assert [task['id'] for task in tasks] == [3]
+
+
 # ---------------------------------------------------------------------------
 # task 2704 step-1 RED: get_tasks(distinguish_failure=True) must return None
 # on a read FAILURE, distinct from a genuine empty result (survey finding C3).
