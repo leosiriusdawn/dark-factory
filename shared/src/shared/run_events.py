@@ -171,6 +171,8 @@ class EventType(StrEnum):
     # read failed.  lines_*: added+deleted lines of merge_sha^1..merge_sha,
     # null (never 0) when git fails.  Reader: θ.
     declared_scope_outcome = 'declared_scope_outcome'
+    # One merge attempt's outcome; writer: orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt.
+    # A main_health_red row adds main_sha, the bare-main SHA it judged red (task 7925).
     merge_attempt = 'merge_attempt'
     # The merge worker's POST-rebase verify verdict (task_id-keyed).  data:
     # {runner, merge_sha, passed, duration_ms, attempt, depth, speculative}

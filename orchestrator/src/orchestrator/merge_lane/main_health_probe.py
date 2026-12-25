@@ -259,7 +259,9 @@ async def classify_main_health_red(
     if not verdict.is_preexisting:
         return None
     outcome = _build_main_health_outcome(verify, verdict.main_sha)
-    _emit_merge_attempt(event_store, req.task_id, OutcomeKind.main_health_red)
+    _emit_merge_attempt(
+        event_store, req.task_id, OutcomeKind.main_health_red, main_sha=verdict.main_sha,
+    )
     return outcome
 
 
@@ -444,6 +446,7 @@ async def _run_deferred_main_health_probe(
         event_store, req.task_id, OutcomeKind.main_health_red,
         origin_host='local' if origin_is_local else 'remote',
         probe_host='local',
+        main_sha=verdict.main_sha,
     )
     fix_task_id: str | None = None
     if auto_heal is not None:

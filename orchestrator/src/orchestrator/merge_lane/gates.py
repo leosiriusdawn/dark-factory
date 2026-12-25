@@ -262,6 +262,7 @@ def _emit_merge_attempt(
     gate_clearance: GateClearance | None = None,
     conflict_evidence: ConflictEvidence | None = None,
     post_landing_typecheck: PostLandingTypecheck | None = None,
+    main_sha: str | None = None,
 ) -> None:
     """Emit a ``merge_attempt`` event for the given outcome.
 
@@ -330,6 +331,11 @@ def _emit_merge_attempt(
     ``'post_landing_typecheck'``.  When omitted (every other row), no key is
     added.
 
+    *main_sha* is the bare-main SHA a ``main_health_red`` row judged red (task
+    7925), written under ``'main_sha'``;
+    ``shared/src/shared/chain_telemetry.py`` reads it to attribute red mains to
+    chain landings.  When omitted (every other row), no key is added.
+
     This helper is deliberately disposition-AGNOSTIC about evidence: it writes
     whatever bundle it is handed, and deciding *when* to emit at all is the
     caller's guard. That is what lets one code path serve both the
@@ -353,6 +359,8 @@ def _emit_merge_attempt(
             data['gate_clearance'] = gate_clearance.value
         if post_landing_typecheck is not None:
             data['post_landing_typecheck'] = post_landing_typecheck.value
+        if main_sha is not None:
+            data['main_sha'] = main_sha
         if skew_evidence is not None:
             for key, items in (
                 ('failing_tests', skew_evidence.failing_tests),
