@@ -396,3 +396,47 @@ async def test_a_refile_moves_the_task_and_its_dependents_and_cancels_the_source
         (world.dest.project_id, int(world.dest_dependent)),
     ])
     assert reply['open_escalations'] == []
+
+
+@pytest.mark.asyncio
+async def test_a_refile_is_not_complete_until_the_sources_escalations_are_closed(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    first, second = _file(world.a, world.source, level=0, summary='misfiled'), _file(
+        world.a, world.source, level=1, summary='promoted: still misfiled',
+    )
+
+    awaiting = await _refile(world)
+
+    assert awaiting['outcome'] == 'awaiting_escalation_closure', awaiting
+    assert 'success' not in awaiting
+    assert sorted(row['id'] for row in awaiting['open_escalations']) == sorted([first.id, second.id])
+    for row in awaiting['open_escalations']:
+        assert row['close']['escalation_id'] == row['id']
+        assert row['close']['project_root'] == world.a.root
+    new_id = awaiting['dest_task_id']
+    assert (await world.stack.read(world.source))['status'] == 'cancelled'
+    assert (await world.stack.read(new_id, world.dest.root))['status'] == 'pending'
+
+    _queue(world.a).resolve(
+        first.id, 'refiled', resolved_by='tester', resolution_class=MOOT_TERMINAL_SUBJECT,
+    )
+    still = await _refile(world)
+
+    assert still['outcome'] == 'awaiting_escalation_closure', still
+    assert [row['id'] for row in still['open_escalations']] == [second.id]
+    assert still['dest_task_id'] == new_id
+
+    _queue(world.a).resolve(
+        second.id, 'refiled', resolved_by='tester', resolution_class=MOOT_TERMINAL_SUBJECT,
+    )
+    done = await _refile(world)
+
+    assert done['outcome'] == 'complete', done
+    assert done['success'] is True
+    assert done['dest_task_id'] == new_id
+    marked = await world.stack.interceptor.find_tasks_by_metadata(
+        world.dest.root, CROSS_REPO_REFILE_OF_KEY, world.a.ref(world.source),
+    )
+    assert [row['task_id'] for row in marked['results']] == [int(new_id)]
