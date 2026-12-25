@@ -628,9 +628,10 @@ def post_findings(
 class CheckResult:
     """The outcome of one :func:`run_check` pass.
 
-    ``exit_code`` is the authoritative loud signal (0 healthy, 1 = at least
-    one lost session OR — under ``--check-preventer`` — a failed preventer
-    guard) a systemd/watcher probe surfaces. ``missing`` is the finding list,
+    ``exit_code`` is the detector's verdict: 0 healthy, 1 = at least one lost
+    session OR — under ``--check-preventer`` — a failed preventer guard.
+    :func:`main` returns it without ``--predicate``; with it, main returns
+    :func:`predicate_exit_code` instead. ``missing`` is the finding list,
     ``skipped_unbound_orphans`` the :func:`count_skipped_unbound_orphans`
     count (reported, never alarmed on), ``escalated`` whether the best-effort
     POST succeeded, ``force_persistence_ok`` the preventer verdict (``None``
@@ -730,8 +731,9 @@ def run_check(
 
     ``exit_code`` is 1 iff there is at least one lost session OR (under
     *check_preventer*) the guard fails; else 0. Escalation failure never
-    changes the exit code (the non-zero code is the authoritative signal),
-    and neither does the skipped-unbound-orphan count, which is only reported.
+    changes ``exit_code`` (it is recorded in ``escalated``, which
+    :func:`predicate_exit_code` reads), and neither does the
+    skipped-unbound-orphan count, which is only reported.
     """
     if now is None:
         now = datetime.now(UTC)
@@ -795,21 +797,25 @@ def predicate_verdict(result: CheckResult) -> dict[str, int | bool]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entrypoint — what a systemd ``ExecStart`` / operator / watcher runs.
+    """CLI entrypoint, run by the chains' predicate launcher and by hand.
 
     Mirrors ``nightly.py``'s ``run`` subcommand flags. Exactly one of
-    ``--config`` or ``--project-id`` identifies the project. Prints the
-    one-line reason (to stderr on a non-zero exit, stdout otherwise) and
-    returns :attr:`CheckResult.exit_code`. Uses the alarm's default poster —
-    a down escalation server is swallowed best-effort, the non-zero exit
-    remains the authoritative loud signal.
+    ``--config`` or ``--project-id`` identifies the project. ``--now`` (epoch
+    seconds, default the current time) is the clock the lookback window ends
+    at. Prints the one-line reason (to stderr when
+    :attr:`CheckResult.exit_code` is non-zero, stdout otherwise). Uses the
+    alarm's default poster, whose failure to post is recorded in
+    :attr:`CheckResult.escalated` rather than raised.
 
-    ``--predicate`` makes it the gate of the legibility-transcript-check-<project>
-    recurrence chains: it also prints :func:`predicate_verdict` as the last
-    stdout line and returns :func:`predicate_exit_code` instead, so a link
-    passes once each finding's own escalate_info landed, and fails on an
-    unposted finding, a failed preventer guard or a crash. The chain's
-    rationale is OPERATIONS.md §"Nightly legibility transcript check (04:00)".
+    Without ``--predicate`` it returns :attr:`CheckResult.exit_code`: 1 on any
+    finding or a failed preventer guard, whether or not the finding was
+    posted. ``--predicate`` makes it the gate of the
+    legibility-transcript-check-<project> recurrence chains: it also prints
+    :func:`predicate_verdict` as the last stdout line and returns
+    :func:`predicate_exit_code` instead, so a link passes once each finding's
+    own escalate_info landed, and fails on an unposted finding, a failed
+    preventer guard or a crash. The chain's rationale is OPERATIONS.md
+    §"Nightly legibility transcript check (04:00)".
     """
     parser = argparse.ArgumentParser(
         prog='check_transcript_persistence.py',
@@ -832,6 +838,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help='Registry lookback window in hours (default: 48).',
     )
     parser.add_argument(
+        '--now', default=None, type=float,
+        help='The clock the lookback window ends at, in epoch seconds (default: the current time).',
+    )
+    parser.add_argument(
         '--check-preventer', action='store_true',
         help='Also assert spawn-claude.sh exports CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1.',
     )
@@ -852,6 +862,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         project_id=args.project_id,
         projects_root=args.projects_root,
         fleet_root=args.fleet_root,
+        now=datetime.fromtimestamp(args.now, UTC) if args.now is not None else None,
         lookback=timedelta(hours=args.lookback_hours),
         check_preventer=args.check_preventer,
     )

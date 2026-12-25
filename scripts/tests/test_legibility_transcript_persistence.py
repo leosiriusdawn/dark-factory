@@ -1452,13 +1452,13 @@ def test_predicate_exit_code_passes_once_every_finding_reached_its_alarm(result,
 
 
 def _main_args(fleet: Path, projects: Path, config_path: Path) -> list[str]:
-    """main()'s flags for the fixture. main() reads the real clock, so the window reaches back past FIXED_NOW."""
-    hours_since_fixture = (datetime.now(UTC) - FIXED_NOW) / timedelta(hours=1)
+    """main()'s flags for the fixture, on the fixture's clock and the production 48 h window."""
     return [
         "--config", str(config_path),
         "--fleet-root", str(fleet),
         "--projects-root", str(projects),
-        "--lookback-hours", str(hours_since_fixture + 48),
+        "--now", str(FIXED_NOW.timestamp()),
+        "--lookback-hours", "48",
     ]
 
 
