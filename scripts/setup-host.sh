@@ -1122,6 +1122,7 @@ _operator_skills=(
   prd
   recon-escalation-watcher
   reflect
+  refile
   review
   review-all
   review-briefing

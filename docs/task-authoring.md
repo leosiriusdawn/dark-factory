@@ -107,6 +107,15 @@ interceptor gets no stamp: such a caller must apply
 A stamp naming another project also means the filing gets no follow-up
 parent edge (§3.5).
 
+**Refiling a misfiled task** is not a cross-project filing. fused-memory's
+`refile_task` (run through `/refile`) moves an existing task: it copies the
+text into the destination, re-points the dependents and cancels the source.
+The destination gets no provenance sentence and no `filed_from_project`. The
+two tasks are linked by `metadata.cross_repo_refile_of` on the destination and
+`metadata.refiled_as` on the source, each a `"<pid>:<id>"` ref
+(`shared/src/shared/task_refile.py`), and the source is cancelled with the
+`refiled` cancel kind (§9 "Retiring a task").
+
 ### `test_strategy` is closed — use `details`
 
 Decided, not deferred. The `tasks.test_strategy` column is Taskmaster

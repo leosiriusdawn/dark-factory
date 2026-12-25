@@ -2219,6 +2219,14 @@ EACH member that carries `cancel_children` before you close the L2. Its cascade 
 member, so a parent whose late run was skipped keeps its children undecided. Close the L2, not
 a member: closing a member alone leaves the L2 pending.
 
+**A misfiled task is not a scope widening either.** When the task's work belongs to another
+project (a `CROSS_REPO_MISFILE:` admission-gate block, or an L2 the auto rotation promoted with
+root_cause `misfiled-task:<id>` and a `refile_task_preview` attached), no `granted_files`
+resume can deliver it. Run `/refile` through the Skill tool instead. It previews, asks you to
+confirm the destination, moves the task, and lists the source's open escalations with the
+`close` arguments that close them on the source project's server. This record is among them,
+so close the L2 the way `/refile` step 4 says, then re-run until the refile reads `complete`.
+
 Otherwise the agent discovered it needs to touch files beyond its assigned scope.
 
 Resolve with `action='resume'`, carrying the scope grant as `granted_files` — a single call, no task-metadata edit:
