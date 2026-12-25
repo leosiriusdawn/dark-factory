@@ -127,4 +127,6 @@ test('tab_overview.jsx::ProviderHealthStrip on a cold client reads no provider-h
   assert.equal(expected.tone, 'unknown');
   const strip = oneByTestId(panelTitled(container, PROVIDER_HEALTH_TITLE), 'provider-health-strip');
   assert.ok(strip.textContent.includes(expected.text), strip.textContent);
+  assert.ok(strip.querySelector('.status-dot.idle'), 'the unread strip draws the neutral idle dot');
+  assert.equal(strip.querySelector('.badge.muted')?.textContent, 'unknown');
 });

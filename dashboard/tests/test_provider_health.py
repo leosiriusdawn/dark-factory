@@ -8,6 +8,7 @@ fixture's ``details`` shape is the writer's own.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
@@ -104,18 +105,33 @@ def _nonzero(values: Sequence[object]) -> dict[int, object]:
 
 
 class TestBuckets:
-    async def test_144_ten_minute_buckets_labelled_at_their_right_edges(self, tmp_path: Path) -> None:
+    async def test_144_half_open_ten_minute_buckets_the_last_ending_at_now(self, tmp_path: Path) -> None:
+        path = tmp_path / 'runs.db'
+        async with _producer(path) as producer:
+            for at in (
+                _START + timedelta(seconds=1),
+                _NOW - timedelta(seconds=601),
+                _NOW - timedelta(seconds=600),
+                _NOW - timedelta(seconds=1),
+            ):
+                await producer.five_xx(at)
+
+        series = await _series(path)
+
+        assert (series['bucket_secs'], series['hours']) == (600, 24)
+        assert len(series['failures']) == len(series['peak_rate']) == len(series['degraded']) == _BUCKETS
+        assert _nonzero(series['failures']) == {0: 1, _BUCKETS - 2: 1, _BUCKETS - 1: 2}
+
+    async def test_no_rows_read_an_all_zero_series(self, tmp_path: Path) -> None:
         path = tmp_path / 'runs.db'
         async with _producer(path):
             pass
 
         series = await _series(path)
 
-        assert (series['bucket_secs'], series['hours']) == (600, 24)
-        assert len(series['labels']) == _BUCKETS
-        assert series['labels'][0] == (_START + timedelta(seconds=600)).isoformat()
-        assert series['labels'][-1] == _NOW.isoformat()
-        assert len(series['failures']) == len(series['peak_rate']) == len(series['degraded']) == _BUCKETS
+        assert _nonzero(series['failures']) == {}
+        assert _nonzero(series['peak_rate']) == {}
+        assert _nonzero(series['degraded']) == {}
 
     async def test_a_storm_counts_its_rows_and_marks_its_bucket_degraded(self, tmp_path: Path) -> None:
         path = tmp_path / 'runs.db'
@@ -171,7 +187,6 @@ class TestExclusions:
         series = await _series(path)
 
         assert _nonzero(series['failures']) == {_index(recent_at): 1}
-        assert series['failures_total'] == 1
 
 
 class TestMerge:
@@ -190,7 +205,6 @@ class TestMerge:
 
         assert _nonzero(series['failures']) == {_index(at): 2}
         assert series['peak_rate'][_index(at)] == pytest.approx(max(rates))
-        assert series['failures_total'] == 2
 
 
 class TestUnreadable:
@@ -218,26 +232,40 @@ class TestUnreadable:
             assert await read_api_error_series(conns, now=_NOW) is None
 
 
-class TestTotals:
-    async def test_the_total_and_the_newest_row(self, tmp_path: Path) -> None:
+class TestUnparsedFields:
+    @pytest.mark.parametrize('details', ['not json', None, '[0.9]'])
+    async def test_a_row_with_unread_details_is_one_failure_with_no_rate_and_not_degraded(
+        self, tmp_path: Path, details: str | None,
+    ) -> None:
         path = tmp_path / 'runs.db'
+        at = _NOW - timedelta(hours=1)
         async with _producer(path) as producer:
-            await producer.five_xx(_NOW - timedelta(hours=6), n=2)
-            stamps = await producer.five_xx(_NOW - timedelta(hours=2), n=3)
+            await producer.store.save_api_error_event(
+                account_name='max-a', project_id='dark_factory', run_id='run-3328',
+                details=details, created_at=at.isoformat(),
+            )
 
         series = await _series(path)
 
-        assert series['failures_total'] == 5
-        assert series['last_error_at'] == stamps[-1].isoformat()
-
-    async def test_no_rows_reads_zero_and_no_last_error(self, tmp_path: Path) -> None:
-        path = tmp_path / 'runs.db'
-        async with _producer(path):
-            pass
-
-        series = await _series(path)
-
-        assert series['failures_total'] == 0
-        assert series['last_error_at'] is None
-        assert _nonzero(series['failures']) == {}
+        assert _nonzero(series['failures']) == {_index(at): 1}
         assert _nonzero(series['peak_rate']) == {}
+        assert _nonzero(series['degraded']) == {}
+
+    async def test_a_row_with_an_unreadable_created_at_is_left_out_with_a_warning(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        path = tmp_path / 'runs.db'
+        at = _NOW - timedelta(hours=1)
+        async with _producer(path) as producer:
+            await producer.five_xx(at)
+            await producer.store.save_api_error_event(
+                account_name='max-a', project_id='dark_factory', run_id='run-3328',
+                details=json.dumps(_rows(path)[-1]), created_at='not a timestamp',
+            )
+
+        with caplog.at_level(logging.WARNING, logger='dashboard.data.provider_health'):
+            series = await _series(path)
+
+        assert _nonzero(series['failures']) == {_index(at): 1}
+        warnings = [r.getMessage() for r in caplog.records if r.name == 'dashboard.data.provider_health']
+        assert len(warnings) == 1 and '1 api_error rows left out' in warnings[0], warnings

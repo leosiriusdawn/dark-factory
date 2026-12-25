@@ -570,19 +570,11 @@ export function memoryOps({ labels = [], reads = [], writes = [], other = [], by
 // serves it, over `peakRate.length` 10-minute buckets ending at WIRE_AS_OF,
 // oldest first: each bucket's 5xx count, peak recorded failure rate (null for
 // a bucket with no row) and degraded flag.
-function providerHealthSeries({ failures, peakRate, degraded }) {
-  const labels = sampleLabels(peakRate.length, 10);
-  const newest = failures.findLastIndex(count => count > 0);
-  return {
-    bucket_secs: 600,
-    hours: 24,
-    labels,
-    failures,
-    peak_rate: peakRate,
-    degraded,
-    failures_total: failures.reduce((n, value) => n + value, 0),
-    last_error_at: newest < 0 ? null : labels[newest],
-  };
+// No boundary scenario serves a non-null COSTS.provider_health, so
+// test_app.py::test_the_strip_reads_the_provider_health_series_costs_serves
+// checks this builder against the series /costs serves.
+export function providerHealthSeries({ failures, peakRate, degraded }) {
+  return { bucket_secs: 600, hours: 24, failures, peak_rate: peakRate, degraded };
 }
 
 // The COSTS payload, as data/redux_api.py::shape_costs serves it: a summary

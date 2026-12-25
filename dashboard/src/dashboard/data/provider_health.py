@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,8 @@ from shared.cost_store import API_ERROR_EVENT_TYPE
 from dashboard.data.db import with_db
 
 __all__ = ['read_api_error_series']
+
+logger = logging.getLogger(__name__)
 
 _DEGRADED_STATES = frozenset({Open.__name__, Probing.__name__})
 
@@ -62,12 +65,11 @@ def _parse_row(row: aiosqlite.Row) -> _ApiErrorRow | None:
 def _series(
     rows: Sequence[_ApiErrorRow], *, start: datetime, hours: int, bucket_secs: int,
 ) -> dict[str, Any]:
-    """Bucket *rows* into half-open ``[left, right)`` buckets from *start*, labelled at right edges."""
+    """Bucket *rows* into half-open ``[left, right)`` buckets from *start*; the last one ends at now."""
     count = hours * 3600 // bucket_secs
     failures = [0] * count
     peak_rate: list[float | None] = [None] * count
     degraded = [False] * count
-    newest: datetime | None = None
     for row in rows:
         index = int((row.at - start).total_seconds() // bucket_secs)
         if not 0 <= index < count:
@@ -77,18 +79,12 @@ def _series(
             peak = peak_rate[index]
             peak_rate[index] = row.failure_rate if peak is None else max(peak, row.failure_rate)
         degraded[index] = degraded[index] or row.degraded
-        newest = row.at if newest is None else max(newest, row.at)
     return {
         'bucket_secs': bucket_secs,
         'hours': hours,
-        'labels': [
-            (start + timedelta(seconds=bucket_secs * (i + 1))).isoformat() for i in range(count)
-        ],
         'failures': failures,
         'peak_rate': peak_rate,
         'degraded': degraded,
-        'failures_total': sum(failures),
-        'last_error_at': None if newest is None else newest.isoformat(),
     }
 
 
@@ -103,9 +99,9 @@ async def read_api_error_series(
 
     Per bucket: ``failures`` (its row count), ``peak_rate`` (the highest
     recorded gate failure rate, None without a row) and ``degraded`` (whether a
-    row recorded the gate Open or Probing).  ``failures_total`` and
-    ``last_error_at`` summarise the span.  A None connection, or one whose
-    query fails, is unread; None when no DB was read.
+    row recorded the gate Open or Probing).  A None connection, or one whose
+    query fails, is unread; None when no DB was read.  A row whose
+    ``created_at`` does not parse is left out, with a WARNING counting them.
     """
     start = _as_utc(now) - timedelta(hours=hours)
 
@@ -115,7 +111,14 @@ async def read_api_error_series(
             ' WHERE event_type = ? AND created_at >= ?',
             (API_ERROR_EVENT_TYPE, start.isoformat()),
         )
-        return [parsed for row in rows if (parsed := _parse_row(row)) is not None]
+        parsed = [_parse_row(row) for row in rows]
+        kept = [row for row in parsed if row is not None]
+        if len(kept) < len(parsed):
+            logger.warning(
+                'provider-health: %d api_error rows left out, their created_at is not an ISO timestamp',
+                len(parsed) - len(kept),
+            )
+        return kept
 
     results = await asyncio.gather(*(with_db(db, _read_one, None) for db in dbs))
     readable = [rows for rows in results if rows is not None]

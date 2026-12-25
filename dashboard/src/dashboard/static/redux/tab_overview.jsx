@@ -110,9 +110,9 @@ function ProviderHealthStrip() {
       </div>
       <div className="panel-body" data-testid="provider-health-strip" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div style={{ display: 'grid', gridTemplateColumns: 'auto 1fr auto', gap: 8, alignItems: 'center' }}>
-          <span className={`dot ${reading.tone}`}></span>
+          <span className={reading.dotClass}></span>
           <span style={{ fontSize: 12, color: 'var(--fg-1)' }}>{reading.text}</span>
-          <span className={`badge ${reading.tone}`}>{reading.tone}</span>
+          <span className={reading.badgeClass}>{reading.tone}</span>
         </div>
         <div style={{ height: 30 }}><Sparkline values={reading.sparkline} color={P.bad} /></div>
       </div>

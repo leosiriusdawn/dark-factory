@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from _dashboard_helpers import bug_warnings
+from _provider_health_node import read_provider_health_in_node
 from _task_units import measured_unit
 from shared.testing_fake_clock import FakeClock
 
@@ -1243,9 +1244,30 @@ def test_costs_serves_the_provider_health_series(client, api_error_storm):
     series = resp.json()['COSTS']['provider_health']
     assert (series['bucket_secs'], series['hours']) == (600, 24)
     assert len(series['failures']) == 144
-    assert sum(series['failures']) == series['failures_total'] == _STORM_SIZE
+    assert sum(series['failures']) == _STORM_SIZE
     assert any(series['degraded'])
     assert all(event['event'] != 'api_error' for event in resp.json()['COSTS']['events'])
+
+
+@pytest.mark.large
+def test_the_strip_reads_the_provider_health_series_costs_serves(client, api_error_storm):
+    """provider_health.js reads the served series, and the render tests build its shape.
+
+    The render tests read only wire_fixtures.mjs::providerHealthSeries, and no
+    boundary scenario serves a non-null series, so here the strip's real
+    reader meets the real one.
+    """
+    series = client.get('/api/v2/dashboard/costs?window=7d').json()['COSTS']['provider_health']
+
+    reading, built = read_provider_health_in_node(series)
+
+    assert reading['tone'] in {'warn', 'bad'}, reading
+    assert f'{_STORM_SIZE} 5xx · 24h' in reading['text'], reading
+    assert _value_kinds(built) == _value_kinds(series)
+
+
+def _value_kinds(series: dict) -> dict[str, str]:
+    return {key: type(value).__name__ for key, value in series.items()}
 
 
 def test_costs_provider_health_is_null_when_unread(client):

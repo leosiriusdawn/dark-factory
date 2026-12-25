@@ -20,21 +20,37 @@ function providerHealthPeak(rates) {
   return recorded.length === 0 ? null : Math.max(...recorded);
 }
 
+// styles.css colours .dot and .badge only as ok, warn and bad, so the reading
+// with no data borrows the neutral idle status dot and the muted badge.
+function providerHealthClasses(tone) {
+  return tone === 'unknown'
+    ? { dotClass: 'status-dot idle', badgeClass: 'badge muted' }
+    : { dotClass: `dot ${tone}`, badgeClass: `badge ${tone}` };
+}
+
+function providerHealthRead(tone, text, sparkline) {
+  return { tone, text, sparkline, ...providerHealthClasses(tone) };
+}
+
+// The degraded flag is history: a row is written only on a 5xx, so the newest
+// bucket says the gate was degraded at a 5xx inside it, not that it still is.
 function providerHealthReading(series) {
   if (series == null) {
-    return { tone: 'unknown', text: 'no provider-health data', sparkline: [] };
+    return providerHealthRead('unknown', 'no provider-health data', []);
   }
   const span = `${series.hours}h`;
   const sparkline = series.peak_rate.map(rate => (rate == null ? 0 : rate * 100));
-  if (series.failures_total === 0) {
-    return { tone: 'ok', text: `no 5xx recorded · ${span}`, sparkline };
+  const total = series.failures.reduce((n, count) => n + count, 0);
+  if (total === 0) {
+    return providerHealthRead('ok', `no 5xx recorded · ${span}`, sparkline);
   }
   const peak = providerHealthPeak(series.peak_rate);
-  const counted = [`${series.failures_total} 5xx · ${span}`, ...(peak == null ? [] : [`peak ${providerHealthPercent(peak)}`])];
+  const counted = [`${total} 5xx · ${span}`, ...(peak == null ? [] : [`peak ${providerHealthPercent(peak)}`])];
   if (series.degraded.at(-1)) {
-    return { tone: 'bad', text: ['gate degraded', ...counted].join(' · '), sparkline };
+    const recent = `gate degraded in the last ${series.bucket_secs / 60} min`;
+    return providerHealthRead('bad', [recent, ...counted].join(' · '), sparkline);
   }
-  return { tone: 'warn', text: counted.join(' · '), sparkline };
+  return providerHealthRead('warn', counted.join(' · '), sparkline);
 }
 
 // Module-unique export const, never a bare `API` — the CANONICAL note in

@@ -14,23 +14,14 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 
 import providerHealth from '../../src/dashboard/static/redux/provider_health.js';
+import { providerHealthSeries } from './wire_fixtures.mjs';
 
 const { providerHealthReading } = providerHealth;
 
 // A served series over `peakRate.length` buckets, oldest first. A bucket's
 // failures default to one per recorded rate.
 function series({ peakRate, failures = peakRate.map(rate => (rate == null ? 0 : 1)), degraded = peakRate.map(() => false) }) {
-  const total = failures.reduce((n, value) => n + value, 0);
-  return {
-    bucket_secs: 600,
-    hours: 24,
-    labels: peakRate.map((_, i) => `2026-12-25T1${i}:00:00+00:00`),
-    failures,
-    peak_rate: peakRate,
-    degraded,
-    failures_total: total,
-    last_error_at: total === 0 ? null : '2026-12-25T12:00:00+00:00',
-  };
+  return providerHealthSeries({ failures, peakRate, degraded });
 }
 
 const READINGS = {
@@ -49,6 +40,20 @@ test('providerHealthReading: no series reads unknown, as no provider-health data
   }
 });
 
+test('providerHealthReading: the unread reading draws the neutral idle dot and muted badge styles.css colours', () => {
+  const reading = providerHealthReading(READINGS.unread);
+  assert.equal(reading.dotClass, 'status-dot idle');
+  assert.equal(reading.badgeClass, 'badge muted');
+});
+
+test('providerHealthReading: a read series draws the dot and badge in its own tone', () => {
+  for (const name of ['quiet', 'recovered', 'degraded']) {
+    const reading = providerHealthReading(READINGS[name]);
+    assert.equal(reading.dotClass, `dot ${reading.tone}`, name);
+    assert.equal(reading.badgeClass, `badge ${reading.tone}`, name);
+  }
+});
+
 test('providerHealthReading: a span with no 5xx reads ok as none recorded, never as healthy', () => {
   const reading = providerHealthReading(READINGS.quiet);
   assert.equal(reading.tone, 'ok');
@@ -64,10 +69,10 @@ test('providerHealthReading: 5xx with the newest bucket not degraded reads warn,
   assert.ok(!reading.text.includes('degraded'), reading.text);
 });
 
-test('providerHealthReading: a degraded newest bucket reads bad, naming the degraded gate', () => {
+test('providerHealthReading: a degraded newest bucket reads bad, as the gate degraded within that bucket', () => {
   const reading = providerHealthReading(READINGS.degraded);
   assert.equal(reading.tone, 'bad');
-  assert.ok(reading.text.includes('gate degraded'), reading.text);
+  assert.ok(reading.text.startsWith('gate degraded in the last 10 min · '), reading.text);
   assert.ok(reading.text.includes('7 5xx'), reading.text);
   assert.ok(reading.text.includes('peak 75%'), reading.text);
 });
