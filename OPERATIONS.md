@@ -5904,7 +5904,9 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   wait) a held sweep reads `overrun` and stays in flight. The fused-memory
   tier's staleness pass then pages `fused-memory-lease-overrun` (critical,
   `infra_issue`, role `orchestrator-watchdog`, naming the holder) at most once
-  an hour, and redeploys nothing while the sweep holds; the orchestrator-fleet
+  an hour, and redeploys nothing while the sweep holds. If its state file
+  cannot be written after a page, one line says the page spacing is unarmed,
+  because the next tick could page again at once. The orchestrator-fleet
   tier's page arrives when its staleness pass moves onto the engine (S24 δ2b).
   A `--drain` sweep is kept inside the max-age by the sweep-wide verify-wait
   ceiling, `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
@@ -6371,7 +6373,9 @@ memory pressure, a `PermissionError`) arms it too and consumes the streak,
 via a `finally` (task 4131), and is journaled as an `error` at gate
 `revive`. If the state file cannot be written after a revive, one line says
 the revive cap is unarmed, because the next failing checks could then revive
-fm again at once. So an operator
+fm again at once. A state read that raises is journaled as an `error` at
+gate `state` and that pass acts on nothing, while the rest of the tick still
+runs. So an operator
 who sees a non-healthy verdict and then no repeat attempt for the rest of
 the window is looking at the cap working as designed, not a stuck
 watchdog — check `LIVENESS-RESTART-AGE` in

@@ -430,6 +430,34 @@ class TestIsolationAndRefusal:
         assert "InstalledSockets" in decisions[0].detail
         assert host.mutating_calls == 0
 
+    def test_a_raising_state_read_is_an_error_for_every_unit_and_acts_on_nothing(self) -> None:
+        spec = liveness_spec(units=("a.service", "b.service"), streak=INSTANT)
+        host = running_host("a.service", "b.service")
+        host.raising["read_state"] = OverflowError("int too large to convert to float")
+        wedge(host)
+
+        decisions = liveness_pass(spec, host)
+
+        assert [(d.unit, d.kind, d.gate) for d in decisions] == [
+            ("a.service", UnitOutcome.ERROR, Gate.STATE),
+            ("b.service", UnitOutcome.ERROR, Gate.STATE),
+        ]
+        assert host.mutating_calls == 0
+        assert host.called("http_status") == []
+        assert len(host.lines) == 2
+        assert all("int too large" in line for line in host.lines)
+
+    def test_a_raising_state_write_after_a_revive_is_a_failed_write(self) -> None:
+        spec, host = liveness_spec(streak=INSTANT), running_host()
+        host.raising["write_state"] = OSError("disk gone")
+        wedge(host)
+
+        decision = tick(spec, host)
+
+        assert decision.kind is UnitOutcome.REVIVED
+        assert any(line.startswith("WARNING:") and "disk gone" in line for line in host.lines)
+        assert "revive cap" in host.lines[-1] and "unarmed" in host.lines[-1]
+
     def test_liveness_never_reads_a_clock_or_delegates(self) -> None:
         spec, host = liveness_spec(), running_host()
         wedge(host)
@@ -783,6 +811,17 @@ class TestStalenessGatesRow16:
         assert TIER in line and "git exploded" in line
         assert host.systemd.registrations == []
 
+    def test_a_raising_state_read_is_an_error_that_acts_on_nothing(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.raising["read_state"] = OverflowError("int too large to convert to float")
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.ERROR
+        (line,) = host.lines
+        assert TIER in line and f"gate {Gate.STATE}" in line and "int too large" in line
+        assert host.mutating_calls == 0
+
     def test_a_spec_with_a_removal_waiver_is_refused(self) -> None:
         base = staleness_spec()
         assert base.staleness is not None
@@ -868,6 +907,27 @@ class TestLeaseOverrunPage:
         not_filed = [line for line in host.lines if OVERRUN_SENTINEL in line]
         assert len(not_filed) == 2
         assert all("not filed" in line.lower() for line in not_filed)
+
+    def test_a_failed_state_write_after_a_page_says_page_spacing_is_unarmed(self) -> None:
+        spec, host = staleness_spec(), self.overrun_host()
+        host.write_fails = True
+
+        staleness_pass(spec, host)
+
+        assert len(host.pages) == 1
+        unarmed = host.lines[-1]
+        assert TIER in unarmed and "page spacing" in unarmed and "unarmed" in unarmed
+        assert SUPERVISION_STATE[TIER].relpath in unarmed
+
+    def test_a_failed_state_write_without_a_page_says_nothing_about_page_spacing(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.clocks[FM_DEPLOY_CLOCK] = host.now()
+        host.write_fails = True
+
+        staleness_pass(spec, host)
+
+        assert len(host.called("write_state")) == 1
+        assert not any("unarmed" in line for line in host.lines)
 
     def test_a_live_lease_does_not_page(self) -> None:
         spec, host = staleness_spec(), stale_host()

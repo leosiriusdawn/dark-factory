@@ -197,6 +197,7 @@ class Gate(StrEnum):
     """Every gate a pass can stop at; journal lines carry the value."""
 
     SPEC = "spec"
+    STATE = "state"
     ENABLED = "enabled"
     STARTUP_GRACE = "startup-grace"
     LEASE = "lease"
@@ -478,7 +479,7 @@ class _UnitCheck:
         try:
             decision = self._gates()
         except Exception as exc:
-            decision = self.decision(UnitOutcome.ERROR, f"{type(exc).__name__}: {exc}")
+            decision = self.decision(UnitOutcome.ERROR, _exception_text(exc))
         return _UnitResult(decision, self.state, self.revive_attempted)
 
     def _gates(self) -> UnitDecision:
@@ -567,11 +568,19 @@ class _LeaseOnce:
         return self._reading
 
 
-def _refused_unit_decisions(spec: TierSpec, refused: tuple[str, ...]) -> tuple[UnitDecision, ...]:
-    return tuple(
-        UnitDecision(spec.name, unit, UnitOutcome.ERROR, Gate.SPEC, _refusal_detail(refused))
-        for unit in _units_of(spec)
+def _exception_text(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _tier_wide_errors(
+    spec: TierSpec, host: Host, gate: Gate, detail: str
+) -> tuple[UnitDecision, ...]:
+    errors = tuple(
+        UnitDecision(spec.name, unit, UnitOutcome.ERROR, gate, detail) for unit in _units_of(spec)
     )
+    for error in errors:
+        host.log(render_unit_decision(error))
+    return errors
 
 
 def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
@@ -579,19 +588,22 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
 
     Gate order per unit: enabled, startup grace (resets the streak), the held
     lease's current units, probe, streak, revive cap, revive. The cap clock is
-    recorded and the streak consumed even when the revive raises.
+    recorded and the streak consumed even when the revive raises. A state read
+    that raises is an error at gate state for every unit and acts on nothing.
     """
     policy = spec.liveness
     if policy is None:
         return ()
     refused = unsupported(spec)
     if refused:
-        refusals = _refused_unit_decisions(spec, refused)
-        for refusal in refusals:
-            host.log(render_unit_decision(refusal))
-        return refusals
-    state = host.read_state(spec)
-    now = host.now()
+        return _tier_wide_errors(spec, host, Gate.SPEC, _refusal_detail(refused))
+    try:
+        state = host.read_state(spec)
+        now = host.now()
+    except Exception as exc:
+        return _tier_wide_errors(
+            spec, host, Gate.STATE, f"{_exception_text(exc)}; acting on nothing"
+        )
     lease = _LeaseOnce(spec, host)
     units = dict(state.units)
     decisions: list[UnitDecision] = []
@@ -607,7 +619,13 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
         if result.revive_attempted:
             revived.append(unit)
         decisions.append(result.decision)
-    _write_if_changed(spec, host, state, replace(state, units=units), revived)
+    if not _persisted(spec, host, state, replace(state, units=units)):
+        for unit in revived:
+            host.log(
+                f"{spec.name}: {unit} revive cap is unarmed: its state file "
+                f"({spec.state_file.relpath}) could not be written, so the next failing "
+                "checks can revive it again at once"
+            )
     return tuple(decisions)
 
 
@@ -618,17 +636,18 @@ def _keep(units: dict[str, UnitState], unit: str, state: UnitState) -> None:
         units[unit] = state
 
 
-def _write_if_changed(
-    spec: TierSpec, host: Host, before: TierState, after: TierState, revived: Sequence[str]
-) -> None:
-    if after == before or host.write_state(spec, after):
-        return
-    for unit in revived:
-        host.log(
-            f"{spec.name}: {unit} revive cap is unarmed: its state file "
-            f"({spec.state_file.relpath}) could not be written, so the next failing "
-            "checks can revive it again at once"
+def _persisted(spec: TierSpec, host: Host, before: TierState, after: TierState) -> bool:
+    """Whether the state file holds *after*: an unchanged state needs no write, and a raising write failed."""
+    if after == before:
+        return True
+    try:
+        return host.write_state(spec, after)
+    except Exception as exc:
+        host.warning(
+            f"{spec.name}: writing its state file ({spec.state_file.relpath}) raised "
+            f"{_exception_text(exc)}"
         )
+        return False
 
 
 def _age(epoch: float, now: float) -> str:
@@ -663,7 +682,7 @@ class _StalenessCheck:
             decision = self._gates()
         except Exception as exc:
             decision = self.decision(
-                StalenessOutcome.ERROR, f"at gate {self.gate}: {type(exc).__name__}: {exc}"
+                StalenessOutcome.ERROR, f"at gate {self.gate}: {_exception_text(exc)}"
             )
         return _StalenessResult(decision, self.state, self.page_attempted)
 
@@ -830,7 +849,8 @@ def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
     Gate order: lease overrun page (the pass continues), min interval on the
     tier clock, head start, held lease, newest commit and its grace, per-unit
     enabled / startup grace / start property, then a re-check of the min
-    interval and the lease immediately before the one registration.
+    interval and the lease immediately before the one registration. A state
+    read that raises is an error at gate state and acts on nothing.
     """
     policy = spec.staleness
     if policy is None:
@@ -842,17 +862,29 @@ def staleness_pass(spec: TierSpec, host: Host) -> TierDecision:
         )
         host.log(render_tier_decision(refusal))
         return refusal
-    state = host.read_state(spec)
-    now = host.now()
+    try:
+        state = host.read_state(spec)
+        now = host.now()
+    except Exception as exc:
+        failed = TierDecision(
+            spec.name, StalenessOutcome.ERROR, (), False,
+            f"at gate {Gate.STATE}: {_exception_text(exc)}; acting on nothing",
+        )
+        host.log(render_tier_decision(failed))
+        return failed
     result = _StalenessCheck(spec, policy, host, state, now).run()
     due, quiet_logged = _journal_due(
         result.decision.kind, QUIET_STALENESS, result.state.quiet_logged, now
     )
     if due:
         host.log(render_tier_decision(result.decision))
-    after = replace(result.state, quiet_logged=quiet_logged)
-    if after != state:
-        host.write_state(spec, after)
+    persisted = _persisted(spec, host, state, replace(result.state, quiet_logged=quiet_logged))
+    if result.page_attempted and not persisted:
+        host.log(
+            f"{spec.name}: lease overrun page spacing is unarmed: its state file "
+            f"({spec.state_file.relpath}) could not be written, so the next tick can page "
+            "again at once"
+        )
     return result.decision
 
 
@@ -864,7 +896,7 @@ def _guarded(host: Host, label: str, read: Callable[[], _T]) -> _T | None:
     try:
         return read()
     except Exception as exc:
-        host.warning(f"report: could not read {label} ({type(exc).__name__}: {exc}); showing unknown")
+        host.warning(f"report: could not read {label} ({_exception_text(exc)}); showing unknown")
         return None
 
 

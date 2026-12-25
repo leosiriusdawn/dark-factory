@@ -211,6 +211,8 @@ class TestTierStateFile:
             "{not json",
             json.dumps({"schema": 99, "units": {}}),
             json.dumps({"schema": 1, "units": {"fused-memory.service": {"streak": "three"}}}),
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"streak_updated": 10**400}}}),
+            json.dumps({"schema": 1, "units": {}, "last_page": {"fused-memory-lease-overrun": 10**400}}),
             json.dumps([1, 2]),
         ],
     )

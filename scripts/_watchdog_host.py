@@ -53,9 +53,15 @@ class StateFormatError(ValueError):
 def _number(raw: object, name: str) -> float | None:
     if raw is None:
         return None
-    if isinstance(raw, bool) or not isinstance(raw, int | float) or not math.isfinite(raw):
+    if isinstance(raw, bool) or not isinstance(raw, int | float):
         raise StateFormatError(f"{name} is {raw!r}, not a finite number")
-    return float(raw)
+    try:
+        value = float(raw)
+    except OverflowError:
+        raise StateFormatError(f"{name} is an integer too large for a float") from None
+    if not math.isfinite(value):
+        raise StateFormatError(f"{name} is {raw!r}, not a finite number")
+    return value
 
 
 def _count(raw: object, name: str) -> int | None:

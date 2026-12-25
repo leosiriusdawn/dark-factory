@@ -4291,6 +4291,22 @@ def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
     ]
 
 
+def test_cli_runs_the_fleet_staleness_and_the_observers_past_an_fm_state_read_that_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wdog = _load_watchdog()
+    host = _stale_fm_host()
+    host.raising["read_state"] = OverflowError("int too large to convert to float")
+    for name in TIMER_PASSES:
+        monkeypatch.setattr(wdog, name, lambda *_a, name=name, **_k: host.calls.append((name, ())))
+
+    assert wdog._cli([], host=host) == 0
+
+    assert [name for name, _args in host.calls if name in TIMER_PASSES] == list(TIMER_PASSES)
+    assert host.mutating_calls == 0
+    assert len([line for line in host.lines if "int too large" in line]) == 2
+
+
 def test_three_cli_ticks_with_the_fm_port_down_revive_it_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
