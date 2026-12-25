@@ -53,7 +53,7 @@ from shared.testing_script_virtual_clock import install_virtual_clock
 # does not.  This module's private `_unit_sections` copy was the third
 # hand-copy of the section parse; task 3913 retired it.
 from systemd_doubles import recording_journal, revive_outcome
-from systemd_unit_invariants import parse_sections
+from systemd_unit_invariants import extract_escalation_port, parse_sections
 
 from df_pytest_isolation import (
     CLOCK_PROVENANCE_SESSION_KEY,
@@ -412,48 +412,6 @@ def test_elapsed_clamp_future_start_returns_zero(monkeypatch: pytest.MonkeyPatch
 
     result = wdog._unit_start_elapsed_secs("some.service")
     assert result == pytest.approx(0.0)
-
-
-# ---------------------------------------------------------------------------
-# Config-drift guard test
-# ---------------------------------------------------------------------------
-
-
-def _extract_escalation_port(cfg: object, config_path: pathlib.Path) -> int:
-    """Extract escalation.port from a parsed YAML config with an informative diagnostic.
-
-    Uses .get() chaining (no raw [] indexing) so a schema rename surfaces as an
-    AssertionError naming the offending config file path, not a bare KeyError.
-    """
-    escalation = cfg.get("escalation") if isinstance(cfg, dict) else None
-    port = escalation.get("port") if isinstance(escalation, dict) else None
-    assert port is not None, (
-        f"{config_path}: missing 'escalation.port' (schema may have changed)"
-    )
-    return port
-
-
-def test_extract_escalation_port_error_paths() -> None:
-    """_extract_escalation_port raises AssertionError naming the config file on bad schema.
-
-    The key behavioral contract: the error message includes the config_path so a schema
-    rename (e.g. 'escalation' -> 'escalation_mcp') surfaces as a named-file diagnostic
-    instead of a bare KeyError. Verified by matching only on re.escape(str(config_path)).
-    """
-    config_path = pathlib.Path("/fake/orchestrator/config.yaml")
-    path_pattern = re.escape(str(config_path))
-
-    # Missing 'escalation' key at top level
-    with pytest.raises(AssertionError, match=path_pattern):
-        _extract_escalation_port({"other_key": 5}, config_path)
-
-    # 'escalation' present but missing 'port'
-    with pytest.raises(AssertionError, match=path_pattern):
-        _extract_escalation_port({"escalation": {"queue_dir": "data/escalations"}}, config_path)
-
-    # Non-dict cfg (e.g. YAML parsed to None or a list)
-    with pytest.raises(AssertionError, match=path_pattern):
-        _extract_escalation_port(None, config_path)
 
 
 # ---------------------------------------------------------------------------
@@ -1222,7 +1180,7 @@ def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
     )
     yaml = pytest.importorskip("yaml")
     config_path = REPO_ROOT / "dark-factory-orchestrator.yaml"
-    port = _extract_escalation_port(yaml.safe_load(config_path.read_text()), config_path)
+    port = extract_escalation_port(yaml.safe_load(config_path.read_text()), config_path)
     listens = [line for line in parse_sections(template.read_text())["Socket"] if line.strip()]
     assert listens == [f"ListenStream=127.0.0.1:{port}"], (
         f"{template.name} does not listen on dark-factory-orchestrator.yaml's "

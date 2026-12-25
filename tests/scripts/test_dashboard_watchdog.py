@@ -1202,9 +1202,9 @@ def _configured_escalation_queue_dir(cfg: object, config_path: pathlib.Path) -> 
 
     Uses .get() chaining (no raw [] indexing) so a schema rename surfaces as an
     AssertionError naming the offending config file path, not a bare KeyError —
-    the same shape as _extract_escalation_port in
-    tests/scripts/test_orchestrator_watchdog.py for the sibling
-    ``escalation.port`` coupling.
+    the same shape as
+    tests/scripts/systemd_unit_invariants.py::extract_escalation_port for the
+    sibling ``escalation.port`` coupling.
 
     ``project_root``'s ``${VAR:default}`` form resolves to the LITERAL default,
     never through os.environ: the counterpart being pinned is the watchdog's
@@ -1412,7 +1412,7 @@ def test_configured_escalation_queue_dir_resolution(cfg, expected, monkeypatch):
     REJECTION. A schema rename (e.g. ``escalation`` -> ``escalation_mcp``) must
     surface as an AssertionError naming the offending config file, not a bare
     KeyError — mirroring test_extract_escalation_port_error_paths in
-    tests/scripts/test_orchestrator_watchdog.py for the sibling
+    tests/scripts/test_orchestrator_socket_units.py for the sibling
     ``escalation.port`` coupling. Asserted by matching only on
     re.escape(str(config_path)), so the prose is free to change.
 
