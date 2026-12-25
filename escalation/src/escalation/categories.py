@@ -40,6 +40,7 @@ class EscalationCategory(StrEnum):
     CURATOR_SCHEMA_TOOL_DENIED = 'curator_schema_tool_denied'
     CURATOR_ZERO_OUTPUT_HANG = 'curator_zero_output_hang'
     CURATOR_ZOT_DUPLICATE = 'curator_zot_duplicate'
+    DELIVERED_CHECK_FLIPPED = 'delivered_check_flipped'
     DEPENDENCY_CAPABILITY = 'dependency_capability'
     DEPENDENCY_DISCOVERED = 'dependency_discovered'
     DESCOPE_DISPOSITION_NOT_HONOURED = 'descope_disposition_not_honoured'

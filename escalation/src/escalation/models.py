@@ -1259,7 +1259,9 @@ class Escalation:
     # passthroughs that need no change.
     index_health: IndexHealthState | None = None
     # Task 7514 — the dependency that declares the failing delivered check, for
-    # `dependency_capability` escalations filed by the harness.  None for every
+    # `dependency_capability` escalations filed by the harness, and for
+    # `delivered_check_flipped` records (task 15422), where the owner is the
+    # record's own task.  None for every
     # other escalation kind; legacy JSON (pre-field) deserialises to None via the
     # from_dict __dataclass_fields__ filter — zero migration, same pattern as
     # train_state / index_health above.

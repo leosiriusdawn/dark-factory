@@ -22,7 +22,7 @@ from orchestrator.delivered_check_flip_report import (
 )
 from orchestrator.delivered_check_flips import CheckOwner
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
+pytestmark = pytest.mark.medium
 
 BRANCH = 'task/P'
 CATEGORY = 'delivered_check_flipped'
@@ -142,6 +142,7 @@ class TestOwnersWithOpenDependents:
         assert owners[0].metadata['delivered_checks'][0]['name'] == 'c'
 
 
+@pytest.mark.asyncio
 class TestReadCheckOwners:
     async def test_reads_open_tasks_then_the_referenced_terminal_owners(self) -> None:
         store = _Store(_OPEN_TASKS, _owner_rows())
@@ -170,6 +171,7 @@ class TestReadCheckOwners:
         assert len(store.calls) == 1
 
 
+@pytest.mark.asyncio
 class TestReportCheckFlips:
     async def test_a_flip_files_one_owner_record_naming_every_dependent(
         self, repo: MarkerRepo, queue: EscalationQueue,
