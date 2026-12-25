@@ -280,7 +280,9 @@ class TestScanBookOutcome:
         self, tmp_path: Path,
     ) -> None:
         scene = await make_book(tmp_path, mode='on')
-        [w_file] = file_checks_of((W,), RED_MODULES)
+        w_files = file_checks_of((W,), RED_MODULES)
+        assert w_files is not None
+        [w_file] = w_files
         await arm_confirmed(scene.book, [w_file], ROOT, source=ArmSource.PROBE, fix_task_id='B1')
         scan = scan_of(W, red_test_modules=RED_MODULES)
         runs = [run('root', {W: FAIL}), run('tip', {W: FAIL})]
