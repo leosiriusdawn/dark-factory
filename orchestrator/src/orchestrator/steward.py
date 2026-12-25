@@ -50,9 +50,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import uuid
 from collections.abc import MutableMapping, MutableSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -68,6 +69,7 @@ from shared.cli_invoke import (
 )
 from shared.proc_group import terminate_process_group
 from shared.process_cost import next_resume_prior
+from shared.wait_ledger import TimeLedger, bound_ledger
 
 from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agents.briefing import caller_agent_id
@@ -142,12 +144,18 @@ class StewardMetrics:
     # the START of every agent subprocess attempt — including each cap-hit
     # failover retry INSIDE one `invoke_with_cap_retry` call, which `invocations`
     # cannot see because that counter is bumped only after the whole retry loop
-    # returns (:597).  Under an all-accounts-capped window the retry loop sleeps
-    # a cooldown (<= _MAX_CAP_COOLDOWN_SECS, 300s) between attempts and can span
-    # hours, so `invocations` alone reads a perfectly HEALTHY steward as silent.
-    # See TaskWorkflow._steward_progress_counter, whose idle-window refresh
-    # consumes this.
+    # returns.  Between pool-cooldown attempts (<= _MAX_CAP_COOLDOWN_SECS,
+    # 300s) this tick keeps a HEALTHY steward visible.  A gate park on a frozen
+    # pool or a backend-window wait dispatches nothing, so it never ticks this;
+    # such a wait is seen through `limit_waits` below instead.  See
+    # orchestrator/workflow.py::TaskWorkflow._steward_progress_counter, whose
+    # idle-window refresh consumes this.
     subprocess_attempts: int = 0
+    # Time spent in usage-limit waits (cap windows, frozen-pool parks, reserve
+    # waits), read live by orchestrator/workflow.py::TaskWorkflow._steward_limit_waited_secs.
+    limit_waits: TimeLedger = field(
+        default_factory=lambda: TimeLedger(time.monotonic), compare=False, repr=False,
+    )
 
 
 class TaskSteward:
@@ -876,7 +884,7 @@ class TaskSteward:
         """``invoke_fn`` shim that records a subprocess-level liveness tick.
 
         Task 3170, review fix D4.  ``metrics.invocations`` is bumped only after
-        :meth:`_invoke_with_session` returns (:597), i.e. after the WHOLE
+        :meth:`_invoke_with_session` returns, i.e. after the WHOLE
         ``invoke_with_cap_retry`` loop finishes.  That loop legitimately runs as
         many subprocess attempts as the shared cap patience allows behind that
         single return, sleeping an exponential cooldown (capped at 300s) between them
@@ -887,11 +895,15 @@ class TaskSteward:
         it and kill the agent mid-work.
 
         Bumping at the START of each attempt (before awaiting the subprocess)
-        is what makes the signal sound: the longest gap between two ticks is one
-        cap cooldown plus one enforced invocation ceiling
-        (``timeouts.steward``), which stays inside the waiter's
-        ``timeouts.steward + steward_completion_timeout`` window rather than
-        exceeding it by an unbounded multiple of the cap-retry count.
+        makes the signal sound across pool cooldowns: there the longest gap
+        between two ticks is one cooldown plus one enforced invocation ceiling
+        (``timeouts.steward``), inside the waiter's
+        ``timeouts.steward + steward_completion_timeout`` window.  A gate park
+        on a frozen pool (shared/usage_gate.py::UsageGate.invoke_slot) or a
+        backend-window wait (shared/cli_invoke.py::invoke_with_cap_retry)
+        dispatches nothing and so never ticks here, however long it lasts; the
+        waiter sees it through ``metrics.limit_waits``, which
+        :meth:`_invoke_with_session` binds around the whole loop.
 
         Kwargs are forwarded verbatim to :func:`invoke_agent` — including the
         ``backend`` kwarg that ``invoke_with_cap_retry`` (shared/cli_invoke.py)
@@ -1012,37 +1024,40 @@ class TaskSteward:
         # `backend` below reaches invoke_agent: invoke_with_cap_retry forwards
         # it into invoke_kwargs only when a custom invoke_fn is supplied, and
         # invoke_fn=_invoke_agent_counted below is exactly that case.
-        result = await invoke_with_cap_retry(
-            self.usage_gate,
-            f'Steward for task {self.task_id}',
-            # _invoke_agent_counted, not invoke_agent directly: the shim ticks
-            # metrics.subprocess_attempts once per subprocess attempt so a
-            # steward parked in this loop's cap-retry cooldowns stays visibly
-            # ALIVE to the ESCALATED waiter's idle window (task 3170, fix D4).
-            invoke_fn=self._invoke_agent_counted,
-            config_dir=self._config_dir,
-            backend=self.config.backends.steward,
-            build_prompt=build_prompt,
-            resume_delivers_prompt=True,
-            # NOTE: cost_store/run_id/task_id/project_id/role below are
-            # consumed by invoke_with_cap_retry's OWN internal guarded
-            # save_invocation call (cli_invoke.py, capped=unattributed_cap)
-            # — unlike workflow._invoke/review_checkpoint.py, which don't
-            # pass cost_store through and instead call save_invocation
-            # externally afterward (capped=False). Do not add a second,
-            # external save_invocation call here — that would double-count
-            # this invocation's cost.
-            cost_store=self.cost_store,
-            run_id=self.event_store.run_id if self.event_store else '',
-            task_id=self.task_id,
-            project_id=self.config.fused_memory.project_id,
-            role='steward',
-            work_class=WorkClass(
-                kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
-                role='steward', task_id=self.task_id,
-            ),
-            **kwargs,
-        )
+        with bound_ledger(self.metrics.limit_waits):
+            result = await invoke_with_cap_retry(
+                self.usage_gate,
+                f'Steward for task {self.task_id}',
+                # _invoke_agent_counted, not invoke_agent directly: the shim ticks
+                # metrics.subprocess_attempts once per subprocess attempt so a
+                # steward between this loop's pool-cooldown attempts stays visibly
+                # ALIVE to the ESCALATED waiter's idle window (task 3170, fix D4).
+                # A gate park or backend-window wait dispatches nothing; it is
+                # seen through metrics.limit_waits, bound around this call.
+                invoke_fn=self._invoke_agent_counted,
+                config_dir=self._config_dir,
+                backend=self.config.backends.steward,
+                build_prompt=build_prompt,
+                resume_delivers_prompt=True,
+                # NOTE: cost_store/run_id/task_id/project_id/role below are
+                # consumed by invoke_with_cap_retry's OWN internal guarded
+                # save_invocation call (cli_invoke.py, capped=unattributed_cap)
+                # — unlike workflow._invoke/review_checkpoint.py, which don't
+                # pass cost_store through and instead call save_invocation
+                # externally afterward (capped=False). Do not add a second,
+                # external save_invocation call here — that would double-count
+                # this invocation's cost.
+                cost_store=self.cost_store,
+                run_id=self.event_store.run_id if self.event_store else '',
+                task_id=self.task_id,
+                project_id=self.config.fused_memory.project_id,
+                role='steward',
+                work_class=WorkClass(
+                    kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
+                    role='steward', task_id=self.task_id,
+                ),
+                **kwargs,
+            )
 
         self._note_rejected_resume(armed, result)
         self._adopt_session(result)
