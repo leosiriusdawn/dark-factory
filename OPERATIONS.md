@@ -10125,10 +10125,11 @@ on only when it passes. Until then the link is held and no successor is
 minted, so no root, healthy or not, is swept on the nights in between. Do not
 leave a failed link waiting on one bad root.
 
-**The seed link** is filed by task 4681's seeding follow-up, which records its
-id here. It could only be filed once the predicate was on main, because
+**The seed link** is task 15409, filed on 2026-12-25 by task 6489, task
+4681's seeding follow-up, with its first fire at `2026-12-26T04:00:00+00:00`.
+It could only be filed once the predicate was on main, because
 `deterministic_task_guard` rejects a `before_done.script` that does not exist
-yet. It depends on the timer-retirement task
+yet. It depends on the timer-retirement task, task 15408
 ([Retiring a user timer for a recurrence chain](#retiring-a-user-timer-for-a-recurrence-chain)),
 so the chain never runs beside the timer it replaces. Every link carries the
 recurrence key `orphaned-worktree-reclaim`, and the `chains` section of
@@ -10229,8 +10230,9 @@ reasons:
   spawn script whatever `--project-id` names, so both chains would report the
   same fact.
 
-**The seed links** are filed by task 4681's seeding follow-up, which records
-their ids here, under the same rules as the reclaim's seed above: each
+**The seed links** are task 15410 (`dark_factory`) and task 15411 (`reify`),
+filed on 2026-12-25 by task 6489 with the same first fire,
+`2026-12-26T04:00:00+00:00`, under the same rules as the reclaim's seed above: each
 depends on the timer-retirement task, and a new seed is filed only for a
 chain that has ended. The two differ only in `args` and the key:
 
@@ -10267,13 +10269,22 @@ deterministic deploy task, R, through `scripts/retire-user-timers.sh`:
   failure. It removes each `--unit-file`, a bare name in the user unit dir,
   then reloads the daemon. It exits 0 only when
   `systemctl --user list-timers --all` lists none of the timers and none of
-  the files exist. Success is the end state, so re-running R is safe and a
-  second run is a no-op. A `--unit-file` containing `/` is a usage error
+  the files exist. Success is the end state, so re-running the script is safe
+  and a second run is a no-op. A `--unit-file` containing `/` is a usage error
   (exit 2) before anything runs.
-- **Order.** Every seed carrier depends on R (`add_dependency`, under
-  planning mode). So a failed retirement holds the chains back with R's own
-  born-at-L2, and the timer stays the only runner. Minted successors copy no
-  dependencies, so only link-1 waits.
+- **Order.** Every seed carrier depends on R, a dependency set at filing
+  (`submit_task`'s `dependencies`, or `add_dependency` under planning mode).
+  So a failed retirement holds the chains back with R's own born-at-L2, and
+  the timer stays the only runner. Minted successors copy no dependencies, so
+  only link-1 waits.
+- **A failed R.** Resolving R's escalation does not re-run the script. Once
+  `before_done_ran_at` is stamped, the deterministic runner drives a resolved
+  deploy to done without a re-run
+  (`orchestrator/src/orchestrator/deterministic_runner.py::_I1_NOT_RERUN_LINE`),
+  with `done_provenance.kind='deterministic-deploy-unverified'`. So before
+  resolving, check the end state by hand: `systemctl --user list-timers --all`
+  lists none of the timers, and no `--unit-file` exists in the user unit dir.
+  If either check fails, re-run the script by hand with R's args.
 - **The gap is safe.** Deleting the committed units before R runs costs
   nothing: the installed copies are full copies, and their `ExecStart`
   targets survive, so the timers keep running unchanged until R retires
@@ -10281,7 +10292,7 @@ deterministic deploy task, R, through `scripts/retire-user-timers.sh`:
 - **Before seeding**, check that no live link already carries the chain's
   key: the `chains` section of `/api/v2/dashboard/invariants` names it.
 
-Task 4681's R:
+The R for these three chains, filed by task 6489 as task 15408 on 2026-12-25:
 
 ```
 task_kind:   deterministic
@@ -10294,6 +10305,10 @@ before_done: {kind: deploy, script: scripts/retire-user-timers.sh, timeout_secs:
                      --unit-file, legibility-transcript-check@.service,
                      --unit-file, legibility-transcript-check@.timer]}
 ```
+
+Task 15412 depends on the three seeds. Once each chain has turned once, it
+records each chain's first link-to-successor turn in
+`docs/prds/recurring-deterministic-tasks.md` (boundary B10).
 
 ### Nightly canonical/topic coverage census (05:00)
 
