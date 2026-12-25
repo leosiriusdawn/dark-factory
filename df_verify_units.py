@@ -1,0 +1,294 @@
+"""The test-unit cache's entry: the calls of plans/verify-result-cache-prd-a8-recorded-runs.md A8.4
+that leaf B delivers, each handed over to the module under orchestrator/verify_cache/units/ that
+owns it.
+
+$DF_VERIFY_UNITS is the compiled client df_verify_units_client.c, which ``--build DIR`` makes. The
+client runs ``run`` itself, so no interpreter starts for each test, and it execs every other call to
+this file: ``prepare`` once per session and policy (units/client_setup.py) and ``collect``, the
+session's detached collector (units/collector.py). ``session --store`` prepares a session on a
+private store, for use by hand or by a fixture. ``close`` stops the collector and prints each
+collected unit, and with ``--show`` everything it observed and wrote; it names on stderr each
+journal Fault, and each journal line that is no record, for which it exits 1. ``run`` given to this
+file execs the client, so both answer the same calls.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import os
+import shlex
+import socket
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import MappingProxyType
+from typing import Final, NoReturn
+
+from orchestrator.verify_cache.instants import utc_now
+from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
+from orchestrator.verify_cache.units import client_setup, collector, journal, tagged_fields
+from orchestrator.verify_cache.units.documents import (
+    SESSION_VARIABLE_PREFIX,
+    ClassState,
+    DocumentError,
+    FlakeDebt,
+    Session,
+    SpotCheck,
+    TestUnitClass,
+    dump_session,
+)
+from orchestrator.verify_cache.units.store import PinSubject, TestUnitStore
+
+from df_child_trace import (
+    COMMAND_TOKEN,
+    CPU_TOKEN,
+    LOCK_TOKEN,
+    PRELOAD_ENV,
+    PRELOAD_TOKEN,
+    TRACE_TOKEN,
+    Compiled,
+    NotCompiled,
+    NotTracing,
+    ShimNotBuilt,
+    Tracer,
+    build_shim,
+    compile_c,
+    probe_tracer,
+)
+
+#: The variables a session hands its command: the client, the session directory, the classes on.
+CLIENT_VARIABLE: Final = SESSION_VARIABLE_PREFIX
+SESSION_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_SESSION'
+ON_VARIABLE: Final = f'{SESSION_VARIABLE_PREFIX}_ON'
+#: Inside a private store: the sessions ``session --store`` prepares, the store and the built client.
+SESSIONS_DIR: Final = 'sessions'
+STORE_FILE: Final = 'verify_cache.db'
+BIN_DIR: Final = 'bin'
+RECORDINGS_FILE: Final = 'recordings'
+#: How long a session prepared by hand lasts before its collector ends by itself.
+SESSION_LIFETIME: Final = timedelta(hours=24)
+#: How long close waits for the collector to stop and every ended unit's trace to be final.
+CLOSE_WAIT_SECONDS: Final = 60.0
+CLIENT_SOURCE: Final = Path(__file__).with_name('df_verify_units_client.c')
+#: This file, as the client is built to exec it and prepare starts the collector through it.
+ENTRY: Final = Path(__file__).absolute()
+_CLIENT_FLAGS: Final = ('-std=c99', '-O2', '-Wall', '-Wextra')
+_RUN: Final = 'run'
+
+
+def spawn_collector(session_dir: Path) -> None:
+    """Starts the session's collector through ENTRY, the file this prepare runs as."""
+    client_setup.spawn_collector(session_dir, entry=ENTRY)
+
+
+@dataclass(frozen=True)
+class Seams:
+    """What the calls ask of the world: the wall clock, the host's name, the tracer probe, the
+    collector's spawn, a directory's git top level, the collector's own seams and exec."""
+
+    clock: Callable[[], datetime] = utc_now
+    host: Callable[[], str] = socket.gethostname
+    probe: Callable[[Path], Tracer | NotTracing] = probe_tracer
+    spawn_collector: Callable[[Path], None] = spawn_collector
+    top_level: Callable[[Path], Path] = client_setup.git_top_level
+    collector: collector.Seams = collector.REAL_SEAMS
+    execv: Callable[[str, list[str]], NoReturn] = os.execv
+
+
+REAL_SEAMS: Final = Seams()
+
+
+def build(directory: Path) -> Compiled | NotCompiled:
+    """The shim, then the client, compiled into *directory* (each reused when already built), with
+    client_defines baked in, so a changed name builds a new client."""
+    shim = build_shim(directory)
+    if isinstance(shim, ShimNotBuilt):
+        return NotCompiled(shim.reason)
+    return compile_c(CLIENT_SOURCE, directory, flags=_CLIENT_FLAGS, defines=client_defines(shim.path), suffix='')
+
+
+def client_defines(shim: Path) -> dict[str, str | int]:
+    """What the client is compiled with: this interpreter, this file and *shim*, and every name,
+    token and constant it shares with Python, each taken from its one home here. DF_VU_CLASSES is
+    the TestUnitClass values, each ended by a NUL."""
+    reasons = journal.UntracedReason
+    return {
+        'DF_VU_PYTHON': sys.executable, 'DF_VU_ENTRY': str(ENTRY), 'DF_VU_SHIM': str(shim),
+        'DF_VU_VARIABLE_PREFIX': SESSION_VARIABLE_PREFIX, 'DF_VU_SESSION_VARIABLE': SESSION_VARIABLE,
+        'DF_VU_JOURNAL': journal.JOURNAL, 'DF_VU_UNITS_DIR': journal.UNITS_DIR, 'DF_VU_CLIENT_DIR': journal.CLIENT_DIR,
+        'DF_VU_COMMAND_FILE': journal.COMMAND, 'DF_VU_TRACE_FILE': journal.TRACE,
+        'DF_VU_TRACE_LOCK': journal.TRACE_LOCK, 'DF_VU_TRACER_CPU': journal.TRACER_CPU,
+        'DF_VU_OUTPUTS_DIR': journal.OUTPUTS_DIR, 'DF_VU_UNTRACED_MARK': journal.UNTRACED_MARK,
+        'DF_VU_UNIT_TEMP_PREFIX': journal.UNIT_TEMP_PREFIX,
+        'DF_VU_LATER_ATTEMPT': reasons.LATER_ATTEMPT.value, 'DF_VU_RETRY': reasons.RETRY.value,
+        'DF_VU_NEVER_TRACE': reasons.NEVER_TRACE.value, 'DF_VU_NO_TRACER': reasons.NO_TRACER.value,
+        'DF_VU_CLASSES': ''.join(f'{member.value}\0' for member in TestUnitClass),
+        'DF_VU_CONF_VERSION': client_setup.CONF_VERSION.decode(),
+        'DF_VU_COMMAND_VERSION': collector.COMMAND_VERSION.decode(), 'DF_VU_FIELDS_END': tagged_fields.END,
+        'DF_VU_FNV_OFFSET': client_setup.FNV_OFFSET, 'DF_VU_FNV_PRIME': client_setup.FNV_PRIME,
+        'DF_VU_UNIT_TEMP_PLACEHOLDER': collector.UNIT_TEMP_PLACEHOLDER,
+        'DF_VU_OUTPUT_PLACEHOLDER_PREFIX': collector.OUTPUT_PLACEHOLDER_PREFIX,
+        'DF_VU_OUTPUT_PLACEHOLDER_SUFFIX': collector.OUTPUT_PLACEHOLDER_SUFFIX,
+        'DF_VU_TRACE_TOKEN': TRACE_TOKEN, 'DF_VU_PRELOAD_TOKEN': PRELOAD_TOKEN, 'DF_VU_LOCK_TOKEN': LOCK_TOKEN,
+        'DF_VU_CPU_TOKEN': CPU_TOKEN, 'DF_VU_COMMAND_TOKEN': COMMAND_TOKEN, 'DF_VU_PRELOAD_ENV': PRELOAD_ENV,
+    }
+
+
+def main(argv: Sequence[str], *, seams: Seams = REAL_SEAMS) -> int:
+    if list(argv[:1]) == [_RUN]:
+        return _run(argv, seams)
+    parser = _parser()
+    arguments = parser.parse_args(argv)
+    if (arguments.build is None) == (arguments.call is None):
+        parser.error('give either --build DIR or one call')
+    if arguments.build is not None:
+        return _build(arguments.build)
+    calls: dict[str, Callable[[argparse.Namespace, Seams], int]] = {
+        'session': _session, 'prepare': _prepare, 'collect': _collect, 'close': _close,
+    }
+    return calls[arguments.call](arguments, seams)
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog='df_verify_units.py', description='The test-unit cache (A8 leaf B).')
+    parser.add_argument('--build', type=Path, metavar='DIR', help='compile the client and shim into DIR and print the client')
+    calls = parser.add_subparsers(dest='call')
+    session = calls.add_parser('session', help='prepare a session on a private store and print its exports')
+    session.add_argument('--store', type=Path, required=True, metavar='DIR')
+    session.add_argument('--on', action='append', default=[], choices=[member.value for member in TestUnitClass],
+                         help='a class whose state is on (repeatable); every other class is in log')
+    session.add_argument('--client', metavar='PATH', help='the built client (default: build it into DIR/bin)')
+    session.add_argument('--role', choices=VERIFY_ROLES, default='task')
+    prepare = calls.add_parser('prepare', help="write the client's conf for one policy (the client calls this)")
+    prepare.add_argument('--session', type=Path, required=True, metavar='DIR')
+    prepare.add_argument('--policy', required=True, metavar='FILE')
+    prepare.add_argument('--shim', type=Path, required=True, metavar='FILE')
+    collect = calls.add_parser('collect', help="serve as the session's collector (prepare starts it)")
+    collect.add_argument('--session', type=Path, required=True, metavar='DIR')
+    close = calls.add_parser('close', help='stop the collector and print each collected unit')
+    close.add_argument('--session', type=Path, metavar='DIR', help=f'default: ${SESSION_VARIABLE}')
+    close.add_argument('--show', action='store_true', help='also print every observation, write and live item')
+    return parser
+
+
+def _build(directory: Path) -> int:
+    built = build(directory)
+    if isinstance(built, NotCompiled):
+        print(built.reason, file=sys.stderr)
+        return 1
+    print(built.path)
+    return 0
+
+
+def _session(arguments: argparse.Namespace, seams: Seams) -> int:
+    store: Path = arguments.store
+    client: str | None = arguments.client
+    if client is None:
+        built = build(store / BIN_DIR)
+        if isinstance(built, NotCompiled):
+            print(built.reason, file=sys.stderr)
+            return 1
+        client = str(built.path)
+    pins = asyncio.run(TestUnitStore(store / STORE_FILE).pins())
+    now = seams.clock()
+    sessions = store / SESSIONS_DIR
+    sessions.mkdir(parents=True, exist_ok=True)
+    session_dir = Path(tempfile.mkdtemp(prefix=f'{now:%Y%m%dT%H%M%S}-', dir=sessions)).absolute()
+    on = [member for member in TestUnitClass if member.value in arguments.on]
+    session = Session(
+        role=_role(arguments.role), retry=False, warm_base=False,
+        classes=MappingProxyType({
+            member: ClassState.ON if member in on else ClassState.LOG for member in TestUnitClass
+        }),
+        pinned_units=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.TEST_UNIT),
+        pinned_programs=frozenset(pin.subject for pin in pins if pin.subject_kind is PinSubject.PROGRAM),
+        flake_debt=FlakeDebt(readable=True, units=frozenset()), spot_check=SpotCheck(0.0, session_dir.name),
+        canary_due=False, stop_at=now + SESSION_LIFETIME, recordings=str(session_dir / RECORDINGS_FILE),
+    )
+    (session_dir / journal.SESSION_FILE).write_text(dump_session(session))
+    exports = ((CLIENT_VARIABLE, client), (SESSION_VARIABLE, str(session_dir)),
+               (ON_VARIABLE, ','.join(member.value for member in on)))
+    for name, value in exports:
+        print(f'export {name}={shlex.quote(value)}')
+    return 0
+
+
+def _role(text: str) -> VerifyRole:
+    return next(role for role in VERIFY_ROLES if role == text)
+
+
+def _prepare(arguments: argparse.Namespace, seams: Seams) -> int:
+    try:
+        client_setup.prepare(
+            arguments.session, arguments.policy, shim=arguments.shim, probe=seams.probe,
+            spawn_collector=seams.spawn_collector, host=seams.host(), clock=seams.clock, top_level=seams.top_level,
+        )
+    except (client_setup.PolicyRefused, DocumentError, OSError) as exc:
+        print(f'prepare {arguments.policy}: {exc}', file=sys.stderr)
+        return 1
+    return 0
+
+
+def _collect(arguments: argparse.Namespace, seams: Seams) -> int:
+    collector.Collector(arguments.session, seams.collector).serve()
+    return 0
+
+
+def _close(arguments: argparse.Namespace, seams: Seams) -> int:
+    named = arguments.session or os.environ.get(SESSION_VARIABLE)
+    if not named:
+        print(f'close needs --session or ${SESSION_VARIABLE}', file=sys.stderr)
+        return 2
+    session_dir = Path(named)
+    stopped = collector.stop(session_dir, seams.collector.clock() + CLOSE_WAIT_SECONDS, seams.collector)
+    for unit in collector.load_collected(session_dir):
+        print(_unit_line(unit))
+        if unit.fault is not None:
+            print(f'  fault {unit.fault}')
+        if arguments.show:
+            for line in _shown(unit):
+                print(f'  {line}')
+    records = [line.record for line in journal.read_lines(session_dir)[0]]
+    for fault in (record for record in records if isinstance(record, journal.Fault)):
+        print(f'close: fault for {fault.test_unit or "the session"}: {fault.reason}', file=sys.stderr)
+    unreadable = [record for record in records if isinstance(record, journal.JournalError)]
+    for error in unreadable:
+        print(f'close: skipped a journal line that is no record: {error}', file=sys.stderr)
+    if isinstance(stopped, collector.Late):
+        print(f'close: {stopped.reason}', file=sys.stderr)
+    return 1 if unreadable or isinstance(stopped, collector.Late) else 0
+
+
+def _unit_line(unit: collector.CollectedUnit) -> str:
+    how = unit.ended.value
+    if unit.signal is not None:
+        how += f' (signal {unit.signal})'
+    elif unit.exit_code not in (None, 0):
+        how += f' (exit {unit.exit_code})'
+    tracer = '-' if unit.tracer_cpu_seconds is None else f'{unit.tracer_cpu_seconds:.3f}s'
+    verdict = 'recorded' if unit.recorded else 'not recorded: ' + ', '.join(sorted(reason.value for reason in unit.reasons))
+    return (f'{unit.test_unit} attempt {unit.attempt}: {how}, cpu {unit.cpu_seconds:.3f}s, tracer cpu {tracer}, '
+            f'{verdict}')
+
+
+def _shown(unit: collector.CollectedUnit) -> list[str]:
+    return [
+        *(f'observation {item.kind.value} {item.path} {item.answer}' for item in unit.observations),
+        *(f'write {item.call} {item.path}' for item in unit.writes),
+        *(f'live {item.cause.value} {item.target}' for item in unit.live),
+    ]
+
+
+def _run(argv: Sequence[str], seams: Seams) -> int:
+    client = os.environ.get(CLIENT_VARIABLE)
+    if not client:
+        print(f'run needs ${CLIENT_VARIABLE}, the client --build made', file=sys.stderr)
+        return 2
+    seams.execv(client, [client, *argv])
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

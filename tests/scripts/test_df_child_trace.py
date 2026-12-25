@@ -4,8 +4,8 @@ Merge-gate cases: no strace and no compiler is spawned here. The trace parser re
 output, captured on the reference host with strace 6.8 and the tracer's own option set
 (``/usr/bin/strace -DD -f --seccomp-bpf -q -y -x -s 4096 -e
 trace=%file,%process,chdir,fchdir,connect,bind,getdents64 -o <file> -- <command>``) in a scratch
-tree at /tmp/13320-cap/repo, trimmed to the lines each case reads. The real tracer runs in
-test_df_child_trace_host.py.
+tree at /tmp/13320-cap/repo, trimmed to the lines each case reads. GIVEN_RUN was captured the same
+way, without -DD, in /tmp/15445-cap/w. The real tracer runs in test_df_child_trace_host.py.
 """
 from __future__ import annotations
 
@@ -23,24 +23,44 @@ import pytest
 
 from df_access_classes import Connection, PathAccess, PathAccessKind, UnixSocket
 from df_child_trace import (
+    COMMAND_TOKEN,
+    CPU_ENV,
+    CPU_TOKEN,
     LOCK_ENV,
+    LOCK_TOKEN,
     NO_CANDIDATE,
+    NOT_HOOKABLE,
+    PRELOAD_TOKEN,
     STRACE_OPTIONS,
+    TRACE_TOKEN,
+    Compiled,
     FinishedTrace,
+    GivenAccess,
+    GivenConnection,
+    GivenSocket,
+    GivenTrace,
+    NotCompiled,
     NotTracing,
     ParsedTrace,
     ShimNotBuilt,
     Sink,
     StartedChild,
+    StraceTemplate,
     TracePaths,
     Tracer,
     UntracedChild,
     Unwrapped,
     build_shim,
+    compile_c,
     finish,
     install,
     parse_trace,
+    probe_tracer,
+    read_given,
+    read_tracer_cpu,
     resolve,
+    strace_command,
+    strace_template,
     wrapped_spawn,
 )
 from df_child_trace import main as child_trace_main
@@ -410,6 +430,158 @@ def test_each_access_of_a_program_appears_once_in_first_seen_order() -> None:
     assert cat.index(PathAccess(REPO / 'data.txt', READ, True)) < cat.index(
         PathAccess(REPO / 'sub/missing.txt', READ, False))
     assert parsed.accesses[0] == (PathAccess(P('/bin/sh'), READ, True), None)
+
+
+W = '/tmp/15445-cap/w'
+
+#: `/bin/sh run.sh` in W, run.sh being: cat sub/../f2; stat nolink/../f2 2>/dev/null; mv f3 f4;
+#: echo x > out.txt; python3 -I -c 'import os; os.chdir("a/../b"); os.access("f", os.F_OK)';
+#: python3 -I -c with pwd.getpwuid(0) (glibc's nscd probe) and a connect to its own loopback listener.
+GIVEN_RUN = rb'''1482662 execve("/bin/sh", ["/bin/sh", "run.sh"], 0x7ffca1855d08 /* 97 vars */) = 0
+1482662 openat(AT_FDCWD</tmp/15445-cap/w>, "run.sh", O_RDONLY) = 3</tmp/15445-cap/w/run.sh>
+1482662 vfork( <unfinished ...>
+1482665 execve("/usr/bin/cat", ["cat", "sub/../f2"], 0x6061fb5a4618 /* 97 vars */ <unfinished ...>
+1482662 <... vfork resumed>)            = 1482665
+1482662 wait4(-1,  <unfinished ...>
+1482665 <... execve resumed>)           = 0
+1482665 openat(AT_FDCWD</tmp/15445-cap/w>, "sub/../f2", O_RDONLY) = 3</tmp/15445-cap/w/f2>
+1482665 exit_group(0)                   = ?
+1482665 +++ exited with 0 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 1482665
+1482662 openat(AT_FDCWD</tmp/15445-cap/w>, "/dev/null", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3</dev/null>
+1482662 vfork( <unfinished ...>
+1482669 execve("/usr/bin/stat", ["stat", "nolink/../f2"], 0x6061fb5a4688 /* 97 vars */) = 0
+1482662 <... vfork resumed>)            = 1482669
+1482662 wait4(-1,  <unfinished ...>
+1482669 statx(AT_FDCWD</tmp/15445-cap/w>, "nolink/../f2", AT_STATX_SYNC_AS_STAT|AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT, STATX_ALL, 0x7fffb23f6910) = -1 ENOENT (No such file or directory)
+1482669 exit_group(1)                   = ?
+1482669 +++ exited with 1 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 1}], 0, NULL) = 1482669
+1482662 vfork( <unfinished ...>
+1482966 execve("/usr/bin/mv", ["mv", "f3", "f4"], 0x6061fb5a4ab8 /* 97 vars */ <unfinished ...>
+1482662 <... vfork resumed>)            = 1482966
+1482662 wait4(-1,  <unfinished ...>
+1482966 <... execve resumed>)           = 0
+1482966 renameat2(AT_FDCWD</tmp/15445-cap/w>, "f3", AT_FDCWD</tmp/15445-cap/w>, "f4", RENAME_NOREPLACE) = 0
+1482966 exit_group(0)                   = ?
+1482966 +++ exited with 0 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 1482966
+1482662 openat(AT_FDCWD</tmp/15445-cap/w>, "out.txt", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3</tmp/15445-cap/w/out.txt>
+1482662 vfork( <unfinished ...>
+1483074 execve("/usr/bin/python3", ["python3", "-I", "-c", "import os; os.chdir(\"a/../b\"); os.access(\"f\", os.F_OK)"], 0x6061fb5a7138 /* 97 vars */ <unfinished ...>
+1482662 <... vfork resumed>)            = 1483074
+1483074 <... execve resumed>)           = 0
+1482662 wait4(-1,  <unfinished ...>
+1483074 chdir("a/../b")                 = 0
+1483074 access("f", F_OK)               = 0
+1483074 exit_group(0)                   = ?
+1483074 +++ exited with 0 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 1483074
+1482662 vfork( <unfinished ...>
+1483264 execve("/usr/bin/python3", ["python3", "-I", "-c", "\nimport socket, pwd, threading\npwd.getpwuid(0)\ns = socket.socket(); s.bind((\"127.0.0.1\", 0)); s.listen()\nc = socket.create_connection(s.getsockname()); c.close(); s.close()\n"], 0x6061fb5a7538 /* 97 vars */ <unfinished ...>
+1482662 <... vfork resumed>)            = 1483264
+1482662 wait4(-1,  <unfinished ...>
+1483264 <... execve resumed>)           = 0
+1483264 connect(3<socket:[3641338741]>, {sa_family=AF_UNIX, sun_path="/var/run/nscd/socket"}, 110) = -1 ENOENT (No such file or directory)
+1483264 bind(3<socket:[3641338743]>, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+1483264 connect(4<socket:[3641338744]>, {sa_family=AF_INET, sin_port=htons(35417), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+1483264 exit_group(0)                   = ?
+1483264 +++ exited with 0 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 1483264
+1482662 exit_group(0)                   = ?
+1482662 +++ exited with 0 +++
+'''
+
+
+def _given(data: bytes, *, also: frozenset[str] = frozenset()) -> GivenTrace:
+    return read_given(data, P(W), also=also)
+
+
+class TestGiven:
+    def test_a_relative_open_keeps_the_given_path_and_the_kernels_resolved_one(self) -> None:
+        accesses = _given(GIVEN_RUN).accesses
+
+        assert GivenAccess(given=f'{W}/sub/../f2', kind=READ, found=True, resolved=f'{W}/f2', error=None,
+                           program='/usr/bin/cat') in accesses
+
+    def test_a_failed_probe_keeps_the_given_path_its_error_and_no_resolved_path(self) -> None:
+        accesses = _given(GIVEN_RUN).accesses
+
+        assert GivenAccess(given=f'{W}/nolink/../f2', kind=PROBE, found=False, resolved=None, error='ENOENT',
+                           program='/usr/bin/stat') in accesses
+
+    def test_a_call_without_a_directory_argument_joins_to_the_chdir_text_unnormalized(self) -> None:
+        accesses = _given(GIVEN_RUN).accesses
+
+        assert GivenAccess(given=f'{W}/a/../b', kind=PROBE, found=True, resolved=None, error=None,
+                           program='/usr/bin/python3') in accesses
+        assert GivenAccess(given=f'{W}/a/../b/f', kind=PROBE, found=True, resolved=None, error=None,
+                           program='/usr/bin/python3') in accesses
+
+    def test_a_call_named_in_also_comes_back_whole_with_its_pids_directory_and_program(self) -> None:
+        given = _given(GIVEN_RUN, also=frozenset({'renameat2'}))
+
+        [renamed] = [traced for traced in given.other_calls if traced.call.name == 'renameat2']
+        assert renamed.call.pid == 1482966
+        assert renamed.call.args[1] == '"f3"' and renamed.call.args[3] == '"f4"'
+        assert renamed.call.succeeded
+        assert (renamed.cwd, renamed.program) == (W, '/usr/bin/mv')
+        assert given.unparsed == ()
+
+    def test_a_call_named_nowhere_is_neither_returned_nor_unparsed_even_when_malformed(self) -> None:
+        broken = GIVEN_RUN + b'1482662 renameat2(AT_FDCWD</tmp/15445-cap/w>, "f3"\n'
+
+        plain = _given(broken)
+        asked = _given(broken, also=frozenset({'renameat2'}))
+
+        assert [traced.call.name for traced in plain.other_calls if traced.call.name == 'renameat2'] == []
+        assert plain.unparsed == ()
+        assert asked.unparsed == ('1482662 renameat2(AT_FDCWD</tmp/15445-cap/w>, "f3"',)
+
+    def test_a_writing_open_comes_back_as_another_call_and_never_as_an_access(self) -> None:
+        given = _given(GIVEN_RUN)
+
+        opened = [traced for traced in given.other_calls if traced.call.name == 'openat']
+        assert [traced.call.args[1] for traced in opened] == ['"/dev/null"', '"out.txt"']
+        assert opened[1].call.result_path() == f'{W}/out.txt'
+        assert not any(access.given in ('/dev/null', f'{W}/out.txt') for access in given.accesses)
+
+    def test_a_connection_carries_whether_it_succeeded_and_its_error(self) -> None:
+        connections = _given(GIVEN_RUN).connections
+
+        assert connections == (
+            GivenConnection(peer=GivenSocket('/var/run/nscd/socket'), succeeded=False, error='ENOENT',
+                            program='/usr/bin/python3'),
+            GivenConnection(peer=Connection('127.0.0.1', 35417), succeeded=True, error=None,
+                            program='/usr/bin/python3'),
+        )
+
+    def test_the_ports_pids_and_endings_are_as_parse_trace_reads_them(self) -> None:
+        given = _given(GIVEN_RUN)
+        parsed = parse_trace(GIVEN_RUN, P(W))
+
+        assert (given.bound_ports, given.pids, given.ended, given.unparsed) == (
+            parsed.bound_ports, parsed.pids, parsed.ended, parsed.unparsed,
+        )
+
+    @pytest.mark.parametrize('trace', [SHELL_RUN, SHELL_PROBES, PYTHON_FORK, PYTHON_FCHDIR, GIVEN_RUN],
+                             ids=['shell-run', 'shell-probes', 'python-fork', 'python-fchdir', 'given-run'])
+    def test_parse_trace_is_read_given_with_each_path_normalized(self, trace: bytes) -> None:
+        root = REPO if trace is not GIVEN_RUN else P(W)
+        given = read_given(trace, root)
+        parsed = parse_trace(trace, root)
+
+        projected = dict.fromkeys(
+            (PathAccess(P(os.path.normpath(access.given)), access.kind, access.found), access.program)
+            for access in given.accesses
+        )
+        assert [item for item in parsed.accesses if isinstance(item[0], PathAccess)] == list(projected)
+        assert {item for item in parsed.accesses if not isinstance(item[0], PathAccess)} == {
+            (connection.peer if isinstance(connection.peer, Connection)
+             else UnixSocket(None if connection.peer.given is None else P(os.path.normpath(connection.peer.given))),
+             connection.program)
+            for connection in given.connections
+        }
 
 
 STRACE = Path('/usr/bin/strace')
@@ -952,6 +1124,191 @@ class TestFinish:
         finished = _finished(child, polling)
 
         assert finished == FinishedTrace(ChildTrace.MISSING, None)
+
+
+#: The tracer's option set as A7 fixed it, which no use of the command builder may change.
+A7_STRACE_OPTIONS = (
+    '-DD', '-f', '--seccomp-bpf', '-q', '-y', '-x', '-s', '4096',
+    '-e', 'trace=%file,%process,chdir,fchdir,connect,bind,getdents64',
+)
+
+
+def _with_trace_set(options: tuple[str, ...], also: str) -> list[bytes]:
+    return [os.fsencode(option + also if option.startswith('trace=') else option) for option in options]
+
+
+def _substituted(
+    template: StraceTemplate, *, trace: Path, preload: bytes, lock: Path, cpu: Path, command: list[bytes],
+) -> tuple[list[bytes], dict[bytes, bytes]]:
+    """What the C client does with a template: each whole-token sentinel replaced, nothing added."""
+    argv: list[bytes] = []
+    for token in template.argv:
+        if token == COMMAND_TOKEN:
+            argv.extend(command)
+        else:
+            argv.append({TRACE_TOKEN: os.fsencode(trace), PRELOAD_TOKEN: preload}.get(token, os.fsencode(token)))
+    values = {LOCK_TOKEN: os.fsencode(lock), CPU_TOKEN: os.fsencode(cpu)}
+    return argv, {os.fsencode(name): values.get(value, os.fsencode(value)) for name, value in template.env}
+
+
+class TestStraceCommand:
+    def test_also_trace_widens_the_trace_set_of_this_use_only(self, tmp_path: Path) -> None:
+        trace = _trace_paths(tmp_path)
+
+        argv, added = strace_command(_tracer(tmp_path), trace, [b'/bin/true'], preload=None,
+                                     also_trace=('fchmod', 'ftruncate'))
+
+        assert argv == [
+            bytes(STRACE), *_with_trace_set(A7_STRACE_OPTIONS, ',fchmod,ftruncate'), b'-o', bytes(trace.trace),
+            b'-E', b'LD_PRELOAD', b'-E', LOCK_ENV.encode(), b'--', b'/bin/true',
+        ]
+        assert added == {b'LD_PRELOAD': bytes(tmp_path / 'shim.so'), LOCK_ENV.encode(): bytes(trace.lock)}
+        assert STRACE_OPTIONS == A7_STRACE_OPTIONS
+
+    def test_a_cpu_report_is_named_to_strace_and_unset_for_the_traced_program(self, tmp_path: Path) -> None:
+        trace = _trace_paths(tmp_path)
+
+        argv, added = strace_command(_tracer(tmp_path), trace, [b'prog', b'x'], preload=b'/old.so', argv0=b'p',
+                                     cpu_report=tmp_path / 'cpu')
+
+        assert argv == [
+            bytes(STRACE), *_with_trace_set(A7_STRACE_OPTIONS, ''), b'-o', bytes(trace.trace),
+            b'-E', b'LD_PRELOAD=/old.so', b'-E', LOCK_ENV.encode(), b'-E', CPU_ENV.encode(),
+            b'--argv0', b'p', b'--', b'prog', b'x',
+        ]
+        assert added[CPU_ENV.encode()] == bytes(tmp_path / 'cpu')
+
+    @pytest.mark.parametrize('preload', [None, b'/old.so'], ids=['no-preload', 'preload'])
+    def test_the_template_substituted_is_exactly_the_command(self, tmp_path: Path, preload: bytes | None) -> None:
+        trace = _trace_paths(tmp_path)
+        command = [b'sh', b'-c', b'exit 0']
+        restore = b'LD_PRELOAD' if preload is None else b'LD_PRELOAD=' + preload
+
+        template = strace_template(_tracer(tmp_path), also_trace=('fchmod',), cpu_report=True)
+        substituted = _substituted(template, trace=trace.trace, preload=restore, lock=trace.lock,
+                                   cpu=tmp_path / 'cpu', command=command)
+
+        assert substituted == strace_command(_tracer(tmp_path), trace, command, preload=preload,
+                                             also_trace=('fchmod',), cpu_report=tmp_path / 'cpu')
+
+    def test_a_template_without_a_cpu_report_has_no_cpu_token(self, tmp_path: Path) -> None:
+        template = strace_template(_tracer(tmp_path), also_trace=(), cpu_report=False)
+
+        assert CPU_TOKEN not in template.argv and CPU_TOKEN not in dict(template.env).values()
+        assert CPU_ENV not in template.argv
+
+
+class TestTracerCpu:
+    @pytest.mark.parametrize(('text', 'expected'), [
+        (b'4242 0.003390 0.018080\n', 0.02147),
+        (b'4241 0.000100 0.000200\n4242 0.003390 0.018080\n', 0.02177),
+    ], ids=['one-tracer', 'two-forks'])
+    def test_the_shims_lines_give_user_plus_system_seconds(self, tmp_path: Path, text: bytes, expected: float) -> None:
+        report = tmp_path / 'cpu'
+        report.write_bytes(text)
+
+        assert read_tracer_cpu(report) == pytest.approx(expected)
+
+    @pytest.mark.parametrize('text', [None, b'', b'4242 0.0033', b'4242 0.003390 0.018080\n4243 0.00', b'4242 x y\n'],
+                             ids=['absent', 'empty', 'partial', 'partial-second', 'malformed'])
+    def test_no_whole_report_is_none(self, tmp_path: Path, text: bytes | None) -> None:
+        report = tmp_path / 'cpu'
+        if text is not None:
+            report.write_bytes(text)
+
+        assert read_tracer_cpu(report) is None
+
+
+class TestProbeTracer:
+    @pytest.fixture
+    def shim(self, tmp_path: Path) -> Path:
+        return _file(tmp_path / 'shim.so', mode=0o644, text='')
+
+    def test_a_missing_strace_or_shim_is_refused_with_its_reason(self, tmp_path: Path, shim: Path) -> None:
+        locking = _file(tmp_path / 'strace', text=f'#!/bin/sh\ntouch "${LOCK_ENV}"\nexit 0\n')
+
+        assert probe_tracer(shim, strace=tmp_path / 'no-strace') == NotTracing(
+            f'{tmp_path / "no-strace"} is not an executable file')
+        assert probe_tracer(tmp_path / 'no-shim.so', strace=locking) == NotTracing(
+            f'the shim {tmp_path / "no-shim.so"} is not a file')
+
+    def test_without_a_hook_point_resolve_refuses_and_the_probe_still_finds_the_tracer(
+        self, tmp_path: Path, shim: Path,
+    ) -> None:
+        locking = _file(tmp_path / 'strace', text=f'#!/bin/sh\ntouch "${LOCK_ENV}"\nexit 0\n')
+
+        assert resolve(shim, strace=locking, hookable=lambda: False) == NOT_HOOKABLE
+        assert probe_tracer(shim, strace=locking) == Tracer(strace=locking, shim=shim)
+
+
+#: A stand-in compiler: it logs each call and writes the output it is given.
+_FAKE_CC = (
+    '#!/bin/sh\n'
+    'printf "%s\\n" "$*" >> "$(dirname "$0")/cc.log"\n'
+    'while [ "$1" != "-o" ]; do shift; done\n'
+    'echo built > "$2"\n'
+)
+
+
+class TestCompile:
+    @pytest.fixture
+    def fake_cc(self, tmp_path: Path) -> Path:
+        _file(tmp_path / 'bin' / 'cc', text=_FAKE_CC)
+        return tmp_path / 'bin'
+
+    def test_no_compiler_on_the_path_is_not_compiled_naming_the_search(self, tmp_path: Path) -> None:
+        empty = tmp_path / 'empty-bin'
+        empty.mkdir()
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+
+        compiled = compile_c(source, tmp_path / 'out', flags=('-O2',), defines={}, suffix='', path=str(empty))
+
+        assert isinstance(compiled, NotCompiled)
+        assert compiled.reason.startswith('no C compiler') and str(empty) in compiled.reason
+
+    def test_the_output_is_named_by_source_flags_and_defines_and_reused(self, tmp_path: Path, fake_cc: Path) -> None:
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+        out = tmp_path / 'out'
+
+        def compiled(flags: tuple[str, ...], value: str) -> Path:
+            result = compile_c(source, out, flags=flags, defines={'NAME': value}, suffix='.bin', path=str(fake_cc))
+            assert isinstance(result, Compiled), result
+            return result.path
+
+        first = compiled(('-O2',), 'a')
+        again = compiled(('-O2',), 'a')
+        other_define = compiled(('-O2',), 'b')
+        other_flags = compiled(('-O1',), 'a')
+        source.write_text('int main(void) { return 1; }\n', encoding='utf-8')
+        other_source = compiled(('-O2',), 'a')
+
+        paths = [first, again, other_define, other_flags, other_source]
+        assert first == again and len(set(paths)) == 4
+        assert all(path.parent == out.absolute() and path.name.startswith('prog-') and path.suffix == '.bin'
+                   for path in paths)
+        assert len((fake_cc / 'cc.log').read_text(encoding='utf-8').splitlines()) == 4
+        assert sorted(entry.name for entry in out.iterdir()) == sorted({path.name for path in paths})
+
+    def test_a_define_reaches_the_compiler_as_a_c_string_literal(self, tmp_path: Path, fake_cc: Path) -> None:
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+
+        compile_c(source, tmp_path / 'out', flags=(), defines={'DF_PATH': '/a "b"\\c'}, suffix='', path=str(fake_cc))
+
+        assert '-DDF_PATH="/a \\"b\\"\\\\c"' in (fake_cc / 'cc.log').read_text(encoding='utf-8')
+
+    def test_an_int_define_reaches_the_compiler_as_an_unsigned_literal(self, tmp_path: Path, fake_cc: Path) -> None:
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+
+        compile_c(source, tmp_path / 'out', flags=(), defines={'DF_PRIME': 0x100000001B3}, suffix='',
+                  path=str(fake_cc))
+
+        assert '-DDF_PRIME=1099511628211ULL' in (fake_cc / 'cc.log').read_text(encoding='utf-8')
+
+    def test_a_negative_int_define_is_refused(self, tmp_path: Path, fake_cc: Path) -> None:
+        source = _file(tmp_path / 'prog.c', text='int main(void) { return 0; }\n')
+
+        with pytest.raises(ValueError, match='-1'):
+            compile_c(source, tmp_path / 'out', flags=(), defines={'DF_N': -1}, suffix='', path=str(fake_cc))
 
 
 class TestResolve:

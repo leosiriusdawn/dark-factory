@@ -378,6 +378,12 @@ class TestReport:
         assert report.recordings[0].command.start.limits == {'nofile': (1024, 4096), 'stack': (None, None)}
         assert report.not_recorded == {docs.NotRecordedReason.LIVE: 2}
 
+    def test_not_recorded_counts_units_that_ran_untraced_or_could_not_be_read(self):
+        report = docs.load_report(_text(_report(not_recorded={'untraced': 3, 'fault': 1})))
+
+        assert docs.load_report(docs.dump_report(report)) == report
+        assert report.not_recorded == {docs.NotRecordedReason.UNTRACED: 3, docs.NotRecordedReason.FAULT: 1}
+
     def test_a_dumped_report_ends_with_complete(self):
         report = docs.load_report(_text(_report()))
 
