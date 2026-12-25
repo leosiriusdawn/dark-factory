@@ -154,8 +154,15 @@ def test_the_fm_tier_is_one_supervision_row() -> None:
             streak=supervision.Streak(3, 300),
             revive=supervision.Revive(no_block=True, reset_socket=True),
             revive_cap=supervision.ReviveCap(3600),
-            storm_escape=None,
+            storm_escape=supervision.StormEscape(
+                max_revives=3,
+                window_secs=21600,
+                stop_reviving=False,
+                page_sentinel="fused-memory-liveness-ceiling",
+                agent_role="orchestrator-watchdog",
+            ),
             crash_loop=None,
+            wedge_signal=None,
         ),
         staleness=supervision.StalenessPolicy(
             start_property=supervision.StartProperty.ACTIVE_ENTER,
@@ -304,7 +311,13 @@ def test_the_fleet_tier_is_one_supervision_row() -> None:
             streak=supervision.Streak(1, 300),
             revive=supervision.Revive(no_block=True, reset_socket=True),
             revive_cap=supervision.ReviveCap(wdog.ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS),
-            storm_escape=None,
+            storm_escape=supervision.StormEscape(
+                max_revives=3,
+                window_secs=3600,
+                stop_reviving=True,
+                page_sentinel="orchestrator-liveness-ceiling",
+                agent_role="orchestrator-watchdog",
+            ),
             crash_loop=supervision.CrashLoopPolicy(
                 count=crash_loop.RESTART_RATE_ALARM_COUNT,
                 window_secs=crash_loop.RESTART_RATE_ALARM_WINDOW_SECS,
@@ -312,6 +325,12 @@ def test_the_fleet_tier_is_one_supervision_row() -> None:
                 agent_role=crash_loop.CRASH_LOOP_AGENT_ROLE,
                 severity=crash_loop.CRASH_LOOP_SEVERITY,
                 category=crash_loop.CRASH_LOOP_CATEGORY,
+            ),
+            wedge_signal=supervision.HeartbeatProbe(
+                max_age_secs=900,
+                streak=3,
+                escalation_prefix="orchestrator-liveness-heartbeat-",
+                agent_role="orchestrator-watchdog",
             ),
         ),
         staleness=supervision.StalenessPolicy(
@@ -460,6 +479,28 @@ def test_the_fleet_row_revives_only_the_dead_unit_at_once(timed_out: bool) -> No
     (line,) = host.lines
     assert _FLEET in line and _DF_UNIT in line and expected in line
     assert f"port {_DF_PORT} not listening" in line
+
+
+def test_the_fleet_row_restarts_a_unit_whose_heartbeat_is_stale_on_three_checks_and_escalates_once(
+) -> None:
+    """A wedged loop behind its held socket reads healthy to the probe; the fleet heartbeat catches it."""
+    wdog = _load_watchdog()
+    host = _fleet_host()
+    host.heartbeats[_DF_UNIT] = host.now() - 950
+
+    ticks = [_fleet_tick(wdog, host) for _ in range(2)]
+    assert host.systemd.revives == [] and host.pages == []
+    ticks.append(_fleet_tick(wdog, host))
+
+    assert ticks[-1][_DF_UNIT].kind is supervision.UnitOutcome.REVIVED
+    assert host.systemd.revives == [(_DF_UNIT, True, True)]
+    (page,) = host.pages
+    assert page.sentinel == f"orchestrator-liveness-heartbeat-{_DF_UNIT}"
+    assert page.agent_role == "orchestrator-watchdog"
+    for decisions in ticks:
+        assert {decisions[unit].kind for unit in (_REIFY_UNIT, _KNOW_LIVE_UNIT)} == {
+            supervision.UnitOutcome.HEALTHY
+        }
 
 
 def test_one_units_failure_does_not_stop_the_next_units_revive() -> None:
@@ -1827,6 +1868,49 @@ def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
     assert {unit: tokens[4] for unit, tokens in report.rows.items()} == {
         clean: "1" * 12, flagged: "2" * 12 + "?*", old: "none", missing: "none"
     }
+
+
+def test_report_heartbeat_age_column_sits_between_code_sha_and_newest_watched_commit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """The wedge signal's heartbeat age, counted from the later of the stamp and the instance start."""
+    wdog = _load_watchdog()
+    fresh, absent, restarted = (
+        synthetic_unit(n) for n in ("heartbeat-fresh", "heartbeat-absent", "heartbeat-restarted")
+    )
+    host = _report_host(fresh, absent, restarted)
+    host.heartbeats[fresh] = _REPORT_NOW - 12
+    host.heartbeats[absent] = None
+    host.start_unit(restarted, ago_secs=200)
+    _restarts(host, restarted, 0)
+    host.heartbeats[restarted] = _REPORT_NOW - 950
+
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+
+    assert (
+        report.header.index("CODE-SHA")
+        < report.header.index("HEARTBEAT-AGE")
+        < report.header.index("NEWEST")
+    ), report.header
+    # START renders as three tokens and CODE-SHA as one, so HEARTBEAT-AGE is the sixth.
+    assert {unit: tokens[5] for unit, tokens in report.rows.items()} == {
+        fresh: "12s", absent: "absent", restarted: "200s"
+    }
+
+
+def test_report_heartbeat_age_is_unknown_with_one_warning_when_its_read_raises(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    unit = synthetic_unit("heartbeat-unreadable")
+    host = _report_host(unit)
+    host.raising["heartbeat_epoch"] = OSError("fleet dir unreadable")
+
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+
+    assert report.rows[unit][5] == "unknown"
+    (warning,) = [line for line in host.lines if "fleet dir unreadable" in line]
+    assert warning.startswith("WARNING:") and unit in warning
 
 
 # FLEET-LEASE: one line per tier above the table (4755, C2), rendered by
