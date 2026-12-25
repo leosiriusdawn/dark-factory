@@ -525,11 +525,28 @@ def _read_exec(reading: _Reading, process: _Process, call: Call) -> None:
         process.program = posixpath.normpath(path)
 
 
+def path_argument(traced: TracedCall, descriptor: int | None, path: int) -> str | None:
+    """The absolute path, as given, that argument *path* of a handed-back call names, anchored at
+    its directory-descriptor argument *descriptor*, or with None at its pid's working directory;
+    None for an empty path. Raises ValueError for an argument this reader will not guess at."""
+    return _given_argument(traced.call, _Process(traced.cwd, traced.program), descriptor, path)
+
+
+def descriptor_argument(traced: TracedCall, index: int) -> str:
+    """The path the -y decoration of a handed-back call's descriptor argument *index* names;
+    raises ValueError when it has none."""
+    return _descriptor_path(traced.call.args[index])
+
+
 def _path_argument(call: Call, process: _Process, descriptor: int | None) -> str | None:
-    """The absolute path a call names, as given, anchored at its directory descriptor or the
-    pid's working directory; None for an empty path (a call on the descriptor itself). An AT_FDCWD
-    decoration also tells the pid's working directory."""
-    path = _decoded_string(call.args[0 if descriptor is None else descriptor + 1])
+    return _given_argument(call, process, descriptor, 0 if descriptor is None else descriptor + 1)
+
+
+def _given_argument(call: Call, process: _Process, descriptor: int | None, index: int) -> str | None:
+    """The absolute path a call's argument *index* names, as given, anchored at its directory
+    descriptor or the pid's working directory; None for an empty path (a call on the descriptor
+    itself). An AT_FDCWD decoration also tells the pid's working directory."""
+    path = _decoded_string(call.args[index])
     base = process.cwd
     if descriptor is not None:
         base = _descriptor_base(call.args[descriptor], process)
