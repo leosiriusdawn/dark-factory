@@ -566,11 +566,32 @@ export function memoryOps({ labels = [], reads = [], writes = [], other = [], by
   };
 }
 
+// COSTS.provider_health, as data/provider_health.py::read_api_error_series
+// serves it, over `peakRate.length` 10-minute buckets ending at WIRE_AS_OF,
+// oldest first: each bucket's 5xx count, peak recorded failure rate (null for
+// a bucket with no row) and degraded flag.
+function providerHealthSeries({ failures, peakRate, degraded }) {
+  const labels = sampleLabels(peakRate.length, 10);
+  const newest = failures.findLastIndex(count => count > 0);
+  return {
+    bucket_secs: 600,
+    hours: 24,
+    labels,
+    failures,
+    peak_rate: peakRate,
+    degraded,
+    failures_total: failures.reduce((n, value) => n + value, 0),
+    last_error_at: newest < 0 ? null : labels[newest],
+  };
+}
+
 // The COSTS payload, as data/redux_api.py::shape_costs serves it: a summary
 // carrying `today`, `runs` and `deltaPct` (total is `trend`'s sum; no tokens,
 // p95 or delta hint), the per-group lists empty, `trend` (one value per day)
 // on day labels ending at WIRE_AS_OF's day, and an empty model x role rollup.
-export function costsPayload({ today = 0, runs = 0, deltaPct = null, trend = [] } = {}) {
+// `providerHealth` ({failures, peakRate, degraded}, per bucket) builds the
+// provider-health series; without it the payload serves the unread null.
+export function costsPayload({ today = 0, runs = 0, deltaPct = null, trend = [], providerHealth = null } = {}) {
   return {
     summary: {
       total: trend.reduce((n, value) => n + value, 0),
@@ -587,6 +608,7 @@ export function costsPayload({ today = 0, runs = 0, deltaPct = null, trend = [] 
     trend: { labels: sampleLabels(trend.length, 24 * 60).map(label => label.slice(0, 10)), values: trend },
     events: [],
     by_model_role: { rows: [], turn_cap_saturation: {} },
+    provider_health: providerHealth === null ? null : providerHealthSeries(providerHealth),
   };
 }
 
