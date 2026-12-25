@@ -113,9 +113,14 @@ async def saturated_client(fresh_mcp_sessions):
         yield client
 
 
+def _starved_transport() -> _SaturatedPoolTransport:
+    """A saturated pool reached only after a host stall of one enclosing deadline."""
+    return _SaturatedPoolTransport(_HOST_STALL_SECONDS)
+
+
 def _starved_saturated_client() -> httpx.AsyncClient:
-    """An ``httpx.AsyncClient`` whose saturated pool is reached only after a host stall."""
-    return httpx.AsyncClient(transport=_SaturatedPoolTransport(_HOST_STALL_SECONDS))
+    """An ``httpx.AsyncClient`` over ``_starved_transport``."""
+    return httpx.AsyncClient(transport=_starved_transport())
 
 
 def _warnings(caplog: pytest.LogCaptureFixture, logger_name: str) -> list[str]:
@@ -153,7 +158,7 @@ async def test_curator_legs_name_pool_timeout(fresh_mcp_sessions, tmp_path, capl
 
     with caplog.at_level(logging.WARNING):
         resp = await _get_saturated_route(
-            '/api/v2/dashboard/curator', tmp_path, _SaturatedPoolTransport(_HOST_STALL_SECONDS),
+            '/api/v2/dashboard/curator', tmp_path, _starved_transport(),
         )
 
     assert resp.status_code == 200
