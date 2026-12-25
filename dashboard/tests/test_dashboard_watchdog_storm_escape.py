@@ -30,7 +30,7 @@ import json
 import pathlib
 import socket
 import types
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
 import pytest
@@ -118,27 +118,25 @@ class _Storm:
         return state.units[self.mod.DASHBOARD_UNIT].escape_open
 
 
-def _closed_port() -> int:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
-
-
 @pytest.fixture()
-def storm(monkeypatch, tmp_path) -> _Storm:
-    """The watchdog on its production host, probing a closed loopback port, with state and queue dir in tmp_path.
+def storm(monkeypatch, tmp_path) -> Iterator[_Storm]:
+    """The watchdog on its production host, probing a refused loopback port, with state and queue dir in tmp_path.
 
-    scripts/ goes on sys.path, as it is at sys.path[0] when ExecStart runs the
-    watchdog directly.
+    The port stays bound but not listening for the whole test, so no other
+    process on the host can take it and answer the probe. scripts/ goes on
+    sys.path, as it is at sys.path[0] when ExecStart runs the watchdog directly.
     """
     monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
     monkeypatch.setenv("DASHBOARD_WATCHDOG_QUEUE_DIR", str(tmp_path / "escalations"))
-    monkeypatch.setenv(
-        "DASHBOARD_WATCHDOG_PROBE_URL", f"http://127.0.0.1:{_closed_port()}/api/health"
-    )
     for knob in ("DASHBOARD_WATCHDOG_FAIL_STREAK", "DASHBOARD_WATCHDOG_MAX_RESTARTS"):
         monkeypatch.delenv(knob, raising=False)
-    return _Storm(_load_watchdog(), _StormHarness(), tmp_path / "wd" / "state.json")
+    with socket.socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        monkeypatch.setenv(
+            "DASHBOARD_WATCHDOG_PROBE_URL",
+            f"http://127.0.0.1:{refused.getsockname()[1]}/api/health",
+        )
+        yield _Storm(_load_watchdog(), _StormHarness(), tmp_path / "wd" / "state.json")
 
 
 def _queue_records(queue_dir: pathlib.Path) -> list[dict]:

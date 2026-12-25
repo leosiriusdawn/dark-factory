@@ -123,6 +123,44 @@ def test_probe_timeout_is_five_seconds():
     assert mod.PROBE_TIMEOUT == 5
 
 
+@pytest.mark.parametrize("raw", ["0", "-2", "three"])
+def test_a_bad_count_knob_falls_back_to_its_default_and_main_journals_it(
+    monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    for knob in _KNOBS:
+        monkeypatch.delenv(knob, raising=False)
+    counts = (
+        "DASHBOARD_WATCHDOG_PROBE_TIMEOUT",
+        "DASHBOARD_WATCHDOG_FAIL_STREAK",
+        "DASHBOARD_WATCHDOG_MAX_RESTARTS",
+        "DASHBOARD_WATCHDOG_RATE_WINDOW_SECS",
+    )
+    for knob in counts:
+        monkeypatch.setenv(knob, raw)
+
+    dash = Dashboard(_load_watchdog())
+    dash.tick(UP)
+
+    mod = dash.mod
+    assert (mod.PROBE_TIMEOUT, mod.FAIL_STREAK, mod.MAX_RESTARTS, mod.RATE_WINDOW_SECS) == (5, 3, 3, 3600)
+    warnings = [line for line in dash.host.lines if line.startswith("WARNING:")]
+    assert len(warnings) == len(counts)
+    for knob, warning in zip(counts, warnings, strict=True):
+        assert f"{knob}={raw!r}" in warning and "using the default" in warning
+
+
+@pytest.mark.parametrize(("raw", "grace"), [("0", 0), ("-1", 60), ("soon", 60)])
+def test_a_zero_grace_is_honoured_and_a_negative_or_non_integer_one_falls_back(
+    monkeypatch: pytest.MonkeyPatch, raw: str, grace: int
+) -> None:
+    for knob in _KNOBS:
+        monkeypatch.delenv(knob, raising=False)
+    monkeypatch.setenv("DASHBOARD_WATCHDOG_GRACE_SECS", raw)
+
+    mod = _load_watchdog()
+    assert grace == mod.GRACE_SECS
+
+
 def test_dashboard_unit_name():
     mod = _load_watchdog()
     assert mod.DASHBOARD_UNIT == "dark-factory-dashboard.service"
@@ -446,7 +484,9 @@ def test_b4_page_identity_is_the_dashboards(dash: Dashboard) -> None:
     assert page.agent_role == dash.mod.ESCALATION_AGENT_ROLE
     assert (page.severity, page.category) == (supervision.PAGE_SEVERITY, supervision.PAGE_CATEGORY)
     assert "\n" not in page.summary and len(page.summary) <= 400
-    assert dash.unit in page.summary and str(dash.mod.MAX_RESTARTS) in page.summary
+    assert dash.unit in page.summary
+    assert f"revived {dash.mod.MAX_RESTARTS} times" in page.summary
+    assert f"ceiling of {dash.mod.MAX_RESTARTS};" in page.summary
     assert dash.mod.PROBE_URL in page.detail
 
 
@@ -546,12 +586,16 @@ def test_the_page_dedup_expires_with_the_rolling_window(dash: Dashboard) -> None
 # ---------------------------------------------------------------------------
 
 
-def test_i5_a_broken_show_alone_never_revives(dash: Dashboard) -> None:
+def test_i5_a_raising_show_is_an_error_that_acts_on_nothing(dash: Dashboard) -> None:
     dash.host.raising["show"] = RuntimeError("systemctl show broke")
 
     dash.tick(*[DOWN] * 6)
 
-    assert dash.revives == []
+    assert dash.host.mutating_calls == 0
+    assert dash.host.called("http_status") == []
+    assert dash.host.lines == [
+        f"dashboard: {dash.unit} error at gate startup-grace: RuntimeError: systemctl show broke"
+    ] * 6
 
 
 def test_i5_an_unwritable_state_never_revives(dash: Dashboard) -> None:
@@ -817,7 +861,8 @@ def test_b4_ceiling_escalation_runs_uv_without_syncing_the_shared_venv(
     assert argv_flag(argv, "--agent-role") == "harness-dashboard-watchdog"
     summary = argv_flag(argv, "--summary")
     assert "\n" not in summary and len(summary) <= 400
-    assert "dark-factory-dashboard.service" in summary and "3" in summary
+    assert "dark-factory-dashboard.service" in summary
+    assert "revived 3 times" in summary and "ceiling of 3;" in summary
     assert "/api/health" in argv_flag(argv, "--detail")
     systemctl_verbs = {call["argv"][2] for call in calls if call["argv"][0] == "systemctl"}
     assert not {"restart", "reset-failed"} & systemctl_verbs, calls

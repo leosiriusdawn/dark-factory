@@ -556,7 +556,8 @@ class TestStormEscape:
             "dash-ceiling", "harness-dash", "critical", "infra_issue",
         )
         assert "\n" not in page.summary and len(page.summary) <= 400
-        assert DASH_UNIT in page.summary and "3" in page.summary
+        assert DASH_UNIT in page.summary
+        assert "revived 3 times" in page.summary and "ceiling of 3;" in page.summary
         assert DASH_URL in page.detail
         assert dash_state(host).escape_open is True
         assert dash_state(host).streak == 0

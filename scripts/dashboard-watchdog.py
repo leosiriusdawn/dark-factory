@@ -18,6 +18,31 @@ from _systemd import JournalLog, Runner, default_runner
 from _watchdog_host import WatchdogHost
 from shared.fleet_coordination import SUPERVISION_STATE
 
+_KNOB_FALLBACKS: list[str] = []
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    """*name*'s integer value, or *default* when it is unset, not an integer, or below *minimum*.
+
+    A bad value falls back rather than raising, because the row below is built
+    at import and a oneshot that dies before main supervises nothing; main
+    journals each fallback once per tick.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        value = minimum - 1
+    if value < minimum:
+        _KNOB_FALLBACKS.append(
+            f"{name}={raw!r} is not an integer of at least {minimum}; using the default {default}"
+        )
+        return default
+    return value
+
+
 #: Repo checkout the watchdog supervises. Hardcoded rather than derived from
 #: __file__ so a stray copy of this script cannot silently supervise a
 #: different tree; mirrors orchestrator-watchdog.py:REPO_DIR.
@@ -39,45 +64,30 @@ PROBE_URL = os.environ.get(
 #: §Contract "probe": seconds a single probe may take before it counts as a
 #: failure. Well above the shallow handler's real latency (no I/O), well below
 #: the timer's 30s cadence so a hung probe cannot overlap the next tick.
-try:
-    PROBE_TIMEOUT = int(os.environ["DASHBOARD_WATCHDOG_PROBE_TIMEOUT"])
-except (KeyError, ValueError):
-    PROBE_TIMEOUT = 5
+PROBE_TIMEOUT = _env_int("DASHBOARD_WATCHDOG_PROBE_TIMEOUT", 5)
 
 #: §Contract "grace": a unit that activated less than this many seconds ago is
 #: not probed at all (invariant I5 — never act on a probe that was not run),
 #: and its streak is reset. Covers uvicorn startup plus the SPA mount.
-try:
-    GRACE_SECS = int(os.environ["DASHBOARD_WATCHDOG_GRACE_SECS"])
-except (KeyError, ValueError):
-    GRACE_SECS = 60
+GRACE_SECS = _env_int("DASHBOARD_WATCHDOG_GRACE_SECS", 60, minimum=0)
 
 #: §Contract "hysteresis": consecutive failed probes required before ANY
 #: actuation. 3 × the timer's OnUnitActiveSec=30 sets the ~90s
 #: sustained-outage detection latency. This is the constant name the task's
 #: sidecar delivered_check greps ``scripts/`` for — do not rename it.
-try:
-    FAIL_STREAK = int(os.environ["DASHBOARD_WATCHDOG_FAIL_STREAK"])
-except (KeyError, ValueError):
-    FAIL_STREAK = 3
+FAIL_STREAK = _env_int("DASHBOARD_WATCHDOG_FAIL_STREAK", 3)
 
 #: §Contract "ceiling": restarts permitted inside one rolling
 #: RATE_WINDOW_SECS. Deliberately a SEPARATE constant from FAIL_STREAK even
 #: though both are 3 today — one counts consecutive failed probes, the other
 #: counts restarts in a window. Reaching this ceiling files one born-at-L2
 #: escalation and STOPS restarting (INV-4, the storm escape).
-try:
-    MAX_RESTARTS = int(os.environ["DASHBOARD_WATCHDOG_MAX_RESTARTS"])
-except (KeyError, ValueError):
-    MAX_RESTARTS = 3
+MAX_RESTARTS = _env_int("DASHBOARD_WATCHDOG_MAX_RESTARTS", 3)
 
 #: §Contract "ceiling": width of the ROLLING window the restart count is
 #: measured over (1h). Rolling, not lifetime: epochs older than this are
 #: pruned, so a service that misbehaves once a day never trips the ceiling.
-try:
-    RATE_WINDOW_SECS = int(os.environ["DASHBOARD_WATCHDOG_RATE_WINDOW_SECS"])
-except (KeyError, ValueError):
-    RATE_WINDOW_SECS = 3600
+RATE_WINDOW_SECS = _env_int("DASHBOARD_WATCHDOG_RATE_WINDOW_SECS", 3600)
 
 #: File-backed escalation queue the storm escape writes into — the same
 #: directory dark-factory-orchestrator.yaml's ``escalation.queue_dir`` key
@@ -155,7 +165,10 @@ def watchdog_host(
 def main(host: supervision.Host | None = None) -> int:
     """One timer tick; always 0, since a failed oneshot supervises nothing."""
     try:
-        supervision.liveness_pass(DASHBOARD_TIER, host or watchdog_host())
+        host = host or watchdog_host()
+        for fallback in _KNOB_FALLBACKS:
+            host.warning(fallback)
+        supervision.liveness_pass(DASHBOARD_TIER, host)
     except Exception as exc:
         log.warning(f"dashboard liveness pass raised {type(exc).__name__}: {exc}; acting on nothing")
     return 0
