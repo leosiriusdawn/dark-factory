@@ -122,9 +122,10 @@ def test_atomic_write_json_reports_whether_the_write_landed(
     """The writer returns True only after the rename succeeded, False otherwise.
 
     Fail-soft is not the same as fail-safe: one caller
-    (scripts/orchestrator-watchdog.py::_stamp_orch_liveness_restart_clock) ARMS a
-    cap, so it must be able to tell a landed write from a swallowed failure
-    rather than assume the former.
+    (scripts/_watchdog_host.py::WatchdogHost.write_state) ARMS a cap, and its
+    False is what makes the engine journal "revive cap is unarmed", so it must
+    be able to tell a landed write from a swallowed failure rather than assume
+    the former.
     """
     assert state.atomic_write_json(str(tmp_path / "ok.json"), {"ts": 1}, _discard) is True
 

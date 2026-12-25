@@ -5,7 +5,7 @@ exercises the real JournalLog wording and the real ReviveOutcome.
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
 from _systemd import JournalLog, Phase, ReviveOutcome, RunResult
 
@@ -26,18 +26,3 @@ def revive_outcome(
     unit: str, timed_out: tuple[Phase, ...] = (), failed: tuple[Phase, ...] = ()
 ) -> ReviveOutcome:
     return ReviveOutcome(unit=unit, timed_out=timed_out, failed=failed)
-
-
-def recording_revive(
-    restarted: list[str], outcome_for: Callable[[str], ReviveOutcome] | None = None
-) -> Callable[[str], ReviveOutcome]:
-    """A restart_unit stand-in that appends each unit to *restarted*.
-
-    It answers with a clean ReviveOutcome unless *outcome_for* gives one.
-    """
-
-    def revive(unit: str) -> ReviveOutcome:
-        restarted.append(unit)
-        return outcome_for(unit) if outcome_for is not None else revive_outcome(unit)
-
-    return revive

@@ -12,8 +12,8 @@ Description=My Solar Challenge Orchestrator escalation MCP socket (held across r
 # ExecStopPost stops this socket on a deliberate stop, so a stopped or disabled
 # orchestrator is not restarted by the next connection.
 #
-# Must match the port scripts/orchestrator-watchdog.py::WATCHED gives this unit
-# (pinned by tests/scripts/test_orchestrator_socket_units.py).
+# Must match escalation.port in /home/leo/src/solar-challenge/dark-factory-orchestrator.yaml
+# (pinned by tests/scripts/test_orchestrator_socket_units.py::test_socket_port_matches_configured_escalation_port).
 [Socket]
 ListenStream=127.0.0.1:8106
 

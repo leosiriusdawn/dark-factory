@@ -455,7 +455,7 @@ def test_print_triage_status_with_no_watch_recorded_says_so(tmp_path, capsys):
 # (g) wiring into orchestrator-watchdog.py
 # ---------------------------------------------------------------------------
 
-TIMER_PASSES = ("main", "staleness_pass")
+TIMER_PASSES = ("staleness_pass",)
 
 
 def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
@@ -482,7 +482,7 @@ def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
 def test_cli_report_prints_the_triage_row_and_keeps_reports_exit_code(monkeypatch, report_rc):
     wdog = _load_watchdog()
     order: list[str] = []
-    monkeypatch.setattr(wdog, "report", lambda: report_rc)
+    monkeypatch.setattr(wdog, "report", lambda _host: report_rc)
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: order.append("print_unit_parity"))
     row_args: list[tuple[object, ...]] = []

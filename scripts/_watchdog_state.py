@@ -187,8 +187,7 @@ def stamp_clock(path: str, log: LogSink) -> bool:
     error is logged and swallowed rather than raised, and reported back as
     False. Callers whose SAFETY depends on the stamp landing (rather than
     merely their convenience) must inspect that value and say so at their own
-    call site — see
-    scripts/orchestrator-watchdog.py::_stamp_orch_liveness_restart_clock.
+    call site.
 
     Every clock this serves gets the fields uniformly, whether or not it is
     one of the guarded paths: a schema that diverged between siblings is
