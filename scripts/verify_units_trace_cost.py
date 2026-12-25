@@ -1,0 +1,504 @@
+"""The harness of plans/verify-result-cache-prd-a8-recorded-runs.md A8.5 (leaf P): what tracing costs one
+class of test units, and whether two builds of one tree made the same test programs.
+
+Run it with dark-factory's interpreter, by its absolute path, from the checkout of the project measured;
+it needs nothing of that project's own virtualenv:
+
+    <df>/.venv/bin/python <df>/scripts/verify_units_trace_cost.py <command> ...
+
+- ``units nextest --list FILE --pass PASS`` prints a units document (UNITS_SCHEMA) from the JSON of
+  ``cargo nextest list --message-format json``: one Rust unit per test the listing's filter matches,
+  started as nextest starts it, by argv and working directory. None of nextest's variables is added;
+  a project whose tests need them adds them to each unit's ``env``.
+- ``units scripts --class C --start CMD PATH...`` prints one unit per script, started by CMD.
+- ``compare-builds A B`` compares every ELF file in ``<profile>/deps`` and ``<triple>/<profile>/deps``
+  of two target directories by content identity (units/content_identity.py), paired by relative path,
+  and names those whose contents differ, with the sections that differ.
+
+Each command prints a table; ``--json FILE`` also writes the JSON document.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Final
+
+import _checkout as _checkout
+import _repo_root as _repo_root
+from orchestrator.verify_cache.units.content_identity import (
+    ContentIdentity,
+    ElfError,
+    content_identity,
+    differing_sections,
+    is_elf,
+)
+from orchestrator.verify_cache.units.documents import DocumentError, TestUnitClass, rust_unit_id
+from orchestrator.verify_cache.wire import typed_field, wire_fields
+
+UNITS_SCHEMA: Final = 'df.verify-trace-cost-units/1'
+REPORT_SCHEMA: Final = 'df.verify-trace-cost/1'
+BUILDS_SCHEMA: Final = 'df.verify-build-identity/1'
+_UNITS_KEYS: Final = frozenset({'schema', 'class', 'units'})
+_UNIT_KEYS: Final = frozenset({'unit', 'argv', 'cwd', 'env'})
+#: nextest's listing: the suites, and the filter-match status of a test a run would start.
+_SUITES: Final = 'rust-suites'
+_MATCHES: Final = 'matches'
+#: Where cargo puts test programs in a target directory: per profile, and per target triple and profile.
+_DEPS_PATTERNS: Final = ('*/deps/*', '*/*/deps/*')
+
+
+@dataclass(frozen=True)
+class HarnessUnit:
+    """One unit and how to start it: its id, its argv, its working directory (absolute, or relative to
+    the checkout) and the variables added to the harness's environment for it."""
+
+    unit: str
+    argv: tuple[str, ...]
+    cwd: str
+    env: Mapping[str, str]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'unit': self.unit, 'argv': list(self.argv), 'cwd': self.cwd, 'env': dict(self.env)}
+
+
+@dataclass(frozen=True)
+class UnitsDocument:
+    """A class and its units, each named once."""
+
+    unit_class: TestUnitClass
+    units: tuple[HarnessUnit, ...]
+
+    def __post_init__(self) -> None:
+        seen: set[str] = set()
+        for unit in self.units:
+            if unit.unit in seen:
+                raise DocumentError(f'the units document names {unit.unit!r} twice')
+            seen.add(unit.unit)
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'schema': UNITS_SCHEMA, 'class': self.unit_class.value, 'units': [unit.to_wire() for unit in self.units]}
+
+
+def load_units(text: str, where: str) -> UnitsDocument:
+    """The units document in *text*; DocumentError naming *where* and the field it refuses."""
+    try:
+        fields = wire_fields(json.loads(text), _UNITS_KEYS, where)
+        if fields['schema'] != UNITS_SCHEMA:
+            raise DocumentError(f'{where}.schema is {fields["schema"]!r}, not {UNITS_SCHEMA!r}')
+        unit_class = _unit_class(typed_field(fields, 'class', str, where), f'{where}.class')
+        units = typed_field(fields, 'units', list, where)
+        return UnitsDocument(unit_class, tuple(_unit(raw, f'{where}.units[{index}]') for index, raw in enumerate(units)))
+    except DocumentError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise DocumentError(f'{where}: {exc}') from exc
+
+
+def _unit_class(text: str, where: str) -> TestUnitClass:
+    try:
+        return TestUnitClass(text)
+    except ValueError:
+        raise DocumentError(f'{where} is {text!r}, not one of {[member.value for member in TestUnitClass]}') from None
+
+
+def _unit(raw: object, where: str) -> HarnessUnit:
+    fields = wire_fields(raw, _UNIT_KEYS, where)
+    unit = typed_field(fields, 'unit', str, where)
+    argv = typed_field(fields, 'argv', list, where)
+    env = typed_field(fields, 'env', dict, where)
+    if not unit:
+        raise DocumentError(f'{where}.unit is empty')
+    if not argv or not all(isinstance(word, str) for word in argv):
+        raise DocumentError(f'{where}.argv must be a non-empty list of strings, got {argv!r}')
+    if not all(isinstance(name, str) and isinstance(value, str) for name, value in env.items()):
+        raise DocumentError(f'{where}.env must map names to strings, got {env!r}')
+    return HarnessUnit(unit, tuple(argv), typed_field(fields, 'cwd', str, where), MappingProxyType(dict(env)))
+
+
+def units_from_nextest(listing: str, build_pass: str, where: str) -> UnitsDocument:
+    """One Rust unit, ``<binary id>@<pass>$<test>``, per test whose filter-match is ``matches`` in the
+    JSON *listing* of ``cargo nextest list``, started as nextest starts it: ``<binary> --exact <test>
+    --nocapture`` in the suite's working directory."""
+    try:
+        suites = _member(json.loads(listing), _SUITES, dict, where)
+        units = [
+            HarnessUnit(
+                rust_unit_id(f'{binary_id}@{build_pass}', test),
+                (_member(suite, 'binary-path', str, f'{where}.{binary_id}'), '--exact', test, '--nocapture'),
+                _member(suite, 'cwd', str, f'{where}.{binary_id}'), MappingProxyType({}),
+            )
+            for binary_id, suite in suites.items()
+            for test, case in _member(suite, 'testcases', dict, f'{where}.{binary_id}').items()
+            if _member(_member(case, 'filter-match', dict, f'{where}.{binary_id}.{test}'), 'status', str,
+                       f'{where}.{binary_id}.{test}') == _MATCHES
+        ]
+        return UnitsDocument(TestUnitClass.RUST, tuple(units))
+    except DocumentError:
+        raise
+    except ValueError as exc:
+        raise DocumentError(f'{where}: {exc}') from exc
+
+
+def _member(raw: object, key: str, kind: type[Any], where: str) -> Any:
+    """*raw*[*key*] when *raw* is an object holding a *kind* there: nextest's listing grows keys, so
+    only the ones read are checked."""
+    value = raw.get(key) if isinstance(raw, dict) else None
+    if not isinstance(value, kind):
+        raise DocumentError(f'{where} has no {kind.__name__} {key!r}')
+    return value
+
+
+def units_from_scripts(unit_class: TestUnitClass, start: Sequence[str], scripts: Sequence[str]) -> UnitsDocument:
+    """One unit per script path, its id the path, started by *start* in the checkout."""
+    return UnitsDocument(unit_class, tuple(
+        HarnessUnit(script, (*start, script), '.', MappingProxyType({})) for script in scripts
+    ))
+
+
+class Ending(StrEnum):
+    """How one run of a unit ended, or that it gave no measurement."""
+
+    PASSED = 'passed'
+    FAILED = 'failed'
+    STOPPED = 'stopped'
+    NOT_MEASURED = 'not_measured'
+
+
+@dataclass(frozen=True)
+class Run:
+    """One run of a unit: its ending and exit status, the test's CPU and the tracer's, its wall time,
+    and, when it gave no measurement, why."""
+
+    ending: Ending
+    exit_code: int | None
+    signal: int | None
+    cpu_seconds: float | None
+    tracer_cpu_seconds: float | None
+    wall_seconds: float | None
+    note: str | None
+
+    @property
+    def measured(self) -> bool:
+        return self.ending is not Ending.NOT_MEASURED
+
+    def describe(self) -> str:
+        if not self.measured:
+            return f'not measured: {self.note}'
+        if self.signal is not None:
+            return f'{self.ending.value} (signal {self.signal})'
+        if self.exit_code not in (None, 0):
+            return f'{self.ending.value} (exit {self.exit_code})'
+        return self.ending.value
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            'ending': self.ending.value, 'exit_code': self.exit_code, 'signal': self.signal,
+            'cpu_seconds': self.cpu_seconds, 'tracer_cpu_seconds': self.tracer_cpu_seconds,
+            'wall_seconds': self.wall_seconds, 'note': self.note,
+        }
+
+
+class Change(StrEnum):
+    """What tracing did to a unit's outcome. ``uses_ptrace``: it changed, and a diagnostic trace saw the
+    unit's own processes call ptrace, which a traced process cannot do."""
+
+    SAME = 'same'
+    CHANGED = 'changed'
+    USES_PTRACE = 'uses_ptrace'
+    NOT_MEASURED = 'not_measured'
+
+
+_CHANGED: Final = frozenset({Change.CHANGED, Change.USES_PTRACE})
+
+
+def change_of(traced: Run, untraced: Run) -> Change:
+    """SAME when both runs ended alike with the same exit status or signal; NOT_MEASURED when either gave
+    no measurement; CHANGED otherwise."""
+    if not (traced.measured and untraced.measured):
+        return Change.NOT_MEASURED
+    same = (traced.ending, traced.exit_code, traced.signal) == (untraced.ending, untraced.exit_code, untraced.signal)
+    return Change.SAME if same else Change.CHANGED
+
+
+@dataclass(frozen=True)
+class UnitMeasurement:
+    unit: str
+    traced: Run
+    untraced: Run
+    change: Change
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'unit': self.unit, 'traced': self.traced.to_wire(), 'untraced': self.untraced.to_wire(),
+                'change': self.change.value}
+
+
+@dataclass(frozen=True)
+class Totals:
+    """Sums over the units measured both ways."""
+
+    cpu_seconds: float
+    tracer_cpu_seconds: float
+    wall_seconds: float
+
+    def to_wire(self) -> dict[str, float]:
+        return {'cpu_seconds': self.cpu_seconds, 'tracer_cpu_seconds': self.tracer_cpu_seconds,
+                'wall_seconds': self.wall_seconds}
+
+
+def _totals(runs: Iterable[Run]) -> Totals:
+    listed = tuple(runs)
+    return Totals(sum(run.cpu_seconds or 0.0 for run in listed), sum(run.tracer_cpu_seconds or 0.0 for run in listed),
+                  sum(run.wall_seconds or 0.0 for run in listed))
+
+
+def _overhead(traced: float, untraced: float) -> float | None:
+    return traced / untraced - 1 if untraced > 0 else None
+
+
+@dataclass(frozen=True)
+class ClassMeasurement:
+    """Every unit of one class, measured traced and untraced."""
+
+    unit_class: TestUnitClass
+    units: tuple[UnitMeasurement, ...]
+
+    def measured(self) -> tuple[UnitMeasurement, ...]:
+        return tuple(unit for unit in self.units if unit.change is not Change.NOT_MEASURED)
+
+    def traced_totals(self) -> Totals:
+        return _totals(unit.traced for unit in self.measured())
+
+    def untraced_totals(self) -> Totals:
+        return _totals(unit.untraced for unit in self.measured())
+
+    def wall_overhead(self) -> float | None:
+        return _overhead(self.traced_totals().wall_seconds, self.untraced_totals().wall_seconds)
+
+    def cpu_overhead(self) -> float | None:
+        traced = self.traced_totals()
+        return _overhead(traced.cpu_seconds + traced.tracer_cpu_seconds, self.untraced_totals().cpu_seconds)
+
+    def named(self, *changes: Change) -> list[str]:
+        return [unit.unit for unit in self.units if unit.change in changes]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {
+            'schema': REPORT_SCHEMA, 'class': self.unit_class.value,
+            'units': [unit.to_wire() for unit in self.units],
+            'totals': {
+                'units': len(self.units), 'measured': len(self.measured()),
+                'changed': self.named(*_CHANGED), 'uses_ptrace': self.named(Change.USES_PTRACE),
+                'not_measured': self.named(Change.NOT_MEASURED),
+                'traced': self.traced_totals().to_wire(), 'untraced': self.untraced_totals().to_wire(),
+                'wall_overhead': self.wall_overhead(), 'cpu_overhead': self.cpu_overhead(),
+            },
+        }
+
+
+def _seconds(value: float | None) -> str:
+    return '-' if value is None else f'{value:.3f}s'
+
+
+def _percent(value: float | None) -> str:
+    return 'no untraced time to compare' if value is None else f'{value:+.0%}'
+
+
+def _table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> list[str]:
+    widths = [max(len(row[index]) for row in (header, *rows)) for index in range(len(header))]
+    return ['  '.join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip()
+            for row in (header, *rows)]
+
+
+def render_measurement(measurement: ClassMeasurement) -> str:
+    """A row per unit, then the class's totals and the units whose outcome changed under tracing."""
+    rows = [
+        (unit.unit, unit.traced.describe(), unit.untraced.describe(), _seconds(unit.traced.cpu_seconds),
+         _seconds(unit.traced.tracer_cpu_seconds), _seconds(unit.untraced.cpu_seconds),
+         _seconds(unit.traced.wall_seconds), _seconds(unit.untraced.wall_seconds), unit.change.value)
+        for unit in measurement.units
+    ]
+    header = ('unit', 'traced', 'untraced', 'cpu traced', 'tracer cpu', 'cpu untraced', 'wall traced',
+              'wall untraced', 'change')
+    traced, untraced = measurement.traced_totals(), measurement.untraced_totals()
+    changed = [f'{unit.unit} (uses ptrace)' if unit.change is Change.USES_PTRACE else unit.unit
+               for unit in measurement.units if unit.change in _CHANGED]
+    return '\n'.join([
+        *_table(header, rows),
+        '',
+        f'class {measurement.unit_class.value}: {len(measurement.units)} units, {len(measurement.measured())} '
+        f'measured both ways; cpu {traced.cpu_seconds:.3f}s and tracer cpu {traced.tracer_cpu_seconds:.3f}s traced '
+        f'against {untraced.cpu_seconds:.3f}s untraced ({_percent(measurement.cpu_overhead())}); wall '
+        f'{traced.wall_seconds:.3f}s traced against {untraced.wall_seconds:.3f}s untraced '
+        f'({_percent(measurement.wall_overhead())})',
+        f'changed under tracing: {", ".join(changed) or "none"}',
+    ]) + '\n'
+
+
+@dataclass(frozen=True)
+class Unreadable:
+    """A file that starts as an ELF file and that the content-identity reader refused, and why."""
+
+    reason: str
+
+
+class Verdict(StrEnum):
+    SAME = 'same'
+    DIFFERS = 'differs'
+    ONLY_IN_FIRST = 'only_in_first'
+    ONLY_IN_SECOND = 'only_in_second'
+    UNREADABLE = 'unreadable'
+
+
+@dataclass(frozen=True)
+class ProgramComparison:
+    """One program of two builds: the verdict, the sections that differ, and why it could not be read."""
+
+    program: str
+    verdict: Verdict
+    sections: tuple[str, ...]
+    reason: str | None
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'program': self.program, 'verdict': self.verdict.value, 'sections': list(self.sections),
+                'reason': self.reason}
+
+
+@dataclass(frozen=True)
+class BuildComparison:
+    """Two target directories and every program either holds."""
+
+    first: str
+    second: str
+    programs: tuple[ProgramComparison, ...]
+
+    def differ(self) -> list[str]:
+        return [program.program for program in self.programs if program.verdict is Verdict.DIFFERS]
+
+    def to_wire(self) -> dict[str, Any]:
+        return {'schema': BUILDS_SCHEMA, 'first': self.first, 'second': self.second,
+                'programs': [program.to_wire() for program in self.programs], 'differ': self.differ()}
+
+
+def scan_programs(target: Path) -> dict[str, ContentIdentity | Unreadable]:
+    """Every ELF file in a deps directory of the target directory *target*, by its path relative to it."""
+    found: dict[str, ContentIdentity | Unreadable] = {}
+    for pattern in _DEPS_PATTERNS:
+        for path in target.glob(pattern):
+            if not (path.is_file() and is_elf(path)):
+                continue
+            try:
+                found[path.relative_to(target).as_posix()] = content_identity(path)
+            except (ElfError, OSError) as exc:
+                found[path.relative_to(target).as_posix()] = Unreadable(str(exc))
+    return dict(sorted(found.items()))
+
+
+def compare_identities(
+    first: Mapping[str, ContentIdentity | Unreadable], second: Mapping[str, ContentIdentity | Unreadable],
+) -> tuple[ProgramComparison, ...]:
+    """A comparison per program either build holds, by program."""
+    return tuple(_compared(program, first.get(program), second.get(program))
+                 for program in sorted(first.keys() | second.keys()))
+
+
+def _compared(program: str, first: ContentIdentity | Unreadable | None,
+              second: ContentIdentity | Unreadable | None) -> ProgramComparison:
+    if first is None:
+        return ProgramComparison(program, Verdict.ONLY_IN_SECOND, (), None)
+    if second is None:
+        return ProgramComparison(program, Verdict.ONLY_IN_FIRST, (), None)
+    if isinstance(first, Unreadable):
+        return ProgramComparison(program, Verdict.UNREADABLE, (), first.reason)
+    if isinstance(second, Unreadable):
+        return ProgramComparison(program, Verdict.UNREADABLE, (), second.reason)
+    if first.digest == second.digest:
+        return ProgramComparison(program, Verdict.SAME, (), None)
+    return ProgramComparison(program, Verdict.DIFFERS, differing_sections(first, second), None)
+
+
+def compare_builds(first: Path, second: Path) -> BuildComparison:
+    return BuildComparison(str(first), str(second), compare_identities(scan_programs(first), scan_programs(second)))
+
+
+def render_comparison(comparison: BuildComparison) -> str:
+    """A row per program, then the counts and the programs whose contents differ."""
+    def verdict(program: ProgramComparison) -> str:
+        if program.verdict is Verdict.DIFFERS:
+            return f'differs: {", ".join(program.sections) or "the ELF header"}'
+        if program.verdict is Verdict.UNREADABLE:
+            return f'unreadable: {program.reason}'
+        named = {Verdict.ONLY_IN_FIRST: comparison.first, Verdict.ONLY_IN_SECOND: comparison.second}
+        return f'only in {named[program.verdict]}' if program.verdict in named else program.verdict.value
+
+    counts = {member: sum(program.verdict is member for program in comparison.programs) for member in Verdict}
+    return '\n'.join([
+        *_table(('program', 'verdict'), [(program.program, verdict(program)) for program in comparison.programs]),
+        '',
+        f'{len(comparison.programs)} programs: {counts[Verdict.SAME]} same, {counts[Verdict.DIFFERS]} differ, '
+        f'{counts[Verdict.ONLY_IN_FIRST] + counts[Verdict.ONLY_IN_SECOND]} in one build only, '
+        f'{counts[Verdict.UNREADABLE]} unreadable',
+        f'contents differ: {", ".join(comparison.differ()) or "none"}',
+    ]) + '\n'
+
+
+def main(argv: Sequence[str]) -> int:
+    parser = _parser()
+    arguments = parser.parse_args(argv)
+    try:
+        if arguments.command == 'units':
+            return _units(arguments)
+        return _compare_builds(parser, arguments)
+    except DocumentError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog='verify_units_trace_cost.py', description='What tracing costs a class of test units (A8.5).')
+    commands = parser.add_subparsers(dest='command', required=True)
+    units = commands.add_parser('units', help='print a units document').add_subparsers(dest='source', required=True)
+    nextest = units.add_parser('nextest', help='from the JSON of cargo nextest list --message-format json')
+    nextest.add_argument('--list', required=True, metavar='FILE', help="the listing, or '-' for stdin")
+    nextest.add_argument('--pass', dest='build_pass', required=True, metavar='PASS', help='e.g. debug or release')
+    scripts = units.add_parser('scripts', help='one unit per script path')
+    scripts.add_argument('--class', dest='unit_class', required=True, choices=[member.value for member in TestUnitClass])
+    scripts.add_argument('--start', required=True, metavar='CMD', help="the command a script is given to, e.g. 'bash'")
+    scripts.add_argument('paths', nargs='+', metavar='PATH')
+    builds = commands.add_parser('compare-builds', help='compare the test programs of two target directories')
+    builds.add_argument('first', type=Path, metavar='A')
+    builds.add_argument('second', type=Path, metavar='B')
+    builds.add_argument('--json', type=Path, metavar='FILE', help='also write the JSON document here')
+    return parser
+
+
+def _units(arguments: argparse.Namespace) -> int:
+    if arguments.source == 'nextest':
+        listing = sys.stdin.read() if arguments.list == '-' else Path(arguments.list).read_text()
+        document = units_from_nextest(listing, arguments.build_pass, arguments.list)
+    else:
+        document = units_from_scripts(TestUnitClass(arguments.unit_class), shlex.split(arguments.start),
+                                      arguments.paths)
+    print(json.dumps(document.to_wire(), indent=2))
+    return 0
+
+
+def _compare_builds(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> int:
+    for directory in (arguments.first, arguments.second):
+        if not directory.is_dir():
+            parser.error(f'{directory} is not a directory')
+    comparison = compare_builds(arguments.first, arguments.second)
+    if arguments.json is not None:
+        arguments.json.write_text(json.dumps(comparison.to_wire(), indent=2) + '\n')
+    print(render_comparison(comparison), end='')
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
