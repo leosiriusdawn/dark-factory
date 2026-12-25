@@ -1347,62 +1347,126 @@ def _revive_age(state: TierState | None, unit: str, now: float) -> str:
     return _hours(state.units.get(unit, UnitState()).last_revive, now)
 
 
-def _raw_staleness(
-    host: Host, unit: str, policy: StalenessPolicy | None, commit: int | None
-) -> str:
-    if policy is None or commit is None:
-        return _UNKNOWN
+class RawStaleness(StrEnum):
+    STALE = "stale"
+    FRESH = "fresh"
+    UNKNOWN = "unknown"
+    NOT_RUNNING = "not-running"
+
+
+@dataclass(frozen=True)
+class UnitStaleness:
+    unit: str
+    start_epoch: int | None
+    verdict: RawStaleness
+    supervised: bool
+
+
+@dataclass(frozen=True)
+class StalenessView:
+    """Each covered unit's start against the newest watched commit, with no gate applied."""
+
+    newest_commit: int | None
+    last_deploy: float | None
+    units: tuple[UnitStaleness, ...]
+
+    @property
+    def any_stale(self) -> bool:
+        return any(row.verdict is RawStaleness.STALE for row in self.units)
+
+
+@dataclass(frozen=True)
+class _ViewRow:
+    """A unit the view lists; a static unit counts as running, as its report always has."""
+
+    unit: str
+    running: bool
+    supervised: bool
+
+
+def staleness_view(spec: TierSpec, host: Host) -> StalenessView | None:
+    """The tier's raw staleness, read-only; a read that raises degrades its own field with one WARNING.
+
+    The rows are the static units, or the running units of the socket glob's
+    services (supervised when a socket is installed) then the installed units
+    that are not running. None when the spec has no staleness policy.
+    """
+    policy = spec.staleness
+    if policy is None:
+        return None
+    last_deploy = _guarded(
+        host, f"the {spec.name} deploy clock", lambda: host.read_clock(policy.clock)
+    )
+    commit = _guarded(
+        host,
+        f"the {spec.name} newest watched commit",
+        lambda: host.newest_commit_epoch(policy.watched_paths),
+    )
+    rows = _guarded(host, f"the {spec.name} units", lambda: _view_rows(spec, host)) or ()
+    return StalenessView(
+        commit, last_deploy, tuple(_unit_staleness(host, policy, row, commit) for row in rows)
+    )
+
+
+def _view_rows(spec: TierSpec, host: Host) -> tuple[_ViewRow, ...]:
+    if isinstance(spec.units, StaticUnits):
+        return tuple(_ViewRow(unit, True, True) for unit in spec.units.units)
+    installed = tuple(target.unit for target in _targets(spec, host))
+    running = host.systemd.running_units(spec.units.service_glob)
+    return (
+        *(_ViewRow(unit, True, unit in installed) for unit in running),
+        *(_ViewRow(unit, False, True) for unit in installed if unit not in running),
+    )
+
+
+def _unit_staleness(
+    host: Host, policy: StalenessPolicy, row: _ViewRow, commit: int | None
+) -> UnitStaleness:
     prop = policy.start_property.value
 
     def start_epoch() -> int | None:
-        show = host.systemd.show(unit, prop)
+        show = host.systemd.show(row.unit, prop)
         return None if show is None else show.epoch(prop)
 
-    start = _guarded(host, f"{unit}'s {prop}", start_epoch)
-    if start is None:
-        return _UNKNOWN
-    return "stale" if start < commit else "fresh"
+    start = _guarded(host, f"{row.unit}'s {prop}", start_epoch)
+    return UnitStaleness(row.unit, start, _raw_verdict(row.running, start, commit), row.supervised)
+
+
+def _raw_verdict(running: bool, start: int | None, commit: int | None) -> RawStaleness:
+    if not running:
+        return RawStaleness.NOT_RUNNING
+    if start is None or commit is None:
+        return RawStaleness.UNKNOWN
+    return RawStaleness.STALE if start < commit else RawStaleness.FRESH
 
 
 def _report_tier(spec: TierSpec, policy: LivenessPolicy, host: Host, out: TextIO) -> bool:
     now = host.now()
-    staleness = spec.staleness
     state = _guarded(host, f"the {spec.name} state", lambda: host.read_state(spec))
-    deploy = commit = None
-    if staleness is not None:
-        deploy = _guarded(
-            host, f"the {spec.name} deploy clock", lambda: host.read_clock(staleness.clock)
-        )
-        commit = _guarded(
-            host,
-            f"the {spec.name} newest watched commit",
-            lambda: host.newest_commit_epoch(staleness.watched_paths),
-        )
-    any_stale = False
+    view = staleness_view(spec, host)
+    verdicts = {} if view is None else {row.unit: row.verdict.value for row in view.units}
+    deploy = None if view is None else view.last_deploy
     for target in _guarded(host, f"the {spec.name} units", lambda: _targets(spec, host)) or ():
         unit = target.unit
         reading = _guarded(
             host, f"{unit}'s probe", partial(read_probe, policy.probe, target, host)
         )
-        raw = _raw_staleness(host, unit, staleness, commit)
-        any_stale = any_stale or raw == "stale"
         print(
             f"{spec.name}: {unit} liveness ({_probe_label(policy.probe, target)}): "
             f"{_UNKNOWN if reading is None else reading.verdict.value} "
             f"| streak: {_streak_label(state, unit, policy.streak)} "
             f"| LIVENESS-RESTART-AGE: {_revive_age(state, unit, now)} "
-            f"| DEPLOY-AGE: {_hours(deploy, now)} | staleness: {raw}",
+            f"| DEPLOY-AGE: {_hours(deploy, now)} | staleness: {verdicts.get(unit, _UNKNOWN)}",
             file=out,
         )
-    return any_stale
+    return view is not None and view.any_stale
 
 
 def report(specs: Sequence[TierSpec], host: Host, out: TextIO) -> int:
     """Print one line per supervised unit; 1 when any unit's raw staleness verdict is stale, else 0.
 
     Read-only: only Host's read methods are called. The staleness verdict is
-    the start property against the newest watched commit, with no gate
-    applied.
+    staleness_view's, with no gate applied.
     """
     stale = [
         _report_tier(spec, spec.liveness, host, out) for spec in specs if spec.liveness is not None
