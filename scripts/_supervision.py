@@ -695,9 +695,9 @@ class _StalenessCheck:
         if reading is not None and reading.state is LeaseState.OVERRUN:
             self._page_overrun(reading)
         self.gate = Gate.MIN_INTERVAL
-        hold = self._deploy_clock_gates(self.host.read_clock(self.policy.clock))
-        if hold is not None:
-            return hold
+        clock_decision = self._deploy_clock_gates(self.host.read_clock(self.policy.clock))
+        if clock_decision is not None:
+            return clock_decision
         self.gate = Gate.LEASE
         if reading is not None and reading.held:
             return self.decision(
