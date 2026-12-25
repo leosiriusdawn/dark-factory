@@ -494,3 +494,27 @@ class TestLandlockExecCommandNotFound:
         assert 'path' in stderr_lower
         assert 'unset' in stderr_lower
         assert os.defpath in result.stderr
+
+    def test_slash_path_reports_missing_file_without_path_search(self, tmp_path: Path):
+        distinctive = tmp_path / 'distinctive-path-dir-15388'
+        distinctive.mkdir()
+        missing = str(tmp_path / 'no-such-dir' / 'cmd')
+
+        result = self._run([missing], tmp_path, {**os.environ, 'PATH': str(distinctive)})
+
+        assert result.returncode == 127, result.stderr
+        assert missing in result.stderr
+        assert str(distinctive) not in result.stderr
+
+    def test_found_on_path_but_unexecutable_names_the_resolved_file(self, tmp_path: Path):
+        bin_dir = tmp_path / 'bin'
+        bin_dir.mkdir()
+        broken = bin_dir / 'df-broken-shebang-15388'
+        broken.write_text('#!/nonexistent/interp\n')
+        broken.chmod(0o755)
+
+        result = self._run([broken.name], tmp_path, {**os.environ, 'PATH': str(bin_dir)})
+
+        assert result.returncode == 127, result.stderr
+        assert str(broken) in result.stderr
+        assert 'interpreter' in result.stderr.lower()
