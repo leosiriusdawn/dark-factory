@@ -53,6 +53,7 @@ from orchestrator.verify_admission_gate import (
     gate_for,
 )
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES, FailureCategory
+from orchestrator.verify_host_roster import plan_host_changes
 from orchestrator.verify_hosts import HostPool
 from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, result_to_json
 from orchestrator.workflow_types import CancellationScope, WorkflowCancelled
@@ -342,6 +343,7 @@ class _Rig:
     archive_root: Path
     policy: TaskVerifyPolicy
     bench_hooks: list[Callable[[str], object]]
+    built: list[str]
     policy_raises: Exception | None = None
     dispatcher: TaskVerifyDispatcher = field(init=False)
 
@@ -445,11 +447,18 @@ def _config(tmp_path: Path, *, concurrent: bool, **overrides: Any) -> Orchestrat
     return OrchestratorConfig(**fields)
 
 
-def _host_entry(name: str) -> VerifyRunnerConfig:
+def _host_entry(name: str, **overrides: Any) -> VerifyRunnerConfig:
     return VerifyRunnerConfig(
         name=name, ssh_host=f'{name}.local', git_remote=f'{name}-remote',
-        df_checkout_path=f'/home/{name}/dark-factory',
+        df_checkout_path=f'/home/{name}/dark-factory', **overrides,
     )
+
+
+def _reload_host(rig: _Rig, host: str, **fresh: Any) -> None:
+    """A config reload that changes *host*'s entry by *fresh*, applied to the rig's pool."""
+    rig.pool.apply_host_plan(plan_host_changes(
+        [_host_entry(host)], [_host_entry(host, **fresh)], gate_available=True, draining=frozenset(),
+    ))
 
 
 def _rig(
@@ -487,9 +496,11 @@ def _rig(
     quarantine: set[str] = set()
     unavailable: list[tuple[str, RunnerUnavailable]] = []
     bench_hooks: list[Callable[[str], object]] = []
+    built: list[str] = []
 
     def runner_for(entry: VerifyRunnerConfig):
         host = entry.name
+        built.append(host)
         remote = remotes[host]
         return gated_remote_runner(
             host, f'{host}.local', f'{host}-remote', repo,
@@ -516,6 +527,7 @@ def _rig(
         local=_RealLocal(), git_ops=git_ops,
         events=EventStore(tmp_path / 'runs.db', run_id='race'),
         archive_root=tmp_path / 'verify-logs', policy=policy, bench_hooks=bench_hooks,
+        built=built,
     )
     rig.dispatcher = TaskVerifyDispatcher(
         pool, git_ops, policy_of=rig.policy_of, run_local=rig.local,
@@ -1538,3 +1550,154 @@ class TestAroundTheClaim:
         assert _holding(rig.pool.gate('desktop')) == ['holder']
         assert rig.remotes['desktop'].log == []
         await desktop_holder.leave()
+
+
+# ---------------------------------------------------------------------------
+# Live-roster rows 9-11 (plans/verify-host-roster-and-rented-trial-prd.md §6.3,
+# task 11735): a config reload retires a host around a task turn
+# ---------------------------------------------------------------------------
+
+
+def _dispatch_warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == _DISPATCH_LOGGER and r.levelno >= logging.WARNING]
+
+
+@_REAL
+class TestARetiredHost:
+    async def test_row9_a_verify_in_flight_on_a_retired_host_returns_its_remote_verdict(
+        self, tmp_path: Path,
+    ) -> None:
+        rig = _rig(tmp_path)
+        remote = rig.remotes['laptop']
+        remote.hold = True
+        call = rig.start()
+        await _bounded(remote.started.wait())
+        laptop = rig.laptop
+
+        _reload_host(rig, 'laptop', enabled=False)
+
+        assert rig.pool.hosts == ()
+        assert rig.pool.holders() == {'laptop': 'task:7'}
+        remote.released.set()
+        result = await _bounded(call)
+        assert result.summary == 'remote verdict'
+        sidecar = rig.sidecar()
+        assert (sidecar['decision'], sidecar['runner'], sidecar['reason']) == (
+            'remote', 'laptop', 'remote',
+        )
+        assert rig.pool.holders() == {}
+        assert _holding(laptop) == _waiters(laptop) == []
+        with pytest.raises(ValueError, match='laptop'):
+            rig.pool.gate('laptop')
+
+    async def test_row10_a_wait_on_a_retired_host_is_never_granted_and_the_local_verdict_returns(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_DISPATCH_LOGGER)
+        rig = _rig(tmp_path)
+        rig.legs.block(_TEST)
+        laptop_holder = rig.hold()
+        await _bounded(laptop_holder.granted.wait())
+        call = rig.start()
+        await _until(lambda: rig.legs.spawned(_TEST) and _waiting(rig.laptop, '7'), watching=call)
+        laptop = rig.laptop
+
+        _reload_host(rig, 'laptop', enabled=False)
+        await laptop_holder.leave()
+
+        assert _holding(laptop) == []
+        assert _waiters(laptop) == ['7']
+        rig.legs.release(_TEST)
+        result = await _bounded(call)
+        assert result.passed
+        assert (rig.sidecar()['reason'], rig.sidecar()['runner']) == ('local_granted_first', 'local')
+        assert rig.built == []
+        assert rig.remotes['laptop'].log == []
+        assert _holding(laptop) == _waiters(laptop) == []
+        assert rig.pool.holders() == {}
+        assert _dispatch_warnings(caplog) == []
+
+    async def test_row11_a_grant_on_a_host_retired_before_the_attempt_resumes_claims_nothing(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        caplog.set_level(logging.WARNING, logger=_DISPATCH_LOGGER)
+        rig = _rig(tmp_path)
+        rig.quarantine.add('laptop')
+        local_holder = rig.hold_local()
+        await _bounded(local_holder.granted.wait())
+        call = rig.start()
+        await rig.queued_on_both(call)
+        laptop = rig.laptop
+
+        rig.quarantine.discard('laptop')
+        rig.pool.note_readmitted('laptop', rig.config)
+        assert _holding(laptop) == ['7']
+        _reload_host(rig, 'laptop', enabled=False)
+
+        await local_holder.leave()
+        result = await _bounded(call)
+        assert result.passed
+        assert (rig.sidecar()['reason'], rig.sidecar()['runner']) == ('local_granted_first', 'local')
+        assert rig.built == []
+        assert rig.remotes['laptop'].log == []
+        assert _holding(laptop) == _waiters(laptop) == []
+        assert rig.pool.holders() == {}
+        assert _dispatch_warnings(caplog) == []
+
+    async def test_an_attempt_whose_host_retired_before_its_first_step_never_asks_for_the_gate(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The laptop attempt's first step reads its policy, which retires the
+        desk before the desk attempt's first step runs."""
+        caplog.set_level(logging.WARNING, logger=_DISPATCH_LOGGER)
+        rig = _rig(tmp_path, hosts=('laptop', 'desk'))
+        pool = rig.pool
+        policy, gate = pool.policy, pool.gate
+        asked: list[str] = []
+
+        def policy_retiring_the_desk(host: str, config: OrchestratorConfig) -> AdmissionPolicy:
+            if host == 'laptop' and pool.is_member('desk'):
+                _reload_host(rig, 'desk', enabled=False)
+            return policy(host, config)
+
+        def recorded_gate(host: str) -> AdmissionGate:
+            asked.append(host)
+            return gate(host)
+
+        monkeypatch.setattr(pool, 'policy', policy_retiring_the_desk)
+        monkeypatch.setattr(pool, 'gate', recorded_gate)
+
+        result = await _bounded(rig.call())
+
+        assert result.summary == 'remote verdict'
+        assert rig.sidecar()['runner'] == 'laptop'
+        assert asked == ['laptop']
+        assert rig.built == ['laptop']
+        assert rig.remotes['desk'].log == []
+        assert _dispatch_warnings(caplog) == []
+
+    @pytest.mark.parametrize('fresh', [
+        pytest.param({'enabled': False}, id='retire'),
+        pytest.param({'task_slots': 0}, id='retune'),
+    ])
+    async def test_a_claimed_turn_runs_on_the_runner_built_at_its_claim(
+        self, tmp_path: Path, fresh: dict[str, Any],
+    ) -> None:
+        rig = _rig(tmp_path)
+        laptop_holder, local_holder = await rig.hold_both()
+        call = rig.start()
+        await rig.queued_on_both(call)
+        rig.git_ops.pause = asyncio.Event()
+
+        await laptop_holder.leave()
+        await _until(rig.git_ops.paused.is_set, watching=call)
+
+        assert rig.built == ['laptop']
+        _reload_host(rig, 'laptop', **fresh)
+        rig.git_ops.pause.set()
+        result = await _bounded(call)
+        assert result.summary == 'remote verdict'
+        assert rig.sidecar()['runner'] == 'laptop'
+        assert rig.built == ['laptop']
+        assert rig.pool.holders() == {}
+        await local_holder.leave()
