@@ -44,6 +44,7 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 class _Fixture:
     wf: TaskWorkflow
     update_task: AsyncMock
+    scheduler: MagicMock
     mark_blocked: AsyncMock
     iteration_log: list[IterationEntry]
     queue: MagicMock
@@ -145,6 +146,7 @@ def _make(
     return _Fixture(
         wf=wf,
         update_task=update_task,
+        scheduler=scheduler,
         mark_blocked=mark_blocked,
         iteration_log=iter_log,
         queue=queue,  # type: ignore[arg-type]
@@ -465,7 +467,7 @@ async def test_persists_memory_hints_from_fresh_backend_metadata():
         resolved_l0s=[_esc(category='infra_issue')],
     )
     backend = FakeMetadataBackend({'memory_hints': hints})
-    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
 
     outcome = await f.wf._check_infra_resume_thrash()
 
@@ -622,7 +624,7 @@ async def test_counter_write_on_a_task_carrying_defect_records_lands():
         resolved_l0s=[_esc(category='infra_issue')],
     )
     backend = FakeMetadataBackend()
-    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
     before = copy.deepcopy(backend.blob)
 
     outcome = await f.wf._check_infra_resume_thrash()

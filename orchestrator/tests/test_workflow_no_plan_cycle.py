@@ -34,6 +34,7 @@ from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 class _Fixture:
     wf: TaskWorkflow
     update_task: AsyncMock
+    scheduler: MagicMock
     get_main_sha: AsyncMock
     mark_blocked: AsyncMock
 
@@ -105,6 +106,7 @@ def _make(
     return _Fixture(
         wf=wf,
         update_task=update_task,
+        scheduler=scheduler,
         get_main_sha=get_main_sha,
         mark_blocked=mark_blocked,
     )
@@ -424,7 +426,7 @@ async def test_persists_memory_hints_from_fresh_backend_metadata(tmp_path: Path)
     hints = {'entities': ['E1'], 'queries': ['q1']}
     f = _make(project_root=tmp_path, main_sha='SHA-A')
     backend = FakeMetadataBackend({'memory_hints': hints})
-    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
 
     outcome = await f.wf._handle_no_plan_failure('no plan', detail='')
 
@@ -521,7 +523,7 @@ async def test_counter_write_on_a_task_carrying_defect_records_lands(tmp_path: P
         project_root=tmp_path, main_sha='SHA-A', metadata=metadata_with_write_authority_records(),
     )
     backend = FakeMetadataBackend()
-    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
     before = copy.deepcopy(backend.blob)
 
     await f.wf._handle_no_plan_failure('no plan', detail='')

@@ -40,6 +40,7 @@ pytestmark = pytest.mark.medium
 class _Fixture:
     wf: TaskWorkflow
     update_task: AsyncMock
+    scheduler: MagicMock
     get_task: AsyncMock
     mark_blocked: AsyncMock
 
@@ -105,7 +106,10 @@ def _make(
     mark_blocked = AsyncMock(return_value=WorkflowOutcome.BLOCKED)
     wf._mark_blocked = mark_blocked  # type: ignore[method-assign]
 
-    return _Fixture(wf=wf, update_task=update_task, get_task=get_task, mark_blocked=mark_blocked)
+    return _Fixture(
+        wf=wf, update_task=update_task, scheduler=scheduler, get_task=get_task,
+        mark_blocked=mark_blocked,
+    )
 
 
 def _persisted_metadata(update_task: AsyncMock) -> dict:
@@ -327,7 +331,7 @@ async def test_first_stamp_on_a_task_carrying_defect_records_lands():
     """The stamp write must not carry the write-authority records the store refuses."""
     f = _make(metadata=metadata_with_write_authority_records())
     backend = FakeMetadataBackend()
-    wire_metadata_backend(f.wf.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
+    wire_metadata_backend(f.scheduler, backend, seed=f.wf.task['metadata'], grants=True)
     before = copy.deepcopy(backend.blob)
 
     with patch('orchestrator.workflow.time') as mock_time:
