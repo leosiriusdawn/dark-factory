@@ -11,6 +11,7 @@ changes a clock or lease between a pass's first read and its re-check.
 """
 from __future__ import annotations
 
+import urllib.error
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 
@@ -47,6 +48,11 @@ def _answer(value: object) -> object:
     if callable(value):
         return value()
     return value
+
+
+def offline_urlopen(*_args: object, **_kwargs: object) -> None:
+    """A urllib.request.urlopen stand-in for code that fetches outside any Host, such as --report's recon-busy line."""
+    raise urllib.error.URLError("fused-memory is not reachable from tests")
 
 
 def held_lease(

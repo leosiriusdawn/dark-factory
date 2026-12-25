@@ -22,18 +22,23 @@ import subprocess
 import sys
 import time
 import types
-from collections.abc import Callable
+import urllib.request
+from collections.abc import Callable, Sequence
 
+import _supervision as supervision
 import _watchdog_crash_loop as crash_loop
 import pytest
 import shared.fleet_coordination as fleet_coordination
-from _systemd import Phase, ReviveOutcome
+from _systemd import Phase, ReviveOutcome, RunResult, Systemd
+from _watchdog_state import read_clock_epoch
 from fake_uv import argv_flag, recorded_argvs, write_fake_uv
+from fake_watchdog_host import FakeHost, offline_urlopen
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
     FM_DRAIN_MAX_WAIT_SECS,
     REDEPLOY_LEASE,
+    SUPERVISION_STATE,
     WATCH_CLOSURE,
     FleetFile,
     Tier,
@@ -105,6 +110,14 @@ def _isolate_crash_loop_state(
     monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(root / "no-such-uv"))
 
 
+def _stale_fm_host(now: float = 2_000_000_000.0) -> FakeHost:
+    """fused-memory enabled, up an hour and healthy, and behind a watched commit past its grace."""
+    host = FakeHost(now=now)
+    host.start_unit("fused-memory.service", ago_secs=3600)
+    host.commit_epoch = int(now) - 3000
+    return host
+
+
 def _healthy_restart_status(_unit: str) -> crash_loop.UnitRestartStatus:
     """main()'s NRestarts/Result reader for tests about something else: no systemd, healthy."""
     return crash_loop.UnitRestartStatus(n_restarts=0, result="success")
@@ -155,30 +168,6 @@ def _neutralize_fleet_clock_gates(
     # and runs git against the hardcoded REPO_DIR, on any tick where a clock
     # gate holds.
     monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-
-
-def _neutralize_fm_clock_gates(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Stub BOTH of fused_memory_staleness_pass's fm deploy-clock gates.
-
-    fm sibling of _neutralize_fleet_clock_gates — same rationale, against fm's
-    OWN clock (FM_DEPLOY_CLOCK_PATH, likewise resolved off the hardcoded
-    REPO_DIR and therefore live). Kept as a SEPARATE helper rather than one
-    parameterized by tier so no test can neutralize the wrong tier's gates,
-    mirroring the two separate zero-arg gates in the watchdog itself.
-
-    The fused-memory lease gate is left live for the same reason as the
-    fleet's (see _neutralize_fleet_clock_gates): it reads ORCH_FLEET_LEASE.
-
-    Deliberately NOT used by the fm acceptance tests that must exercise the
-    real file reads (test_fm_staleness_head_start_anchored_on_fm_min_interval_
-    expiry_real_clock_file, test_fm_staleness_pass_head_start_fails_open_on_
-    unreadable_fm_clock, test_staleness_head_start_gates_read_separate_clocks),
-    nor by tests that hold a gate open on purpose.
-    """
-    monkeypatch.setattr(wdog, "_within_fm_deploy_min_interval", lambda: False)
-    monkeypatch.setattr(wdog, "_within_fm_staleness_head_start", lambda: False)
 
 
 # ---------------------------------------------------------------------------
@@ -377,42 +366,6 @@ def test_main_closes_a_timed_out_restart_as_unconfirmed(
     _assert_restart_closed_unconfirmed(logged, _DF_UNIT)
 
 
-def _drive_liveness_pass_to_restart(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> list[str]:
-    threshold = wdog.FM_LIVENESS_STREAK_THRESHOLD
-    _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * threshold)
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    return logged
-
-
-def test_liveness_pass_closes_a_clean_restart_as_issued(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    logged = _drive_liveness_pass_to_restart(wdog, monkeypatch, tmp_path)
-
-    for _ in range(wdog.FM_LIVENESS_STREAK_THRESHOLD):
-        wdog.fused_memory_liveness_pass()
-
-    unit = wdog.FUSED_MEMORY_UNIT
-    assert _restart_closing_lines(logged, unit) == [f"{unit} restart issued"]
-
-
-def test_liveness_pass_closes_a_timed_out_restart_as_unconfirmed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    logged = _drive_liveness_pass_to_restart(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "restart_unit", _both_phases_timed_out)
-
-    for _ in range(wdog.FM_LIVENESS_STREAK_THRESHOLD):
-        wdog.fused_memory_liveness_pass()
-
-    _assert_restart_closed_unconfirmed(logged, wdog.FUSED_MEMORY_UNIT)
-
-
 # ---------------------------------------------------------------------------
 # Host-reader wiring (S24 β): the helpers read systemd through
 # scripts/_systemd.py::Systemd, whose parsing and failure rules are pinned in
@@ -515,27 +468,6 @@ def test_main_closes_a_real_revive_with_its_outcome(
     assert _restart_closing_lines(logged, _DF_UNIT) == [expected.describe()]
 
 
-@_REAL_REVIVE_CASES
-def test_liveness_pass_closes_a_real_revive_with_its_outcome(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    phases: dict[str, int | None],
-    expected_phases: tuple[tuple[Phase, ...], tuple[Phase, ...]],
-) -> None:
-    wdog = _load_watchdog()
-    real_restart_unit = wdog.restart_unit
-    logged = _drive_liveness_pass_to_restart(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "restart_unit", real_restart_unit)
-    monkeypatch.setattr(subprocess, "run", _systemctl_run(**phases))
-
-    for _ in range(wdog.FM_LIVENESS_STREAK_THRESHOLD):
-        wdog.fused_memory_liveness_pass()
-
-    unit = wdog.FUSED_MEMORY_UNIT
-    expected = ReviveOutcome(unit, *expected_phases)
-    assert _restart_closing_lines(logged, unit) == [expected.describe()]
-
-
 def _registered_argv(
     wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, delegate: str
 ) -> list[str]:
@@ -552,9 +484,7 @@ def _registered_argv(
     return calls[0]
 
 
-def test_the_fm_delegate_registers_a_byte_identical_systemd_run_argv(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_the_fm_tier_is_one_supervision_row() -> None:
     wdog = _load_watchdog()
     restart_script = os.path.join(
         os.path.dirname(os.path.abspath(WATCHDOG_PATH)), "restart-fused-memory.sh"
@@ -563,17 +493,128 @@ def test_the_fm_delegate_registers_a_byte_identical_systemd_run_argv(
         f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(WATCHDOG_PATH))}"
         " --stamp-fm-deploy-clock"
     )
-    assert _registered_argv(wdog, monkeypatch, "_delegate_fm_restart") == [
-        "systemd-run",
-        "--user",
-        "--collect",
-        "--no-block",
-        f"--setenv=FM_DEPLOY_CLOCK={wdog.FM_DEPLOY_CLOCK_PATH}",
-        "--unit=fm-staleness-redeploy.service",
-        "/bin/bash",
-        "-c",
-        f"{shlex.quote(restart_script)} --drain && {stamp}",
+
+    assert supervision.TierSpec(
+        name="fused-memory",
+        units=supervision.StaticUnits(("fused-memory.service",)),
+        startup_grace_secs=wdog.STARTUP_GRACE_SECS,
+        state_file=SUPERVISION_STATE["fused-memory"],
+        lease_tier=Tier.FUSED_MEMORY,
+        liveness=supervision.LivenessPolicy(
+            probe=supervision.PortAndHttp(wdog.FUSED_MEMORY_ALIVE_URL, 15),
+            streak=supervision.Streak(3, 300),
+            revive=supervision.Revive(no_block=True, reset_socket=True),
+            revive_cap=supervision.ReviveCap(3600),
+            storm_escape=None,
+            crash_loop=None,
+        ),
+        staleness=supervision.StalenessPolicy(
+            start_property=supervision.StartProperty.ACTIVE_ENTER,
+            watched_paths=WATCH_CLOSURE[Tier.FUSED_MEMORY],
+            clock=FM_DEPLOY_CLOCK,
+            min_interval_secs=28800,
+            head_start_secs=wdog.STALENESS_GRACE_SECS,
+            redeploy=supervision.Redeploy(
+                "fm-staleness-redeploy.service",
+                ("/bin/bash", "-c", f"{shlex.quote(restart_script)} --drain && {stamp}"),
+                {"FM_DEPLOY_CLOCK": str(resolve(FM_DEPLOY_CLOCK))},
+            ),
+            removal_waiver=None,
+        ),
+    ) == wdog.FM_TIER
+
+
+def test_the_fm_redeploy_registers_a_byte_identical_systemd_run_argv() -> None:
+    wdog = _load_watchdog()
+    redeploy = wdog.FM_TIER.staleness.redeploy
+    recorded: list[list[str]] = []
+
+    def run(argv: Sequence[str], timeout: float, *, stdin: str | None = None) -> RunResult:
+        recorded.append(list(argv))
+        return RunResult(rc=0, stdout="", stderr="", failure=None)
+
+    Systemd(run=run, warn=print).register_transient(
+        redeploy.transient_unit, redeploy.argv, setenv=redeploy.setenv
+    )
+
+    restart_script = os.path.join(
+        os.path.dirname(os.path.abspath(WATCHDOG_PATH)), "restart-fused-memory.sh"
+    )
+    stamp = (
+        f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(WATCHDOG_PATH))}"
+        " --stamp-fm-deploy-clock"
+    )
+    assert recorded == [
+        [
+            "systemd-run",
+            "--user",
+            "--collect",
+            "--no-block",
+            f"--setenv=FM_DEPLOY_CLOCK={wdog.FM_DEPLOY_CLOCK_PATH}",
+            "--unit=fm-staleness-redeploy.service",
+            "/bin/bash",
+            "-c",
+            f"{shlex.quote(restart_script)} --drain && {stamp}",
+        ]
     ]
+
+
+FM_ROW_KNOBS = {
+    "FM_LIVENESS_STREAK_THRESHOLD": 3,
+    "FM_LIVENESS_STREAK_MAX_AGE_SECS": 300,
+    "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS": 3600,
+    "FM_RESTART_MIN_INTERVAL_SECS": 28800,
+    "STALENESS_GRACE_SECS": 1800,
+}
+
+
+def _fm_row_knobs(tier: supervision.TierSpec) -> dict[str, int]:
+    liveness, staleness = tier.liveness, tier.staleness
+    assert liveness is not None and liveness.revive_cap is not None and staleness is not None
+    return {
+        "FM_LIVENESS_STREAK_THRESHOLD": liveness.streak.threshold,
+        "FM_LIVENESS_STREAK_MAX_AGE_SECS": liveness.streak.max_age_secs,
+        "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS": liveness.revive_cap.min_interval_secs,
+        "FM_RESTART_MIN_INTERVAL_SECS": staleness.min_interval_secs,
+        "STALENESS_GRACE_SECS": staleness.head_start_secs,
+    }
+
+
+@pytest.mark.parametrize(
+    ("knob", "raw", "value"),
+    [
+        ("FM_LIVENESS_STREAK_THRESHOLD", "5", 5),
+        ("FM_LIVENESS_STREAK_THRESHOLD", "0", 1),
+        ("FM_LIVENESS_STREAK_THRESHOLD", "-2", 1),
+        ("FM_LIVENESS_STREAK_THRESHOLD", "three", 3),
+        ("FM_LIVENESS_STREAK_MAX_AGE_SECS", "42", 42),
+        ("FM_LIVENESS_STREAK_MAX_AGE_SECS", "5m", 300),
+        ("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", "60", 60),
+        ("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", "1h", 3600),
+        ("FM_RESTART_MIN_INTERVAL_SECS", "100", 100),
+        ("FM_RESTART_MIN_INTERVAL_SECS", "8h", 28800),
+        ("STALENESS_GRACE_SECS", "900", 900),
+    ],
+)
+def test_the_env_knobs_feed_the_fm_row(
+    monkeypatch: pytest.MonkeyPatch, knob: str, raw: str, value: int
+) -> None:
+    for name in FM_ROW_KNOBS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(knob, raw)
+
+    assert _fm_row_knobs(_load_watchdog().FM_TIER) == {**FM_ROW_KNOBS, knob: value}
+
+
+def test_the_fm_deploy_clock_override_reaches_the_clock_and_the_redeploy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    clock = tmp_path / "fm-deploy.json"
+    monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock))
+    staleness = _load_watchdog().FM_TIER.staleness
+
+    assert resolve(staleness.clock) == clock
+    assert staleness.redeploy.setenv == {"FM_DEPLOY_CLOCK": str(clock)}
 
 
 def test_the_fleet_delegate_registers_a_byte_identical_systemd_run_argv(
@@ -1666,8 +1707,7 @@ def test_liveness_revive_clock_dir_is_its_own_family(
         "ORCH_FLEET_DEPLOY_CLOCK",
         "ORCH_FLEET_LEASE",
         "FM_DEPLOY_CLOCK",
-        "FM_LIVENESS_RESTART_CLOCK",
-        "FM_LIVENESS_STREAK",
+        "FM_WATCHDOG_STATE",
     ):
         monkeypatch.delenv(var, raising=False)
     wdog = _load_watchdog()
@@ -1683,8 +1723,7 @@ def test_liveness_revive_clock_dir_is_its_own_family(
             wdog.FLEET_DEPLOY_CLOCK_PATH,
             str(resolve(REDEPLOY_LEASE)),
             wdog.FM_DEPLOY_CLOCK_PATH,
-            wdog.FM_LIVENESS_RESTART_CLOCK_PATH,
-            wdog.FM_LIVENESS_STREAK_PATH,
+            str(resolve(SUPERVISION_STATE["fused-memory"])),
             crash_loop.restart_rate_state_path(wdog.REPO_DIR),
         }
     )
@@ -2316,53 +2355,36 @@ def test_within_fleet_staleness_head_start_holds_grace_when_only_the_cap_is_disa
 def test_staleness_head_start_gates_read_separate_clocks(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """ACCEPTANCE (task 4754): the two tiers' head-start gates consume SEPARATE
-    clocks — "do not collapse the two clocks".
+    """ACCEPTANCE (task 4754): the two tiers' head starts consume SEPARATE clocks.
 
-    Complements shared/tests/test_fleet_coordination.py, which pins that C1's
-    two deploy-clock PATHS differ and are both protected; this pins that the
-    two new GATES actually consume those separate paths. A fresh orchestrator
-    fleet redeploy must NOT open or reset fm's head-start window, and vice
-    versa — so each direction writes exactly one tier's clock inside its
-    window and leaves the other tier's absent.
+    A fresh orchestrator fleet redeploy must not open fm's head-start window,
+    and a fresh fm redeploy must not open the fleet's.
     """
     wdog = _load_watchdog()
     now = 2_000_000_000.0
     monkeypatch.setattr(wdog.time, "time", lambda: now)
 
-    # --- fleet clock written and inside its head start; fm clock absent.
+    fleet_ts = now - wdog.ORCH_RESTART_MIN_INTERVAL_SECS - 300
     fleet_clock = tmp_path / "fleet_only.json"
-    fleet_clock.write_text(
-        json.dumps(
-            {
-                "ts": now - wdog.ORCH_RESTART_MIN_INTERVAL_SECS - 300,
-                "iso": "2026-08-26T00:00:00+00:00",
-            }
-        )
-    )
+    fleet_clock.write_text(json.dumps({"ts": fleet_ts, "iso": "2026-08-26T00:00:00+00:00"}))
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(fleet_clock))
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(tmp_path / "no_fm.json"))
+    fleet_only = _stale_fm_host(now)
+    fleet_only.clocks[FLEET_DEPLOY_CLOCK] = fleet_ts
 
     assert wdog._within_fleet_staleness_head_start() is True
-    assert wdog._within_fm_staleness_head_start() is False, (
-        "a fresh orchestrator fleet redeploy must not open fm's head-start window"
-    )
+    assert (
+        supervision.staleness_pass(wdog.FM_TIER, fleet_only).kind
+        is supervision.StalenessOutcome.DELEGATED
+    ), "a fresh orchestrator fleet redeploy must not open fm's head-start window"
 
-    # --- the exact converse: fm clock written and inside its head start;
-    #     fleet clock absent.
-    fm_clock = tmp_path / "fm_only.json"
-    fm_clock.write_text(
-        json.dumps(
-            {
-                "ts": now - wdog.FM_RESTART_MIN_INTERVAL_SECS - 300,
-                "iso": "2026-08-26T00:00:00+00:00",
-            }
-        )
-    )
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(fm_clock))
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "no_fleet.json"))
+    fm_only = _stale_fm_host(now)
+    fm_only.clocks[FM_DEPLOY_CLOCK] = now - wdog.FM_RESTART_MIN_INTERVAL_SECS - 300
 
-    assert wdog._within_fm_staleness_head_start() is True
+    assert (
+        supervision.staleness_pass(wdog.FM_TIER, fm_only).kind
+        is supervision.StalenessOutcome.HEAD_START
+    )
     assert wdog._within_fleet_staleness_head_start() is False, (
         "a fresh fm redeploy must not open the fleet's head-start window"
     )
@@ -4204,138 +4226,101 @@ def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
 # ---------------------------------------------------------------------------
 
 
-def test_cli_report_flag_routes_to_report_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_cli(["--report"]) calls report() exactly once and does not run main()/staleness_pass()."""
+TIMER_PASSES = ("main", "staleness_pass", "unit_parity_pass", "triage_watchdog_pass")
+
+
+def _offline_recon_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """--report's recon-busy line fetches fm's /health; fail that fetch in-process."""
+    monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
+
+
+@pytest.mark.parametrize("report_rc", [0, 1])
+def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], report_rc: int
+) -> None:
+    """--report runs the read-only rows only, and fm's raw-stale verdict does not move the exit code."""
     wdog = _load_watchdog()
     calls: list[str] = []
-
-    monkeypatch.setattr(wdog, "report", lambda: calls.append("report") or 0)
-    monkeypatch.setattr(wdog, "main", lambda: calls.append("main"))
-    monkeypatch.setattr(wdog, "staleness_pass", lambda: calls.append("staleness_pass"))
-    # No-op the fused-memory liveness row (B4) so this test drives no real
-    # ss/urllib I/O. raising=False: tolerates the attribute not existing yet
-    # (pre-B4-impl) so this test can be written before the impl lands.
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None, raising=False)
+    monkeypatch.setattr(wdog, "report", lambda: calls.append("report") or report_rc)
+    for name in TIMER_PASSES:
+        monkeypatch.setattr(
+            wdog, name, lambda *_a, name=name, **_k: pytest.fail(f"{name} must not run under --report")
+        )
     parity_args: list[tuple[object, ...]] = []
     monkeypatch.setattr(wdog, "print_unit_parity", lambda *a: parity_args.append(a))
-    # The write-triage row (scripts/_triage_watchdog.py) is pinned by its own tests.
     monkeypatch.setattr(wdog, "print_triage_status", lambda *_: None)
+    _offline_recon_busy(monkeypatch)
+    host = _stale_fm_host()
 
-    exit_code = wdog._cli(["--report"])
+    assert wdog._cli(["--report"], host=host) == report_rc
 
-    assert calls == ["report"], f"Expected only report() called, got {calls}"
-    assert exit_code == 0
-    assert parity_args == [(wdog.REPO_DIR, wdog.log)], (
-        "the --report parity row must check the watchdog's own checkout and "
-        f"write to its journal sink, got {parity_args}"
+    out = capsys.readouterr().out.splitlines()
+    assert calls == ["report"]
+    (fm_line,) = [line for line in out if line.startswith("fused-memory: ")]
+    assert fm_line.startswith(
+        "fused-memory: fused-memory.service liveness (port 8002 + /alive): healthy | streak: none"
     )
+    assert fm_line.endswith("staleness: stale")
+    assert "fused-memory.service recon-busy: unknown" in out
+    assert host.mutating_calls == 0
+    assert parity_args == [(wdog.REPO_DIR, wdog.log)]
 
 
-def test_cli_report_flag_returns_reports_exit_code(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_cli(["--report"]) returns report()'s own return value, and skips the mutating paths."""
+@pytest.mark.parametrize("argv", [[], ["--bogus"]])
+def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
+    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    """main(), fm liveness, the fleet staleness pass, fm staleness, then parity and triage; never report()."""
     wdog = _load_watchdog()
+    host = _stale_fm_host()
+    host.commit_epoch = None
+    for name in TIMER_PASSES:
+        monkeypatch.setattr(wdog, name, lambda *_a, name=name, **_k: host.calls.append((name, ())))
+    monkeypatch.setattr(wdog, "report", lambda: pytest.fail("report() must not run on the timer path"))
 
-    monkeypatch.setattr(wdog, "report", lambda: 1)
-    monkeypatch.setattr(wdog, "main", lambda: pytest.fail("main() must not run under --report"))
-    monkeypatch.setattr(
-        wdog,
-        "staleness_pass",
-        lambda: pytest.fail("staleness_pass() must not run under --report"),
-    )
-    # No-op the fused-memory liveness row (B4) — see comment in
-    # test_cli_report_flag_routes_to_report_only above.
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None, raising=False)
-    monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: None)
-    monkeypatch.setattr(wdog, "print_triage_status", lambda *_: None)
-    monkeypatch.setattr(
-        wdog,
-        "triage_watchdog_pass",
-        lambda *_a, **_k: pytest.fail("triage_watchdog_pass() must not run under --report"),
-    )
+    assert wdog._cli(argv, host=host) == 0
 
-    assert wdog._cli(["--report"]) == 1
-
-
-def test_cli_default_runs_main_then_staleness_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_cli([]) runs main(), fused_memory_liveness_pass(), staleness_pass(), then
-    fused_memory_staleness_pass() (the fm staleness backstop, task 2714), never report()."""
-    wdog = _load_watchdog()
-    calls: list[str] = []
-
-    monkeypatch.setattr(wdog, "report", lambda: calls.append("report") or 0)
-    monkeypatch.setattr(wdog, "main", lambda: calls.append("main"))
-    monkeypatch.setattr(
-        wdog, "fused_memory_liveness_pass", lambda: calls.append("fused_memory_liveness_pass")
-    )
-    monkeypatch.setattr(wdog, "staleness_pass", lambda: calls.append("staleness_pass"))
-    monkeypatch.setattr(
-        wdog, "fused_memory_staleness_pass", lambda: calls.append("fused_memory_staleness_pass")
-    )
-    parity_args: list[tuple[object, ...]] = []
-
-    def _record_unit_parity_pass(*args: object) -> None:
-        calls.append("unit_parity_pass")
-        parity_args.append(args)
-
-    monkeypatch.setattr(wdog, "unit_parity_pass", _record_unit_parity_pass)
-    # Stubbed, not run: the real write-triage pass would stamp the main
-    # checkout's clock and launch its watch (scripts/_triage_watchdog.py).
-    monkeypatch.setattr(
-        wdog, "triage_watchdog_pass", lambda *_a, **_k: calls.append("triage_watchdog_pass")
-    )
-
-    wdog._cli([])
-
-    assert calls == [
+    milestones = {*TIMER_PASSES, "http_status", "read_clock"}
+    assert [name for name, _args in host.calls if name in milestones] == [
         "main",
-        "fused_memory_liveness_pass",
+        "http_status",
         "staleness_pass",
-        "fused_memory_staleness_pass",
-        "unit_parity_pass",
-        "triage_watchdog_pass",
-    ], (
-        "Expected liveness passes, then both staleness passes, then the purely "
-        "observational dashboard unit-parity and write-triage passes LAST, "
-        f"got {calls}"
-    )
-    assert parity_args == [(wdog.REPO_DIR, wdog.log)], (
-        "the timer-path parity pass must check the watchdog's own checkout and "
-        f"write to its journal sink, got {parity_args}"
-    )
-
-
-def test_cli_unknown_flag_does_not_crash(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_cli(["--bogus"]) must not raise; unknown flags fall through to the timer path."""
-    wdog = _load_watchdog()
-    calls: list[str] = []
-
-    monkeypatch.setattr(wdog, "report", lambda: calls.append("report") or 0)
-    monkeypatch.setattr(wdog, "main", lambda: calls.append("main"))
-    monkeypatch.setattr(
-        wdog, "fused_memory_liveness_pass", lambda: calls.append("fused_memory_liveness_pass")
-    )
-    monkeypatch.setattr(wdog, "staleness_pass", lambda: calls.append("staleness_pass"))
-    monkeypatch.setattr(
-        wdog, "fused_memory_staleness_pass", lambda: calls.append("fused_memory_staleness_pass")
-    )
-    monkeypatch.setattr(
-        wdog, "unit_parity_pass", lambda *_: calls.append("unit_parity_pass")
-    )
-    monkeypatch.setattr(
-        wdog, "triage_watchdog_pass", lambda *_a, **_k: calls.append("triage_watchdog_pass")
-    )
-
-    # Must not raise
-    wdog._cli(["--bogus"])
-
-    assert calls == [
-        "main",
-        "fused_memory_liveness_pass",
-        "staleness_pass",
-        "fused_memory_staleness_pass",
+        "read_clock",
         "unit_parity_pass",
         "triage_watchdog_pass",
     ]
+
+
+def test_three_cli_ticks_with_the_fm_port_down_revive_it_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wdog = _load_watchdog()
+    for name in TIMER_PASSES:
+        monkeypatch.setattr(wdog, name, lambda *_a, **_k: None)
+    host = _stale_fm_host()
+    host.commit_epoch = None
+    host.listening[wdog.FUSED_MEMORY_PORT] = False
+
+    for _ in range(3):
+        wdog._cli([], host=host)
+        host.advance(60)
+
+    assert host.systemd.revives == [("fused-memory.service", True, True)]
+    assert host.systemd.registrations == []
+
+
+def test_cli_defaults_to_sys_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_cli() with no argv argument reads sys.argv[1:]."""
+    wdog = _load_watchdog()
+    calls: list[str] = []
+    monkeypatch.setattr(wdog, "report", lambda: calls.append("report") or 0)
+    monkeypatch.setattr(wdog.sys, "argv", ["orchestrator-watchdog.py", "--report"])
+    monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: None)
+    monkeypatch.setattr(wdog, "print_triage_status", lambda *_: None)
+    _offline_recon_busy(monkeypatch)
+
+    assert wdog._cli(host=_stale_fm_host()) == 0
+    assert calls == ["report"]
 
 
 def test_watchdog_runs_as_a_directly_executed_script(tmp_path: pathlib.Path) -> None:
@@ -4358,42 +4343,6 @@ def test_watchdog_runs_as_a_directly_executed_script(tmp_path: pathlib.Path) -> 
     assert result.returncode == 0, f"direct execution failed: {result.stderr}"
     body = json.loads(clock_file.read_text())
     assert body[CLOCK_PROVENANCE_SOURCE_KEY] == "orchestrator-watchdog.py"
-
-
-def test_cli_report_does_not_run_fm_staleness_pass(monkeypatch: pytest.MonkeyPatch) -> None:
-    """--report must NOT invoke fused_memory_staleness_pass() (I7 at the CLI
-    boundary): the fm staleness backstop runs on the timer path only, never in
-    the read-only doctor mode."""
-    wdog = _load_watchdog()
-
-    monkeypatch.setattr(wdog, "report", lambda: 0)
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None, raising=False)
-    monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: None)
-    monkeypatch.setattr(
-        wdog,
-        "fused_memory_staleness_pass",
-        lambda: pytest.fail("fused_memory_staleness_pass() must not run under --report"),
-    )
-
-    assert wdog._cli(["--report"]) == 0
-
-
-def test_cli_defaults_to_sys_argv(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_cli() with no argv argument reads sys.argv[1:]."""
-    wdog = _load_watchdog()
-    calls: list[str] = []
-
-    monkeypatch.setattr(wdog, "report", lambda: calls.append("report") or 0)
-    monkeypatch.setattr(wdog.sys, "argv", ["orchestrator-watchdog.py", "--report"])
-    # No-op the fused-memory liveness row (B4) — see comment in
-    # test_cli_report_flag_routes_to_report_only above.
-    monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None, raising=False)
-    monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: None)
-
-    exit_code = wdog._cli()
-
-    assert calls == ["report"]
-    assert exit_code == 0
 
 
 # ---------------------------------------------------------------------------
@@ -5849,7 +5798,7 @@ def test_drain_grace_reprobe_delayed_fresh_unit_verifies_and_stamps_clock(
 
 
 # ---------------------------------------------------------------------------
-# Part B: fused-memory liveness — constants + probe_health() (B1)
+# fused-memory: the probed constants and their contract with the server
 # ---------------------------------------------------------------------------
 
 
@@ -5918,7 +5867,7 @@ def test_watchdog_probed_routes_are_registered_in_fused_memory_server() -> None:
 
     WHAT THIS DOES AND DOES NOT PROTECT (the tempting reading is wrong, and
     getting it wrong invites a harmful "fix"). A typo'd path 404s, and
-    probe_health treats ANY HTTP response — 404 included — as ALIVE. That does
+    the PortAndHttp probe treats ANY HTTP response — 404 included — as ALIVE. That does
     NOT blind the kill decision: a 404 is still SERVED BY THE ASYNCIO LOOP, so
     a genuinely wedged loop fails to answer a mistyped path exactly as it fails
     to answer a correct one, and is still classified 'wedged' and killed. A
@@ -5931,7 +5880,7 @@ def test_watchdog_probed_routes_are_registered_in_fused_memory_server() -> None:
     So this guard exists to keep the probe pointed at the INTENDED zero-I/O
     route — i.e. to stop the kill decision quietly drifting back onto a
     load-bearing one — not to stop the detector going blind. Do not "harden"
-    probe_health into rejecting non-200 on the strength of this test: that
+    the probe into rejecting non-200 on the strength of this test: that
     would resurrect the false-wedge class task 3765 removed, because /health's
     503-means-degraded-but-alive would start reading as dead.
     """
@@ -6004,90 +5953,8 @@ class _FakeHealthResponse:
         return self.status
 
 
-def test_probe_health_true_on_200(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_health returns True when urlopen succeeds with a 2xx response."""
-    wdog = _load_watchdog()
-
-    def fake_urlopen(*args, **kwargs):
-        return _FakeHealthResponse(200)
-
-    monkeypatch.setattr(wdog.urllib.request, "urlopen", fake_urlopen)
-    assert (
-        wdog.probe_health(wdog.FUSED_MEMORY_ALIVE_URL, wdog.FUSED_MEMORY_ALIVE_TIMEOUT_SECS)
-        is True
-    )
-
-
-def test_probe_health_true_on_503_degraded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_health returns True on HTTPError (e.g. 503) — the loop IS serving.
-
-    fused-memory's /health returns 503 when a backing store (FalkorDB/Qdrant)
-    is degraded, but the asyncio event loop DID respond within the timeout —
-    restarting the process would not fix a down store, so this response must
-    NOT be treated as dead/wedged.
-    """
-    wdog = _load_watchdog()
-
-    def fake_urlopen(*args, **kwargs):
-        raise wdog.urllib.error.HTTPError(
-            "http://127.0.0.1:8002/health", 503, "Service Unavailable", None, None
-        )
-
-    monkeypatch.setattr(wdog.urllib.request, "urlopen", fake_urlopen)
-    assert (
-        wdog.probe_health(wdog.FUSED_MEMORY_HEALTH_URL, wdog.FUSED_MEMORY_HEALTH_TIMEOUT_SECS)
-        is True
-    )
-
-
-def test_probe_health_false_on_url_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_health returns False when urlopen raises URLError (no response received)."""
-    wdog = _load_watchdog()
-
-    def fake_urlopen(*args, **kwargs):
-        raise wdog.urllib.error.URLError("connection refused")
-
-    monkeypatch.setattr(wdog.urllib.request, "urlopen", fake_urlopen)
-    assert (
-        wdog.probe_health(wdog.FUSED_MEMORY_ALIVE_URL, wdog.FUSED_MEMORY_ALIVE_TIMEOUT_SECS)
-        is False
-    )
-
-
-def test_probe_health_false_on_connection_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_health returns False when urlopen raises ConnectionRefusedError directly."""
-    wdog = _load_watchdog()
-
-    def fake_urlopen(*args, **kwargs):
-        raise ConnectionRefusedError("connection refused")
-
-    monkeypatch.setattr(wdog.urllib.request, "urlopen", fake_urlopen)
-    assert (
-        wdog.probe_health(wdog.FUSED_MEMORY_ALIVE_URL, wdog.FUSED_MEMORY_ALIVE_TIMEOUT_SECS)
-        is False
-    )
-
-
-def test_probe_health_false_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """probe_health returns False when urlopen times out — the true wedged/dead signal.
-
-    socket.timeout is an alias of TimeoutError (Python 3.10+), so a single
-    TimeoutError-raising test covers both names.
-    """
-    wdog = _load_watchdog()
-
-    def fake_urlopen(*args, **kwargs):
-        raise TimeoutError("timed out")
-
-    monkeypatch.setattr(wdog.urllib.request, "urlopen", fake_urlopen)
-    assert (
-        wdog.probe_health(wdog.FUSED_MEMORY_ALIVE_URL, wdog.FUSED_MEMORY_ALIVE_TIMEOUT_SECS)
-        is False
-    )
-
-
 # ---------------------------------------------------------------------------
-# Part B: _fused_memory_liveness_verdict() (B2)
+# fused-memory: a url-dispatching urlopen for the recon-busy /health fetch
 # ---------------------------------------------------------------------------
 
 
@@ -6130,375 +5997,12 @@ def _install_url_dispatching_urlopen(
     return asked
 
 
-def test_liveness_verdict_probes_alive_not_health(monkeypatch: pytest.MonkeyPatch) -> None:
-    """THE CRUX: the kill decision fetches /alive, and /health not at all.
-
-    /health awaits two sequential backing-store round-trips, which makes any
-    verdict drawn from it a LOAD measurement rather than a liveness one. The
-    url list is asserted by equality (not membership) so a "fetch both, prefer
-    /alive" implementation — which would keep the backing-store cost on the
-    kill path — fails here too.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    asked = _install_url_dispatching_urlopen(
-        wdog,
-        monkeypatch,
-        {
-            wdog.FUSED_MEMORY_ALIVE_URL: 200,
-            wdog.FUSED_MEMORY_HEALTH_URL: lambda url: pytest.fail(
-                f"the kill decision must NOT fetch {url} — it awaits two "
-                "backing-store round-trips, making the verdict a load measurement"
-            ),
-        },
-    )
-
-    assert wdog._fused_memory_liveness_verdict() == "healthy"
-    assert asked == [wdog.FUSED_MEMORY_ALIVE_URL], (
-        f"expected exactly one fetch, of /alive; got {asked!r}"
-    )
-
-
-def test_liveness_verdict_healthy_when_backing_store_degraded(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """USER-OBSERVABLE SIGNAL: a dead FalkorDB must NOT read as a wedged loop.
-
-    /health hangs past its budget (the backing-store probe never returns) while
-    /alive answers immediately — the event loop is serving fine. The verdict
-    must be 'healthy': restarting would not fix a down store, would flap the
-    single shared instance all 7 orchestrators depend on, and would cancel
-    in-flight reconciliation work for nothing.
-
-    On the pre-task-3765 code this exact fake yields 'wedged'. That is the
-    entire defect.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    # probe_health()'s no-response branch calls log(), which shells out to
-    # `systemd-cat`; no-op it so this test stays hermetic.
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    _install_url_dispatching_urlopen(
-        wdog,
-        monkeypatch,
-        {
-            wdog.FUSED_MEMORY_ALIVE_URL: 200,
-            wdog.FUSED_MEMORY_HEALTH_URL: TimeoutError("timed out"),
-        },
-    )
-
-    assert wdog._fused_memory_liveness_verdict() == "healthy"
-
-
-def test_liveness_verdict_wedged_when_alive_unanswered(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A genuinely hung asyncio loop is STILL caught — the task-1731/2713 intent.
-
-    /alive is served by the same event loop as /health, so when the loop is
-    wedged nothing answers it either. Repointing the probe at a zero-I/O route
-    removes the false positives without removing the detector.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    _install_url_dispatching_urlopen(
-        wdog,
-        monkeypatch,
-        {wdog.FUSED_MEMORY_ALIVE_URL: TimeoutError("timed out")},
-    )
-
-    assert wdog._fused_memory_liveness_verdict() == "wedged"
-
-
-def test_liveness_verdict_port_down(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_fused_memory_liveness_verdict returns 'port-down' when probe_port is False."""
-    wdog = _load_watchdog()
-
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: False)
-    # *a/**k, not a bare `lambda:` — the verdict passes url/timeout to
-    # probe_health (task 3765), and a zero-arg stub would raise TypeError.
-    # fused_memory_liveness_pass()'s blanket try/except swallows that into a
-    # silent "no restart", so the guard below would stop guarding while still
-    # appearing to pass.
-    monkeypatch.setattr(
-        wdog,
-        "probe_health",
-        lambda *a, **k: pytest.fail("probe_health must not run when port is down"),
-    )
-
-    assert wdog._fused_memory_liveness_verdict() == "port-down"
-
-
-def test_liveness_verdict_healthy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_fused_memory_liveness_verdict returns 'healthy' when port is up and health succeeds."""
-    wdog = _load_watchdog()
-
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    monkeypatch.setattr(wdog, "probe_health", lambda *a, **k: True)
-
-    assert wdog._fused_memory_liveness_verdict() == "healthy"
-
-
-def test_liveness_verdict_wedged(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_fused_memory_liveness_verdict returns 'wedged' when port is up but health fails."""
-    wdog = _load_watchdog()
-
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    monkeypatch.setattr(wdog, "probe_health", lambda *a, **k: False)
-
-    assert wdog._fused_memory_liveness_verdict() == "wedged"
-
-
 # ---------------------------------------------------------------------------
-# Part B: fused_memory_liveness_pass() (B3)
-# ---------------------------------------------------------------------------
-
-
-def test_liveness_pass_revives_on_port_down(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """USER-SIGNAL: fused_memory_liveness_pass() restarts the unit when the port is down.
-
-    Since task 3764 a restart requires FM_LIVENESS_STREAK_THRESHOLD CONSECUTIVE
-    non-healthy verdicts, so the port-down verdict is driven that many times.
-    The intent of this test is unchanged — "this verdict class leads to a
-    restart" — only the tick count. That the FIRST tick does not restart is
-    asserted separately in Part D.
-    """
-    wdog = _load_watchdog()
-    restarted: list[str] = []
-
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: False)
-    # *a/**k, not a bare `lambda:` — the verdict passes url/timeout to
-    # probe_health (task 3765), and a zero-arg stub would raise TypeError.
-    # fused_memory_liveness_pass()'s blanket try/except swallows that into a
-    # silent "no restart", so the guard below would stop guarding while still
-    # appearing to pass.
-    monkeypatch.setattr(
-        wdog,
-        "probe_health",
-        lambda *a, **k: pytest.fail("probe_health must not run when port is down"),
-    )
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
-    monkeypatch.setattr(
-        wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness_clock.json")
-    )
-
-    for _ in range(wdog.FM_LIVENESS_STREAK_THRESHOLD):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"], (
-        f"Expected fused-memory.service restarted exactly once, got: {restarted}"
-    )
-
-
-def test_liveness_pass_no_restart_when_healthy(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """fused_memory_liveness_pass() must not restart when port is up and /alive succeeds.
-
-    Also pins WHICH route the END-TO-END kill path asks for (task 3765
-    amendment). The pass-level stubs below must accept args (``lambda *a, **k``)
-    because the verdict now passes url+timeout, and a zero-arg stub's TypeError
-    is swallowed by fused_memory_liveness_pass()'s blanket try/except into a
-    silent "no restart" — but that same widening stops the stub OBSERVING the
-    url, so on its own it would let a regression repointing the verdict back at
-    FUSED_MEMORY_HEALTH_URL pass every pass-level test. Recording the request
-    here keeps the contract on the real kill path, not only on the verdict
-    helper that test_liveness_verdict_probes_alive_not_health exercises.
-    """
-    wdog = _load_watchdog()
-    restarted: list[str] = []
-    probed_urls: list[str] = []
-
-    def fake_probe_health(url, timeout=None, *a, **k):
-        probed_urls.append(url)
-        return True
-
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    monkeypatch.setattr(wdog, "probe_health", fake_probe_health)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    # A healthy verdict CLEARS the streak file — point it at tmp so this test
-    # can never unlink the real data/fused-memory/ state.
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
-
-    wdog.fused_memory_liveness_pass()
-
-    assert restarted == [], "No restart expected when port is up and /alive succeeds"
-    assert probed_urls == [wdog.FUSED_MEMORY_ALIVE_URL], (
-        "the end-to-end kill path must fetch the zero-I/O /alive route and "
-        f"nothing else; got {probed_urls!r}. Fetching FUSED_MEMORY_HEALTH_URL "
-        "here would put the two backing-store round-trips back inside the "
-        "liveness decision (task 3765)."
-    )
-
-
-def test_liveness_pass_restarts_when_wedged(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """fused_memory_liveness_pass() restarts when the port is up but the health fetch fails.
-
-    Since task 3764 this needs FM_LIVENESS_STREAK_THRESHOLD CONSECUTIVE wedged
-    verdicts; the intent ("a wedge leads to a restart") is unchanged.
-    """
-    wdog = _load_watchdog()
-    restarted: list[str] = []
-
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    monkeypatch.setattr(wdog, "probe_health", lambda *a, **k: False)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
-    monkeypatch.setattr(
-        wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness_clock.json")
-    )
-
-    for _ in range(wdog.FM_LIVENESS_STREAK_THRESHOLD):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"], (
-        f"Expected fused-memory.service restarted when wedged, got: {restarted}"
-    )
-
-
-def test_liveness_pass_skips_disabled_unit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """fused_memory_liveness_pass() must not probe or restart a disabled unit.
-
-    Disabling is explicit operator intent, mirroring main()'s
-    test_main_skips_disabled_unit_entirely.
-    """
-    wdog = _load_watchdog()
-    probed: list[int] = []
-    restarted: list[str] = []
-
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: False)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: probed.append(port) or True)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_liveness_pass()
-
-    assert probed == [], f"probe_port must not be called for a disabled unit; probed: {probed}"
-    assert restarted == []
-
-
-def test_liveness_pass_skips_probe_in_grace_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """fused_memory_liveness_pass() must not probe within STARTUP_GRACE_SECS of unit start.
-
-    Mirrors main()'s test_main_skips_probe_in_grace_window: a freshly (re)started
-    unit may not have bound its port yet, so probing would risk a false restart.
-    """
-    wdog = _load_watchdog()
-    probed: list[int] = []
-    restarted: list[str] = []
-
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 30.0)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: probed.append(port) or True)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_liveness_pass()
-
-    assert probed == [], (
-        f"probe_port must not be called inside the grace window; probed: {probed}"
-    )
-    assert restarted == []
-
-
-def test_liveness_pass_isolates_exception(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An exception raised inside the probe/verdict must not propagate out of the pass.
-
-    Mirrors main()'s test_main_isolates_per_unit_failure — a single-unit
-    analogue since fused_memory_liveness_pass() only ever handles one unit.
-    """
-    wdog = _load_watchdog()
-
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-
-    def fake_probe(_port: int) -> bool:
-        raise RuntimeError("ss exploded")
-
-    monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    # Must not raise
-    wdog.fused_memory_liveness_pass()
-
-
-# ---------------------------------------------------------------------------
-# Part B: _print_fused_memory_liveness() + --report wiring (B4)
+# fused-memory: --report's recon-busy line
 # ---------------------------------------------------------------------------
 
 
 _SS_LISTEN_8002 = _SS_HEADER + "LISTEN 0      2048       127.0.0.1:8002      0.0.0.0:*\n"
-
-
-def _fake_ss_run(
-    monkeypatch: pytest.MonkeyPatch, ss_stdout: str = _SS_LISTEN_8002
-) -> list[list[str]]:
-    """Fake subprocess.run answering the `ss` port probe; returns the call log."""
-    recorded: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        recorded.append(list(cmd))
-        assert cmd[0] == "ss", f"unexpected subprocess.run call: {cmd}"
-        return subprocess.CompletedProcess(cmd, 0, stdout=ss_stdout, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    return recorded
-
-
-def test_report_row_labels_alive_as_the_verdict_source(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """USER-SIGNAL: the --report row names /alive, the route the verdict came from.
-
-    Not cosmetic. This row is what an operator reads to answer "why did / did
-    not the watchdog kill fused-memory". Since task 3765 the verdict no longer
-    comes from /health, so a row still labelled /health would send an operator
-    to inspect the wrong signal.
-
-    Driven through the REAL verdict chain (faked `ss` + urlopen rather than a
-    stubbed verdict function) so the zero-mutating-calls assertion stays
-    meaningful, mirroring test_print_fused_memory_liveness_row above.
-    """
-    wdog = _load_watchdog()
-    recorded_calls = _fake_ss_run(monkeypatch)
-    _install_url_dispatching_urlopen(
-        wdog, monkeypatch, {wdog.FUSED_MEMORY_ALIVE_URL: 200}
-    )
-    monkeypatch.setattr(wdog, "restart_unit", lambda u: pytest.fail(f"must never restart {u}"))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-    monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
-    monkeypatch.setattr(wdog, "_read_fm_liveness_streak", lambda: None)
-    monkeypatch.setattr(wdog, "_read_last_fm_liveness_restart_epoch", lambda: None)
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert "fused-memory.service" in out, f"expected the unit name in: {out!r}"
-    assert "/alive" in out, (
-        "the row must name /alive as the verdict's source — after task 3765 a "
-        f"'/health' label asserts something false. Got: {out!r}"
-    )
-    assert "healthy" in out, f"expected the verdict token in: {out!r}"
-    # The row still carries BOTH signals plus the task-3764 streak column.
-    assert "recon-busy" in out, f"the readiness column must survive: {out!r}"
-    assert "streak" in out, f"the task-3764 streak column must survive: {out!r}"
-    _assert_zero_mutating_calls(recorded_calls)
 
 
 def test_recon_busy_verdict_still_reads_health(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -6528,194 +6032,11 @@ def test_recon_busy_verdict_still_reads_health(monkeypatch: pytest.MonkeyPatch) 
     assert wdog._fused_memory_recon_busy_verdict() == "busy"
 
 
-def test_report_row_fetches_alive_and_health_exactly_once_each(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """One --report row draws liveness from /alive AND readiness from /health.
-
-    With the recon-busy verdict left UNSTUBBED, a single row must fetch each
-    route exactly once: the two signals are deliberately both shown and must
-    not collapse into one. That is what lets the row legitimately read
-    "healthy" while the backing store is degraded — the entire point of the
-    aliveness/readiness split.
-    """
-    wdog = _load_watchdog()
-    _fake_ss_run(monkeypatch)
-    monkeypatch.setattr(wdog, "restart_unit", lambda u: pytest.fail(f"must never restart {u}"))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-    monkeypatch.setattr(wdog, "_read_fm_liveness_streak", lambda: None)
-    monkeypatch.setattr(wdog, "_read_last_fm_liveness_restart_epoch", lambda: None)
-    asked = _install_url_dispatching_urlopen(
-        wdog,
-        monkeypatch,
-        {
-            wdog.FUSED_MEMORY_ALIVE_URL: 200,
-            wdog.FUSED_MEMORY_HEALTH_URL: lambda _url: _FakeHealthBodyResponse(
-                json.dumps({"status": "ok", "recon_busy": []})
-            ),
-        },
-    )
-
-    wdog._print_fused_memory_liveness()
-
-    assert set(asked) == {wdog.FUSED_MEMORY_ALIVE_URL, wdog.FUSED_MEMORY_HEALTH_URL}, (
-        f"the row must draw from BOTH routes; fetched {asked!r}"
-    )
-    assert asked.count(wdog.FUSED_MEMORY_ALIVE_URL) == 1, f"fetched /alive twice: {asked!r}"
-    assert asked.count(wdog.FUSED_MEMORY_HEALTH_URL) == 1, f"fetched /health twice: {asked!r}"
-
-    out = capsys.readouterr().out
-    assert "healthy" in out and "idle" in out, (
-        f"expected the aliveness verdict AND the readiness column in: {out!r}"
-    )
-
-
-def test_print_fused_memory_liveness_row(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """USER-SIGNAL: --report's fused-memory row names the unit + verdict, mutates nothing.
-
-    Drives _print_fused_memory_liveness() through the REAL
-    _fused_memory_liveness_verdict() -> probe_port()/probe_health() chain for
-    each of the three verdicts, faking subprocess.run (the `ss` port probe)
-    and urllib.request.urlopen (the /health fetch) rather than monkeypatching
-    the verdict function directly, so the "zero mutating calls" assertion
-    below is meaningful — mirrors test_report_mixed_fleet_returns_1_and_lists_all_units's
-    rationale for driving through real helpers instead of stubbing them.
-    restart_unit is also monkeypatched to fail the test outright if called,
-    as a direct belt-and-suspenders check that this read-only print helper
-    never mutates (I7/I8 extended to the fused-memory row).
-    """
-    wdog = _load_watchdog()
-
-    # (verdict token, `ss` stdout, /health outcome: None (unreached), an int
-    # status code, or an exception instance for urlopen to raise)
-    scenarios = [
-        ("port-down", _SS_HEADER, None),
-        ("healthy", _SS_LISTEN_8002, 200),
-        ("wedged", _SS_LISTEN_8002, TimeoutError("timed out")),
-    ]
-
-    for verdict_token, ss_stdout, health_outcome in scenarios:
-        # Per-scenario `ss` stdout goes through the shared _fake_ss_run helper,
-        # which also hands back this iteration's own call log. Passing it as an
-        # ARGUMENT sidesteps B023 for free: the helper's closure captures its
-        # own parameter, not this loop's rebound name.
-        recorded_calls = _fake_ss_run(monkeypatch, ss_stdout)
-
-        # fake_urlopen still binds its loop variable as a KEYWORD-ONLY default
-        # (so no positional caller can reach it). A closure defined in a loop
-        # otherwise reads whatever the name holds when it is CALLED, not when it
-        # was defined (B023) — benign only while every call stays inside the same
-        # iteration, which nothing here enforces.
-        def fake_urlopen(*args, _outcome=health_outcome, **kwargs):
-            if isinstance(_outcome, Exception):
-                raise _outcome
-            return _FakeHealthResponse(_outcome)
-
-        monkeypatch.setattr(wdog.urllib.request, "urlopen", fake_urlopen)
-        monkeypatch.setattr(
-            wdog, "restart_unit", lambda u: pytest.fail(f"must never restart {u}")
-        )
-        # probe_health()'s no-response branch calls log(), which itself
-        # shells out to `systemd-cat` via subprocess.run — no-op it so
-        # fake_run only ever sees the `ss` probe call it's built to handle.
-        monkeypatch.setattr(wdog, "log", recording_journal([]))
-        # The enriched row (step 16) also reads the fm deploy clock and the
-        # recon-busy verdict; stub both so this liveness-focused test neither
-        # hits a real socket for recon-busy nor depends on a real clock file.
-        monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-        monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
-
-        wdog._print_fused_memory_liveness()
-
-        captured = capsys.readouterr()
-        assert "fused-memory.service" in captured.out, (
-            f"[{verdict_token}] expected unit name in output: {captured.out!r}"
-        )
-        assert verdict_token in captured.out, (
-            f"[{verdict_token}] expected verdict token in output: {captured.out!r}"
-        )
-        _assert_zero_mutating_calls(recorded_calls)
-
-
-def test_print_fused_memory_liveness_row_survives_verdict_exception(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """_print_fused_memory_liveness() must not crash --report on a probe failure.
-
-    Mirrors fused_memory_liveness_pass()'s per-unit try/except isolation (B3):
-    an unexpected exception surfacing from _fused_memory_liveness_verdict()
-    (e.g. a non-defensive OSError/PermissionError propagating out of
-    probe_port, which only catches FileNotFoundError/TimeoutExpired) must be
-    caught, logged, and degrade to an 'unknown' row rather than propagating
-    and aborting the read-only --report doctor path after report() has
-    already computed its exit code.
-    """
-    wdog = _load_watchdog()
-
-    def _boom() -> str:
-        raise OSError("permission denied")
-
-    monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", _boom)
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda u: pytest.fail(f"must never restart {u}")
-    )
-    # The enriched row also reads the fm clock and recon-busy verdict; stub
-    # both so this fail-soft test stays hermetic (no real socket / clock file).
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-    monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    # Must not raise.
-    wdog._print_fused_memory_liveness()
-
-    captured = capsys.readouterr()
-    assert "fused-memory.service" in captured.out
-    assert "unknown" in captured.out
-    assert logged, "the swallowed exception must be logged"
-
-
-def test_cli_report_includes_fused_memory_row(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """_cli(["--report"]) output includes the fused-memory liveness row.
-
-    report() is stubbed to a silent no-op so only _print_fused_memory_liveness()
-    can be the source of this output; report()'s own exit code (0) must still
-    be what _cli returns, confirming the fm row is informational-only and
-    does not alter report()'s staleness-only exit-code contract.
-    """
-    wdog = _load_watchdog()
-
-    monkeypatch.setattr(wdog, "report", lambda: 0)
-    monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "healthy")
-    # Stub the enriched-row helpers (step 16) so this test neither hits a real
-    # socket for the recon-busy verdict nor depends on a real clock file.
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-    monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
-    # The dashboard unit-parity row would otherwise run the real checker.
-    monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: None)
-
-    exit_code = wdog._cli(["--report"])
-
-    captured = capsys.readouterr()
-    assert "fused-memory.service" in captured.out
-    assert "healthy" in captured.out
-    assert exit_code == 0, "report()'s staleness-only exit code must be unaffected by the fm row"
-
-
 # ---------------------------------------------------------------------------
-# Enriched --report fused-memory row: DEPLOY-AGE + recon-busy (steps 15/16)
-#
-# _fused_memory_recon_busy_verdict() lazily reuses scripts/recon_busy_check.py
-# — the busy/idle/unreachable classifier restart-fused-memory.sh reads for its
-# hand-run default gate and for the runs a timed-out drain names; it degrades
-# to 'unknown' on any fetch/import failure. _print_fused_memory_liveness() is
-# enriched with a DEPLOY-AGE field (fm-clock age in hours) and a recon-busy
-# field, staying strictly read-only (no mutation, no clock write).
+# _fused_memory_recon_busy_verdict() lazily reuses scripts/recon_busy_check.py,
+# the classifier restart-fused-memory.sh reads; it degrades to 'unknown' on any
+# fetch or import failure. The rest of fm's --report line is the supervision
+# engine's report, pinned in tests/scripts/test_supervision.py.
 # ---------------------------------------------------------------------------
 
 
@@ -6812,152 +6133,8 @@ def test_fused_memory_recon_busy_verdict_unknown_on_fetch_exception(
     assert any("connection refused" in w for w in warnings), warnings
 
 
-def _isolate_fm_liveness_state(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Point every fm persisted-state path at tmp_path (all absent by default).
-
-    The fm report row is read-only, so reading the repo's real
-    data/fused-memory/ would be harmless — but it would make a test's output
-    depend on whatever the live watchdog last wrote there. Shared by the
-    task-3764 Part D report tests (via _wire_report_row) and the older row
-    tests, which predate the streak/liveness-clock fields.
-    """
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
-    monkeypatch.setattr(
-        wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness_clock.json")
-    )
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(tmp_path / "deploy_clock.json"))
-
-
-def test_print_fused_memory_liveness_row_includes_deploy_age(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """The enriched fm row renders DEPLOY-AGE as fm-clock age in hours (one decimal).
-
-    Mirrors report()'s DEPLOY-AGE column: (now - fm-clock epoch) / 3600 to one
-    decimal place, sourced from _read_last_fm_deploy_epoch (fm's OWN clock).
-    """
-    wdog = _load_watchdog()
-    now = 2_000_000_000.0
-    _isolate_fm_liveness_state(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "healthy")
-    monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: now - 3 * 3600)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert re.search(r"DEPLOY-AGE:\s*3\.0h", out), (
-        f"expected a labelled DEPLOY-AGE of ~3.0h in fm row: {out!r}"
-    )
-
-
-def test_print_fused_memory_liveness_row_deploy_age_unknown_when_clock_absent(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """DEPLOY-AGE renders 'unknown' when the fm deploy clock is absent (fail-open).
-
-    Mirrors _read_last_fm_deploy_epoch's fail-open contract (None when the fm
-    clock file has never been stamped / is unreadable).
-
-    ANCHORED to the DEPLOY-AGE label on purpose: the row now also carries a
-    LIVENESS-RESTART-AGE field that renders 'unknown' whenever the liveness
-    clock is unstamped, so a bare `"unknown" in out` would pass even if
-    DEPLOY-AGE stopped rendering altogether.
-    """
-    wdog = _load_watchdog()
-    _isolate_fm_liveness_state(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "healthy")
-    monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert re.search(r"DEPLOY-AGE:\s*unknown", out), (
-        f"expected a labelled DEPLOY-AGE of 'unknown' in fm row: {out!r}"
-    )
-
-
-def test_print_fused_memory_liveness_row_includes_recon_busy(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """The enriched fm row carries a labelled recon-busy field from the verdict."""
-    wdog = _load_watchdog()
-    _isolate_fm_liveness_state(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "healthy")
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-    monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "busy")
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert "recon-busy: busy" in out, (
-        f"expected labelled recon-busy field carrying the verdict in fm row: {out!r}"
-    )
-
-
-def test_print_fused_memory_liveness_row_enriched_stays_read_only(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """I8 guard extended to the enriched fm row: no mutating systemctl call and
-    no write to FM_DEPLOY_CLOCK_PATH.
-
-    Drives the REAL _fused_memory_liveness_verdict() -> probe_port()/
-    probe_health() chain (faking `ss` + urlopen) so the zero-mutating-calls
-    assertion is meaningful, stubs the recon-busy verdict to avoid a second
-    socket, points the fm deploy clock at an absent tmp file, and asserts the
-    read-only row never creates it.
-    """
-    wdog = _load_watchdog()
-
-    recorded_calls = _fake_ss_run(monkeypatch)
-    monkeypatch.setattr(
-        wdog.urllib.request, "urlopen", lambda *a, **k: _FakeHealthResponse(200)
-    )
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda u: pytest.fail(f"must never restart {u}")
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
-
-    _isolate_fm_liveness_state(wdog, monkeypatch, tmp_path)
-    clock = pathlib.Path(wdog.FM_DEPLOY_CLOCK_PATH)
-
-    wdog._print_fused_memory_liveness()
-
-    captured = capsys.readouterr()
-    assert "fused-memory.service" in captured.out
-    _assert_zero_mutating_calls(recorded_calls)
-    assert not clock.exists(), (
-        "the read-only fm row must never write the fm deploy clock file"
-    )
-    assert not pathlib.Path(wdog.FM_LIVENESS_RESTART_CLOCK_PATH).exists(), (
-        "the read-only fm row must never write the liveness restart clock"
-    )
-    assert not pathlib.Path(wdog.FM_LIVENESS_STREAK_PATH).exists(), (
-        "the read-only fm row must never create the liveness streak file"
-    )
-
-
 # ---------------------------------------------------------------------------
-# Part C: fused-memory staleness — constants (step 1)
-#
-# fm-staleness siblings of the orchestrator staleness constants. These pin the
-# new FM_* constants that fused_memory_staleness_pass() and its clock/delegate
-# helpers consume: fm's OWN deploy-clock file + env
-# override, the min-interval knob (env-with-fallback like
-# ORCH_RESTART_MIN_INTERVAL_SECS), and the fixed transient redeploy unit name.
+# fused-memory staleness: the FM_* constants FM_TIER's staleness row reads
 # ---------------------------------------------------------------------------
 
 
@@ -7033,235 +6210,9 @@ def test_fm_staleness_redeploy_unit_constant() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Part C: _unit_active_enter_epoch() (step 3)
-#
-# fm sibling of _unit_start_epoch: structurally identical, but queries
-# ActiveEnterTimestamp (when the unit signalled readiness — the field
-# restart-all-orchestrators.sh's own freshness verify reads) instead of
-# ExecMainStartTimestamp. fused_memory_staleness_pass() compares this against
-# the newest fm-watched commit.
-# ---------------------------------------------------------------------------
-
-
-def _make_active_enter_epoch_result(value: str, rc: int = 0) -> subprocess.CompletedProcess:
-    """Build a fake `systemctl show --timestamp=unix -p ActiveEnterTimestamp` result."""
-    stdout = f"ActiveEnterTimestamp={value}\n"
-    return subprocess.CompletedProcess(["systemctl"], rc, stdout=stdout, stderr="")
-
-
-def test_unit_active_enter_epoch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_enter_epoch parses the '@<epoch>' realtime value to an int.
-
-    Also pins the field choice: the argv must request ActiveEnterTimestamp and
-    must NOT request ExecMainStartTimestamp (the sibling helper's field).
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return _make_active_enter_epoch_result("@1782996274")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog._unit_active_enter_epoch("fused-memory.service")
-
-    assert result == 1782996274
-    assert isinstance(result, int)
-    assert len(calls) == 1, f"Expected exactly one systemctl call, got {calls}"
-    argv = calls[0]
-    assert "--timestamp=unix" in argv
-    assert any("ActiveEnterTimestamp" in tok for tok in argv), (
-        f"argv must request ActiveEnterTimestamp: {argv}"
-    )
-    assert not any("ExecMainStartTimestamp" in tok for tok in argv), (
-        f"argv must NOT request ExecMainStartTimestamp (that is _unit_start_epoch's field): {argv}"
-    )
-
-
-def test_unit_active_enter_epoch_nonzero_rc_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_enter_epoch returns None when systemctl exits non-zero."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_active_enter_epoch_result("@1782996274", rc=1)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_enter_epoch("some.service") is None
-
-
-def test_unit_active_enter_epoch_empty_value_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_enter_epoch returns None when the property value is empty."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_active_enter_epoch_result("")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_enter_epoch("some.service") is None
-
-
-def test_unit_active_enter_epoch_zero_sentinel_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_enter_epoch returns None for the '@0' sentinel (never activated)."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_active_enter_epoch_result("@0")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_enter_epoch("some.service") is None
-
-
-def test_unit_active_enter_epoch_unparseable_value_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_unit_active_enter_epoch returns None when the value is not an int."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_active_enter_epoch_result("@notanint")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_enter_epoch("some.service") is None
-
-
-def test_unit_active_enter_epoch_missing_binary_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_unit_active_enter_epoch returns None when systemctl binary is not found."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "systemctl")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_enter_epoch("some.service") is None
-
-
-def test_unit_active_enter_epoch_timeout_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_enter_epoch returns None when the systemctl call times out."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_enter_epoch("some.service") is None
-
-
-# ---------------------------------------------------------------------------
-# Part C: _newest_fm_watched_commit_epoch() (step 5)
-#
-# fm sibling of _newest_watched_commit_epoch: identical body but diffs
-# WATCH_CLOSURE[Tier.FUSED_MEMORY] rather than the orchestrator tier's row.
-# ---------------------------------------------------------------------------
-
-
-def test_newest_fm_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_newest_fm_watched_commit_epoch parses git's %ct output to an int.
-
-    Also pins that the argv diffs the fused-memory tier's WATCH_CLOSURE row
-    rather than the orchestrator tier's.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="1783013906\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog._newest_fm_watched_commit_epoch()
-
-    assert result == 1783013906
-    assert isinstance(result, int)
-    assert len(calls) == 1, f"Expected exactly one git call, got {calls}"
-    argv = calls[0]
-    assert argv[0] == "git"
-    assert argv[1] == "-C"
-    assert argv[2] == _EXPECTED_REPO_DIR
-    assert argv[3:7] == ["log", "-1", "--format=%ct", "HEAD"]
-    assert "--" in argv, f"argv must separate revision from pathspec with '--': {argv}"
-    watched_args = argv[argv.index("--") + 1 :]
-    assert watched_args == list(WATCH_CLOSURE[Tier.FUSED_MEMORY]), (
-        f"Expected the pathspec to be exactly WATCH_CLOSURE[Tier.FUSED_MEMORY], "
-        f"got {watched_args} (argv {argv})"
-    )
-
-
-def test_newest_fm_watched_commit_epoch_empty_stdout_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_newest_fm_watched_commit_epoch returns None on empty stdout (rc 0).
-
-    `git log -1 --format=%ct HEAD -- <paths>` exits 0 with empty stdout when no
-    commit touches the paths — this must be treated as undeterminable, NOT
-    epoch 0 (which would make fused-memory look infinitely stale).
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._newest_fm_watched_commit_epoch() is None
-
-
-def test_newest_fm_watched_commit_epoch_nonzero_rc_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_newest_fm_watched_commit_epoch returns None when git exits non-zero."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(
-            cmd, 128, stdout="", stderr="fatal: not a git repository"
-        )
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._newest_fm_watched_commit_epoch() is None
-
-
-def test_newest_fm_watched_commit_epoch_unparseable_returns_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_newest_fm_watched_commit_epoch returns None when stdout is not an int."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="not-an-epoch\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._newest_fm_watched_commit_epoch() is None
-
-
-def test_newest_fm_watched_commit_epoch_broad_error_returns_none_and_warns(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_newest_fm_watched_commit_epoch returns None (and warns) on a broad subprocess error."""
-    wdog = _load_watchdog()
-    logged: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        raise RuntimeError("boom: git subprocess exploded")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    assert wdog._newest_fm_watched_commit_epoch() is None
-    assert any("WARNING" in m for m in logged), (
-        f"a swallowed subprocess error must emit a WARNING via logger.warning: {logged}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Part C: fm deploy-clock trio + --stamp-fm-deploy-clock CLI (step 7)
-#
-# fm's OWN deploy clock (data/fused-memory/last_redeploy_fused_memory.json):
-# _read_last_fm_deploy_epoch() (fail-open {ts,iso} reader), _stamp_fm_deploy_clock()
-# (atomic write, unlike restart-all-orchestrators.sh, restart-fused-memory.sh
-# does NOT self-stamp), _within_fm_deploy_min_interval() (the gate predicate),
-# and the `--stamp-fm-deploy-clock` CLI subcommand the detached restart chains
-# on its verified exit-0.
+# fm's OWN deploy clock (data/fused-memory/last_redeploy_fused_memory.json),
+# stamped by the `--stamp-fm-deploy-clock` subcommand the detached restart
+# chains on its verified exit-0; the FM_TIER row's staleness gates read it.
 # ---------------------------------------------------------------------------
 
 
@@ -7269,7 +6220,7 @@ def test_stamp_and_read_fm_deploy_clock_roundtrip(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     """_stamp_fm_deploy_clock writes a {ts,iso} body (creating the parent dir)
-    that _read_last_fm_deploy_epoch reads back as float(ts)."""
+    that read_clock_epoch reads back as float(ts)."""
     wdog = _load_watchdog()
     # Parent dir does NOT exist yet — the stamp must create it (makedirs).
     clock_file = tmp_path / "data" / "fused-memory" / "last_redeploy_fused_memory.json"
@@ -7282,8 +6233,9 @@ def test_stamp_and_read_fm_deploy_clock_roundtrip(
     assert clock_file.exists(), "stamp must create the clock file and its parent dir"
     body = json.loads(clock_file.read_text())
     assert "ts" in body and "iso" in body, f"clock body must carry ts+iso: {body}"
-    assert wdog._read_last_fm_deploy_epoch() == pytest.approx(1783000000.0)
-    assert isinstance(wdog._read_last_fm_deploy_epoch(), float)
+    read_back = read_clock_epoch(str(clock_file), "fm-deploy clock", print)
+    assert read_back == pytest.approx(1783000000.0)
+    assert isinstance(read_back, float)
 
 
 # ---------------------------------------------------------------------------
@@ -7320,286 +6272,30 @@ def test_the_fm_deploy_clock_stamp_carries_provenance(
     assert body[CLOCK_PROVENANCE_SESSION_KEY] == _SESSION_TOKEN_SENTINEL
 
 
-def test_read_last_fm_deploy_epoch_missing_file_returns_none(
+def test_cli_stamp_fm_deploy_clock_subcommand(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """_read_last_fm_deploy_epoch returns None when the clock file is absent."""
+    """--stamp-fm-deploy-clock stamps the FM_DEPLOY_CLOCK path and runs nothing else."""
+    clock = tmp_path / "fm-deploy.json"
+    state = tmp_path / "watchdog-fused-memory.json"
+    monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock))
+    monkeypatch.setenv("FM_WATCHDOG_STATE", str(state))
     wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(tmp_path / "absent.json"))
-    assert wdog._read_last_fm_deploy_epoch() is None
+    for name in (*TIMER_PASSES, "report"):
+        monkeypatch.setattr(
+            wdog, name, lambda *_a, name=name, **_k: pytest.fail(f"{name} must not run under --stamp")
+        )
+    host = FakeHost()
 
-
-def test_read_last_fm_deploy_epoch_corrupt_json_returns_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """_read_last_fm_deploy_epoch returns None (fail-open) on a partial/corrupt file."""
-    wdog = _load_watchdog()
-    clock_file = tmp_path / "corrupt.json"
-    clock_file.write_text('{"ts": 178300')  # truncated / partially written
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(clock_file))
-    assert wdog._read_last_fm_deploy_epoch() is None
-
-
-def test_within_fm_deploy_min_interval_true_when_recent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_within_fm_deploy_min_interval is True when now - last < FM_RESTART_MIN_INTERVAL_SECS."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + 100.0)  # 100s ago
-
-    assert wdog._within_fm_deploy_min_interval() is True
-
-
-def test_within_fm_deploy_min_interval_false_when_elapsed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_within_fm_deploy_min_interval is False once FM_RESTART_MIN_INTERVAL_SECS has elapsed."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + 28800.0 + 1.0)
-
-    assert wdog._within_fm_deploy_min_interval() is False
-
-
-def test_within_fm_deploy_min_interval_false_when_disabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_within_fm_deploy_min_interval is False when FM_RESTART_MIN_INTERVAL_SECS<=0.
-
-    0 disables the cap entirely — the clock file must not even be read.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 0)
-    monkeypatch.setattr(
-        wdog,
-        "_read_last_fm_deploy_epoch",
-        lambda: pytest.fail("must not be consulted when the cap is disabled"),
-    )
-
-    assert wdog._within_fm_deploy_min_interval() is False
-
-
-def test_within_fm_deploy_min_interval_false_when_clock_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_within_fm_deploy_min_interval is False when the clock is unreadable/absent.
-
-    A never-deployed fm (or an unreadable clock) must not block the backstop
-    indefinitely — fail toward running the backstop, not toward silence.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-
-    assert wdog._within_fm_deploy_min_interval() is False
-
-
-def test_within_fm_staleness_head_start_true_shortly_after_window_opens(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """True when the FM deploy min-interval window opened <STALENESS_GRACE_SECS ago.
-
-    fm sibling of test_within_fleet_staleness_head_start_true_shortly_after_
-    window_opens, pinning fm's OWN cap (FM_RESTART_MIN_INTERVAL_SECS) and fm's
-    OWN reader (_read_last_fm_deploy_epoch) — never the fleet's. The corrected
-    anchor (task 4754) measures the head start from the moment fm's window
-    OPENED (last_fm_deploy + FM_RESTART_MIN_INTERVAL_SECS); here that was 300s
-    ago, well inside the 1800s head start, so the fm backstop holds off.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 1800)
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + 28800.0 + 300.0)
-
-    assert wdog._within_fm_staleness_head_start() is True
-
-
-def test_within_fm_staleness_head_start_false_once_head_start_elapsed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """False once fm's window has been open for STALENESS_GRACE_SECS or more.
-
-    fm's window opened 1801s ago — the polite event-driven fm coordinator has
-    had its full head start at this boundary, so the fm backstop is released.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 1800)
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(
-        wdog.time, "time", lambda: 1_000_000.0 + 28800.0 + 1800.0 + 1.0
-    )
-
-    assert wdog._within_fm_staleness_head_start() is False
-
-
-def test_within_fm_staleness_head_start_false_when_clock_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """False when fm's clock is missing/corrupt/unreadable.
-
-    The fail-OPEN direction inherited from within_min_interval: with no
-    readable fm clock there is no window-open instant to measure a head start
-    from, so the head start must not apply. Failing the other way would let
-    one unreadable file silence the fm staleness backstop forever.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 28800)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 1800)
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
-
-    assert wdog._within_fm_staleness_head_start() is False
-
-
-def test_within_fm_staleness_head_start_false_when_both_caps_disabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """False WITHOUT reading fm's clock when the summed cap is <=0.
-
-    Both FM_RESTART_MIN_INTERVAL_SECS and STALENESS_GRACE_SECS at 0 sum to 0,
-    which within_min_interval short-circuits before touching the reader — a
-    disabled head start must not depend on a readable file.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 0)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 0)
-    monkeypatch.setattr(
-        wdog,
-        "_read_last_fm_deploy_epoch",
-        lambda: pytest.fail("must not be consulted when the head start is disabled"),
-    )
-
-    assert wdog._within_fm_staleness_head_start() is False
-
-
-@pytest.mark.parametrize(
-    ("clock_age", "expected"),
-    [(300.0, True), (1900.0, False)],
-)
-def test_within_fm_staleness_head_start_holds_grace_when_only_the_cap_is_disabled(
-    monkeypatch: pytest.MonkeyPatch, clock_age: float, expected: bool
-) -> None:
-    """FM_RESTART_MIN_INTERVAL_SECS=0 still leaves a STALENESS_GRACE_SECS head start.
-
-    fm mirror of
-    test_within_fleet_staleness_head_start_holds_grace_when_only_the_cap_is_disabled
-    — the realistic disabled-cap configuration (only the cap zeroed), as
-    distinct from the both-caps-zeroed short-circuit above. Same behaviour
-    change from before task 4754, against fm's OWN clock: a 0 cap now removes
-    the min-interval gate but not the head-start gate.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_RESTART_MIN_INTERVAL_SECS", 0)
-    monkeypatch.setattr(wdog, "STALENESS_GRACE_SECS", 1800)
-    monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + clock_age)
-
-    assert wdog._within_fm_staleness_head_start() is expected
-
-
-def test_cli_stamp_fm_deploy_clock_subcommand(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_cli(["--stamp-fm-deploy-clock"]) stamps exactly once, returns 0, and runs
-    NONE of the liveness/staleness/report paths.
-
-    This is the subcommand the detached _delegate_fm_restart chains after a
-    verified restart (`restart-fused-memory.sh && <self> --stamp-fm-deploy-clock`),
-    so it must do exactly one thing: stamp the fm clock.
-    """
-    wdog = _load_watchdog()
-    stamped: list[None] = []
-
-    monkeypatch.setattr(
-        wdog, "_stamp_fm_deploy_clock", lambda: stamped.append(None), raising=False
-    )
-    monkeypatch.setattr(wdog, "main", lambda: pytest.fail("main() must not run under --stamp"))
-    monkeypatch.setattr(
-        wdog,
-        "fused_memory_liveness_pass",
-        lambda: pytest.fail("fused_memory_liveness_pass() must not run under --stamp"),
-    )
-    monkeypatch.setattr(
-        wdog, "staleness_pass", lambda: pytest.fail("staleness_pass() must not run under --stamp")
-    )
-    monkeypatch.setattr(
-        wdog,
-        "fused_memory_staleness_pass",
-        lambda: pytest.fail("fused_memory_staleness_pass() must not run under --stamp"),
-        raising=False,
-    )
-    monkeypatch.setattr(wdog, "report", lambda: pytest.fail("report() must not run under --stamp"))
-
-    exit_code = wdog._cli(["--stamp-fm-deploy-clock"])
-
-    assert exit_code == 0
-    assert stamped == [None], f"Expected exactly one stamp call, got {stamped}"
+    assert wdog._cli(["--stamp-fm-deploy-clock"], host=host) == 0
+    assert read_clock_epoch(str(clock), "fm-deploy clock", print) is not None
+    assert host.calls == []
+    assert not state.exists()
 
 
 # ---------------------------------------------------------------------------
-# Part C: _delegate_fm_restart() (step 9)
-#
-# fm sibling of _delegate_fleet_restart: detached systemd-run with a fixed
-# transient unit name (overlap guard) + fail-soft registration. It runs
-# restart-fused-memory.sh --drain, as the on-merge coordinator does (task 9951),
-# and chains `&& <self> --stamp-fm-deploy-clock` so the fm clock is stamped only
-# on the restart script's verified exit-0 (restart-fused-memory.sh, unlike
-# restart-all-orchestrators.sh, does not self-stamp).
+# fused-memory: the staleness redeploy payload FM_TIER registers
 # ---------------------------------------------------------------------------
-
-
-def test_delegate_fm_restart_argv_shape(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_delegate_fm_restart fires a detached, named systemd-run that runs
-    restart-fused-memory.sh --drain and chains the stamp on its verified exit-0."""
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    wdog._delegate_fm_restart()
-
-    assert len(calls) == 1, f"Expected exactly one subprocess.run call, got {calls}"
-    argv = calls[0]
-    assert argv[:2] == ["systemd-run", "--user"], f"argv must start with systemd-run --user: {argv}"
-    assert "--collect" in argv, f"argv must include --collect: {argv}"
-    assert "--no-block" in argv, f"argv must include --no-block (detached): {argv}"
-    assert "--unit=fm-staleness-redeploy.service" in argv, (
-        f"argv must fire the fixed transient unit name (the overlap guard): {argv}"
-    )
-
-    # systemd-run --user does NOT propagate this process's env into the detached
-    # unit, so the chained --stamp-fm-deploy-clock must be pinned to the reader's
-    # resolved clock path via --setenv or it would default a divergent path.
-    assert f"--setenv=FM_DEPLOY_CLOCK={wdog.FM_DEPLOY_CLOCK_PATH}" in argv, (
-        "argv must forward the reader's resolved FM_DEPLOY_CLOCK_PATH via "
-        f"--setenv so the detached stamp writes the same file the reader reads: {argv}"
-    )
-
-    # The bash -c payload drains, then chains the stamp on the drain's exit-0.
-    payload = next(
-        (a for a in argv if "restart-fused-memory.sh" in a), None
-    )
-    assert payload is not None, f"argv must carry a restart-fused-memory.sh payload: {argv}"
-    wdog_file = wdog.__file__
-    assert wdog_file is not None, "the watchdog module must be loaded from a file"
-    assert shlex.split(payload) == [
-        os.path.join(os.path.dirname(os.path.abspath(wdog_file)), "restart-fused-memory.sh"),
-        "--drain",
-        "&&",
-        sys.executable,
-        os.path.abspath(wdog_file),
-        "--stamp-fm-deploy-clock",
-    ], f"payload must be `restart-fused-memory.sh --drain && <self> --stamp-fm-deploy-clock`: {payload!r}"
-
-    # The referenced restart script must actually exist on disk.
-    assert (REPO_ROOT / "scripts" / "restart-fused-memory.sh").exists(), (
-        "scripts/restart-fused-memory.sh must exist on disk (task 2703 δ dependency)"
-    )
 
 
 _FM_DRAIN_FAKE_SYSTEMCTL = """#!/usr/bin/env bash
@@ -7631,18 +6327,7 @@ def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_the
     clock_path = tmp_path / "fm_clock.json"
     monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock_path))
     wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    with monkeypatch.context() as m:
-        m.setattr(subprocess, "run", fake_run)
-        wdog._delegate_fm_restart()
-    assert len(calls) == 1, f"Expected exactly one subprocess.run call, got {calls}"
-    argv = calls[0]
-    cmd = argv[argv.index("/bin/bash"):]
+    cmd = list(wdog.FM_TIER.staleness.redeploy.argv)
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -7704,78 +6389,6 @@ def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_the
     )
 
 
-def test_delegate_fm_restart_forwards_clock_override_via_setenv(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A FM_DEPLOY_CLOCK override is forwarded into the detached unit via --setenv.
-
-    systemd-run --user runs the transient unit under the systemd user manager's
-    environment, not the watchdog process's — so without an explicit --setenv the
-    chained --stamp-fm-deploy-clock would recompute FM_DEPLOY_CLOCK_PATH from the
-    session env and default it, diverging from the overridden path the in-process
-    reader (_within_fm_deploy_min_interval) consults. Forwarding keeps
-    writer==reader so the min-interval cap actually engages under an override.
-    """
-    monkeypatch.setenv("FM_DEPLOY_CLOCK", "/tmp/custom_fm_clock.json")
-    wdog = _load_watchdog()
-    # Sanity: the reader resolved the override at import.
-    assert wdog.FM_DEPLOY_CLOCK_PATH == "/tmp/custom_fm_clock.json"
-
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    wdog._delegate_fm_restart()
-
-    assert len(calls) == 1, f"Expected exactly one subprocess.run call, got {calls}"
-    argv = calls[0]
-    # The forwarded --setenv value must equal the reader's resolved override —
-    # writer (detached stamp) and reader consult the identical file.
-    assert "--setenv=FM_DEPLOY_CLOCK=/tmp/custom_fm_clock.json" in argv, (
-        f"argv must forward the FM_DEPLOY_CLOCK override into the detached unit: {argv}"
-    )
-    assert f"--setenv=FM_DEPLOY_CLOCK={wdog.FM_DEPLOY_CLOCK_PATH}" in argv, (
-        "the forwarded --setenv value must track the reader's FM_DEPLOY_CLOCK_PATH"
-    )
-
-
-def test_delegate_fm_restart_swallows_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_delegate_fm_restart must not raise if the systemd-run call times out."""
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 10)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    # Must not raise
-    wdog._delegate_fm_restart()
-
-    assert len(log_messages) >= 1, "a systemd-run timeout must be logged"
-
-
-def test_delegate_fm_restart_swallows_missing_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_delegate_fm_restart must not raise if systemd-run is not on PATH."""
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "systemd-run")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    # Must not raise
-    wdog._delegate_fm_restart()
-
-    assert len(log_messages) >= 1, "a missing systemd-run binary must be logged"
-
-
 # ---------------------------------------------------------------------------
 # Part C: transient-unit registration outcomes (task 4131, task item 5)
 #
@@ -7795,13 +6408,11 @@ def test_delegate_fm_restart_swallows_missing_binary(monkeypatch: pytest.MonkeyP
 # "inactive" (rc=4). Everything below is written against that, and against
 # systemd's own ActiveState enum rather than any human-readable message.
 #
-# Parametrized over BOTH delegates so their symmetry is PINNED rather than
-# asserted in prose: they are documented line-for-line siblings, and the whole
-# point of the shared registration helper is that they cannot drift apart.
+# The fused-memory tier's registration outcomes are the supervision engine's,
+# pinned in tests/scripts/test_supervision.py.
 # ---------------------------------------------------------------------------
 
 _REGISTRATION_DELEGATES = [
-    ("_delegate_fm_restart", "fm-staleness-redeploy.service"),
     ("_delegate_fleet_restart", "orch-fleet-staleness-redeploy.service"),
 ]
 
@@ -8148,20 +6759,10 @@ def test_a_probe_error_reports_systemd_runs_own_reason_not_the_probes(
 
 
 def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyPatch) -> None:
-    """WHY ANY OF THIS MATTERS, at the level where the cost is paid.
-
-    staleness_pass() calls _delegate_fleet_restart() at its TAIL, outside the
-    per-unit try/except, and _cli() runs staleness_pass() then
-    fused_memory_staleness_pass() with nothing between them. So a probe
-    exception escaping the registration helper aborts the entire tick and
-    silently drops the fused-memory staleness backstop — a second subsystem
-    going unserviced because a probe could not fork. Without this arm the suite
-    would pin "the helper does not raise" and never pin who gets hurt when it
-    does.
+    """A fleet registration probe that raises must not drop the fm staleness pass or the observers.
 
     staleness_pass() runs FOR REAL here (its helpers stubbed to present one
-    stale unit) so the delegation is reached the way a live tick reaches it,
-    rather than by calling the delegate directly.
+    stale unit) so the delegation is reached the way a live tick reaches it.
     """
     wdog = _load_watchdog()
     reached: list[str] = []
@@ -8169,22 +6770,13 @@ def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(wdog, "main", lambda: reached.append("main"))
     monkeypatch.setattr(
-        wdog, "fused_memory_liveness_pass", lambda: reached.append("fm_liveness_pass")
-    )
-    monkeypatch.setattr(
-        wdog, "fused_memory_staleness_pass", lambda: reached.append("fm_staleness_pass")
-    )
-    # Stubbed, not run: the real pass would stamp the main checkout's parity
-    # clock and hand the checker's argv to the _registration_run fake below.
-    monkeypatch.setattr(
         wdog, "unit_parity_pass", lambda *_: reached.append("unit_parity_pass")
     )
-    # Stubbed for the same reason: the real triage pass would stamp the main
-    # checkout's clock and hand its watch argv to the fake below.
     monkeypatch.setattr(
         wdog, "triage_watchdog_pass", lambda *_a, **_k: reached.append("triage_watchdog_pass")
     )
     monkeypatch.setattr(wdog, "log", recording_journal([]))
+    host = _stale_fm_host()
 
     unit = "orchestrator-probe-escape.service"
     commit_epoch = int(time.time()) - wdog.STALENESS_GRACE_SECS - 100
@@ -8206,20 +6798,12 @@ def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyP
         ),
     )
 
-    assert wdog._cli([]) == 0, "a probe error must not turn a tick into a crash"
+    assert wdog._cli([], host=host) == 0, "a probe error must not turn a tick into a crash"
     assert _probe_calls(calls), (
         f"the stale unit must have reached the delegation and its probe: {calls}"
     )
-    assert reached == [
-        "main",
-        "fm_liveness_pass",
-        "fm_staleness_pass",
-        "unit_parity_pass",
-        "triage_watchdog_pass",
-    ], (
-        "the fm staleness backstop and the observational passes must still run "
-        f"after a fleet probe error; got {reached}"
-    )
+    assert reached == ["main", "unit_parity_pass", "triage_watchdog_pass"]
+    assert host.systemd.registrations, "the fm staleness pass must still run after a fleet probe error"
 
 
 @pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
@@ -8296,548 +6880,6 @@ def test_classification_never_rewrites_what_was_registered(
 
 
 # ---------------------------------------------------------------------------
-# Part C: fused_memory_staleness_pass() (step 11)
-#
-# Single-unit mirror of staleness_pass() over FUSED_MEMORY_UNIT: min-interval
-# gate (fm clock) -> commit epoch -> commit-grace head-start -> enabled /
-# startup-grace / ActiveEnterTimestamp-vs-commit -> delegate once. Every helper
-# is stubbed directly (the α-style unit level); the fm-deploy min-interval gate
-# is neutralized to False except where it is the subject under test.
-# ---------------------------------------------------------------------------
-
-
-def test_fused_memory_staleness_pass_core_stale_delegates_once(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 1: an enabled, past-startup-grace fused-memory.service whose
-    ActiveEnterTimestamp predates the newest fm-watched commit delegates a
-    fused-memory restart exactly once and logs a WARNING naming the unit."""
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-    log_messages: list[str] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100  # older than grace
-
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch - 100)  # stale
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert len(delegated) == 1, f"Expected exactly one fm restart delegation, got {len(delegated)}"
-    assert any(("WARNING" in m and wdog.FUSED_MEMORY_UNIT in m) for m in log_messages), (
-        f"Expected a WARNING log naming {wdog.FUSED_MEMORY_UNIT}: {log_messages}"
-    )
-
-
-def test_fused_memory_staleness_pass_fresh_does_not_delegate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 2: ActiveEnterTimestamp >= commit (fm already running the newest
-    code) → no delegation."""
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch + 100)  # fresh
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert delegated == [], f"A fresh unit must not delegate; got {delegated}"
-
-
-def test_fused_memory_staleness_pass_within_min_interval_logs_inside_bucket(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 3a: within fm's min-interval → early return (no commit read, no
-    delegate) and a throttled skip-log line emitted at a bucket boundary."""
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    monkeypatch.setattr(wdog, "_within_fm_deploy_min_interval", lambda: True)
-    monkeypatch.setattr(wdog.time, "time", lambda: wdog.SKIP_LOG_INTERVAL_SECS * 1000.0)
-    monkeypatch.setattr(
-        wdog,
-        "_newest_fm_watched_commit_epoch",
-        lambda: pytest.fail("must not read commit when the fm-deploy gate is closed"),
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_delegate_fm_restart",
-        lambda: pytest.fail("must not delegate when the fm-deploy gate is closed"),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert any(
-        "skip" in m and str(wdog.FM_RESTART_MIN_INTERVAL_SECS) in m for m in log_messages
-    ), f"Expected a skip log naming the fm-deploy min-interval: {log_messages}"
-
-
-def test_fused_memory_staleness_pass_within_min_interval_suppresses_log_outside_bucket(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 3b: within fm's min-interval but outside the log bucket → still
-    returns early, but emits NO skip line (rate-limit throttle)."""
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    monkeypatch.setattr(wdog, "_within_fm_deploy_min_interval", lambda: True)
-    monkeypatch.setattr(
-        wdog.time,
-        "time",
-        lambda: wdog.SKIP_LOG_INTERVAL_SECS * 1000.0 + wdog.SKIP_LOG_INTERVAL_SECS / 2,
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_newest_fm_watched_commit_epoch",
-        lambda: pytest.fail("must not read commit when the fm-deploy gate is closed"),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert log_messages == [], f"Expected no skip log outside the bucket: {log_messages}"
-
-
-def test_fm_staleness_pass_suppresses_head_start_skip_log_outside_log_bucket(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The fm HEAD-START skip line obeys SKIP_LOG_INTERVAL_SECS too (task 4754).
-
-    fm mirror of test_staleness_pass_suppresses_head_start_skip_log_outside_
-    log_bucket. Same cost being avoided: this pass runs every ~60s from a
-    FRESH oneshot process with no cross-tick memory (see the module
-    docstring), so an unthrottled line would write ~30 near-identical entries
-    per 30-minute head start, per tier, burying actionable watchdog output.
-
-    Also pins that the fm head-start gate returns before the git subprocess,
-    before the enabled probe, and before any delegation — all three are
-    monkeypatched to pytest.fail.
-
-    The paired positive case is already covered by
-    test_fm_staleness_head_start_anchored_on_fm_min_interval_expiry_real_clock_file,
-    which pins now to a bucket boundary and asserts the skip line is present;
-    it is deliberately not duplicated here.
-    """
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    monkeypatch.setattr(wdog, "_within_fm_deploy_min_interval", lambda: False)
-    monkeypatch.setattr(wdog, "_within_fm_staleness_head_start", lambda: True)
-    monkeypatch.setattr(
-        wdog.time,
-        "time",
-        lambda: wdog.SKIP_LOG_INTERVAL_SECS * 1000.0 + wdog.SKIP_LOG_INTERVAL_SECS / 2,
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_newest_fm_watched_commit_epoch",
-        lambda: pytest.fail("must not be consulted while the fm head start is running"),
-    )
-    monkeypatch.setattr(
-        wdog,
-        "is_unit_enabled",
-        lambda _u: pytest.fail("must not probe the unit while the fm head start is running"),
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_delegate_fm_restart",
-        lambda: pytest.fail("must not delegate while the fm head start is running"),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert log_messages == [], (
-        f"Expected no fm head-start skip line outside the log-rate-limit bucket: "
-        f"{log_messages}"
-    )
-
-
-def test_fm_staleness_pass_emits_head_start_skip_line_at_least_once_per_head_start(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The FM head-start skip line is emitted at least once per head start.
-
-    fm mirror of
-    test_staleness_pass_emits_head_start_skip_line_at_least_once_per_head_start
-    — the same property, since both tiers' head starts are exactly
-    STALENESS_GRACE_SECS long and both skip lines share one bucket period. See
-    that test's docstring for the wrap arithmetic and the operator cost, and
-    test_head_start_skip_log_bucket_covers_every_window_phase for the pin over
-    the whole phase space.
-    """
-    wdog = _load_watchdog()
-
-    emitted = _count_head_start_skip_lines(
-        wdog,
-        monkeypatch,
-        pass_fn_name="fused_memory_staleness_pass",
-        window_start=_boundary_late_head_start_window_start(wdog),
-        tick_phase=30.0,
-    )
-
-    assert emitted >= 1, (
-        "the fm head-start skip line must be emitted at least once during a "
-        f"{wdog.STALENESS_GRACE_SECS}s head start, even when the bucket boundary "
-        "lands 1s before the window closes; got zero — the whole window would be "
-        "silent in the journal"
-    )
-    assert emitted <= 4, (
-        f"the fm head-start skip line must stay throttled; {emitted} lines per "
-        f"{wdog.STALENESS_GRACE_SECS}s head start is approaching unthrottled"
-    )
-
-
-def test_fused_memory_staleness_pass_commit_grace_suppresses(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 4: a commit younger than STALENESS_GRACE_SECS gives the fm
-    event-driven coordinator its head start — no delegation."""
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - 300  # younger than STALENESS_GRACE_SECS=1800
-
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(
-        wdog,
-        "_unit_active_enter_epoch",
-        lambda _u: pytest.fail("must not probe activation inside the commit-grace window"),
-    )
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert delegated == [], f"A young commit must suppress delegation; got {delegated}"
-
-
-def test_fused_memory_staleness_pass_noop_when_commit_epoch_none(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 5: an undeterminable commit epoch is a complete no-op (no
-    enabled/active probe, no delegate)."""
-    wdog = _load_watchdog()
-
-    # Both fm clock gates are checked BEFORE commit_epoch, and this test must
-    # exercise the commit_epoch-None path specifically, not an incidental gate
-    # skip. It pins no fake time.time(), so — see _neutralize_fm_clock_gates —
-    # the LIVE clock's real age would otherwise decide the outcome.
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: None)
-    monkeypatch.setattr(
-        wdog,
-        "is_unit_enabled",
-        lambda _u: pytest.fail("must not probe enabled when commit epoch is None"),
-    )
-    monkeypatch.setattr(
-        wdog,
-        "_delegate_fm_restart",
-        lambda: pytest.fail("must not delegate when commit epoch is None"),
-    )
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_staleness_pass()
-
-
-def test_fused_memory_staleness_pass_skips_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Case 6: a disabled fused-memory.service (operator intent) → no
-    activation probe, no delegate."""
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: False)
-    monkeypatch.setattr(
-        wdog,
-        "_unit_active_enter_epoch",
-        lambda _u: pytest.fail("must not probe activation for a disabled unit"),
-    )
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert delegated == [], f"A disabled unit must not delegate; got {delegated}"
-
-
-def test_fused_memory_staleness_pass_skips_startup_grace(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 7: a just-restarted fm within STARTUP_GRACE_SECS → no delegate
-    (avoid an indefinite restart loop before the new version converges)."""
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 30.0)  # < 120s grace
-    monkeypatch.setattr(
-        wdog,
-        "_unit_active_enter_epoch",
-        lambda _u: pytest.fail("must not probe activation inside the startup-grace window"),
-    )
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert delegated == [], f"A unit within startup grace must not delegate; got {delegated}"
-
-
-def test_fused_memory_staleness_pass_active_none_does_not_delegate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 8: an undeterminable ActiveEnterTimestamp (None) → no delegate
-    (don't guess staleness)."""
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: None)  # undeterminable
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert delegated == [], f"A None ActiveEnterTimestamp must not delegate; got {delegated}"
-
-
-def test_fused_memory_staleness_pass_isolates_probe_exception(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Case 9: an exception raised inside the probe chain is caught (no raise),
-    mirroring fused_memory_liveness_pass()'s single-unit try/except isolation."""
-    wdog = _load_watchdog()
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    def _boom(_u: str) -> bool:
-        raise RuntimeError("systemctl exploded")
-
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", _boom)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    # Must not raise
-    wdog.fused_memory_staleness_pass()
-
-
-def test_fused_memory_staleness_pass_e2e_converges(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Case 10 (I6): a first pass with ActiveEnterTimestamp<commit delegates
-    once; after the restart advances ActiveEnterTimestamp past the commit, the
-    next pass no-ops — stateless self-heal, no stored flap state."""
-    wdog = _load_watchdog()
-    delegated: list[None] = []
-
-    now = 2_000_000_000.0
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-    active = {"epoch": commit_epoch - 100}  # starts stale
-
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: active["epoch"])
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_staleness_pass()
-    assert len(delegated) == 1, f"first pass must delegate once; got {len(delegated)}"
-
-    # Restart refreshed the unit — ActiveEnterTimestamp now past the commit.
-    delegated.clear()
-    active["epoch"] = commit_epoch + 50
-    wdog.fused_memory_staleness_pass()
-    assert delegated == [], f"a refreshed unit must self-clear; got {len(delegated)} delegation(s)"
-
-
-def test_fm_staleness_head_start_anchored_on_fm_min_interval_expiry_real_clock_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """ACCEPTANCE (task 4754, FM tier): the fm head start is measured from fm's
-    OWN min-interval EXPIRY, not from the newest fm-watched commit — with the
-    fm clock read left REAL.
-
-    Written in this block's existing alpha style (direct helper monkeypatching)
-    rather than through an argv-dispatching fake-subprocess harness: there is
-    no _fm_fake_run sibling of _fleet_fake_run, and building one is a larger
-    refactor than this task warrants. The one thing deliberately NOT stubbed is
-    the clock: neither _within_fm_deploy_min_interval nor
-    _within_fm_staleness_head_start is monkeypatched, so both gates evaluate a
-    real on-disk FM_DEPLOY_CLOCK_PATH read in tmp_path (never the live path —
-    tests/scripts/test_deploy_clock_isolation.py and df_pytest_isolation.py
-    guard that file). That is what makes this an anchor test rather than a
-    restatement of a stub.
-
-    The newest fm-watched commit is pinned SIX HOURS old, so the RETAINED
-    commit-age grace is wide open in both halves and only the new anchor can
-    decide the outcome. "now" sits on a SKIP_LOG_INTERVAL_SECS bucket boundary
-    so the skip line is guaranteed; the mid-bucket suppression half lives in
-    test_fm_staleness_pass_suppresses_head_start_skip_log_outside_log_bucket.
-
-    All arithmetic uses fm's OWN cap (FM_RESTART_MIN_INTERVAL_SECS), never the
-    fleet's. Half (a) is the KNOWN-RED half before this task lands: today fm's
-    min-interval has expired and the commit is hours old, so the pass delegates
-    an fm redeploy the instant fm's window opens.
-    """
-    wdog = _load_watchdog()
-
-    now = wdog.SKIP_LOG_INTERVAL_SECS * 1000.0
-    commit_epoch = int(now) - 6 * 3600  # HOURS old: the commit-age grace is wide open
-
-    def run_pass_with_clock_age(
-        age_secs: float, *, commit_reader_must_not_run: bool
-    ) -> tuple[list[None], list[str]]:
-        """Drive fused_memory_staleness_pass with fm's clock stamped *age_secs* ago."""
-        clock_file = tmp_path / f"fm_clock_{int(age_secs)}.json"
-        clock_file.write_text(
-            json.dumps({"ts": now - age_secs, "iso": "2026-08-26T00:00:00+00:00"})
-        )
-        monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(clock_file))
-
-        delegated: list[None] = []
-        log_messages: list[str] = []
-
-        def commit_reader() -> int:
-            if commit_reader_must_not_run:
-                pytest.fail(
-                    "the fm head-start gate must return BEFORE the git subprocess"
-                )
-            return commit_epoch
-
-        monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", commit_reader)
-        monkeypatch.setattr(wdog.time, "time", lambda: now)
-        monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-        monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-        monkeypatch.setattr(
-            wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch - 100
-        )  # genuinely stale
-        monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-        monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
-
-        wdog.fused_memory_staleness_pass()
-        return delegated, log_messages
-
-    # --- (a) 300s past fm's min-interval expiry: inside the head start, hold off.
-    inside_delegated, inside_logs = run_pass_with_clock_age(
-        wdog.FM_RESTART_MIN_INTERVAL_SECS + 300, commit_reader_must_not_run=True
-    )
-
-    assert inside_delegated == [], (
-        f"must not delegate an fm redeploy 300s after fm's min-interval window "
-        f"opened — the fm coordinator's {wdog.STALENESS_GRACE_SECS}s head start "
-        f"is still running; got {inside_delegated}"
-    )
-    assert any(
-        "skip" in m and str(wdog.STALENESS_GRACE_SECS) in m for m in inside_logs
-    ), f"Expected a skip log line naming the fm head start: {inside_logs}"
-
-    # --- (b) head start elapsed: the fm backstop is released and must act.
-    past_delegated, _past_logs = run_pass_with_clock_age(
-        wdog.FM_RESTART_MIN_INTERVAL_SECS + wdog.STALENESS_GRACE_SECS + 60,
-        commit_reader_must_not_run=False,
-    )
-
-    assert len(past_delegated) == 1, (
-        f"once the fm head start has elapsed the backstop must delegate exactly "
-        f"one fm redeploy; got {past_delegated}"
-    )
-
-
-@pytest.mark.parametrize("clock_state", ["absent", "corrupt"])
-def test_fm_staleness_pass_head_start_fails_open_on_unreadable_fm_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, clock_state: str
-) -> None:
-    """ACCEPTANCE (task 4754): a missing/corrupt FM clock still lets the fm
-    backstop act — the fm head start must fail OPEN.
-
-    fm mirror of test_staleness_pass_head_start_fails_open_on_unreadable_fleet_clock,
-    in this block's alpha style. Same failure guarded: a fail-CLOSED head start
-    plus an unreadable fm clock would silence the fm staleness backstop
-    PERMANENTLY and INVISIBLY, because with no readable stamp there is no
-    window-open instant and the gate would answer "still inside the head start"
-    on every tick forever. That is the direction
-    scripts/_watchdog_state.py::within_min_interval documents itself as
-    failing away from.
-
-    Neither fm clock gate is monkeypatched, so both evaluate the real
-    (failing) file read. A later "tighten the gate" edit that inverts either
-    fail direction breaks this test.
-    """
-    wdog = _load_watchdog()
-
-    clock_file = tmp_path / "unreadable_fm.json"
-    if clock_state == "corrupt":
-        clock_file.write_text("{not-json")
-    # "absent": deliberately never created.
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(clock_file))
-
-    now = wdog.SKIP_LOG_INTERVAL_SECS * 1000.0
-    commit_epoch = int(now) - 6 * 3600  # hours old: the commit-age grace is wide open
-    delegated: list[None] = []
-
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(
-        wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch - 100
-    )  # genuinely stale
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    wdog.fused_memory_staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"an {clock_state} fm clock must not silence the fm staleness backstop — "
-        f"expected exactly one delegation, got {delegated}"
-    )
-
-
-# ---------------------------------------------------------------------------
 # The module journal is scripts/_systemd.py::JournalLog (S24 β). Its bound,
 # stderr fallback and never-raises contract are pinned in
 # tests/scripts/test_systemd_host.py; these pin the watchdog's wiring to it.
@@ -8876,7 +6918,7 @@ def test_the_modules_own_warning_sites_route_through_the_journal(
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(wdog, "log", recording_journal(lines))
 
-    assert wdog._newest_fm_watched_commit_epoch() is None
+    assert wdog._newest_watched_commit_epoch() is None
     assert [line for line in lines if line.startswith("WARNING: ")] == lines
     assert len(lines) == 1, lines
 
@@ -8895,7 +6937,7 @@ def test_service_bounds_the_whole_tick() -> None:
     tick that never returns does not merely run late, it ENDS supervision:
     the timer never re-triggers and nothing reports it. The bound must clear
     the script's own worst realistic sequential path (main() walking all 7
-    WATCHED units plus fused_memory_liveness_pass plus the staleness passes,
+    WATCHED units plus the fm liveness pass plus the staleness passes,
     each unit's own children already individually bounded) — roughly 1100s —
     or the whole-tick kill could land mid-way through a legitimate multi-unit
     restart rather than only on a genuine wedge.
@@ -8945,21 +6987,7 @@ def test_service_bounds_the_whole_tick() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Part D: fm-liveness streak + restart cap constants (task 3764)
-#
-# The fm liveness pass previously restarted fused-memory on a SINGLE
-# non-healthy verdict, uncapped. Task 3764 adds the missing temporal
-# dimension in two independent layers, each with its own knobs:
-#
-#   Layer 1 (streak)  — FM_LIVENESS_STREAK_PATH / _THRESHOLD / _MAX_AGE_SECS
-#   Layer 2 (cap)     — FM_LIVENESS_RESTART_CLOCK_PATH /
-#                       FM_LIVENESS_RESTART_MIN_INTERVAL_SECS
-#
-# Every knob follows an existing precedent in this file: the three integer
-# knobs mirror FM_RESTART_MIN_INTERVAL_SECS's try/int/except env pattern
-# (a typo'd env var must not crash the oneshot watchdog), and the two path
-# knobs mirror FM_DEPLOY_CLOCK_PATH's os.environ.get(..., REPO_DIR/data/...)
-# pattern so tests can point them at tmp files.
+# fused-memory liveness: the env knobs FM_TIER's streak and revive cap read (task 3764)
 # ---------------------------------------------------------------------------
 
 
@@ -9002,30 +7030,6 @@ def test_fm_liveness_streak_threshold_clamps_to_at_least_one(
     monkeypatch.setenv("FM_LIVENESS_STREAK_THRESHOLD", raw)
     wdog = _load_watchdog()
     assert wdog.FM_LIVENESS_STREAK_THRESHOLD == 1
-
-
-def test_liveness_pass_threshold_zero_still_requires_a_full_streak(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """BEHAVIOURAL: FM_LIVENESS_STREAK_THRESHOLD=0 must not revert the old behaviour.
-
-    The clamp is only meaningful if the pass honours it end-to-end. With the
-    env var set to 0 the pass must still demand a recorded failure (the
-    clamped threshold of 1) rather than treating the gate as vacuous — and
-    critically, a 'healthy' verdict must still restart nothing.
-    """
-    monkeypatch.setenv("FM_LIVENESS_STREAK_THRESHOLD", "0")
-    wdog = _load_watchdog()
-    assert wdog.FM_LIVENESS_STREAK_THRESHOLD == 1
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["healthy", "wedged"])
-
-    wdog.fused_memory_liveness_pass()
-    assert restarted == [], "a healthy verdict must never restart fm, whatever N is"
-
-    wdog.fused_memory_liveness_pass()
-    assert restarted == ["fused-memory.service"], (
-        f"the clamped N=1 threshold must still gate on a recorded failure; got {restarted}"
-    )
 
 
 def test_fm_liveness_streak_max_age_secs_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -9080,66 +7084,6 @@ def test_fm_liveness_restart_min_interval_secs_malformed_env_falls_back(
     monkeypatch.setenv("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", "1h")
     wdog = _load_watchdog()
     assert wdog.FM_LIVENESS_RESTART_MIN_INTERVAL_SECS == 3600
-
-
-def test_fm_liveness_streak_path_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FM_LIVENESS_STREAK_PATH defaults to fm_liveness_streak.json under REPO_DIR.
-
-    Mirrors FM_DEPLOY_CLOCK_PATH's default-path shape so both pieces of fm
-    watchdog state live in the same data/fused-memory/ directory.
-    """
-    monkeypatch.delenv("FM_LIVENESS_STREAK", raising=False)
-    wdog = _load_watchdog()
-    assert os.path.join(
-        wdog.REPO_DIR, "data", "fused-memory", "fm_liveness_streak.json"
-    ) == wdog.FM_LIVENESS_STREAK_PATH
-
-
-def test_fm_liveness_streak_path_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FM_LIVENESS_STREAK_PATH honors the FM_LIVENESS_STREAK env override.
-
-    Tests must be able to point the streak file at a tmp path so no test ever
-    touches the real data/fused-memory/ state.
-    """
-    monkeypatch.setenv("FM_LIVENESS_STREAK", "/tmp/custom_fm_streak.json")
-    wdog = _load_watchdog()
-    assert wdog.FM_LIVENESS_STREAK_PATH == "/tmp/custom_fm_streak.json"
-
-
-def test_fm_liveness_restart_clock_path_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FM_LIVENESS_RESTART_CLOCK_PATH defaults under REPO_DIR/data/fused-memory."""
-    monkeypatch.delenv("FM_LIVENESS_RESTART_CLOCK", raising=False)
-    wdog = _load_watchdog()
-    assert os.path.join(
-        wdog.REPO_DIR, "data", "fused-memory", "last_liveness_restart_fused_memory.json"
-    ) == wdog.FM_LIVENESS_RESTART_CLOCK_PATH
-
-
-def test_fm_liveness_restart_clock_path_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FM_LIVENESS_RESTART_CLOCK_PATH honors the FM_LIVENESS_RESTART_CLOCK override."""
-    monkeypatch.setenv("FM_LIVENESS_RESTART_CLOCK", "/tmp/custom_liveness_clock.json")
-    wdog = _load_watchdog()
-    assert wdog.FM_LIVENESS_RESTART_CLOCK_PATH == "/tmp/custom_liveness_clock.json"
-
-
-def test_fm_liveness_restart_clock_separate_from_fm_deploy_clock(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The liveness restart clock must be a DIFFERENT file than fm's deploy clock.
-
-    I5 ("brokenness is not a scheduled deploy") in BOTH directions: sharing one
-    file would mean a liveness revive silences the fm STALENESS backstop for 8h
-    (a merged fm change would sit undeployed because the watchdog once revived
-    a wedge), and conversely a scheduled deploy would license an immediate
-    extra liveness kill.
-    """
-    monkeypatch.delenv("FM_LIVENESS_RESTART_CLOCK", raising=False)
-    monkeypatch.delenv("FM_DEPLOY_CLOCK", raising=False)
-    monkeypatch.delenv("ORCH_FLEET_DEPLOY_CLOCK", raising=False)
-    wdog = _load_watchdog()
-    assert wdog.FM_LIVENESS_RESTART_CLOCK_PATH != wdog.FM_DEPLOY_CLOCK_PATH
-    assert wdog.FM_LIVENESS_RESTART_CLOCK_PATH != wdog.FLEET_DEPLOY_CLOCK_PATH
-    assert wdog.FM_LIVENESS_STREAK_PATH != wdog.FM_DEPLOY_CLOCK_PATH
 
 
 def test_fm_liveness_streak_threshold_exceeds_longest_observed_stall(
@@ -9220,7 +7164,7 @@ def test_fm_deploy_clock_still_roundtrips_through_shared_helpers(
 ) -> None:
     """REGRESSION: the existing deploy-clock pair still round-trips unchanged.
 
-    _stamp_fm_deploy_clock / _read_last_fm_deploy_epoch are rewritten as thin
+    _stamp_fm_deploy_clock and the shared read_clock_epoch are thin
     wrappers over the shared helpers in this task. Their observable contract —
     a {ts, iso} body, read back as float(ts), with the parent dir created —
     must not change, and the wrappers must read their module-global path at
@@ -9236,1738 +7180,9 @@ def test_fm_deploy_clock_still_roundtrips_through_shared_helpers(
 
     body = json.loads(clock_file.read_text())
     assert "ts" in body and "iso" in body, f"clock body must still carry ts+iso: {body}"
-    assert wdog._read_last_fm_deploy_epoch() == pytest.approx(1783000000.0)
-    assert isinstance(wdog._read_last_fm_deploy_epoch(), float)
-
-
-# ---------------------------------------------------------------------------
-# Part D: fm liveness streak file primitives (task 3764)
-#
-# _write_fm_liveness_streak / _read_fm_liveness_streak / _clear_fm_liveness_streak.
-# Every test here points FM_LIVENESS_STREAK_PATH at a REAL file under tmp_path
-# and asserts against its actual on-disk bytes — never against a mock. A mock
-# would happily satisfy an implementation that kept the counter in memory,
-# which is the exact regression this task must prevent (the watchdog is a
-# Type=oneshot: the process EXITS between ticks).
-#
-# The fail direction is uniformly toward NOT restarting: unreadable, corrupt,
-# absent or nonsensical state means "no streak", which means no restart. This
-# task exists because the old code's only bias was toward killing fused-memory.
-# ---------------------------------------------------------------------------
-
-
-def test_write_fm_liveness_streak_creates_parent_dir_and_body(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """_write_fm_liveness_streak writes {count, verdict, ts, iso}, creating the dir."""
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "data" / "fused-memory" / "fm_liveness_streak.json"
-    assert not streak_file.parent.exists()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-
-    wdog._write_fm_liveness_streak(2, "wedged", 1783000000.5)
-
-    assert streak_file.exists(), "the write must create the streak file and parent dir"
-    body = json.loads(streak_file.read_text())
-    assert body["count"] == 2
-    assert body["verdict"] == "wedged"
-    assert float(body["ts"]) == pytest.approx(1783000000.5)
-    assert "iso" in body, f"streak body must carry a human-readable iso field: {body}"
-
-
-def test_read_fm_liveness_streak_roundtrips_a_write(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A write immediately followed by a read round-trips exactly, via the real file."""
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-
-    wdog._write_fm_liveness_streak(3, "port-down", 1783000123.0)
-    result = wdog._read_fm_liveness_streak()
-
-    assert result is not None
-    count, ts = result
-    assert count == 3
-    assert isinstance(count, int)
-    assert ts == pytest.approx(1783000123.0)
-    assert isinstance(ts, float)
-
-
-def test_read_fm_liveness_streak_missing_file_returns_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """FAIL-OPEN: an absent streak file means "no streak", not an error."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "absent.json"))
-    assert wdog._read_fm_liveness_streak() is None
-
-
-@pytest.mark.parametrize(
-    ("body", "label"),
-    [
-        ('{"count": 2, "ts": 1783', "truncated json"),
-        ('{"verdict": "wedged", "ts": 1783000000}', "missing count"),
-        ('{"count": 2, "verdict": "wedged"}', "missing ts"),
-        ('{"count": "two", "ts": 1783000000}', "non-integer count"),
-        ('{"count": 2, "ts": "yesterday"}', "non-numeric ts"),
-        ('{"count": 0, "ts": 1783000000}', "zero count"),
-        ('{"count": -4, "ts": 1783000000}', "negative count"),
-    ],
-)
-def test_read_fm_liveness_streak_fails_open_to_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, body: str, label: str
-) -> None:
-    """FAIL-OPEN: any unusable streak body yields None ("no streak" => no restart).
-
-    Corrupt/nonsensical state must never be read as "we already have N
-    failures" — the whole point of this task is that the watchdog's bias must
-    fall toward leaving fused-memory alone.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    streak_file.write_text(body)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-
-    assert wdog._read_fm_liveness_streak() is None, f"must fail open for: {label}"
-
-
-def test_read_fm_liveness_streak_logs_on_corrupt_body(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A corrupt streak body is LOGGED, not silently swallowed.
-
-    Silently degrading persisted state that decides whether fused-memory gets
-    killed is exactly the silent-degradation the project's norms forbid.
-    """
-    wdog = _load_watchdog()
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    streak_file = tmp_path / "streak.json"
-    streak_file.write_text('{"count": 2, "ts": 1783')
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-
-    assert wdog._read_fm_liveness_streak() is None
-    assert logged, "a corrupt streak file must be logged"
-
-
-def test_clear_fm_liveness_streak_removes_the_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """_clear_fm_liveness_streak removes the real file from disk."""
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    streak_file.write_text('{"count": 2, "ts": 1783000000}')
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-
-    wdog._clear_fm_liveness_streak()
-
-    assert not streak_file.exists(), "clearing must remove the streak file"
-    assert wdog._read_fm_liveness_streak() is None
-
-
-def test_clear_fm_liveness_streak_absent_file_is_silent_noop(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Clearing an already-absent streak is a silent no-op, not a raise.
-
-    The overwhelmingly common case: fused-memory is healthy, so every 60s tick
-    clears a streak that does not exist. It must neither raise nor log.
-    """
-    wdog = _load_watchdog()
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "absent.json"))
-
-    # Must not raise.
-    wdog._clear_fm_liveness_streak()
-
-    assert logged == [], f"clearing an absent streak must not log every tick: {logged}"
-
-
-def test_clear_fm_liveness_streak_swallows_and_logs_oserror(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A non-FileNotFoundError OSError from unlink is logged and swallowed."""
-    wdog = _load_watchdog()
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
-
-    def boom(_path):
-        raise PermissionError("read-only filesystem")
-
-    monkeypatch.setattr(wdog.os, "unlink", boom)
-
-    # Must not raise.
-    wdog._clear_fm_liveness_streak()
-
-    assert logged, "a swallowed unlink failure must be logged, not silent"
-
-
-# ---------------------------------------------------------------------------
-# Part D: _record_fm_liveness_failure() accumulation semantics (task 3764)
-# ---------------------------------------------------------------------------
-
-
-def test_record_fm_liveness_failure_starts_at_one(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """With no streak file, the first recorded failure returns 1 and persists it."""
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog.time, "time", lambda: 1783000000.0)
-
-    assert wdog._record_fm_liveness_failure("wedged") == 1
-
-    body = json.loads(streak_file.read_text())
-    assert body["count"] == 1
-    assert body["verdict"] == "wedged"
-
-
-def test_record_fm_liveness_failure_accumulates_monotonically(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Successive failures increment 1 -> 2 -> 3, with the file tracking each step."""
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    now = [1783000000.0]
-    monkeypatch.setattr(wdog.time, "time", lambda: now[0])
-
-    seen = []
-    for _ in range(3):
-        seen.append(wdog._record_fm_liveness_failure("wedged"))
-        assert json.loads(streak_file.read_text())["count"] == seen[-1]
-        now[0] += 60.0  # one timer tick
-
-    assert seen == [1, 2, 3]
-
-
-def test_record_fm_liveness_failure_tracks_latest_verdict(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A wedged-then-port-down sequence still accumulates; the file names the LATEST.
-
-    Both are non-healthy verdicts and stream onto the SAME streak (design
-    decision: uniformity avoids a second code path with its own untested
-    edges, and it closes a real race where an fm restart initiated elsewhere
-    leaves the port briefly down).
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    now = [1783000000.0]
-    monkeypatch.setattr(wdog.time, "time", lambda: now[0])
-
-    assert wdog._record_fm_liveness_failure("wedged") == 1
-    now[0] += 60.0
-    assert wdog._record_fm_liveness_failure("port-down") == 2
-
-    assert json.loads(streak_file.read_text())["verdict"] == "port-down"
-
-
-def test_record_fm_liveness_failure_expires_stale_streak(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A streak entry older than FM_LIVENESS_STREAK_MAX_AGE_SECS restarts at 1, not 4.
-
-    Item 2's requirement: "a stale streak from hours ago cannot be mistaken for
-    a fresh one". A gap larger than the max age means >=4 ticks were missed
-    (watchdog stopped, timer disabled, host suspended), so the CONSECUTIVE
-    claim no longer holds and continuity must be re-established from scratch.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 300)
-    stale_ts = 1783000000.0
-    streak_file.write_text(json.dumps({"count": 3, "verdict": "wedged", "ts": stale_ts}))
-    # Hours later — far outside the max age.
-    monkeypatch.setattr(wdog.time, "time", lambda: stale_ts + 7200.0)
-
-    assert wdog._record_fm_liveness_failure("wedged") == 1, (
-        "an expired streak must restart the count at 1, not resume it"
-    )
-    assert json.loads(streak_file.read_text())["count"] == 1
-
-
-def test_record_fm_liveness_failure_increments_just_inside_max_age(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """BOUNDARY: an entry just inside FM_LIVENESS_STREAK_MAX_AGE_SECS still increments.
-
-    A slightly-late tick (systemd timer jitter, a slow probe) must not silently
-    reset the evidence, or a genuinely wedged fm could never reach the
-    threshold.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 300)
-    prior_ts = 1783000000.0
-    streak_file.write_text(json.dumps({"count": 2, "verdict": "wedged", "ts": prior_ts}))
-    monkeypatch.setattr(wdog.time, "time", lambda: prior_ts + 299.0)
-
-    assert wdog._record_fm_liveness_failure("wedged") == 3
-
-
-def test_record_fm_liveness_failure_discards_streak_predating_the_instance(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Evidence recorded against a PREVIOUS fm process must not kill its successor.
-
-    Reachable with the shipped constants, not just in principle: wedged ticks
-    at T-120 and T-60 leave count=2 ts=T-60; an EXTERNAL restart lands at T;
-    the T+60 and T+120 ticks return early on STARTUP_GRACE_SECS=120 without
-    clearing anything; and the first post-grace tick at T+180 sees age=240s,
-    still inside FM_LIVENESS_STREAK_MAX_AGE_SECS=300, so the max-age window
-    alone would increment to 3 and kill an instance that has been up for
-    three minutes and is merely slow to serve /health during warm-up.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 300)
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    restart_ts = 1783000000.0  # the external fm restart
-    now = restart_ts + 180.0  # first post-grace tick
-    streak_file.write_text(
-        json.dumps({"count": 2, "verdict": "wedged", "ts": restart_ts - 60.0})
-    )
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    # fm has been up 180s: the persisted ts (restart_ts - 60) predates that.
-    assert wdog._record_fm_liveness_failure("wedged", 180.0) == 1, (
-        "a streak predating the current instance must restart the count at 1"
-    )
-    assert json.loads(streak_file.read_text())["count"] == 1
-    assert any("predates" in m for m in logged), (
-        f"discarding cross-instance evidence must leave journal evidence: {logged!r}"
-    )
-
-
-def test_record_fm_liveness_failure_keeps_streak_from_the_same_instance(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """BOUNDARY: evidence recorded DURING the current instance still accumulates.
-
-    The instance-boundary check must not become a second, stricter max-age
-    that stops a genuinely wedged long-running fm from ever reaching N.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 300)
-    now = 1783000000.0
-    streak_file.write_text(json.dumps({"count": 2, "verdict": "wedged", "ts": now - 60.0}))
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    # fm has been up an hour — the 60s-old entry is comfortably inside it.
-    assert wdog._record_fm_liveness_failure("wedged", 3600.0) == 3
-
-
-def test_record_fm_liveness_failure_unknown_instance_age_still_accumulates(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """An unknown instance start (None) leaves the max-age expiry as the only gate.
-
-    _unit_start_elapsed_secs fails open to None (no recorded PID, unparseable
-    property, systemctl failure). That must not silently disable the streak —
-    the pass would then never restart a genuinely wedged fm. Documented as the
-    residual in fused_memory_liveness_pass's docstring.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 300)
-    now = 1783000000.0
-    streak_file.write_text(json.dumps({"count": 2, "verdict": "wedged", "ts": now - 60.0}))
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    assert wdog._record_fm_liveness_failure("wedged", None) == 3
-    assert wdog._record_fm_liveness_failure("wedged") == 4, (
-        "the instance argument must stay optional for existing callers"
-    )
-
-
-def test_liveness_pass_does_not_kill_on_evidence_from_a_prior_instance(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """END-TO-END: a streak written before an fm restart cannot reach the threshold.
-
-    Replays the reachable sequence through the real pass: two pre-restart
-    wedged ticks, an external restart, then post-grace wedged ticks. The
-    surviving count must not be credited to the new instance, so the tick that
-    WOULD have been the third does not restart.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    streak_file = tmp_path / "streak.json"
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 4)
-    restart_ts = 1783000000.0
-    streak_file.write_text(
-        json.dumps({"count": 2, "verdict": "wedged", "ts": restart_ts - 60.0})
-    )
-    now = restart_ts + 180.0
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    # fm restarted 180s ago, so it is out of the 120s grace window but every
-    # persisted tick predates it.
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 180.0)
-
-    wdog.fused_memory_liveness_pass()
-
-    assert restarted == [], (
-        f"cross-instance evidence must not reach the threshold; got {restarted}"
-    )
-    assert json.loads(streak_file.read_text())["count"] == 1
-
-
-def test_record_fm_liveness_failure_write_error_fails_safe(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A write failure does not propagate, and nothing persists — so it fails SAFE.
-
-    Because nothing landed on disk, the NEXT call starts from 1 again and the
-    counter can never climb to FM_LIVENESS_STREAK_THRESHOLD. A watchdog that
-    cannot persist evidence therefore never restarts fused-memory, which is the
-    correct direction for this task.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    monkeypatch.setattr(wdog.time, "time", lambda: 1783000000.0)
-
-    def boom(_src, _dst):
-        raise OSError("disk full")
-
-    monkeypatch.setattr(wdog.os, "replace", boom)
-
-    # Must not raise.
-    assert wdog._record_fm_liveness_failure("wedged") == 1
-    assert not streak_file.exists(), "a failed write must not leave partial state"
-    assert wdog._record_fm_liveness_failure("wedged") == 1, (
-        "with nothing persisted the counter must restart, never silently climb"
-    )
-
-
-def test_record_fm_liveness_failure_persists_across_module_instances(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """THE KEY TEST: the streak lives on DISK, not in module memory.
-
-    orchestrator-watchdog.service is Type=oneshot driven by a 60s timer, so the
-    process EXITS between probes — a module-level in-memory counter could never
-    accumulate, and an in-fixture-only assertion would not catch that.
-
-    _load_watchdog() re-execs the module from its file path, producing a
-    genuinely FRESH module object with brand-new globals. Recording one failure
-    through instance A and another through instance B therefore proves the
-    count survived a process boundary: an in-memory implementation is
-    structurally incapable of returning 2 here.
-    """
-    streak_path = tmp_path / "streak.json"
-    monkeypatch.setenv("FM_LIVENESS_STREAK", str(streak_path))
-
-    mod_a = _load_watchdog()
-    assert str(streak_path) == mod_a.FM_LIVENESS_STREAK_PATH
-    assert mod_a._record_fm_liveness_failure("wedged") == 1
-    assert json.loads(streak_path.read_text())["count"] == 1
-
-    del mod_a  # the "process" exits; nothing in memory survives
-
-    mod_b = _load_watchdog()
-    assert mod_b is not None
-    assert mod_b._record_fm_liveness_failure("wedged") == 2, (
-        "a fresh module instance must resume the on-disk streak; an in-memory "
-        "counter would restart at 1 here"
-    )
-    assert json.loads(streak_path.read_text())["count"] == 2
-
-
-# ---------------------------------------------------------------------------
-# Part D: FM_LIVENESS_STREAK_MAX_AGE_SECS <= 0 disables the expiry (task 4131)
-#
-# The comment above FM_LIVENESS_STREAK_THRESHOLD's clamp explains why THAT knob
-# is clamped "unlike the two knobs below": their "<=0 means 'disable the cap' —
-# a safe direction, since a disabled cap only removes a restriction on an
-# already-justified restart". That claim held for
-# FM_LIVENESS_RESTART_MIN_INTERVAL_SECS (within_min_interval returns False on
-# secs<=0 without even reading the clock) and was FALSE for the max-age knob:
-# _record_fm_liveness_failure tests `(now - prior_ts) > FM_LIVENESS_STREAK_MAX_AGE_SECS`,
-# so at 0 the comparison is true for essentially every prior entry, EVERY streak
-# expired, the count could never exceed 1, and at the default threshold of 3
-# fused-memory could NEVER be revived. Setting the knob to 0 therefore did not
-# remove a restriction — it silently switched the entire revive mechanism off,
-# with no journal evidence: the exact silent degradation the surrounding
-# comments forbid. Task 4131 fixes the BEHAVIOUR to match the documented
-# contract rather than retreating to a doc-only correction.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("disabled", [0, -1])
-def test_record_fm_liveness_failure_max_age_disabled_keeps_accumulating(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, disabled: int
-) -> None:
-    """(a) <=0 means NO age expiry, so an hours-old entry still INCREMENTS.
-
-    The unit-level pin. Before task 4131 this returned 1 for both values,
-    because `(now - prior_ts) > 0` (and `> -1`) is true for every entry whose
-    ts is even microseconds old — so the count was pinned at 1 forever.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", disabled)
-    prior_ts = 1783000000.0
-    streak_file.write_text(json.dumps({"count": 1, "verdict": "wedged", "ts": prior_ts}))
-    # Hours later — far outside the DEFAULT window, which is the point: with the
-    # window disabled, age must not matter at all.
-    monkeypatch.setattr(wdog.time, "time", lambda: prior_ts + 7200.0)
-
-    assert wdog._record_fm_liveness_failure("wedged", None) == 2, (
-        f"FM_LIVENESS_STREAK_MAX_AGE_SECS={disabled} must disable the age expiry, "
-        "not expire every entry"
-    )
-    assert json.loads(streak_file.read_text())["count"] == 2, (
-        "the disabled-expiry count must PERSIST, not just be returned"
-    )
-
-
-def test_liveness_pass_max_age_disabled_still_revives(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(b) BEHAVIOURAL: with the age window off, three ticks an HOUR apart revive fm.
-
-    The user-observable consequence of the defect. Ticks are advanced by 3600s
-    — ten times the DEFAULT 300s window — so every entry would expire under the
-    default and the count would never leave 1. With the window disabled the
-    "consecutive non-healthy verdicts" claim is enforced by the 'healthy'-clears
-    rule and the instance boundary alone, exactly as the corrected contract
-    says, and the threshold is still reached.
-
-    Before task 4131 this asserted zero revives, ever: an operator who set the
-    knob to 0 believing they were relaxing a restriction had silently disabled
-    fused-memory's revive entirely.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 0)
-    streak_file = tmp_path / "streak.json"
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
-    now = [1783000000.0]
-    monkeypatch.setattr(wdog.time, "time", lambda: now[0])
-
-    counts = []
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-        if streak_file.exists():
-            counts.append(json.loads(streak_file.read_text())["count"])
-        now[0] += 3600.0  # an hour between ticks: 12x the default max age
-
-    assert counts == [1, 2], (
-        f"the count must climb across hour-wide gaps when the expiry is off: {counts}"
-    )
-    assert restarted == ["fused-memory.service"], (
-        f"a disabled age window must not disable the revive itself; got {restarted}"
-    )
-    assert not streak_file.exists(), "the consumed streak must be cleared by the revive"
-
-
-def test_record_fm_liveness_failure_default_max_age_still_expires(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(c) REGRESSION PIN: the DEFAULT 300s window still expires an hours-old streak.
-
-    Guards against reading the fix as "delete the expiry". The default is
-    asserted from a freshly loaded module (no env override) rather than
-    monkeypatched in, so a change to the constant itself is caught here too.
-    """
-    monkeypatch.delenv("FM_LIVENESS_STREAK_MAX_AGE_SECS", raising=False)
-    wdog = _load_watchdog()
-    assert wdog.FM_LIVENESS_STREAK_MAX_AGE_SECS == 300
-    streak_file = tmp_path / "streak.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    prior_ts = 1783000000.0
-    streak_file.write_text(json.dumps({"count": 3, "verdict": "wedged", "ts": prior_ts}))
-    monkeypatch.setattr(wdog.time, "time", lambda: prior_ts + 7200.0)
-
-    assert wdog._record_fm_liveness_failure("wedged", None) == 1, (
-        "the default window must keep expiring an hours-old streak back to 1"
-    )
-    assert json.loads(streak_file.read_text())["count"] == 1
-
-
-# ---------------------------------------------------------------------------
-# Part D: fm-liveness restart clock trio (task 3764)
-#
-# Line-for-line siblings of the Part C fm deploy-clock trio above, reading the
-# liveness cap's OWN clock file against its OWN interval. The separation tests
-# at the bottom are the I5 guard: a liveness revive must not silence the fm
-# staleness backstop, and a scheduled deploy must not license an extra kill.
-# ---------------------------------------------------------------------------
-
-
-def test_stamp_and_read_fm_liveness_restart_clock_roundtrip(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """_stamp_fm_liveness_restart_clock writes {ts,iso} (creating the parent dir)
-    that _read_last_fm_liveness_restart_epoch reads back as float(ts)."""
-    wdog = _load_watchdog()
-    clock_file = (
-        tmp_path / "data" / "fused-memory" / "last_liveness_restart_fused_memory.json"
-    )
-    assert not clock_file.parent.exists()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(clock_file))
-    monkeypatch.setattr(wdog.time, "time", lambda: 1783000000.5)
-
-    wdog._stamp_fm_liveness_restart_clock()
-
-    assert clock_file.exists(), "stamp must create the clock file and its parent dir"
-    body = json.loads(clock_file.read_text())
-    assert "ts" in body and "iso" in body, f"clock body must carry ts+iso: {body}"
-    assert wdog._read_last_fm_liveness_restart_epoch() == pytest.approx(1783000000.0)
-    assert isinstance(wdog._read_last_fm_liveness_restart_epoch(), float)
-
-
-def test_read_last_fm_liveness_restart_epoch_missing_file_returns_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A never-stamped liveness restart clock reads as None (fail-open)."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(
-        wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "absent.json")
-    )
-    assert wdog._read_last_fm_liveness_restart_epoch() is None
-
-
-def test_read_last_fm_liveness_restart_epoch_corrupt_json_returns_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A truncated/corrupt liveness restart clock reads as None (fail-open)."""
-    wdog = _load_watchdog()
-    clock_file = tmp_path / "corrupt.json"
-    clock_file.write_text('{"ts": 178300')  # truncated / partially written
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(clock_file))
-    assert wdog._read_last_fm_liveness_restart_epoch() is None
-
-
-def test_within_fm_liveness_restart_min_interval_true_when_recent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """True while now - last < FM_LIVENESS_RESTART_MIN_INTERVAL_SECS."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
-    monkeypatch.setattr(wdog, "_read_last_fm_liveness_restart_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + 100.0)
-
-    assert wdog._within_fm_liveness_restart_min_interval() is True
-
-
-def test_within_fm_liveness_restart_min_interval_false_when_elapsed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """False once FM_LIVENESS_RESTART_MIN_INTERVAL_SECS has elapsed."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
-    monkeypatch.setattr(wdog, "_read_last_fm_liveness_restart_epoch", lambda: 1_000_000.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: 1_000_000.0 + 3600.0 + 1.0)
-
-    assert wdog._within_fm_liveness_restart_min_interval() is False
-
-
-def test_within_fm_liveness_restart_min_interval_false_when_disabled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """FM_LIVENESS_RESTART_MIN_INTERVAL_SECS<=0 disables the cap outright.
-
-    The clock file must not even be READ — mirroring
-    test_within_fm_deploy_min_interval_false_when_disabled.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 0)
-    monkeypatch.setattr(
-        wdog,
-        "_read_last_fm_liveness_restart_epoch",
-        lambda: pytest.fail("must not be consulted when the cap is disabled"),
-    )
-
-    assert wdog._within_fm_liveness_restart_min_interval() is False
-
-
-def test_within_fm_liveness_restart_min_interval_false_when_clock_absent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """An absent/unreadable clock means "outside the window" — never silence.
-
-    Failing the other way would let one unreadable file suppress every future
-    liveness revive indefinitely, which is a worse failure than an extra
-    restart the streak has already justified.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
-    monkeypatch.setattr(wdog, "_read_last_fm_liveness_restart_epoch", lambda: None)
-
-    assert wdog._within_fm_liveness_restart_min_interval() is False
-
-
-def test_stamp_fm_liveness_restart_clock_reports_whether_the_cap_was_armed(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """The stamp propagates the writer's verdict instead of dropping it."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    monkeypatch.setattr(
-        wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness.json")
-    )
-
-    assert wdog._stamp_fm_liveness_restart_clock() is True
-
-    def boom(_src, _dst):
-        raise OSError("no space left on device")
-
-    monkeypatch.setattr(wdog.os, "replace", boom)
-    assert wdog._stamp_fm_liveness_restart_clock() is False
-
-
-def test_liveness_pass_unarmable_cap_is_logged_distinguishably(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A cap that cannot be armed gets its OWN high-signal line, not a routine one.
-
-    The cap's arming is a fail-soft write, so its failure points the WRONG
-    way: with the clock file unwritable (stale root-owned file, ENOSPC,
-    exhausted inodes) while streak writes still succeed, the pass degrades to
-    a revive roughly every FM_LIVENESS_STREAK_THRESHOLD ticks (~180s at
-    defaults) indefinitely — strictly worse flapping than the one-per-hour
-    bound this layer promises. Nothing else reconstructs this clock (unlike
-    the fm deploy clock, which self-heals from ActiveEnterTimestamp), so one
-    `atomic_write_json:` line buried among healthy ticks is not enough
-    signal.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    logged: list[str] = []
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    def boom(_src, _dst):
-        raise OSError("no space left on device")
-
-    real_replace = os.replace
-
-    def replace_but_not_the_clock(src, dst):
-        # Streak writes keep succeeding — only the cap clock is unwritable.
-        if str(dst) == wdog.FM_LIVENESS_RESTART_CLOCK_PATH:
-            return boom(src, dst)
-        return real_replace(src, dst)
-
-    monkeypatch.setattr(wdog.os, "replace", replace_but_not_the_clock)
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"], (
-        f"an unarmable cap must not block the justified revive; got {restarted}"
-    )
-    unarmed = [m for m in logged if "could NOT be armed" in m]
-    assert unarmed, (
-        f"a cap that could not be armed must say so distinguishably: {logged!r}"
-    )
-    assert any(wdog.FM_LIVENESS_RESTART_CLOCK_PATH in m for m in unarmed), (
-        f"the line must name the file the operator has to fix: {unarmed!r}"
-    )
-    assert any("unbounded" in m for m in unarmed), (
-        f"the line must state the consequence, not just the failure: {unarmed!r}"
-    )
-    routine = [m for m in logged if m.startswith("atomic_write_json:")]
-    assert routine and unarmed != routine, (
-        "the high-signal line must be distinguishable from the routine "
-        f"persistence hiccup line: {logged!r}"
-    )
-
-
-def test_stamp_fm_liveness_restart_clock_does_not_touch_fm_deploy_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """I5: stamping the liveness clock must leave the fm DEPLOY clock untouched.
-
-    Sharing one file would mean a liveness revive silences the fm staleness
-    backstop for 8h — a merged fm change sitting undeployed because the
-    watchdog once revived a wedge.
-    """
-    wdog = _load_watchdog()
-    liveness_clock = tmp_path / "liveness.json"
-    deploy_clock = tmp_path / "deploy.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(liveness_clock))
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(deploy_clock))
-
-    wdog._stamp_fm_liveness_restart_clock()
-
-    assert liveness_clock.exists()
-    assert not deploy_clock.exists(), (
-        "a liveness revive must not advance fm's deploy clock (I5)"
-    )
-    assert wdog._read_last_fm_deploy_epoch() is None
-
-
-def test_stamp_fm_deploy_clock_does_not_touch_liveness_restart_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """I5, the other direction: a scheduled deploy must not arm/reset the liveness cap."""
-    wdog = _load_watchdog()
-    liveness_clock = tmp_path / "liveness.json"
-    deploy_clock = tmp_path / "deploy.json"
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(liveness_clock))
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(deploy_clock))
-
-    wdog._stamp_fm_deploy_clock()
-
-    assert deploy_clock.exists()
-    assert not liveness_clock.exists(), (
-        "a scheduled fm deploy must not touch the liveness restart clock (I5)"
-    )
-    assert wdog._read_last_fm_liveness_restart_epoch() is None
-
-
-# ---------------------------------------------------------------------------
-# Part D: fused_memory_liveness_pass() streak wiring (task 3764)
-#
-# THE USER-OBSERVABLE SIGNAL. Before this task ONE non-healthy verdict killed
-# fused-memory. The measured evidence (2026-08-06 controlled experiment) says
-# that is wrong: six /health stalls >=8s, four >15s, three past a 25s probe cap
-# — all self-recovered, needing 0 restarts over 20 cycles.
-#
-# Every test here drives the pass against a REAL streak file under tmp_path,
-# and points the liveness restart clock at an absent tmp path so the cap (step
-# 13's concern) never confounds the streak assertions. No test may touch the
-# real data/fused-memory/ state.
-# ---------------------------------------------------------------------------
-
-
-def _wire_liveness_pass(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    verdicts: list[str] | None = None,
-) -> list[str]:
-    """Wire a liveness pass onto tmp state; return the list restart_unit appends to.
-
-    Gates open (unit enabled, outside the startup grace window), streak file
-    and liveness restart clock both under tmp_path (the clock absent, so the
-    min-interval cap never fires). When *verdicts* is given, the verdict
-    function pops from it left-to-right, one per pass() call.
-    """
-    restarted: list[str] = []
-
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
-    monkeypatch.setattr(
-        wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness_clock.json")
-    )
-    if verdicts is not None:
-        queue = list(verdicts)
-        monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: queue.pop(0))
-    return restarted
-
-
-def test_liveness_pass_single_wedged_verdict_does_not_restart(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(a) ONE non-healthy verdict must NOT restart fused-memory.
-
-    This is the whole defect: every observed /health stall self-recovered, and
-    a single 60s-cadence probe cannot distinguish a transient stall from a
-    genuine wedge.
-    """
-    wdog = _load_watchdog()
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"])
-
-    wdog.fused_memory_liveness_pass()
-
-    assert restarted == [], f"one wedged verdict must not restart fm; got {restarted}"
-    assert json.loads((tmp_path / "streak.json").read_text())["count"] == 1
-
-
-def test_liveness_pass_two_wedged_verdicts_do_not_restart(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(b) Two consecutive non-healthy verdicts still issue no restart."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged", "wedged"])
-
-    wdog.fused_memory_liveness_pass()
-    wdog.fused_memory_liveness_pass()
-
-    assert restarted == [], f"two wedged verdicts must not restart fm; got {restarted}"
-    assert json.loads((tmp_path / "streak.json").read_text())["count"] == 2
-
-
-def test_liveness_pass_restarts_on_threshold_tick(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(c) The THIRD consecutive non-healthy verdict issues exactly one restart."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"], (
-        f"expected exactly one restart on the threshold tick, got {restarted}"
-    )
-
-
-def test_liveness_pass_healthy_verdict_resets_the_streak(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(d) A healthy verdict between failures RESETS the streak — no restart.
-
-    Exactly the observed transient-stall shape: fm stalls, recovers, stalls
-    again. Without the reset those unrelated stalls would accumulate into a
-    kill.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    streak_file = tmp_path / "streak.json"
-    restarted = _wire_liveness_pass(
-        wdog, monkeypatch, tmp_path, ["wedged", "healthy", "wedged", "wedged"]
-    )
-
-    wdog.fused_memory_liveness_pass()
-    assert streak_file.exists()
-
-    wdog.fused_memory_liveness_pass()  # healthy
-    assert not streak_file.exists(), "a healthy verdict must clear the streak file"
-
-    wdog.fused_memory_liveness_pass()
-    wdog.fused_memory_liveness_pass()
-
-    assert restarted == [], (
-        f"an interleaved healthy verdict must prevent the restart; got {restarted}"
-    )
-    assert json.loads(streak_file.read_text())["count"] == 2
-
-
-def test_liveness_pass_clears_streak_after_restart(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(e) After a restart the streak is CLEARED — the next kill needs a fresh N.
-
-    Otherwise the pass would degrade back to one-verdict-per-kill immediately
-    after the first restart, reintroducing the defect.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    streak_file = tmp_path / "streak.json"
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 4)
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-    assert restarted == ["fused-memory.service"]
-    assert not streak_file.exists(), "the consumed streak must be cleared"
-
-    wdog.fused_memory_liveness_pass()  # fourth wedged verdict
-
-    assert restarted == ["fused-memory.service"], (
-        f"the tick after a restart must not immediately re-restart; got {restarted}"
-    )
-    assert json.loads(streak_file.read_text())["count"] == 1
-
-
-def test_liveness_pass_port_down_streaks_and_preserves_short_circuit(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(f) 'port-down' streaks on the SAME counter, via the REAL verdict function.
-
-    Driven through the real _fused_memory_liveness_verdict() with probe_port
-    stubbed False and probe_health stubbed to pytest.fail, so this simultaneously
-    proves the port-probe SHORT-CIRCUIT is preserved: a dead port must still be
-    classified without waiting on the up-to-15s /health fetch.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: False)
-    monkeypatch.setattr(
-        wdog,
-        "probe_health",
-        # *a/**k so this guard keeps FIRING rather than raising a TypeError
-        # that fused_memory_liveness_pass() would swallow into a silent
-        # "no restart" — the verdict passes url/timeout since task 3765.
-        lambda *a, **k: pytest.fail("probe_health must not run when the port is down"),
-    )
-
-    wdog.fused_memory_liveness_pass()
-    wdog.fused_memory_liveness_pass()
-    assert restarted == [], f"port-down must also require a streak; got {restarted}"
-
-    wdog.fused_memory_liveness_pass()
-    assert restarted == ["fused-memory.service"], (
-        f"three consecutive port-down verdicts must revive fm exactly once; got {restarted}"
-    )
-
-
-def test_liveness_pass_mixed_non_healthy_verdicts_reach_threshold(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(g) A mixed wedged/port-down/wedged sequence reaches the threshold on tick 3.
-
-    Both are non-healthy verdicts for streak purposes; only 'healthy' proves
-    continuity is broken.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    restarted = _wire_liveness_pass(
-        wdog, monkeypatch, tmp_path, ["wedged", "port-down", "wedged"]
-    )
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"], (
-        f"mixed non-healthy verdicts must accumulate on one streak; got {restarted}"
-    )
-
-
-def test_liveness_pass_streak_survives_across_module_instances(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """(h) PASS-LEVEL cross-invocation proof: the streak survives a process boundary.
-
-    The watchdog is a Type=oneshot on a 60s timer — each tick is a NEW process.
-    Here each tick runs through a separate _load_watchdog() module object with
-    entirely fresh globals, so nothing can be carried in memory. Instances 1
-    and 2 must not restart; instance 3 must, having read the two prior failures
-    off disk.
-    """
-    streak_path = tmp_path / "streak.json"
-    monkeypatch.setenv("FM_LIVENESS_STREAK", str(streak_path))
-    monkeypatch.setenv("FM_LIVENESS_RESTART_CLOCK", str(tmp_path / "liveness_clock.json"))
-    monkeypatch.setenv("FM_LIVENESS_STREAK_THRESHOLD", "3")
-    restarted: list[str] = []
-
-    def _tick() -> None:
-        wdog = _load_watchdog()
-        monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-        monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-        monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "wedged")
-        monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
-        monkeypatch.setattr(wdog, "log", recording_journal([]))
-        wdog.fused_memory_liveness_pass()
-
-    _tick()
-    assert restarted == [], "instance 1 must not restart"
-    assert json.loads(streak_path.read_text())["count"] == 1
-
-    _tick()
-    assert restarted == [], "instance 2 must not restart"
-    assert json.loads(streak_path.read_text())["count"] == 2
-
-    _tick()
-    assert restarted == ["fused-memory.service"], (
-        f"instance 3 must restart, having read the streak off disk; got {restarted}"
-    )
-    assert not streak_path.exists(), "the consumed streak must be cleared"
-
-
-# ---------------------------------------------------------------------------
-# Part D: fused_memory_liveness_pass() restart min-interval cap (task 3764)
-#
-# The second layer, and the second half of the user-observable signal. The
-# streak makes a WRONG verdict rare; the cap makes a wrong verdict HARMLESS by
-# bounding watchdog-initiated fm revives to at most one per
-# FM_LIVENESS_RESTART_MIN_INTERVAL_SECS (3600s > the 3180s worst observed
-# pathological instance lifetime).
-# ---------------------------------------------------------------------------
-
-
-def _stamp_clock_file(path: pathlib.Path, ts: float) -> None:
-    """Write a {ts, iso} clock body directly, without importing the module."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"ts": ts, "iso": "2026-08-06T00:00:00+00:00"}))
-
-
-def test_liveness_pass_cap_suppresses_restart_inside_window(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A satisfied streak still issues NO restart inside the min-interval window.
-
-    Even if every verdict were wrong, fm cannot be revived more than once per
-    window — so a wrong verdict cannot reproduce the observed ~53 min
-    kill-and-re-kill pathology.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    now = 1783000000.0
-    _stamp_clock_file(tmp_path / "liveness_clock.json", now - 600.0)  # 10 min ago
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == [], f"the cap must suppress the restart; got {restarted}"
-    assert any(
-        f"one per {wdog.FM_LIVENESS_RESTART_MIN_INTERVAL_SECS}s" in m for m in logged
-    ), f"the skip line must name the interval so an operator can see WHY: {logged}"
-
-
-def test_liveness_pass_cap_does_not_clear_the_streak(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A capped tick must NOT clear the streak — "too soon" is not "it recovered".
-
-    The accumulated evidence must survive across the capped window so the
-    revive fires PROMPTLY the moment the window expires, rather than the count
-    restarting from scratch on every suppressed tick.
-
-    Driven at the REAL 60s timer cadence (OnUnitActiveSec=60) rather than by
-    jumping the clock: a jump would mean ticks were genuinely missed, which
-    FM_LIVENESS_STREAK_MAX_AGE_SECS correctly treats as breaking the
-    "consecutive" claim. This is the honest model of a wedged fm being probed
-    every minute throughout a capped hour.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 300)
-    streak_file = tmp_path / "streak.json"
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "wedged")
-    start = 1783000000.0
-    now = [start]
-    # A liveness restart happened 10 minutes ago — we are inside the window.
-    _stamp_clock_file(tmp_path / "liveness_clock.json", start - 600.0)
-    monkeypatch.setattr(wdog.time, "time", lambda: now[0])
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-        now[0] += 60.0
-
-    assert restarted == [], "the cap must suppress the restart"
-    assert streak_file.exists(), "a capped tick must not clear the accumulated evidence"
-    assert json.loads(streak_file.read_text())["count"] == 3
-
-    # Keep ticking at the real cadence until the 3600s window expires. The
-    # evidence must accumulate throughout, never reset.
-    while now[0] - (start - 600.0) < 3600.0:
-        wdog.fused_memory_liveness_pass()
-        assert restarted == [], f"no restart may fire before the window expires at {now[0]}"
-        assert json.loads(streak_file.read_text())["count"] >= 3, (
-            "the streak must keep accumulating across the capped window"
-        )
-        now[0] += 60.0
-
-    # First tick past the window: the revive must fire immediately, with no
-    # fresh N-streak required.
-    wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"], (
-        f"the revive must fire on the first tick past the window; got {restarted}"
-    )
-    assert not streak_file.exists(), "the consumed streak must then be cleared"
-
-
-def test_liveness_pass_restart_stamps_the_liveness_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A restart outside the window fires once and (re)stamps the liveness clock.
-
-    Read back from the REAL file and compared against the monkeypatched clock,
-    so a restart that failed to arm the cap (leaving fm revivable again on the
-    very next tick) cannot pass.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
-    clock_file = tmp_path / "liveness_clock.json"
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
-    now = 1783000000.0
-    _stamp_clock_file(clock_file, now - 7200.0)  # 2h ago — outside the window
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"]
-    assert float(json.loads(clock_file.read_text())["ts"]) == pytest.approx(now, abs=1.0), (
-        "the restart must re-stamp the liveness clock with the current time"
-    )
-
-
-def test_liveness_pass_cap_disabled_allows_restart(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """FM_LIVENESS_RESTART_MIN_INTERVAL_SECS<=0 disables the cap entirely."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 0)
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
-    now = 1783000000.0
-    _stamp_clock_file(tmp_path / "liveness_clock.json", now - 1.0)  # one second ago
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"], (
-        f"a disabled cap must not suppress the restart; got {restarted}"
-    )
-
-
-def test_liveness_pass_restart_does_not_touch_fm_deploy_clock(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """I5 AT THE PASS LEVEL: a liveness revive must not silence the staleness backstop.
-
-    Writing FM_DEPLOY_CLOCK_PATH here would leave a merged fused-memory change
-    undeployed for the staleness pass's full 8h window purely because the
-    watchdog once revived a wedge. The pass must also never delegate to the
-    deploy script — brokenness is not a scheduled deploy.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    deploy_clock = tmp_path / "deploy_clock.json"
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
-    monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(deploy_clock))
-    monkeypatch.setattr(
-        wdog,
-        "_delegate_fm_restart",
-        lambda: pytest.fail("liveness must never delegate to the fm deploy script (I5)"),
-    )
-
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == ["fused-memory.service"]
-    assert not deploy_clock.exists(), (
-        "a liveness revive must leave fm's DEPLOY clock untouched (I5)"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Part D: a RAISING restart_unit must still arm the cap (task 4131)
-#
-# restart_unit wraps each of its three subprocess.run phases in
-# `except subprocess.TimeoutExpired` ONLY, so every other exception propagates:
-# a PermissionError, or an OSError(EAGAIN|ENOMEM) from a fork/exec failure
-# under memory pressure, or a FileNotFoundError from a mid-tick systemctl swap
-# (a systemctl missing for the WHOLE tick returns early at the is_unit_enabled
-# gate and never reaches here, so the reachable trigger is a TRANSIENT failure).
-#
-# Before task 4131 the stamp-and-clear ran only on the returns-normally path,
-# so a raise left the cap UNARMED and the streak UNCLEARED at/above threshold —
-# and because the streak is recorded BEFORE the cap check, the very next tick
-# re-attempted the restart. The pass therefore degraded to one restart attempt
-# every 60s tick, unbounded: strictly worse than the ~one-per-N-ticks flapping
-# _stamp_fm_liveness_restart_clock's own docstring already calls out as the
-# wrong direction, and it defeated BOTH task-3764 layers at once.
-#
-# Arming the cap after a FAILED restart is not a new policy: restart_unit
-# passes check=False, so a systemctl that exits NON-ZERO is already
-# indistinguishable from success and arms the cap today. The fix only makes the
-# raising path agree with the already-shipped non-zero-exit path. The exception
-# is deliberately NOT caught locally — it still reaches the pass's outer
-# `except Exception`, so a genuine fork/exec failure stays LOUD in the journal
-# rather than being made indistinguishable from a clean revive.
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "exc",
-    [
-        OSError(11, "Resource temporarily unavailable"),  # EAGAIN: fork/exec failure
-        PermissionError(1, "Operation not permitted"),
-    ],
-    ids=["oserror-eagain", "permission-error"],
-)
-def test_liveness_pass_raising_restart_still_arms_the_cap(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, exc: Exception
-) -> None:
-    """A restart_unit that RAISES must still arm the cap and consume the streak.
-
-    Parametrized over two exception classes so the fix cannot be written
-    against one of them; both are types restart_unit demonstrably does not
-    catch (it wraps only subprocess.TimeoutExpired).
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
-    clock_file = tmp_path / "liveness_clock.json"
-    streak_file = tmp_path / "streak.json"
-    _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 4)
-    attempts: list[str] = []
-    logged: list[str] = []
-
-    def raising_restart(unit: str) -> None:
-        attempts.append(unit)
-        raise exc
-
-    monkeypatch.setattr(wdog, "restart_unit", raising_restart)
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    now = 1783000000.0
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    # (c) must NOT propagate — the outer `except Exception` still swallows it.
-    for _ in range(3):
-        wdog.fused_memory_liveness_pass()
-
-    assert attempts == ["fused-memory.service"], (
-        f"the threshold tick must still attempt exactly one restart; got {attempts}"
-    )
-    # (a) the cap is armed even though the restart raised.
-    assert clock_file.exists(), (
-        "a restart that raised must still ARM the cap, or the next tick "
-        "re-attempts it and the pass degrades to one attempt per 60s tick"
-    )
-    assert float(json.loads(clock_file.read_text())["ts"]) == pytest.approx(now, abs=1.0)
-    # (b) the evidence was consumed.
-    assert not streak_file.exists(), (
-        "a restart that raised must still consume the streak, or it stays at or "
-        "above threshold and every subsequent tick re-attempts the restart"
-    )
-    # (c) the failure stays LOUD rather than being silently swallowed inside.
-    assert any("watchdog error for fused-memory.service" in m for m in logged), (
-        f"a fork/exec failure must still reach the journal: {logged!r}"
-    )
-    assert any(type(exc).__name__ in m or str(exc) in m for m in logged), (
-        f"the logged line must name the actual failure: {logged!r}"
-    )
-
-    # (d) THE DECISIVE ASSERTION: the next tick issues no further attempt.
-    wdog.fused_memory_liveness_pass()
-
-    assert attempts == ["fused-memory.service"], (
-        f"the armed cap must suppress the immediate re-attempt; got {attempts}"
-    )
-
-
-def test_liveness_pass_raising_restart_cannot_flap_every_tick(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """THE MIRROR-IMAGE CONTROL: 10 ticks against a raising restart_unit = 1 attempt.
-
-    Ticked at the real 60s cadence so the streak legitimately re-earns the
-    threshold after the revive consumed it — which is exactly what makes the
-    CAP, not the cleared streak, the thing doing the suppressing from tick 6
-    onward.
-
-    Before task 4131 this issued EIGHT attempts (ticks 3 through 10): the raise
-    left the cap unarmed and the streak uncleared at 3, so every subsequent
-    tick incremented it further and sailed through an unarmed cap. That is the
-    unbounded flapping this test exists to make impossible.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 300)
-    _wire_liveness_pass(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "wedged")
-    attempts: list[str] = []
-
-    def raising_restart(unit: str) -> None:
-        attempts.append(unit)
-        raise OSError(11, "Resource temporarily unavailable")
-
-    monkeypatch.setattr(wdog, "restart_unit", raising_restart)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-    now = [1783000000.0]
-    monkeypatch.setattr(wdog.time, "time", lambda: now[0])
-
-    for _ in range(10):
-        wdog.fused_memory_liveness_pass()
-        now[0] += 60.0  # OnUnitActiveSec=60
-
-    assert attempts == ["fused-memory.service"], (
-        f"a failing restart must stay bounded by the cap, not retried every "
-        f"tick; got {len(attempts)} attempts: {attempts}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# Part D: preserved invariants after the rewrite (task 3764, item 5)
-#
-# The gates and fail-directions this task must NOT change, re-asserted with
-# streak-file side-effect checks the pre-3764 tests could not make.
-# ---------------------------------------------------------------------------
-
-
-def test_liveness_pass_disabled_unit_creates_no_streak_file(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A DISABLED unit: no probe, no restart, and NO streak file is created.
-
-    Disabling is explicit operator intent. Recording it as accumulating failure
-    evidence would mean re-enabling the unit later starts from a poisoned
-    streak.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    probed: list[int] = []
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: False)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: probed.append(port) or True)
-
-    wdog.fused_memory_liveness_pass()
-
-    assert probed == [], f"a disabled unit must not be probed; probed {probed}"
-    assert restarted == []
-    assert not streak_file.exists(), (
-        "operator intent must not be recorded as failure evidence"
-    )
-
-
-def test_liveness_pass_grace_window_leaves_streak_byte_identical(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Inside STARTUP_GRACE_SECS: no probe, no restart, streak file untouched.
-
-    The grace branch must return BEFORE any streak read or write — it neither
-    accumulates evidence (a unit that has not bound its port yet is not a
-    wedge) nor clears it (that would let a restart loop reset the evidence on
-    every cycle).
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    original = json.dumps({"count": 2, "verdict": "wedged", "ts": 1783000000.0})
-    streak_file.write_text(original)
-    probed: list[int] = []
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 30.0)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: probed.append(port) or True)
-
-    wdog.fused_memory_liveness_pass()
-
-    assert probed == [], f"no probe inside the grace window; probed {probed}"
-    assert restarted == []
-    assert streak_file.read_text() == original, (
-        "the grace branch must neither write nor clear the streak file"
-    )
-
-
-@pytest.mark.parametrize(
-    "target",
-    [
-        "probe_port",
-        "_fused_memory_liveness_verdict",
-        "_read_fm_liveness_streak",
-        "_record_fm_liveness_failure",
-        "_clear_fm_liveness_streak",
-        "_within_fm_liveness_restart_min_interval",
-        "_stamp_fm_liveness_restart_clock",
-    ],
-)
-def test_liveness_pass_isolates_exception_from_any_internal(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, target: str
-) -> None:
-    """An exception from ANY probe/verdict/persistence internal is swallowed.
-
-    Every new persistence call must sit inside the pass's existing
-    try/except Exception, exactly like the probe calls: a hiccup writing or
-    reading a JSON file must never crash the oneshot watchdog.
-    """
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 1)
-    _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"])
-
-    def boom(*_a, **_k):
-        raise RuntimeError(f"{target} exploded")
-
-    monkeypatch.setattr(wdog, target, boom)
-
-    # Must not raise.
-    wdog.fused_memory_liveness_pass()
-
-
-def test_cli_continues_past_a_liveness_persistence_failure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """WIRE-LEVEL: a liveness persistence hiccup must not stop the rest of the tick.
-
-    Extends the _cli ordering test: with the liveness pass's own internals
-    raising, staleness_pass() and fused_memory_staleness_pass() must still run,
-    so a corrupt streak file can never silently stall the fm deploy backstop.
-    """
-    wdog = _load_watchdog()
-    calls: list[str] = []
-    monkeypatch.setattr(wdog, "main", lambda: calls.append("main"))
-    monkeypatch.setattr(wdog, "staleness_pass", lambda: calls.append("staleness_pass"))
-    monkeypatch.setattr(
-        wdog, "fused_memory_staleness_pass", lambda: calls.append("fm_staleness_pass")
-    )
-    monkeypatch.setattr(
-        wdog, "unit_parity_pass", lambda *_: calls.append("unit_parity_pass")
-    )
-    monkeypatch.setattr(
-        wdog, "triage_watchdog_pass", lambda *_a, **_k: calls.append("triage_watchdog_pass")
-    )
-    _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"])
-
-    def boom(*_a, **_k):
-        raise RuntimeError("streak persistence exploded")
-
-    monkeypatch.setattr(wdog, "_record_fm_liveness_failure", boom)
-
-    assert wdog._cli([]) == 0
-    assert calls == [
-        "main",
-        "staleness_pass",
-        "fm_staleness_pass",
-        "unit_parity_pass",
-        "triage_watchdog_pass",
-    ], f"the tick must continue past a liveness persistence failure; got {calls}"
-
-
-def test_liveness_pass_http_error_is_healthy_and_never_restarts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """PRESERVED: a 503 (HTTPError) still means ALIVE — no streak, no restart.
-
-    probe_health()'s deliberately inverted fail-direction is NOT touched by
-    this task: fused-memory's /health returns 503 when a backing store is
-    degraded, but a 503 proves the asyncio event loop IS serving requests.
-    Restarting would not fix a down store, would flap the single instance all
-    orchestrators depend on, and would cancel in-flight reconciliation work.
-    """
-    wdog = _load_watchdog()
-    streak_file = tmp_path / "streak.json"
-    streak_file.write_text(json.dumps({"count": 2, "verdict": "wedged", "ts": 1783000000.0}))
-    restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-
-    def fake_urlopen(*_a, **_k):
-        raise wdog.urllib.error.HTTPError(
-            wdog.FUSED_MEMORY_HEALTH_URL, 503, "Service Unavailable", {}, None  # type: ignore[arg-type]
-        )
-
-    monkeypatch.setattr(wdog.urllib.request, "urlopen", fake_urlopen)
-
-    for _ in range(5):
-        wdog.fused_memory_liveness_pass()
-
-    assert restarted == [], f"a 503 must never lead to a restart; got {restarted}"
-    assert not streak_file.exists(), "a 503 is 'healthy' and must CLEAR the streak"
-
-
-# ---------------------------------------------------------------------------
-# Part D: --report surfaces the new persisted state (task 3764)
-#
-# Introducing hidden persisted state that changes whether fused-memory gets
-# killed, with no doctor-mode way to inspect it, is exactly the silent
-# degradation the project's norms forbid. An operator must be able to answer
-# "why didn't the watchdog restart fused-memory" without hand-reading JSON.
-# Both fields are STRICTLY read-only, like every other --report field.
-# ---------------------------------------------------------------------------
-
-
-def _wire_report_row(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Point the fm report row's reads at tmp state with a known verdict."""
-    monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "wedged")
-    monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "no")
-    _isolate_fm_liveness_state(wdog, monkeypatch, tmp_path)
-
-
-def test_report_row_shows_streak_when_present(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """USER-SIGNAL: the fm row renders the streak as "<count>/<threshold>"."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-    (tmp_path / "streak.json").write_text(
-        json.dumps({"count": 2, "verdict": "wedged", "ts": 1783000000.0})
-    )
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert "2/3" in out, f"the row must show the streak position: {out!r}"
-
-
-def test_report_row_shows_streak_none_when_absent(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """No streak file renders as 'none', not a blank or a crash."""
-    wdog = _load_watchdog()
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert re.search(r"streak:\s*none", out), f"absent streak must render 'none': {out!r}"
-
-
-def test_report_row_shows_liveness_restart_age(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The liveness-restart age renders hours-to-one-decimal, like DEPLOY-AGE."""
-    wdog = _load_watchdog()
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-    now = 1783000000.0
-    _stamp_clock_file(tmp_path / "liveness_clock.json", now - 7200.0)  # 2h ago
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert "2.0h" in out, f"the row must show the liveness restart age: {out!r}"
-
-
-def test_report_row_shows_unknown_liveness_restart_age_when_never_stamped(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A never-stamped liveness restart clock renders 'unknown'."""
-    wdog = _load_watchdog()
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert re.search(r"LIVENESS-RESTART-AGE:\s*unknown", out), (
-        f"a never-stamped liveness clock must render 'unknown': {out!r}"
-    )
-
-
-def test_report_row_degrades_only_the_age_field_when_the_clock_read_RAISES(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """I8: a RAISING clock read costs one column, not the whole fm row.
-
-    _safe_age exists for the residue its callers' own fail-soft readers cannot
-    cover -- an unreadable file, a mid-read replace -- which reach it as a
-    RAISE rather than as None. The neighbouring age tests only cover an ABSENT
-    clock, which returns None without raising, so they leave that contract
-    unpinned: narrowing _safe_age's `except Exception` to a single error class
-    keeps every one of them green. This test is the one that goes red, because
-    losing the residue means losing the entire row an operator reads
-    mid-incident, not just the age.
-    """
-    wdog = _load_watchdog()
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-
-    def _raises() -> float | None:
-        raise OSError("clock file vanished mid-read")
-
-    monkeypatch.setattr(wdog, "_read_last_fm_liveness_restart_epoch", _raises)
-
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert re.search(r"LIVENESS-RESTART-AGE:\s*unknown", out), (
-        f"a raising clock read must degrade its own field to 'unknown': {out!r}"
-    )
-    # The point of the helper: every SIBLING field on the row still renders.
-    assert "wedged" in out, f"a raising age read must not cost the verdict: {out!r}"
-    assert "streak:" in out, f"a raising age read must not cost the streak: {out!r}"
-    assert "DEPLOY-AGE:" in out, f"a raising age read must not cost DEPLOY-AGE: {out!r}"
-    assert "recon-busy:" in out, f"a raising age read must not cost recon-busy: {out!r}"
-
-
-def test_report_row_is_strictly_read_only_over_streak_state(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """I7/I8: the row must not restart, stamp a clock, or mutate the streak file.
-
-    --report is a doctor-mode read. If printing the streak could create, modify
-    or clear it, running --report would itself change whether fused-memory gets
-    killed on the next tick.
-    """
-    wdog = _load_watchdog()
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        wdog, "restart_unit", lambda _u: pytest.fail("--report must never restart")
-    )
-    streak_file = tmp_path / "streak.json"
-    original = json.dumps({"count": 2, "verdict": "wedged", "ts": 1783000000.0})
-    streak_file.write_text(original)
-    before_mtime = streak_file.stat().st_mtime_ns
-
-    wdog._print_fused_memory_liveness()
-    capsys.readouterr()
-
-    assert streak_file.read_text() == original, "--report must not modify the streak file"
-    assert streak_file.stat().st_mtime_ns == before_mtime
-    assert not (tmp_path / "liveness_clock.json").exists(), (
-        "--report must not stamp the liveness restart clock"
-    )
-    assert not (tmp_path / "deploy_clock.json").exists(), (
-        "--report must not stamp the fm deploy clock"
-    )
-
-
-def test_report_row_absent_streak_stays_absent(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Printing an absent streak must not CREATE one."""
-    wdog = _load_watchdog()
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-
-    wdog._print_fused_memory_liveness()
-    capsys.readouterr()
-
-    assert not (tmp_path / "streak.json").exists(), (
-        "reading an absent streak must not materialise it"
-    )
-
-
-def test_report_row_degrades_single_field_on_streak_read_error(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """An exception from the streak read degrades THAT FIELD, not all of --report.
-
-    The row must still print the verdict and the other fields — losing one
-    diagnostic must not cost an operator the whole doctor-mode line.
-    """
-    wdog = _load_watchdog()
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    def boom():
-        raise RuntimeError("streak read exploded")
-
-    monkeypatch.setattr(wdog, "_read_fm_liveness_streak", boom)
-
-    # Must not raise.
-    wdog._print_fused_memory_liveness()
-
-    out = capsys.readouterr().out
-    assert "wedged" in out, f"the rest of the row must survive a field failure: {out!r}"
-    assert "recon-busy" in out
-
-
-def test_cli_report_exit_code_unchanged_by_the_new_fields(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """_cli(["--report"]) still returns report()'s OWN staleness-only exit code.
-
-    The fm row is informational; the new fields must not leak into the exit
-    code any more than the existing ones do.
-    """
-    wdog = _load_watchdog()
-    _wire_report_row(wdog, monkeypatch, tmp_path)
-    (tmp_path / "streak.json").write_text(
-        json.dumps({"count": 2, "verdict": "wedged", "ts": 1783000000.0})
-    )
-    monkeypatch.setattr(wdog, "report", lambda: 1)
-    # The dashboard unit-parity row would otherwise run the real checker.
-    monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: None)
-
-    assert wdog._cli(["--report"]) == 1
-    assert "2/" in capsys.readouterr().out
+    read_back = read_clock_epoch(str(clock_file), "fm-deploy clock", print)
+    assert read_back == pytest.approx(1783000000.0)
+    assert isinstance(read_back, float)
 
 
 # ---------------------------------------------------------------------------
@@ -11297,88 +7512,6 @@ def test_staleness_pass_survives_an_out_of_range_legacy_lease_pid(
     wdog.staleness_pass()
 
     assert len(delegated) == 1, delegated
-
-
-# ---------------------------------------------------------------------------
-# The fused-memory backstop honours the fused-memory lease, and only it (C2 L3)
-# ---------------------------------------------------------------------------
-
-
-def _wire_stale_fm(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, *, now: float
-) -> list[None]:
-    """Drive fused_memory_staleness_pass to its delegation with a stale fm."""
-    delegated: list[None] = []
-    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-    _neutralize_fm_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
-    monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch - 100)
-    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    return delegated
-
-
-def test_fm_staleness_pass_defers_to_a_held_fused_memory_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_fm(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    write_lease_body(env, _keyed_body({
-        Tier.FUSED_MEMORY: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0),
-    }))
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-
-    with hold_sweep_lock(Tier.FUSED_MEMORY, env):
-        expected = _held_description(Tier.FUSED_MEMORY, _BUCKET_BOUNDARY_NOW)
-        wdog.fused_memory_staleness_pass()
-
-    assert delegated == [], f"a held fused-memory lock must suppress the fm backstop; got {delegated}"
-    skip_lines = [m for m in logged if "lease" in m]
-    assert len(skip_lines) == 1, logged
-    assert expected in skip_lines[0], skip_lines
-
-
-def test_fm_staleness_pass_ignores_the_orchestrator_fleet_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """L3: the tiers are independent; an orchestrator sweep never holds fm."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_fm(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    write_lease_body(env, _keyed_body({
-        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0),
-    }))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
-        wdog.fused_memory_staleness_pass()
-
-    assert len(delegated) == 1, delegated
-
-
-def test_fm_staleness_pass_rereads_the_lease_immediately_before_delegating(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    delegated = _wire_stale_fm(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    with contextlib.ExitStack() as mid_pass:
-        def _enabled_then_a_restart_starts(_unit):
-            mid_pass.enter_context(hold_sweep_lock(Tier.FUSED_MEMORY, env))
-            return True
-
-        monkeypatch.setattr(wdog, "is_unit_enabled", _enabled_then_a_restart_starts)
-        wdog.fused_memory_staleness_pass()
-
-    assert delegated == [], (
-        f"a fused-memory lock taken mid-pass must cancel the delegation; got {delegated}"
-    )
 
 
 # ---------------------------------------------------------------------------

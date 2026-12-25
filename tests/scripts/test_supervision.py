@@ -630,6 +630,15 @@ class TestStalenessGatesRow16:
         assert decision.kind is StalenessOutcome.LEASED
         assert host.systemd.registrations == []
 
+    def test_another_tiers_held_lease_does_not_defer_the_redeploy(self) -> None:
+        spec, host = staleness_spec(), stale_host()
+        host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+            tier=Tier.ORCHESTRATOR_FLEET, started_ts=host.now()
+        )
+
+        assert staleness_pass(spec, host).kind is StalenessOutcome.DELEGATED
+        assert host.called("lease_reading") == [(Tier.FUSED_MEMORY,)] * 2
+
     def test_a_clock_stamped_mid_pass_is_caught_by_the_recheck(self) -> None:
         spec, host = staleness_spec(), stale_host()
         host.clocks[FM_DEPLOY_CLOCK] = Answers(None, host.now())
