@@ -17,6 +17,8 @@ from typing import Any
 import _checkout as _checkout
 import pytest
 import resource_report
+from orchestrator.event_store import EventStore
+from orchestrator.verify_command_resources import Capture, CommandResources
 from resource_report_fixtures import (
     AgentAttempt,
     project_root,
@@ -27,11 +29,14 @@ from resource_report_fixtures import (
 from resource_report_holds_render import format_utc
 from shared.cgroup_placement import AttemptResources, CgroupCapture
 from shared.project_layout import runs_db
+from shared.run_events import EventType
 
 pytestmark = pytest.mark.medium
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 NO_PRODUCER = 'no producer has written here'
+MiB = 2**20
+GiB = 2**30
 VERIFY = 'verify runs'
 AGENTS = 'agent attempts'
 
@@ -176,3 +181,143 @@ class TestQuiet:
         assert f'nothing written since {format_utc(NOW - timedelta(days=7))}' in text
         assert f'the latest was {format_utc(completed)}' in text
         assert NO_PRODUCER not in text
+
+
+def since_now() -> tuple[str, str]:
+    """``--since`` the wall clock now, which bounds the verify events written after it."""
+    return ('--since', datetime.now(UTC).isoformat())
+
+
+def verify_row(source: dict[str, Any], role: str, leg: str, host: str) -> dict[str, Any]:
+    return next(
+        row for row in source['rows'] if (row['role'], row['leg'], row['host']) == (role, leg, host)
+    )
+
+
+def table_row(text: str, *cells: str) -> list[str]:
+    """The cells of the one table line in *text* that starts with *cells*."""
+    rows = [line.split() for line in text.splitlines() if line.split()[: len(cells)] == list(cells)]
+    assert len(rows) == 1, text
+    return rows[0]
+
+
+def unavailable(**overrides: Any) -> CommandResources:
+    return verify_record(
+        capture=Capture.UNAVAILABLE, capture_reason='no cgroup to read', cpu_usec=None,
+        memory_peak_bytes=None, **overrides,
+    )
+
+
+class TestVerifyCosts:
+    @pytest.fixture
+    def two_roots(self, tmp_path: Path) -> tuple[Path, Path, tuple[str, str]]:
+        since = since_now()
+        a = project_root(tmp_path, 'dark-factory')
+        b = project_root(tmp_path, 'reify')
+        write_verify_runs(a, [
+            *(
+                verify_record(host='host-a', cpu_usec=k * 1_000_000, memory_peak_bytes=k * 100 * MiB)
+                for k in range(1, 11)
+            ),
+            unavailable(host='host-a'),
+            verify_record(role='merge', leg='lint', host='host-b', cpu_usec=2_000_000),
+        ])
+        write_verify_runs(
+            a, [verify_record(role='merge', leg='lint', host='host-b', cpu_usec=3_000_000)], runner='laptop'
+        )
+        write_verify_runs(b, [verify_record(host='host-a', cpu_usec=7_000_000)])
+        return a, b, since
+
+    def test_rows_group_by_role_leg_and_host_with_nearest_rank_figures(self, two_roots, capsys):
+        a, b, since = two_roots
+
+        report = costs_json(capsys, a, b, extra=since)
+
+        verify = project(report, a)['verify']
+        assert verify['state'] == 'rows'
+        assert [(row['role'], row['leg'], row['host']) for row in verify['rows']] == [
+            ('merge', 'lint', 'host-b'),
+            ('task', 'test', 'host-a'),
+        ]
+        assert verify_row(verify, 'task', 'test', 'host-a') == {
+            'role': 'task',
+            'leg': 'test',
+            'host': 'host-a',
+            'runs': 11,
+            'captures': {'exit': 10, 'unavailable': 1},
+            'cpu_seconds': {'total': 55.0, 'p50': 5.0, 'p90': 9.0, 'max': 10.0},
+            'memory_peak_bytes': {'p50': 500 * MiB, 'p90': 900 * MiB, 'max': 1000 * MiB},
+        }
+        assert verify_row(verify, 'merge', 'lint', 'host-b')['runs'] == 2
+        assert verify['cpu_seconds_total'] == 60.0
+
+    def test_a_root_counts_only_the_runs_its_own_runs_db_holds(self, two_roots, capsys):
+        a, b, since = two_roots
+
+        report = costs_json(capsys, a, b, extra=since)
+
+        other = project(report, b)['verify']
+        assert [(row['role'], row['leg'], row['host'], row['runs']) for row in other['rows']] == [
+            ('task', 'test', 'host-a', 1)
+        ]
+        assert other['cpu_seconds_total'] == 7.0
+        assert verify_row(project(report, a)['verify'], 'task', 'test', 'host-a')['runs'] == 11
+
+    def test_a_group_of_unavailable_runs_counts_its_runs_and_prints_no_figure(self, tmp_path, capsys):
+        since = since_now()
+        root = project_root(tmp_path, 'dark-factory')
+        write_verify_runs(root, [unavailable(role='merge', leg='lint', host='host-b')] * 2)
+
+        out = run_costs(capsys, root, extra=since)
+        verify = project(costs_json(capsys, root, extra=since), root)['verify']
+
+        row = verify_row(verify, 'merge', 'lint', 'host-b')
+        assert row['runs'] == 2
+        assert row['captures'] == {'unavailable': 2}
+        assert row['cpu_seconds'] == {'total': None, 'p50': None, 'p90': None, 'max': None}
+        assert row['memory_peak_bytes'] == {'p50': None, 'p90': None, 'max': None}
+        assert verify['cpu_seconds_total'] is None
+        cells = table_row(source_text(out, root, VERIFY), 'merge', 'lint', 'host-b')
+        assert cells[3] == '2'
+        assert cells[-7:] == ['n/a'] * 7
+        assert not {'0', '0.0'} & set(cells)
+
+    def test_only_runs_written_since_the_start_are_counted(self, tmp_path, capsys):
+        root = project_root(tmp_path, 'dark-factory')
+        write_verify_runs(root, [verify_record(leg='lint')])
+        since = since_now()
+        write_verify_runs(root, [verify_record(leg='test')])
+
+        verify = project(costs_json(capsys, root, extra=since), root)['verify']
+
+        assert [(row['leg'], row['runs']) for row in verify['rows']] == [('test', 1)]
+
+    def test_an_event_whose_record_does_not_decode_is_skipped_and_said(self, tmp_path, capsys):
+        since = since_now()
+        root = project_root(tmp_path, 'dark-factory')
+        write_verify_runs(root, [verify_record()])
+        EventStore(runs_db(root), 'run-1').emit(
+            EventType.verify_command_resources, data={'runner': 'local', 'record': {'capture': 'exit'}}
+        )
+
+        out = run_costs(capsys, root, extra=since)
+        verify = project(costs_json(capsys, root, extra=since), root)['verify']
+
+        assert verify['skipped'] == 1
+        assert [row['runs'] for row in verify['rows']] == [1]
+        assert '1 skipped' in source_text(out, root, VERIFY).splitlines()[0]
+
+    def test_the_text_gives_the_runs_and_cpu_and_a_row_per_group(self, two_roots, capsys):
+        a, b, since = two_roots
+        stamp = datetime.fromisoformat(since[1])
+
+        text = source_text(run_costs(capsys, a, b, extra=since), a, VERIFY)
+
+        heading = text.splitlines()[0]
+        assert heading == f'  {VERIFY}: 13 since {format_utc(stamp)}, CPU 60.0 s'
+        assert 'peak memory includes file cache' in text
+        assert table_row(text, 'task', 'test', 'host-a') == [
+            'task', 'test', 'host-a', '11', 'exit=10,unavailable=1',
+            '55.0', '5.0', '9.0', '10.0', '500.0', 'MiB', '900.0', 'MiB', '1000.0', 'MiB',
+        ]
+        assert table_row(text, 'merge', 'lint', 'host-b')[:5] == ['merge', 'lint', 'host-b', '2', 'exit=2']
