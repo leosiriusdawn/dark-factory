@@ -49,6 +49,7 @@ from _systemd import Phase, Registration, ReviveOutcome
 from _watchdog_crash_loop import AlarmKind, CrashLoopAlarm
 from fake_watchdog_host import NO_LEASE, Answers, FakeHost, held_lease
 from shared.fleet_coordination import (
+    FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
     SUPERVISION_STATE,
     WATCH_CLOSURE,
@@ -129,10 +130,44 @@ def fleet_liveness_spec(**overrides: object) -> TierSpec:
     )
 
 
+FLEET_MIN_INTERVAL_SECS = 259200
+FLEET_HEAD_START_SECS = 1800
+FLEET_REDEPLOY_UNIT = "orch-fleet-staleness-redeploy.service"
+FLEET_REDEPLOY_ARGV = ("/repo/scripts/restart-all-orchestrators.sh", "--drain")
+
+
+def fleet_staleness_spec(*, removal_waiver: RemovalWaiver | None = None) -> TierSpec:
+    """An orchestrator-fleet-shaped staleness spec over the installed sockets' running services."""
+    return TierSpec(
+        name=FLEET,
+        units=InstalledSockets(FLEET_GLOB),
+        startup_grace_secs=120,
+        state_file=SUPERVISION_STATE[FLEET],
+        lease_tier=Tier.ORCHESTRATOR_FLEET,
+        liveness=None,
+        staleness=StalenessPolicy(
+            start_property=StartProperty.EXEC_MAIN_START,
+            watched_paths=WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
+            clock=FLEET_DEPLOY_CLOCK,
+            min_interval_secs=FLEET_MIN_INTERVAL_SECS,
+            head_start_secs=FLEET_HEAD_START_SECS,
+            redeploy=Redeploy(FLEET_REDEPLOY_UNIT, FLEET_REDEPLOY_ARGV),
+            removal_waiver=removal_waiver,
+        ),
+    )
+
+
 def fleet_host(*units: str, disabled: tuple[str, ...] = ()) -> FakeHost:
     host = FakeHost()
     for unit in units:
         host.install_socket(unit, FLEET_PORTS[unit], enabled=unit not in disabled)
+    return host
+
+
+def fleet_stale_host(*units: str) -> FakeHost:
+    """Each unit's socket installed and its service started an hour ago, before a watched commit past its grace."""
+    host = fleet_host(*units)
+    host.commit_epoch = int(host.now()) - 2000
     return host
 
 
@@ -983,18 +1018,6 @@ class TestIsolationAndRefusal:
         assert host.systemd.revives == []
         assert len(host.lines) == 1
 
-    def test_installed_sockets_with_a_staleness_policy_is_refused(self) -> None:
-        spec = dataclasses.replace(staleness_spec(), units=InstalledSockets(FLEET_GLOB))
-        host = stale_host()
-        host.install_socket(FLEET_A, FLEET_PORTS[FLEET_A])
-
-        decision = staleness_pass(spec, host)
-
-        assert decision.kind is StalenessOutcome.ERROR
-        assert "InstalledSockets" in decision.detail
-        assert host.mutating_calls == 0
-        assert host.systemd.registrations == []
-
     def test_a_raising_state_read_is_an_error_for_every_unit_and_acts_on_nothing(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"), streak=INSTANT)
         host = running_host("a.service", "b.service")
@@ -1412,6 +1435,53 @@ class TestStalenessGatesRow16:
 
         assert host.systemd.registrations
         assert host.called("revive") == []
+
+
+WATCHDOG_SERVICE = "orchestrator-watchdog.service"
+
+
+class TestInstalledSocketsStaleness:
+    def test_only_the_running_installed_services_are_walked(self) -> None:
+        spec, host = fleet_staleness_spec(), fleet_stale_host(FLEET_A, FLEET_B)
+        host.systemd.running.remove(FLEET_B)
+        host.start_unit(WATCHDOG_SERVICE, ago_secs=3600)
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert decision.stale_units == (FLEET_A,)
+        assert host.systemd.registrations == [(FLEET_REDEPLOY_UNIT, FLEET_REDEPLOY_ARGV, {})]
+        assert host.called("running_units") == [("orchestrator-*.service",)]
+
+    def test_a_raising_unit_is_journaled_once_and_the_others_still_delegate(self) -> None:
+        spec, host = fleet_staleness_spec(), fleet_stale_host(FLEET_A, FLEET_B)
+        host.systemd.failing_units[FLEET_A] = RuntimeError("systemctl show broke")
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.DELEGATED
+        assert decision.stale_units == (FLEET_B,)
+        assert len(host.systemd.registrations) == 1
+        (line,) = [line for line in host.lines if FLEET_A in line]
+        assert FLEET in line and f"gate {Gate.ENABLED}" in line
+        assert "RuntimeError: systemctl show broke" in line
+
+    def test_a_start_dated_after_the_monotonic_clock_reads_as_inside_startup_grace(self) -> None:
+        spec, host = fleet_staleness_spec(), fleet_stale_host(FLEET_A)
+        future = int((host.monotonic() + 600) * 1_000_000)
+        host.systemd.props[FLEET_A]["ExecMainStartTimestampMonotonic"] = str(future)
+
+        decision = staleness_pass(spec, host)
+
+        assert decision.kind is StalenessOutcome.FRESH
+        assert host.systemd.registrations == []
+
+    def test_a_socket_glob_must_end_in_dot_socket(self) -> None:
+        with pytest.raises(ValueError, match=r"orchestrator-\*\.service"):
+            InstalledSockets("orchestrator-*.service")
+
+    def test_the_service_glob_is_the_socket_globs_service_twin(self) -> None:
+        assert InstalledSockets(FLEET_GLOB).service_glob == "orchestrator-*.service"
 
 
 class TestLeaseOverrunPage:
