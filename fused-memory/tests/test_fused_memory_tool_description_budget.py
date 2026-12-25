@@ -73,6 +73,8 @@ FUSED_MEMORY_BUDGET = DescriptionBudget(
         'rebuild_entity_summaries': 1750,
         'record_defect_outcome': 1250,
         'redact_episode_content': 1500,
+        'refile_task': 2000,
+        'refile_task_preview': 2000,
         'refresh_entity_summary': 1750,
         'reload_config': 1000,
         'remove_dependency': 1500,

@@ -107,6 +107,15 @@ interceptor gets no stamp: such a caller must apply
 A stamp naming another project also means the filing gets no follow-up
 parent edge (§3.5).
 
+**Refiling a misfiled task** is not a cross-project filing. fused-memory's
+`refile_task` (run through `/refile`) moves an existing task: it copies the
+text into the destination, re-points the dependents and cancels the source.
+The destination gets no provenance sentence and no `filed_from_project`. The
+two tasks are linked by `metadata.cross_repo_refile_of` on the destination and
+`metadata.refiled_as` on the source, each a `"<pid>:<id>"` ref
+(`shared/src/shared/task_refile.py`), and the source is cancelled with the
+`refiled` cancel kind (§9 "Retiring a task").
+
 ### `test_strategy` is closed — use `details`
 
 Decided, not deferred. The `tasks.test_strategy` column is Taskmaster
@@ -2509,6 +2518,7 @@ it.
 | `consumer_ref` | `/prd` decompose (`skills/prd/references/decompose-mode.md`) | none in code | The downstream task or user surface that consumes the leaf. |
 | `cross_repo` | the fused-memory submit path (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._attach_cross_repo_marker`), when the task's `metadata.files` are all owned by one other registered project and the filer is registered | the dispatch-time admission gate (`orchestrator/src/orchestrator/cross_repo_gate.py`), which blocks the task before any agent spins up, and the pre-merge narrowing gate (`orchestrator/src/orchestrator/merge_lane/gates.py::is_cross_repo_task`) | Marks a cross-repo deliverable (§3.2.1). |
 | `cross_repo_project` | the same as `cross_repo` | `orchestrator/src/orchestrator/cross_repo_gate.py` | The project that owns a cross-repo task's files (§3.2.1). |
+| `cross_repo_refile_of` | the refile saga, on a created destination (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._ensure_destination`) and on an adopted one (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._ensure_adopted`) | `fused-memory/src/fused_memory/middleware/task_refile.py::TaskRefile._destination` (finds an earlier refile's destination, and refuses to adopt a task that names another source), `fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._verify` (no source write until the destination reads back with it), and PRD lineage (`shared/src/shared/prd_attribution_core.py::parse_link` via `LinkField.CROSS_REPO_REFILE_OF`, which classifies the cross-project ref as an unresolvable `cross_project_link`) | On a refiled task's destination: the `"<pid>:<id>"` ref of the source it was refiled from (§1 "Refiling a misfiled task"). |
 | `curator_action` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | `scripts/audit_combine_gate_marker_loss.py` | The automated task curator's verdict on the task. Not the human curator of the `human_curator_*` keys: the prefixes keep the two actors apart. |
 | `curator_justification` | the task curator's combine flow (`fused-memory/src/fused_memory/middleware/task_interceptor.py::TaskInterceptor._execute_combine`) | none in code | The automated task curator's stated reason for its verdict. |
 | `dedupe_skipped` | the task curator (`fused-memory/src/fused_memory/middleware/curation_deferral.py::dedupe_skipped_marker`) | the re-dedupe sweep; follow-up packing (`fused-memory/src/fused_memory/middleware/pack_sweep.py`) | `{reason, at}`: a create no curator verdict judged, or one judged over a pool every corpus stream refused to read (`corpus-refused: <streams>`). The re-dedupe sweep key. |
@@ -2550,6 +2560,7 @@ it.
 | `pure_gate_from` | `shared/src/shared/pure_gate_provenance.py::pure_gate_stamped` | `fused-memory/src/fused_memory/middleware/operational_routing_guard.py` | Machine-written: which conversion rewrote a submission into a pure gate (below). |
 | `reblock_guard` | `orchestrator/src/orchestrator/harness.py::Harness._check_reblock_guard` | the same | `{count, signature}` of repeated same-signature re-blocks; past the threshold the blocked-to-pending flip is withheld. |
 | `recurrence` | authors; successors by `fused-memory/src/fused_memory/middleware/recurrence_mint.py` | `DeterministicRunner`, `fused-memory/src/fused_memory/middleware/deterministic_task_guard.py`, `shared/src/shared/recurrence_chains.py::recurrence_key` | A recurring chain's spec (§6.1); also a `SLICES` row (below). |
+| `refiled_as` | the refile saga (`fused-memory/src/fused_memory/middleware/task_refile.py::_RefileRun._stamp_source`) | the same saga, on a re-run | On a refiled source: the `"<pid>:<id>"` ref of its destination (§1 "Refiling a misfiled task"). |
 | `related_memory_ids` | the recon Stage 1/2 prompts (`fused-memory/src/fused_memory/reconciliation/prompts/`) | none in code | The memory ids the originating finding cites. Corpus dominance, `esc-3796-1` (below). |
 | `related_tasks` | authors (LLM prose convention) | none in code | Related tasks. Tier-B canonical; corpus dominance, `esc-3796-1`; blessed rather than typed or retired (Known gaps). |
 | `review_suggestions_not_filed` | `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._note_unfiled_suggestions` | the same | Review suggestions the workflow did not file; shape `orchestrator/src/orchestrator/review_suggestions/not_filed.py::UnfiledSuggestion`. |
@@ -3497,6 +3508,9 @@ The kinds:
 - `folded_into` and `duplicate_of`: name the absorbing or original task as
   `target` (a live task, not one of the ids being cancelled).
 - `wont_fix`, `false_positive`, `moot`: no `target`.
+- `refiled`: moved into another project by fused-memory's `refile_task`
+  (run through `/refile`, never by hand). No `target`: the destination's
+  `"<pid>:<id>"` is in the source's `metadata.refiled_as`.
 - Every kind takes an optional `note` (at most 500 characters).
 - `legacy` is written only through the `stamp_legacy_cancel_reason` seam
   that `scripts/migrate_cancel_reasons.py` drives, on an already-cancelled

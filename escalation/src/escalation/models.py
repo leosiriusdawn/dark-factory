@@ -961,8 +961,11 @@ def parse_filable_level(level: object) -> Literal[0, 1] | None:
 # still declares the check) was withdrawn; like 'moot-terminal-subject' it is
 # neither benign nor actionable.
 NOTE_TO_FILE_CLASS: str = 'note-to-file'
+# Named so a caller precomputing a close (fused-memory's refile preview, task
+# 3124) spells it from here rather than retyping the literal.
+MOOT_TERMINAL_SUBJECT: str = 'moot-terminal-subject'
 RESOLUTION_CLASSES: frozenset[str] = frozenset({
-    'benign', 'actionable', 'moot-terminal-subject', 'stale-strand',
+    'benign', 'actionable', MOOT_TERMINAL_SUBJECT, 'stale-strand',
     'addressed', 'observation-consumed', 'converted', 'status-info',
     NOTE_TO_FILE_CLASS, 'stale-premise',
 })

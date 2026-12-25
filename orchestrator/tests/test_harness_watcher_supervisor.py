@@ -324,6 +324,8 @@ class TestWatcherSpawnArgv:
         for hidden in (
             'mcp__fused-memory__delete_memory',
             'mcp__escalation__halt_scheduler',
+            # The mutating refile is operator-only (task 3124).
+            'mcp__fused-memory__refile_task',
             # Deliberately ungranted: SKILL.md "Declared pins".
             'mcp__escalation__declare_pin',
         ):
@@ -3237,6 +3239,8 @@ _REQUIRED_GRANTS: tuple[tuple[str, str], ...] = (
              'by exact metadata with find_tasks_by_metadata before refiling; '
              'ticket status cannot tell a lost finding from a landed one (task 5255)')
       for tool in _TICKET_FAILURE_PROBE_READS),
+    ('mcp__fused-memory__refile_task_preview',
+     'the scope_violation misfile branch previews a refile (task 3124)'),
 )
 
 
@@ -3471,6 +3475,7 @@ _READ_ONLY_GRANTED_MCP_TOOLS = frozenset({
     'mcp__fused-memory__search',
     'mcp__fused-memory__search_tasks',
     'mcp__fused-memory__get_statuses',
+    'mcp__fused-memory__refile_task_preview',
 })
 _TIER1_BULLET = '- **Tier-1 admin actions ONLY.**'
 

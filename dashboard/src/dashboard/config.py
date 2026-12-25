@@ -8,10 +8,10 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Final
+from typing import Final
 
-import yaml
 from shared import project_layout
+from shared.escalation_endpoint import ORCHESTRATOR_CONFIG_NAME, escalation_url_for_root
 
 from dashboard.project_labels import ProjectLabels
 
@@ -24,11 +24,9 @@ logger = logging.getLogger(__name__)
 # fallback to stale code — a correctness bug, not graceful degradation.
 DEFAULT_FUSED_MEMORY_URLS: Final = ('http://localhost:8002',)
 
-# The canonical top-level orchestrator config name (task 2698 / commit
-# 97f0bd9f85). Every onboarded project's top-level orchestrator config MUST
-# live at ``<project_root>/dark-factory-orchestrator.yaml`` — this is the
-# name dashboard discovery reads.
-CANONICAL_CONFIG_NAME: Final = 'dark-factory-orchestrator.yaml'
+# The canonical top-level orchestrator config name — the name dashboard
+# discovery reads. Its one home is shared.escalation_endpoint (task 3124).
+CANONICAL_CONFIG_NAME: Final = ORCHESTRATOR_CONFIG_NAME
 
 _ON_OFF: Final = {'on': True, 'off': False}
 
@@ -42,92 +40,16 @@ def _parse_on_off(var: str, raw: str) -> bool:
         raise ValueError(f'{var} must be {spellings}, got {raw!r}') from None
 
 
-def _read_escalation_url(yaml_path: Path) -> str | None:
-    """Parse *yaml_path* and return its escalation MCP URL, or None.
-
-    Returns None when the file doesn't exist, is unreadable/unparseable,
-    its top-level YAML is not a mapping (a falsy non-mapping document,
-    e.g. ``[]``/``false``/``0``, counts too — only a genuinely empty file,
-    which parses to ``None``, is treated as an absent mapping), its
-    ``escalation:`` value is present but not a mapping, its
-    ``escalation.host``/``escalation.port`` leaves are present but not the
-    expected type, or it has no ``escalation.port`` — all logged at
-    warning level except the last (a config with no escalation section
-    configured is not malformed). This function runs once per known
-    project root at process startup (via
-    ``DashboardConfig.__post_init__``), so a single operator typo in one
-    project's config must degrade to "no URL for this root" rather than
-    raising and aborting the whole dashboard, and must never silently
-    format a wrong-typed leaf into a bogus URL that only fails later, at
-    request time, with an opaque connection error. Callers decide what
-    "no URL" means for logging purposes.
-    """
-    if not yaml_path.is_file():
-        return None
-    try:
-        with yaml_path.open() as f:
-            data: Any = yaml.safe_load(f)
-    except (OSError, yaml.YAMLError) as exc:
-        logger.warning('Failed to read %s: %s', yaml_path, exc)
-        return None
-    if data is None:
-        data = {}
-    if not isinstance(data, dict):
-        logger.warning(
-            'Ignoring %s: top-level YAML is a %s, not a mapping',
-            yaml_path,
-            type(data).__name__,
-        )
-        return None
-    esc: Any = data.get('escalation')
-    if esc is None:
-        esc = {}
-    if not isinstance(esc, dict):
-        logger.warning(
-            "Ignoring %s: 'escalation:' is a %s, not a mapping",
-            yaml_path,
-            type(esc).__name__,
-        )
-        return None
-    host = esc.get('host', '127.0.0.1')
-    port = esc.get('port')
-    if not port:
-        return None
-    if not isinstance(host, str):
-        logger.warning(
-            "Ignoring %s: 'escalation.host' is a %s, not a string",
-            yaml_path,
-            type(host).__name__,
-        )
-        return None
-    if not isinstance(port, (int, str)):
-        logger.warning(
-            "Ignoring %s: 'escalation.port' is a %s, not an int or string",
-            yaml_path,
-            type(port).__name__,
-        )
-        return None
-    return f'http://{host}:{port}/mcp'
-
-
-def discover_root_escalation_url(root: Path) -> str | None:
-    """Resolve *root*'s escalation MCP URL from ``<root>/dark-factory-orchestrator.yaml``.
-
-    That is the only file read. Returns None when it is absent, malformed or
-    has no ``escalation.port`` (see ``_read_escalation_url``).
-    """
-    return _read_escalation_url(root / CANONICAL_CONFIG_NAME)
-
-
 def _discover_escalation_urls(roots: Iterable[Path]) -> dict[str, str]:
     """Derive each root's escalation MCP URL from its orchestrator config.
 
     Keyed by each root's project label, unique across *roots* (see
     ``dashboard/project_labels.py::ProjectLabels``). Only
     ``dark-factory-orchestrator.yaml`` is read (see
-    ``discover_root_escalation_url``). A root that yields no URL at all — no
-    such file, or one with no ``escalation.port`` — logs a WARNING naming the
-    root, rather than degrading silently.
+    ``shared/src/shared/escalation_endpoint.py::escalation_url_for_root``).
+    A root that yields no URL at all — no such file, or one with no
+    ``escalation.port`` — logs a WARNING naming the root, rather than
+    degrading silently.
 
     Discovery runs once per process at startup (via
     ``DashboardConfig.__post_init__`` / ``from_env``), never per request, so
@@ -138,7 +60,7 @@ def _discover_escalation_urls(roots: Iterable[Path]) -> dict[str, str]:
     labels = ProjectLabels.of_roots(roots)
     out: dict[str, str] = {}
     for root in roots:
-        url = discover_root_escalation_url(root)
+        url = escalation_url_for_root(root)
         if url is None:
             logger.warning(
                 'No escalation URL discovered for project root %s (checked %s)',

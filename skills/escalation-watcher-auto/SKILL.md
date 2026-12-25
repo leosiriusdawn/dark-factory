@@ -770,7 +770,7 @@ These categories require only admin-level MCP operations. Dispatch them directly
 
 Agent discovered it needs to touch files beyond its assigned scope.
 
-**This category is split three ways.** A cancel-children residue record (a non-empty `cancel_children`) is promoted to L2 by the first branch below, and never closed or resumed. Path-guard synthetic-anchor records (no real task) are closed autonomously by the second. A real-task `scope_violation` is resumed with a file-level `granted_files` grant only when the request is a clean widening of what the task already does, and promoted to L2 otherwise; "Any other `scope_violation`" below gives both tests. Do not read this heading's "handle and resolve" framing as licence to resume anything that is not a clean file-level widening.
+**This category is split four ways.** A cancel-children residue record (a non-empty `cancel_children`) is promoted to L2 by the first branch below, and never closed or resumed. Path-guard synthetic-anchor records (no real task) are closed autonomously by the second. A misfiled task, whose work belongs to another project, is promoted to L2 with a refile preview by the third, and never closed or resumed. Any other real-task `scope_violation` is resumed with a file-level `granted_files` grant only when the request is a clean widening of what the task already does, and promoted to L2 otherwise; "Any other `scope_violation`" below gives both tests. Do not read this heading's "handle and resolve" framing as licence to resume anything that is not a clean file-level widening.
 
 ##### Cancel-children residue records (cancelled parent — promote, never close or resume)
 
@@ -844,6 +844,45 @@ mcp__escalation__resolve_issue(
 `AUTO-CLOSED (L1 <escalation_id>): path-guard-audit — mode=<rejection|advisory|unrecognised-anchor> — synthetic anchor <task_id> (no real task); closed informational [benign]`
 
 Then continue to the next escalation — the steps below apply only to records whose `task_id` is a real task.
+
+##### Misfiled tasks (the work belongs to another project — preview a refile, promote)
+
+**Class discriminator.** `category == "scope_violation"` on a real task, AND either:
+- a cross-repo admission-gate block: the summary starts `CROSS_REPO_MISFILE:` (the gate's fixed prefix, `orchestrator/src/orchestrator/cross_repo_gate.py::_misfile_text`); or
+- a misfile premise: the record's `detail` states that the task's work, not just a few extra files, belongs to another project's repository.
+
+Never decide it from `suggested_action`, which is advisory prose shared across classes. A record matched here never reaches the widening test below: a grant cannot move a task into another repository.
+
+**Disposition.** A refile moves the task into the other project, and only a human runs it (`/refile`); this rotation holds only the read-only preview. Find the owning project's root (the gate's `Owning project:` line, or the paths the record cites), then call:
+
+```python
+preview = mcp__fused-memory__refile_task_preview(
+    source_project_root=<project_root>,
+    source_task_id=int(esc["task_id"]),
+    dest_project_root=<owning project root>,
+    reason="misfiled: " + esc["summary"],
+)
+result = mcp__escalation__promote_to_l2(
+    task_id=esc["task_id"],
+    agent_role="escalation-watcher-auto",
+    member_ids=[esc["id"]],
+    root_cause="misfiled-task:" + esc["task_id"],
+    evidence=esc["detail"] + "\n\nRefile preview (refile_task_preview): " + json.dumps(preview),
+    options=[
+        "A: run /refile for " + esc["task_id"] + " into the previewed destination, close the source's listed escalations with their close args, re-run until complete",
+        "B: adopt an existing destination task with /refile ... dest_task_id=<id>",
+        "C: the task is not misfiled: re-scope it here instead",
+        "D: something else",
+    ],
+    summary="misfiled task " + esc["task_id"] + " — refile into another project",
+    category="scope_violation",
+)
+```
+
+When the owning project is unresolved, or the preview comes back `refused`, promote all the same, with the preview or the missing owner named in `evidence`.
+
+- **Never** `close_only` it as a widening, never `resume` it, and never grant files for it.
+- **Outcomes.** As for the residue branch: `created` or `updated` → digest line `PROMOTED (L2 <result['id']>): scope_violation — <task_id> — misfiled; refile preview attached`. A `members_already_clustered` refusal means a pending L2 already holds it. Any other refusal or error → leave the record pending and UNSTAMPED, and name it in the digest.
 
 ##### Any other `scope_violation`: probe the task before acting
 

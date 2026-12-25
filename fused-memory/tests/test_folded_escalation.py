@@ -1684,6 +1684,9 @@ _QUEUE_FILERS_OUTSIDE_THE_SWEEP: dict[str, str] = {
     'fused_memory.recon_state.bulk_reset_guard':
         'writes `task_id=None` records under a timestamped id and rate-limits '
         'in memory, so there is no anchor to squat',
+    'fused_memory.middleware.task_refile':
+        "only reads the source's pending escalations (`get_by_task`) and "
+        'files nothing, so there is no anchor to squat',
 }
 
 

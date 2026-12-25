@@ -174,6 +174,7 @@ from fused_memory.middleware.task_interceptor import (
     interceptor_write_succeeded,
     update_metadata_payload,
 )
+from fused_memory.middleware.task_refile import TaskRefile
 from fused_memory.middleware.task_text_write_guard import TASK_TEXT_FP_KEY, text_fp_of
 from fused_memory.middleware.trigger_chain_guard import trigger_chain_open_error
 from fused_memory.models.enums import (
@@ -287,6 +288,7 @@ from fused_memory.server.near_duplicate_guard import (
     resolve_topic_guard_clusters,
 )
 from fused_memory.server.read_deadline import ReadDeadline
+from fused_memory.server.refile_tools import register_refile_tools
 from fused_memory.server.rejected_write_recording import record_rejected_write
 from fused_memory.server.related_notes import (
     RELATED_NOTES_UNAVAILABLE_KEY,
@@ -9609,6 +9611,11 @@ def create_mcp_server(
             return resolve_main_checkout(project_root)
         except ValueError as e:
             return {'error': str(e), 'error_type': 'ValidationError'}
+
+    register_refile_tools(
+        mcp, TaskRefile(task_interceptor, _kp), normalize_root=_normalize_project_root,
+        resolve_agent=lambda agent_id, ctx: _resolve_identity(agent_id, None, ctx)[0].raw,
+    )
 
     def _reject_if_ticket_id(name: str, value: object) -> dict | None:
         """Return a ValidationError dict if ``value`` is a ticket-shaped id.

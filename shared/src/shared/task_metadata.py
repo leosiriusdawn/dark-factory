@@ -67,6 +67,7 @@ from shared.merge_retry_pending import MERGE_RETRY_PENDING_KEY, MergeRetryPendin
 from shared.pure_gate_provenance import PURE_GATE_FROM_KEY
 from shared.strand_conversion import STRAND_CONVERTED_METADATA_KEY, StrandConverted
 from shared.task_deferral import DeferralRecord
+from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
 
 __all__ = [
     'GATE_EPISODE_STAMP_KEYS',
@@ -1291,6 +1292,7 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'consumer_ref',
         'cross_repo',
         'cross_repo_project',
+        CROSS_REPO_REFILE_OF_KEY,
         'curator_action',
         'curator_justification',
         'dedupe_skipped',
@@ -1332,6 +1334,7 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         PURE_GATE_FROM_KEY,
         'reblock_guard',
         'recurrence',
+        REFILED_AS_KEY,
         'related_memory_ids',
         'related_tasks',
         'review_suggestions_not_filed',
