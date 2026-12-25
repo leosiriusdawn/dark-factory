@@ -343,6 +343,7 @@ def _scan_to_wire(scan: ScanInput) -> dict[str, Any]:
         'checks': _checks_to_wire(scan.checks),
         'complete': scan.complete,
         'red_test_modules': sorted(scan.red_test_modules),
+        'tree_task_ids': sorted(scan.tree_task_ids),
     }
 
 
@@ -371,7 +372,15 @@ def _scan_from_wire(data: object, at: str) -> ScanInput:
         checks=checks,
         complete=wire.field(row, at, 'complete', bool),
         red_test_modules=frozenset(wire.strings(row, at, 'red_test_modules')),
+        tree_task_ids=_later_strings(row, at, 'tree_task_ids'),
     ))
+
+
+def _later_strings(row: Mapping[str, Any], at: str, key: str) -> frozenset[str]:
+    """*row*'s *key*, a list of strings that rows written before it was added lack: absent reads as empty."""
+    if key not in row:
+        return frozenset()
+    return frozenset(wire.strings(row, at, key))
 
 
 def scan_verdict_to_wire(verdict: ScanVerdict) -> dict[str, Any]:
@@ -730,7 +739,7 @@ class _ScanAppliedChange:
             observation_id=wire.field(row, '', 'observation_id', str),
             verdict=verdict,
             evidence={rid: _evidence_from_wire(raw, f'evidence.{rid}') for rid, raw in raw_evidence.items()},
-            uncounted=_uncounted_from_row(row),
+            uncounted=_later_strings(row, '', 'uncounted_releases'),
         )
 
     def read(self) -> ChangeRow:
@@ -758,13 +767,6 @@ class _ScanAppliedChange:
             tables.cleared[rid] = member.tip
         elif verdict is MemberVerdict.RELEASED:
             _release(tables, rid, counted=rid not in self.uncounted)
-
-
-def _uncounted_from_row(row: Mapping[str, Any]) -> frozenset[str]:
-    """A scan_applied row's uncounted releases; a row written before task 12442 has none."""
-    if 'uncounted_releases' not in row:
-        return frozenset()
-    return frozenset(wire.strings(row, '', 'uncounted_releases'))
 
 
 @dataclass(frozen=True)

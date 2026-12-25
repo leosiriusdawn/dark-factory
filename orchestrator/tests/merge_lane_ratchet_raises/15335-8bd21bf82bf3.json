@@ -1,0 +1,30 @@
+{
+  "task_id": "15335",
+  "reason": "scan_known_red applies K2's second refusal, which the scan lacked: _outcome drops an open entry a task of the scanned tree owns (KnownRedBook.owned_by) and reports those checks as owned, and probes() skips owned checks as the control path gives them no probe",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_known_red.py",
+      "baseline": 38,
+      "current": 42
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_known_red.py::ScanBookOutcome::probes",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_known_red.py::_outcome",
+      "baseline": 9,
+      "current": 12
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7286,
+      "current": 7290
+    }
+  ]
+}

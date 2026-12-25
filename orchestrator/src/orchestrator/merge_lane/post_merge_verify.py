@@ -617,7 +617,7 @@ class _PostMergeVerify:
     def _member_task_ids(self) -> frozenset[str]:
         """Every task in the tested tree: its members when known, else the request and its chain links."""
         if self.schedule_tree is not None:
-            return frozenset(member.task_id for member in self.schedule_tree.tree.members)
+            return self.schedule_tree.tree.task_ids
         members = None if self.dispatch_facts is None else self.dispatch_facts.members
         return frozenset((self.task_id, *(() if members is None else members.task_ids)))
 
