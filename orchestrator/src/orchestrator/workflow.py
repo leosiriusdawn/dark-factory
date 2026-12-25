@@ -3013,10 +3013,9 @@ class TaskWorkflow:
         None instead of recovering when the diff is empty).
 
         Sibling keys such as ``memory_hints`` and ``_causation_id`` (added by
-        Stage-2 reconciliation after the workflow loaded ``self.task``) are
-        preserved via the ``_merge_fresh_metadata`` read-modify-write; a
-        pre-fix bare ``{'files': files}`` write clobbered them under a
-        whole-blob replace.
+        Stage-2 reconciliation after the workflow loaded ``self.task``)
+        survive because the write is a narrow merge of ``files`` alone, per
+        :meth:`_merge_fresh_metadata`.
 
         Directory-shaped entries from the merge diff (extension-less files like
         ``Dockerfile``, or non-allowlisted dotfiles like ``.gitignore``) are
@@ -3043,8 +3042,9 @@ class TaskWorkflow:
             log_context='done metadata files reconcile',
         )
         # Same merge policy as _merge_fresh_metadata: an unreadable backend
-        # (None) falls back to in-memory metadata for the write, never for
-        # the stamp's record of what the write overwrites.
+        # (None) falls back to in-memory metadata for the mirror and the
+        # files=None fallback, never for the stamp's record of what the write
+        # overwrites.
         merged = {**(self.task.get('metadata') or {}), **(backend or {})}
         if landed is not None:
             recorded = None if backend is None else declared_files(backend)
@@ -3061,10 +3061,11 @@ class TaskWorkflow:
     async def _persist_metadata_files(
         self, files: list[str] | None, *, log_context: str,
     ) -> list[str] | None:
-        """Read-modify-write ``metadata.files`` through :meth:`_merge_fresh_metadata`.
+        """Persist ``metadata.files`` through :meth:`_write_metadata_files`.
 
-        Sibling keys (``memory_hints``, ``_causation_id``) survive and backend
-        keys win on collision; the write itself is :meth:`_write_metadata_files`.
+        The :meth:`_merge_fresh_metadata` read supplies the ``files=None``
+        keep-what-the-backend-has fallback and the in-memory mirror, in which
+        backend keys win on collision; it is not the payload.
         """
         merged = await self._merge_fresh_metadata(
             self.task.get('metadata') or {}, log_context=log_context,
@@ -3076,27 +3077,31 @@ class TaskWorkflow:
     ) -> list[str] | None:
         """The one orchestrator-side write seam for ``metadata.files``.
 
-        *merged* is a fresh :meth:`_merge_fresh_metadata` read.  ``files=None``
-        means "uncomputable here; keep what the backend has".  The chosen list
-        is sanitized to file-level paths (``sanitize_files_for_persist``).
-        ``self.task['metadata']`` mirrors the payload only once the write lands,
-        so in-session reads never see a record the backend refused.  Any other
+        *merged* is a fresh :meth:`_merge_fresh_metadata` read.  It supplies the
+        ``files=None`` fallback ("uncomputable here; keep what the backend
+        has") and the in-memory mirror; it is not the payload, which is a
+        narrow merge of ``files`` alone.  The chosen list is sanitized to
+        file-level paths (``sanitize_files_for_persist``).
+        ``self.task['metadata']`` mirrors the write only once it lands, so
+        in-session reads never see a record the backend refused.  Any other
         exception propagates: each caller owns its failure policy.
         Returns the persisted list, or None (logged at WARNING with the
         failure's reason) when the write did not land.
         """
         chosen = (merged.get('files') or []) if files is None else files
-        merged['files'] = sanitize_files_for_persist(chosen)
+        sanitized = sanitize_files_for_persist(chosen)
         try:
-            await self.scheduler.update_task(self.task_id, merged, metadata_mode='merge')
+            await self.scheduler.update_task(
+                self.task_id, {'files': sanitized}, metadata_mode='merge',
+            )
         except MetadataWriteFailed as exc:
             logger.warning(
                 'Task %s: metadata.files=%s write did not land: %s',
-                self.task_id, merged['files'], exc,
+                self.task_id, sanitized, exc,
             )
             return None
-        self.task['metadata'] = merged
-        return merged['files']
+        self.task['metadata'] = {**merged, 'files': sanitized}
+        return sanitized
 
     def _stamp_landed_scope(
         self, landed: list[str], *, recorded: list[str] | None,
@@ -8371,7 +8376,7 @@ class TaskWorkflow:
             logger.warning(
                 'Task %s: failed to refresh metadata before %s write; '
                 'falling back to in-memory metadata '
-                '(memory_hints may be clobbered): %s',
+                '(the in-memory mirror may miss newer backend keys): %s',
                 self.task_id, log_context, exc,
             )
             return None
@@ -8426,14 +8431,22 @@ class TaskWorkflow:
         log_context: str,
         require_fresh: bool = False,
     ) -> dict:
-        """Read-modify-write helper: merge in-memory metadata with the backend's.
+        """The in-memory metadata overlaid with the backend's current blob.
 
         Fetches the backend's current task metadata and overlays it onto
         ``in_memory_metadata`` so that keys added after ``self.task`` was loaded
-        (e.g. ``memory_hints`` re-attached by Stage-2 reconciliation) survive the
-        next write.  Backend keys win on collision, which is the correct policy: a
+        (e.g. ``memory_hints`` re-attached by Stage-2 reconciliation) are not
+        lost.  Backend keys win on collision, which is the correct policy: a
         backend-side addition represents an external write that must not be
         discarded.
+
+        The result is the in-memory mirror (``self.task['metadata']``), and the
+        payload of a ``metadata_mode='replace'`` write, which must carry the
+        write-authority keys exactly as read.  It is never a merge payload: a
+        merge-mode writer sends only the keys it owns, because update_task
+        refuses some write-authority keys whenever they are carried, even
+        unchanged.  The contract is "Write-authority keys" in
+        ``fused-memory/src/fused_memory/server/agent_tool_descriptions.py``.
 
         If ``get_task`` fails, logs a warning containing ``log_context`` and falls
         back to ``in_memory_metadata`` alone.  Mirrors the boundary-normalisation
@@ -8457,11 +8470,12 @@ class TaskWorkflow:
                 rather than merely failing to update them.  Such a caller is
                 expected to catch and skip its write — no write is strictly safer
                 than an unverified whole-blob one.  Defaults to False, which
-                keeps the additive/merge-mode callers' best-effort behaviour
-                (their fallback is bounded to the keys actually supplied).
+                keeps the merge-mode callers' best-effort behaviour: their
+                payload is only the keys they own, so the fallback costs only
+                the mirror's freshness.
 
         Returns:
-            A new dict ready for counter-field assignment and persist.
+            A new dict: the refreshed in-memory mirror, or a replace payload.
 
         Raises:
             Exception: Only when ``require_fresh`` is True — the underlying
@@ -8517,17 +8531,16 @@ class TaskWorkflow:
 
         verdict = evaluate_no_plan(ledger, current_main_sha)
 
-        # Read-modify-write: see _merge_fresh_metadata for the merge policy.
-        new_metadata = await self._merge_fresh_metadata(
+        # The fresh read refreshes the mirror; the write carries only the
+        # ledger this site owns (see _merge_fresh_metadata).
+        fresh = await self._merge_fresh_metadata(
             metadata, log_context='no-plan counter',
         )
-        # In-memory ledger intentionally wins over any backend retry_ledger;
-        # the backend overlay above is only for non-counter keys (e.g. memory_hints).
-        new_metadata['retry_ledger'] = verdict.ledger.model_dump()
-        self.task['metadata'] = new_metadata
+        ledger_dump = verdict.ledger.model_dump()
+        self.task['metadata'] = {**fresh, 'retry_ledger': ledger_dump}
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=new_metadata, metadata_mode='merge',
+                self.task_id, metadata={'retry_ledger': ledger_dump}, metadata_mode='merge',
             )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(
@@ -8733,17 +8746,16 @@ class TaskWorkflow:
             self.config.max_consecutive_infra_resumes,
         )
 
-        # Read-modify-write: see _merge_fresh_metadata for the merge policy.
-        new_metadata = await self._merge_fresh_metadata(
+        # The fresh read refreshes the mirror; the write carries only the
+        # ledger this site owns (see _merge_fresh_metadata).
+        fresh = await self._merge_fresh_metadata(
             metadata, log_context='infra-resume thrash counter',
         )
-        # In-memory ledger intentionally wins over any backend retry_ledger;
-        # the backend overlay above is only for non-counter keys (e.g. memory_hints).
-        new_metadata['retry_ledger'] = verdict.ledger.model_dump()
-        self.task['metadata'] = new_metadata
+        ledger_dump = verdict.ledger.model_dump()
+        self.task['metadata'] = {**fresh, 'retry_ledger': ledger_dump}
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=new_metadata, metadata_mode='merge',
+                self.task_id, metadata={'retry_ledger': ledger_dump}, metadata_mode='merge',
             )
         except Exception as exc:  # counter can't be trusted; escalate.
             logger.warning(
@@ -8959,9 +8971,9 @@ class TaskWorkflow:
            the value, adopt it into the in-memory copy and return (no persist
            needed).
         4. **Stamp** — call ``time.time()``, write ``str(epoch)`` into the merged
-           ledger (preserving its other fields), update the in-memory task, and
-           best-effort persist via ``scheduler.update_task`` (wrapped in a logged
-           try/except).
+           ledger (preserving its other fields), refresh the in-memory mirror
+           from the read, and best-effort persist only ``retry_ledger`` via
+           ``scheduler.update_task`` (wrapped in a logged try/except).
 
         ζ (task 1887) consumes this value at ``MergeIntake.pop_next_pickable`` for aging-
         priority ordering and owns the ``enqueued_at`` fallback for legacy
@@ -8996,8 +9008,9 @@ class TaskWorkflow:
             self.task['metadata'] = new_metadata
             return float(legacy_existing)
 
-        # Slow-path: consult backend to adopt a persisted value and protect
-        # memory_hints on the subsequent write.
+        # Slow-path: consult backend to adopt a persisted value; the read also
+        # refreshes the mirror, while the write carries only retry_ledger
+        # (see _merge_fresh_metadata).
         fresh = await self._merge_fresh_metadata(
             metadata, log_context='merge_first_enqueued_at stamp',
         )
@@ -9017,11 +9030,10 @@ class TaskWorkflow:
         stamped = time.time()
         new_ledger = dict(fresh_ledger)
         new_ledger['merge_first_enqueued_at'] = str(stamped)
-        fresh['retry_ledger'] = new_ledger
-        self.task['metadata'] = fresh
+        self.task['metadata'] = {**fresh, 'retry_ledger': new_ledger}
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=fresh, metadata_mode='merge',
+                self.task_id, metadata={'retry_ledger': new_ledger}, metadata_mode='merge',
             )
         except Exception as exc:  # best-effort, log and proceed
             logger.warning(
@@ -9042,12 +9054,12 @@ class TaskWorkflow:
         jump straight back to the merge phase when the post-rebase worktree HEAD
         still equals ``branch_head``.
 
-        Mirrors :meth:`_stamp_first_merge_enqueue`'s durability contract: read
-        fresh backend metadata (via :meth:`_merge_fresh_metadata`) so a
-        concurrent write (``retry_ledger``, ``memory_hints``) is not clobbered,
-        update the in-memory task, and persist via ``scheduler.update_task``
-        inside a logged try/except. A persistence failure must never crash the
-        block/resume path.
+        Mirrors :meth:`_stamp_first_merge_enqueue`'s durability contract: the
+        write is a narrow merge carrying only ``merge_retry_pending``, which is
+        what keeps a concurrent write (``retry_ledger``, ``memory_hints``)
+        intact; a fresh read (via :meth:`_merge_fresh_metadata`) refreshes the
+        in-memory mirror; the persist runs inside a logged try/except. A
+        persistence failure must never crash the block/resume path.
         """
         try:
             rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
@@ -9078,13 +9090,15 @@ class TaskWorkflow:
         fresh = await self._merge_fresh_metadata(
             metadata, log_context='merge_retry_pending stamp',
         )
-        fresh[MERGE_RETRY_PENDING_KEY] = merge_retry_pending_stamp(
+        stamp = merge_retry_pending_stamp(
             branch_head=branch_head, base_sha=base_sha,
             recorded_at=datetime.now(UTC),
         )
-        self.task['metadata'] = fresh
+        self.task['metadata'] = {**fresh, MERGE_RETRY_PENDING_KEY: stamp}
         try:
-            await self.scheduler.update_task(self.task_id, metadata=fresh, metadata_mode='merge')
+            await self.scheduler.update_task(
+                self.task_id, metadata={MERGE_RETRY_PENDING_KEY: stamp}, metadata_mode='merge',
+            )
         except Exception as exc:  # durability best-effort, never fatal
             logger.warning(
                 'Task %s: failed to persist merge_retry_pending stamp '

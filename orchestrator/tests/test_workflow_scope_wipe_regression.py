@@ -90,10 +90,9 @@ async def test_unchanged_lock_set_heals_wiped_metadata_files(tmp_path: Path):
 
     assert result.applied
     assert fs.blast_radius_calls == []
-    payload = _persisted(fs)
-    assert payload['files'] == _PLAN_FILES
-    assert payload['memory_hints'] == _HINTS
+    assert _persisted(fs) == {'files': _PLAN_FILES}
     assert wf.task['metadata']['files'] == _PLAN_FILES
+    assert wf.task['metadata']['memory_hints'] == _HINTS
 
 
 @pytest.mark.asyncio
@@ -213,6 +212,5 @@ async def test_scope_grant_on_a_diverged_record_writes_files_once(tmp_path: Path
 
     assert result.applied
     assert fs.blast_radius_calls == []
-    payload = _persisted(fs)
-    assert payload['files'] == _PLAN_FILES
-    assert payload['memory_hints'] == _HINTS
+    assert _persisted(fs) == {'files': _PLAN_FILES}
+    assert wf.task['metadata']['memory_hints'] == _HINTS
