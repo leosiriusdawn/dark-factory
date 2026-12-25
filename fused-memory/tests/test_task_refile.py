@@ -31,6 +31,7 @@ from _fm_cancel_children_stack import (
 )
 from shared.cancel_dispositions import REASON_MAX_CHARS
 from shared.task_refile import CROSS_REPO_REFILE_OF_KEY
+from shared.task_transitions import ActorClass
 
 pytestmark = pytest.mark.medium
 
@@ -210,7 +211,9 @@ async def test_a_source_that_is_done_or_running_is_refused(
     build_stack: StackBuilder, status: str,
 ) -> None:
     world = await _world(build_stack)
-    await world.stack.backend.set_task_status(world.source, status, world.a.root)
+    await world.stack.backend.set_task_status(
+        world.source, status, world.a.root, actor=ActorClass.HUMAN,
+    )
     await _refused(world, 'source_status_not_refileable')
 
 

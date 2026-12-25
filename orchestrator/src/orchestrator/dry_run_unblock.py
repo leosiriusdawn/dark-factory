@@ -298,6 +298,8 @@ _ALLOWED_TOOLS: list[str] = [
     'mcp__fused-memory__search',
     'mcp__fused-memory__get_task',
     'mcp__fused-memory__get_tasks',
+    # Read-only: a misfiled task's diagnosis names the refile it would take (task 3124).
+    'mcp__fused-memory__refile_task_preview',
 ]
 
 # With no settings file read, these denies guard against allow rules from
@@ -328,6 +330,10 @@ _DISALLOWED_TOOLS: list[str] = declare_surface('investigator', visible=_ALLOWED_
     # would falsify it.
     'mcp__fused-memory__consolidate_memories',
     'mcp__fused-memory__remove_task',
+    # Creating writes (task 3124): reify 5638's declared read-only dry run filed a
+    # task through submit_task, and refile_task creates one in another project.
+    'mcp__fused-memory__submit_task',
+    'mcp__fused-memory__refile_task',
 ])
 
 _GRANTED_TOOLS_LINE: str = (

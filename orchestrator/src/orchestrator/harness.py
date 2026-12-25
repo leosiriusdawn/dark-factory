@@ -937,6 +937,8 @@ _WATCHER_ALLOWED_TOOLS: list[str] = [
     # Read-only status batch read; 9 of 295 rotations called it (PRD
     # tool-surface-slimming D2).
     'mcp__fused-memory__get_statuses',
+    # Read-only: the scope_violation misfile branch previews a refile (task 3124).
+    'mcp__fused-memory__refile_task_preview',
     # Read-only ticket_failure probe (task 5255): the failed ticket's
     # candidate_json payload, and an exact metadata lookup that also sees
     # deferred and cancelled tasks, which search_tasks does not.
