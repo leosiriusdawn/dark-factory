@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import fixed_prompt, start_session
 from shared.cli_invoke import CRASH_RECOVERY_RESUME_PROMPT, PROGRESS_TIMEOUT_RESUME_PROMPT
 
@@ -571,7 +572,7 @@ class TestInvokeResumesConsumesFields:
             # (both are MagicMock under the spec_set config, but dict.update semantics
             # on non-dict mocks are undefined — bypass to keep the test focused).
             with patch.object(wf, '_build_agent_env', return_value=None):
-                await wf._invoke(IMPLEMENTER, fixed_prompt('test-prompt'), tmp_path)
+                await wf._invoke(IMPLEMENTER, fixed_prompt('test-prompt'), tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         # The resume-selection block must have passed the stashed session id
         call_kwargs = mock_iwcr.call_args.kwargs
@@ -610,7 +611,7 @@ class TestInvokeResumesConsumesFields:
         with patch('orchestrator.workflow.invoke_with_cap_retry', new_callable=AsyncMock) as mock_iwcr:
             mock_iwcr.return_value = resume_result
             with patch.object(wf, '_build_agent_env', return_value=None):
-                await wf._invoke(IMPLEMENTER, fixed_prompt('test-prompt'), tmp_path)
+                await wf._invoke(IMPLEMENTER, fixed_prompt('test-prompt'), tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         call_kwargs = mock_iwcr.call_args.kwargs
         assert call_kwargs.get('resume_session_id') is None, (
@@ -641,7 +642,7 @@ async def _invoke_recording(wf: TaskWorkflow, tmp_path: Path, prompt_text: str) 
         patch('orchestrator.workflow.invoke_agent', new=fake),
         patch.object(wf, '_build_agent_env', return_value=None),
     ):
-        await wf._invoke(IMPLEMENTER, fixed_prompt(prompt_text), tmp_path)
+        await wf._invoke(IMPLEMENTER, fixed_prompt(prompt_text), tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
     return seen
 
 

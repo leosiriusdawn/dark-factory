@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
@@ -272,6 +273,9 @@ def _make_granting_steward(
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             if during_the_wait:
                 assert isinstance(queue, _EntryScanSignallingQueue), 'during_the_wait needs an _EntryScanSignallingQueue'
@@ -495,7 +499,7 @@ class TestStatusPreservationOnResume:
 
         workflow.briefing.build_resume_prompt = build_resume_prompt  # type: ignore[method-assign]
 
-        async def invoke_building_twice(role, build_prompt, cwd, output_schema=None):
+        async def invoke_building_twice(role, build_prompt, cwd, output_schema=None, **_kwargs):
             await build_prompt()
             assert workflow.artifacts is not None
             plan = workflow.artifacts.read_plan()
@@ -978,7 +982,7 @@ class TestStatusPreservationOnResume:
 
         monkeypatch.setattr(workflow.briefing, 'build_resume_prompt', build_resume_prompt)
 
-        async def invoke_taking_a_turn(role, build_prompt, cwd, output_schema=None):
+        async def invoke_taking_a_turn(role, build_prompt, cwd, output_schema=None, **_kwargs):
             await build_prompt()
             return AgentResult(success=True, output='', turns=2)
 
@@ -1607,7 +1611,7 @@ class TestRealPromptPassedToCliInvokeOnResume:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ) as mock_cap_retry:
-            await workflow._invoke(IMPLEMENTER, fixed_prompt('REAL TASK PROMPT'), cwd)
+            await workflow._invoke(IMPLEMENTER, fixed_prompt('REAL TASK PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
         assert mock_cap_retry.await_args is not None, 'await_args must not be None'
@@ -1667,7 +1671,7 @@ class TestStartupGraceSecsReachesWatchdog:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ) as mock_cap_retry:
-            await workflow._invoke(IMPLEMENTER, fixed_prompt('PROMPT'), cwd)
+            await workflow._invoke(IMPLEMENTER, fixed_prompt('PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
         assert mock_cap_retry.await_args is not None, 'await_args must be set after one await'

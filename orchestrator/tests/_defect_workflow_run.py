@@ -55,6 +55,9 @@ def _deferring_steward(run: DefectRun) -> type:
         def set_wip_probe(self, probe) -> None:
             self._delegate.set_wip_probe(probe)
 
+        def set_cause_resolver(self, resolver) -> None:
+            self._delegate.set_cause_resolver(resolver)
+
         async def start(self) -> None:
             await self._delegate.start()
 

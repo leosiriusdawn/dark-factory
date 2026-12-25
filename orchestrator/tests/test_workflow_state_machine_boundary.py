@@ -48,6 +48,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 
 # Cross-module reuse — conftest.py injects orchestrator/tests onto sys.path
 # (see test_workflow_terminal_report.py for the same precedent). ``_make``
@@ -434,6 +435,13 @@ def _exit_contract_records(
         if r.name == _EXIT_CONTRACT_LOGGER
         and getattr(r, 'exit_contract_verdict', None) == verdict
     ]
+
+
+def _row_id_answering_event_store() -> MagicMock:
+    """An event store whose emit answers a row id, as EventStore.emit does; the replan records the review row's id."""
+    event_store = MagicMock()
+    event_store.emit.return_value = 1
+    return event_store
 
 
 def _exit_contract_events(event_store: MagicMock) -> list[dict]:
@@ -1104,7 +1112,7 @@ class TestStateMachineLegalityAndConsistency:
             config, git_ops, task_assignment, monkeypatch,
             BlastRadiusResult(applied=False, repend_error=dead),
         )
-        event_store = MagicMock()
+        event_store = _row_id_answering_event_store()
         workflow.event_store = event_store
         queue = EscalationQueue(tmp_path / 'esc')
         workflow.escalation_queue = queue
@@ -1143,7 +1151,7 @@ class TestStateMachineLegalityAndConsistency:
             config, git_ops, task_assignment, monkeypatch,
             BlastRadiusResult(applied=False),
         )
-        event_store = MagicMock()
+        event_store = _row_id_answering_event_store()
         workflow.event_store = event_store
         caplog.set_level(logging.WARNING, logger=_EXIT_CONTRACT_LOGGER)
 
@@ -2217,7 +2225,7 @@ async def _invoke_probe(
         new_callable=AsyncMock,
         return_value=AgentResult(success=True, output=''),
     ) as mock_cap_retry:
-        await workflow._invoke(role, fixed_prompt('PROMPT'), cwd)
+        await workflow._invoke(role, fixed_prompt('PROMPT'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
     assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
     assert mock_cap_retry.await_args is not None

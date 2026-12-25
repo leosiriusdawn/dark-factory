@@ -95,6 +95,7 @@ class RejoinWorkflowRig:
             self.artifacts.init(wf.task_id, 'T', 'd', base_commit=self.head)
         wf.escalation_queue = self.escalations = EscalationQueue(self.escalations_dir)
         wf.event_store = self.event_store = MagicMock()
+        self.event_store.emit.return_value = 1
         wf.config.unblock_auto.enabled = False
         wf.config.max_merge_retries = 1
         wf.config.max_pre_merge_retries = 1

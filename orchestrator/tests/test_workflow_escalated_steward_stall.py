@@ -381,6 +381,9 @@ def _make_silent_steward() -> type:
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             pass
 
@@ -425,6 +428,9 @@ def _make_dismiss_and_publish_steward(
 
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
+
+        def set_cause_resolver(self, resolver) -> None:
+            pass
 
         async def _give_up(self) -> None:
             await asyncio.sleep(delay)
@@ -946,6 +952,9 @@ def _make_slow_healthy_steward(
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def _give_up(self) -> None:
             await asyncio.sleep(delay)
             _dismiss_pending_l0s(
@@ -1167,6 +1176,9 @@ def _make_progressing_steward(
 
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
+
+        def set_cause_resolver(self, resolver) -> None:
+            pass
 
         async def _work(self) -> None:
             t0 = asyncio.get_running_loop().time()
@@ -1438,6 +1450,9 @@ def _make_limit_waiting_steward(
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def _work(self) -> None:
             with bound_ledger(self.metrics.limit_waits), waiting(SpanKind.LIMIT_WAIT):
                 await asyncio.sleep(wait)
@@ -1584,6 +1599,9 @@ def _make_silent_marking_steward(
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             pass
 
@@ -1689,6 +1707,9 @@ def _make_reescalating_steward(queue: EscalationQueue, task_id: str) -> type:
 
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
+
+        def set_cause_resolver(self, resolver) -> None:
+            pass
 
         async def start(self) -> None:
             l1 = _submit_l1(queue, task_id)

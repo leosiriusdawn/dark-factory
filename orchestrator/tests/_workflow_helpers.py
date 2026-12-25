@@ -794,6 +794,9 @@ def _make_resolving_steward(queue: EscalationQueue, task_id: str) -> type:
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def start(self) -> None:
             pending = queue.get_by_task(task_id, status='pending', level=0)
             assert pending, 'expected at least one pending L0 escalation to resolve'
@@ -833,6 +836,9 @@ def _make_status_setting_steward(
 
         def set_wip_probe(self, probe) -> None:
             self._wip_probe = probe
+
+        def set_cause_resolver(self, resolver) -> None:
+            pass
 
         async def start(self) -> None:
             pending = queue.get_by_task(task_id, status='pending', level=0)

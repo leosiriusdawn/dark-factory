@@ -27,11 +27,13 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import fixed_prompt
 from shared.claude_runner import TranscriptWatch, run_cli_subprocess
 from shared.cli_result import is_timed_out_with_progress, is_zero_output_timeout
@@ -510,11 +512,12 @@ class TestB3ResumeAcrossWall:
         def spy_write(
             session_id: str, role: str, started_at: str,
             task_id: str | None = None, resume_count: int = 0,
+            trigger: Mapping | None = None,
         ) -> None:
             sidecar_calls.append({'session_id': session_id, 'role': role})
             original_write(
                 session_id, role, started_at,
-                task_id=task_id, resume_count=resume_count,
+                task_id=task_id, resume_count=resume_count, trigger=trigger,
             )
 
         wf.artifacts.write_agent_session = spy_write  # type: ignore[method-assign]
@@ -524,7 +527,7 @@ class TestB3ResumeAcrossWall:
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
             mock_iwcr.return_value = success_result
-            await wf._invoke(IMPLEMENTER, fixed_prompt('test-prompt'), tmp_path)
+            await wf._invoke(IMPLEMENTER, fixed_prompt('test-prompt'), tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         # resume_session_id passed to invoke_with_cap_retry
         assert mock_iwcr.call_args is not None, 'Expected invoke_with_cap_retry to be called'

@@ -8015,6 +8015,62 @@ past means the reserve is released now, until `next_reset`:
 uv run --project shared python -c "from datetime import UTC, datetime; from shared.config_models import UsageCapConfig; from shared.account_reserve import config_event_details; r = UsageCapConfig(accounts_file='config/usage-accounts.yaml').reserve; print(config_event_details(r, datetime.now(UTC)) if r else 'no reserve: block')"
 ```
 
+### What caused an agent session
+
+Every task-scoped agent session writes one `invocation_end` row to `runs.db`,
+and since task 12339 its `data['trigger']` says what caused the session. The
+shape and the closed vocabulary (`TriggerKind`, `SpawnSite`, `SITE_KINDS`) are
+`shared/src/shared/session_trigger.py::SessionTrigger`. The payload is flat: the
+`kind`, its references, the `site` that started the session, and
+`resumed_session_id`. A row without a `trigger` predates task 12339. It reads
+as *not recorded*, never as `first_attempt` or `unclassified`.
+
+| Kind | What started the session | References |
+|---|---|---|
+| `first_attempt` | the task's forward path, before any rework | none |
+| `task_verify_red` | a red task verify, answered by the debugger | `event_id`: the `task_verify_red` row |
+| `review_issues` | review issues: blocking ones replan, then the implementer runs; suggestions are amended | `review_cycle`, and `event_id`: the `review_completed` row when one exists |
+| `merge_red` | a blocked merge, whose L0 the steward answers | `merge_request_id`, and `event_id`: the `merge_blocked` row |
+| `escalation` | an escalation: the steward handling it, or the implementer resumed after its ruling | `escalation_ids` |
+| `conflict` | a merge conflict, answered by the merger | `merge_request_id` at `merger_conflict`; `event_id`, the `dispatch_base_conflict` row when one exists, at `merger_settle` |
+| `unclassified` | no recordable cause: a dry-run unblock investigation, the contested scope-drift follow-up, an escalation resume with no known ids, a resume whose sidecar recorded no trigger | none |
+
+**The pass cause.** Forward-path sites, such as the architect planning or
+revising, implementer iterations, the judge and the reviewers, record the task's
+current pass cause, not a cause of their own. That cause is `first_attempt`
+until a rework cause replaces it: review issues, an escalation resume or a
+blocked merge. It is persisted as `session_cause.json` in the task root, so it
+survives a redispatch.
+
+**Resumes.** A resumed session records the trigger of the session it resumes,
+plus `resumed_session_id`. That covers a crash-recovery resume from the
+`agent_session.json` sidecar, the progress-timeout ceiling-kill resume and the
+MCP-loss recovery resume. The sidecar has carried the trigger since schema v3,
+so a sidecar written before that resumes as `unclassified` at
+`resume_without_recorded_trigger`. A resume vetoed for a lost transcript
+dispatches fresh and records its call site's own trigger.
+
+**Revalidation.** A requeue revalidation records `architect_plan_revision`. A
+growth revalidation (task 5732) records `architect_growth_revalidation`, and so
+does its done-step integrity remedy pass.
+
+**Reading it.** `scripts/session_trigger_spend.py` is strictly read-only. Its
+queries are `shared/src/shared/runs_read/session_triggers.py`.
+
+```bash
+python3 scripts/session_trigger_spend.py task <TASK_ID> --project-root <MAIN_CHECKOUT>
+python3 scripts/session_trigger_spend.py caused-by --event-id <ROW_ID> --project-root <MAIN_CHECKOUT>
+python3 scripts/session_trigger_spend.py caused-by --escalation-id <ESC_ID> --project-root <MAIN_CHECKOUT>
+python3 scripts/session_trigger_spend.py caused-by --merge-request-id <REQUEST_ID> --project-root <MAIN_CHECKOUT>
+python3 scripts/session_trigger_spend.py caused-by --review-cycle <N> --task <TASK_ID> --project-root <MAIN_CHECKOUT>
+```
+
+`task` prints the sessions, cost, duration and tokens per kind, plus a
+`not recorded` line. `caused-by` lists the matching sessions with role, site,
+cost, duration and tokens. `--db <runs.db>` replaces `--project-root`, and
+`--json` emits one object. Exit 1: no session matches. Exit 3: the path is not a
+readable `runs.db`, or a row breaks the trigger invariants.
+
 ### Per-write telemetry (duration + tokens)
 
 Every Layer-2 `backend_ops` row in the fused-memory write journal records how

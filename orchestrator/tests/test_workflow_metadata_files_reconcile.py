@@ -1105,7 +1105,7 @@ def _widening_replan(wf: TaskWorkflow, new_file: str) -> AsyncMock:
     resets ``prerequisites`` to ``[]`` (mirrors what a real replanning
     architect leaves in plan.json for a single-file widen)."""
 
-    async def _side_effect(_reviews) -> None:
+    async def _side_effect(_reviews, **_kwargs) -> None:
         assert wf.artifacts is not None
         plan = wf.artifacts.read_plan()
         plan['files'] = [*plan.get('files', []), new_file]

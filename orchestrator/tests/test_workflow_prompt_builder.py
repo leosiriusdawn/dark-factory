@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER, DIRECT_REVIEW_CAUSE
 from shared.testing import make_gate_mock
 from shared.usage_gate import AccountVerdict
 
@@ -259,7 +260,7 @@ class TestInvokeTakesABuilder:
             ) as iwcr,
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, builder, tmp_path)
+            await wf._invoke(IMPLEMENTER, builder, tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         kwargs = iwcr.call_args.kwargs
         assert kwargs['build_prompt'] is builder
@@ -315,7 +316,7 @@ class TestInvokeTakesABuilder:
                 match=rf'\[{re.escape(IMPLEMENTER.name)}\].*declined the first dispatch',
             ),
         ):
-            await wf._invoke(IMPLEMENTER, builder, tmp_path)
+            await wf._invoke(IMPLEMENTER, builder, tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         inv.assert_not_awaited()
 
@@ -329,7 +330,7 @@ def _invoke_building_twice(wf: TaskWorkflow, between_builds: Callable[[TaskArtif
     artifacts = wf.artifacts
     assert artifacts is not None
 
-    async def fake_invoke(role, build_prompt, cwd, output_schema=None):
+    async def fake_invoke(role, build_prompt, cwd, output_schema=None, **_kwargs):
         await build_prompt()
         between_builds(artifacts)
         await build_prompt()
@@ -429,7 +430,7 @@ _PLAN_RENDERING_SITES = {
     ),
     'amender': _PlanRenderingSite(
         'build_amender_prompt', _keyword_plan, _amendable,
-        lambda wf: wf._amend([{'id': 's-1', 'text': 'tidy'}], amendment_round=1),
+        lambda wf: wf._amend([{'id': 's-1', 'text': 'tidy'}], amendment_round=1, cause=DIRECT_REVIEW_CAUSE),
     ),
 }
 

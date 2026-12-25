@@ -76,7 +76,7 @@ async def test_iteration_stamp_keeps_the_authored_fingerprint(
 
 def _wiping_replan(wf: TaskWorkflow) -> AsyncMock:
     """A replan whose create_plan() rewrote plan.json from scratch."""
-    async def _side_effect(_reviews) -> None:
+    async def _side_effect(_reviews, **_kwargs) -> None:
         assert wf.artifacts is not None
         wf.artifacts.write_plan(_plan(wf.task_id))
 

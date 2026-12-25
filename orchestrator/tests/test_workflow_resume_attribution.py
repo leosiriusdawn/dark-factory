@@ -91,6 +91,9 @@ def _make_background_resolving_steward(
         def set_wip_probe(self, probe) -> None:
             pass
 
+        def set_cause_resolver(self, resolver) -> None:
+            pass
+
         async def _chain(self) -> None:
             await asyncio.sleep(0.05)
             for esc in queue.get_by_task(TASK_ID, status='pending', level=0):

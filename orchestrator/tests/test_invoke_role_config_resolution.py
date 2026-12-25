@@ -49,6 +49,7 @@ import pytest
 import yaml
 from _codex_login_fixture import exported_codex_home
 from _git_fixtures import LIB_FUNCTION_SEED, seed_repo
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import FakeBriefing, FakeMcp, FakeScheduler, fixed_prompt
 from shared.roles import RoleName
 
@@ -150,7 +151,7 @@ async def _invoke_probe(role, config, git_ops, task_assignment):
         new_callable=AsyncMock,
         return_value=AgentResult(success=True, output=''),
     ) as mock_cap_retry:
-        await workflow._invoke(role, fixed_prompt('p'), cwd)
+        await workflow._invoke(role, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
     assert mock_cap_retry.await_count == 1, 'invoke_with_cap_retry must be called once'
     assert mock_cap_retry.await_args is not None, 'await_args must be set after one await'
@@ -570,7 +571,7 @@ class TestCapstoneHotReloadFlipsSimpleTaskModel:
             new_callable=AsyncMock,
             return_value=AgentResult(success=True, output=''),
         ) as mock_cap_retry:
-            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), wt_info.path)
+            await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), wt_info.path, trigger=DIRECT_INVOKE_TRIGGER)
 
         assert mock_cap_retry.await_count == 1
         assert mock_cap_retry.await_args is not None, 'await_args must be set after one await'

@@ -28,6 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from _orch_helpers import pydantic_spec
 from _recording_event_store import _RecordingEventStore
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import fixed_prompt
 from shared.billing_mode import BillingMode
 from shared.process_cost import ProcessCostBasis
@@ -151,7 +152,7 @@ class TestInvocationEndTruthfulTelemetry:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         invocation_end_entries = [
             entry for (etype, entry) in rec.events if etype == EventType.invocation_end
@@ -181,7 +182,7 @@ class TestInvocationEndTruthfulTelemetry:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
         entries = [entry for (etype, entry) in rec.events if etype == EventType.invocation_end]
         assert len(entries) == 1, f'expected exactly one invocation_end event; got {rec.events!r}'
         return entries[0]['data']
@@ -287,7 +288,7 @@ class TestInvocationRecordsModelIdAndCeilingKills:
             patch('orchestrator.workflow.invoke_with_cap_retry', new=mock_invoke),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         invoke_kw = mock_invoke.call_args.kwargs
         assert invoke_kw['max_budget_usd'] == _BUDGET_CEILING
@@ -400,7 +401,7 @@ class TestInvocationEndRecordsCostBasis:
             patch('orchestrator.workflow.invoke_with_cap_retry', new=AsyncMock(return_value=result)),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
         entries = [entry for (etype, entry) in rec.events if etype == EventType.invocation_end]
         assert len(entries) == 1, f'expected exactly one invocation_end event; got {rec.events!r}'
         return entries[0]['data']
@@ -443,7 +444,7 @@ class TestInvokeForwardsProgressExtensionParams:
             ),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('x'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         mock_invoke_with_cap_retry.assert_awaited_once()
         call_kwargs = mock_invoke_with_cap_retry.call_args.kwargs
@@ -488,7 +489,7 @@ class TestInvokeBillingMode:
         )
 
         with patch('orchestrator.workflow.invoke_with_cap_retry', new=mock_invoke):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
 
         entries = [entry for (etype, entry) in rec.events if etype == EventType.invocation_end]
         assert len(entries) == 1, f'expected exactly one invocation_end event; got {rec.events!r}'
@@ -571,7 +572,7 @@ class TestInvocationRecordsResumeProvenance:
             patch('orchestrator.workflow.invoke_with_cap_retry', new=AsyncMock(return_value=result)),
             patch.object(wf, '_build_agent_env', return_value=None),
         ):
-            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path)
+            await wf._invoke(IMPLEMENTER, build_prompt=fixed_prompt('p'), cwd=tmp_path, trigger=DIRECT_INVOKE_TRIGGER)
         return rec, cost_store
 
     @staticmethod

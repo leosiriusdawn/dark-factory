@@ -34,6 +34,7 @@ import pytest
 from _git_fixtures import RepoSeed, seed_repo
 from _iteration_log_fixtures import disk_lines, seed_implementer_round, write_raw_lines
 from _orch_helpers import pydantic_spec
+from _session_trigger_doubles import DIRECT_REVIEW_CAUSE
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.artifacts import Amendment, DebuggerAttempt, ImplementerIteration, TaskArtifacts
@@ -294,7 +295,7 @@ class TestAmendWriterTruthfulCommit:
         )
 
         in_scope = [{'file': 'lib.py', 'suggestion': 'tidy'}]
-        ok = await workflow._amend(in_scope, amendment_round=1)
+        ok = await workflow._amend(in_scope, amendment_round=1, cause=DIRECT_REVIEW_CAUSE)
         assert ok is True
 
         entries, _ = artifacts.read_iteration_entries()
@@ -324,7 +325,7 @@ class TestAmendWriterTruthfulCommit:
         workflow._invoke = AsyncMock(side_effect=_commit_effect)  # type: ignore[method-assign]
 
         in_scope = [{'file': 'lib.py', 'suggestion': 'tidy'}]
-        ok = await workflow._amend(in_scope, amendment_round=1)
+        ok = await workflow._amend(in_scope, amendment_round=1, cause=DIRECT_REVIEW_CAUSE)
         assert ok is True
 
         head = await workflow._get_head_commit()

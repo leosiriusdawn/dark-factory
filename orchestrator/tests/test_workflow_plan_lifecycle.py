@@ -26,6 +26,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from _orch_helpers import pydantic_spec
 from _plan_model_helpers import read_model
+from _session_trigger_doubles import DIRECT_REVIEW_CAUSE
 from shared.cli_result import AgentResult, CliSubtype
 
 from orchestrator.artifacts import (
@@ -423,7 +424,7 @@ class TestThePostReviewReplan:
         scene.script([add_step('step-3')], result=cut_off_at_max_turns)
         scene.script([])
 
-        outcome = await scene.wf._apply_review_replan(review_feedback())
+        outcome = await scene.wf._apply_review_replan(review_feedback(), cause=DIRECT_REVIEW_CAUSE)
 
         assert outcome is WorkflowOutcome.BLOCKED
         scene.briefing.build_replan_prompt.assert_awaited_once()
@@ -447,7 +448,7 @@ class TestThePostReviewReplan:
     ):
         scene.script(replan)
 
-        outcome = await scene.wf._apply_review_replan(review_feedback())
+        outcome = await scene.wf._apply_review_replan(review_feedback(), cause=DIRECT_REVIEW_CAUSE)
 
         assert outcome is None
         assert scene.invocations == 1
@@ -463,7 +464,7 @@ class TestThePostReviewReplan:
     async def test_a_replan_that_leaves_the_plan_untouched_keeps_it_stamped(self, scene: Scene):
         scene.script([])
 
-        outcome = await scene.wf._apply_review_replan(review_feedback())
+        outcome = await scene.wf._apply_review_replan(review_feedback(), cause=DIRECT_REVIEW_CAUSE)
 
         assert outcome is None
         scene.briefing.build_plan_completion_prompt.assert_not_awaited()
@@ -474,7 +475,7 @@ class TestThePostReviewReplan:
     async def test_a_replan_that_empties_the_steps_blocks(self, scene: Scene):
         scene.script([create])
 
-        outcome = await scene.wf._apply_review_replan(review_feedback())
+        outcome = await scene.wf._apply_review_replan(review_feedback(), cause=DIRECT_REVIEW_CAUSE)
 
         assert outcome is WorkflowOutcome.BLOCKED
         scene.briefing.build_plan_completion_prompt.assert_not_awaited()

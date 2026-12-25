@@ -52,6 +52,7 @@ import pytest
 from _code_default_hatch import require_code_default_config
 from _git_fixtures import LIB_FUNCTION_SEED, RepoSeed, seed_repo
 from _orch_helpers import wait_responsive
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import (
     FakeBriefing,
     FakeMcp,
@@ -700,7 +701,7 @@ async def _make_resumed_workflow(
 
 async def _invoke(workflow: TaskWorkflow, role, cwd: Path) -> AgentResult:
     """The one place this file drives the private ``TaskWorkflow._invoke``."""
-    return await workflow._invoke(role, fixed_prompt('p'), cwd)
+    return await workflow._invoke(role, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 async def _drive_resumed_invoke(
@@ -2284,10 +2285,10 @@ async def test_b11_v1_sidecar_adopts_via_plan_and_rewrites_v2(
     # Resumed against the PRIOR id (not a fresh uuid).
     assert cap.kwargs['resume_session_id'] == session_id
     assert f'resuming prior session {session_id}' in caplog.text
-    # The next sidecar write self-upgrades v1 → v2, preserving the session id.
+    # The next sidecar write self-upgrades v1 to the current version, preserving the session id.
     rewritten = cap.sidecar_midflight
     assert rewritten is not None
-    assert rewritten.schema_version == 2
+    assert rewritten.schema_version == 3
     assert rewritten.task_id == str(task_id)
     assert rewritten.session_id == session_id
 

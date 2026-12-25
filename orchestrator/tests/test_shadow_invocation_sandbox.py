@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 import pytest_asyncio
 from _git_fixtures import seed_repo
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import FakeBriefing, FakeScheduler, _make_git_ops, fixed_prompt
 from shared.cli_result import AgentResult
 from shared.testing_cli_runner import RecordingRunner, canned_claude_result, pin_claude_binary
@@ -108,7 +109,7 @@ async def _dispatched_kwargs(
     )
     workflow.worktree = cell.worktree
 
-    await workflow._invoke(role, fixed_prompt('P'), cell.worktree)
+    await workflow._invoke(role, fixed_prompt('P'), cell.worktree, trigger=DIRECT_INVOKE_TRIGGER)
 
     assert len(recorded) == 1, f'expected one invoke_agent dispatch, got {len(recorded)}'
     return recorded[0]

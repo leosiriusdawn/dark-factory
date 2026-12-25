@@ -30,6 +30,7 @@ from _invoke_probe_fixtures import task_assignment as task_assignment
 from _markup_helpers import closer, param_opener
 from _markup_records import residue_record
 from _markup_sink_rig import LossRecorder
+from _session_trigger_doubles import DIRECT_INVOKE_TRIGGER
 from _workflow_helpers import _config, _make_transcript_workflow, fixed_prompt
 from escalation.queue import EscalationQueue
 from shared.project_layout import escalation_queue_dir
@@ -52,7 +53,7 @@ async def workflow_with_artifacts(git_repo, git_ops, task_assignment):
 
 
 async def invoke_simple_task(workflow, cwd: Path) -> AgentResult:
-    return await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd)
+    return await workflow._invoke(SIMPLE_TASK, fixed_prompt('p'), cwd, trigger=DIRECT_INVOKE_TRIGGER)
 
 
 def give_an_outbox(workflow) -> None:
