@@ -7,12 +7,14 @@ like a dead endpoint. The fake saturates at the transport layer, so the real
 fan-out seam (``first_success``, the shielded exchange, ``safe_gather_result``)
 is exercised rather than stubbed.
 
-Scenarios on ``shared/src/shared/testing_virtual_clock.py::virtual_clock_test``
-are there because each decides that the pool budget expires before its
-enclosing deadline: on the host clock a stall can expire that deadline before
-the pool's own failure is observed. A scenario's ``_HOST_STALL_SECONDS`` stall
-is what pins that. The route scenarios reach the app through
-``httpx.ASGITransport`` because TestClient's portal loop runs on the host clock.
+Route, probe and sampler scenarios run on
+``shared/src/shared/testing_virtual_clock.py::virtual_clock_test``. Each one
+that decides the pool budget expires before a deadline armed ahead of the
+request (the exchange ceiling or an enclosing deadline) pins that with a
+``_starved_transport`` stall: on the host clock such a stall can expire that
+deadline first. The route scenarios reach the app through
+``httpx.ASGITransport`` because TestClient's portal loop runs on the host
+clock.
 
 Each per-request budget is a private module constant with no config seam (the
 same constants ``test_app_http_limits.py`` and ``test_metrics_curator.py``
@@ -213,6 +215,8 @@ async def test_metrics_memory_and_queue_samplers_name_pool_timeout(
     monkeypatch.setattr('dashboard.data.metrics.get_curator_state', _gate_unread)
     config = DashboardConfig(project_root=tmp_path, fused_memory_urls=[_SATURATED_URL])
 
+    # aiosqlite runs on a thread, which races a virtual-clock jump: safe only while
+    # collect_metrics_snapshot awaits its DB calls with no timer armed (task 15349).
     conn = await aiosqlite.connect(':memory:')
     try:
         await conn.executescript(METRICS_SCHEMA)
