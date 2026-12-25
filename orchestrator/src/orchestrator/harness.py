@@ -783,10 +783,6 @@ def _last_stated_outage_cause(esc: Escalation) -> WatcherOutageCause | None:
     return None
 
 
-# Cap-retry bound for one rotation; past it the supervisor's fresh relaunch and
-# crashloop guard own recovery (mirrors steward.py::_MAX_CAP_RETRIES).
-_WATCHER_MAX_CAP_RETRIES: int = 16
-
 # Fixed quiescent gap after a failed background-loop pass (seconds). Shared by
 # the main-tip sweep and no-landings breaker loops. Guarantees neither loop can
 # tight-spin on a pass that fails immediately, even if the configured interval
@@ -16848,7 +16844,8 @@ class Harness:
         (orchestrator/src/orchestrator/watcher_rotation_exit.py).  The supervisor-side timeout is rotation_hours*3600 +
         _WATCHER_TIMEOUT_GRACE_SECS so that a wedged agent that ignores its
         own rotation instructions is force-killed (classified as unclean, feeds
-        the crashloop guard).  An exhausted cap-retry bound raises
+        the crashloop guard).  A cap is waited out inside the call under the
+        shared default cap patience; only a spent patience raises
         AllAccountsCappedException, which the supervisor treats as an unclean
         exit.  The rotation's session lives in a durable config dir under the
         orchestrator data dir, so its transcript stays addressable by the
@@ -16976,7 +16973,6 @@ class Harness:
             # A stateless triage loop over a queue it re-reads every cycle, so a
             # capped rotation retries fresh.
             resume_on_cap_hit=False,
-            max_cap_retries=_WATCHER_MAX_CAP_RETRIES,
             prompt=user_prompt,
             system_prompt=system_prompt,
             cwd=cfg.project_root,

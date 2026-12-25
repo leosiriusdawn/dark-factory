@@ -224,6 +224,9 @@ async def probe_models(
         statuses: dict[str, str] = {}
         for model in target_models:
             try:
+                # Deliberately not invoke_with_cap_retry: the probe reports this named
+                # account's state now, and a cap IS that state ('capped').  Waiting would
+                # report a later state and failing over another account's.
                 result = await invoke(
                     prompt=prompt,
                     system_prompt='',

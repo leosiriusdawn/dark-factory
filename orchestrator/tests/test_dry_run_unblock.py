@@ -30,7 +30,7 @@ from _packaged_defaults import load_packaged_defaults
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AllAccountsCappedException, RetryClock
 from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CapHit
@@ -38,6 +38,7 @@ from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_elision import ends_in_elided
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountVerdict, Decision
 
 from orchestrator.agents import sandbox_dispatch
@@ -1572,8 +1573,9 @@ class TestDryRunResilienceScaffolding:
     @pytest.mark.asyncio
     async def test_cap_policy_wiring_forwards_usage_gate_and_cost_store(self, tmp_path):
         """invoke_with_cap_retry receives usage_gate/cost_store, a
-        TaskConfigDir, the 1800s cap-wait sanity override, role='unblock_auto',
-        invoke_fn=invoke_agent, and a session_id kwarg.
+        TaskConfigDir, role='unblock_auto', invoke_fn=invoke_agent and a
+        session_id kwarg, and no cap-wait override: the investigation takes the
+        shared default cap patience (task 14772).
         """
         from orchestrator.dry_run_unblock import invoke_agent as real_invoke_agent
         from orchestrator.dry_run_unblock import run_dry_run_unblock
@@ -1612,7 +1614,7 @@ class TestDryRunResilienceScaffolding:
         assert call_kwargs.get('usage_gate') is usage_gate_sentinel
         assert call_kwargs.get('cost_store') is cost_store_sentinel
         assert isinstance(call_kwargs.get('config_dir'), TaskConfigDir)
-        assert call_kwargs.get('cap_wait_sanity_secs') == 1800
+        assert 'cap_wait_sanity_secs' not in call_kwargs
         assert call_kwargs.get('role') == 'unblock_auto'
         assert call_kwargs.get('invoke_fn') is real_invoke_agent
         session_id_arg = call_kwargs.get('session_id')
@@ -1819,8 +1821,8 @@ class TestDryRunFreshRetry:
 # ---------------------------------------------------------------------------
 
 class TestDryRunCapExhaustion:
-    """AllAccountsCappedException (raised by invoke_with_cap_retry when the
-    1800s cap-wait sanity bound is exceeded) is caught and converted into a
+    """AllAccountsCappedException (raised by invoke_with_cap_retry when its
+    cap patience is spent) is caught and converted into a
     retryable 'infra_failure' proposal entry — it must NOT propagate out of
     run_dry_run_unblock, and must NOT be written as the terminal
     'investigation_failed' shape (which would disable B3 auto-retry).
@@ -1953,7 +1955,7 @@ class TestDryRunConfigDirPreserve:
 
 
 # ---------------------------------------------------------------------------
-# task 2021 amendment: pin the 1800s cap-wait bound to REAL loop behavior
+# task 2021 amendment: a spent shared default cap patience, through the REAL loop
 # ---------------------------------------------------------------------------
 
 class _ForcedCapSlot:
@@ -2002,36 +2004,26 @@ class _ForcedCapUsageGate:
 class TestDryRunCapExhaustionRealLoop:
     """End-to-end: a fake usage_gate that always reports a cap hit drives the
     real invoke_with_cap_retry cap-wait loop, which raises
-    AllAccountsCappedException once elapsed time exceeds the sanity bound.
-    Pins _DRY_RUN_CAP_WAIT_SANITY_SECS to actual loop behavior rather than a
-    patched sentinel (TestDryRunCapExhaustion covers the entry-shape
-    conversion in isolation).
+    AllAccountsCappedException once the shared default cap patience is spent
+    (TestDryRunCapExhaustion covers the entry-shape conversion in isolation).
     """
 
     @pytest.mark.asyncio
-    async def test_forced_cap_hit_raises_and_converts_to_infra_failure(
-        self, tmp_path, monkeypatch,
-    ):
-        from orchestrator import dry_run_unblock
+    async def test_forced_cap_hit_raises_and_converts_to_infra_failure(self, tmp_path):
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
-        # A negative sanity bound guarantees `elapsed > cap_wait_sanity_secs`
-        # trips on the very first cap hit regardless of actual wall-clock
-        # jitter, so the test doesn't need to wait out the real 1800s (or
-        # even the 5s base cooldown — the sanity check raises before the
-        # loop ever reaches `await asyncio.sleep(cooldown)`).
-        monkeypatch.setattr(dry_run_unblock, '_DRY_RUN_CAP_WAIT_SANITY_SECS', -1.0)
-
+        fake, clock = fake_retry_clock()
         agent_result = _make_agent_result(success=False, subtype='error_rate_limit')
+
+        async def outlasting_the_patience(**_kwargs):
+            fake.advance(DEFAULT_CAP_WAIT_SANITY_SECS + 1)
+            return agent_result
 
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
 
         gate = _ForcedCapUsageGate()
-        with patch(
-            'orchestrator.dry_run_unblock.invoke_agent',
-            new=AsyncMock(return_value=agent_result),
-        ):
+        with patch('orchestrator.dry_run_unblock.invoke_agent', new=outlasting_the_patience):
             await run_dry_run_unblock(
                 task_id='2400',
                 worktree=str(tmp_path),
@@ -2041,6 +2033,7 @@ class TestDryRunCapExhaustionRealLoop:
                 mcp=MagicMock(),
                 config=_make_config(),
                 usage_gate=gate,
+                retry_clock=clock,
             )
 
         assert gate.work_classes
@@ -2127,26 +2120,39 @@ class TestReserveWorkClass:
         assert (declared.kind, declared.tier) == (WorkKind.TASK, 'medium')
 
 
-class TestFrozenPoolInvestigationIsBounded:
-    """A pool frozen BEFORE the investigation starts used to park it in the
-    gate until a reset, out of reach of ``_DRY_RUN_CAP_WAIT_SANITY_SECS``."""
+def _patience_spent_after_the_first_reading() -> RetryClock:
+    """A retry clock whose first reading starts the patience and every later one is past it.
+
+    invoke_with_cap_retry reads it once at its start, then hands the gate
+    ``max_wait_secs = deadline - now``, which this clock makes 0.
+    """
+    readings = iter([0.0])
+
+    def monotonic() -> float:
+        return next(readings, DEFAULT_CAP_WAIT_SANITY_SECS + 1)
+
+    fake, _ = fake_retry_clock()
+    return RetryClock(monotonic=monotonic, sleep=fake.async_sleep)
+
+
+class TestSpentParkNamesTheFrozenPool:
+    """A patience spent parked on a frozen pool names which accounts froze it."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('freezing_outcome', 'named', 'unnamed'), [
         pytest.param('cap', 'capped: only', 'auth-failed: only', id='capped'),
         pytest.param('auth', 'auth-failed: only', 'all accounts capped', id='auth_failed'),
     ])
-    async def test_a_pool_frozen_at_spawn_writes_infra_failure_within_the_bound(
-        self, tmp_path, monkeypatch, freezing_outcome, named, unnamed,
+    async def test_a_spent_park_writes_infra_failure_naming_the_frozen_accounts(
+        self, tmp_path, freezing_outcome, named, unnamed,
     ):
-        from datetime import UTC, datetime, timedelta
+        from datetime import UTC, timedelta
 
         from _orch_helpers import build_usage_gate
         from shared.account_state import AccountPhase
         from shared.config_models import AccountConfig
         from shared.testing import drive_to
 
-        from orchestrator import dry_run_unblock
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
         gate = build_usage_gate(
@@ -2158,25 +2164,22 @@ class TestFrozenPoolInvestigationIsBounded:
         else:
             drive_to(gate, 'only', AccountPhase.AUTH_FAILED)
         assert gate.is_paused, 'fixture must freeze the pool before the investigation starts'
-        monkeypatch.setattr(dry_run_unblock, '_DRY_RUN_CAP_WAIT_SANITY_SECS', 0.2)
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
         mock_invoke = AsyncMock(return_value=_make_agent_result())
 
         try:
             with patch('orchestrator.dry_run_unblock.invoke_agent', new=mock_invoke):
-                await asyncio.wait_for(
-                    run_dry_run_unblock(
-                        task_id='4002',
-                        worktree=str(tmp_path),
-                        reason='verify exhausted',
-                        detail='',
-                        scheduler=scheduler,
-                        mcp=MagicMock(),
-                        config=_make_config(),
-                        usage_gate=gate,
-                    ),
-                    5.0,
+                await run_dry_run_unblock(
+                    task_id='4002',
+                    worktree=str(tmp_path),
+                    reason='verify exhausted',
+                    detail='',
+                    scheduler=scheduler,
+                    mcp=MagicMock(),
+                    config=_make_config(),
+                    usage_gate=gate,
+                    retry_clock=_patience_spent_after_the_first_reading(),
                 )
         finally:
             await gate.shutdown()
@@ -2188,6 +2191,58 @@ class TestFrozenPoolInvestigationIsBounded:
         assert entry['risk_label'] == 'human-review-required', entry
         assert named in entry['proposal_text'], entry
         assert unnamed not in entry['proposal_text'].lower(), entry
+
+
+class TestCapStormIsWaitedOut:
+    """Leo's 2026-12-20 rule (task 14766): a cap is waited out, never recorded
+    as a failure, so a cap storm ends in the investigation's real proposal."""
+
+    @pytest.mark.asyncio
+    async def test_a_cap_storm_longer_than_thirty_minutes_ends_in_the_real_proposal(
+        self, tmp_path,
+    ):
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        fake, clock = fake_retry_clock()
+        gate = make_gate_mock(
+            account_count=1,
+            verdicts=[AccountVerdict.CAPPED] * 13 + [AccountVerdict.SERVED],
+        )
+        capped = [
+            _make_agent_result(success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0])
+            for _ in range(13)
+        ]
+        proposal = _make_agent_result(structured_output={
+            'proposal_text': 'Rebase on main', 'risk_label': 'low', 'files_referenced': [],
+        })
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+
+        with patch(
+            'orchestrator.dry_run_unblock.invoke_agent',
+            new=AsyncMock(side_effect=[*capped, proposal]),
+        ):
+            await run_dry_run_unblock(
+                task_id='4003',
+                worktree=str(tmp_path),
+                reason='verify exhausted',
+                detail='',
+                scheduler=scheduler,
+                mcp=MagicMock(),
+                config=_make_config(),
+                usage_gate=gate,
+                retry_clock=clock,
+            )
+
+        assert sum(fake.sleeps) > 1800, (
+            f'precondition: the storm must outlast the old 1800 s bound; '
+            f'slept {sum(fake.sleeps)} s'
+        )
+        _assert_one_proposal_persist(scheduler)
+        entry = scheduler.update_task.call_args.args[1]['dry_run_proposals'][0]
+        assert entry.get('status') != 'infra_failure', entry
+        assert entry['risk_label'] == 'low', entry
+        assert entry['proposal_text'] == 'Rebase on main', entry
 
 
 class TestCapHitRetriesFresh:
