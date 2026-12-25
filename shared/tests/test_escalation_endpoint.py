@@ -19,10 +19,12 @@ import logging
 import pytest
 import yaml
 
-from shared.escalation_endpoint import escalation_url_for_root
+from shared.escalation_endpoint import ORCHESTRATOR_CONFIG_NAME, escalation_url_for_root
+
+pytestmark = pytest.mark.whole_tree_guard
 
 _LOGGER_NAME = 'shared.escalation_endpoint'
-_CONFIG = 'dark-factory-orchestrator.yaml'
+_CONFIG = ORCHESTRATOR_CONFIG_NAME
 
 
 def _write_yaml(path, data) -> None:

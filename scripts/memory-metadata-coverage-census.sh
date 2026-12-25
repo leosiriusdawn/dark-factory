@@ -215,14 +215,14 @@ def answer(line, narration, *, rc):
 try:
     import _checkout as _checkout
     from _merge_queue_landing import LandingNotConfirmed, land_files, reclaim_retained_deploys
-    from dashboard.config import discover_root_escalation_url
+    from shared.escalation_endpoint import escalation_url_for_root
 except ImportError as exc:
     from _config_reload_gate import transport_not_importable_remedy
     answer("failed:transport_not_importable", transport_not_importable_remedy(exc), rc=FAILED)
 
 
 def reclaim(in_flight_rc):
-    url = discover_root_escalation_url(Path(repo))
+    url = escalation_url_for_root(Path(repo))
     try:
         port = urlsplit(url).port if url else None
     except ValueError:
