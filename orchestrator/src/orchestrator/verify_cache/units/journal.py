@@ -45,6 +45,8 @@ TRACER_CPU: Final = 'tracer.cpu'
 OUTPUTS_DIR: Final = 'outputs'
 COLLECTED: Final = 'collected.json'
 UNTRACED_MARK: Final = 'untraced'
+#: The name every unit's own temporary directory starts with, under the TMPDIR the client inherited.
+UNIT_TEMP_PREFIX: Final = 'df-unit-'
 
 _RECORD_KEY: Final = 'record'
 _NEWLINE: Final = b'\n'

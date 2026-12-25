@@ -199,8 +199,8 @@ class _Clock:
             self._at_pause(self)
 
 
-def _seams(scene: _Scene, clock: _Clock | None = None, **changes: Any) -> collector.Seams:
-    ticking = clock or _Clock()
+def _seams(scene: _Scene, ticking: _Clock | None = None, **changes: Any) -> collector.Seams:
+    ticking = ticking or _Clock()
     fields: dict[str, Any] = {
         'clock': ticking, 'pause': ticking.pause, 'alive': lambda sid: True, 'now': lambda: NOW,
         'checkout_of': lambda session_dir, policy_key: scene.checkout,
@@ -212,7 +212,7 @@ def _seams(scene: _Scene, clock: _Clock | None = None, **changes: Any) -> collec
 def _ended_unit(scene: _Scene, unit_dir: str = 'u-000001', **spec: Any) -> journal.Entered:
     entered, _ = write_unit(
         scene.session_dir, UnitSpec(unit_dir=unit_dir, trace=_read_data(scene), **spec),
-        started_ns=scene.started_ns, cwd=scene.root, unit_temp=scene.unit_temp / unit_dir,
+        started_ns=scene.started_ns, cwd=scene.root, unit_temp=scene.unit_temp.with_name(f'{journal.UNIT_TEMP_PREFIX}{unit_dir}'),
     )
     return entered
 
@@ -318,7 +318,8 @@ class TestDrain:
 
     def test_with_a_collector_serving_it_goes_through_the_drain_request(self, scene: _Scene) -> None:
         _first_use(scene)
-        serving = collector.Collector(scene.session_dir, _seams(scene, clock=time.monotonic, pause=time.sleep))
+        real_time = {'clock': time.monotonic, 'pause': collector.REAL_SEAMS.pause}
+        serving = collector.Collector(scene.session_dir, _seams(scene, **real_time))
         thread = threading.Thread(target=serving.serve)
         thread.start()
         try:
@@ -326,9 +327,7 @@ class TestDrain:
                 time.sleep(0.005)
             _ended_unit(scene)
 
-            drained = collector.drain(scene.session_dir, time.monotonic() + 5, _seams(
-                scene, clock=time.monotonic, pause=time.sleep,
-            ))
+            drained = collector.drain(scene.session_dir, time.monotonic() + 5, _seams(scene, **real_time))
         finally:
             (scene.session_dir / journal.COLLECTOR_STOP).touch()
             thread.join(5)
