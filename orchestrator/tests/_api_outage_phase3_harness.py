@@ -104,6 +104,7 @@ from _workflow_helpers import _make_resolving_steward, agent_side_artifacts
 from escalation.actionable_l1 import actionable_l1s
 from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
+from shared import escalation_layout
 from shared.cost_store import API_ERROR_EVENT_TYPE, CostStore
 from shared.scheduler_state import RequeueCooldown
 
@@ -765,7 +766,11 @@ class _Simulation:
         return max(pending, default=self.clock.now)
 
     def _all_escalations(self) -> tuple[Escalation, ...]:
-        records = (self.queue.get(path.stem) for path in sorted(self.queue.queue_dir.glob('esc-*.json')))
+        queue_dir = self.queue.queue_dir
+        archive_dir = queue_dir / escalation_layout.ARCHIVE_SUBDIR
+        archived = archive_dir.rglob('esc-*.json') if archive_dir.is_dir() else ()
+        ids = {path.stem for path in (*queue_dir.glob('esc-*.json'), *archived)}
+        records = (self.queue.get(esc_id) for esc_id in sorted(ids))
         return tuple(esc for esc in records if esc is not None)
 
     async def ledger(self, cost_store: CostStore) -> StormLedger:
