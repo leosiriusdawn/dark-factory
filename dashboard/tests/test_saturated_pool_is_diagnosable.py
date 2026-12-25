@@ -201,7 +201,7 @@ async def test_memory_route_names_pool_timeout(fresh_mcp_sessions, tmp_path, cap
 
 @pytest.mark.asyncio
 async def test_metrics_memory_and_queue_samplers_name_pool_timeout(
-    saturated_client, tmp_path, caplog, monkeypatch,
+    fresh_mcp_sessions, tmp_path, caplog, monkeypatch,
 ):
     monkeypatch.setattr(_SAMPLER_BUDGET, _FAST_BUDGET_SECONDS)
     monkeypatch.setattr('dashboard.data.metrics.find_running_orchestrators', lambda: [])
@@ -218,9 +218,10 @@ async def test_metrics_memory_and_queue_samplers_name_pool_timeout(
     try:
         await conn.executescript(METRICS_SCHEMA)
         with caplog.at_level(logging.WARNING):
-            await collect_metrics_snapshot(
-                conn, config, saturated_client, recon_db=None, merge_dbs=[],
-            )
+            async with _starved_saturated_client() as client:
+                await collect_metrics_snapshot(
+                    conn, config, client, recon_db=None, merge_dbs=[],
+                )
     finally:
         await conn.close()
 
