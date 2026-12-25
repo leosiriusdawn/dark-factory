@@ -17,12 +17,13 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple, TypeVar
 
+from orchestrator.verify_cache.instants import datetime_or_none, iso_or_none, require_aware, utc_now
 from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
 from orchestrator.verify_cache.registry import in_transaction, read_only, registry_db_path
 from orchestrator.verify_cache.units.documents import (
@@ -36,7 +37,6 @@ from orchestrator.verify_cache.units.documents import (
     RecordedRun,
     TestUnitClass,
     TestUnitCommand,
-    require_aware,
     require_program_name,
     require_test_unit,
 )
@@ -120,9 +120,6 @@ CREATE TABLE IF NOT EXISTS test_unit_hosts (
     updated_at TEXT NOT NULL
 );
 """
-
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
 
 
 @dataclass(frozen=True)
@@ -270,9 +267,7 @@ class HostRecord:
         if not self.host:
             raise ValueError('host_record.host is empty')
         for name in ('canary_passed_at', 'canary_failing_since'):
-            instant = getattr(self, name)
-            if instant is not None:
-                require_aware(f'host_record.{name}', instant)
+            require_aware(f'host_record.{name}', getattr(self, name))
         if self.unusable_streak < 0:
             raise ValueError(f'host_record.unusable_streak must be >= 0, got {self.unusable_streak}')
 
@@ -323,7 +318,7 @@ class TestUnitStore:
     __test__ = False
 
     def __init__(
-        self, db_path: Path, *, busy_timeout_ms: int = 5000, clock: Callable[[], datetime] = _utc_now,
+        self, db_path: Path, *, busy_timeout_ms: int = 5000, clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._db_path = db_path
         self._busy_timeout_ms = busy_timeout_ms
@@ -735,7 +730,7 @@ def _write_host_record(conn: sqlite3.Connection, record: HostRecord, now: dateti
         'INSERT OR REPLACE INTO test_unit_hosts (host, canary_passed_at, canary_failing_since, unusable_streak, '
         'updated_at) VALUES (?, ?, ?, ?, ?)',
         (
-            record.host, _iso_or_none(record.canary_passed_at), _iso_or_none(record.canary_failing_since),
+            record.host, iso_or_none(record.canary_passed_at), iso_or_none(record.canary_failing_since),
             record.unusable_streak, now.isoformat(),
         ),
     )
@@ -746,7 +741,7 @@ def _host_records(conn: sqlite3.Connection) -> tuple[HostRecord, ...]:
         'SELECT host, canary_passed_at, canary_failing_since, unusable_streak FROM test_unit_hosts ORDER BY host',
     )
     return tuple(
-        HostRecord(host, _datetime_or_none(passed), _datetime_or_none(failing), streak)
+        HostRecord(host, datetime_or_none(passed), datetime_or_none(failing), streak)
         for host, passed, failing, streak in rows
     )
 
@@ -804,11 +799,3 @@ def _class_summaries(
             written=record is not None or bool(total or total_builds or class_pins),
         )
     return MappingProxyType(summaries)
-
-
-def _iso_or_none(value: datetime | None) -> str | None:
-    return None if value is None else value.isoformat()
-
-
-def _datetime_or_none(text: str | None) -> datetime | None:
-    return None if text is None else datetime.fromisoformat(text)

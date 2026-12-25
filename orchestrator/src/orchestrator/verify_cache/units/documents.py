@@ -22,6 +22,7 @@ from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, Final, TypeVar, cast
 
+from orchestrator.verify_cache.instants import require_aware
 from orchestrator.verify_cache.modes import VERIFY_ROLES, VerifyRole
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 
@@ -185,11 +186,6 @@ def require_test_unit(unit_class: TestUnitClass, test_unit: str, where: str) -> 
     if not (dollar and test):
         raise ValueError(f"{where} {test_unit!r} is not '<program>$<test>'")
     require_program_name(program, where)
-
-
-def require_aware(where: str, value: datetime) -> None:
-    if value.utcoffset() is None:
-        raise ValueError(f'{where} must be timezone-aware, got {value.isoformat()}')
 
 
 class _Fields:

@@ -11,7 +11,7 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple, TypeVar
@@ -19,6 +19,7 @@ from typing import Any, NamedTuple, TypeVar
 from shared.project_layout import orchestrator_data_dir
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
+from orchestrator.verify_cache.instants import datetime_or_none, iso_or_none, require_aware, utc_now
 from orchestrator.verify_cache.keys import RecordedInputs, UnitKey
 from orchestrator.verify_cache.wire import typed_field, wire_fields
 from orchestrator.verify_evidence import UnitTier, per_test_unit_id
@@ -126,7 +127,7 @@ class Entry:
 
     def __post_init__(self) -> None:
         UnitKey(self.unit_id, self.tier, self.key, self.spec_hash, self.inputs)
-        _require_aware('entry.recorded_at', self.recorded_at)
+        require_aware('entry.recorded_at', self.recorded_at)
 
     @property
     def candidate(self) -> Candidate:
@@ -177,7 +178,7 @@ class TestRecording:
     recorded_at: datetime
 
     def __post_init__(self) -> None:
-        _require_aware('recording.recorded_at', self.recorded_at)
+        require_aware('recording.recorded_at', self.recorded_at)
         if not self.module:
             raise ValueError(f'recording.module is empty for {self.nodeid!r}')
         if '::' not in self.nodeid:
@@ -196,7 +197,7 @@ class KillSwitch:
     reason: str | None = None
 
     def __post_init__(self) -> None:
-        _require_aware('kill_switch.disabled_until', self.disabled_until)
+        require_aware('kill_switch.disabled_until', self.disabled_until)
         if self.disabled_until is not None and not self.reason:
             raise ValueError(f'kill_switch.disabled_until is set but reason is {self.reason!r}')
 
@@ -216,8 +217,8 @@ class PolicyState:
     updated_at: datetime | None = None
 
     def __post_init__(self) -> None:
-        _require_aware('policy_state.disabled_until', self.disabled_until)
-        _require_aware('policy_state.updated_at', self.updated_at)
+        require_aware('policy_state.disabled_until', self.disabled_until)
+        require_aware('policy_state.updated_at', self.updated_at)
         if self.streak < 0:
             raise ValueError(f'policy_state.streak must be >= 0, got {self.streak}')
         if self.disabled_until is None:
@@ -263,16 +264,12 @@ class RegistrySummary:
     recordings_by_module: Mapping[str, int] = field(default_factory=dict)
 
 
-def _utc_now() -> datetime:
-    return datetime.now(UTC)
-
-
 class Registry:
     """Async access to one registry file; each method is one thread hop over one
     connection, so a verify's reads never block the event loop (I7)."""
 
     def __init__(
-        self, db_path: Path, *, busy_timeout_ms: int = 5000, clock: Callable[[], datetime] = _utc_now,
+        self, db_path: Path, *, busy_timeout_ms: int = 5000, clock: Callable[[], datetime] = utc_now,
     ) -> None:
         self._db_path = db_path
         self._busy_timeout_ms = busy_timeout_ms
@@ -331,8 +328,8 @@ class Registry:
         """Delete greens last recorded before *entries_recorded_before*, and
         consumption records older than *consumed_before* (the audit horizon).
         A pruned green is re-earned by the next run of its unit."""
-        _require_aware('entries_recorded_before', entries_recorded_before)
-        _require_aware('consumed_before', consumed_before)
+        require_aware('entries_recorded_before', entries_recorded_before)
+        require_aware('consumed_before', consumed_before)
         pruned = await self._call(lambda conn: _prune(conn, entries_recorded_before, consumed_before))
         logger.info('verify_cache.prune entries=%d consumed=%d', pruned.entries, pruned.consumed)
         return pruned
@@ -374,9 +371,8 @@ class Registry:
         return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _summarize(conn, self._db_path))
 
 
-def open_registry(db_path: Path, busy_timeout_ms: int, schema: str) -> sqlite3.Connection:
-    """A connection to the registry file with the durability pragmas and *schema*; closed if either fails.
-    Every store of the file opens it here, each with its own tables' schema."""
+def _open_registry(db_path: Path, busy_timeout_ms: int, schema: str) -> sqlite3.Connection:
+    """A connection to the registry file with the durability pragmas and *schema*; closed if either fails."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
     try:
@@ -391,9 +387,10 @@ def open_registry(db_path: Path, busy_timeout_ms: int, schema: str) -> sqlite3.C
 def in_transaction(
     db_path: Path, busy_timeout_ms: int, schema: str, operation: Callable[[sqlite3.Connection], _T],
 ) -> _T:
-    """*operation* in one transaction on a fresh connection; a RegistryError naming the file on any failure."""
+    """*operation* in one transaction on a fresh connection to the registry file, which has *schema*'s
+    tables; a RegistryError naming the file on any failure. Every store of the file writes through here."""
     try:
-        conn = open_registry(db_path, busy_timeout_ms, schema)
+        conn = _open_registry(db_path, busy_timeout_ms, schema)
         try:
             with conn:
                 return operation(conn)
@@ -555,11 +552,11 @@ def _policy_state(conn: sqlite3.Connection) -> PolicyState:
         return PolicyState()
     disabled_until, reason, streak, leaks, updated_at = row
     return PolicyState(
-        disabled_until=_datetime_or_none(disabled_until),
+        disabled_until=datetime_or_none(disabled_until),
         reason=reason,
         streak=streak,
         leaks=tuple(str(leak) for leak in json.loads(leaks)),
-        updated_at=_datetime_or_none(updated_at),
+        updated_at=datetime_or_none(updated_at),
     )
 
 
@@ -570,8 +567,8 @@ def _write_policy_state(conn: sqlite3.Connection, state: PolicyState) -> None:
         'ON CONFLICT (id) DO UPDATE SET disabled_until = excluded.disabled_until, reason = excluded.reason, '
         'streak = excluded.streak, leaks = excluded.leaks, updated_at = excluded.updated_at',
         (
-            _iso_or_none(state.disabled_until), state.reason, state.streak,
-            json.dumps(list(state.leaks)), _iso_or_none(state.updated_at),
+            iso_or_none(state.disabled_until), state.reason, state.streak,
+            json.dumps(list(state.leaks)), iso_or_none(state.updated_at),
         ),
     )
 
@@ -629,16 +626,3 @@ def _test_recording(row: tuple[Any, ...]) -> TestRecording:
         sha=sha,
         recorded_at=datetime.fromisoformat(recorded_at),
     )
-
-
-def _require_aware(name: str, value: datetime | None) -> None:
-    if value is not None and value.utcoffset() is None:
-        raise ValueError(f'{name} must be timezone-aware, got {value}')
-
-
-def _datetime_or_none(text: str | None) -> datetime | None:
-    return None if text is None else datetime.fromisoformat(text)
-
-
-def _iso_or_none(value: datetime | None) -> str | None:
-    return None if value is None else value.isoformat()
