@@ -2152,9 +2152,10 @@ def _delegate_fm_restart() -> None:
     """Delegate a fused-memory staleness redeploy to restart-fused-memory.sh (task 2714).
 
     fm sibling of _delegate_fleet_restart: fires a detached, named transient
-    unit via ``systemd-run --user`` so the defer-if-busy restart and the
-    exit-0-gated clock stamp run identically whether triggered by this backstop
-    or (later) any other caller.
+    unit via ``systemd-run --user`` that runs ``restart-fused-memory.sh
+    --drain``, exactly as the on-merge coordinator does (task 9951), then the
+    exit-0-gated clock stamp. What the drain waits for and what happens at its
+    bound: OPERATIONS.md §"fused-memory drain restart (--drain)".
 
     - ``--unit=fm-staleness-redeploy.service`` (FM_STALENESS_REDEPLOY_UNIT) is a
       FIXED transient unit name — the natural overlap guard. A second tick while
@@ -2164,9 +2165,9 @@ def _delegate_fm_restart() -> None:
       re-register the same name.
     - ``--no-block`` detaches: this call returns as soon as the transient unit
       is *registered*, without waiting for restart-fused-memory.sh to finish.
-      Essential because restart-fused-memory.sh's default defer-if-busy path can
-      hold up to RECON_GATE_TIMEOUT (35 min) while a full recon cycle runs — the
-      60s oneshot watchdog must never block on that (task 2703 δ).
+      Essential because the drain can hold up to
+      shared/src/shared/fleet_coordination.py::FM_DRAIN_MAX_WAIT_SECS
+      (7,200 s) — the 60s oneshot watchdog must never block on that.
     - ``--setenv=FM_DEPLOY_CLOCK=<path>`` forwards the reader's RESOLVED clock
       path into the detached unit. ``systemd-run --user`` runs the transient
       unit under the systemd user *manager's* environment, NOT this watchdog
@@ -2178,10 +2179,8 @@ def _delegate_fm_restart() -> None:
       keeps writer==reader in all cases (a no-op at the default path;
       load-bearing under an operator/test override).
 
-    KEY divergence from _delegate_fleet_restart (task ο design decision):
-    restart-fused-memory.sh is invoked in its DEFAULT defer-if-busy mode (NO
-    --now / --drain), and — because it does NOT stamp its own clock (unlike
-    restart-all-orchestrators.sh) — the command chains ``&& <self>
+    restart-fused-memory.sh does NOT stamp its own clock (unlike
+    restart-all-orchestrators.sh), so the command chains ``&& <self>
     --stamp-fm-deploy-clock`` inside the SAME detached ``bash -c`` payload. The
     ``&&`` short-circuit means the fm clock is stamped ONLY on the restart
     script's verified exit-0, and the whole thing stays non-blocking (the stamp
@@ -2195,7 +2194,9 @@ def _delegate_fm_restart() -> None:
     the NEXT tick's fused_memory_staleness_pass simply tries again
     (stateless — I6).
     """
-    restart_script = os.path.join(REPO_DIR, "scripts", "restart-fused-memory.sh")
+    restart_script = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "restart-fused-memory.sh"
+    )
     stamp_cmd = (
         f"{shlex.quote(sys.executable)} "
         f"{shlex.quote(os.path.abspath(__file__))} --stamp-fm-deploy-clock"
@@ -2215,7 +2216,7 @@ def _delegate_fm_restart() -> None:
             f"--unit={FM_STALENESS_REDEPLOY_UNIT}",
             "/bin/bash",
             "-c",
-            f"{shlex.quote(restart_script)} && {stamp_cmd}",
+            f"{shlex.quote(restart_script)} --drain && {stamp_cmd}",
         ],
         FM_STALENESS_REDEPLOY_UNIT,
     )
@@ -2533,7 +2534,7 @@ def fused_memory_staleness_pass() -> None:
     Wrapped in a single try/except Exception around the per-unit probes
     (mirroring fused_memory_liveness_pass()'s isolation) so a probe hiccup is
     logged and swallowed rather than crashing the oneshot watchdog. Uses
-    _delegate_fm_restart() (detached defer-if-busy chokepoint), never
+    _delegate_fm_restart() (detached drain chokepoint), never
     restart_unit() directly — liveness stays the only revive path no deploy
     clock gates (I5: brokenness is not a scheduled deploy).
     """
@@ -2897,10 +2898,10 @@ def _fused_memory_recon_busy_verdict() -> str:
     """Classify fused-memory's in-flight reconciliation state for ``--report``.
 
     Reuses scripts/recon_busy_check.py's parse_health()/classify() (task 2703
-    δ) via a lazy import — the SAME busy/idle/unreachable gate
-    restart-fused-memory.sh's default defer-if-busy path consumes — so this
-    ``--report`` column predicts the restart script's recon gate exactly
-    rather than risking a reimplementation drifting from it. Mirrors
+    δ) via a lazy import — the SAME busy/idle/unreachable classifier
+    restart-fused-memory.sh reads, for its hand-run default gate and for the
+    runs a timed-out drain names — rather than risking a reimplementation
+    drifting from it. Mirrors
     _classify_unit_heartbeat's lazy-reuse-of-a-sibling-script pattern.
 
     Fetches FUSED_MEMORY_HEALTH_URL's body and runs it through

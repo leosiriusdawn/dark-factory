@@ -1718,6 +1718,20 @@ environment variable names, matching `[A-Za-z_][A-Za-z0-9_]*`. A deploy
 and does not run the script. The mechanism is
 `orchestrator/src/orchestrator/proc_supervision.py::RestartPlan`.
 
+A deploy whose `before_done.script` is `scripts/restart-fused-memory.sh`
+passes `--drain` in `args` and sets `timeout_secs` to at least the
+fused-memory lease max-age,
+`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`
+(`Tier.FUSED_MEMORY`, 7,800 s). On overrun the runner SIGKILLs the
+script's process group
+(`orchestrator/src/orchestrator/before_done_script.py::terminate_process_tree`).
+SIGKILL skips the script's exit-trap restart, so a deploy cut mid-drain
+leaves fused-memory drained and not restarted: no reconciliation cycle
+starts for any project until something else restarts it, and nothing
+escalates. Recover by hand with `scripts/restart-fused-memory.sh --now`. A default-path
+deploy cuts it at the 2,100 s recon-gate cap (OPERATIONS.md §"fused-memory
+drain restart (`--drain`)").
+
 **`metadata.always_escalates`** (`bool`, default `false`) — file a
 born-at-L2 escalation after the action completes (or immediately if no
 action); task goes `blocked` until resolved.
