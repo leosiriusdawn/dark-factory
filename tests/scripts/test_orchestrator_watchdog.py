@@ -11,7 +11,6 @@ and never reach systemd.
 
 import ast
 import contextlib
-import importlib.util
 import json
 import os
 import pathlib
@@ -81,16 +80,6 @@ WATCHDOG_PATH = REPO_ROOT / "scripts" / "orchestrator-watchdog.py"
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 
-def _load_watchdog() -> types.ModuleType:
-    """Load scripts/orchestrator-watchdog.py as a module (hyphenated name)."""
-    spec = importlib.util.spec_from_file_location("orchestrator_watchdog", WATCHDOG_PATH)
-    assert spec is not None, f"Could not build spec from {WATCHDOG_PATH}"
-    assert spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)  # type: ignore[union-attr]
-    return mod
-
-
 @pytest.fixture(autouse=True)
 def _isolate_crash_loop_state(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
@@ -140,8 +129,8 @@ def _expected_fm_redeploy_argv() -> tuple[str, ...]:
     return ("/bin/bash", "-c", f"{shlex.quote(restart_script)} --drain && {stamp}")
 
 
-def test_the_fm_tier_is_one_supervision_row() -> None:
-    wdog = _load_watchdog()
+def test_the_fm_tier_is_one_supervision_row(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
 
     assert supervision.TierSpec(
         name="fused-memory",
@@ -180,8 +169,8 @@ def test_the_fm_tier_is_one_supervision_row() -> None:
     ) == wdog.FM_TIER
 
 
-def test_the_fm_redeploy_registers_a_byte_identical_systemd_run_argv() -> None:
-    wdog = _load_watchdog()
+def test_the_fm_redeploy_registers_a_byte_identical_systemd_run_argv(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     redeploy = wdog.FM_TIER.staleness.redeploy
     recorded: list[list[str]] = []
 
@@ -245,21 +234,21 @@ def _fm_row_knobs(tier: supervision.TierSpec) -> dict[str, int]:
     ],
 )
 def test_the_env_knobs_feed_the_fm_row(
-    monkeypatch: pytest.MonkeyPatch, knob: str, raw: str, value: int
+    monkeypatch: pytest.MonkeyPatch, knob: str, raw: str, value: int, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     for name in FM_ROW_KNOBS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(knob, raw)
 
-    assert _fm_row_knobs(_load_watchdog().FM_TIER) == {**FM_ROW_KNOBS, knob: value}
+    assert _fm_row_knobs(load_orchestrator_watchdog().FM_TIER) == {**FM_ROW_KNOBS, knob: value}
 
 
 def test_the_fm_deploy_clock_override_reaches_the_clock_and_the_redeploy(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     clock = tmp_path / "fm-deploy.json"
     monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock))
-    staleness = _load_watchdog().FM_TIER.staleness
+    staleness = load_orchestrator_watchdog().FM_TIER.staleness
 
     assert resolve(staleness.clock) == clock
     assert staleness.redeploy.setenv == {"FM_DEPLOY_CLOCK": str(clock)}
@@ -298,8 +287,8 @@ def _restarts(host: FakeHost, unit: str, n_restarts: int, result: str = "success
     host.systemd.props[unit].update({"NRestarts": str(n_restarts), "Result": result})
 
 
-def test_the_fleet_tier_is_one_supervision_row() -> None:
-    wdog = _load_watchdog()
+def test_the_fleet_tier_is_one_supervision_row(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
 
     assert supervision.TierSpec(
         name="orchestrator-fleet",
@@ -380,19 +369,19 @@ def _fleet_staleness_knobs(tier: supervision.TierSpec) -> dict[str, int]:
     ],
 )
 def test_the_env_knobs_feed_the_fleet_staleness_row(
-    monkeypatch: pytest.MonkeyPatch, knob: str, raw: str, value: int
+    monkeypatch: pytest.MonkeyPatch, knob: str, raw: str, value: int, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     for name in FLEET_STALENESS_KNOBS:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(knob, raw)
 
-    assert _fleet_staleness_knobs(_load_watchdog().FLEET_TIER) == {
+    assert _fleet_staleness_knobs(load_orchestrator_watchdog().FLEET_TIER) == {
         **FLEET_STALENESS_KNOBS, knob: value
     }
 
 
-def test_the_fleet_delegate_registers_a_byte_identical_systemd_run_argv() -> None:
-    wdog = _load_watchdog()
+def test_the_fleet_delegate_registers_a_byte_identical_systemd_run_argv(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     redeploy = wdog.FLEET_TIER.staleness.redeploy
     recorded: list[list[str]] = []
 
@@ -422,24 +411,24 @@ def test_the_fleet_delegate_registers_a_byte_identical_systemd_run_argv() -> Non
     [(None, 900), ("60", 60), ("15m", 900), ("0", 0), ("1799", 1799), ("1800", 900)],
 )
 def test_liveness_revive_min_interval_knob(
-    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: int
+    monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: int, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     if raw is None:
         monkeypatch.delenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", raising=False)
     else:
         monkeypatch.setenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", raw)
-    liveness = _load_watchdog().FLEET_TIER.liveness
+    liveness = load_orchestrator_watchdog().FLEET_TIER.liveness
 
     assert liveness is not None and liveness.revive_cap is not None
     assert liveness.revive_cap.min_interval_secs == expected
 
 
 def test_a_revive_cap_too_wide_for_the_fleet_ceiling_falls_back_and_warns_every_tick(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """3 revives at least 1800 s apart cannot fit inside the 3600 s window, so that ceiling could never open."""
     monkeypatch.setenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", "1800")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     _guard_live_reads(wdog, monkeypatch)
     for name in TIMER_PASSES:
         monkeypatch.setattr(wdog, name, lambda *_a, **_k: None)
@@ -458,7 +447,7 @@ def test_a_revive_cap_too_wide_for_the_fleet_ceiling_falls_back_and_warns_every_
     assert wdog.ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS == 900
 
 
-def test_the_fleet_state_file_is_its_own_family(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_fleet_state_file_is_its_own_family(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """No clock, lease or other tier's state sits where the fleet row writes its streaks, caps and samples (I5, I6).
 
     Compared at their defaults: the session redirects these files to tmp
@@ -472,7 +461,7 @@ def test_the_fleet_state_file_is_its_own_family(monkeypatch: pytest.MonkeyPatch)
         "FM_WATCHDOG_STATE",
     ):
         monkeypatch.delenv(var, raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
 
     state = resolve(wdog.FLEET_TIER.state_file)
 
@@ -486,8 +475,8 @@ def test_the_fleet_state_file_is_its_own_family(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.parametrize("timed_out", [False, True], ids=["clean", "both-phases-timed-out"])
-def test_the_fleet_row_revives_only_the_dead_unit_at_once(timed_out: bool) -> None:
-    wdog = _load_watchdog()
+def test_the_fleet_row_revives_only_the_dead_unit_at_once(timed_out: bool, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host()
     host.listening[_DF_PORT] = False
     if timed_out:
@@ -507,10 +496,10 @@ def test_the_fleet_row_revives_only_the_dead_unit_at_once(timed_out: bool) -> No
     assert f"port {_DF_PORT} not listening" in line
 
 
-def test_the_fleet_row_restarts_a_unit_whose_heartbeat_is_stale_on_three_checks_and_escalates_once(
+def test_the_fleet_row_restarts_a_unit_whose_heartbeat_is_stale_on_three_checks_and_escalates_once(load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """A wedged loop behind its held socket reads healthy to the probe; the fleet heartbeat catches it."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host()
     host.heartbeats[_DF_UNIT] = host.now() - 950
 
@@ -529,8 +518,8 @@ def test_the_fleet_row_restarts_a_unit_whose_heartbeat_is_stale_on_three_checks_
         }
 
 
-def test_one_units_failure_does_not_stop_the_next_units_revive() -> None:
-    wdog = _load_watchdog()
+def test_one_units_failure_does_not_stop_the_next_units_revive(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host()
     host.systemd.failing_units[_DF_UNIT] = RuntimeError("systemctl show broke")
     host.listening[_REIFY_PORT] = False
@@ -548,9 +537,9 @@ def test_one_units_failure_does_not_stop_the_next_units_revive() -> None:
     [(30, supervision.UnitOutcome.IN_GRACE), (300, supervision.UnitOutcome.REVIVED)],
 )
 def test_a_unit_inside_its_startup_grace_is_not_probed(
-    ago_secs: float, kind: supervision.UnitOutcome
+    ago_secs: float, kind: supervision.UnitOutcome, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT), ago_secs=ago_secs)
     host.listening[_DF_PORT] = False
 
@@ -561,8 +550,8 @@ def test_a_unit_inside_its_startup_grace_is_not_probed(
     assert probed is (kind is supervision.UnitOutcome.REVIVED)
 
 
-def test_the_held_sweep_shields_only_the_units_it_names_row_18() -> None:
-    wdog = _load_watchdog()
+def test_the_held_sweep_shields_only_the_units_it_names_row_18(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host()
     for port in (_DF_PORT, _REIFY_PORT, _KNOW_LIVE_PORT):
         host.listening[port] = False
@@ -582,9 +571,9 @@ def test_the_held_sweep_shields_only_the_units_it_names_row_18() -> None:
 
 
 @pytest.mark.parametrize("shape", ["held-naming-no-unit", "not-held"])
-def test_a_sweep_that_names_no_dead_unit_does_not_shield_it(shape: str) -> None:
+def test_a_sweep_that_names_no_dead_unit_does_not_shield_it(shape: str, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """I5: a held lease naming no unit yet, or one that is not held, suppresses no revive."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT))
     host.listening[_DF_PORT] = False
     if shape == "held-naming-no-unit":
@@ -597,8 +586,8 @@ def test_a_sweep_that_names_no_dead_unit_does_not_shield_it(shape: str) -> None:
     assert _fleet_tick(wdog, host)[_DF_UNIT].kind is supervision.UnitOutcome.REVIVED
 
 
-def test_a_second_dead_tick_inside_the_cap_is_capped_and_one_after_it_revives() -> None:
-    wdog = _load_watchdog()
+def test_a_second_dead_tick_inside_the_cap_is_capped_and_one_after_it_revives(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT))
     host.listening[_DF_PORT] = False
 
@@ -613,8 +602,8 @@ def test_a_second_dead_tick_inside_the_cap_is_capped_and_one_after_it_revives() 
     assert len(host.systemd.revives) == 2
 
 
-def test_the_revive_cap_is_per_unit() -> None:
-    wdog = _load_watchdog()
+def test_the_revive_cap_is_per_unit(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT), (_REIFY_UNIT, _REIFY_PORT))
     host.listening[_DF_PORT] = False
     _fleet_tick(wdog, host)
@@ -626,8 +615,8 @@ def test_the_revive_cap_is_per_unit() -> None:
     assert decisions[_REIFY_UNIT].kind is supervision.UnitOutcome.REVIVED
 
 
-def test_one_cap_is_shared_by_both_dead_signals() -> None:
-    wdog = _load_watchdog()
+def test_one_cap_is_shared_by_both_dead_signals(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT))
     host.listening[_DF_PORT] = False
     _fleet_tick(wdog, host)
@@ -641,8 +630,8 @@ def test_one_cap_is_shared_by_both_dead_signals() -> None:
     assert len(host.systemd.revives) == 1
 
 
-def test_the_cap_is_armed_even_when_the_revive_raises() -> None:
-    wdog = _load_watchdog()
+def test_the_cap_is_armed_even_when_the_revive_raises(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT))
     host.listening[_DF_PORT] = False
     host.systemd.revive_result = OSError("systemctl could not fork")
@@ -655,9 +644,9 @@ def test_the_cap_is_armed_even_when_the_revive_raises() -> None:
     assert len(host.systemd.revives) == 1
 
 
-def test_a_zero_revive_cap_revives_on_every_dead_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_zero_revive_cap_revives_on_every_dead_tick(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     monkeypatch.setenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", "0")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT))
     host.listening[_DF_PORT] = False
 
@@ -666,9 +655,9 @@ def test_a_zero_revive_cap_revives_on_every_dead_tick(monkeypatch: pytest.Monkey
     assert kinds == [supervision.UnitOutcome.REVIVED] * 3
 
 
-def test_liveness_inside_the_fleet_deploy_window_revives_and_reads_no_clock() -> None:
+def test_liveness_inside_the_fleet_deploy_window_revives_and_reads_no_clock(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """I5 and boundary scenario 7: a deploy clock stamped an hour ago neither gates a revive nor is stamped by it."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host()
     host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - 3600
     host.listening[_DF_PORT] = False
@@ -680,9 +669,9 @@ def test_liveness_inside_the_fleet_deploy_window_revives_and_reads_no_clock() ->
     assert host.called("register_transient") == []
 
 
-def test_every_installed_unit_is_sampled_inside_its_grace_and_when_disabled() -> None:
+def test_every_installed_unit_is_sampled_inside_its_grace_and_when_disabled(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """Task 8270: the crash-loop sample runs before the enabled and grace gates."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host(ago_secs=30)
     host.systemd.enabled.discard(_REIFY_UNIT)
 
@@ -694,8 +683,8 @@ def test_every_installed_unit_is_sampled_inside_its_grace_and_when_disabled() ->
     assert decisions[_DF_UNIT].kind is supervision.UnitOutcome.IN_GRACE
 
 
-def test_a_restart_burst_pages_once_per_window() -> None:
-    wdog = _load_watchdog()
+def test_a_restart_burst_pages_once_per_window(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT))
     _restarts(host, _DF_UNIT, 0)
     _fleet_tick(wdog, host, advance=600)
@@ -710,8 +699,8 @@ def test_a_restart_burst_pages_once_per_window() -> None:
 
 
 @pytest.mark.parametrize("signal", ["port-down", "active-state-failed"])
-def test_a_start_limit_hit_unit_is_left_down_and_paged_once(signal: str) -> None:
-    wdog = _load_watchdog()
+def test_a_start_limit_hit_unit_is_left_down_and_paged_once(signal: str, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT))
     _restarts(host, _DF_UNIT, 4, "start-limit-hit")
     if signal == "port-down":
@@ -726,8 +715,8 @@ def test_a_start_limit_hit_unit_is_left_down_and_paged_once(signal: str) -> None
     assert host.called("revive") == []
 
 
-def test_a_unit_that_failed_with_any_other_result_is_still_revived() -> None:
-    wdog = _load_watchdog()
+def test_a_unit_that_failed_with_any_other_result_is_still_revived(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_host((_DF_UNIT, _DF_PORT))
     _restarts(host, _DF_UNIT, 1, "exit-code")
     host.systemd.props[_DF_UNIT]["ActiveState"] = "failed"
@@ -736,9 +725,9 @@ def test_a_unit_that_failed_with_any_other_result_is_still_revived() -> None:
     assert host.pages == []
 
 
-def test_a_socket_no_hand_kept_list_ever_named_is_probed_and_revived() -> None:
+def test_a_socket_no_hand_kept_list_ever_named_is_probed_and_revived(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """fk-c9390bf37295: installing a project's socket is all its liveness needs."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     unit = "orchestrator-stream-touch.service"
     host = _fleet_host((unit, 8110))
     host.listening[8110] = False
@@ -851,9 +840,9 @@ def _scene_no_commit(host: FakeHost) -> None:
     ],
 )
 def test_the_fleet_staleness_row_redeploys_once_for_its_stale_enabled_units(
-    scene: Callable[[FakeHost], None], kind: _Outcome, stale_units: tuple[str, ...]
+    scene: Callable[[FakeHost], None], kind: _Outcome, stale_units: tuple[str, ...], load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     scene(host)
 
@@ -866,8 +855,8 @@ def test_the_fleet_staleness_row_redeploys_once_for_its_stale_enabled_units(
     ] * expected
 
 
-def test_a_unit_whose_reads_raise_is_left_out_and_the_rest_still_redeploy() -> None:
-    wdog = _load_watchdog()
+def test_a_unit_whose_reads_raise_is_left_out_and_the_rest_still_redeploy(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     host.systemd.failing_units[_DF_UNIT] = RuntimeError("systemctl exploded")
 
@@ -879,9 +868,9 @@ def test_a_unit_whose_reads_raise_is_left_out_and_the_rest_still_redeploy() -> N
     assert error.startswith(f"WARNING: {_FLEET}: {_DF_UNIT} error at gate enabled: "), error
 
 
-def test_the_watchdogs_own_unit_is_never_a_fleet_member_to_redeploy() -> None:
+def test_the_watchdogs_own_unit_is_never_a_fleet_member_to_redeploy(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """It matches orchestrator-*.service, but no socket is installed for it."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     _freshen(host, *_FLEET_UNITS)
     host.start_unit("orchestrator-watchdog.service", ago_secs=wdog.STALENESS_GRACE_SECS + 3600)
@@ -919,14 +908,14 @@ def test_the_fleet_clock_gates_hold_a_stale_fleet(
     monkeypatch: pytest.MonkeyPatch,
     env: dict[str, str],
     clock_age: Callable[[int, int], float] | None,
-    kind: _Outcome,
+    kind: _Outcome, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """The head start runs STALENESS_GRACE_SECS past the min interval's expiry (task 4754); a missing clock holds nothing."""
     for name in ("ORCH_RESTART_MIN_INTERVAL_SECS", "STALENESS_GRACE_SECS"):
         monkeypatch.delenv(name, raising=False)
     for name, raw in env.items():
         monkeypatch.setenv(name, raw)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     if clock_age is not None:
         age = clock_age(wdog.ORCH_RESTART_MIN_INTERVAL_SECS, wdog.STALENESS_GRACE_SECS)
@@ -936,9 +925,9 @@ def test_the_fleet_clock_gates_hold_a_stale_fleet(
     assert len(host.systemd.registrations) == (1 if kind is _Outcome.DELEGATED else 0)
 
 
-def test_the_fleet_and_fm_staleness_passes_read_separate_clocks() -> None:
+def test_the_fleet_and_fm_staleness_passes_read_separate_clocks(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """A fresh redeploy of one tier opens neither gate of the other (task 4754)."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     now = 2_000_000_000.0
     fleet = _fleet_stale_host(wdog, now=now)
     fleet.clocks[FM_DEPLOY_CLOCK] = now - 60
@@ -953,8 +942,8 @@ def test_the_fleet_and_fm_staleness_passes_read_separate_clocks() -> None:
     assert {args for args in fm.called("read_clock")} == {(FM_DEPLOY_CLOCK,)}
 
 
-def test_a_min_interval_hold_journals_once_per_skip_log_interval_row_15b() -> None:
-    wdog = _load_watchdog()
+def test_a_min_interval_hold_journals_once_per_skip_log_interval_row_15b(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - 100
 
@@ -967,8 +956,8 @@ def test_a_min_interval_hold_journals_once_per_skip_log_interval_row_15b() -> No
     assert host.systemd.registrations == []
 
 
-def test_a_head_start_journals_a_line_however_long_the_min_interval_held_first() -> None:
-    wdog = _load_watchdog()
+def test_a_head_start_journals_a_line_however_long_the_min_interval_held_first(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - wdog.ORCH_RESTART_MIN_INTERVAL_SECS + 600
 
@@ -983,8 +972,8 @@ def test_a_head_start_journals_a_line_however_long_the_min_interval_held_first()
     assert len(_fleet_lines(host, _Outcome.HEAD_START)) >= 1, host.lines
 
 
-def test_a_fresh_fleet_journals_nothing() -> None:
-    wdog = _load_watchdog()
+def test_a_fresh_fleet_journals_nothing(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     _freshen(host, *_FLEET_UNITS)
 
@@ -994,8 +983,8 @@ def test_a_fresh_fleet_journals_nothing() -> None:
     assert host.lines == []
 
 
-def test_a_delegation_journals_one_line_naming_every_stale_unit_and_the_commit() -> None:
-    wdog = _load_watchdog()
+def test_a_delegation_journals_one_line_naming_every_stale_unit_and_the_commit(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
 
     _stale_tick(wdog, host)
@@ -1022,15 +1011,15 @@ def test_a_delegation_journals_one_line_naming_every_stale_unit_and_the_commit()
             ),
             1,
         ),
-        (LeaseReading(LeaseState.EXPIRED, None, False), 1),
+        (LeaseReading(LeaseState.UNREADABLE, None, False), 1),
     ],
-    ids=["live", "overrun", "none", "holder-gone", "expired"],
+    ids=["live", "overrun", "none", "holder-gone", "unreadable"],
 )
 def test_only_a_held_fleet_lease_defers_the_redeploy(
-    reading: LeaseReading, registrations: int
+    reading: LeaseReading, registrations: int, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Held means the sweep lock is held (C2 L2); its classification is shared/tests/test_fleet_coordination.py's."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     host.leases[Tier.ORCHESTRATOR_FLEET] = reading
 
@@ -1039,8 +1028,8 @@ def test_only_a_held_fleet_lease_defers_the_redeploy(
     assert len(host.systemd.registrations) == registrations
 
 
-def test_a_held_lease_is_read_and_journaled_on_every_tick() -> None:
-    wdog = _load_watchdog()
+def test_a_held_lease_is_read_and_journaled_on_every_tick(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(_DF_UNIT, tier=Tier.ORCHESTRATOR_FLEET)
 
@@ -1053,9 +1042,9 @@ def test_a_held_lease_is_read_and_journaled_on_every_tick() -> None:
 
 
 @pytest.mark.parametrize("landed", ["clock", "lease"])
-def test_a_deploy_or_sweep_that_lands_mid_pass_cancels_the_delegation(landed: str) -> None:
+def test_a_deploy_or_sweep_that_lands_mid_pass_cancels_the_delegation(landed: str, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """Both are re-read immediately before the registration (task 4755)."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     if landed == "clock":
         host.clocks[FLEET_DEPLOY_CLOCK] = Answers(None, host.now())
@@ -1072,9 +1061,9 @@ def test_a_deploy_or_sweep_that_lands_mid_pass_cancels_the_delegation(landed: st
 
 @pytest.mark.parametrize("min_interval_holds", [False, True], ids=["clock-open", "clock-held"])
 def test_an_overrun_fleet_lease_pages_hourly_and_never_redeploys_row_19b(
-    min_interval_holds: bool,
+    min_interval_holds: bool, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     first_tick = host.now()
     reading = held_lease(
@@ -1098,8 +1087,8 @@ def test_an_overrun_fleet_lease_pages_hourly_and_never_redeploys_row_19b(
 
 
 @pytest.mark.parametrize("blocker", ["live-lease", "disabled", "startup-grace"])
-def test_a_due_removal_never_crosses_the_lease_or_a_units_own_gates_row_19(blocker: str) -> None:
-    wdog = _load_watchdog()
+def test_a_due_removal_never_crosses_the_lease_or_a_units_own_gates_row_19(blocker: str, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
+    wdog = load_orchestrator_watchdog()
     host = _fleet_stale_host(wdog)
     _freshen(host, _REIFY_UNIT, _KNOW_LIVE_UNIT)
     host.clocks[FLEET_DEPLOY_CLOCK] = host.now() - 100
@@ -1210,10 +1199,10 @@ def _stamp(clock: pathlib.Path, ts: float) -> None:
 
 
 def test_a_watchdog_host_scene_redeploys_a_stale_unit_then_converges(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Scenario 1 (I6): one registration of the real argv, then nothing once the unit reads fresh."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     now = 2_000_000_000.0
     commit = int(now) - wdog.STALENESS_GRACE_SECS - 100
     runner = _FleetRunner(commit_epoch=commit, starts={_SCENE_UNIT: commit - 100})
@@ -1242,10 +1231,10 @@ def test_a_watchdog_host_scene_redeploys_a_stale_unit_then_converges(
     [("commit-grace", False), ("fresh", True), ("disabled", True)],
 )
 def test_a_watchdog_host_scene_leaves_a_held_back_unit_alone(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, scene: str, enumerated: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, scene: str, enumerated: bool, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Scenarios 2-4 (I5): the commit grace returns before enumerating; a fresh or disabled unit is never compared stale."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     now = 2_000_000_000.0
     commit = int(now) - (300 if scene == "commit-grace" else wdog.STALENESS_GRACE_SECS + 100)
     start = commit + 100 if scene == "fresh" else commit - 100
@@ -1279,10 +1268,10 @@ def test_the_real_fleet_clock_file_anchors_the_head_start_on_min_interval_expiry
     tmp_path: pathlib.Path,
     clock_age: Callable[[int, int], float],
     delegations: int,
-    names: Callable[[int, int], str] | None,
+    names: Callable[[int, int], str] | None, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """ACCEPTANCE (task 4754, scenario 1 of the boundary set): the commit is hours old, so only the clock decides."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     now = 2_000_000_000.0
     commit = int(now) - 6 * 3600
     runner = _FleetRunner(commit_epoch=commit, starts={_SCENE_UNIT: commit - 100})
@@ -1300,10 +1289,10 @@ def test_the_real_fleet_clock_file_anchors_the_head_start_on_min_interval_expiry
 
 @pytest.mark.parametrize("clock_state", ["absent", "corrupt"])
 def test_an_unreadable_real_fleet_clock_file_fails_the_clock_gates_open(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, clock_state: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, clock_state: str, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """ACCEPTANCE (task 4754): a fail-closed gate on an unreadable clock would silence the backstop forever."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     now = 2_000_000_000.0
     commit = int(now) - 6 * 3600
     runner = _FleetRunner(commit_epoch=commit, starts={_SCENE_UNIT: commit - 100})
@@ -1321,44 +1310,44 @@ def test_an_unreadable_real_fleet_clock_file_fails_the_clock_gates_open(
 # ---------------------------------------------------------------------------
 
 
-def test_staleness_grace_secs_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_staleness_grace_secs_default(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """STALENESS_GRACE_SECS defaults to 1800 (30 min) with no env override."""
     monkeypatch.delenv("STALENESS_GRACE_SECS", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.STALENESS_GRACE_SECS == 1800
 
 
-def test_staleness_grace_secs_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_staleness_grace_secs_env_override(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """STALENESS_GRACE_SECS honors a valid STALENESS_GRACE_SECS env override.
 
-    _load_watchdog() re-execs the module, so an env var set before the call
+    load_orchestrator_watchdog() re-execs the module, so an env var set before the call
     is picked up at (re)import time — mirrors restart-all-orchestrators.sh's
     RESTART_VERIFY_TIMEOUT env-with-default pattern.
     """
     monkeypatch.setenv("STALENESS_GRACE_SECS", "60")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.STALENESS_GRACE_SECS == 60
 
 
-def test_staleness_grace_secs_malformed_env_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_staleness_grace_secs_malformed_env_falls_back(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """A malformed STALENESS_GRACE_SECS env value falls back to 1800, not a crash.
 
     A typo'd env var must not crash the oneshot watchdog — fall-safe ethos.
     """
     monkeypatch.setenv("STALENESS_GRACE_SECS", "not-an-int")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.STALENESS_GRACE_SECS == 1800
 
 
-def test_orch_restart_min_interval_secs_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_orch_restart_min_interval_secs_default(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """ORCH_RESTART_MIN_INTERVAL_SECS defaults to 259200 (72h) with no env override."""
     monkeypatch.delenv("ORCH_RESTART_MIN_INTERVAL_SECS", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.ORCH_RESTART_MIN_INTERVAL_SECS == 259200
 
 
 def test_orch_restart_min_interval_secs_matches_config_default(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """The watchdog's env-mirror default must not drift from OrchestratorConfig's.
 
@@ -1386,22 +1375,22 @@ def test_orch_restart_min_interval_secs_matches_config_default(
     # comparison is deterministic regardless of the ambient shell env (which
     # may point ORCH_CONFIG_PATH at a different checkout).
     monkeypatch.setenv("ORCH_CONFIG_PATH", str(REPO_ROOT / "dark-factory-orchestrator.yaml"))
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert pytest.approx(field_default) == wdog.ORCH_RESTART_MIN_INTERVAL_SECS
     assert pytest.approx(
         OrchestratorConfig().orchestrator_restart_min_interval_secs
     ) == wdog.ORCH_RESTART_MIN_INTERVAL_SECS
 
 
-def test_orch_restart_min_interval_secs_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_orch_restart_min_interval_secs_env_override(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """ORCH_RESTART_MIN_INTERVAL_SECS honors a valid env override.
 
-    _load_watchdog() re-execs the module, so an env var set before the call
+    load_orchestrator_watchdog() re-execs the module, so an env var set before the call
     is picked up at (re)import time — mirrors STALENESS_GRACE_SECS's own
     env-override test above.
     """
     monkeypatch.setenv("ORCH_RESTART_MIN_INTERVAL_SECS", "60")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.ORCH_RESTART_MIN_INTERVAL_SECS == 60
 
 
@@ -1409,7 +1398,7 @@ _FLEET_PATH_ENV_VARS = ("ORCH_FLEET_DEPLOY_CLOCK", "FM_DEPLOY_CLOCK")
 
 
 def test_watchdog_fleet_clock_paths_come_from_fleet_coordination(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """The watchdog's deploy-clock paths are C1's, resolved with no override.
 
@@ -1424,17 +1413,17 @@ def test_watchdog_fleet_clock_paths_come_from_fleet_coordination(
         monkeypatch.delenv(var, raising=False)
     home = tmp_path / "fleet-home"
     monkeypatch.setattr(fleet_coordination, "fleet_home", lambda: home)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert resolve(wdog.FLEET_TIER.staleness.clock) == home / FLEET_DEPLOY_CLOCK.relpath
     assert str(home / FM_DEPLOY_CLOCK.relpath) == wdog.FM_DEPLOY_CLOCK_PATH
 
 
 def test_an_empty_fleet_path_override_falls_through_to_the_default(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """An empty override is no override, as bash's `${VAR:-...}` already reads it."""
     monkeypatch.setenv(FM_DEPLOY_CLOCK.env_var, "")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert str(resolve(FM_DEPLOY_CLOCK, {})) == wdog.FM_DEPLOY_CLOCK_PATH
 
 
@@ -1526,7 +1515,7 @@ def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
 
 
 def test_orch_restart_min_interval_secs_malformed_env_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """A malformed ORCH_RESTART_MIN_INTERVAL_SECS env value falls back to 259200.
 
@@ -1534,7 +1523,7 @@ def test_orch_restart_min_interval_secs_malformed_env_falls_back(
     mirroring STALENESS_GRACE_SECS's malformed-env test above.
     """
     monkeypatch.setenv("ORCH_RESTART_MIN_INTERVAL_SECS", "not-an-int")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.ORCH_RESTART_MIN_INTERVAL_SECS == 259200
 
 
@@ -1618,9 +1607,9 @@ def _run_report(
 
 
 def test_report_mixed_fleet_returns_1_and_lists_all_units(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     units = [synthetic_unit(f"unit{i}") for i in range(6)]
     host = _report_host(*units, stale=units[:1])
 
@@ -1638,10 +1627,10 @@ def test_report_returns_0_unless_a_running_unit_is_confirmed_stale(
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
     commit: int | None,
-    verdict: str,
+    verdict: str, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """An undeterminable commit reads 'unknown' on every row, which is no failure signal."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     units = [synthetic_unit(f"unit{i}") for i in range(3)]
 
     stale = units[:1] if commit is None else ()
@@ -1659,9 +1648,9 @@ def test_report_deploy_age_is_the_fleet_clocks_age_on_every_row(
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
     clock: float | None,
-    age: str,
+    age: str, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     host = _report_host(synthetic_unit("unit0"), synthetic_unit("unit1"))
     if clock is not None:
         host.clocks[FLEET_DEPLOY_CLOCK] = clock
@@ -1675,10 +1664,10 @@ def test_report_deploy_age_is_the_fleet_clocks_age_on_every_row(
 
 
 def test_report_merge_idle_and_would_defer_predict_the_drain_gate(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """MERGE-IDLE is drain_check.classify's verdict on the unit's heartbeat; only 'busy' defers."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     idle, busy, stale, absent = (synthetic_unit(n) for n in ("alpha", "bravo", "charlie", "delta"))
 
     report = _run_report(
@@ -1723,10 +1712,10 @@ def test_report_merge_idle_degrades_to_unknown_when_the_heartbeat_lookup_raises(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
-    arm_failure: Callable[[pytest.MonkeyPatch], None],
+    arm_failure: Callable[[pytest.MonkeyPatch], None], load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """The row stays, reads unknown / no, and one WARNING names the swallowed exception."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     unit = synthetic_unit("foxtrot")
     host = _report_host(unit)
     journal = _guard_live_reads(wdog, monkeypatch)
@@ -1743,10 +1732,10 @@ def test_report_merge_idle_degrades_to_unknown_when_the_heartbeat_lookup_raises(
 
 
 def test_report_restarts_column_renders_nrestarts_and_result_left_of_verdict(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Task 8270: one whitespace-free token per unit, '?' for a field systemd did not report."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     looping, stuck, unreadable = (
         synthetic_unit(n) for n in ("restarts-looping", "restarts-stuck", "restarts-unreadable")
     )
@@ -1767,9 +1756,9 @@ def test_report_restarts_column_renders_nrestarts_and_result_left_of_verdict(
 
 
 def test_report_liveness_column_sits_between_restarts_and_verdict(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     unit = synthetic_unit("liveness-header")
 
     report = _run_report(wdog, monkeypatch, capsys, tmp_path, _report_host(unit))
@@ -1782,10 +1771,10 @@ def test_report_liveness_column_sits_between_restarts_and_verdict(
 
 
 def test_report_rows_are_the_running_units_then_the_installed_ones_that_are_not(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Running A and B, installed-but-stopped disabled C, and running D with no socket: four rows, C last."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     a, b, c, d = (synthetic_unit(f"liveness-{stem}") for stem in "abcd")
     host = _report_host(a, b)
     host.install_socket(c, 8193, enabled=False)
@@ -1811,9 +1800,9 @@ def test_report_rows_are_the_running_units_then_the_installed_ones_that_are_not(
 
 
 def test_report_liveness_column_names_the_gate_that_would_skip_a_unit(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     leased, young, held = (
         synthetic_unit(n) for n in ("liveness-leased", "liveness-young", "liveness-held")
     )
@@ -1830,10 +1819,10 @@ def test_report_liveness_column_names_the_gate_that_would_skip_a_unit(
 
 
 def test_report_liveness_column_is_unknown_not_unwatched_when_no_socket_is_enumerated(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """An empty enumeration is how a failed list-unit-files reaches the report, so it proves nothing about any unit."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     a, b = (synthetic_unit(n) for n in ("liveness-empty-a", "liveness-empty-b"))
     host = _report_host(a, b)
     host.systemd.sockets = []
@@ -1844,10 +1833,10 @@ def test_report_liveness_column_is_unknown_not_unwatched_when_no_socket_is_enume
 
 
 def test_boundary9_report_mixed_fleet_seven_columns(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Scenario 9 (I8): a stale busy unit and a fresh idle one under a 3h-old fleet clock."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     unit_stale, unit_fresh = synthetic_unit("stale"), synthetic_unit("fresh")
     host = _report_host(unit_stale, unit_fresh, stale=[unit_stale])
     host.clocks[FLEET_DEPLOY_CLOCK] = _REPORT_NOW - 3 * 3600
@@ -1871,10 +1860,10 @@ def test_boundary9_report_mixed_fleet_seven_columns(
 
 
 def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Task 6565 D1: '?' marks an indeterminate sha and '*' a dirty wire path; no block reads 'none'."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     clean, flagged, old, missing = (synthetic_unit(n) for n in ("clean", "flagged", "old", "missing"))
 
     report = _run_report(
@@ -1897,10 +1886,10 @@ def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
 
 
 def test_report_heartbeat_age_column_sits_between_code_sha_and_newest_watched_commit(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """The wedge signal's heartbeat age, counted from the later of the stamp and the instance start."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     fresh, absent, restarted = (
         synthetic_unit(n) for n in ("heartbeat-fresh", "heartbeat-absent", "heartbeat-restarted")
     )
@@ -1925,10 +1914,10 @@ def test_report_heartbeat_age_column_sits_between_code_sha_and_newest_watched_co
 
 
 def test_report_heartbeat_age_is_a_dash_for_a_unit_that_is_not_running(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """A stopped unit's leftover heartbeat is hours old, but the wedge signal never reads it."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     running, stopped = (synthetic_unit(n) for n in ("heartbeat-running", "heartbeat-stopped"))
     host = _report_host(running)
     host.install_socket(stopped, 8194)
@@ -1946,9 +1935,9 @@ def test_report_heartbeat_age_is_a_dash_for_a_unit_that_is_not_running(
 
 
 def test_report_heartbeat_age_is_unknown_with_one_warning_when_its_read_raises(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     unit = synthetic_unit("heartbeat-unreadable")
     host = _report_host(unit)
     host.raising["heartbeat_epoch"] = OSError("fleet dir unreadable")
@@ -1999,9 +1988,9 @@ def test_report_prints_one_fleet_lease_line_per_tier(
     tmp_path: pathlib.Path,
     capsys: pytest.CaptureFixture[str],
     state: str,
-    tier: Tier,
+    tier: Tier, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     env = _lease_env(monkeypatch, tmp_path)
     monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "3600")
     monkeypatch.setenv("FM_LEASE_MAX_AGE_SECS", "3600")
@@ -2027,10 +2016,10 @@ def test_report_prints_one_fleet_lease_line_per_tier(
 
 
 def test_report_never_creates_or_removes_the_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str], load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """I7/I8 extended to the lease: the body is never rewritten or removed, and no lock file is created."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     env = _lease_env(monkeypatch, tmp_path)
     unit = synthetic_unit("untouched")
     lease_file = write_lease_body(env, _keyed_body({
@@ -2059,9 +2048,9 @@ def _bench_lines(report: _Report) -> list[str]:
 
 
 def test_report_names_each_units_benched_verify_hosts_above_the_header(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     benched, clear = synthetic_unit("benched"), synthetic_unit("clear")
 
     report = _run_report(
@@ -2076,9 +2065,9 @@ def test_report_names_each_units_benched_verify_hosts_above_the_header(
 
 
 def test_report_says_none_when_no_unit_reports_a_bench(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     clear, silent = synthetic_unit("clear"), synthetic_unit("silent")
 
     report = _run_report(
@@ -2090,10 +2079,10 @@ def test_report_says_none_when_no_unit_reports_a_bench(
 
 
 def test_report_degrades_one_unit_whose_bench_field_is_malformed(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """A pre-9050 heartbeat (no field) and a malformed field each cost only that unit."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     benched, legacy, broken = (synthetic_unit(n) for n in ("benched", "legacy", "broken"))
 
     report = _run_report(
@@ -2112,9 +2101,9 @@ def test_report_degrades_one_unit_whose_bench_field_is_malformed(
 
 
 def test_report_bench_line_leaves_the_table_rows_intact(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     unit = synthetic_unit("benched")
     rows: dict[bool, list[str]] = {}
     for with_bench in (False, True):
@@ -2148,10 +2137,10 @@ def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
-    stale_fleet: bool,
+    stale_fleet: bool, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """--report runs the read-only rows only; fm's raw-stale verdict does not move the exit code, the fleet's does."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     _guard_live_reads(wdog, monkeypatch)
     _write_heartbeats(monkeypatch, tmp_path, {})
     for name in TIMER_PASSES:
@@ -2182,10 +2171,10 @@ def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
 
 @pytest.mark.parametrize("argv", [[], ["--bogus"]])
 def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
-    monkeypatch: pytest.MonkeyPatch, argv: list[str]
+    monkeypatch: pytest.MonkeyPatch, argv: list[str], load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Fleet liveness, fm liveness, the fleet staleness pass, fm staleness, then parity and triage; never report()."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     _guard_live_reads(wdog, monkeypatch)
     host = _stale_fm_host()
     host.commit_epoch = None
@@ -2211,9 +2200,9 @@ def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
 
 
 def test_cli_runs_both_staleness_passes_and_the_observers_past_a_state_read_that_raises(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     _guard_live_reads(wdog, monkeypatch)
     host = _stale_fm_host()
     host.raising["read_state"] = OverflowError("int too large to convert to float")
@@ -2231,10 +2220,10 @@ def test_cli_runs_both_staleness_passes_and_the_observers_past_a_state_read_that
 
 
 def test_a_failing_fleet_redeploy_registration_does_not_abort_the_tick(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """The fleet pass's error is its own: the fm staleness pass and both observers still run."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     _guard_live_reads(wdog, monkeypatch)
     reached: list[str] = []
     for name in TIMER_PASSES:
@@ -2257,9 +2246,9 @@ def test_a_failing_fleet_redeploy_registration_does_not_abort_the_tick(
 
 
 def test_three_cli_ticks_with_the_fm_port_down_revive_it_once(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     _guard_live_reads(wdog, monkeypatch)
     for name in TIMER_PASSES:
         monkeypatch.setattr(wdog, name, lambda *_a, **_k: None)
@@ -2275,9 +2264,9 @@ def test_three_cli_ticks_with_the_fm_port_down_revive_it_once(
     assert host.systemd.registrations == []
 
 
-def test_cli_defaults_to_sys_argv(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_defaults_to_sys_argv(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """_cli() with no argv argument reads sys.argv[1:]."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     calls: list[str] = []
     monkeypatch.setattr(wdog, "report", lambda _host: calls.append("report") or 0)
     monkeypatch.setattr(wdog.sys, "argv", ["orchestrator-watchdog.py", "--report"])
@@ -3388,7 +3377,7 @@ def test_boundary6_absent_and_stale_heartbeat_proceed_after_grace(tmp_path: path
 
 
 def test_boundary8_coordinator_fire_while_busy_link_seam(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """Scenario 8 (I6) -- coordinator fire-while-busy, cross-tier LINK/
     composition assertion. The coordinator's internal arm/debounce/force-
@@ -3413,7 +3402,7 @@ def test_boundary8_coordinator_fire_while_busy_link_seam(
     from orchestrator.config import OrchestratorConfig
 
     monkeypatch.delenv("ORCH_FLEET_DEPLOY_CLOCK", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     expected_path = str(resolve(FLEET_DEPLOY_CLOCK, {}))
     assert expected_path == str(resolve(wdog.FLEET_TIER.staleness.clock)), (
         "the watchdog and the coordinator must honor the exact same shared "
@@ -3534,9 +3523,9 @@ def test_drain_grace_reprobe_delayed_fresh_unit_verifies_and_stamps_clock(
 # ---------------------------------------------------------------------------
 
 
-def test_fused_memory_constants_exposed() -> None:
+def test_fused_memory_constants_exposed(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """The module exposes the fused-memory unit name, port, and health URL."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FUSED_MEMORY_UNIT == "fused-memory.service"
     assert wdog.FUSED_MEMORY_PORT == 8002
     assert hasattr(wdog, "FUSED_MEMORY_HEALTH_URL"), (
@@ -3546,14 +3535,14 @@ def test_fused_memory_constants_exposed() -> None:
     assert "/health" in wdog.FUSED_MEMORY_HEALTH_URL
 
 
-def test_fused_memory_alive_constants_exposed() -> None:
+def test_fused_memory_alive_constants_exposed(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """The module exposes a /alive URL + timeout DISTINCT from the /health pair.
 
     The kill decision fetches /alive (task 3765); /health remains the readiness
     signal for --report's recon-busy column and the recon gate. The two are
     separate constants, not a rename — assert both survive.
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert hasattr(wdog, "FUSED_MEMORY_ALIVE_URL"), (
         "Module must expose a FUSED_MEMORY_ALIVE_URL constant"
     )
@@ -3585,7 +3574,7 @@ def test_fused_memory_alive_constants_exposed() -> None:
     )
 
 
-def test_watchdog_probed_routes_are_registered_in_fused_memory_server() -> None:
+def test_watchdog_probed_routes_are_registered_in_fused_memory_server(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """Every URL this watchdog probes must be a route fused-memory actually serves.
 
     Cross-package wire-contract guard, sitting alongside (not replacing) the
@@ -3616,7 +3605,7 @@ def test_watchdog_probed_routes_are_registered_in_fused_memory_server() -> None:
     would resurrect the false-wedge class task 3765 removed, because /health's
     503-means-degraded-but-alive would start reading as dead.
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
 
     tools_path = (
         REPO_ROOT / "fused-memory" / "src" / "fused_memory" / "server" / "tools.py"
@@ -3647,14 +3636,14 @@ def test_watchdog_probed_routes_are_registered_in_fused_memory_server() -> None:
         )
 
 
-def test_fused_memory_port_matches_configured_server_port() -> None:
+def test_fused_memory_port_matches_configured_server_port(load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """FUSED_MEMORY_PORT must equal fused-memory/config/config.yaml's server.port.
 
     Config-drift guard mirroring test_watched_ports_match_configured_escalation_ports
     above: skipped gracefully if the config file is unreachable in this environment.
     """
     yaml = pytest.importorskip("yaml")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
 
     config_path = REPO_ROOT / "fused-memory" / "config" / "config.yaml"
     if not config_path.exists():
@@ -3737,7 +3726,7 @@ def _install_url_dispatching_urlopen(
 _SS_LISTEN_8002 = _SS_HEADER + "LISTEN 0      2048       127.0.0.1:8002      0.0.0.0:*\n"
 
 
-def test_recon_busy_verdict_still_reads_health(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_recon_busy_verdict_still_reads_health(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """The recon gate was NOT collaterally repointed — it still reads /health.
 
     /alive carries no recon_busy field by construction, and
@@ -3746,7 +3735,7 @@ def test_recon_busy_verdict_still_reads_health(monkeypatch: pytest.MonkeyPatch) 
     body shape. Repointing this too would silently break the restart script's
     cycle-awareness.
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     body = json.dumps(
         {"status": "ok", "recon_busy": [{"project_id": "dark_factory", "run_id": "r1"}]}
     )
@@ -3806,9 +3795,9 @@ def _run_recon_busy_verdict_with_body(
     return wdog._fused_memory_recon_busy_verdict()
 
 
-def test_fused_memory_recon_busy_verdict_busy(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fused_memory_recon_busy_verdict_busy(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """A non-empty recon_busy list classifies as 'busy' (a full cycle is in flight)."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     body = json.dumps(
         {"status": "ok", "recon_busy": [{"project_id": "dark_factory", "run_id": "r1"}]}
     )
@@ -3816,25 +3805,25 @@ def test_fused_memory_recon_busy_verdict_busy(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_fused_memory_recon_busy_verdict_idle_empty_list(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """An empty recon_busy list classifies as 'idle'."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     body = json.dumps({"status": "ok", "recon_busy": []})
     assert _run_recon_busy_verdict_with_body(wdog, monkeypatch, body) == "idle"
 
 
 def test_fused_memory_recon_busy_verdict_idle_absent_field(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """An absent recon_busy field classifies as 'idle'."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     body = json.dumps({"status": "ok"})
     assert _run_recon_busy_verdict_with_body(wdog, monkeypatch, body) == "idle"
 
 
 def test_fused_memory_recon_busy_verdict_unreachable_on_blank_body(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """A blank/whitespace body (unreachable/degraded endpoint) → 'unreachable'.
 
@@ -3842,15 +3831,15 @@ def test_fused_memory_recon_busy_verdict_unreachable_on_blank_body(
     parse_health() returns None and classify() maps that to 'unreachable'.
     This is the case distinct from an outright fetch exception (→ 'unknown').
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert _run_recon_busy_verdict_with_body(wdog, monkeypatch, "   ") == "unreachable"
 
 
 def test_fused_memory_recon_busy_verdict_unknown_on_fetch_exception(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """Any fetch/import exception degrades to 'unknown' (fail-soft) and is logged."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
 
     def fake_urlopen(*args, **kwargs):
         raise ConnectionRefusedError("connection refused")
@@ -3870,26 +3859,26 @@ def test_fused_memory_recon_busy_verdict_unknown_on_fetch_exception(
 # ---------------------------------------------------------------------------
 
 
-def test_fm_deploy_clock_path_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fm_deploy_clock_path_default(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """FM_DEPLOY_CLOCK_PATH defaults to fm's OWN clock file, C1's FM_DEPLOY_CLOCK."""
     monkeypatch.delenv("FM_DEPLOY_CLOCK", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert str(resolve(FM_DEPLOY_CLOCK, {})) == wdog.FM_DEPLOY_CLOCK_PATH
 
 
-def test_fm_deploy_clock_path_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fm_deploy_clock_path_env_override(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """FM_DEPLOY_CLOCK_PATH honors the FM_DEPLOY_CLOCK env override.
 
-    _load_watchdog() re-execs the module, so an env var set before the call is
+    load_orchestrator_watchdog() re-execs the module, so an env var set before the call is
     picked up at (re)import time, as ORCH_FLEET_DEPLOY_CLOCK is for the fleet clock.
     """
     monkeypatch.setenv("FM_DEPLOY_CLOCK", "/tmp/custom_fm_clock.json")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_DEPLOY_CLOCK_PATH == "/tmp/custom_fm_clock.json"
 
 
 def test_fm_deploy_clock_path_separate_from_fleet_clock(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """fm's deploy clock must be a DIFFERENT file than the orchestrator fleet clock.
 
@@ -3899,7 +3888,7 @@ def test_fm_deploy_clock_path_separate_from_fleet_clock(
     """
     monkeypatch.delenv("FM_DEPLOY_CLOCK", raising=False)
     monkeypatch.delenv("ORCH_FLEET_DEPLOY_CLOCK", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert str(resolve(wdog.FLEET_TIER.staleness.clock)) != wdog.FM_DEPLOY_CLOCK_PATH
 
 
@@ -3911,11 +3900,11 @@ def test_fm_deploy_clock_path_separate_from_fleet_clock(
 
 
 def test_stamp_and_read_fm_deploy_clock_roundtrip(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """_stamp_fm_deploy_clock writes a {ts,iso} body (creating the parent dir)
     that read_clock_epoch reads back as float(ts)."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     # Parent dir does NOT exist yet — the stamp must create it (makedirs).
     clock_file = tmp_path / "data" / "fused-memory" / "last_redeploy_fused_memory.json"
     assert not clock_file.parent.exists()
@@ -3945,7 +3934,7 @@ _SESSION_TOKEN_SENTINEL = "3f9c1a8b2d7e4f60a5b3c1d9e7f50246"
 
 
 def test_the_fm_deploy_clock_stamp_carries_provenance(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """The fm clock covered EXPLICITLY, not by inheritance from stamp_clock.
 
@@ -3954,7 +3943,7 @@ def test_the_fm_deploy_clock_stamp_carries_provenance(
     was a fused-memory component redeploy, not an orchestrator one — so the path
     that stamps it must be shown to carry provenance in its own right.
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     monkeypatch.setenv(PYTEST_SESSION_TOKEN_ENV, _SESSION_TOKEN_SENTINEL)
     clock_file = tmp_path / "data" / "fused-memory" / "last_redeploy_fused_memory.json"
     monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(clock_file))
@@ -3967,14 +3956,14 @@ def test_the_fm_deploy_clock_stamp_carries_provenance(
 
 
 def test_cli_stamp_fm_deploy_clock_subcommand(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """--stamp-fm-deploy-clock stamps the FM_DEPLOY_CLOCK path and runs nothing else."""
     clock = tmp_path / "fm-deploy.json"
     state = tmp_path / "watchdog-fused-memory.json"
     monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock))
     monkeypatch.setenv("FM_WATCHDOG_STATE", str(state))
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     for name in (*TIMER_PASSES, "report"):
         monkeypatch.setattr(
             wdog, name, lambda *_a, name=name, **_k: pytest.fail(f"{name} must not run under --stamp")
@@ -4010,7 +3999,7 @@ _FM_DRAIN_FAKE_CURL = "#!/usr/bin/env bash\nexit 0\n"
 
 
 def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_then_stamps(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """The registered `bash -c` payload, run for real against fake systemctl,
     journalctl and curl, drains under the shared bound and stamps the fm clock.
@@ -4020,7 +4009,7 @@ def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_the
     """
     clock_path = tmp_path / "fm_clock.json"
     monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock_path))
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     cmd = list(wdog.FM_TIER.staleness.redeploy.argv)
 
     bin_dir = tmp_path / "bin"
@@ -4091,9 +4080,9 @@ def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_the
 
 
 def test_the_module_journal_is_the_shared_journal_log(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     seen: list[tuple[list[str], object]] = []
 
     def fake_run(cmd, **kwargs):
@@ -4181,32 +4170,32 @@ def test_service_bounds_the_whole_tick() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_fm_liveness_streak_threshold_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fm_liveness_streak_threshold_default(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """FM_LIVENESS_STREAK_THRESHOLD defaults to 3 consecutive non-healthy verdicts."""
     monkeypatch.delenv("FM_LIVENESS_STREAK_THRESHOLD", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_STREAK_THRESHOLD == 3
 
 
-def test_fm_liveness_streak_threshold_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fm_liveness_streak_threshold_env_override(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """FM_LIVENESS_STREAK_THRESHOLD honors a valid env override."""
     monkeypatch.setenv("FM_LIVENESS_STREAK_THRESHOLD", "5")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_STREAK_THRESHOLD == 5
 
 
 def test_fm_liveness_streak_threshold_malformed_env_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """A malformed FM_LIVENESS_STREAK_THRESHOLD falls back to 3, not a crash."""
     monkeypatch.setenv("FM_LIVENESS_STREAK_THRESHOLD", "three")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_STREAK_THRESHOLD == 3
 
 
 @pytest.mark.parametrize("raw", ["0", "-1", "-7"])
 def test_fm_liveness_streak_threshold_clamps_to_at_least_one(
-    monkeypatch: pytest.MonkeyPatch, raw: str
+    monkeypatch: pytest.MonkeyPatch, raw: str, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """A non-positive FM_LIVENESS_STREAK_THRESHOLD is CLAMPED to 1, not honoured.
 
@@ -4218,53 +4207,53 @@ def test_fm_liveness_streak_threshold_clamps_to_at_least_one(
     reasonably tries the same spelling here — it must fail safe.
     """
     monkeypatch.setenv("FM_LIVENESS_STREAK_THRESHOLD", raw)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_STREAK_THRESHOLD == 1
 
 
-def test_fm_liveness_streak_max_age_secs_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fm_liveness_streak_max_age_secs_default(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """FM_LIVENESS_STREAK_MAX_AGE_SECS defaults to 300 (5x the 60s timer cadence)."""
     monkeypatch.delenv("FM_LIVENESS_STREAK_MAX_AGE_SECS", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_STREAK_MAX_AGE_SECS == 300
 
 
-def test_fm_liveness_streak_max_age_secs_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fm_liveness_streak_max_age_secs_env_override(monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]) -> None:
     """FM_LIVENESS_STREAK_MAX_AGE_SECS honors a valid env override."""
     monkeypatch.setenv("FM_LIVENESS_STREAK_MAX_AGE_SECS", "42")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_STREAK_MAX_AGE_SECS == 42
 
 
 def test_fm_liveness_streak_max_age_secs_malformed_env_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """A malformed FM_LIVENESS_STREAK_MAX_AGE_SECS falls back to 300, not a crash."""
     monkeypatch.setenv("FM_LIVENESS_STREAK_MAX_AGE_SECS", "5m")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_STREAK_MAX_AGE_SECS == 300
 
 
 def test_fm_liveness_restart_min_interval_secs_default(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """FM_LIVENESS_RESTART_MIN_INTERVAL_SECS defaults to 3600 (1h)."""
     monkeypatch.delenv("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_RESTART_MIN_INTERVAL_SECS == 3600
 
 
 def test_fm_liveness_restart_min_interval_secs_env_override(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """FM_LIVENESS_RESTART_MIN_INTERVAL_SECS honors a valid env override."""
     monkeypatch.setenv("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", "60")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_RESTART_MIN_INTERVAL_SECS == 60
 
 
 def test_fm_liveness_restart_min_interval_secs_malformed_env_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """A malformed FM_LIVENESS_RESTART_MIN_INTERVAL_SECS falls back to 3600.
 
@@ -4272,12 +4261,12 @@ def test_fm_liveness_restart_min_interval_secs_malformed_env_falls_back(
     mirroring FM_RESTART_MIN_INTERVAL_SECS's malformed-env test.
     """
     monkeypatch.setenv("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", "1h")
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     assert wdog.FM_LIVENESS_RESTART_MIN_INTERVAL_SECS == 3600
 
 
 def test_fm_liveness_streak_threshold_exceeds_longest_observed_stall(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """DERIVED INVARIANT: the required non-response window must exceed the evidence.
 
@@ -4294,7 +4283,7 @@ def test_fm_liveness_streak_threshold_exceeds_longest_observed_stall(
     load-bearing relationship survives a future retune of the number.
     """
     monkeypatch.delenv("FM_LIVENESS_STREAK_THRESHOLD", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     longest_observed_stall_secs = 25
     tick_cadence_secs = 60
     assert wdog.FM_LIVENESS_STREAK_THRESHOLD * tick_cadence_secs > longest_observed_stall_secs, (
@@ -4307,7 +4296,7 @@ def test_fm_liveness_streak_threshold_exceeds_longest_observed_stall(
 
 
 def test_fm_liveness_restart_min_interval_exceeds_worst_observed_lifetime(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """DERIVED INVARIANT: the cap must exceed the worst observed instance lifetime.
 
@@ -4324,7 +4313,7 @@ def test_fm_liveness_restart_min_interval_exceeds_worst_observed_lifetime(
     """
     monkeypatch.delenv("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", raising=False)
     monkeypatch.delenv("FM_RESTART_MIN_INTERVAL_SECS", raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     worst_observed_instance_lifetime_secs = 3180  # 53 min
     assert (
         worst_observed_instance_lifetime_secs < wdog.FM_LIVENESS_RESTART_MIN_INTERVAL_SECS
@@ -4350,7 +4339,7 @@ def test_fm_liveness_restart_min_interval_exceeds_worst_observed_lifetime(
 
 
 def test_fm_deploy_clock_still_roundtrips_through_shared_helpers(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """REGRESSION: the existing deploy-clock pair still round-trips unchanged.
 
@@ -4360,7 +4349,7 @@ def test_fm_deploy_clock_still_roundtrips_through_shared_helpers(
     must not change, and the wrappers must read their module-global path at
     CALL time so monkeypatching wdog.FM_DEPLOY_CLOCK_PATH keeps working.
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     clock_file = tmp_path / "data" / "fused-memory" / "last_redeploy_fused_memory.json"
     assert not clock_file.parent.exists()
     monkeypatch.setattr(wdog, "FM_DEPLOY_CLOCK_PATH", str(clock_file))

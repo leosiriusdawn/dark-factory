@@ -37,7 +37,6 @@ from shared.fleet_coordination import (
     Lease,
     LeaseReading,
     LeaseState,
-    Refused,
     SweepLockNotHeld,
     Tier,
     acquire,
@@ -360,16 +359,9 @@ def _keyed(**entries: dict[str, object]) -> dict[str, object]:
     return {'schema': 1, 'tiers': {tier.replace('_', '-'): e for tier, e in entries.items()}}
 
 
-def _legacy(pid: int, started_ts: float, unit: str = 'orchestrator-x.service') -> dict[str, object]:
-    return {'pid': pid, 'started_ts': started_ts, 'current_unit': unit}
-
-
-def _reliably_dead_pid() -> int:
-    """A pid that has exited AND been reaped, so it names no live process."""
-    proc = subprocess.Popen([sys.executable, '-c', ''])
-    proc.wait()
-    assert not Path(f'/proc/{proc.pid}').exists(), f'pid {proc.pid} still has a /proc entry'
-    return proc.pid
+def _pre_gamma_body(started_ts: float) -> dict[str, object]:
+    """The single-tier body written before S24 gamma, naming this live process as its holder."""
+    return {'pid': os.getpid(), 'started_ts': started_ts, 'current_unit': 'orchestrator-df.service'}
 
 
 class TestSweepLockPath:
@@ -434,12 +426,12 @@ class TestReadLeases:
         }
         assert log == []
 
-    def test_a_legacy_body_reads_as_the_orchestrator_fleet_entry(self, tmp_path: Path) -> None:
+    def test_a_pre_gamma_body_is_no_entry(self, tmp_path: Path) -> None:
         env = _lease_env(tmp_path)
-        write_lease_body(env, _legacy(33, 300.0, 'orchestrator-df.service'))
-        assert read_leases(env, log=[].append) == {
-            Tier.ORCHESTRATOR_FLEET: Lease(Tier.ORCHESTRATOR_FLEET, 33, 300.0, ('orchestrator-df.service',)),
-        }
+        write_lease_body(env, _pre_gamma_body(_NOW - 10))
+        log: list[str] = []
+        assert read_leases(env, log=log.append) == {}
+        assert log == []
 
     def test_a_missing_file_is_empty_and_silent(self, tmp_path: Path) -> None:
         log: list[str] = []
@@ -520,6 +512,11 @@ class TestClassify:
         assert reading == LeaseReading(LeaseState.UNREADABLE, None, True)
         assert len(log) == 1
 
+    def test_lock_free_a_pre_gamma_body_with_a_live_pid_is_none(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _pre_gamma_body(_NOW - 10))
+        assert self._classify(env, []) == LeaseReading(LeaseState.NONE, None, False)
+
     def test_lock_free_with_a_corrupt_body_is_unreadable_not_held(self, tmp_path: Path) -> None:
         env = _lease_env(tmp_path)
         write_lease_body(env, '{not json')
@@ -533,38 +530,6 @@ class TestClassify:
         with hold_sweep_lock(_OF, env):
             assert self._classify(env, []).state is LeaseState.OVERRUN
             assert self._classify(_lease_env(tmp_path), []).state is LeaseState.LIVE
-
-    def test_a_legacy_entry_with_a_live_pid_is_live_and_held(self, tmp_path: Path) -> None:
-        env = _lease_env(tmp_path)
-        write_lease_body(env, _legacy(os.getpid(), _NOW - 10, 'orchestrator-df.service'))
-        assert self._classify(env, []) == LeaseReading(
-            LeaseState.LIVE, Lease(_OF, os.getpid(), _NOW - 10, ('orchestrator-df.service',)), True
-        )
-
-    @pytest.mark.parametrize('pid_kind', ['reaped', 'too-large-for-pid_t'])
-    def test_a_legacy_entry_with_a_dead_pid_is_holder_gone(self, pid_kind: str, tmp_path: Path) -> None:
-        pid = _reliably_dead_pid() if pid_kind == 'reaped' else 2**70
-        env = _lease_env(tmp_path)
-        write_lease_body(env, _legacy(pid, _NOW - 10))
-        reading = self._classify(env, [])
-        assert (reading.state, reading.held) == (LeaseState.HOLDER_GONE, False)
-        assert reading.lease is not None and reading.lease.pid == pid
-
-    @pytest.mark.parametrize(
-        ('age', 'state'), [(float(_MAX), LeaseState.EXPIRED), (-5.0, LeaseState.FUTURE_DATED)]
-    )
-    def test_a_legacy_entry_out_of_its_age_window_is_not_held(
-        self, age: float, state: LeaseState, tmp_path: Path
-    ) -> None:
-        env = _lease_env(tmp_path)
-        write_lease_body(env, _legacy(os.getpid(), _NOW - age))
-        reading = self._classify(env, [])
-        assert (reading.state, reading.held) == (state, False)
-
-    def test_a_legacy_body_is_no_fused_memory_entry(self, tmp_path: Path) -> None:
-        env = _lease_env(tmp_path)
-        write_lease_body(env, _legacy(os.getpid(), _NOW - 10))
-        assert self._classify(env, [], Tier.FUSED_MEMORY) == LeaseReading(LeaseState.NONE, None, False)
 
 
 class TestDescribeAndReportLine:
@@ -642,6 +607,14 @@ class TestAcquire:
         assert len(log) == 1
         assert describe(old, now=_NOW) in log[0]
 
+    def test_a_pre_gamma_body_never_refuses_and_its_keys_are_dropped(self, tmp_path: Path) -> None:
+        env = _lease_env(tmp_path)
+        write_lease_body(env, _pre_gamma_body(_NOW - 30))
+        with hold_sweep_lock(_OF, env):
+            result = acquire(_OF, pid=11, now=_NOW, environ=env, log=[].append)
+        assert result == Acquired(Lease(_OF, 11, _NOW, ()), None)
+        assert _body(env) == _keyed(orchestrator_fleet=_entry(11, _NOW))
+
     def test_a_corrupt_body_is_rewritten_with_a_warning_carrying_its_length(self, tmp_path: Path) -> None:
         env = _lease_env(tmp_path)
         write_lease_body(env, '{garbage!')
@@ -651,36 +624,6 @@ class TestAcquire:
         assert result == Acquired(Lease(_OF, 11, _NOW, ()), None)
         assert _body(env) == _keyed(orchestrator_fleet=_entry(11, _NOW))
         assert any('9 bytes' in line for line in log)
-
-    def test_a_live_legacy_entry_refuses_the_orchestrator_fleet(self, tmp_path: Path) -> None:
-        env = _lease_env(tmp_path)
-        write_lease_body(env, _legacy(os.getpid(), _NOW - 30, 'orchestrator-df.service'))
-        before = _bytes(env)
-        with hold_sweep_lock(_OF, env):
-            result = acquire(_OF, pid=11, now=_NOW, environ=env, log=[].append)
-        assert result == Refused(Lease(_OF, os.getpid(), _NOW - 30, ('orchestrator-df.service',)), 30.0)
-        assert _bytes(env) == before
-
-    def test_a_dead_legacy_entry_is_displaced_and_its_keys_dropped(self, tmp_path: Path) -> None:
-        env = _lease_env(tmp_path)
-        dead = _reliably_dead_pid()
-        write_lease_body(env, _legacy(dead, _NOW - 30, 'orchestrator-df.service'))
-        with hold_sweep_lock(_OF, env):
-            result = acquire(_OF, pid=11, now=_NOW, environ=env, log=[].append)
-        assert result == Acquired(
-            Lease(_OF, 11, _NOW, ()), Lease(_OF, dead, _NOW - 30, ('orchestrator-df.service',))
-        )
-        assert _body(env) == _keyed(orchestrator_fleet=_entry(11, _NOW))
-
-    def test_fused_memory_never_displaces_a_live_legacy_orchestrator_entry(self, tmp_path: Path) -> None:
-        env = _lease_env(tmp_path)
-        write_lease_body(env, _legacy(os.getpid(), _NOW - 30))
-        with hold_sweep_lock(_FM, env):
-            result = acquire(_FM, pid=22, now=_NOW, environ=env, log=[].append)
-        assert result == Acquired(Lease(_FM, 22, _NOW, ()), None)
-        reading = classify(_OF, now=_NOW, environ=env, log=[].append)
-        assert (reading.state, reading.held) == (LeaseState.LIVE, True)
-        assert reading.lease is not None and reading.lease.pid == os.getpid()
 
 
 class TestSetUnitsAndRelease:
@@ -768,17 +711,14 @@ class TestLeaseCli:
         assert str(sweep_lock(_FM, env)) in capsys.readouterr().err
         assert _bytes(env) is None
 
-    def test_acquire_over_a_live_legacy_entry_exits_75(
-        self, env: dict[str, str], capsys: pytest.CaptureFixture[str]
-    ) -> None:
-        write_lease_body(env, _legacy(os.getpid(), time.time() - 30, 'orchestrator-df.service'))
-        before = _bytes(env)
+    def test_acquire_over_a_pre_gamma_body_exits_0(self, env: dict[str, str]) -> None:
+        write_lease_body(env, _pre_gamma_body(time.time() - 10))
         with hold_sweep_lock(_OF, env):
             status = fleet_coordination.main(['lease', 'acquire', '--tier', 'orchestrator-fleet', '--pid', '11'])
-        assert status == 75
-        err = capsys.readouterr().err
-        assert err.startswith(f'REFUSED: tier orchestrator-fleet, pid {os.getpid()}, units orchestrator-df.service, age ')
-        assert _bytes(env) == before
+        assert status == 0
+        body = _body(env)
+        assert set(body) == {'schema', 'tiers'}
+        assert isinstance(body['tiers'], dict) and set(body['tiers']) == {'orchestrator-fleet'}
 
     def test_set_units_is_0_for_the_holder_and_1_otherwise(self, env: dict[str, str]) -> None:
         with hold_sweep_lock(_FM, env):

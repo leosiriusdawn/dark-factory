@@ -6,8 +6,9 @@ landing-merge subject in ``shared/src/shared/merge_subject.py``, the recon-stage
 prefixes in ``shared/src/shared/agent_identity.py``, the wire ``error_type``
 codes in ``shared/src/shared/mcp_envelope.py``, the MCP initialize handshake in
 ``shared/src/shared/mcp_session.py``, the override-store DDL in
-``shared/src/shared/scheduler_overrides.py`` and the capability-manifest sidecar
-and ``.md`` twin suffixes in ``shared/src/shared/capability_manifest.py``. This
+``shared/src/shared/scheduler_overrides.py``, the capability-manifest sidecar
+and ``.md`` twin suffixes in ``shared/src/shared/capability_manifest.py`` and
+the fleet-state file paths in ``shared/src/shared/fleet_coordination.py``. This
 gate fails when a tracked non-test file spells one of those facts a second time.
 
 The matchers live in ``shared_leaf_spellings_scan.py``; the tolerated second
@@ -30,6 +31,15 @@ from typing import NamedTuple
 import pytest
 from shared.agent_identity import AGENT_KIND_PREFIXES, AgentKind
 from shared.capability_manifest import MD_TWIN_SUFFIX, SIDECAR_SUFFIX
+from shared.fleet_coordination import (
+    FLEET_DEPLOY_CLOCK,
+    HEARTBEAT_DIR,
+    PROTECTED_FILES,
+    REDEPLOY_LEASE,
+    SUPERVISION_STATE,
+    FleetFile,
+    Tier,
+)
 from shared.mcp_envelope import McpErrorType
 from shared.merge_subject import format_merge_subject
 from shared.project_layout import (
@@ -55,6 +65,8 @@ from shared_leaf_spellings_scan import (
     shell_findings,
 )
 from silent_fallthrough_scan import ParsedFile
+
+from shared import fleet_coordination
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT), pytest.mark.medium]
 
@@ -86,6 +98,9 @@ _REVERSE_TEMPLATE = format_merge_subject('main', '{branch}')
 
 #: Every recon-stage spelling, however many agent_identity declares; each gets its own seeded rows.
 _RECON_PREFIXES = tuple(prefix for prefix, kind in AGENT_KIND_PREFIXES if kind is AgentKind.RECON_STAGE)
+
+_FLEET_RELPATHS = tuple(sorted({file.relpath for file in (*PROTECTED_FILES, HEARTBEAT_DIR)}))
+_FM_STATE = SUPERVISION_STATE[Tier.FUSED_MEMORY.value].relpath
 
 _PREAMBLE = '"""A seeded module."""\nimport os\n'
 _SEEDED_LINE = 3
@@ -229,6 +244,24 @@ _SEEDED_ROWS: tuple[tuple[str, Family, str, str], ...] = (
         "DDL = 'CREATE TABLE park_eviction_requests (task_id TEXT)'",
         'CREATE TABLE park_eviction_requests',
     ),
+    (
+        'fleet-lease-constant',
+        Family.FLEET_STATE_PATH,
+        f'LEASE = {REDEPLOY_LEASE.relpath!r}',
+        REDEPLOY_LEASE.relpath,
+    ),
+    (
+        'fleet-heartbeat-dir-fstring',
+        Family.FLEET_STATE_PATH,
+        "p = f'{root}/" + HEARTBEAT_DIR.relpath + "/{unit}.json'",
+        '{}/' + HEARTBEAT_DIR.relpath + '/{}.json',
+    ),
+    (
+        'fleet-state-file-path-call',
+        Family.FLEET_STATE_PATH,
+        f'p = Path(root, {_FM_STATE!r})',
+        _FM_STATE,
+    ),
     # The two suffixes share the '.capability-manifest.' stem, so each row's
     # exact one-finding assertion also proves the other suffix's family stays
     # silent on it.
@@ -249,6 +282,20 @@ _SEEDED_ROWS: tuple[tuple[str, Family, str, str], ...] = (
 
 def test_the_seeded_table_covers_every_family() -> None:
     assert {row[1] for row in _SEEDED_ROWS} == set(Family)
+
+
+def _exposed_fleet_files() -> set[FleetFile]:
+    public = (getattr(fleet_coordination, name) for name in dir(fleet_coordination) if not name.startswith('_'))
+    return {value for value in public if isinstance(value, FleetFile)} | set(SUPERVISION_STATE.values())
+
+
+def test_the_fleet_state_family_covers_every_fleet_file_its_home_exposes() -> None:
+    exposed = _exposed_fleet_files()
+
+    assert {file.relpath for file in exposed} == set(_FLEET_RELPATHS)
+    for file in sorted(exposed, key=lambda file: file.relpath):
+        findings = _scan(_seeded(f'P = {file.relpath!r}'))
+        assert findings == [Finding(_SEEDED_PY, _SEEDED_LINE, Family.FLEET_STATE_PATH, file.relpath)], file
 
 
 def test_every_family_has_a_home_under_shared() -> None:
@@ -347,6 +394,15 @@ _SILENT_ROWS: tuple[tuple[str, str], ...] = (
     ('store-path-in-prose', f'msg = {"queue at " + _ESCALATIONS + " is full"!r}'),
     ('sidecar-suffix-in-help-prose', f'parser.add_argument("--all", help={"the tracked *" + SIDECAR_SUFFIX + " sidecars"!r})'),
     ('md-twin-suffix-in-help-prose', f'parser.add_argument("--twins", help={"each " + MD_TWIN_SUFFIX + " twin"!r})'),
+    (
+        'fleet-dir-built-from-parts',
+        'p = root / ' + ' / '.join(repr(part) for part in PurePosixPath(HEARTBEAT_DIR.relpath).parts) + ' / unit',
+    ),
+    ('fleet-dir-inside-another-component', f'P = {"old" + HEARTBEAT_DIR.relpath + "/x"!r}'),
+    ('fleet-dir-continued-as-another-name', f'P = {HEARTBEAT_DIR.relpath + "_archive/x.json"!r}'),
+    ('fleet-lease-continued-as-a-temp-file', f'P = {REDEPLOY_LEASE.relpath + ".tmp"!r}'),
+    ('fleet-deploy-clock-temp-stem', "tmp = 'mktemp .last_redeploy_orchestrator.XXXXXX'"),
+    ('fleet-lease-in-prose', f'msg = {"the fleet lease at " + REDEPLOY_LEASE.relpath + " is held"!r}'),
 )
 
 
@@ -444,6 +500,7 @@ _SHELL_ROWS: tuple[tuple[str, Family, str], ...] = (
     ('overrides-ddl', Family.OVERRIDE_STORE_DDL, "sqlite3 \"$db\" 'CREATE TABLE overrides (x)'"),
     ('sidecar-suffix-ls-files', Family.CAPABILITY_MANIFEST_SIDECAR_SUFFIX, f"git ls-files -- '*{SIDECAR_SUFFIX}'"),
     ('md-twin-suffix-path', Family.CAPABILITY_MANIFEST_MD_TWIN_SUFFIX, f'cat "$STEM{MD_TWIN_SUFFIX}"'),
+    ('fleet-deploy-clock', Family.FLEET_STATE_PATH, f'CLOCK="$ROOT/{FLEET_DEPLOY_CLOCK.relpath}"'),
 )
 
 

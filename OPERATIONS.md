@@ -5727,8 +5727,9 @@ restart:
   `scripts/_supervision.py`'s liveness pass) walks the service of **every
   installed `orchestrator-*.socket` unit**, so a new project's orchestrator
   is supervised once its socket is installed and enabled, with no watchdog
-  edit. A tick whose enumeration finds no socket journals one WARNING naming
-  the glob (`orchestrator-fleet: no installed socket matches
+  edit. A unit that is not enabled is skipped (`skipped-disabled`), since
+  disabling it is explicit operator intent. A tick whose enumeration finds
+  no socket journals one WARNING naming the glob (`orchestrator-fleet: no installed socket matches
   orchestrator-*.socket, ...`), since that is also how a failed
   `list-unit-files` arrives. Each unit is probed on its socket's port and revived on the first
   dead tick (streak 1) on either of two signals: the port is not listening,
@@ -6098,14 +6099,6 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   So "one deploy per 8h" is now the normal case rather than merely the intent,
   but read the clock file's timestamp and the two `FLEET-LEASE:` lines (one per
   tier, from `--report`) rather than assuming it.
-
-  **Transition (one deploy cycle, decision 3).** A sweep started on pre-gamma
-  code writes the legacy single-tier body; post-gamma readers honour it by pid
-  and age, and a post-gamma `lease acquire` refuses it with 75. Conversely,
-  DF's long-running coordinator on pre-gamma code reads the keyed body as no
-  lease and can fire into a live sweep: the new script then refuses with 75,
-  and the coordinator's on-failure escalation files one "fire-time failure"
-  page. The residual lasts at most one 72 h window.
 
 ### Reading a drain
 
@@ -6601,7 +6594,7 @@ that fused-memory loads. The coordinator is built by
   `shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.FUSED_MEMORY]`:
   the `src/` of fused-memory, shared, escalation and orchestrator, the root
   `uv.lock`, and those members' `pyproject.toml`. The row is fused-memory's
-  import closure, pinned by `tests/scripts/test_watched_paths_import_closure.py`.
+  import closure, pinned by `tests/scripts/test_fleet_supervision_boundary.py::TestRow24ClosureTable`.
 - **Interval.** At most one restart per `fused_memory_restart_min_interval_secs`,
   default `shared/src/shared/fleet_coordination.py::FM_ON_MERGE_MIN_INTERVAL_SECS`
   (3,600 s, 1 h). The field is restart-only. Force-fire never bypasses it.
@@ -7560,17 +7553,23 @@ never creates or removes the in-flight lease either. Above the table it prints
 the fleet-wide lines below, and in addition to the unit / start-time /
 newest-watched-commit / verdict columns, per unit:
 
-- **`FLEET-LEASE:`** — whether a fleet sweep is in flight right now, in one of
-  four states. `none` (no sweep). `live (pid N, unit U, age Xm)` — a sweep is
-  running and currently restarting U; the backstop and the coordinator are
-  standing down, and U's liveness probe is suppressed. `stale (pid N not
-  running, age Xm)` — the holder died, almost always a SIGKILL; the lease is
-  already being ignored by every reader. `expired (pid N, age Xh > Yh bound)`
-  — the holder is *still alive* but has overrun the max-age bound, so the
-  sweep has lost its protection and a collision is once again possible. The
-  last two are deliberately distinct: both mean "not live", but only the
-  second says a sweep is still running. `unreadable` means the file exists and
-  could not be parsed.
+- **`FLEET-LEASE:`** — one line per tier, `FLEET-LEASE: <tier> <state>`, then
+  the entry as `(tier T, pid N, units U..., age Xs)` when there is one. While
+  a sweep holds the lock but has not yet recorded its entry, the window at a
+  sweep's start, the suffix reads `(holder entry not yet written)`. A sweep
+  is in flight exactly when the tier's sweep lock is held. The states are
+  `shared/src/shared/fleet_coordination.py::LeaseState`:
+  - `none`: no sweep holds the lock and no entry is recorded.
+  - `live`: a sweep holds the lock inside the tier's lease max-age. The
+    liveness probe skips the units the entry names and the staleness pass
+    redeploys nothing.
+  - `overrun`: a sweep still holds the lock past the max-age. It is still
+    deferred to, and the staleness pass pages the tier's lease overrun.
+  - `future-dated`: a sweep holds the lock with an entry dated ahead of this
+    clock. It is still deferred to.
+  - `unreadable`: the lease file exists and could not be parsed.
+  - `holder-gone`: an entry remains with the lock free, almost always after
+    a SIGKILL. No reader defers to it, and the next sweep displaces it.
 - **`VERIFY-HOST-BENCHES`** — a fleet line printed just below `FLEET-LEASE:`
   (task 9050): one line per unit whose heartbeat reports benched verify
   hosts, each as `host=class (reason)`, or `VERIFY-HOST-BENCHES: none`. A

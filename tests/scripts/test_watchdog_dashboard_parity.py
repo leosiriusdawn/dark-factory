@@ -30,7 +30,6 @@ from systemd_doubles import recording_journal
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
-WATCHDOG_PATH = REPO_ROOT / "scripts" / "orchestrator-watchdog.py"
 PARITY_PATH = REPO_ROOT / "scripts" / "_watchdog_dashboard_parity.py"
 
 
@@ -42,14 +41,6 @@ def _no_clock_override(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _discard(_msg: str) -> None:
     pass
-
-
-def _load_watchdog() -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location("orchestrator_watchdog", WATCHDOG_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _clock(repo_dir: pathlib.Path) -> pathlib.Path:
@@ -521,7 +512,7 @@ def test_unit_parity_clock_path_default() -> None:
 
 
 def test_unit_parity_clock_is_none_of_the_watchdogs_clocks(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, load_orchestrator_watchdog: Callable[[], types.ModuleType],
 ) -> None:
     """Distinct from every deploy and restart clock under the watchdog's own REPO_DIR.
 
@@ -530,7 +521,7 @@ def test_unit_parity_clock_is_none_of_the_watchdogs_clocks(
     """
     for env in ("ORCH_FLEET_DEPLOY_CLOCK", "FM_DEPLOY_CLOCK", "FM_WATCHDOG_STATE"):
         monkeypatch.delenv(env, raising=False)
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
 
     assert parity.unit_parity_clock_path(wdog.REPO_DIR) not in {
         str(resolve(FLEET_DEPLOY_CLOCK)),
@@ -678,14 +669,14 @@ def test_print_unit_parity_is_not_clock_gated_and_writes_no_clock(
 
 @pytest.mark.parametrize("report_rc", [0, 1])
 def test_cli_report_exit_code_is_unchanged_by_a_drifted_parity_row(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], report_rc: int
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], report_rc: int, load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """The parity row is informational: --report returns report()'s OWN code.
 
     A drifted dashboard unit must not silently change what --report's exit
     code means to its existing callers.
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     monkeypatch.setattr(wdog, "report", lambda _host: report_rc)
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(parity, "unit_parity_verdict", lambda _repo_dir: ("drift", _DRIFT_REPORT))
@@ -695,14 +686,14 @@ def test_cli_report_exit_code_is_unchanged_by_a_drifted_parity_row(
 
 
 def test_cli_report_runs_no_mutating_pass_including_unit_parity(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """--report never runs a timer-path pass — unit_parity_pass included.
 
     That pass STAMPS a clock, so running it under --report would break the
     read-only doctor contract even though the check itself is read-only.
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     monkeypatch.setattr(wdog, "report", lambda _host: 0)
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(parity, "unit_parity_verdict", lambda _repo_dir: ("parity", ""))
@@ -720,14 +711,14 @@ def test_cli_report_runs_no_mutating_pass_including_unit_parity(
 
 
 def test_print_unit_parity_degrades_to_unknown_on_an_unexpected_failure(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], load_orchestrator_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     """A failure inside the verdict costs this row its verdict, not --report its run.
 
     Driven through _cli with the watchdog's own log patched, so the error line
     reaching it proves _cli hands the tier the watchdog's journal sink.
     """
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", recording_journal(logged))
     monkeypatch.setattr(wdog, "report", lambda _host: 0)

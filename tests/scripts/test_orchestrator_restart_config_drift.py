@@ -23,12 +23,11 @@ runtime coordinator stays dark.
 This file guards the committed ``orchestrator_restart_*`` block against
 silent DRIFT — the YAML-key-to-pydantic-field binding
 (``tests/scripts/test_orchestrator_restart_config_drift.py::_assert_key_binds``)
-and the restart script's existence — and pins that both on-merge
-coordinators' watch prefixes default to their
-``shared/src/shared/fleet_coordination.py::WATCH_CLOSURE`` row, which
-dark-factory-orchestrator.yaml deliberately does not override. Whether each
-row's entries exist is tests/scripts/test_watched_paths_import_closure.py's
-job. It deliberately does NOT pin the VALUE of ``orchestrator_restart_on_merge_enabled``.
+and the restart script's existence. The watched-path facts, both on-merge
+coordinators' watch prefixes and the fused-memory coordinator's interval and
+switch included, are row 24 in
+``tests/scripts/test_fleet_supervision_boundary.py::TestRow24ClosureTable``.
+It deliberately does NOT pin the VALUE of ``orchestrator_restart_on_merge_enabled``.
 That flag is an operator lever, not a code contract: it was flipped ``true``
 -> ``false`` on 2026-09-03 by the fleet deploy pause (see the ``DEPLOY PAUSE``
 comment block above the key in dark-factory-orchestrator.yaml; task 5020 is
@@ -50,8 +49,7 @@ from types import SimpleNamespace
 
 import pytest
 import yaml
-from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
-from shared.fleet_coordination import FM_ON_MERGE_MIN_INTERVAL_SECS, WATCH_CLOSURE, Tier
+from orchestrator.config import OrchestratorConfig
 
 pytestmark = [pytest.mark.whole_tree_guard]
 
@@ -61,10 +59,6 @@ DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"
 
 def _load_df_config() -> dict:
     return yaml.safe_load(DF_CONFIG_PATH.read_text(encoding="utf-8"))
-
-
-def _field_default(name: str) -> object:
-    return OrchestratorConfig.model_fields[name].get_default(call_default_factory=True)
 
 
 def _assert_key_binds(cfg: dict, config: object, key: str) -> None:
@@ -123,49 +117,6 @@ def test_orchestrator_restart_script_exists_and_is_executable() -> None:
         f"orchestrator_restart_script {script_rel!r} at {script_path} is not "
         "executable"
     )
-
-
-def test_the_orchestrator_coordinator_watches_its_closure_row(
-    root_config: OrchestratorConfig,
-) -> None:
-    """W2: the default is the orchestrator tier's WATCH_CLOSURE row, and the
-    committed yaml does not override it, so DF's live coordinator watches the
-    closure."""
-    row = list(WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET])
-
-    assert _field_default("orchestrator_restart_watch_prefixes") == row
-    assert "orchestrator_restart_watch_prefixes" not in _load_df_config()
-    assert root_config.orchestrator_restart_watch_prefixes == row
-
-
-def test_the_fused_memory_coordinator_watches_its_closure_row(
-    root_config: OrchestratorConfig,
-) -> None:
-    """W3: the fused-memory coordinator's default is its tier's closure row."""
-    row = list(WATCH_CLOSURE[Tier.FUSED_MEMORY])
-
-    assert _field_default("fused_memory_restart_watch_prefixes") == row
-    assert root_config.fused_memory_restart_watch_prefixes == row
-
-
-def test_the_fused_memory_restart_interval_is_four_hours_and_restart_only() -> None:
-    """W5: the interval defaults to FM_ON_MERGE_MIN_INTERVAL_SECS and is not
-    hot-reloadable: the coordinator captures it at construction."""
-    assert _field_default("fused_memory_restart_min_interval_secs") == FM_ON_MERGE_MIN_INTERVAL_SECS
-    assert "fused_memory_restart_min_interval_secs" not in RELOADABLE_FIELDS
-
-
-def test_the_fused_memory_coordinator_is_off_by_default_and_on_in_dark_factory(
-    root_config: OrchestratorConfig,
-) -> None:
-    """W7, decision 16: only dark-factory's merges change fused-memory, so the
-    coordinator is off by default and DF's committed config turns it on. That
-    is a contract, unlike the orchestrator flag, so the value is pinned."""
-    cfg = _load_df_config()
-
-    assert _field_default("fused_memory_restart_on_merge_enabled") is False
-    _assert_key_binds(cfg, root_config, "fused_memory_restart_on_merge_enabled")
-    assert cfg["fused_memory_restart_on_merge_enabled"] is True
 
 
 def test_orchestrator_restart_config_round_trips_through_config_model(
