@@ -132,6 +132,7 @@ _EXPECTED_UV_RUN_SCRIPTS = frozenset(
         "scripts/legibility/install-transcript-check-timer.sh",
         "scripts/legibility/install-trickle-health-timer.sh",
         "scripts/legibility/install-trickle-timer.sh",
+        "scripts/legibility/transcript-check-predicate.sh",
         "scripts/local-model-serving/install-lms-units.sh",
         "scripts/lock-charter-drift-check.sh",
         "scripts/memory-metadata-coverage-census.sh",
