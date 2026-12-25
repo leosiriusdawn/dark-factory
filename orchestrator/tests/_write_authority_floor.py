@@ -4,13 +4,15 @@ The source is
 ``fused-memory/src/fused_memory/backends/sqlite_task_backend.py::_PASSTHROUGH_ONLY_REFUSALS``,
 enforced by ``::_refuse_passthrough_only_keys`` outside replace and by
 ``::_assert_passthrough_only_keys`` under replace. Orchestrator does not depend
-on fused-memory, so that table is mirrored here.
+on fused-memory, so that table is mirrored here, and
+``test_fake_metadata_backend.py::test_the_floor_mirrors_the_key_set_fused_memory_refuses``
+fails when the two key sets drift.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any
@@ -73,8 +75,10 @@ def write_authority_refusal(
     return None
 
 
-def metadata_with_write_authority_records() -> dict[str, Any]:
-    """A fresh task metadata blob carrying one open defect record and a done_provenance."""
+def metadata_with_write_authority_records(
+    held: Collection[str] = (DEFECTS_METADATA_KEY, DONE_PROVENANCE_KEY),
+) -> dict[str, Any]:
+    """A fresh task metadata blob carrying the *held* records: one open defect record, a done_provenance, or both."""
     declaration = DefectDeclaration(
         ref='review:11735:ec3e423a17fd',
         origin=DefectOrigin.REVIEW,
@@ -83,7 +87,11 @@ def metadata_with_write_authority_records() -> dict[str, Any]:
         declared_by='claude-task-11735-reviewer',
         status=DefectStatus.OPEN,
     )
-    return {
+    records = {
         DEFECTS_METADATA_KEY: [declaration.model_dump(mode='json')],
         DONE_PROVENANCE_KEY: {'kind': 'merged', 'commit': 'ec3e423a17fd' + '0' * 28},
     }
+    unknown = set(held) - records.keys()
+    if unknown:
+        raise ValueError(f'no seed record for {sorted(unknown)}; held must name keys among {sorted(records)}')
+    return {key: value for key, value in records.items() if key in held}

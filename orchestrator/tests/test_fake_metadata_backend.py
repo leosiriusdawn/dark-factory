@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import importlib.util
 import json
+from pathlib import Path
 
 import pytest
 from _workflow_helpers import FakeMetadataBackend
-from _write_authority_floor import metadata_with_write_authority_records
+from _write_authority_floor import PASSTHROUGH_ONLY_REFUSALS, metadata_with_write_authority_records
 from shared.defects import DEFECT_TEST_RETIREMENTS_METADATA_KEY, DEFECTS_METADATA_KEY
 from shared.task_metadata_wire import WriteModeError
 
@@ -174,3 +176,33 @@ class TestWriteAuthorityFloor:
 
         assert code in excinfo.value.reason
         assert backend.blob == stored
+
+
+def test_the_floor_mirrors_the_key_set_fused_memory_refuses():
+    """The floor's key table is a hand copy of fused-memory's, so a key added there must fail here.
+
+    The backend module is loaded by path from this worktree, as
+    ``test_memory_recall.py::TestOriginTagKeyDriftGuard`` loads its stamper, so
+    the comparison is this branch's table against this branch's copy.
+    """
+    backend_module = (
+        Path(__file__).resolve().parents[2]
+        / 'fused-memory' / 'src' / 'fused_memory' / 'backends' / 'sqlite_task_backend.py'
+    )
+    if not backend_module.exists():
+        pytest.skip(f'fused-memory sibling package not present at {backend_module}')
+    spec = importlib.util.spec_from_file_location('_fm_sqlite_task_backend', backend_module)
+    assert spec is not None and spec.loader is not None
+    loaded = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(loaded)
+    except ImportError as exc:
+        pytest.skip(f'fused-memory not importable in this environment: {exc}')
+
+    refused = loaded.PASSTHROUGH_ONLY_METADATA_KEYS
+    modelled = frozenset(PASSTHROUGH_ONLY_REFUSALS)
+    assert refused == modelled, (
+        'fused-memory refuses a different passthrough-only key set than '
+        '_write_authority_floor.PASSTHROUGH_ONLY_REFUSALS models; add each missing key, '
+        f'with its refusal code, to the floor. refused={sorted(refused)} modelled={sorted(modelled)}'
+    )

@@ -26,8 +26,9 @@ from _workflow_helpers import (
     assert_escalated_naming_the_lost_counter,
     wire_metadata_backend,
 )
-from _write_authority_floor import metadata_with_write_authority_records
+from _write_authority_floor import DONE_PROVENANCE_KEY, metadata_with_write_authority_records
 from escalation.models import Escalation
+from shared.defects import DEFECTS_METADATA_KEY
 
 from orchestrator.artifacts import (
     InterIterationRebase,
@@ -610,11 +611,21 @@ async def test_a_refused_counter_write_escalates_to_human():
 
 
 @pytest.mark.asyncio
-async def test_counter_write_on_a_task_carrying_defect_records_lands():
-    """esc-11735: the counter write must not carry the write-authority records the store refuses."""
+@pytest.mark.parametrize('held', [
+    pytest.param((DEFECTS_METADATA_KEY,), id='defects'),
+    pytest.param((DONE_PROVENANCE_KEY,), id='done_provenance'),
+    pytest.param((DEFECTS_METADATA_KEY, DONE_PROVENANCE_KEY), id='both'),
+])
+async def test_counter_write_on_a_task_carrying_defect_records_lands(held):
+    """esc-11735: the counter write must not carry the write-authority records the store refuses.
+
+    Each single-record seed reproduces its own refusal code against a
+    whole-blob write: ``defect_records_via_update_task`` (the code esc-11735
+    observed) and ``done_provenance_via_update_task``.
+    """
     f = _make(
         metadata={
-            **metadata_with_write_authority_records(),
+            **metadata_with_write_authority_records(held),
             'retry_ledger': {
                 'consecutive_infra_resume_failures': 1,
                 'last_infra_resume_iteration_count': 5,
