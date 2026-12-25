@@ -482,7 +482,7 @@ async def _invoke_claude_with_sandbox(
     # miss a dispatch site.  setdefault lets explicit caller values win.
     # claude_md_in_system_prompt: see shared/src/shared/claude_md_system_prompt.py.
     env_overrides = apply_bash_cwd_reset_env(apply_mcp_startup_env(env_overrides))
-    placed = placement_kwargs(placement)
+    placement_kw = placement_kwargs(placement)
     if claude_md_in_system_prompt:
         system_prompt, env_overrides = await claude_md_dispatch(
             system_prompt, env_overrides, session_dir=cwd,
@@ -557,7 +557,7 @@ async def _invoke_claude_with_sandbox(
                         server_error_startup_grace_secs=server_error_startup_grace_secs,
                         required_mcp_servers=required_mcp_servers,
                     ),
-                    **placed,
+                    **placement_kw,
                 )
                 agent_result = parse_claude_output(
                     result,
@@ -595,7 +595,7 @@ async def _invoke_claude_with_sandbox(
         server_error_startup_grace_secs=server_error_startup_grace_secs,
         required_mcp_servers=required_mcp_servers,
         runner=runner,
-        **placed,
+        **placement_kw,
     )
 
 

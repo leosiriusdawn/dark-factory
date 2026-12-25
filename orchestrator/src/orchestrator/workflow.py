@@ -97,7 +97,7 @@ from shared.usage_gate import SessionBudgetExhausted as _SessionBudgetExhausted
 from shared.vllm_bridge_route import BridgeSettings, combine_bridge_settings
 
 from orchestrator import premise_correction
-from orchestrator.agent_cgroups import placement_kwargs
+from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agents.amendment_findings import AmendmentFindings
 from orchestrator.agents.blocker_severity_checker import BLOCKER_SEVERITY_CHECKER
 from orchestrator.agents.briefing import PriorAttemptCause, VerifyAttemptContext, caller_agent_id
@@ -923,7 +923,6 @@ if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
     from shared.usage_gate import UsageGate
 
-    from orchestrator.agent_cgroups import AgentCgroups
     from orchestrator.merge_lane.worker import InFlightMergeRegistry, SoloVerifyResult
     from orchestrator.scheduler import SchedulerFacade
 
@@ -1846,8 +1845,8 @@ class TaskWorkflow:
         self.queued_work_launch = queued_work_launch
         # Task 5388: hears every machine move (_enter_phase); None hears nothing.
         self.shadow_coordinator = shadow_coordinator
-        # Task 10462: places each agent spawn in its own cgroup; None places none.
-        self.agent_cgroups = agent_cgroups
+        # Task 10462: places each agent spawn in its own cgroup; an unprepared one places none.
+        self.agent_cgroups = AgentCgroups(config) if agent_cgroups is None else agent_cgroups
 
         self.machine = WorkflowStateMachine(WorkflowState.PLAN)
         self._phase_cost_at_entry: float = 0.0
@@ -17540,10 +17539,7 @@ class TaskWorkflow:
         )
 
         started_at = datetime.now(UTC).isoformat()
-        placement = (
-            None if self.agent_cgroups is None
-            else self.agent_cgroups.placement_for(task_id=str(self.task_id), role=role.name)
-        )
+        placement = self.agent_cgroups.placement_for(task_id=str(self.task_id), role=role.name)
         cancelled = False
         try:
             async with self.git_ops.lane_in_use(cwd):
