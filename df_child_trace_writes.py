@@ -3,8 +3,9 @@ plans/verify-result-cache-prd-a8-recorded-runs.md (leaf B).
 
 :func:`read_unit_trace` reads a trace through ``df_child_trace.read_given``, asking it for the write
 calls besides its reads, and turns each call handed back into what it did: a successful call is a
-Write of each path it changes, and a failed one, which changed nothing, a probe of each path it
-names (``mkdir -p`` on an existing directory found it, ``rm -f`` on an absent file did not). The
+Write of each path it changes, a bind of a unix socket to a path among them, and a failed one,
+which changed nothing, a probe of each path it names (``mkdir -p`` on an existing directory found
+it, ``rm -f`` on an absent file did not). The
 layering goes one way: df_child_trace never imports this module. UNIT_TRACE_CALLS are the
 descriptor write calls strace's %file class does not cover, added to the traced set for this use
 only, so A7's option set is unchanged.
@@ -24,6 +25,7 @@ from df_child_trace import (
     descriptor_argument,
     path_argument,
     read_given,
+    socket_path_argument,
 )
 
 UNIT_TRACE_CALLS = ('fchmod', 'fchown', 'ftruncate', 'fsetxattr', 'fremovexattr')
@@ -33,10 +35,12 @@ UNIT_TRACE_CALLS = ('fchmod', 'fchown', 'ftruncate', 'fsetxattr', 'fremovexattr'
 class _Target:
     """One path a write call changes: argument *path* anchored at directory-descriptor argument
     *descriptor* (None: the pid's working directory). With *path* None, or a NULL or empty path
-    argument, the call works on the descriptor itself and changes its decorated path."""
+    argument, the call works on the descriptor itself and changes its decorated path. With
+    *address*, argument *path* is a socket address, and the path is the unix socket it names."""
 
     descriptor: int | None
     path: int | None
+    address: bool = False
 
 
 _HERE = (_Target(None, 0),)
@@ -56,6 +60,7 @@ _WRITE_CALLS: Mapping[str, tuple[_Target, ...]] = MappingProxyType({
     'chown': _HERE, 'lchown': _HERE, 'fchownat': _AT,
     'utime': _HERE, 'utimes': _HERE, 'futimesat': _AT, 'utimensat': _AT,
     'setxattr': _HERE, 'lsetxattr': _HERE, 'removexattr': _HERE, 'lremovexattr': _HERE,
+    'bind': (_Target(None, 1, address=True),),
     **dict.fromkeys(UNIT_TRACE_CALLS, _ON_DESCRIPTOR),
 })
 _OPEN_CALLS = frozenset({'open', 'openat', 'openat2', 'creat'})
@@ -123,6 +128,11 @@ def _changed(traced: TracedCall, target: _Target) -> tuple[str, str | None]:
     """The path *target* names, as given, and the kernel's own path for it when the trace shows
     one: an open's result, or the descriptor a call works on."""
     index = target.path
+    if target.address and index is not None:
+        bound = socket_path_argument(traced, index)
+        if bound is None:
+            raise ValueError(f'{traced.call.name} names no unix socket path')
+        return bound, None
     if index is None or traced.call.args[index] in ('NULL', '""'):
         if target.descriptor is None:
             raise ValueError(f'{traced.call.name} names neither a path nor a descriptor')

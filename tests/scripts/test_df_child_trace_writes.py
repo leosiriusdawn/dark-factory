@@ -151,6 +151,20 @@ UNIT_RUN = rb'''1818056 execve("/bin/sh", ["/bin/sh", "/tmp/15445-cap/writes.sh"
 '''
 
 
+#: `python3 -I -c` in U binding AF_UNIX sockets to "s.sock", to U/abs.sock, to "s.sock" again
+#: (EADDRINUSE) and to the abstract "\0abstract", then an AF_INET socket to port 0; recorded as
+#: UNIT_RUN was, trimmed to its binds and its end.
+BIND_RUN = rb'''1304790 execve("/usr/bin/python3", ["python3", "-I", "-c", "binds.py"], 0x7ffd96da6af8 /* 1 var */) = 0
+1304790 bind(3<socket:[3756090741]>, {sa_family=AF_UNIX, sun_path="s.sock"}, 9) = 0
+1304790 bind(3<socket:[3756090742]>, {sa_family=AF_UNIX, sun_path="/tmp/15445-cap/u/abs.sock"}, 28) = 0
+1304790 bind(3<socket:[3756090743]>, {sa_family=AF_UNIX, sun_path="s.sock"}, 9) = -1 EADDRINUSE (Address already in use)
+1304790 bind(3<socket:[3756090744]>, {sa_family=AF_UNIX, sun_path=@"abstract"}, 11) = 0
+1304790 bind(3<socket:[3756090745]>, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+1304790 exit_group(0)                   = ?
+1304790 +++ exited with 0 +++
+'''
+
+
 def _calls_and_paths(data: bytes = UNIT_RUN) -> list[tuple[str, str]]:
     return [(write.call, write.path) for write in read_unit_trace(data, P(U)).writes]
 
@@ -203,6 +217,14 @@ def test_a_descriptor_write_without_its_path_and_a_truncated_write_are_unparsed(
 
     assert unit.unparsed == (bare.decode().rstrip('\n'), cut.decode().rstrip('\n'))
     assert len(unit.writes) == len(read_unit_trace(UNIT_RUN, P(U)).writes)
+
+
+def test_a_bind_of_a_unix_socket_to_a_path_is_a_write_of_that_path() -> None:
+    unit = read_unit_trace(BIND_RUN, P(U))
+
+    assert unit.writes == (Write('bind', f'{U}/s.sock', None, 1304790), Write('bind', f'{U}/abs.sock', None, 1304790))
+    assert GivenAccess(f'{U}/s.sock', PathAccessKind.PROBE, True, None, 'EADDRINUSE', '/usr/bin/python3') in unit.accesses
+    assert unit.unparsed == ()
 
 
 def test_reads_execs_and_listings_come_through_read_given_unchanged() -> None:

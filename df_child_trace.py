@@ -226,7 +226,8 @@ class TracedCall:
 class GivenTrace:
     """What one trace file says, each path as given: each access and each connection once, with
     the program its process last executed, in first-seen order; the calls handed back whole (the
-    opens that may change their path, and the calls named in read_given's *also*); the inet ports
+    opens that may change their path, each bind of a unix socket to a path, and the calls named in
+    read_given's *also*); the inet ports
     the tree bound; every pid seen and those that ended; and each line that could not be read whole."""
 
     accesses: tuple[GivenAccess, ...]
@@ -477,6 +478,8 @@ def _read(reading: _Reading, call: Call) -> None:
         reading.add(GivenConnection(_connected(call.args[1], process), call.succeeded, call.error, process.program))
     elif call.name == 'bind':
         reading.bound_ports.update(_bound_port(call.args[1]))
+        if _unix_path(call.args[1], process) is not None:
+            reading.other_calls.append(TracedCall(call, process.cwd, process.program))
     elif call.name not in _CLONE_CALLS:
         reading.other_calls.append(TracedCall(call, process.cwd, process.program))
 
@@ -530,6 +533,13 @@ def path_argument(traced: TracedCall, descriptor: int | None, path: int) -> str 
     its directory-descriptor argument *descriptor*, or with None at its pid's working directory;
     None for an empty path. Raises ValueError for an argument this reader will not guess at."""
     return _given_argument(traced.call, _Process(traced.cwd, traced.program), descriptor, path)
+
+
+def socket_path_argument(traced: TracedCall, index: int) -> str | None:
+    """The absolute path, as given, that the socket address argument *index* of a handed-back
+    call names, anchored at its pid's working directory; None for an address of another family,
+    or an abstract or unnamed unix socket."""
+    return _unix_path(traced.call.args[index], _Process(traced.cwd, traced.program))
 
 
 def descriptor_argument(traced: TracedCall, index: int) -> str:
@@ -654,6 +664,13 @@ def _unix_socket(address: str, process: _Process) -> GivenSocket:
         return GivenSocket(None)
     name = _decoded_string(path.group(2))
     return GivenSocket(_joined_path(name, process.cwd) if name else None)
+
+
+def _unix_path(address: str, process: _Process) -> str | None:
+    family = _FAMILY.search(address)
+    if family is None or family.group(1) != 'AF_UNIX':
+        return None
+    return _unix_socket(address, process).given
 
 
 def _bound_port(address: str) -> frozenset[int]:
