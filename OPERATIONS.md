@@ -5695,7 +5695,10 @@ restart:
   `scripts/_supervision.py`'s liveness pass) walks the service of **every
   installed `orchestrator-*.socket` unit**, so a new project's orchestrator
   is supervised once its socket is installed and enabled, with no watchdog
-  edit. Each unit is probed on its socket's port and revived on the first
+  edit. A tick whose enumeration finds no socket journals one WARNING naming
+  the glob (`orchestrator-fleet: no installed socket matches
+  orchestrator-*.socket, ...`), since that is also how a failed
+  `list-unit-files` arrives. Each unit is probed on its socket's port and revived on the first
   dead tick (streak 1) on either of two signals: the port is not listening,
   or the port listens but the unit's ActiveState is `inactive` or `failed`
   (`scripts/_supervision.py::DEAD_ACTIVE_STATES`). The second signal exists
@@ -7403,7 +7406,9 @@ newest-watched-commit / verdict columns, per unit:
   `leased` (an in-flight sweep is restarting it), `start-limit-hit` (left
   down for a human) or `unknown` (a read failed, journaled). `unwatched`
   means the unit has no installed `orchestrator-*.socket`, so the watchdog
-  never probes it. It comes from the same installed-socket enumeration and
+  never probes it. When the enumeration finds no socket at all, every row
+  reads `unknown` instead, because a failed `systemctl list-unit-files`
+  arrives as an empty list. It comes from the same installed-socket enumeration and
   gates the liveness pass walks. An installed unit that is not running still
   gets a row, after the running ones, because an enabled-but-dead unit is the
   one liveness revives. Its VERDICT is `not-running`, never `stale`, and it

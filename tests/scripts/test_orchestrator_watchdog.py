@@ -3360,6 +3360,21 @@ def test_report_liveness_column_names_the_gate_that_would_skip_a_unit(
     assert host.mutating_calls == 0
 
 
+def test_report_liveness_column_is_unknown_not_unwatched_when_no_socket_is_enumerated(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An empty enumeration is how a failed list-unit-files reaches the report, so it proves nothing about any unit."""
+    wdog = _load_watchdog()
+    a, b = (synthetic_unit(stem) for stem in ("liveness-empty-a", "liveness-empty-b"))
+    host = FakeHost()
+    host.systemd.sockets = []
+
+    _header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [a, b])
+
+    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {a: "unknown", b: "unknown"}
+    assert host.mutating_calls == 0
+
+
 # ---------------------------------------------------------------------------
 # _cli tests
 # ---------------------------------------------------------------------------

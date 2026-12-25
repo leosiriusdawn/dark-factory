@@ -1145,7 +1145,10 @@ def report(host: supervision.Host) -> int:
     LIVENESS is what this tick's FLEET_TIER liveness pass would do with the
     unit, from scripts/_supervision.py::liveness_coverage on *host*: the same
     installed-socket enumeration and gates the pass walks. ``unwatched`` marks
-    a unit with no installed socket. It sits between RESTARTS and VERDICT.
+    a unit with no installed socket. When the enumeration found no socket at
+    all, every row reads ``unknown`` instead, since the real Systemd reports a
+    failed ``list-unit-files`` as no sockets. It sits between RESTARTS and
+    VERDICT.
 
     FLEET-LEASE is one LINE per tier above the table (task 4755, PRD C2),
     orchestrator-fleet then fused-memory, not a column: each is one fact about
@@ -1170,6 +1173,7 @@ def report(host: supervision.Host) -> int:
         for covered in supervision.liveness_coverage(FLEET_TIER, host)
     }
     units = [*running, *(unit for unit in coverage if unit not in running)]
+    unenumerated = "unwatched" if coverage else "unknown"
     now = time.time()
     deploy_age_str = _render_age_hours(_read_last_fleet_deploy_epoch())
 
@@ -1207,7 +1211,7 @@ def report(host: supervision.Host) -> int:
         would_defer = "yes" if merge_verdict == "busy" else "no"
         code_sha = _unit_code_sha(unit)
         restarts = _unit_restart_status(unit).render()
-        liveness = coverage.get(unit, "unwatched")
+        liveness = coverage.get(unit, unenumerated)
         print(
             f"{unit:<50} {start_str:<24} {code_sha:<14} {commit_str:<24} "
             f"{restarts:<20} {liveness:<16} {verdict:<12} {deploy_age_str:<12} "

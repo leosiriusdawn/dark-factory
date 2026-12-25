@@ -465,6 +465,20 @@ class TestInstalledSocketsRow17:
         (line,) = host.lines
         assert FLEET in line and FLEET_GLOB in line
 
+    def test_an_empty_enumeration_journals_one_tier_line_naming_the_glob_and_acts_on_nothing(
+        self,
+    ) -> None:
+        """The real Systemd never raises: a failed list-unit-files arrives here as no sockets."""
+        spec, host = fleet_liveness_spec(), FakeHost()
+        host.systemd.sockets = []
+
+        assert liveness_pass(spec, host) == ()
+
+        (line,) = host.lines
+        assert line.startswith("WARNING: ") and FLEET in line and FLEET_GLOB in line
+        assert "no installed socket" in line
+        assert host.mutating_calls == 0
+
 
 def active_state_reads(host: FakeHost) -> list[tuple[object, ...]]:
     return [args for args in host.called("show") if "ActiveState" in args]
@@ -782,6 +796,25 @@ class TestLivenessCoverageRow17:
         ]
         (line,) = host.lines
         assert line.startswith("WARNING:") and FLEET_A in line and "is-enabled broke" in line
+        assert_read_only(host)
+
+    def test_an_empty_enumeration_covers_nothing_with_one_warning_naming_the_glob(self) -> None:
+        host = FakeHost()
+        host.systemd.sockets = []
+
+        assert coverage_of(host) == []
+        (line,) = host.lines
+        assert line.startswith("WARNING: ") and FLEET_GLOB in line
+        assert "no installed socket" in line
+        assert_read_only(host)
+
+    def test_a_raising_enumeration_covers_nothing_with_one_warning_naming_the_error(self) -> None:
+        host = fleet_host(FLEET_A)
+        host.raising["installed_sockets"] = OSError("systemctl list-unit-files broke")
+
+        assert coverage_of(host) == []
+        (line,) = host.lines
+        assert line.startswith("WARNING: ") and "list-unit-files broke" in line
         assert_read_only(host)
 
 

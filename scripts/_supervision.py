@@ -443,6 +443,15 @@ def _targets(spec: TierSpec, host: Host) -> tuple[UnitTarget, ...]:
     )
 
 
+def _warn_if_none_installed(spec: TierSpec, host: Host, targets: tuple[UnitTarget, ...]) -> None:
+    """One WARNING when a socket glob matched nothing, which is also how a failed enumeration arrives."""
+    if isinstance(spec.units, InstalledSockets) and not targets:
+        host.warning(
+            f"{spec.name}: no installed socket matches {spec.units.glob}, so its "
+            "liveness pass supervises no unit this tick"
+        )
+
+
 DEAD_ACTIVE_STATES: frozenset[str] = frozenset({"inactive", "failed"})
 
 
@@ -753,6 +762,7 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
     recorded and the streak consumed even when the revive raises. A state read
     that raises is an error at gate state for every unit, and a unit
     enumeration that raises is one error at gate units; both act on nothing.
+    A socket enumeration that finds nothing journals one WARNING naming its glob.
     """
     policy = spec.liveness
     if policy is None:
@@ -773,6 +783,7 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
         return _tier_wide_errors(
             spec, host, Gate.UNITS, f"{_exception_text(exc)}; acting on nothing"
         )
+    _warn_if_none_installed(spec, host, targets)
     lease = _LeaseOnce(spec, host)
     units = dict(state.units)
     decisions: list[UnitDecision] = []
@@ -831,13 +842,17 @@ def liveness_coverage(spec: TierSpec, host: Host) -> tuple[UnitCoverage, ...]:
 
     The gates are the pass's, in its order: start-limit-hit (when the policy
     has a crash-loop step), enabled, startup grace, the held lease's current
-    units. A unit whose reads raise is unknown, with one WARNING.
+    units. A unit whose reads raise is unknown, with one WARNING. An
+    enumeration that raises or finds nothing covers no unit, with one WARNING.
     """
     policy = spec.liveness
     if policy is None:
         return ()
     lease = _LeaseOnce(spec, host)
-    targets = _guarded(host, f"the {spec.name} units", lambda: _targets(spec, host)) or ()
+    targets = _guarded(host, f"the {spec.name} units", lambda: _targets(spec, host))
+    if targets is None:
+        return ()
+    _warn_if_none_installed(spec, host, targets)
     return tuple(_unit_coverage(spec, policy, host, target.unit, lease) for target in targets)
 
 
