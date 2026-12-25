@@ -3800,10 +3800,9 @@ class Harness:
             await self._launch_merge_worker_loop()
 
             # 3. Run workflow slots
-            slots = RunSlots(
-                self.config.max_concurrent_tasks,
-                self.config.main_health_fix_reserved_slots,
-            )
+            general_run_slots = self.config.max_concurrent_tasks
+            slots = RunSlots(general_run_slots, self.config.main_health_fix_reserved_slots)
+            self._api_health.attach_general_run_slots(general_run_slots)
 
             slot_wait: SlotWait | None = None
             # The startup pass has just swept stranded tasks; a launched slot

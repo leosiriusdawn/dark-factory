@@ -15,7 +15,8 @@ consumer do about it?":
   the escape clock ``api_health.max_open_before_l2_hours`` runs out.  A
   deferring task produces no evidence, so it is not the scheduler's probe
   (:meth:`ApiHealthPolicy.deferring_task_ids`).  It still holds its run slot,
-  so the deferrals never hold the last general run slot;
+  so the deferrals never hold the last slot of the general run-slot pool the
+  harness attaches (:meth:`ApiHealthPolicy.attach_general_run_slots`);
 * the harness defers a watcher rotation whose every actionable L1 is
   API-attributed (:meth:`ApiHealthPolicy.defers_watcher_rotation`).
 
@@ -119,6 +120,8 @@ class ApiHealthPolicy:
         self._recheck_wait = recheck_wait
         # Tasks whose block is waiting in wait_until_steward_allowed right now.
         self._deferring: set[str] = set()
+        # The general run-slot pool's size, once the harness has built it.
+        self._general_run_slots: int | None = None
 
     @property
     def gate(self) -> ApiHealthGate:
@@ -130,6 +133,17 @@ class ApiHealthPolicy:
     ) -> None:
         """Give the gate its ``api_error`` forensics store once the run's store opens."""
         self._gate.attach_cost_store(cost_store, project_id=project_id, run_id=run_id)
+
+    def attach_general_run_slots(self, count: int) -> None:
+        """Bound the steward deferrals by the general run-slot pool the harness built, of *count* slots.
+
+        Until a pool is attached no deferral is admitted: with no pool known,
+        none can be shown to leave a slot free, so a block starts its steward
+        as it would with no policy.
+        """
+        if count < 0:
+            raise ValueError(f'general run slots must be >= 0, got {count}')
+        self._general_run_slots = count
 
     async def report(
         self,
@@ -190,23 +204,30 @@ class ApiHealthPolicy:
         """
         return frozenset(self._deferring)
 
-    async def wait_until_steward_allowed(
-        self, api_error_status: int | None, *, task_id: str, general_run_slots: int,
-    ) -> bool:
+    async def wait_until_steward_allowed(self, api_error_status: int | None, *, task_id: str) -> bool:
         """Defer *task_id*'s steward start while :meth:`suppresses_steward` holds.
 
         Returns True once it has deferred, and False when it returned without
-        waiting.  It returns False when nothing is suppressed, and also when
-        ``general_run_slots - 1`` tasks are already deferring.  A deferring
-        workflow keeps its run slot, so a deferral never takes the last one,
-        and a fleet blocked by the outage can still dispatch a probe.  The
-        refused block's steward starts, and its invocations report to the gate.
+        waiting.  It returns False when nothing is suppressed, when no general
+        run-slot pool is attached, and when one fewer task than that pool has
+        slots is already deferring.  A deferring workflow keeps its run slot,
+        so a deferral never takes the last one, and a fleet blocked by the
+        outage can still dispatch a probe.  The refused block's steward starts,
+        and its invocations report to the gate.
 
         While deferring, *task_id* is listed in :meth:`deferring_task_ids`.  The
         wait wakes on every report and at the latest every
         :data:`STEWARD_DEFERRAL_RECHECK_SECS`, and never sleeps past the escape.
         """
         if not self.suppresses_steward(api_error_status):
+            return False
+        general_run_slots = self._general_run_slots
+        if general_run_slots is None:
+            logger.warning(
+                'Task %s: steward starts despite the degraded provider: no general run-slot '
+                'pool is attached to bound the deferrals',
+                task_id,
+            )
             return False
         if len(self._deferring) >= general_run_slots - 1:
             logger.warning(

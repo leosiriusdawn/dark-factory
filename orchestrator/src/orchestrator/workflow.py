@@ -21740,8 +21740,8 @@ class TaskWorkflow:
 
         A deferring task is not the scheduler's probe, since it makes no
         invocations.  It keeps its run slot, so the policy never lets
-        deferrals hold the last general run slot (``max_concurrent_tasks``);
-        a block over that bound starts its steward at once.
+        deferrals hold the last slot of the general pool the harness attached
+        to it; a block over that bound starts its steward at once.
 
         Only a spawn is deferred: with no steward factory, or a steward
         already running, :meth:`_ensure_steward_started` would start nothing,
@@ -21752,11 +21752,9 @@ class TaskWorkflow:
             return
         if self._steward is not None or not self._steward_factory or not self.worktree:
             return
-        deferred = await self._await_cancellable(policy.wait_until_steward_allowed(
-            api_error_status,
-            task_id=str(self.task_id),
-            general_run_slots=self.config.max_concurrent_tasks,
-        ))
+        deferred = await self._await_cancellable(
+            policy.wait_until_steward_allowed(api_error_status, task_id=str(self.task_id)),
+        )
         if deferred:
             logger.info(
                 'Task %s: steward spawn deferral ended (provider recovered or escape reached)',

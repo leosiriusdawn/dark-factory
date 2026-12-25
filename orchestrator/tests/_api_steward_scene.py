@@ -3,7 +3,8 @@
 Shared by the workflow-level steward-deferral tests and the harness-level
 gate integration test, so neither test file imports the other.  The scene owns
 a real ``EscalationQueue``, an ``ApiHealthGate`` and an ``ApiHealthPolicy`` on a
-settable wall clock and config, and builds workflows over a real worktree.
+settable wall clock and config, with a general run-slot pool attached as the
+harness run loop attaches its own, and builds workflows over a real worktree.
 A workflow may instead be handed another policy, such as a harness's own.
 """
 
@@ -99,27 +100,23 @@ class StewardScene:
     def __init__(self, tmp_path: Path, *, task_id: str = '42', general_run_slots: int = 3) -> None:
         self.tmp_path = tmp_path
         self.task_id = task_id
-        self.general_run_slots = general_run_slots
         self.queue = EscalationQueue(tmp_path / 'queue')
         self.steward_cls = steward_spy(self.queue, task_id)
         self.wall = SettableWall()
         self.config = SettableConfig()
         self.gate = ApiHealthGate(wall_clock=self.wall)
         self.policy = ApiHealthPolicy(self.gate, self.config, wall_clock=self.wall)
+        self.policy.attach_general_run_slots(general_run_slots)
 
     async def workflow(
         self, *, api_health: ApiHealthPolicy | None, with_steward: bool = True,
     ) -> TaskWorkflow:
-        """A workflow for the scene's task, its worktree created, on a general pool of ``general_run_slots``."""
+        """A workflow for the scene's task, its worktree created."""
         git_repo = seed_repo(self.tmp_path / 'repo', GIT_REPO_SEED)
         git_ops = _make_git_ops(git_repo)
         workflow = build_workflow(
             assignment=lib_task_assignment(self.task_id),
-            config=_config(
-                git_repo,
-                unblock_auto=UnblockAutoConfig(enabled=False),
-                max_concurrent_tasks=self.general_run_slots,
-            ),
+            config=_config(git_repo, unblock_auto=UnblockAutoConfig(enabled=False)),
             git_ops=git_ops,
             scheduler=FakeScheduler(),
             briefing=FakeBriefing(),

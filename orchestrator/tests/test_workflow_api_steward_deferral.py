@@ -56,7 +56,7 @@ async def test_a_5xx_block_files_its_l0_and_defers_the_steward_until_close(tmp_p
 
 
 async def test_a_single_run_slot_starts_the_steward_at_once(tmp_path: Path) -> None:
-    """A deferral would hold the only general run slot, so the workflow's slot count refuses it."""
+    """A deferral would hold the only general run slot, so the policy's attached pool refuses it."""
     scene = StewardScene(tmp_path, general_run_slots=1)
     workflow = await scene.workflow(api_health=scene.policy)
     await scene.storm()
@@ -76,7 +76,7 @@ async def test_a_block_over_the_deferral_bound_starts_the_steward_at_once(tmp_pa
     workflow = await scene.workflow(api_health=scene.policy)
     await scene.storm()
     other = asyncio.create_task(
-        scene.policy.wait_until_steward_allowed(529, task_id='other', general_run_slots=2),
+        scene.policy.wait_until_steward_allowed(529, task_id='other'),
     )
     try:
         await poll_responsive(

@@ -83,12 +83,18 @@ class _VirtualRecheck:
 
 
 def _policy(
-    *, recheck_wait: RecheckWait = wait_for_report, **leaves: object,
+    *,
+    recheck_wait: RecheckWait = wait_for_report,
+    general_run_slots: int | None = 3,
+    **leaves: object,
 ) -> tuple[ApiHealthPolicy, ApiHealthGate, _Config, _FakeWall]:
+    """A policy over a real gate; ``general_run_slots`` is the pool attached to it, None for none."""
     wall = _FakeWall()
     gate = ApiHealthGate(monotonic_clock=_FakeMonotonic(), wall_clock=wall)
     config = _Config(**leaves)
     policy = ApiHealthPolicy(gate, config, wall_clock=wall, recheck_wait=recheck_wait)
+    if general_run_slots is not None:
+        policy.attach_general_run_slots(general_run_slots)
     return policy, gate, config, wall
 
 
@@ -245,11 +251,9 @@ async def _yield(times: int = 20) -> None:
         await asyncio.sleep(0)
 
 
-def _wait(policy: ApiHealthPolicy, task_id: str, *, general_run_slots: int = 3) -> asyncio.Task[bool]:
+def _wait(policy: ApiHealthPolicy, task_id: str) -> asyncio.Task[bool]:
     """A 529 block for *task_id* waiting out the outage, as a task."""
-    return asyncio.create_task(
-        policy.wait_until_steward_allowed(529, task_id=task_id, general_run_slots=general_run_slots),
-    )
+    return asyncio.create_task(policy.wait_until_steward_allowed(529, task_id=task_id))
 
 
 async def _returns_at_once(waiter: asyncio.Task[bool]) -> bool:
@@ -273,7 +277,7 @@ class TestWaitUntilStewardAllowed:
         policy, _gate, _config, _wall = _policy()
         await _storm(policy)
 
-        waiter = asyncio.create_task(policy.wait_until_steward_allowed(529, task_id='p', general_run_slots=3))
+        waiter = asyncio.create_task(policy.wait_until_steward_allowed(529, task_id='p'))
         await _yield()
         assert not waiter.done(), 'the gate is still degraded'
 
@@ -288,7 +292,7 @@ class TestWaitUntilStewardAllowed:
         policy, _gate, _config, _wall = _policy()
         await _storm(policy)
 
-        waiter = asyncio.create_task(policy.wait_until_steward_allowed(529, task_id='p', general_run_slots=3))
+        waiter = asyncio.create_task(policy.wait_until_steward_allowed(529, task_id='p'))
         await _yield()
         await _storm(policy, 3)  # more 5xx reports wake the waiter, which re-checks
         await _yield()
@@ -304,7 +308,7 @@ class TestWaitUntilStewardAllowed:
         await _storm(policy)
         wall.advance(hours=3)
         await wait_responsive(
-            policy.wait_until_steward_allowed(529, task_id='p', general_run_slots=3),
+            policy.wait_until_steward_allowed(529, task_id='p'),
             label='the escape releases the steward at once',
         )
 
@@ -312,7 +316,7 @@ class TestWaitUntilStewardAllowed:
         policy, _gate, _config, _wall = _policy()
         await _storm(policy)
         await wait_responsive(
-            policy.wait_until_steward_allowed(None, task_id='p', general_run_slots=3),
+            policy.wait_until_steward_allowed(None, task_id='p'),
             label='a non-5xx block releases the steward at once',
         )
 
@@ -410,7 +414,7 @@ class TestDeferralRegistry:
 
 @pytest.mark.asyncio
 class TestDeferralBound:
-    """A deferral holds its run slot, so at most general_run_slots - 1 defer at once."""
+    """A deferral holds its run slot, so at most one fewer than the attached pool's slots defer at once."""
 
     async def test_the_last_run_slot_is_never_held_by_a_deferral(self) -> None:
         policy, _gate, _config, _wall = _policy()
@@ -427,22 +431,39 @@ class TestDeferralBound:
             await _cancel(a, b)
 
     async def test_a_single_run_slot_defers_nothing(self) -> None:
-        policy, _gate, _config, _wall = _policy()
+        policy, _gate, _config, _wall = _policy(general_run_slots=1)
         await _storm(policy)
-        assert await _returns_at_once(_wait(policy, 'a', general_run_slots=1)) is False
+        assert await _returns_at_once(_wait(policy, 'a')) is False
         assert policy.deferring_task_ids() == frozenset()
 
-    async def test_a_freed_place_admits_the_next_deferral(self) -> None:
-        policy, _gate, _config, _wall = _policy()
+    async def test_no_attached_pool_defers_nothing(self) -> None:
+        policy, _gate, _config, _wall = _policy(general_run_slots=None)
         await _storm(policy)
-        a = _wait(policy, 'a', general_run_slots=2)
+        assert await _returns_at_once(_wait(policy, 'a')) is False
+        assert policy.deferring_task_ids() == frozenset()
+
+    async def test_the_latest_attached_pool_sets_the_bound(self) -> None:
+        policy, _gate, _config, _wall = _policy(general_run_slots=1)
+        await _storm(policy)
+        policy.attach_general_run_slots(2)
+        a = _wait(policy, 'a')
+        try:
+            await _yield()
+            assert policy.deferring_task_ids() == frozenset({'a'})
+        finally:
+            await _cancel(a)
+
+    async def test_a_freed_place_admits_the_next_deferral(self) -> None:
+        policy, _gate, _config, _wall = _policy(general_run_slots=2)
+        await _storm(policy)
+        a = _wait(policy, 'a')
         try:
             await _yield()
             assert not a.done()
-            assert await _returns_at_once(_wait(policy, 'b', general_run_slots=2)) is False
+            assert await _returns_at_once(_wait(policy, 'b')) is False
 
             await _cancel(a)
-            b = _wait(policy, 'b', general_run_slots=2)
+            b = _wait(policy, 'b')
             try:
                 await _yield()
                 assert not b.done()
@@ -451,6 +472,12 @@ class TestDeferralBound:
                 await _cancel(b)
         finally:
             await _cancel(a)
+
+
+def test_a_negative_run_slot_pool_is_refused() -> None:
+    policy, _gate, _config, _wall = _policy(general_run_slots=None)
+    with pytest.raises(ValueError, match='general run slots'):
+        policy.attach_general_run_slots(-1)
 
 
 @pytest.mark.asyncio
@@ -462,7 +489,7 @@ class TestNothingToDefer:
         policy, _gate, _config, _wall = _policy()
         await _storm(policy)
         waiter = asyncio.create_task(
-            policy.wait_until_steward_allowed(status, task_id='p', general_run_slots=3),
+            policy.wait_until_steward_allowed(status, task_id='p'),
         )
         assert await _returns_at_once(waiter) is False
         assert policy.deferring_task_ids() == frozenset()

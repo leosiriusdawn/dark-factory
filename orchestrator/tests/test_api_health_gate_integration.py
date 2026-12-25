@@ -199,6 +199,7 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
         return_value=healthy_implementer_result(),
     ))
     policy = harness.api_health
+    policy.attach_general_run_slots(config.max_concurrent_tasks)  # as Harness.run attaches its pool
     gate = policy.gate
 
     # (1) The harness built its gate from config.api_health.
@@ -296,6 +297,7 @@ async def test_a_probe_that_defers_its_steward_frees_the_probe_slot(
     )
     schedulers.own(harness.scheduler)
     policy = harness.api_health
+    policy.attach_general_run_slots(config.max_concurrent_tasks)  # as Harness.run attaches its pool
     thresholds = config.api_health
     for i in range(max(thresholds.min_failures, thresholds.min_distinct_tasks)):
         await policy.report(
