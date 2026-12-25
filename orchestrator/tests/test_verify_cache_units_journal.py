@@ -5,6 +5,7 @@ Small cases on tmp_path only.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -140,3 +141,14 @@ class TestNames:
     def test_a_unit_dir_that_is_not_one_plain_name_is_refused(self, tmp_path: Path, name: str) -> None:
         with pytest.raises(ValueError, match='unit_dir'):
             journal.unit_directory(tmp_path, name)
+
+
+class TestCollectorRunning:
+    def test_it_is_running_only_while_its_lock_is_held(self, tmp_path: Path) -> None:
+        lock = tmp_path / journal.COLLECTOR_LOCK
+        absent = journal.collector_running(tmp_path)
+        with open(lock, 'a') as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            held = journal.collector_running(tmp_path)
+
+        assert (absent, held, journal.collector_running(tmp_path)) == (False, True, False)

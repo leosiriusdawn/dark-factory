@@ -9,10 +9,11 @@ Entered, Ended and Fault records in this same format, with the same append disci
 tests in tests/scripts/test_df_verify_units_run.py pin that agreement.
 
 Every path the other units modules and the client use inside a session derives from the name
-constants below.
+constants below; collector_running says whether a collector holds the session's lock.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 from collections.abc import Mapping, Sequence
@@ -221,6 +222,21 @@ def unit_directory(session_dir: Path, unit_dir: str) -> Path:
     """The directory of the unit journalled as *unit_dir*."""
     _require_unit_dir(unit_dir)
     return session_dir / UNITS_DIR / unit_dir
+
+
+def collector_running(session_dir: Path) -> bool:
+    """Whether a collector holds the session's collector lock now."""
+    try:
+        descriptor = os.open(session_dir / COLLECTOR_LOCK, os.O_RDONLY | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(descriptor)
+    return False
 
 
 def append(session_dir: Path, record: Record) -> None:
