@@ -6704,6 +6704,7 @@ class Harness:
             marker_key='stranded_merge_request',
             done_callback=lambda fut: self._on_stranded_merge_done(fut, tid=tid),
             update_task=self.scheduler.update_task,
+            task_priority=self._task_priority,
             hold=hold,
             pipeline_depth=self._merge_pipeline_depth,
         )
