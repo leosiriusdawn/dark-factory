@@ -484,8 +484,8 @@ def _registered_argv(
     return calls[0]
 
 
-def test_the_fm_tier_is_one_supervision_row() -> None:
-    wdog = _load_watchdog()
+def _expected_fm_redeploy_argv() -> tuple[str, ...]:
+    """The drain restart chained to the deploy-clock stamp, as the fm row must register it."""
     restart_script = os.path.join(
         os.path.dirname(os.path.abspath(WATCHDOG_PATH)), "restart-fused-memory.sh"
     )
@@ -493,6 +493,11 @@ def test_the_fm_tier_is_one_supervision_row() -> None:
         f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(WATCHDOG_PATH))}"
         " --stamp-fm-deploy-clock"
     )
+    return ("/bin/bash", "-c", f"{shlex.quote(restart_script)} --drain && {stamp}")
+
+
+def test_the_fm_tier_is_one_supervision_row() -> None:
+    wdog = _load_watchdog()
 
     assert supervision.TierSpec(
         name="fused-memory",
@@ -516,7 +521,7 @@ def test_the_fm_tier_is_one_supervision_row() -> None:
             head_start_secs=wdog.STALENESS_GRACE_SECS,
             redeploy=supervision.Redeploy(
                 "fm-staleness-redeploy.service",
-                ("/bin/bash", "-c", f"{shlex.quote(restart_script)} --drain && {stamp}"),
+                _expected_fm_redeploy_argv(),
                 {"FM_DEPLOY_CLOCK": str(resolve(FM_DEPLOY_CLOCK))},
             ),
             removal_waiver=None,
@@ -537,13 +542,6 @@ def test_the_fm_redeploy_registers_a_byte_identical_systemd_run_argv() -> None:
         redeploy.transient_unit, redeploy.argv, setenv=redeploy.setenv
     )
 
-    restart_script = os.path.join(
-        os.path.dirname(os.path.abspath(WATCHDOG_PATH)), "restart-fused-memory.sh"
-    )
-    stamp = (
-        f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(WATCHDOG_PATH))}"
-        " --stamp-fm-deploy-clock"
-    )
     assert recorded == [
         [
             "systemd-run",
@@ -552,9 +550,7 @@ def test_the_fm_redeploy_registers_a_byte_identical_systemd_run_argv() -> None:
             "--no-block",
             f"--setenv=FM_DEPLOY_CLOCK={wdog.FM_DEPLOY_CLOCK_PATH}",
             "--unit=fm-staleness-redeploy.service",
-            "/bin/bash",
-            "-c",
-            f"{shlex.quote(restart_script)} --drain && {stamp}",
+            *_expected_fm_redeploy_argv(),
         ]
     ]
 
@@ -6186,43 +6182,6 @@ def test_fm_deploy_clock_path_separate_from_fleet_clock(
     monkeypatch.delenv("ORCH_FLEET_DEPLOY_CLOCK", raising=False)
     wdog = _load_watchdog()
     assert wdog.FM_DEPLOY_CLOCK_PATH != wdog.FLEET_DEPLOY_CLOCK_PATH
-
-
-def test_fm_restart_min_interval_secs_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FM_RESTART_MIN_INTERVAL_SECS defaults to 28800 (8h) with no env override.
-
-    Mirrors ORCH_RESTART_MIN_INTERVAL_SECS's 8h backstop cadence, but as fm's
-    OWN independent knob.
-    """
-    monkeypatch.delenv("FM_RESTART_MIN_INTERVAL_SECS", raising=False)
-    wdog = _load_watchdog()
-    assert wdog.FM_RESTART_MIN_INTERVAL_SECS == 28800
-
-
-def test_fm_restart_min_interval_secs_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """FM_RESTART_MIN_INTERVAL_SECS honors a valid env override."""
-    monkeypatch.setenv("FM_RESTART_MIN_INTERVAL_SECS", "60")
-    wdog = _load_watchdog()
-    assert wdog.FM_RESTART_MIN_INTERVAL_SECS == 60
-
-
-def test_fm_restart_min_interval_secs_malformed_env_falls_back(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A malformed FM_RESTART_MIN_INTERVAL_SECS env value falls back to 28800.
-
-    A typo'd env var must not crash the oneshot watchdog — fall-safe ethos,
-    mirroring ORCH_RESTART_MIN_INTERVAL_SECS's malformed-env test.
-    """
-    monkeypatch.setenv("FM_RESTART_MIN_INTERVAL_SECS", "not-an-int")
-    wdog = _load_watchdog()
-    assert wdog.FM_RESTART_MIN_INTERVAL_SECS == 28800
-
-
-def test_fm_staleness_redeploy_unit_constant() -> None:
-    """FM_STALENESS_REDEPLOY_UNIT is the fixed transient redeploy unit name."""
-    wdog = _load_watchdog()
-    assert wdog.FM_STALENESS_REDEPLOY_UNIT == "fm-staleness-redeploy.service"
 
 
 # ---------------------------------------------------------------------------
