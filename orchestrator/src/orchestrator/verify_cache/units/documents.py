@@ -512,6 +512,7 @@ class RecordedBuild:
     def __post_init__(self) -> None:
         require_program_name(self.program, 'build.program')
         _distinct(self.tests, f'build {self.program!r} tests')
+        _require_input_env(self.input_env, f'build {self.program!r} input_env')
         _require_packages_fact(self.facts, f'build {self.program!r} facts')
         require_aware('build.built_at', self.built_at)
 
@@ -542,13 +543,17 @@ class RecordedBuild:
 
 
 def _input_env(fields: _Fields, name: str) -> Mapping[str, str | None]:
-    """A map of variable names to a value, or None for a variable that is unset."""
     mapping = fields.mapping(name)
-    for key, value in mapping.items():
-        _require_variable_name(fields.at(name), key)
-        if value is not None and not isinstance(value, str):
-            raise TypeError(f'{fields.at(name)}[{key!r}] must be a string or null, got {value!r}')
+    _require_input_env(mapping, fields.at(name))
     return MappingProxyType(cast(dict[str, str | None], mapping))
+
+
+def _require_input_env(env: Mapping[str, object], where: str) -> None:
+    """A map of variable names to a value, or None for a variable that is unset."""
+    for key, value in env.items():
+        _require_variable_name(where, key)
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f'{where}[{key!r}] must be a string or null, got {value!r}')
 
 
 def _require_packages_fact(facts: Mapping[str, str], where: str) -> None:

@@ -135,6 +135,10 @@ class TestUnitRecording:
     run_id: str
     recorded_at: datetime
 
+    def __post_init__(self) -> None:
+        _require_admitted(f'recording {self.recording_id}', self.recording_id, self.host, self.evidence_event_id,
+                          self.run_id, self.recorded_at)
+
     @property
     def citation(self) -> Citation:
         return Citation(self.recording_id, self.evidence_event_id)
@@ -150,6 +154,27 @@ class BuildRecording:
     evidence_event_id: int
     run_id: str
     recorded_at: datetime
+
+    def __post_init__(self) -> None:
+        _require_admitted(f'build recording {self.build_id}', self.build_id, self.host, self.evidence_event_id,
+                          self.run_id, self.recorded_at)
+
+
+def _require_provenance(where: str, host: str, evidence_event_id: int, run_id: str, recorded_at: datetime) -> None:
+    """ValueError unless an admission names its host and run, a verify event to cite (R2), and an aware time."""
+    if not host or not run_id:
+        raise ValueError(f'{where} names no host or no run id: host={host!r}, run_id={run_id!r}')
+    if evidence_event_id < 1:
+        raise ValueError(f'{where}.evidence_event_id must be a verify event id >= 1, got {evidence_event_id}')
+    require_aware(f'{where}.recorded_at', recorded_at)
+
+
+def _require_admitted(
+    where: str, row_id: int, host: str, evidence_event_id: int, run_id: str, recorded_at: datetime,
+) -> None:
+    if row_id < 1:
+        raise ValueError(f'{where} has a row id below 1')
+    _require_provenance(where, host, evidence_event_id, run_id, recorded_at)
 
 
 class PinSubject(StrEnum):
@@ -342,6 +367,7 @@ class TestUnitStore:
         if not batch:
             return ()
         now = self._clock()
+        _require_provenance('record_runs', host, evidence_event_id, run_id, now)
         return await self._call(lambda conn: _record_runs(conn, batch, host, evidence_event_id, run_id, now))
 
     async def record_builds(
@@ -352,30 +378,32 @@ class TestUnitStore:
         if not batch:
             return ()
         now = self._clock()
+        _require_provenance('record_builds', host, evidence_event_id, run_id, now)
         return await self._call(lambda conn: _record_builds(conn, batch, host, evidence_event_id, run_id, now))
 
     async def recordings(self, test_units: Iterable[str]) -> Mapping[str, tuple[TestUnitRecording, ...]]:
         """The live recordings of each of *test_units* that has one, most recent run first, in one batched read."""
-        wanted, cutoff = tuple(test_units), self._clock() - RECORDING_MAX_AGE
+        wanted, cutoff = tuple(dict.fromkeys(test_units)), self._clock() - RECORDING_MAX_AGE
         return await self._call(lambda conn: _recordings(conn, wanted, cutoff))
 
     async def build_recordings(self, programs: Iterable[str]) -> Mapping[str, tuple[BuildRecording, ...]]:
         """The live build recordings of each of *programs* that has one, under every selection, most recent first."""
-        wanted, cutoff = tuple(programs), self._clock() - RECORDING_MAX_AGE
+        wanted, cutoff = tuple(dict.fromkeys(programs)), self._clock() - RECORDING_MAX_AGE
         return await self._call(lambda conn: _build_recordings(conn, wanted, cutoff))
 
-    async def evict_test_units(self, test_units: Iterable[str], reason: str) -> int:
-        """Delete every recording of *test_units*; the count deleted."""
-        wanted = tuple(test_units)
+    async def evict_test_units(self, test_units: Iterable[str], reason: DivergenceKind) -> int:
+        """Delete every recording of *test_units*, for the divergence *reason*; the count deleted."""
+        wanted = tuple(dict.fromkeys(test_units))
         evicted = await self._call(lambda conn: _delete_where_in(conn, 'test_unit_recordings', 'test_unit', wanted))
-        logger.warning('verify_cache.units.evict units=%d recordings=%d reason=%s', len(wanted), evicted, reason)
+        logger.warning('verify_cache.units.evict test_units=%d recordings=%d reason=%s', len(wanted), evicted,
+                       reason.value)
         return evicted
 
-    async def evict_programs(self, programs: Iterable[str], reason: str) -> int:
-        """Delete every build recording of *programs*; the count deleted."""
-        wanted = tuple(programs)
+    async def evict_programs(self, programs: Iterable[str], reason: DivergenceKind) -> int:
+        """Delete every build recording of *programs*, for the divergence *reason*; the count deleted."""
+        wanted = tuple(dict.fromkeys(programs))
         evicted = await self._call(lambda conn: _delete_where_in(conn, 'test_unit_builds', 'program', wanted))
-        logger.warning('verify_cache.units.evict programs=%d builds=%d reason=%s', len(wanted), evicted, reason)
+        logger.warning('verify_cache.units.evict programs=%d builds=%d reason=%s', len(wanted), evicted, reason.value)
         return evicted
 
     async def prune(self) -> PrunedTestUnits:
@@ -525,7 +553,7 @@ def _recordings(
         for row in rows:
             recording = _test_unit_recording(row)
             found.setdefault(recording.run.test_unit, []).append(recording)
-    return MappingProxyType({unit: tuple(found[unit]) for unit in dict.fromkeys(test_units) if unit in found})
+    return MappingProxyType({unit: tuple(found[unit]) for unit in test_units if unit in found})
 
 
 def _test_unit_recording(row: tuple[Any, ...]) -> TestUnitRecording:
@@ -592,7 +620,7 @@ def _build_recordings(
         for row in rows:
             recording = _build_recording(row)
             found.setdefault(recording.build.program, []).append(recording)
-    return MappingProxyType({program: tuple(found[program]) for program in dict.fromkeys(programs) if program in found})
+    return MappingProxyType({program: tuple(found[program]) for program in programs if program in found})
 
 
 def _build_recording(row: tuple[Any, ...]) -> BuildRecording:
