@@ -334,3 +334,74 @@ class TestCommitPlanningWarnings:
 
         interceptor.set_task_status.assert_awaited_once()
         assert result == failed, result
+
+
+_SIBLING_TREE = {'src/owned.py': 'legacy_token = 1\n', 'src/doomed.py': 'legacy_token = 2\n'}
+
+_DOOMED_GONE = {'name': 'doomed-gone', 'kind': 'path', 'expect': 'absent', 'paths': ['src/doomed.py']}
+
+#: Over-broad for a task declaring only src/owned.py: it also matches src/doomed.py.
+_LEGACY_GONE = grep_check('legacy-gone', 'legacy_token', expect='absent')
+
+
+@pytest_asyncio.fixture
+async def sibling_stack(tmp_path: Path) -> AsyncIterator[RealGitTaskStack]:
+    async with _writable_stack(tmp_path) as built:
+        _seed_main(built.root, _SIBLING_TREE)
+        yield built
+
+
+class TestCommitPlanningSiblings:
+    """commit_planning judges a batch against the project's other open tasks'
+    expect=absent descriptors (task 7150)."""
+
+    @staticmethod
+    def _codes(result: dict[str, Any]) -> list[tuple[str, str]]:
+        return [(w['name'], w['code']) for w in result.get('delivered_check_warnings', [])]
+
+    @pytest.mark.asyncio
+    async def test_an_open_sibling_deleting_the_outside_match_is_named(self, sibling_stack):
+        sibling = await sibling_stack.seed(
+            'pending', metadata=_metadata(_DOOMED_GONE, files=['src/doomed.py'])
+        )
+        task = await sibling_stack.seed(
+            'deferred', metadata=_metadata(_LEGACY_GONE, files=['src/owned.py'])
+        )
+
+        result = await sibling_stack.call('commit_planning', task_ids=str(task))
+
+        assert 'error' not in result, result
+        assert self._codes(result) == [('legacy-gone', 'absent_overbroad_sibling')]
+        assert str(sibling) in result['delivered_check_warnings'][0]['message']
+        statuses = await sibling_stack.interceptor.get_statuses(sibling_stack.root)
+        assert statuses[str(task)] == 'pending'
+
+    @pytest.mark.asyncio
+    async def test_a_terminal_task_is_no_sibling(self, sibling_stack):
+        await sibling_stack.seed('done', metadata=_metadata(_DOOMED_GONE, files=['src/doomed.py']))
+        task = await sibling_stack.seed(
+            'deferred', metadata=_metadata(_LEGACY_GONE, files=['src/owned.py'])
+        )
+
+        result = await sibling_stack.call('commit_planning', task_ids=str(task))
+
+        assert 'error' not in result, result
+        assert self._codes(result) == [('legacy-gone', 'absent_overbroad')]
+
+    @pytest.mark.asyncio
+    async def test_batch_members_are_siblings_of_each_other_not_of_themselves(self, sibling_stack):
+        task = await sibling_stack.seed(
+            'deferred', metadata=_metadata(_LEGACY_GONE, files=['src/owned.py'])
+        )
+        sibling = await sibling_stack.seed(
+            'deferred', metadata=_metadata(_DOOMED_GONE, files=['src/doomed.py'])
+        )
+
+        result = await sibling_stack.call('commit_planning', task_ids=f'{task},{sibling}')
+
+        assert 'error' not in result, result
+        warnings = result['delivered_check_warnings']
+        assert [(w['task_id'], w['code']) for w in warnings] == [
+            (str(task), 'absent_overbroad_sibling')
+        ]
+        assert str(sibling) in warnings[0]['message']

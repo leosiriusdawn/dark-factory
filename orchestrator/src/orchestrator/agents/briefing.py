@@ -371,7 +371,8 @@ unrecognised-kind fallback (which renders whichever of the union is present),
 so the two paths cannot drift. ``test_briefing.py`` pins the union against the
 live model's ``model_fields``, so a field added to ``CheckFieldsBase`` and not
 added here fails there rather than vanishing silently from every prompt.
-``premise`` is the one cross-kind field, rendered by :func:`_delivered_check_premise`.
+``premise`` and ``role`` are the cross-kind fields, rendered by
+:func:`_delivered_check_premise` and :func:`_delivered_check_role`.
 """
 
 _DELIVERED_CHECK_LIST_FIELDS = {'paths': 'whole tree', 'args': 'none'}
@@ -462,7 +463,9 @@ Deliver the BEHAVIOUR each capability names. Satisfying a pattern with a comment
 docstring, or a variable named after the thing is a defect, not a pass. If a
 descriptor cannot be satisfied by the work this task should do, escalate it
 (`escalate_blocker(category='design_concern')`) rather than writing the string to
-make the check match. The descriptor contract lives in `docs/task-authoring.md` §3.3
+make the check match. A check whose role is `substrate` asserts a precondition this
+task relies on, not a deliverable: it is green before the task starts and must stay
+green. The descriptor contract lives in `docs/task-authoring.md` §3.3
 — read it there rather than inferring it from these bullets.
 """
 
@@ -489,9 +492,11 @@ def _delivered_check_bullet(check: dict) -> str:
             for name in group
             if name in check
         ]
-    premise = _delivered_check_premise(check)
-    if premise is not None:
-        fields.append(premise)
+    fields += [
+        segment
+        for segment in (_delivered_check_premise(check), _delivered_check_role(check))
+        if segment is not None
+    ]
     return f'- name: `{check.get("name")}` — ' + ', '.join(fields)
 
 
@@ -503,6 +508,13 @@ def _delivered_check_premise(check: dict) -> str | None:
     if isinstance(premise, dict) and 'stated' in premise and 'as_of' in premise:
         return f'premise: `{premise["stated"]}` (as of {premise["as_of"]})'
     return f'premise: `{premise}`'
+
+
+def _delivered_check_role(check: dict) -> str | None:
+    """Render a check's ``role`` when it declares one; an absent role is a producer."""
+    if 'role' not in check:
+        return None
+    return f'role: `{check["role"]}`'
 
 
 def _delivered_check_field(check: dict, name: str) -> str:

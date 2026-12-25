@@ -56,6 +56,7 @@ from shared.cli_invoke import (
 )
 from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
+from shared.declared_checks import SUBSTRATE, check_role
 from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
 from shared.fleet_coordination import (
@@ -9247,7 +9248,13 @@ class Harness:
           outside the task's scope" without being able to check it — a
           confident-sounding diagnosis built on data we do not have is worse
           than none, because the reader cannot tell it is unfounded.
+        * A ``role='substrate'`` check that FAILED at runtime held at
+          authoring, because the lint guaranteed it. Its failure is the
+          precondition regressing, and labelling it MIS-AUTHORED would send
+          the operator to edit a correct descriptor.
         """
+        if check_role(check) == SUBSTRATE:
+            return None
         findings = [
             f
             for f in delivered_check_polarity.lint_delivered_checks(
