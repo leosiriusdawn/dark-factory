@@ -258,6 +258,7 @@ from orchestrator.exit_contract import (
     judge_exit,
     record_exit_verdict,
 )
+from orchestrator.failing_test_owner import failing_tests_of_verify
 from orchestrator.flake_ledger import debt_test_of, resolving_commit
 from orchestrator.git_ops import (
     BranchResetError,
@@ -13533,6 +13534,9 @@ class TaskWorkflow:
                     'fingerprint': fp,
                     'main_break': MainBreak(
                         result.category or '', result.cause_hint or '', inherited_reason,
+                        failing_tests=failing_tests_of_verify(
+                            result.failing_test_ids, result.failing_test_ids_by_module,
+                        ),
                     ),
                 }
                 logger.warning(
@@ -15734,11 +15738,7 @@ class TaskWorkflow:
         # self._merge_outcome_signature(): the MAIN_HEALTH_RED_REASON_PREFIX
         # fast-path returns before the generic blocked path sets
         # _last_merge_failure_*, so every break would share one constant key.
-        brk = MainBreak(
-            getattr(result, 'failure_category', None) or '',
-            getattr(result, 'failure_cause_hint', None) or '',
-            reason,
-        )
+        brk = MainBreak.of_partial_outcome(result)
 
         # Branch (d): non-mechanical, no merge_worker (cannot halt lanes), or no
         # escalation_queue (cannot register a halt-owner → unhalt_lanes_owned_by can

@@ -124,6 +124,8 @@ BLESSED_TASK_METADATA_KEYS = governed_exceptions(
         'cancel_reason': Policy('inv12-task-metadata-blessed-keys'),
         'cross_repo_refile_of': Policy('inv12-task-metadata-blessed-keys'),
         'execution_path': Policy('inv12-task-metadata-blessed-keys'),
+        'failing_test_keys': Policy('inv12-task-metadata-blessed-keys'),
+        'failing_test_sightings': Policy('inv12-task-metadata-blessed-keys'),
         'filed_from_project': Policy('inv12-task-metadata-blessed-keys'),
         'gate_escalated_preconditions': Policy('inv12-task-metadata-blessed-keys'),
         'merge_carrier_hold': Policy('inv12-task-metadata-blessed-keys'),

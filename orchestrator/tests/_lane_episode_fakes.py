@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest_timeout
+from _fake_task_store import additive_union
 from escalation.queue import EscalationQueue
 from shared.psi import PsiSample
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask
@@ -272,6 +273,9 @@ class FakeLedgerClient:
         self.submitted: list[dict[str, Any]] = []
         self.statuses_error: Exception | None = None
         self.lookup_error: Exception | None = None
+        self.lookup_errors: dict[str, Exception] = {}
+        self.lookups: list[str] = []
+        self.write_error: Exception | None = None
         self.unreadable: set[str] = set()
         self.commit_failures = 0
         self.observers: list[Callable[[], None]] = []
@@ -314,17 +318,39 @@ class FakeLedgerClient:
         return self.tasks.get(task_id), None
 
     async def find_tasks_by_metadata(
-        self, key: str, value: str, statuses: Sequence[str],
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
     ) -> tuple[list[dict], Exception | None]:
-        """The rows the tool answers with, in its task-id order, with the wire's int ids."""
+        """The rows the tool answers with, in its task-id order, with the wire's int ids.
+
+        A ``None`` *value* is a presence lookup; *include_value* adds ``matched_value``."""
         self._called('find_tasks_by_metadata')
-        if self.lookup_error is not None:
-            return [], self.lookup_error
-        return [
-            {'task_id': int(task_id) if task_id.isdigit() else task_id, 'status': task['status']}
-            for task_id, task in sorted(self.tasks.items(), key=lambda item: _id_order(item[0]))
-            if task['status'] in statuses and _holds(task['metadata'].get(key), value)
-        ], None
+        self.lookups.append(key)
+        if (error := self.lookup_errors.get(key, self.lookup_error)) is not None:
+            return [], error
+        rows = []
+        for task_id, task in sorted(self.tasks.items(), key=lambda item: _id_order(item[0])):
+            metadata = task['metadata']
+            if task['status'] not in statuses or key not in metadata:
+                continue
+            if value is not None and not _holds(metadata[key], value):
+                continue
+            row = {'task_id': int(task_id) if task_id.isdigit() else task_id, 'status': task['status']}
+            if include_value:
+                row['matched_value'] = metadata[key]
+            rows.append(row)
+        return rows, None
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        """A metadata write: an additive union (the stored scalar wins) or a shallow merge."""
+        self._called('merge_task_metadata')
+        if self.write_error is not None:
+            return self.write_error
+        task = self.tasks[task_id]
+        stored = task['metadata']
+        task['metadata'] = additive_union(stored, metadata) if additive else {**stored, **metadata}
+        return None
 
     async def commit_planning(self, task_ids: list[str]) -> None:
         self._called('commit_planning')

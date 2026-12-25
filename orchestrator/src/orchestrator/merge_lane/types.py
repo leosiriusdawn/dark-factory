@@ -41,6 +41,7 @@ from shared.merge_state import MergeState
 from orchestrator.branch_stack import PreStackTip
 from orchestrator.config import package_defaults_config
 from orchestrator.critical_gate import critical_filing_gate
+from orchestrator.failing_test_owner import FailingTest
 from orchestrator.git_ops import MergeResult
 from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
@@ -1436,6 +1437,9 @@ class MergeOutcome:
     vouched_by: VouchingVerdict | None = None
     """The verify this request landed on when it was not its own, else
     ``None`` (task 7810). Set only through :meth:`landed_on`."""
+    failing_tests: tuple[FailingTest, ...] = ()
+    """The confirmed main break's failing tests, for the fix-main filer's owner lookup.
+    Set only by the main-health probe (task 12715)."""
 
     @classmethod
     def conflicted(

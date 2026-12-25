@@ -48,6 +48,7 @@ from orchestrator.flake_ledger import (
     RecentOccurrence,
 )
 from orchestrator.flake_recorder import record_call_site_observations
+from orchestrator.task_write import metadata_write_failure
 
 logger = logging.getLogger(__name__)
 
@@ -594,6 +595,26 @@ class SchedulerChronicFlakeTaskClient:
             )
             return [], False, exc
         return _extract_metadata_matches(result)
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        """Write *metadata* onto *task_id* via ``dispatch_tool('update_task', ...)``,
+        ``additive`` (lists union, the stored scalar wins) or ``merge`` (shallow,
+        last write wins).  Never raises: a failure is the returned exception, read by
+        ``orchestrator/src/orchestrator/task_write.py::metadata_write_failure``."""
+        arguments = {
+            'id': str(task_id), 'project_root': self._project_root, 'metadata': metadata,
+            'metadata_mode': 'additive' if additive else 'merge',
+        }
+        try:
+            result = await self._scheduler.dispatch_tool('update_task', arguments)
+        except Exception as exc:
+            logger.warning(
+                'chronic_flake: update_task dispatch failed for task_id=%s', task_id, exc_info=True,
+            )
+            return exc
+        return metadata_write_failure(str(task_id), result)
 
     async def commit_planning(self, task_ids: list[str]) -> None:
         """Release planning-mode tasks from ``deferred`` to ``pending`` via

@@ -48,6 +48,7 @@ from test_verify_merge_flake_suppression import (
 
 from orchestrator import flake_recorder, verify
 from orchestrator.event_store import EventType
+from orchestrator.failing_test_owner import FailingTest, owner_metadata
 from orchestrator.flake_debt_drain import run_drain_pass
 from orchestrator.flake_ledger import (
     FlakeCallSite,
@@ -686,6 +687,7 @@ class TestDispatcherEnqueuesDebt:
             'flake_debt_test': _BETA_FAILING_ID,
             'flake_debt_open_count': 1,
             'flake_debt_opened_at': row.opened_at,
+            **owner_metadata([FailingTest.parse(_BETA_FAILING_ID)]),
         }
         assert (block['priority'], block['planning_mode']) == ('medium', True)
 

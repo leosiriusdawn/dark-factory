@@ -26,6 +26,7 @@ from escalation.models import Escalation
 
 from orchestrator import workflow
 from orchestrator.event_store import EventStore
+from orchestrator.failing_test_owner import failing_tests_of_verify
 from orchestrator.flake_recorder import record_flake_observation
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
@@ -121,6 +122,7 @@ def _build_main_health_outcome(verify: VerifyResult, probe_sha: str) -> MergeOut
             verify.category or '', verify.cause_hint, probe_sha,
         ),
         disposition=MergeFailureDisposition.MAIN_RED,
+        failing_tests=failing_tests_of_verify(verify.failing_test_ids, verify.failing_test_ids_by_module),
     )
 
 

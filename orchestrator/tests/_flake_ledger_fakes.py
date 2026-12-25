@@ -9,7 +9,7 @@ without one test file importing another.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from escalation.queue import EscalationQueue
@@ -160,6 +160,17 @@ class FakeLedgerTaskClient:
         for task_id in task_ids:
             if self._statuses.get(task_id) == 'deferred':
                 self._statuses[task_id] = 'pending'
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        """The owner index, empty: every filing here is the ledger's own."""
+        return [], None
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        return None
 
     def finish(self, task_id: str, *, commit: str | None = None) -> None:
         """*task_id* goes ``done``, its fix merged at *commit* when one is recorded."""

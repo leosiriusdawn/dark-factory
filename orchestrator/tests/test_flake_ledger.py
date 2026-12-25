@@ -35,6 +35,7 @@ import re
 import sqlite3
 import time
 from collections import Counter
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, cast
@@ -2395,6 +2396,7 @@ class TestBuildDeflakeTaskArguments:
             'flake_debt_test': row.test_id,
             'flake_debt_open_count': 3,
             'flake_debt_opened_at': '2026-08-01T09:30:00+00:00',
+            'failing_test_keys': [row.test_id],
         }
 
     def test_every_cycle_title_names_its_cycle(self) -> None:
@@ -2494,6 +2496,7 @@ class TestBuildDeflakeTaskArguments:
             'flake_debt_test': row.test_id,
             'flake_debt_open_count': row.open_count,
             'flake_debt_opened_at': row.opened_at,
+            'failing_test_keys': [row.test_id],
         }
 
     def test_with_no_context_the_text_is_the_merge_gates(self) -> None:
@@ -2898,7 +2901,7 @@ class _FakeTaskClient:
     debt without one).  ζ fills the seam, so the fake grows the other two methods plus
     injectable returns and failures.
 
-    ``calls`` records METHOD NAMES in order across all three methods, which is what lets
+    ``calls`` records METHOD NAMES in order across all its methods, which is what lets
     a test assert ORDERING (e.g. that ``get_statuses`` really was consulted BEFORE a
     filing) rather than only per-method counts.
 
@@ -2982,6 +2985,18 @@ class _FakeTaskClient:
         self.commit_calls.append(list(task_ids))
         if self._commit_raises is not None:
             raise self._commit_raises
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        self.calls.append('find_tasks_by_metadata')
+        return [], None
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        self.calls.append('merge_task_metadata')
+        return None
 
 
 @pytest.mark.asyncio
@@ -3403,7 +3418,7 @@ class TestOpenDebtFilesTheDeflakeTask:
         await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.NOW)
 
         assert client.statuses_calls == []
-        assert client.calls == ['submit_task', 'commit_planning']
+        assert client.calls == ['find_tasks_by_metadata', 'submit_task', 'commit_planning']
 
     async def test_no_client_files_nothing_and_says_so(self, tmp_path: Path, caplog) -> None:
         """The storeless callers (a CLI, ε's two other ``_run_post_merge_verify``
@@ -3761,7 +3776,7 @@ class TestOpenDebtClosesAFinishedCycle:
 
         await open_debt(db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER)
 
-        assert client.calls == ['get_task', 'submit_task', 'commit_planning']
+        assert client.calls == ['get_task', 'find_tasks_by_metadata', 'submit_task', 'commit_planning']
 
     async def test_a_naive_now_warns_once_when_wired(self, tmp_path: Path, caplog) -> None:
         """One observation instant serves the resolution AND the upsert, so a naive
@@ -3961,7 +3976,7 @@ class TestOpenDebtNeverReplacesAFinishedOwner:
         assert len(seen) == 1, seen
         assert seen[0].open_count == 2
         assert seen[0].prior_resolving_commit == self.COMMIT
-        assert healed.calls == ['get_task', 'submit_task', 'commit_planning']
+        assert healed.calls == ['get_task', 'find_tasks_by_metadata', 'submit_task', 'commit_planning']
         assert _owner(db_path, self.TEST_ID) == 'task-902'
 
     @pytest.mark.parametrize(
@@ -4888,7 +4903,7 @@ class TestReEntryDischargesTheOwner:
             db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.T2
         )
 
-        assert client.calls == ['submit_task', 'commit_planning'], client.calls
+        assert client.calls == ['find_tasks_by_metadata', 'submit_task', 'commit_planning'], client.calls
         assert row is not None and row.owner_task_id == 'task-902'
         stored = read_debt(db_path, self.TEST_ID)
         assert stored is not None and stored.owner_task_id == 'task-902'
@@ -5725,7 +5740,7 @@ class TestOpenDebtInvariantDegrades:
             db_path, 'dark_factory', self.TEST_ID, task_client=recovered, now=self.LATER
         )
 
-        assert recovered.calls == ['submit_task', 'commit_planning'], (
+        assert recovered.calls == ['find_tasks_by_metadata', 'submit_task', 'commit_planning'], (
             'an unowned row is a FRESH filing — it must not consult get_statuses'
         )
         assert _owner(db_path, self.TEST_ID) == 'task-907'
@@ -5993,7 +6008,7 @@ class TestOpenDebtOwnerClaimIsConditional:
                 db_path, 'dark_factory', self.TEST_ID, task_client=client, now=self.LATER
             )
 
-        assert client.calls == ['get_task', 'submit_task'], client.calls
+        assert client.calls == ['get_task', 'find_tasks_by_metadata', 'submit_task'], client.calls
         assert _owner(db_path, self.TEST_ID) == 'task-winner'
         _assert_logged_loudly(caplog)
         assert 'task-loser' in caplog.text
@@ -6155,6 +6170,10 @@ class _RoutingMcpSession:
         return [name for name, _ in self.calls]
 
 
+# The owner index answers no open owner, so the ledger files its own (task 12715).
+_NO_OPEN_OWNER = {'results': [], 'pagination': {'has_more': False}}
+
+
 @pytest.mark.asyncio
 class TestOpenDebtOverTheRealAdapter:
     """The COMPOSED path: real ``open_debt`` over the real
@@ -6199,7 +6218,11 @@ class TestOpenDebtOverTheRealAdapter:
         from orchestrator.flake_ledger import open_debt
 
         session = _RoutingMcpSession(
-            {'submit_task': {'task_id': owner}, 'commit_planning': {'success': True}}
+            {
+                'find_tasks_by_metadata': _NO_OPEN_OWNER,
+                'submit_task': {'task_id': owner},
+                'commit_planning': {'success': True},
+            }
         )
         await open_debt(
             db_path,
@@ -6271,6 +6294,7 @@ class TestOpenDebtOverTheRealAdapter:
         session = _RoutingMcpSession(
             {
                 'get_statuses': {'statuses': {}},
+                'find_tasks_by_metadata': _NO_OPEN_OWNER,
                 'submit_task': {'task_id': 'task-902'},
                 'commit_planning': {'success': True},
             }
@@ -6330,6 +6354,7 @@ class TestOpenDebtOverTheRealAdapter:
         session = _RoutingMcpSession(
             {
                 'get_task': _done_task('task-901', commit),
+                'find_tasks_by_metadata': _NO_OPEN_OWNER,
                 'submit_task': {'task_id': 'task-902'},
                 'commit_planning': {'success': True},
             }
@@ -6343,7 +6368,9 @@ class TestOpenDebtOverTheRealAdapter:
             now=self.LATER,
         )
 
-        assert session.dispatched == ['get_task', 'submit_task', 'commit_planning']
+        assert session.dispatched == [
+            'get_task', 'find_tasks_by_metadata', 'submit_task', 'commit_planning',
+        ]
         assert row is not None
         assert row.open_count == 2
         assert row.prior_resolving_commit == commit
@@ -6389,7 +6416,10 @@ class TestOpenDebtOverTheRealAdapter:
         from orchestrator.flake_ledger import open_debt
 
         session = _RoutingMcpSession(
-            {'submit_task': {'error': 'backlog full', 'error_type': 'BacklogFullError'}}
+            {
+                'find_tasks_by_metadata': _NO_OPEN_OWNER,
+                'submit_task': {'error': 'backlog full', 'error_type': 'BacklogFullError'},
+            }
         )
 
         with caplog.at_level(logging.WARNING):
@@ -6401,7 +6431,7 @@ class TestOpenDebtOverTheRealAdapter:
                 now=self.NOW,
             )
 
-        assert session.dispatched == ['submit_task']
+        assert session.dispatched == ['find_tasks_by_metadata', 'submit_task']
         assert _warnings_by_logger(caplog) == {
             'orchestrator.chronic_flake': 1,
             'orchestrator.flake_ledger': 1,

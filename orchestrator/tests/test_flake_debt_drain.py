@@ -17,6 +17,7 @@ import contextlib
 import functools
 import logging
 import threading
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from escalation.queue import EscalationQueue
 from shared.task_submit import SubmitOutcome
 
 from orchestrator import flake_debt_drain
+from orchestrator.failing_test_owner import FAILING_TEST_KEYS, FailingTest, owner_metadata
 from orchestrator.flake_debt_drain import (
     REGRESSED_AFTER_RESOLUTION,
     STALE_DUE_ESCALATION_ROLE,
@@ -85,6 +87,16 @@ class _RaisingTaskClient:
 
     async def commit_planning(self, task_ids: list[str]) -> None:
         raise RuntimeError('commit_planning exploded')
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        raise RuntimeError('find_tasks_by_metadata exploded')
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        raise RuntimeError('merge_task_metadata exploded')
 
 
 class _FakeAncestry:
@@ -1004,6 +1016,89 @@ class TestTaskClientBounds:
 
         assert report.stop is DrainStop.TASK_CLIENT_FAILED
         assert _item(db, A).last_error == DueFailure.TASK_CLIENT_FAILED.value
+
+
+
+class _IndexFaultClient(FakeLedgerTaskClient):
+    """The ledger fake, with an owner index that can fail: *lookup* and *write* name a
+    fault ('raises', 'error', 'hangs'), *owner* is an open task indexed for :data:`A`."""
+
+    def __init__(self, *, lookup: str | None = None, write: str | None = None,
+                 owner: str | None = None) -> None:
+        super().__init__(statuses={owner: 'pending'} if owner else None)
+        self.lookup, self.write, self.owner = lookup, write, owner
+        self.lookup_calls: list[tuple[str, str | None, tuple[str, ...], bool]] = []
+        self.write_calls: list[tuple[str, dict, bool]] = []
+
+    @staticmethod
+    async def _fault(kind: str | None, name: str) -> Exception | None:
+        if kind == 'hangs':
+            await asyncio.Event().wait()
+        if kind == 'raises':
+            raise RuntimeError(f'{name} exploded')
+        return ConnectionError(f'{name} unreachable') if kind == 'error' else None
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        self.lookup_calls.append((key, value, tuple(statuses), include_value))
+        if (error := await self._fault(self.lookup, 'find_tasks_by_metadata')) is not None:
+            return [], error
+        if self.owner is None:
+            return [], None
+        keys = owner_metadata([FailingTest.parse(A)])[FAILING_TEST_KEYS]
+        return [{'task_id': self.owner, 'status': 'pending', 'matched_value': keys}], None
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        self.write_calls.append((task_id, metadata, additive))
+        return await self._fault(self.write, 'merge_task_metadata')
+
+
+@pytest.mark.asyncio
+class TestTheOwnerIndexSeamIsWatched:
+    """The drain watches the two owner-index methods as it watches the other four: a
+    raise, a timeout or an error half fails the attempt, in band, and it is retried."""
+
+    async def test_both_methods_are_forwarded_include_value_too(self, tmp_path: Path) -> None:
+        db, clock, client = _db(tmp_path), _Clock(), _IndexFaultClient(owner='9001')
+        _enqueue(db, A, 0, at=clock.now)
+
+        report = await _pass(db, client, clock)
+
+        assert report == DrainPassReport(attempted=1, settled=1, failed=0, stop=None)
+        assert [call[3] for call in client.lookup_calls] == [True]
+        assert [call[0] for call in client.write_calls] == ['9001']
+        assert client.filed == []
+
+    @pytest.mark.parametrize(('lookup', 'write'), [
+        ('raises', None), ('error', None), (None, 'raises'), (None, 'error'),
+        pytest.param('hangs', None, marks=pytest.mark.timing(reason='the drain per-call timeout is the behaviour under test')),
+        pytest.param(None, 'hangs', marks=pytest.mark.timing(reason='the drain per-call timeout is the behaviour under test')),
+    ])
+    async def test_a_failure_fails_the_attempt_and_is_retried_with_backoff(
+        self, tmp_path: Path, monkeypatch, lookup: str | None, write: str | None,
+    ) -> None:
+        if 'hangs' in (lookup, write):
+            monkeypatch.setattr(flake_debt_drain, '_TASK_CLIENT_CALL_TIMEOUT_SECS', 0.05)
+        db, clock = _db(tmp_path), _Clock()
+        client = _IndexFaultClient(lookup=lookup, write=write, owner='9001')
+        _enqueue(db, A, 0, at=clock.now)
+
+        report = await _pass(db, client, clock)
+
+        assert (report.attempted, report.failed, report.stop) == (1, 1, DrainStop.TASK_CLIENT_FAILED)
+        assert _item(db, A).last_error == DueFailure.TASK_CLIENT_FAILED.value
+        assert client.filed == []
+        client.lookup = client.write = None
+        clock.advance(timedelta(minutes=1))
+        assert (await _pass(db, client, clock)).attempted == 0, 'not retried before the backoff'
+        clock.advance(timedelta(minutes=5))
+        assert (await _pass(db, client, clock)).settled == 1
+        row = read_debt(db, A)
+        assert row is not None and row.owner_task_id == '9001'
+        assert _items(db) == []
 
 
 # ---------------------------------------------------------------------------

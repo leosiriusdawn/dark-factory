@@ -38,6 +38,7 @@ from shared.lane_probe import OUTAGE_EXIT_STATUS
 from shared.psi import PsiSample
 
 from orchestrator import flake_recorder
+from orchestrator.failing_test_owner import FAILING_TEST_KEYS
 from orchestrator.flake_ledger import (
     UNKNOWN_TEST_ID,
     DebtTrigger,
@@ -954,11 +955,30 @@ async def _owed(lane: Lane, node: str = A) -> str:
     return debt.owner_task_id
 
 
+def _unindexed(lane: Lane, owner: str) -> str:
+    """*owner* as a de-flake task filed before the failing-test owner index (task 12715): it carries no keys."""
+    lane.client.tasks[owner]['metadata'].pop(FAILING_TEST_KEYS)
+    return owner
+
+
+@pytest.mark.asyncio
+async def test_an_indexed_open_de_flake_owner_is_adopted_and_no_fix_is_filed(tmp_path: Path):
+    lane = Lane(tmp_path)
+    owner = await _owed(lane)
+    await lane.red()
+
+    effect = await lane.spaced_red()
+
+    assert effect.tasks_filed == ()
+    assert len(lane.client.submitted) == 1, 'only the de-flake owner was filed'
+    assert lane.episode().covering_task_id == owner
+
+
 @pytest.mark.parametrize(('status', 'named'), [('pending', True), ('deferred', True), ('done', False)])
 @pytest.mark.asyncio
 async def test_the_fix_digest_names_a_live_de_flake_owner(tmp_path: Path, status: str, named: bool):
     lane = Lane(tmp_path)
-    owner = await _owed(lane)
+    owner = _unindexed(lane, await _owed(lane))
     lane.client.tasks[owner]['status'] = status
 
     await _fix_filed(lane)
@@ -971,7 +991,7 @@ async def test_the_fix_digest_names_a_live_de_flake_owner(tmp_path: Path, status
 @pytest.mark.asyncio
 async def test_an_unreadable_owner_status_is_named_as_unreadable_and_the_fix_is_still_filed(tmp_path: Path):
     lane = Lane(tmp_path)
-    owner = await _owed(lane)
+    owner = _unindexed(lane, await _owed(lane))
     await lane.red()
     lane.client.statuses_error = ConnectionError('task store unreachable')
 
@@ -984,7 +1004,7 @@ async def test_an_unreadable_owner_status_is_named_as_unreadable_and_the_fix_is_
 @pytest.mark.asyncio
 async def test_only_the_tests_owing_debt_are_listed(tmp_path: Path):
     lane = Lane(tmp_path)
-    owner = await _owed(lane, B)
+    owner = _unindexed(lane, await _owed(lane, B))
     await lane.red((A, B))
 
     await lane.spaced_red(A, B)
