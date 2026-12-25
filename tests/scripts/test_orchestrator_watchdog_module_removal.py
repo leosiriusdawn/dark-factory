@@ -387,9 +387,9 @@ def test_the_probe_is_anchored_on_the_oldest_enabled_running_unit(
 
     anchor = old if old_unit_enabled else young
     started = int(host.systemd.props[anchor]["ExecMainStartTimestamp"].removeprefix("@"))
-    assert host.called("removed_modules_since") == [
+    assert set(host.called("removed_modules_since")) == {
         (started, WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET])
-    ]
+    }, "the pre-delegation re-check re-probes from the same anchor"
     assert len(_redeploys(wdog, host)) == (1 if old_unit_enabled else 0)
 
 
