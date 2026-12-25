@@ -37,7 +37,13 @@ from _watchdog_host import WatchdogHost
 from _watchdog_state import stamp_clock
 from _watched_module_removals import ModuleRemovals
 from fake_uv import argv_flag, recorded_argvs, write_fake_uv
-from shared.fleet_coordination import FM_DEPLOY_CLOCK, SUPERVISION_STATE, LeaseState, Tier
+from shared.fleet_coordination import (
+    FM_DEPLOY_CLOCK,
+    HEARTBEAT_DIR,
+    SUPERVISION_STATE,
+    LeaseState,
+    Tier,
+)
 from shared.testing_fleet_lease import hold_sweep_lock
 from systemd_doubles import recording_journal
 
@@ -271,6 +277,42 @@ class TestTierStateFile:
         assert (entry.revive_epochs, entry.escape_open, dict(entry.last_page)) == ((), False, {})
         assert lines == []
 
+    def test_a_heartbeat_streak_reads_back_equal(self, state_environ: dict[str, str]) -> None:
+        lines: list[str] = []
+        host = host_for(lines, environ=state_environ)
+        state = TierState(units={"fused-memory.service": UnitState(heartbeat_streak=2)})
+
+        assert host.write_state(SPEC, state) is True
+        assert host.read_state(SPEC) == state
+        assert lines == []
+
+    def test_a_unit_entry_without_a_heartbeat_streak_reads_zero(
+        self, state_environ: dict[str, str]
+    ) -> None:
+        Path(state_environ["FM_WATCHDOG_STATE"]).write_text(
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"streak": 1}}})
+        )
+        lines: list[str] = []
+
+        entry = host_for(lines, environ=state_environ).read_state(SPEC).units["fused-memory.service"]
+
+        assert entry.heartbeat_streak == 0
+        assert lines == []
+
+    @pytest.mark.parametrize("value", ["two", -1, True])
+    def test_a_malformed_heartbeat_streak_is_empty_state_with_one_warning_naming_it(
+        self, state_environ: dict[str, str], value: object
+    ) -> None:
+        path = Path(state_environ["FM_WATCHDOG_STATE"])
+        path.write_text(
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"heartbeat_streak": value}}})
+        )
+        lines: list[str] = []
+
+        assert host_for(lines, environ=state_environ).read_state(SPEC) == TierState.empty()
+        (line,) = lines
+        assert line.startswith("WARNING:") and "fused-memory.service.heartbeat_streak" in line
+
     def test_a_unit_entry_without_history_keys_reads_an_empty_history(
         self, state_environ: dict[str, str]
     ) -> None:
@@ -452,6 +494,66 @@ class TestPreEngineDashboardState:
         assert host_for(lines, environ=environ).read_state(SPEC) == TierState.empty()
         (line,) = lines
         assert line.startswith("WARNING:") and str(path) in line
+
+
+HEARTBEAT_UNIT = "orchestrator-dark-factory.service"
+
+
+def fleet_environ(directory: Path) -> dict[str, str]:
+    return {HEARTBEAT_DIR.env_var: str(directory)}
+
+
+def write_heartbeat(directory: Path, body: str, unit: str = HEARTBEAT_UNIT) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{unit}.json").write_text(body)
+
+
+class TestHeartbeatEpoch:
+    def test_a_heartbeat_file_reads_its_ts_epoch(self, tmp_path: Path) -> None:
+        fleet = tmp_path / "fleet"
+        write_heartbeat(
+            fleet,
+            json.dumps({"unit": HEARTBEAT_UNIT, "ts_epoch": 1_900_000_000.5, "pid": 4242}),
+        )
+        lines: list[str] = []
+
+        assert host_for(lines, environ=fleet_environ(fleet)).heartbeat_epoch(HEARTBEAT_UNIT) == (
+            1_900_000_000.5
+        )
+        assert lines == []
+
+    def test_the_directory_read_is_the_env_overrides(self, tmp_path: Path) -> None:
+        chosen, other = tmp_path / "chosen", tmp_path / "other"
+        chosen.mkdir()
+        write_heartbeat(other, json.dumps({"ts_epoch": 1_900_000_000.0}))
+        host = host_for([], environ=fleet_environ(chosen))
+
+        assert host.heartbeat_epoch(HEARTBEAT_UNIT) is None
+        write_heartbeat(chosen, json.dumps({"ts_epoch": 1_800_000_000.0}))
+        assert host.heartbeat_epoch(HEARTBEAT_UNIT) == 1_800_000_000.0
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            None,
+            "{not json",
+            json.dumps([1, 2]),
+            json.dumps({"unit": HEARTBEAT_UNIT}),
+            json.dumps({"ts_epoch": "1900000000"}),
+            json.dumps({"ts_epoch": True}),
+            '{"ts_epoch": NaN}',
+        ],
+        ids=["missing", "invalid-json", "list", "no-ts-epoch", "string", "bool", "nan"],
+    )
+    def test_an_unusable_heartbeat_is_none_silently(self, tmp_path: Path, body: str | None) -> None:
+        fleet = tmp_path / "fleet"
+        fleet.mkdir()
+        if body is not None:
+            write_heartbeat(fleet, body)
+        lines: list[str] = []
+
+        assert host_for(lines, environ=fleet_environ(fleet)).heartbeat_epoch(HEARTBEAT_UNIT) is None
+        assert lines == []
 
 
 class TestReadClock:
