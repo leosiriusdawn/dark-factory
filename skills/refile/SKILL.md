@@ -62,6 +62,30 @@ necessarily the one your session's `mcp__escalation__` tools reach. The `close` 
 carry `project_root`, so a call that reaches the wrong server is refused rather than closing
 another project's record that has the same id.
 
+Your session reaches the server its launch checkout's `.mcp.json` names. When that is not
+the source project's server, reach that server one of two ways:
+
+- Run the closes from a session launched in the source project's checkout. Its
+  `mcp__escalation__resolve_issue` reaches that project's server.
+- From a shell in this repo, call the URL with
+  `shared/src/shared/mcp_session.py::SyncMcpSession`. It takes the server base, which is the
+  URL without its `/mcp` suffix:
+
+  ```
+  .venv/bin/python - <<'PY'
+  from shared.mcp_post import mcp_server_base
+  from shared.mcp_session import SyncMcpSession
+  url = '<escalation_server.url>'
+  closes = [...]  # each open_escalations[i]['close'], unchanged
+  with SyncMcpSession(mcp_server_base(url), client_name='refile') as session:
+      for close in closes:
+          print(session.call_tool('resolve_issue', close))
+  PY
+  ```
+
+If `escalation_server.url` is null, `warnings` says the source names no escalation port. Use
+a session launched in the source project.
+
 The tool never resolves an escalation itself: the escalation server's resolve path runs the
 callbacks and wake-ups a direct queue write would skip.
 
