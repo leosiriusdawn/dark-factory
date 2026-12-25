@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -243,7 +244,8 @@ class TestRetire:
         await rig.allocator().release(fallback)
         assert rig.event_data(EventType.verify_host_retired) == []
 
-        await asyncio.sleep(0.01)
+        retired_at = laptop['draining_since']
+        await until(lambda: time.time() > retired_at, what="the lane clock (time.time) to pass the retire")
         await rig.allocator().release(lease)
 
         assert _LAPTOP not in rig.rows()
