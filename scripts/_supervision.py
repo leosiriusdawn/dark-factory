@@ -339,7 +339,7 @@ class Host(Protocol):
 def unsupported(spec: TierSpec) -> tuple[str, ...]:
     """The spec elements this engine cannot honour yet; a pass over such a spec acts on nothing."""
     found: list[str] = []
-    if isinstance(spec.units, InstalledSockets):
+    if isinstance(spec.units, InstalledSockets) and spec.staleness is not None:
         found.append("InstalledSockets")
     if spec.liveness is not None:
         if not isinstance(spec.liveness.probe, PortAndHttp):
@@ -384,10 +384,28 @@ def _journal_due(
     return True, {**quiet_logged, kind.value: now}
 
 
-def _units_of(spec: TierSpec) -> tuple[str, ...]:
+@dataclass(frozen=True)
+class UnitTarget:
+    """One unit a pass checks; *port* is its installed socket's listen port, None for a static unit."""
+
+    unit: str
+    port: int | None = None
+
+
+def _declared_names(spec: TierSpec) -> tuple[str, ...]:
+    """What a spec names without asking the host: its static units, or its socket glob."""
     if isinstance(spec.units, StaticUnits):
         return spec.units.units
     return (spec.units.glob,)
+
+
+def _targets(spec: TierSpec, host: Host) -> tuple[UnitTarget, ...]:
+    if isinstance(spec.units, StaticUnits):
+        return tuple(UnitTarget(unit) for unit in spec.units.units)
+    return tuple(
+        UnitTarget(socket.service, socket.port)
+        for socket in host.systemd.installed_sockets(spec.units.glob)
+    )
 
 
 class Verdict(StrEnum):
@@ -464,10 +482,11 @@ class _UnitCheck:
     """One unit's liveness evaluation: the gate it reaches, the state it leaves behind, and whether it revived."""
 
     def __init__(
-        self, spec: TierSpec, policy: LivenessPolicy, host: Host, unit: str, prior: UnitState,
-        now: float, lease: _LeaseOnce,
+        self, spec: TierSpec, policy: LivenessPolicy, host: Host, target: UnitTarget,
+        prior: UnitState, now: float, lease: _LeaseOnce,
     ) -> None:
-        self.spec, self.policy, self.host, self.unit = spec, policy, host, unit
+        self.spec, self.policy, self.host = spec, policy, host
+        self.target, self.unit = target, target.unit
         self.state, self.now, self.lease = prior, now, lease
         self.gate = Gate.ENABLED
         self.revive_attempted = False
@@ -576,7 +595,8 @@ def _tier_wide_errors(
     spec: TierSpec, host: Host, gate: Gate, detail: str
 ) -> tuple[UnitDecision, ...]:
     errors = tuple(
-        UnitDecision(spec.name, unit, UnitOutcome.ERROR, gate, detail) for unit in _units_of(spec)
+        UnitDecision(spec.name, unit, UnitOutcome.ERROR, gate, detail)
+        for unit in _declared_names(spec)
     )
     for error in errors:
         host.log(render_unit_decision(error))
@@ -589,7 +609,8 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
     Gate order per unit: enabled, startup grace (resets the streak), the held
     lease's current units, probe, streak, revive cap, revive. The cap clock is
     recorded and the streak consumed even when the revive raises. A state read
-    that raises is an error at gate state for every unit and acts on nothing.
+    that raises is an error at gate state for every unit, and a unit
+    enumeration that raises is one error at gate units; both act on nothing.
     """
     policy = spec.liveness
     if policy is None:
@@ -604,12 +625,20 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
         return _tier_wide_errors(
             spec, host, Gate.STATE, f"{_exception_text(exc)}; acting on nothing"
         )
+    try:
+        targets = _targets(spec, host)
+    except Exception as exc:
+        return _tier_wide_errors(
+            spec, host, Gate.UNITS, f"{_exception_text(exc)}; acting on nothing"
+        )
     lease = _LeaseOnce(spec, host)
     units = dict(state.units)
     decisions: list[UnitDecision] = []
     revived: list[str] = []
-    for unit in _units_of(spec):
-        result = _UnitCheck(spec, policy, host, unit, units.get(unit, UnitState()), now, lease).run()
+    for target in targets:
+        unit = target.unit
+        prior = units.get(unit, UnitState())
+        result = _UnitCheck(spec, policy, host, target, prior, now, lease).run()
         due, quiet_logged = _journal_due(
             result.decision.kind, QUIET_OUTCOMES, result.state.quiet_logged, now
         )
@@ -756,7 +785,8 @@ class _StalenessCheck:
     def _stale_units(self, commit: int) -> tuple[tuple[str, int], ...]:
         prop = self.policy.start_property.value
         stale: list[tuple[str, int]] = []
-        for unit in _units_of(self.spec):
+        for target in _targets(self.spec, self.host):
+            unit = target.unit
             if not self.host.systemd.is_enabled(unit):
                 continue
             show = self.host.systemd.show(unit, _START_MONOTONIC, prop)
@@ -955,7 +985,8 @@ def _report_tier(spec: TierSpec, policy: LivenessPolicy, host: Host, out: TextIO
             lambda: host.newest_commit_epoch(staleness.watched_paths),
         )
     any_stale = False
-    for unit in _units_of(spec):
+    for target in _guarded(host, f"the {spec.name} units", lambda: _targets(spec, host)) or ():
+        unit = target.unit
         verdict = _guarded(
             host, f"{unit}'s probe", lambda: probe_verdict(_http_probe(policy), host)
         )
