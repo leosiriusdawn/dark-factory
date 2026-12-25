@@ -86,6 +86,24 @@ def _facts(*checks: FileCheck) -> VerdictFacts:
     )
 
 
+class _MainPrintingInTurn(MainProbeHarness):
+    """``MainProbeHarness`` at ``MAIN`` whose modules print *prints* one main-side run at a time, the last repeating.
+
+    So a module's successive isolated confirm attempts can reproduce different failures.
+    """
+
+    def __init__(self, config: OrchestratorConfig, probe_dir: Path, prints: Mapping[str, tuple[str, ...]]) -> None:
+        super().__init__(config, MAIN, probe_dir)
+        self._prints = {prefix: list(outputs) for prefix, outputs in prints.items()}
+
+    async def run_verification(self, worktree, config, module_config: ModuleConfig | None = None, **kwargs):
+        assert module_config is not None
+        outputs = self._prints.get(module_config.prefix, [])
+        if outputs:
+            self.module_output[module_config.prefix] = outputs.pop(0) if len(outputs) > 1 else outputs[0]
+        return await super().run_verification(worktree, config, module_config, **kwargs)
+
+
 class _Scene:
     """A request whose reds take the deferred probe, a book in *mode*, and an auto-heal over the book's filer."""
 
@@ -157,18 +175,17 @@ class _Scene:
     async def red_probed_by_main(
         self, verify: VerifyResult, *checks: FileCheck, main: VerifyResult | None = None,
         probe_files: Iterable[str] = (), main_ids: Mapping[str, list[str]] | None = None,
-        module_output: Mapping[str, str] | None = None,
+        module_prints: Mapping[str, tuple[str, ...]] | None = None,
     ) -> MergeOutcome | MainRedRelease:
         """One red whose deferred probe is the real ``verify.main_probe_verdict``, bare main answering *main*.
 
         With *main* None, main's answer comes from whatever the probe cache already holds. *probe_files* are
-        written in main's probe tree, and each module's isolated confirm re-run on main fails *main_ids* and
-        prints its *module_output*, as ``MainProbeHarness`` documents.
+        written in main's probe tree, and each module's isolated confirm re-runs on main fail *main_ids* and
+        print its *module_prints* in turn, as ``_MainPrintingInTurn`` documents.
         """
-        harness = MainProbeHarness(self.req.config, MAIN, self.tmp_path / 'probe')
+        harness = _MainPrintingInTurn(self.req.config, self.tmp_path / 'probe', module_prints or {})
         harness.scoped_result = main
         harness.main_ids.update(main_ids or {})
-        harness.module_output.update(module_output or {})
         for file in probe_files:
             path = self.tmp_path / 'probe' / file
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -335,7 +352,7 @@ class TestAProbeArmsOnlyWhatMainFailed:
 
         outcome = await scene.red_probed_by_main(
             _signature_red(), V1, V2, main=MAIN_FAILING_V1, probe_files=[PROBE_FILE],
-            main_ids={'pkg': [V1.run_check.test_id]}, module_output={'pkg': f'{PRINTED_V1}\n1 failed\n'},
+            main_ids={'pkg': [V1.run_check.test_id]}, module_prints={'pkg': (f'{PRINTED_V1}\n1 failed\n',)},
         )
 
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
@@ -365,7 +382,7 @@ class TestAProbeArmsOnlyWhatMainFailed:
 
         outcome = await scene.red_probed_by_main(
             _signature_red(), V1, V2, main=main, probe_files=[PROBE_FILE],
-            main_ids={'pkg': [V1.run_check.test_id]}, module_output={'pkg': f'{PRINTED_V1}\n1 failed\n'},
+            main_ids={'pkg': [V1.run_check.test_id]}, module_prints={'pkg': (f'{PRINTED_V1}\n1 failed\n',)},
         )
 
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
@@ -375,6 +392,22 @@ class TestAProbeArmsOnlyWhatMainFailed:
             ArmSource.PROBE, MAIN, FIX_TASK,
         )
 
+    async def test_a_check_failed_again_on_either_confirm_attempt_is_armed(self, scenes) -> None:
+        scene = await scenes(verify_admission_enabled=False, module_configs=[PKG_MODULE])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+        main = replace(MAIN_FAILING_V1, test_output=f'{PRINTED_V1}\n{PRINTED_V2}\n2 failed in 1.00s\n')
+
+        outcome = await scene.red_probed_by_main(
+            _signature_red(), V1, V2, main=main, probe_files=[PROBE_FILE],
+            main_ids={'pkg': [_run_id(V1), _run_id(V2)]},
+            module_prints={'pkg': (f'{PRINTED_V1}\n{PRINTED_V2}\n2 failed\n', f'{PRINTED_V1}\n1 failed\n')},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert {check: entry.armed_by for check, entry in scene.entries().items()} == {
+            V1: ArmSource.PROBE, V2: ArmSource.PROBE,
+        }
+
     @pytest.mark.defect(CROSS_MODULE_DEFECT)
     async def test_another_modules_failure_under_the_same_relative_id_arms_nothing(self, scenes) -> None:
         scene = await scenes(verify_admission_enabled=False, module_configs=[MODULE_A, MODULE_B])
@@ -382,7 +415,7 @@ class TestAProbeArmsOnlyWhatMainFailed:
 
         outcome = await scene.red_probed_by_main(
             _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=['b/tests/test_x.py'],
-            main_ids={'b': [B_TEST_Y]}, module_output={'b': f'FAILED {B_TEST_Y} - AssertionError\n1 failed\n'},
+            main_ids={'b': [B_TEST_Y]}, module_prints={'b': (f'FAILED {B_TEST_Y} - AssertionError\n1 failed\n',)},
         )
 
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
@@ -396,7 +429,7 @@ class TestAProbeArmsOnlyWhatMainFailed:
 
         outcome = await scene.red_probed_by_main(
             _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=TEST_X_IN_BOTH,
-            main_ids={'b': [B_TEST_Y]}, module_output={'b': f'FAILED {B_TEST_Y} - AssertionError\n1 failed\n'},
+            main_ids={'b': [B_TEST_Y]}, module_prints={'b': (f'FAILED {B_TEST_Y} - AssertionError\n1 failed\n',)},
         )
 
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
@@ -413,7 +446,7 @@ class TestAProbeArmsOnlyWhatMainFailed:
 
         outcome = await scene.red_probed_by_main(
             _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=TEST_X_IN_BOTH,
-            main_ids={'a': [a_test_y]}, module_output={'a': f'FAILED {a_test_y} - AssertionError\n1 failed\n'},
+            main_ids={'a': [a_test_y]}, module_prints={'a': (f'FAILED {a_test_y} - AssertionError\n1 failed\n',)},
         )
 
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'

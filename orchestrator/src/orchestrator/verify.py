@@ -13593,7 +13593,8 @@ class _RerunObservation:
     category: str  # VerifyResult.category of the attempt the outcome rests on ('' when none was observed)
     passed: bool  # VerifyResult.passed of that attempt (False when none was observed)
     non_verdict_cause: _NonVerdictCause | None = None
-    # The original failures' ids this attempt reproduced, as the re-run printed them; only a failed one has any.
+    # The original failures' ids the re-run reproduced, as it printed them; only a failed one has any.
+    # The main-probe engine names every id any of its failed attempts reproduced.
     failed_again: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
@@ -13727,9 +13728,13 @@ async def _run_isolated_confirm_group_observation(
     and ``unconfirmable`` only when EVERY attempt was uninformative: classified
     ``unconfirmable``, or raised (caught here so a transient error on one
     attempt doesn't abort the remaining attempts). The observation returned is
-    the last attempt of the outcome it reports. Never raises.
+    the last attempt of the outcome it reports, except that a ``failed`` one's
+    ``failed_again`` is every original failure ANY failed attempt reproduced:
+    each failed in the run under re-test and again in at least one attempt,
+    whatever the last attempt happened to print. Never raises.
     """
     genuine_red: _RerunObservation | None = None
+    reproduced: frozenset[str] = frozenset()
     uninformative = _NO_ATTEMPT_OBSERVED
     for attempt in range(_SWEEP_CONFIRM_MAX_ATTEMPTS):
         try:
@@ -13748,7 +13753,8 @@ async def _run_isolated_confirm_group_observation(
         if observation.outcome is _RerunOutcome.passed:
             return observation
         if observation.outcome is _RerunOutcome.failed:
-            genuine_red = observation
+            reproduced |= observation.failed_again
+            genuine_red = replace(observation, failed_again=reproduced)
             continue
         logger.debug(
             'confirm_main_tip_failure_is_real: isolated re-run hit %s '
@@ -15935,7 +15941,7 @@ async def _main_probe_failure_is_isolated_flake(
         EVERY other verdict is a fail-safe path; the caller keeps today's
         ``(True, main_sha)`` verdict unchanged. ``fails_in_isolation``: the
         re-run still failed or timed out, and ``failed_again`` names the
-        failures it reproduced. ``unconfirmable``, in every flavour, re-ran
+        failures any of its attempts reproduced. ``unconfirmable``, in every flavour, re-ran
         nothing it could trust: a co-occurring lint/type break on main
         (``other_leg_failed``), no recoverable node-id in
         ``main_result.test_output`` (an opaque/lint/type-only failure), a
