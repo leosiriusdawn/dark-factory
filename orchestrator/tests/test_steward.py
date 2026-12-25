@@ -864,7 +864,9 @@ class TestStewardCapHitBackoff:
                 bound_ledger(outer),
             ):
                 call = asyncio.create_task(steward._handle_escalation(esc))
-                await asyncio.wait_for(outer.span_opened.wait(), timeout=30)
+                await wait_responsive(
+                    outer.span_opened.wait(), label='the steward to open its park span',
+                )
                 clock.advance(3600)
 
                 assert steward.metrics.limit_waits.waited() == 3600, (
