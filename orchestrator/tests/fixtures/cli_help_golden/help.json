@@ -902,6 +902,32 @@
     ],
     "usage": "[OPTIONS]"
   },
+  "verify-cache units": {
+    "options": [
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS] COMMAND [ARGS]..."
+  },
+  "verify-cache units status": {
+    "options": [
+      [
+        "--config PATH",
+        "Path to orchestrator config YAML (REQUIRED unless ORCH_CONFIG_PATH is set). Selects the target project \u2014 sets project_root and fused_memory.project_id."
+      ],
+      [
+        "--json",
+        "Print one JSON object instead of lines."
+      ],
+      [
+        "--help",
+        "Show this message and exit."
+      ]
+    ],
+    "usage": "[OPTIONS]"
+  },
   "verify-host-preflight": {
     "options": [
       [

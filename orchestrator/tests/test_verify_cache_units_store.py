@@ -1,0 +1,489 @@
+"""The test-unit cache's tables in the verify-cache registry (plans/verify-result-cache-prd-a8-recorded-runs.md, leaf A, task 15444)."""
+
+from __future__ import annotations
+
+import dataclasses
+import sqlite3
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from _verify_cache_test_units import NOW, OBSERVATIONS, PROGRAM, build, run, rust_unit
+
+from orchestrator.verify_cache import keys, registry
+from orchestrator.verify_cache.recording import RECORDING_MAX_AGE
+from orchestrator.verify_cache.units import documents as docs
+from orchestrator.verify_cache.units import store as units
+from orchestrator.verify_evidence import UnitTier
+
+RUST = docs.TestUnitClass.RUST
+INFRA = docs.TestUnitClass.INFRA
+MISSED_INPUT = docs.DivergenceKind.MISSED_INPUT
+WRONG_BUILD = docs.DivergenceKind.WRONG_BUILD
+OTHER_PROGRAM = 'reify-core::lib@debug'
+_PAST_ONE_QUERYS_NAMES = 501
+
+
+def _store(path: Path, now: datetime = NOW) -> units.TestUnitStore:
+    return units.TestUnitStore(path, clock=lambda: now)
+
+
+@pytest.fixture
+def db_path(tmp_path: Path) -> Path:
+    return tmp_path / 'verify_cache.db'
+
+
+@pytest.fixture
+def store(db_path: Path) -> units.TestUnitStore:
+    return _store(db_path)
+
+
+async def _record(store: units.TestUnitStore, *runs: docs.RecordedRun, event: int = 7) -> tuple[units.TestUnitRecording, ...]:
+    return await store.record_runs(runs, host='runner-1', evidence_event_id=event, run_id='run-1')
+
+
+async def _record_build(store: units.TestUnitStore, *builds: docs.RecordedBuild) -> tuple[units.BuildRecording, ...]:
+    return await store.record_builds(builds, host='runner-1', evidence_event_id=7, run_id='run-1')
+
+
+def _execute(db_path: Path, statement: str, parameters: tuple[object, ...] = ()) -> list[tuple[Any, ...]]:
+    """*statement* on the registry file itself, as a hand edit or an inspection would run it."""
+    conn = sqlite3.connect(db_path)
+    try:
+        with conn:
+            return conn.execute(statement, parameters).fetchall()
+    finally:
+        conn.close()
+
+
+def _contents(db_path: Path) -> int:
+    [(count,)] = _execute(db_path, 'SELECT COUNT(*) FROM test_unit_contents')
+    return count
+
+
+_PIN = units.Pin(
+    subject_kind=units.PinSubject.TEST_UNIT, subject=rust_unit('beam::cantilever'), unit_class=RUST,
+    divergence=docs.DivergenceKind.MISSED_INPUT, task=units.TaskRef('dark_factory', 15451), pinned_at=NOW,
+)
+
+
+def _pin(**changes: object) -> units.Pin:
+    """The pin of one missed input, with *changes* applied in one construction."""
+    return dataclasses.replace(_PIN, **changes)
+
+
+def _class_record(**changes: object) -> units.ClassRecord:
+    record = units.ClassRecord(
+        unit_class=RUST, state=docs.ClassState.LOG, state_since=NOW - timedelta(days=3),
+        period_start=NOW - timedelta(days=1), merge_verifies=4, checks=120,
+        missed_inputs=(NOW - timedelta(days=2),), returns_to_log=(),
+        filings=(units.FilingDay(date(2026, 12, 24), 3),), inhibition=None,
+    )
+    return dataclasses.replace(record, **changes)
+
+
+class TestRecordings:
+    @pytest.mark.asyncio
+    async def test_a_recorded_run_round_trips_with_its_times_host_and_citation(self, store):
+        [recorded] = await _record(store, run(cpu_seconds=0.75), event=42)
+
+        found = await store.recordings([recorded.run.test_unit])
+
+        assert found == {recorded.run.test_unit: (recorded,)}
+        assert recorded.run == run(cpu_seconds=0.75)
+        assert (recorded.run.cpu_seconds, recorded.run.wall_seconds) == (0.75, 1.5)
+        assert (recorded.host, recorded.evidence_event_id, recorded.run_id) == ('runner-1', 42, 'run-1')
+        assert recorded.recorded_at == NOW
+        assert recorded.citation == docs.Citation(recorded.recording_id, 42)
+
+    @pytest.mark.asyncio
+    async def test_reads_return_only_the_asked_units_most_recent_run_first(self, store):
+        unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        older, newer = run(unit, ran_at=NOW - timedelta(hours=2)), run(unit, ran_at=NOW - timedelta(hours=1))
+        await _record(store, older, newer, run(other))
+
+        found = await store.recordings([unit, rust_unit('beam::unrecorded')])
+
+        assert list(found) == [unit]
+        assert [recording.run for recording in found[unit]] == [newer, older]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_batch_records_nothing_and_opens_no_store(self, store, db_path):
+        assert await _record(store) == ()
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_recordings_sharing_observations_survive_the_eviction_of_either(self, store):
+        unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        await _record(store, run(unit), run(other))
+
+        await store.evict_test_units([unit], reason=MISSED_INPUT)
+
+        assert [recording.run.observations for recording in (await store.recordings([other]))[other]] == [OBSERVATIONS]
+
+    @pytest.mark.asyncio
+    async def test_a_unit_asked_for_past_one_querys_names_comes_back_once(self, store):
+        [recorded] = await _record(store, run())
+
+        found = await store.recordings([recorded.run.test_unit] * _PAST_ONE_QUERYS_NAMES)
+
+        assert found == {recorded.run.test_unit: (recorded,)}
+
+    @pytest.mark.asyncio
+    async def test_more_units_than_one_query_names_are_read_and_evicted(self, store):
+        many = [rust_unit(f'case_{index}') for index in range(_PAST_ONE_QUERYS_NAMES)]
+        await _record(store, *(run(unit) for unit in many))
+
+        found = await store.recordings(many)
+        evicted = await store.evict_test_units(many, reason=MISSED_INPUT)
+
+        assert list(found) == many
+        assert evicted == _PAST_ONE_QUERYS_NAMES
+        assert await store.recordings(many) == {}
+
+    @pytest.mark.asyncio
+    async def test_a_recording_of_each_class_is_kept_apart(self, store):
+        await _record(store, run(), run('scripts/check.sh', unit_class=INFRA))
+
+        found = await store.recordings(['scripts/check.sh'])
+
+        assert found['scripts/check.sh'][0].run.unit_class is INFRA
+
+
+class TestExpiry:
+    @pytest.mark.asyncio
+    async def test_a_recording_older_than_the_max_age_is_not_read(self, store):
+        unit = rust_unit('beam::cantilever')
+        await _record(store, run(unit, ran_at=NOW - RECORDING_MAX_AGE - timedelta(seconds=1)))
+
+        assert await store.recordings([unit]) == {}
+
+    @pytest.mark.asyncio
+    async def test_a_recording_exactly_the_max_age_old_is_read(self, store):
+        unit = rust_unit('beam::cantilever')
+        await _record(store, run(unit, ran_at=NOW - RECORDING_MAX_AGE))
+
+        assert len((await store.recordings([unit]))[unit]) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_admitting_write_deletes_expired_recordings(self, db_path):
+        unit, later = rust_unit('beam::cantilever'), NOW + RECORDING_MAX_AGE + timedelta(days=1)
+        await _record(_store(db_path), run(unit))
+
+        await _record(_store(db_path, later), run(rust_unit('beam::plate'), ran_at=later))
+
+        assert await _store(db_path).recordings([unit]) == {}
+
+    @pytest.mark.asyncio
+    async def test_an_admitting_write_deletes_expired_build_recordings(self, db_path):
+        later = NOW + RECORDING_MAX_AGE + timedelta(days=1)
+        await _store(db_path).record_builds([build()], host='runner-1', evidence_event_id=7, run_id='run-1')
+
+        await _store(db_path, later).record_builds(
+            [build(OTHER_PROGRAM, built_at=later)], host='runner-1', evidence_event_id=8, run_id='run-2',
+        )
+
+        assert await _store(db_path).build_recordings([PROGRAM]) == {}
+
+    @pytest.mark.asyncio
+    async def test_prune_deletes_and_counts_what_has_expired(self, db_path):
+        await _record(_store(db_path), run(), run(rust_unit('beam::plate'), ran_at=NOW + timedelta(days=10)))
+        await _store(db_path).record_builds([build()], host='runner-1', evidence_event_id=7, run_id='run-1')
+
+        pruned = await _store(db_path, NOW + RECORDING_MAX_AGE + timedelta(days=1)).prune()
+
+        assert pruned == units.PrunedTestUnits(recordings=1, builds=1)
+        assert await _store(db_path).recordings([rust_unit('beam::cantilever')]) == {}
+        assert await _store(db_path).recordings([rust_unit('beam::plate')]) != {}
+
+
+class TestBuilds:
+    @pytest.mark.asyncio
+    async def test_a_build_recording_round_trips(self, store):
+        [recorded] = await store.record_builds([build()], host='runner-1', evidence_event_id=9, run_id='run-1')
+
+        found = await store.build_recordings([PROGRAM, OTHER_PROGRAM])
+
+        assert found == {PROGRAM: (recorded,)}
+        assert recorded.build == build()
+        assert (recorded.host, recorded.evidence_event_id) == ('runner-1', 9)
+
+    @pytest.mark.asyncio
+    async def test_one_program_keeps_a_build_recording_per_selection(self, store):
+        await store.record_builds(
+            [build(selection='sel-1'), build(selection='sel-2')], host='runner-1', evidence_event_id=9, run_id='r',
+        )
+
+        found = await store.build_recordings([PROGRAM])
+
+        assert sorted(recording.build.selection for recording in found[PROGRAM]) == ['sel-1', 'sel-2']
+
+    @pytest.mark.asyncio
+    async def test_evicting_a_program_removes_every_build_recording_of_it_and_no_other(self, store):
+        await store.record_builds(
+            [build(selection='sel-1'), build(selection='sel-2'), build(OTHER_PROGRAM)],
+            host='runner-1', evidence_event_id=9, run_id='r',
+        )
+
+        evicted = await store.evict_programs([PROGRAM], reason=WRONG_BUILD)
+
+        assert evicted == 2
+        assert list(await store.build_recordings([PROGRAM, OTHER_PROGRAM])) == [OTHER_PROGRAM]
+
+    @pytest.mark.asyncio
+    async def test_a_program_asked_for_past_one_querys_names_comes_back_once(self, store):
+        [recorded] = await _record_build(store, build())
+
+        assert await store.build_recordings([PROGRAM] * _PAST_ONE_QUERYS_NAMES) == {PROGRAM: (recorded,)}
+
+
+class TestEviction:
+    @pytest.mark.asyncio
+    async def test_evicting_a_unit_removes_all_its_recordings_and_no_other(self, store):
+        unit, other = rust_unit('beam::cantilever'), rust_unit('beam::plate')
+        await _record(store, run(unit), run(unit, ran_at=NOW - timedelta(hours=1)), run(other))
+
+        evicted = await store.evict_test_units([unit], reason=MISSED_INPUT)
+
+        assert evicted == 2
+        assert list(await store.recordings([unit, other])) == [other]
+
+    @pytest.mark.asyncio
+    async def test_evicting_an_unrecorded_unit_removes_nothing(self, store):
+        await _record(store, run())
+
+        assert await store.evict_test_units(['scripts/never.sh'], reason=MISSED_INPUT) == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('deletion', ['evict', 'prune'])
+    async def test_no_content_outlives_the_last_row_that_refers_to_it(self, db_path, deletion):
+        test_units = [rust_unit('beam::cantilever'), rust_unit('beam::plate')]
+        await _record(_store(db_path), *(run(unit) for unit in test_units))
+        await _record_build(_store(db_path), build())
+        assert _contents(db_path) > 0
+
+        if deletion == 'evict':
+            await _store(db_path).evict_test_units(test_units, reason=MISSED_INPUT)
+            await _store(db_path).evict_programs([PROGRAM], reason=WRONG_BUILD)
+        else:
+            await _store(db_path, NOW + RECORDING_MAX_AGE + timedelta(days=1)).prune()
+
+        assert _contents(db_path) == 0
+
+
+class TestAdmission:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('kind', ['runs', 'builds'])
+    @pytest.mark.parametrize(('provenance', 'named'), [
+        ({'evidence_event_id': 0}, 'evidence_event_id'),
+        ({'host': ''}, 'host'),
+        ({'run_id': ''}, 'run_id'),
+    ])
+    async def test_an_admission_without_its_provenance_is_refused_before_the_store_opens(
+        self, store, db_path, kind, provenance, named,
+    ):
+        arguments = {'host': 'runner-1', 'evidence_event_id': 7, 'run_id': 'run-1', **provenance}
+
+        with pytest.raises(ValueError, match=named):
+            if kind == 'runs':
+                await store.record_runs([run()], **arguments)
+            else:
+                await store.record_builds([build()], **arguments)
+
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_naive_clock_is_refused_before_the_store_opens(self, db_path):
+        with pytest.raises(ValueError, match='recorded_at'):
+            await _record(_store(db_path, NOW.replace(tzinfo=None)), run())
+
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(('column', 'value'), [('evidence_event_id', 0), ('host', ''), ('run_id', '')])
+    async def test_a_recording_row_without_its_provenance_is_a_registry_error_naming_it(
+        self, store, db_path, column, value,
+    ):
+        [recorded] = await _record(store, run())
+        _execute(db_path, f'UPDATE test_unit_recordings SET {column} = ?', (value,))
+
+        with pytest.raises(registry.RegistryError, match=column):
+            await store.recordings([recorded.run.test_unit])
+
+    @pytest.mark.asyncio
+    async def test_a_build_row_with_a_variable_that_is_not_text_is_a_registry_error(self, store, db_path):
+        await _record_build(store, build())
+        _execute(db_path, 'UPDATE test_unit_builds SET input_env = ?', ('{"RUSTFLAGS": 5}',))
+
+        with pytest.raises(registry.RegistryError, match='RUSTFLAGS'):
+            await store.build_recordings([PROGRAM])
+
+    @pytest.mark.asyncio
+    async def test_a_recording_whose_content_row_is_gone_is_a_registry_error(self, store, db_path):
+        [recorded] = await _record(store, run())
+        _execute(db_path, 'DELETE FROM test_unit_contents WHERE digest = (SELECT launch FROM test_unit_recordings)')
+
+        with pytest.raises(registry.RegistryError, match='test_unit_contents'):
+            await store.recordings([recorded.run.test_unit])
+
+    def test_a_recording_citing_no_verify_event_cannot_be_built(self):
+        with pytest.raises(ValueError, match='evidence_event_id'):
+            units.TestUnitRecording(1, run(), 'runner-1', 0, 'run-1', NOW)
+
+
+class TestPins:
+    @pytest.mark.asyncio
+    async def test_a_pin_written_is_read_by_a_fresh_store(self, db_path):
+        await _store(db_path).write_pin(_pin())
+
+        assert await _store(db_path).pins() == (_pin(),)
+
+    @pytest.mark.asyncio
+    async def test_writing_a_pin_of_the_same_subject_replaces_it(self, store):
+        await store.write_pin(_pin(task=None))
+        await store.write_pin(_pin(task=units.TaskRef('reify', 12999)))
+
+        assert await store.pins() == (_pin(task=units.TaskRef('reify', 12999)),)
+
+    @pytest.mark.asyncio
+    async def test_a_removed_pin_is_gone_and_others_stay(self, store):
+        other = _pin(subject=OTHER_PROGRAM, subject_kind=units.PinSubject.PROGRAM,
+                     divergence=docs.DivergenceKind.WRONG_BUILD)
+        await store.write_pin(_pin())
+        await store.write_pin(other)
+
+        assert await store.remove_pin(units.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
+        assert not await store.remove_pin(units.PinSubject.TEST_UNIT, rust_unit('beam::cantilever'))
+        assert await store.pins() == (other,)
+
+    def test_a_pin_knows_its_age(self):
+        assert _pin().age(NOW + timedelta(days=2)) == timedelta(days=2)
+
+    @pytest.mark.parametrize(('changes', 'named'), [
+        ({'divergence': docs.DivergenceKind.WRONG_BUILD}, 'wrong_build'),
+        ({'subject_kind': units.PinSubject.PROGRAM}, 'program'),
+        ({'pinned_at': datetime(2026, 12, 25)}, 'pinned_at'),
+    ])
+    def test_a_pin_breaking_its_rules_is_refused(self, changes, named):
+        with pytest.raises(ValueError, match=named):
+            _pin(**changes)
+
+
+class TestLoopRecords:
+    @pytest.mark.asyncio
+    async def test_a_class_record_written_is_read_by_a_fresh_store(self, db_path):
+        inhibited = _class_record(inhibition=units.Inhibition(units.InhibitionReason.STORM, NOW))
+        await _store(db_path).write_class_record(inhibited)
+
+        assert await _store(db_path).class_records() == {RUST: inhibited}
+
+    @pytest.mark.asyncio
+    async def test_a_class_record_written_again_replaces_it(self, store):
+        await store.write_class_record(_class_record())
+        await store.write_class_record(_class_record(state=docs.ClassState.ON, checks=0))
+
+        assert await store.class_records() == {RUST: _class_record(state=docs.ClassState.ON, checks=0)}
+
+    @pytest.mark.asyncio
+    async def test_a_host_record_written_is_read_by_a_fresh_store(self, db_path):
+        record = units.HostRecord('runner-1', canary_passed_at=NOW, canary_failing_since=None, unusable_streak=2)
+        await _store(db_path).write_host_record(record)
+
+        assert await _store(db_path).host_records() == (record,)
+
+    @pytest.mark.parametrize(('changes', 'named'), [
+        ({'checks': -1}, 'checks'),
+        ({'merge_verifies': -1}, 'merge_verifies'),
+        ({'period_start': datetime(2026, 12, 25)}, 'period_start'),
+        ({'filings': (units.FilingDay(date(2026, 12, 24), -1),)}, 'filings'),
+    ])
+    def test_a_class_record_breaking_its_rules_is_refused(self, changes, named):
+        with pytest.raises(ValueError, match=named):
+            _class_record(**changes)
+
+    def test_a_negative_streak_is_refused(self):
+        with pytest.raises(ValueError, match='unusable_streak'):
+            units.HostRecord('runner-1', canary_passed_at=None, canary_failing_since=None, unusable_streak=-1)
+
+
+class TestRegistryFile:
+    def test_the_store_of_a_project_is_its_registry_file(self, tmp_path):
+        assert units.TestUnitStore.of(tmp_path).path == registry.registry_db_path(tmp_path)
+
+    @pytest.mark.asyncio
+    async def test_the_tables_share_the_registry_file_and_leave_its_greens_alone(self, db_path):
+        greens = registry.Registry(db_path, clock=lambda: NOW)
+        key = keys.UnitKey.of('module:alpha:test', UnitTier.MODULE, 's', (('spec', 's'), ('tree:alpha', 'a' * 40)))
+        await greens.record_green(key, evidence_event_id=7, run_id='r1', sha='abc')
+        before = await greens.summary()
+
+        await _record(_store(db_path), run())
+        await _store(db_path, NOW + RECORDING_MAX_AGE * 2).prune()
+
+        assert await greens.summary() == before
+        assert (await greens.view([key])).entries
+
+
+class TestSummary:
+    @pytest.mark.asyncio
+    async def test_a_summary_of_a_missing_file_creates_nothing_and_says_nothing_was_written(self, store, db_path):
+        summary = await store.summary()
+
+        assert not summary.exists
+        assert not summary.written
+        assert [summary.classes[unit_class].written for unit_class in docs.TestUnitClass] == [False] * 3
+        assert not db_path.exists()
+
+    @pytest.mark.asyncio
+    async def test_a_summary_of_a_registry_without_the_tables_reads_unwritten_and_adds_none(self, db_path):
+        await registry.Registry(db_path).policy_state()
+
+        summary = await _store(db_path).summary()
+
+        assert summary.exists and not summary.written
+        with sqlite3.connect(db_path) as conn:
+            tables = {name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        assert not any(name.startswith('test_unit') for name in tables), tables
+
+    @pytest.mark.asyncio
+    async def test_a_summary_counts_live_recordings_builds_and_pins_per_class(self, store):
+        await _record(store, run(), run(rust_unit('beam::plate')), run(rust_unit('beam::plate'), ran_at=NOW - timedelta(hours=1)),
+                      run(rust_unit('beam::old'), ran_at=NOW - RECORDING_MAX_AGE - timedelta(days=1)),
+                      run('scripts/check.sh', unit_class=INFRA))
+        await store.record_builds([build()], host='runner-1', evidence_event_id=7, run_id='run-1')
+        await store.write_pin(_pin())
+
+        summary = await store.summary()
+
+        rust = summary.classes[RUST]
+        assert (rust.recordings, rust.units, rust.builds, len(rust.pins)) == (3, 2, 1, 1)
+        assert rust.written and rust.state is docs.ClassState.LOG and rust.record is None
+        assert (summary.classes[INFRA].recordings, summary.classes[INFRA].written) == (1, True)
+        assert not summary.classes[docs.TestUnitClass.GUI].written
+
+    @pytest.mark.asyncio
+    async def test_a_class_with_a_record_and_no_rows_is_written_with_its_state(self, store):
+        await store.write_class_record(_class_record(state=docs.ClassState.ON))
+
+        rust = (await store.summary()).classes[RUST]
+
+        assert rust.written and rust.state is docs.ClassState.ON and rust.recordings == 0
+
+    @pytest.mark.asyncio
+    async def test_a_summary_lists_the_hosts(self, store):
+        record = units.HostRecord('runner-1', canary_passed_at=None, canary_failing_since=NOW, unusable_streak=0)
+        await store.write_host_record(record)
+
+        assert (await store.summary()).hosts == (record,)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('operation', ['summary', 'record'])
+    async def test_a_damaged_file_is_a_registry_error_naming_it(self, db_path, operation):
+        db_path.write_bytes(b'this is not a sqlite database' * 64)
+        store = _store(db_path)
+
+        with pytest.raises(registry.RegistryError) as caught:
+            await (store.summary() if operation == 'summary' else _record(store, run()))
+
+        assert caught.value.path == db_path

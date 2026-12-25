@@ -1,0 +1,457 @@
+"""The typed documents of the test-unit cache (plans/verify-result-cache-prd-a8-recorded-runs.md A8.4, task 15444)."""
+
+from __future__ import annotations
+
+import copy
+import json
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from orchestrator.verify_cache.units import documents as docs
+
+_STOP_AT = '2026-12-25T18:00:00+00:00'
+_PROGRAM = 'reify-eval::harness_modal@debug'
+_UNIT = f'{_PROGRAM}$free_vibration::cantilever'
+
+
+def _session() -> dict[str, Any]:
+    return {
+        'schema': docs.SESSION_SCHEMA,
+        'role': 'merge',
+        'retry': False,
+        'warm_base': False,
+        'classes': {'rust': 'log', 'infra': 'on'},
+        'pinned_units': ['scripts/check.sh'],
+        'pinned_programs': [_PROGRAM],
+        'flake_debt': {'readable': True, 'units': [_UNIT]},
+        'spot_check': {'share': 0.02, 'seed': 'b1e5'},
+        'canary_due': True,
+        'stop_at': _STOP_AT,
+        'recordings': 'recordings.json.gz',
+    }
+
+
+def _program(*, built: bool, inputs: bool = True) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        'program': _PROGRAM,
+        'selection': 'sel-1',
+        'facts': {'rustc': '1.92.0', 'packages': 'workspace'},
+    }
+    if built:
+        entry['path'] = 'target/debug/deps/harness_modal-0123'
+        entry['tests'] = ['free_vibration::cantilever', 'free_vibration::plate']
+        if inputs:
+            entry['inputs'] = ['crates/reify-eval/src/lib.rs', 'Cargo.lock']
+            entry['input_dirs'] = ['crates/reify-eval']
+            entry['input_env'] = {'RUSTFLAGS': None, 'CARGO_PROFILE': 'debug'}
+    return entry
+
+
+def _programs(*, built: bool, inputs: bool = True) -> dict[str, Any]:
+    return {
+        'schema': docs.PROGRAMS_SCHEMA,
+        'class': 'rust',
+        'launch': {'files': ['.config/nextest.toml'], 'facts': {'nextest': '0.9.136'}},
+        'programs': [_program(built=built, inputs=inputs)],
+    }
+
+
+def _build_answer() -> dict[str, Any]:
+    other = 'reify-core::lib@debug'
+    return {
+        'schema': docs.BUILD_SCHEMA,
+        'build': [_PROGRAM],
+        'left_out': [{'program': other, 'tests': ['parse::empty']}],
+        'would_leave_out': [{'program': _PROGRAM, 'tests': ['free_vibration::cantilever']}],
+    }
+
+
+def _start() -> dict[str, Any]:
+    return {
+        'env': {'PATH': '/usr/bin', 'DF_VERIFY_ROLE': 'task'},
+        'cpus': 8,
+        'affinity': [0, 1, 2, 3],
+        'limits': {'nofile': [1024, 4096], 'stack': [None, None]},
+    }
+
+
+def _recorded_run() -> dict[str, Any]:
+    return {
+        'test_unit': _UNIT,
+        'class': 'rust',
+        'code': ['identity-1'],
+        'command': {'argv': ['target/debug/deps/harness_modal-0123', '--exact', 'free_vibration::cantilever'],
+                    'start': _start()},
+        'launch': {'start': _start(), 'files': {'.config/nextest.toml': 'sha256:aa'}, 'facts': {'nextest': '0.9.136'}},
+        'observations': [
+            {'kind': 'tracked', 'path': 'crates/reify-eval/data/beam.json', 'answer': 'blob:1f 100644'},
+            {'kind': 'absent', 'path': 'target/debug/libfoo.so', 'answer': 'absent'},
+        ],
+        'outputs': [{'placeholder': '{output:0}', 'content': 'Y291bnRzOiAzCg=='}],
+        'cpu_seconds': 0.75,
+        'wall_seconds': 1.5,
+        'ran_at': '2026-12-25T17:00:00+00:00',
+    }
+
+
+def _recorded_build() -> dict[str, Any]:
+    return {
+        'program': _PROGRAM,
+        'class': 'rust',
+        'selection': 'sel-1',
+        'identity': 'identity-1',
+        'tests': ['free_vibration::cantilever', 'free_vibration::plate'],
+        'inputs': [{'kind': 'tracked', 'path': 'crates/reify-eval/src/lib.rs', 'answer': 'blob:2e 100644'}],
+        'input_env': {'RUSTFLAGS': None},
+        'facts': {'rustc': '1.92.0', 'packages': 'workspace'},
+        'built_at': '2026-12-25T16:59:00+00:00',
+    }
+
+
+def _unit_report(**changes: Any) -> dict[str, Any]:
+    entry = {
+        'test_unit': _UNIT,
+        'class': 'rust',
+        'decision': 'replay',
+        'reason': 'held',
+        'ended': 'replayed',
+        'cpu_seconds': None,
+        'tracer_cpu_seconds': None,
+        'cites': {'recording_id': 4, 'evidence_event_id': 77},
+        'differed': [],
+    }
+    entry.update(changes)
+    return entry
+
+
+def _report(**changes: Any) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        'schema': docs.REPORT_SCHEMA,
+        'host': 'runner-1',
+        'ending': 'closed',
+        'built': [{'program': _PROGRAM, 'tests': ['free_vibration::cantilever']}],
+        'left_out': [{'program': 'reify-core::lib@debug', 'tests': ['parse::empty']}],
+        'units': [
+            _unit_report(),
+            _unit_report(test_unit='scripts/check.sh', **{'class': 'infra'}, decision='run', reason='no_recording',
+                         ended='passed', cpu_seconds=2.0, tracer_cpu_seconds=0.5, cites=None, differed=['HOME']),
+        ],
+        'recordings': [_recorded_run()],
+        'builds': [_recorded_build()],
+        'not_recorded': {'live': 2},
+        'divergences': [],
+        'drawn': ['reify-core::lib@debug'],
+        'canary': 'passed',
+    }
+    report.update(changes)
+    report['complete'] = True
+    return report
+
+
+def _text(raw: object) -> str:
+    return json.dumps(raw)
+
+
+def _refused(load, raw: object, *named: str) -> None:
+    with pytest.raises(docs.DocumentError) as caught:
+        load(_text(raw) if not isinstance(raw, str) else raw)
+    for name in named:
+        assert name in str(caught.value), str(caught.value)
+
+
+class TestSession:
+    def test_a_session_round_trips(self):
+        session = docs.load_session(_text(_session()))
+
+        assert docs.load_session(docs.dump_session(session)) == session
+        assert session.role == 'merge'
+        assert session.classes == {docs.TestUnitClass.RUST: docs.ClassState.LOG,
+                                   docs.TestUnitClass.INFRA: docs.ClassState.ON}
+        assert session.pinned_programs == frozenset({_PROGRAM})
+        assert session.flake_debt.units == frozenset({_UNIT})
+        assert session.stop_at == datetime(2026, 12, 25, 18, tzinfo=UTC)
+
+    def test_an_unknown_key_is_refused_by_name(self):
+        _refused(docs.load_session, {**_session(), 'colour': 'red'}, 'colour')
+
+    def test_a_missing_key_is_refused_by_name(self):
+        raw = _session()
+        del raw['canary_due']
+        _refused(docs.load_session, raw, 'canary_due')
+
+    def test_another_schema_is_refused(self):
+        _refused(docs.load_session, {**_session(), 'schema': 'df.verify-session/2'}, 'schema', 'df.verify-session/2')
+
+    @pytest.mark.parametrize(('name', 'value'), [
+        ('retry', 'no'), ('role', 'nightly'), ('classes', {'rust': 'auto'}), ('classes', {'cobol': 'log'}),
+        ('spot_check', {'share': 1.5, 'seed': 'x'}), ('pinned_units', 'one'),
+    ])
+    def test_a_wrongly_typed_field_is_refused_by_name(self, name, value):
+        _refused(docs.load_session, {**_session(), name: value}, name)
+
+    def test_a_naive_stop_time_is_refused(self):
+        _refused(docs.load_session, {**_session(), 'stop_at': '2026-12-25T18:00:00'}, 'stop_at')
+
+    def test_unreadable_flake_debt_names_no_units(self):
+        raw = {**_session(), 'flake_debt': {'readable': False, 'units': [_UNIT]}}
+        _refused(docs.load_session, raw, 'flake_debt')
+
+    def test_unreadable_flake_debt_without_units_loads(self):
+        session = docs.load_session(_text({**_session(), 'flake_debt': {'readable': False, 'units': []}}))
+
+        assert not session.flake_debt.readable
+
+    def test_text_that_is_not_json_is_refused(self):
+        _refused(docs.load_session, '{"schema": ', 'session')
+
+
+class TestPrograms:
+    def test_a_begin_document_loads(self):
+        programs = docs.load_programs(_text(_programs(built=False)), docs.ProgramsCall.BEGIN)
+
+        [entry] = programs.programs
+        assert programs.unit_class is docs.TestUnitClass.RUST
+        assert entry.program == _PROGRAM
+        assert entry.built is None
+        assert programs.launch.files == ('.config/nextest.toml',)
+
+    def test_an_open_document_loads_with_its_build_inputs(self):
+        programs = docs.load_programs(_text(_programs(built=True)), docs.ProgramsCall.OPEN)
+
+        [entry] = programs.programs
+        assert entry.built is not None
+        assert entry.built.tests == ('free_vibration::cantilever', 'free_vibration::plate')
+        assert entry.built.inputs is not None
+        assert entry.built.inputs.env == {'RUSTFLAGS': None, 'CARGO_PROFILE': 'debug'}
+
+    def test_an_open_document_without_inputs_loads_without_build_inputs(self):
+        programs = docs.load_programs(_text(_programs(built=True, inputs=False)), docs.ProgramsCall.OPEN)
+
+        [entry] = programs.programs
+        assert entry.built is not None
+        assert entry.built.inputs is None
+
+    @pytest.mark.parametrize('field', ['path', 'tests', 'inputs'])
+    def test_begin_refuses_a_field_only_open_carries(self, field):
+        raw = _programs(built=False)
+        raw['programs'][0][field] = _program(built=True)[field]
+        _refused(lambda text: docs.load_programs(text, docs.ProgramsCall.BEGIN), raw, field)
+
+    @pytest.mark.parametrize('field', ['path', 'tests'])
+    def test_open_requires_the_path_and_the_tests(self, field):
+        raw = _programs(built=True)
+        del raw['programs'][0][field]
+        _refused(lambda text: docs.load_programs(text, docs.ProgramsCall.OPEN), raw, field)
+
+    @pytest.mark.parametrize('field', ['input_dirs', 'input_env'])
+    def test_build_inputs_come_all_together(self, field):
+        raw = _programs(built=True)
+        del raw['programs'][0][field]
+        _refused(lambda text: docs.load_programs(text, docs.ProgramsCall.OPEN), raw, field)
+
+    def test_a_program_without_the_packages_fact_is_refused(self):
+        raw = _programs(built=False)
+        del raw['programs'][0]['facts']['packages']
+        _refused(lambda text: docs.load_programs(text, docs.ProgramsCall.BEGIN), raw, 'packages')
+
+    def test_a_program_named_twice_is_refused(self):
+        raw = _programs(built=False)
+        raw['programs'].append(copy.deepcopy(raw['programs'][0]))
+        _refused(lambda text: docs.load_programs(text, docs.ProgramsCall.BEGIN), raw, _PROGRAM)
+
+    @pytest.mark.parametrize('name', ['reify-eval::harness_modal', '@debug', 'a$b@debug'])
+    def test_a_program_name_without_its_pass_is_refused(self, name):
+        raw = _programs(built=False)
+        raw['programs'][0]['program'] = name
+        _refused(lambda text: docs.load_programs(text, docs.ProgramsCall.BEGIN), raw, name)
+
+
+class TestBuildAnswer:
+    def test_a_build_answer_round_trips(self):
+        answer = docs.load_build_answer(_text(_build_answer()))
+
+        assert docs.load_build_answer(docs.dump_build_answer(answer)) == answer
+        assert answer.build == (_PROGRAM,)
+        assert answer.left_out[0].tests == ('parse::empty',)
+
+    def test_a_program_both_built_and_left_out_is_refused(self):
+        raw = _build_answer()
+        raw['left_out'].append({'program': _PROGRAM, 'tests': []})
+        _refused(docs.load_build_answer, raw, _PROGRAM)
+
+    def test_what_would_be_left_out_is_built(self):
+        raw = _build_answer()
+        raw['would_leave_out'] = [{'program': 'reify-other::x@debug', 'tests': []}]
+        _refused(docs.load_build_answer, raw, 'would_leave_out', 'reify-other::x@debug')
+
+
+_POLICY = '''
+schema = "df.verify-policy/1"
+second_roots = ["/opt/reify-canon/ws"]
+
+[[fix]]
+name = "DF_VERIFY_ROLE"
+value = "task"
+reason = "a test needs a role; any one will do"
+
+[[remove]]
+name = "NEXTEST_RUN_ID"
+reason = "new for every run"
+
+[[ignore]]
+path = "/var/cache/fontconfig"
+reason = "font cache"
+
+[[never_trace]]
+unit = "scripts/uses_strace.sh"
+reason = "it runs strace itself"
+owner = { task = 12935 }
+
+[[never_record_build]]
+program = "reify-eval::harness_modal@debug"
+reason = "unstable content identity"
+owner = { ratification = "rat-0042" }
+'''
+
+
+def _policy_with(section: str) -> str:
+    return 'schema = "df.verify-policy/1"\n' + section
+
+
+class TestPolicy:
+    def test_a_policy_loads(self):
+        policy = docs.load_policy(_POLICY)
+
+        assert policy.fix == (docs.FixedVariable('DF_VERIFY_ROLE', 'task', 'a test needs a role; any one will do'),)
+        assert policy.remove[0].name == 'NEXTEST_RUN_ID'
+        assert policy.ignore[0].path == '/var/cache/fontconfig'
+        assert policy.never_trace[0].owner == docs.Owner(task=12935)
+        assert policy.never_record_build[0].owner == docs.Owner(ratification='rat-0042')
+        assert policy.second_roots == ('/opt/reify-canon/ws',)
+
+    def test_a_policy_with_only_its_schema_has_no_rows(self):
+        policy = docs.load_policy(_policy_with(''))
+
+        assert (policy.fix, policy.remove, policy.ignore, policy.never_trace) == ((), (), (), ())
+
+    @pytest.mark.parametrize('kind', ['never_trace', 'never_record_build'])
+    def test_a_row_that_can_hide_an_input_needs_an_owner(self, kind):
+        subject = 'unit = "s.sh"' if kind == 'never_trace' else f'program = "{_PROGRAM}"'
+        _refused(docs.load_policy, _policy_with(f'[[{kind}]]\n{subject}\nreason = "r"\n'), 'owner')
+
+    @pytest.mark.parametrize('owner', ['{}', '{ task = 1, ratification = "r" }', '{ task = "12" }'])
+    def test_an_owner_is_exactly_one_task_or_ratification(self, owner):
+        text = _policy_with(f'[[never_trace]]\nunit = "s.sh"\nreason = "r"\nowner = {owner}\n')
+        _refused(docs.load_policy, text, 'owner')
+
+    def test_a_row_without_a_reason_is_refused(self):
+        _refused(docs.load_policy, _policy_with('[[remove]]\nname = "X"\n'), 'reason')
+
+    def test_a_variable_both_fixed_and_removed_is_refused(self):
+        text = _policy_with('[[fix]]\nname = "X"\nvalue = "1"\nreason = "r"\n[[remove]]\nname = "X"\nreason = "r"\n')
+        _refused(docs.load_policy, text, 'X')
+
+    def test_the_session_variables_cannot_be_fixed(self):
+        text = _policy_with('[[fix]]\nname = "DF_VERIFY_UNITS_ON"\nvalue = "rust"\nreason = "r"\n')
+        _refused(docs.load_policy, text, 'DF_VERIFY_UNITS_ON')
+
+    def test_an_unknown_row_kind_is_refused(self):
+        _refused(docs.load_policy, _policy_with('[[allow]]\nname = "X"\n'), 'allow')
+
+    def test_a_relative_second_root_is_refused(self):
+        _refused(docs.load_policy, _policy_with('second_roots = ["ws"]\n'), 'second_roots')
+
+    def test_text_that_is_not_toml_is_refused(self):
+        _refused(docs.load_policy, 'schema = ', 'policy')
+
+
+class TestReport:
+    def test_a_report_round_trips(self):
+        report = docs.load_report(_text(_report()))
+
+        assert docs.load_report(docs.dump_report(report)) == report
+        assert report.complete
+        assert not report.void
+        assert report.recordings[0].outputs[0].content == b'counts: 3\n'
+        assert report.recordings[0].command.start.limits == {'nofile': (1024, 4096), 'stack': (None, None)}
+        assert report.not_recorded == {docs.NotRecordedReason.LIVE: 2}
+
+    def test_a_dumped_report_ends_with_complete(self):
+        report = docs.load_report(_text(_report()))
+
+        assert list(json.loads(docs.dump_report(report)))[-1] == 'complete'
+
+    def test_a_report_whose_last_key_is_not_complete_is_refused(self):
+        raw = _report()
+        raw['canary'] = raw.pop('canary')
+        _refused(docs.load_report, raw, 'complete')
+
+    def test_an_incomplete_report_loads_as_incomplete(self):
+        raw = _report()
+        raw['complete'] = False
+
+        assert not docs.load_report(_text(raw)).complete
+
+    def test_a_shared_path_divergence_voids_the_session(self):
+        divergence = {'kind': 'shared_path', 'subject': _UNIT, 'class': 'rust',
+                      'recording_trace': None, 'failing_trace': None}
+        report = docs.load_report(_text(_report(divergences=[divergence])))
+
+        assert report.void
+
+    @pytest.mark.parametrize(('changes', 'named'), [
+        ({'cites': None}, 'cites'),
+        ({'ended': 'passed'}, 'ended'),
+        ({'reason': 'pinned'}, 'reason'),
+        ({'cpu_seconds': 1.0}, 'cpu_seconds'),
+        ({'decision': 'run'}, 'decision'),
+        ({'test_unit': 'no-program-here'}, 'no-program-here'),
+    ])
+    def test_a_unit_entry_breaking_its_rules_is_refused(self, changes, named):
+        _refused(docs.load_report, _report(units=[_unit_report(**changes)]), named)
+
+    def test_a_unit_reported_twice_is_refused(self):
+        _refused(docs.load_report, _report(units=[_unit_report(), _unit_report()]), _UNIT)
+
+    def test_a_report_of_tens_of_thousands_of_units_loads(self):
+        many = [_unit_report(test_unit=f'{_PROGRAM}$case_{index}') for index in range(20_000)]
+
+        report = docs.load_report(_text(_report(units=many)))
+
+        assert len(report.units) == 20_000
+
+    def test_a_wrong_build_names_a_program(self):
+        divergence = {'kind': 'wrong_build', 'subject': _UNIT, 'class': 'rust',
+                      'recording_trace': None, 'failing_trace': None}
+        _refused(docs.load_report, _report(divergences=[divergence]), _UNIT)
+
+    @pytest.mark.parametrize(('field', 'value'), [
+        ('canary', 'maybe'), ('ending', 'exploded'), ('not_recorded', {'bored': 1}), ('not_recorded', {'live': -1}),
+    ])
+    def test_a_wrongly_typed_field_is_refused_by_name(self, field, value):
+        _refused(docs.load_report, _report(**{field: value}), field)
+
+    def test_a_recording_with_a_naive_run_time_is_refused(self):
+        run = {**_recorded_run(), 'ran_at': '2026-12-25T17:00:00'}
+        _refused(docs.load_report, _report(recordings=[run]), 'ran_at')
+
+    def test_a_recording_with_unsorted_affinity_is_refused(self):
+        run = _recorded_run()
+        run['command']['start']['affinity'] = [3, 1]
+        _refused(docs.load_report, _report(recordings=[run]), 'affinity')
+
+    def test_a_recording_with_an_unknown_observation_kind_is_refused(self):
+        run = _recorded_run()
+        run['observations'][0]['kind'] = 'smell'
+        _refused(docs.load_report, _report(recordings=[run]), 'kind', 'smell')
+
+
+class TestNames:
+    def test_a_rust_unit_id_is_its_program_and_test(self):
+        assert docs.rust_unit_id(_PROGRAM, 'free_vibration::cantilever') == _UNIT
+
+    def test_a_rust_unit_id_refuses_a_program_without_its_pass(self):
+        with pytest.raises(ValueError, match='harness_modal'):
+            docs.rust_unit_id('reify-eval::harness_modal', 't')

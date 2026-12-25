@@ -580,6 +580,39 @@ def verify_cache_status_cmd(config: OrchestratorConfig):
         click.echo(line)
 
 
+@verify_cache_group.group('units')
+def verify_cache_units_group():
+    """The test-unit cache: tests that each run in a process of their own (plans/verify-result-cache-prd-a8-recorded-runs.md)."""
+
+
+@verify_cache_units_group.command('status')
+@pass_config()
+@click.option('--json', 'as_json', is_flag=True, help='Print one JSON object instead of lines.')
+def verify_cache_units_status_cmd(config: OrchestratorConfig, as_json: bool):
+    """Print each test-unit class's state, counts and pins, and each host's canary.
+
+    READ ONLY: it will NOT create a registry for a project that has none. A class no verify
+    has written for reads "nothing recorded yet", which is not the same as zero counts.
+    """
+    from datetime import UTC, datetime
+
+    from orchestrator.verify_cache.registry import RegistryError
+    from orchestrator.verify_cache.status import render_units_status, units_status_json
+    from orchestrator.verify_cache.units.store import TestUnitStore, TestUnitSummary
+
+    summary: TestUnitSummary | RegistryError
+    try:
+        summary = asyncio.run(TestUnitStore.of(Path(config.project_root)).summary())
+    except RegistryError as e:
+        summary = e
+    now = datetime.now(UTC)
+    if as_json:
+        click.echo(json.dumps(units_status_json(summary, now)))
+        return
+    for line in render_units_status(summary, now):
+        click.echo(line)
+
+
 @verify_cache_group.command('audit-run')
 @pass_config(help=f'{CONFIG_OPTION_HELP_PREFIX} Its project_root is the tree audited.')
 @click.argument('nodes', nargs=-1)
