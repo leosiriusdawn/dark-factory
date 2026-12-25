@@ -164,14 +164,9 @@ async def test_none_queue_is_noop(tmp_path: Path):
 
 
 def _reload_harness(tmp_path):
-    """Minimal Harness for driving reload_config() (uses self.config, event_store,
-    and the host pool whose admission gates a reload re-offers)."""
-    h = Harness.__new__(Harness)
-    _init_harness_state_for_test(h)
-    h.config = OrchestratorConfig(project_root=tmp_path)
-    h.event_store = None
-    h._run_id = 'run-test'
-    return h
+    """A Harness built by the real constructor, so reload_config's collaborators
+    are whatever __init__ builds: no event store and no escalation queue."""
+    return Harness(OrchestratorConfig(project_root=tmp_path))
 
 
 @pytest.mark.usefixtures("code_default_config")
