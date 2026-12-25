@@ -175,8 +175,10 @@ class TestStampClearHelpers:
         assert mrp['branch_head'] == 'HEAD-SHA'
         assert mrp['base_sha'] == 'BASE-SHA'
         assert isinstance(mrp['resolved_at'], str) and mrp['resolved_at']
-        # Sibling metadata keys are preserved (read-modify-write, not clobber).
-        assert meta['retry_ledger'] == {'x': 1}
+        # The merge-mode payload holds only the stamp; siblings are kept by
+        # the backend's merge, and the in-memory mirror keeps them too.
+        assert list(meta) == ['merge_retry_pending']
+        assert f.wf.task['metadata']['retry_ledger'] == {'x': 1}
         # In-memory task metadata mirrors the persisted stamp.
         assert f.wf.task['metadata']['merge_retry_pending'] == mrp
 

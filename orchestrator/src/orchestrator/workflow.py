@@ -9049,12 +9049,12 @@ class TaskWorkflow:
         jump straight back to the merge phase when the post-rebase worktree HEAD
         still equals ``branch_head``.
 
-        Mirrors :meth:`_stamp_first_merge_enqueue`'s durability contract: read
-        fresh backend metadata (via :meth:`_merge_fresh_metadata`) so a
-        concurrent write (``retry_ledger``, ``memory_hints``) is not clobbered,
-        update the in-memory task, and persist via ``scheduler.update_task``
-        inside a logged try/except. A persistence failure must never crash the
-        block/resume path.
+        Mirrors :meth:`_stamp_first_merge_enqueue`'s durability contract: the
+        write is a narrow merge carrying only ``merge_retry_pending``, which is
+        what keeps a concurrent write (``retry_ledger``, ``memory_hints``)
+        intact; a fresh read (via :meth:`_merge_fresh_metadata`) refreshes the
+        in-memory mirror; the persist runs inside a logged try/except. A
+        persistence failure must never crash the block/resume path.
         """
         try:
             rc, out, _ = await _run(['git', 'rev-parse', 'HEAD'], cwd=self.worktree)
@@ -9085,13 +9085,15 @@ class TaskWorkflow:
         fresh = await self._merge_fresh_metadata(
             metadata, log_context='merge_retry_pending stamp',
         )
-        fresh[MERGE_RETRY_PENDING_KEY] = merge_retry_pending_stamp(
+        stamp = merge_retry_pending_stamp(
             branch_head=branch_head, base_sha=base_sha,
             recorded_at=datetime.now(UTC),
         )
-        self.task['metadata'] = fresh
+        self.task['metadata'] = {**fresh, MERGE_RETRY_PENDING_KEY: stamp}
         try:
-            await self.scheduler.update_task(self.task_id, metadata=fresh, metadata_mode='merge')
+            await self.scheduler.update_task(
+                self.task_id, metadata={MERGE_RETRY_PENDING_KEY: stamp}, metadata_mode='merge',
+            )
         except Exception as exc:  # durability best-effort, never fatal
             logger.warning(
                 'Task %s: failed to persist merge_retry_pending stamp '
