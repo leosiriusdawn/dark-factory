@@ -1,8 +1,9 @@
 """Remote verify-host construction and the task path's per-host admission gates.
 
-PRD ``plans/remote-task-leg-verify-prd.md`` decisions 14 and 16, §5.4.  This
-module sits below both the merge lane and the task workflow: it must never
-import ``orchestrator.merge_lane`` or ``orchestrator.workflow``.
+PRD ``plans/remote-task-leg-verify-prd.md`` decisions 14 and 16, §5.4, and the
+task-side half of the live roster (plans/verify-host-roster-and-rented-trial-prd.md
+§6.3).  This module sits below both the merge lane and the task workflow: it
+must never import ``orchestrator.merge_lane`` or ``orchestrator.workflow``.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from orchestrator.verify_runner import (
 
 if TYPE_CHECKING:
     from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
+    from orchestrator.verify_host_roster import HostChange, HostPlan
 
 logger = logging.getLogger(__name__)
 
@@ -82,46 +84,43 @@ def build_remote_runners(
 
 def task_verify_hosts(
     config: OrchestratorConfig, *, deployed_sha: DeployedSha | None,
-) -> tuple[str, ...]:
-    """The remote hosts a task verify may queue on: every enabled runner, in config order.
+) -> tuple[VerifyRunnerConfig, ...]:
+    """The runner entries a task verify may queue on: every enabled runner, in config order.
 
     With no deployed sha there are none, and every task verify stays local: a
     remote verify never runs outside the deployed gate (task 6565 D2).
     """
-    names = tuple(r.name for r in config.enabled_verify_runners)
-    if names and deployed_sha is None:
+    entries = tuple(config.enabled_verify_runners)
+    if entries and deployed_sha is None:
         logger.warning(
             'Remote task verifies are off: verify runners %s are enabled but this '
             'process has no deployed sha to gate them on (task 6565)',
-            list(names),
+            [entry.name for entry in entries],
         )
         return ()
-    return names
+    return entries
 
 
 def remote_runner_factory(
     config: OrchestratorConfig, cwd: str | Path, *, deployed_sha: DeployedSha | None,
-) -> Callable[[str], RemoteRunner]:
+) -> Callable[[VerifyRunnerConfig], RemoteRunner]:
     """A builder of one fresh RemoteRunner per call, for :class:`HostPool`'s ``runner_for``.
 
-    It never filters by quarantine: the pool benches a host through its gate's
-    slots, and still builds a runner for the turn that probes it.
+    It builds the entry it is handed, never one looked up in *config*'s runner
+    list, so a reload that edits the list cannot change an admitted host's
+    runner.  It never filters by quarantine: the pool benches a host through its
+    gate's slots, and still builds a runner for the turn that probes it.
     """
     code_checkout = resolve_code_checkout()
 
-    def build(name: str) -> RemoteRunner:
+    def build(entry: VerifyRunnerConfig) -> RemoteRunner:
         if deployed_sha is None:
             raise RuntimeError(
-                f'cannot build a remote verify runner for {name!r}: this process has '
+                f'cannot build a remote verify runner for {entry.name!r}: this process has '
                 'no deployed sha to gate it on (task 6565)'
             )
-        runner_config = next(
-            (r for r in config.enabled_verify_runners if r.name == name), None,
-        )
-        if runner_config is None:
-            raise ValueError(f'{name!r} is not an enabled verify runner')
         return remote_runner_for(
-            config, runner_config, cwd, deployed_sha=deployed_sha, code_checkout=code_checkout,
+            config, entry, cwd, deployed_sha=deployed_sha, code_checkout=code_checkout,
         )
 
     return build
@@ -166,17 +165,19 @@ class HostPool:
     """One admission gate per remote host, the same class the local verify queue uses.
 
     Invariants: the pool holds no HostAllocator and reads no merge state; a hold
-    record exists iff a remote attempt holds that gate's turn; the pool never
-    writes the quarantine set, which it reads by reference.
+    record exists iff a remote attempt holds that gate's turn; a gate exists for
+    every member and, until its last hold leaves, for a retired host, which it
+    offers no slots; the pool never writes the quarantine set, which it reads by
+    reference.  Each member is the runner entry captured when it was admitted.
     """
 
     local_name: ClassVar[str] = 'local'
 
     def __init__(
         self,
-        hosts: Sequence[str],
+        members: Sequence[VerifyRunnerConfig],
         *,
-        runner_for: Callable[[str], RemoteRunner],
+        runner_for: Callable[[VerifyRunnerConfig], RemoteRunner],
         quarantine: Set[str],
         on_unavailable: RunnerUnavailableSink,
         probe_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -184,8 +185,8 @@ class HostPool:
     ) -> None:
         if probe_attempts < 1:
             raise ValueError(f'probe_attempts must be >= 1, got {probe_attempts!r}')
-        self._hosts = _validated_hosts(hosts, local_name=self.local_name)
-        self._gates = {host: AdmissionGate() for host in self._hosts}
+        self._members = _validated_members(members, local_name=self.local_name)
+        self._gates = {host: AdmissionGate() for host in self._members}
         self._runner_for = runner_for
         self._quarantine = quarantine
         self._on_unavailable = on_unavailable
@@ -195,34 +196,81 @@ class HostPool:
 
     @property
     def hosts(self) -> tuple[str, ...]:
-        """The remote hosts; empty means every eligible verify runs local."""
-        return self._hosts
+        """The member hosts; empty means every eligible verify runs local."""
+        return tuple(self._members)
+
+    def is_member(self, host: str) -> bool:
+        return host in self._members
 
     def gate(self, host: str) -> AdmissionGate:
+        """*host*'s gate: a member's, or a retired host's while a hold remains."""
         self._known(host)
         return self._gates[host]
 
     def policy(self, host: str, config: OrchestratorConfig) -> AdmissionPolicy:
-        """The local admission policy, with no slots while *host* is benched."""
-        self._known(host)
+        """The local admission policy at *host*'s declared task slots; no slots while it is benched.
+
+        Never raises: a host that is not a member reads no slots, since a
+        retired host's gate still asks as its last waiters leave.
+        """
         policy = admission_policy(config)
-        return dataclasses.replace(policy, slots=0) if host in self._quarantine else policy
+        entry = self._members.get(host)
+        if entry is None or host in self._quarantine:
+            return dataclasses.replace(policy, slots=0)
+        return dataclasses.replace(policy, slots=_declared_slots(entry, policy))
+
+    def declared_task_slots(self, config: OrchestratorConfig) -> dict[str, int]:
+        """``{member: task slots}`` as declared, whether or not the member is benched."""
+        policy = admission_policy(config)
+        return {host: _declared_slots(entry, policy) for host, entry in self._members.items()}
 
     def runner_for_turn(self, host: str) -> RemoteRunner:
-        """A fresh runner for one turn, so a runner is in exclusive use at any slot count."""
-        self._known(host)
-        runner = self._runner_for(host)
+        """A fresh runner for one turn on member *host*, built from the entry it was admitted with."""
+        entry = self._members.get(host)
+        if entry is None:
+            raise ValueError(f'{host!r} is not a member verify host; members: {list(self._members)!r}')
+        runner = self._runner_for(entry)
         if runner.name != host:
             raise ValueError(f'the runner built for host {host!r} is named {runner.name!r}')
         return runner
 
     def note_readmitted(self, host: str, config: OrchestratorConfig) -> None:
-        self.gate(host).redispatch(self.policy(host, config))
+        """Re-offer member *host*'s free turns; a host that is not a member has none."""
+        if host in self._members:
+            self._gates[host].redispatch(self.policy(host, config))
 
     def redispatch_all(self, config: OrchestratorConfig) -> None:
-        """Re-offer every host gate's free turns under *config*'s current policy."""
-        for host in self._hosts:
-            self.gate(host).redispatch(self.policy(host, config))
+        """Re-offer every gate's free turns under *config*'s current policy, a retired host's included."""
+        for host, gate in tuple(self._gates.items()):
+            gate.redispatch(self.policy(host, config))
+
+    def apply_host_plan(self, plan: HostPlan) -> None:
+        """Apply a config reload's host *plan*: admit, undrain, retire, retune.
+
+        The task-side half of plans/verify-host-roster-and-rented-trial-prd.md
+        §6.3.  A host admitted again before its last hold left gets its kept
+        gate back.  A retune replaces only a member's entry.  Refused and
+        unchanged names are not touched.
+        """
+        for change in plan.changes:
+            self._apply_host_change(change)
+
+    def _apply_host_change(self, change: HostChange) -> None:
+        match change.action:
+            case 'admit' | 'undrain':
+                assert change.entry is not None, 'an admit change always carries the entry it admits'
+                self._members[change.name] = change.entry
+                self._gates.setdefault(change.name, AdmissionGate())
+            case 'retune' if change.name in self._members:
+                assert change.entry is not None, 'a retune change always carries the retuned entry'
+                self._members[change.name] = change.entry
+            case 'retire':
+                self._members.pop(change.name, None)
+                self._forget_gate_if_retired(change.name)
+
+    def _forget_gate_if_retired(self, host: str) -> None:
+        if host not in self._members and host not in self._holds:
+            self._gates.pop(host, None)
 
     def mark_unavailable(self, host: str, exc: RunnerUnavailable) -> None:
         self._on_unavailable(host, exc)
@@ -239,9 +287,10 @@ class HostPool:
             holds.remove(task_id)
             if not holds:
                 del self._holds[host]
+                self._forget_gate_if_retired(host)
 
     def holders(self) -> dict[str, str]:
-        """A fresh ``{host: 'task:<id>[,task:<id>]'}`` map of the holds now recorded."""
+        """A fresh ``{host: 'task:<id>[,task:<id>]'}`` map of the holds now recorded, a retired host's included."""
         return {
             host: ','.join(f'task:{task_id}' for task_id in holds)
             for host, holds in self._holds.items()
@@ -282,14 +331,20 @@ class HostPool:
 
     def _known(self, host: str) -> None:
         if host not in self._gates:
-            raise ValueError(f'unknown verify host {host!r}; known hosts: {list(self._hosts)!r}')
+            raise ValueError(f'unknown verify host {host!r}; known hosts: {list(self._members)!r}')
 
 
-def _validated_hosts(hosts: Sequence[str], *, local_name: str) -> tuple[str, ...]:
-    hosts = tuple(hosts)
-    if local_name in hosts:
+def _declared_slots(entry: VerifyRunnerConfig, policy: AdmissionPolicy) -> int:
+    return policy.slots if entry.task_slots is None else entry.task_slots
+
+
+def _validated_members(
+    members: Sequence[VerifyRunnerConfig], *, local_name: str,
+) -> dict[str, VerifyRunnerConfig]:
+    names = [entry.name for entry in members]
+    if local_name in names:
         raise ValueError(f'{local_name!r} names the local host, not a remote verify host')
-    duplicates = sorted({host for host in hosts if hosts.count(host) > 1})
+    duplicates = sorted({name for name in names if names.count(name) > 1})
     if duplicates:
         raise ValueError(f'duplicate remote verify hosts: {duplicates!r}')
-    return hosts
+    return {entry.name: entry for entry in members}
