@@ -136,7 +136,8 @@ from orchestrator.already_landed_tick_view import (
     branch_absent_and_unmarked,
     read_already_landed_tick_view,
 )
-from orchestrator.api_health_policy import ApiHealthPolicy
+from orchestrator.api_degraded import ApiDegradedLifecycle
+from orchestrator.api_health_policy import ApiHealthPolicy, ProviderOutage
 from orchestrator.artifacts import RESUMED_PLAN_STATES, Plan, TaskArtifacts
 from orchestrator.attempt_register import MergeRequestAttempts
 from orchestrator.auto_eval_pair import (
@@ -2223,8 +2224,11 @@ class Harness:
         # Always built: api_health.enabled is read at call time by the policy,
         # as is every threshold (retuned onto the live gate at each report), so
         # a hot reload reaches it.  Kept apart from the UsageGate, which can be
-        # absent and owns the account pool, not the provider's health.
+        # absent and owns the account pool, not the provider's health.  Each
+        # report's outage drives the api_degraded escalation lifecycle (task
+        # 3328), which files into the late-bound escalation queue.
         api_health = config.api_health
+        self._api_degraded = ApiDegradedLifecycle()
         self._api_health = ApiHealthPolicy(
             ApiHealthGate(
                 window_secs=api_health.window_secs,
@@ -2233,6 +2237,7 @@ class Harness:
                 failure_rate_threshold=api_health.failure_rate_threshold,
             ),
             lambda: self.config.api_health,
+            on_report=self._observe_provider_outage,
         )
 
         # Places each agent spawn in its own cgroup once startup step 1c1j has
@@ -2621,6 +2626,17 @@ class Harness:
     def api_health(self) -> ApiHealthPolicy:
         """The provider-health policy every invocation, dispatch, steward and watcher consults (task 3327)."""
         return self._api_health
+
+    def _observe_provider_outage(self, outage: ProviderOutage | None) -> None:
+        """Hand one report's outage to the api_degraded lifecycle, once a queue is bound."""
+        if self._escalation_queue is None:
+            return
+        self._api_degraded.observe(
+            outage,
+            queue=self._escalation_queue,
+            event_store=getattr(self, 'event_store', None),
+            filing_claimant_run_id=self._filing_claimant_run_id,
+        )
 
     @property
     def _merge_pipeline_depth(self) -> Callable[[], int] | None:
@@ -14433,6 +14449,8 @@ class Harness:
         loop = asyncio.get_running_loop()
         self._escalation_queue.set_notify_callback(self._on_escalation, deliver_on=loop)
         self._escalation_queue.set_resolve_callback(self._on_escalation_resolved, deliver_on=loop)
+        # The provider-health gate restarted Closed with this process.
+        self._api_degraded.resolve_prior_run(self._escalation_queue)
 
         # Late-bind the shared provenance-conflict sink (task 2677) now that
         # the real queue exists — self._provenance_conflict_sink was
