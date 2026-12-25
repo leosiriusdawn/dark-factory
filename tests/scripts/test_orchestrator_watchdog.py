@@ -2783,7 +2783,7 @@ def test_report_mixed_fleet_returns_1_and_lists_all_units(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
 
-    exit_code = wdog.report()
+    exit_code = wdog.report(FakeHost())
 
     assert exit_code == 1, "report() must return 1 when any unit is stale"
 
@@ -2822,7 +2822,7 @@ def test_report_all_fresh_returns_0(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda u: start_epochs[u])
 
-    assert wdog.report() == 0
+    assert wdog.report(FakeHost()) == 0
 
 
 def test_report_unknown_verdict_does_not_force_exit_1(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2843,7 +2843,7 @@ def test_report_unknown_verdict_does_not_force_exit_1(monkeypatch: pytest.Monkey
     monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: None)  # undeterminable
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda u: 12345)
 
-    assert wdog.report() == 0
+    assert wdog.report(FakeHost()) == 0
 
 
 def test_report_includes_deploy_age_column(
@@ -2887,7 +2887,7 @@ def test_report_includes_deploy_age_column(
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
     monkeypatch.setattr(wdog.time, "time", lambda: now)
 
-    wdog.report()
+    wdog.report(FakeHost())
 
     captured = capsys.readouterr()
     header_line = next(line for line in captured.out.splitlines() if line.startswith("UNIT"))
@@ -2931,7 +2931,7 @@ def test_report_deploy_age_unknown_when_clock_absent(
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent.json"))
     monkeypatch.setattr(wdog.time, "time", lambda: 2_000_000_000.0)
 
-    wdog.report()
+    wdog.report(FakeHost())
 
     captured = capsys.readouterr()
     unit_line = next(line for line in captured.out.splitlines() if line.startswith(unit))
@@ -3012,7 +3012,7 @@ def test_report_includes_merge_idle_and_would_defer_columns(
     _write_heartbeat(units[2], merge_idle=True, ts_epoch=now - 100_000)
     # units[3] ("delta"/absent): deliberately no heartbeat file written.
 
-    wdog.report()
+    wdog.report(FakeHost())
 
     captured = capsys.readouterr()
     header_line = next(line for line in captured.out.splitlines() if line.startswith("UNIT"))
@@ -3120,7 +3120,7 @@ def test_report_merge_idle_degrades_to_unknown_when_the_heartbeat_lookup_raises(
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
-    exit_code = wdog.report()
+    exit_code = wdog.report(FakeHost())
 
     assert exit_code == 0
     captured = capsys.readouterr()
@@ -3200,12 +3200,16 @@ def test_report_extended_columns_stay_read_only(
             }
         )
     )
+    host = FakeHost()
+    host.install_socket(unit, 8197)
 
-    exit_code = wdog.report()
+    exit_code = wdog.report(host)
 
     assert exit_code == 0
     assert recorded_calls, "report() must have driven subprocess.run for this test to mean anything"
     _assert_zero_mutating_calls(recorded_calls)
+    assert host.called("installed_sockets"), "the LIVENESS column must have read the host"
+    assert host.mutating_calls == 0
     assert clock_file.read_text() == clock_payload, (
         "report() must never write the shared fleet-deploy clock file"
     )
@@ -3258,7 +3262,7 @@ def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
     journal: list[str] = []
     monkeypatch.setattr(wdog, "log", recording_journal(journal))
 
-    exit_code = wdog.report()
+    exit_code = wdog.report(FakeHost())
 
     assert exit_code == 0, "staleness alone decides the exit code"
     warnings = [line for line in journal if line.startswith("WARNING: ")]
@@ -3280,6 +3284,118 @@ def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
 
 
 # ---------------------------------------------------------------------------
+# LIVENESS column (row 17's report half)
+#
+# What this tick's FLEET_TIER liveness pass would do with each unit, from the
+# installed-socket enumeration and gates the pass itself walks; `unwatched` is a
+# running unit with no installed socket. One token between RESTARTS and VERDICT.
+# ---------------------------------------------------------------------------
+
+
+def _report_run(running: Sequence[str], recorded_calls: list[list[str]], commit_epoch: int):
+    """A report()-shaped subprocess.run: *running* are listed and started after *commit_epoch*; any other unit never started."""
+
+    def fake_run(cmd, **_kwargs):
+        recorded_calls.append(list(cmd))
+        if cmd[:3] == ["systemctl", "--user", "list-units"]:
+            stdout = "".join(f"{u} loaded active running desc\n" for u in running)
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+        if cmd[:3] == ["systemctl", "--user", "show"] and _RESTARTS_PROP in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="Result=success\nNRestarts=0\n", stderr="")
+        if cmd[:3] == ["systemctl", "--user", "show"]:
+            started = f"@{commit_epoch + 100}" if cmd[3] in running else ""
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=f"ExecMainStartTimestamp={started}\n", stderr=""
+            )
+        if cmd[0] == "git":
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
+        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
+
+    return fake_run
+
+
+def _report_rows(
+    wdog: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    host: FakeHost,
+    running: Sequence[str],
+) -> tuple[str, dict[str, list[str]], list[list[str]]]:
+    """Run report(host) over *running*; return its header, its rows' tokens by unit, and the argv it ran."""
+    recorded_calls: list[list[str]] = []
+    monkeypatch.setattr(subprocess, "run", _report_run(running, recorded_calls, 1_800_000_000))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
+
+    assert wdog.report(host) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    header = next(line for line in lines if line.startswith("UNIT"))
+    rows = lines[lines.index(header) + 1 :]
+    return header, {row.split()[0]: row.split() for row in rows}, recorded_calls
+
+
+def test_report_liveness_column_sits_between_restarts_and_verdict(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wdog = _load_watchdog()
+    unit = synthetic_unit("liveness-header")
+    host = FakeHost()
+    host.install_socket(unit, 8190)
+
+    header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [unit])
+
+    assert header.index("RESTARTS") < header.index("LIVENESS") < header.index("VERDICT"), header
+    tokens = rows[unit]
+    assert tokens[-6:] == ["0/success", "probed", "fresh", tokens[-3], "absent", "no"], tokens
+
+
+def test_report_liveness_column_walks_the_installed_sockets_and_stays_read_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Running A and B, installed-but-stopped disabled C, and running D with no socket: four rows, C after the running ones."""
+    wdog = _load_watchdog()
+    a, b, c, d = (synthetic_unit(stem) for stem in ("liveness-a", "liveness-b", "liveness-c", "liveness-d"))
+    host = FakeHost()
+    host.install_socket(a, 8191)
+    host.install_socket(b, 8192)
+    host.install_socket(c, 8193, enabled=False)
+
+    _header, rows, recorded_calls = _report_rows(wdog, monkeypatch, capsys, host, [a, b, d])
+
+    assert list(rows) == [a, b, d, c]
+    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {
+        a: "probed", b: "probed", c: "disabled", d: "unwatched"
+    }
+    assert rows[c][-4] == "unknown", "a stopped unit has no start epoch to compare"
+    assert host.mutating_calls == 0
+    assert not host.called("read_state")
+    assert not host.called("port_listening")
+    _assert_zero_mutating_calls(recorded_calls)
+    systemctl_verbs = {call[2] for call in recorded_calls if call[:1] == ["systemctl"]}
+    assert systemctl_verbs <= {"list-units", "show"}, systemctl_verbs
+
+
+def test_report_liveness_column_names_the_gate_that_would_skip_a_unit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wdog = _load_watchdog()
+    leased, young, held = (synthetic_unit(stem) for stem in ("liveness-leased", "liveness-young", "liveness-held"))
+    host = FakeHost()
+    host.install_socket(leased, 8194)
+    host.install_socket(young, 8195, ago_secs=30)
+    host.install_socket(held, 8196)
+    _restarts(host, held, 10, "start-limit-hit")
+    host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(leased, tier=Tier.ORCHESTRATOR_FLEET)
+
+    _header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [leased, young, held])
+
+    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {
+        leased: "leased", young: "in-grace", held: "start-limit-hit"
+    }
+    assert host.mutating_calls == 0
+
+
+# ---------------------------------------------------------------------------
 # _cli tests
 # ---------------------------------------------------------------------------
 
@@ -3298,8 +3414,8 @@ def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
 ) -> None:
     """--report runs the read-only rows only, and fm's raw-stale verdict does not move the exit code."""
     wdog = _load_watchdog()
-    calls: list[str] = []
-    monkeypatch.setattr(wdog, "report", lambda: calls.append("report") or report_rc)
+    calls: list[object] = []
+    monkeypatch.setattr(wdog, "report", lambda on: calls.append(on) or report_rc)
     for name in TIMER_PASSES:
         monkeypatch.setattr(
             wdog, name, lambda *_a, name=name, **_k: pytest.fail(f"{name} must not run under --report")
@@ -3313,7 +3429,7 @@ def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
     assert wdog._cli(["--report"], host=host) == report_rc
 
     out = capsys.readouterr().out.splitlines()
-    assert calls == ["report"]
+    assert calls == [host], "the fleet table reads the same host the fm section does"
     (fm_line,) = [line for line in out if line.startswith("fused-memory: ")]
     assert fm_line.startswith(
         "fused-memory: fused-memory.service liveness (port 8002 + /alive): healthy | streak: none"
@@ -3334,7 +3450,7 @@ def test_cli_timer_path_runs_liveness_then_staleness_then_the_observers(
     host.commit_epoch = None
     for name in TIMER_PASSES:
         monkeypatch.setattr(wdog, name, lambda *_a, name=name, **_k: host.calls.append((name, ())))
-    monkeypatch.setattr(wdog, "report", lambda: pytest.fail("report() must not run on the timer path"))
+    monkeypatch.setattr(wdog, "report", lambda _host: pytest.fail("report() must not run on the timer path"))
 
     assert wdog._cli(argv, host=host) == 0
 
@@ -3391,7 +3507,7 @@ def test_cli_defaults_to_sys_argv(monkeypatch: pytest.MonkeyPatch) -> None:
     """_cli() with no argv argument reads sys.argv[1:]."""
     wdog = _load_watchdog()
     calls: list[str] = []
-    monkeypatch.setattr(wdog, "report", lambda: calls.append("report") or 0)
+    monkeypatch.setattr(wdog, "report", lambda _host: calls.append("report") or 0)
     monkeypatch.setattr(wdog.sys, "argv", ["orchestrator-watchdog.py", "--report"])
     monkeypatch.setattr(wdog, "print_unit_parity", lambda *_: None)
     monkeypatch.setattr(wdog, "print_triage_status", lambda *_: None)
@@ -4685,7 +4801,7 @@ def test_boundary9_report_mixed_fleet_seven_columns(
         )
     )
 
-    exit_code = wdog.report()
+    exit_code = wdog.report(FakeHost())
 
     assert exit_code == 1, "a stale unit is present -> report() must return 1"
 
@@ -6591,7 +6707,7 @@ def test_report_prints_one_fleet_lease_line_per_tier(
 
     with contextlib.ExitStack() as stack:
         _report_scene(state, tier, env, now, stack)
-        wdog.report()
+        wdog.report(FakeHost())
         expected = [
             fleet_coordination.report_line(t, now=now, log=lambda _m: None)
             for t in (Tier.ORCHESTRATOR_FLEET, Tier.FUSED_MEMORY)
@@ -6620,7 +6736,7 @@ def test_report_never_creates_or_removes_the_lease(
     }))
     before = lease_file.read_bytes()
 
-    wdog.report()
+    wdog.report(FakeHost())
 
     assert lease_file.read_bytes() == before, "--report must never rewrite or remove the lease"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["lease.json"], (
@@ -6653,7 +6769,7 @@ def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
         missing: None,
     })
 
-    wdog.report()
+    wdog.report(FakeHost())
 
     out = capsys.readouterr().out
     header = next(line for line in out.splitlines() if line.startswith("UNIT"))
@@ -6724,7 +6840,7 @@ def test_report_names_each_units_benched_verify_hosts_above_the_header(
         clear: {"verify_host_benches": []},
     })
 
-    wdog.report()
+    wdog.report(FakeHost())
 
     [line] = [
         line for line in _lines_above_header(capsys.readouterr().out)
@@ -6747,7 +6863,7 @@ def test_report_says_none_when_no_unit_reports_a_bench(
         synthetic_unit("silent"): None,
     })
 
-    wdog.report()
+    wdog.report(FakeHost())
 
     assert "VERIFY-HOST-BENCHES: none" in _lines_above_header(capsys.readouterr().out)
 
@@ -6765,7 +6881,7 @@ def test_report_degrades_one_unit_whose_bench_field_is_malformed(
         broken: {"verify_host_benches": "oops"},
     })
 
-    exit_code = wdog.report()
+    exit_code = wdog.report(FakeHost())
 
     assert exit_code == 0
     bench_lines = [
@@ -6791,7 +6907,7 @@ def test_report_bench_line_leaves_the_table_rows_and_read_only_contract_intact(
             unit: {"verify_host_benches": [_POWER_BENCH] if with_bench else []},
         })
 
-        assert wdog.report() == 0
+        assert wdog.report(FakeHost()) == 0
 
         out = capsys.readouterr().out
         rows_by_benches[with_bench] = [
