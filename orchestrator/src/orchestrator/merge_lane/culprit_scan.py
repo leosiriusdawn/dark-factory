@@ -147,8 +147,7 @@ class ScanInput:
     members in land order. ``red_test_modules`` are the modules whose test
     unit ran red in the verify: an id whose path exists in several modules
     is mapped to the one of them in this set. ``tree_task_ids`` are the
-    tasks of every member of the tested tree, built-on members included; a
-    book entry one of them owns is never armed for the scan.
+    tasks of every member of the tested tree, built-on members included.
     """
 
     observation_id: str
