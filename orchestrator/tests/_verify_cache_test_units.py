@@ -1,0 +1,55 @@
+"""Builders of test-unit recordings, shared by the store's and the status command's tests (task 15444)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+from orchestrator.verify_cache.units import documents as docs
+
+NOW = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+PROGRAM = 'reify-eval::harness_modal@debug'
+
+_START = docs.ProcessStart(env={'PATH': '/usr/bin'}, cpus=4, affinity=(0, 1, 2, 3), limits={'nofile': (1024, 4096)})
+_LAUNCH = docs.RecordedLaunch(_START, files={'.config/nextest.toml': 'sha256:aa'}, facts={'nextest': '0.9.136'})
+OBSERVATIONS = (
+    docs.Observation(docs.ObservationKind.TRACKED, 'crates/reify-eval/data/beam.json', 'blob:1f 100644'),
+    docs.Observation(docs.ObservationKind.ABSENT, 'target/debug/libfoo.so', 'absent'),
+)
+
+
+def rust_unit(test: str, program: str = PROGRAM) -> str:
+    return docs.rust_unit_id(program, test)
+
+
+def run(
+    test_unit: str = rust_unit('beam::cantilever'), *, unit_class: docs.TestUnitClass = docs.TestUnitClass.RUST,
+    ran_at: datetime = NOW, observations: tuple[docs.Observation, ...] = OBSERVATIONS, cpu_seconds: float = 0.5,
+) -> docs.RecordedRun:
+    """A recording of *test_unit* that ran at *ran_at*."""
+    return docs.RecordedRun(
+        test_unit=test_unit,
+        unit_class=unit_class,
+        code=('identity-1',),
+        command=docs.UnitCommand(('target/debug/deps/harness_modal-0123', '--exact', test_unit), _START),
+        launch=_LAUNCH,
+        observations=observations,
+        outputs=(docs.RecordedOutput('{output:0}', b'counts: 1\n'),),
+        cpu_seconds=cpu_seconds,
+        wall_seconds=cpu_seconds * 2,
+        ran_at=ran_at,
+    )
+
+
+def build(program: str = PROGRAM, *, selection: str = 'sel-1', built_at: datetime = NOW) -> docs.RecordedBuild:
+    """A build recording of *program* under *selection*, built at *built_at*."""
+    return docs.RecordedBuild(
+        program=program,
+        unit_class=docs.TestUnitClass.RUST,
+        selection=selection,
+        identity='identity-1',
+        tests=('beam::cantilever', 'beam::plate'),
+        inputs=(docs.Observation(docs.ObservationKind.TRACKED, 'crates/reify-eval/src/lib.rs', 'blob:2e 100644'),),
+        input_env={'RUSTFLAGS': None},
+        facts={'rustc': '1.92.0', 'packages': 'workspace'},
+        built_at=built_at,
+    )

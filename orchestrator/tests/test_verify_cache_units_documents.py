@@ -99,6 +99,7 @@ def _recorded_run() -> dict[str, Any]:
 def _recorded_build() -> dict[str, Any]:
     return {
         'program': _PROGRAM,
+        'class': 'rust',
         'selection': 'sel-1',
         'identity': 'identity-1',
         'tests': ['free_vibration::cantilever', 'free_vibration::plate'],
