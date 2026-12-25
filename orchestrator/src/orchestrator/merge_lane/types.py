@@ -46,10 +46,12 @@ from orchestrator.merge_lane.batch_rule import RulePlan
 from orchestrator.merge_lane.cas_cursor import CasCursor, RebasedTip
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.outcome_facts import (
+    ConflictBase,
     ConflictEvidence,
     MergeBlockCategory,
     StaleCandidate,
     conflict_event_payload,
+    conflict_reason,
 )
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
@@ -1415,6 +1417,8 @@ class MergeOutcome:
     a needs-rebase bounce conflicted on, recorded into runs.db; ``None`` when
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
+    conflict_base: ConflictBase | None = None
+    """The commit the merge was attempted on; set only on a ``conflict`` outcome, by :meth:`conflicted`."""
     stale_candidate: StaleCandidate | None = None
     """The tip a red verify merged and the tip its branch has moved to since,
     set only on a ``blocked`` red whose branch has moved past the verified tip
@@ -1423,6 +1427,19 @@ class MergeOutcome:
     vouched_by: VouchingVerdict | None = None
     """The verify this request landed on when it was not its own, else
     ``None`` (task 7810). Set only through :meth:`landed_on`."""
+
+    @classmethod
+    def conflicted(
+        cls, *, details: str, evidence: ConflictEvidence | None, base: ConflictBase,
+    ) -> MergeOutcome:
+        """The one constructor of a ``conflict`` outcome: its facts, and the reason rendered from them."""
+        return cls(
+            'conflict',
+            reason=conflict_reason(base, evidence),
+            conflict_details=details,
+            conflict_evidence=evidence,
+            conflict_base=base,
+        )
 
     def landed_on(self, verdict: VouchingVerdict | None) -> MergeOutcome:
         """This outcome, landed on *verdict*'s green rather than its own verify.
