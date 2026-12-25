@@ -47,6 +47,7 @@ from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvi
 from orchestrator.merge_lane.outcome_facts import (
     ConflictEvidence,
     MergeBlockCategory,
+    StaleCandidate,
     conflict_event_payload,
 )
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
@@ -272,6 +273,9 @@ class TerminalOutcomeRecord:
     """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
     lane: MergeLaneName | None = field(default=None, kw_only=True)
     """The lane the request held when it settled (task 10996)."""
+    stale_candidate: StaleCandidate | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.stale_candidate` (task 3962), so the durable
+    row of a red ruled stale names both tips."""
     conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.conflict_evidence`, for the same two-tier reason (task 5733)."""
 
@@ -301,13 +305,19 @@ class TerminalOutcomeRecord:
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
             lane=lane,
+            stale_candidate=outcome.stale_candidate,
             conflict_evidence=outcome.conflict_evidence,
         )
 
     def merge_finalized_data(
         self, *, absorbed_request_ids: list[str], queue_to_land_secs: float | None,
     ) -> dict[str, Any]:
-        """The ``merge_finalized`` payload: the one serializer of this record."""
+        """The ``merge_finalized`` payload: the one serializer of this record.
+
+        A red ruled stale adds ``stale_verified_tip`` and ``stale_live_tip``
+        (:meth:`StaleCandidate.to_event_payload`); every other row is unchanged.
+        """
+        stale = {} if self.stale_candidate is None else self.stale_candidate.to_event_payload()
         return {
             'request_id': self.request_id,
             'branch': self.branch,
@@ -322,6 +332,7 @@ class TerminalOutcomeRecord:
             'absorbed_request_ids': absorbed_request_ids,
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),
+            **stale,
             **conflict_event_payload(self.conflict_evidence),
         }
 
@@ -1505,6 +1516,11 @@ class MergeOutcome:
     a needs-rebase bounce conflicted on, recorded into runs.db; ``None`` when
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
+    stale_candidate: StaleCandidate | None = None
+    """The tip a red verify merged and the tip its branch has moved to since,
+    set only on a ``blocked`` red whose branch has moved past the verified tip
+    (task 3962). The workflow re-verifies at the new tip instead of
+    escalating."""
     vouched_by: VouchingVerdict | None = None
     """The verify this request landed on when it was not its own, else
     ``None`` (task 7810). Set only through :meth:`landed_on`."""

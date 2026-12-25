@@ -3610,6 +3610,7 @@ def _build_summary_payload(
     cause_hint: str,
     *,
     role: Literal['merge', 'task', 'background'],
+    tested_commit: str | None,
 ) -> dict:
     """Build the summary.json payload dict from a list of run dicts.
 
@@ -3650,6 +3651,10 @@ def _build_summary_payload(
     role-less. It is a required keyword so no writer can emit a record
     without it.
 
+    ``tested_commit`` (task 3962) is the HEAD of the verified worktree when
+    its legs started, None when git could not answer. It is required for
+    the same reason ``role`` is.
+
     ``carried_over`` (task 5624) marks a leg whose started_at/duration_secs
     come from the attempt's first pass, not this one; a reader computing
     attempt timing must exclude it, never difference or sum across it. It is
@@ -3685,6 +3690,7 @@ def _build_summary_payload(
 
     return {
         'role': role,
+        'tested_commit': tested_commit,
         'category': category,
         'cause_hint': cause_hint,
         'label': worst['label'],
@@ -4413,13 +4419,15 @@ def archive_verify_logs(
     *,
     module_prefix: 'str | None' = None,
     role: Literal['merge', 'task'],
+    tested_commit: str | None,
     archive_subdir: 'str | None' = None,
 ) -> list[Path]:
     """Write a verify's run outputs + summary DIRECTLY to the durable archive.
 
     ``role`` is stamped into the summary: 'merge' from the local merge lane
     and ``verify_runner.RemoteRunner.run_merge_verify``, 'task' from
-    ``verify_runner.RemoteRunner.run_task_verify``.
+    ``verify_runner.RemoteRunner.run_task_verify``. ``tested_commit`` is
+    stamped beside it (``_build_summary_payload``).
 
     Unlike ``_archive_attempt_log`` (which copies files from the worktree's
     ``.task/verify/``), this function writes directly to
@@ -4477,7 +4485,9 @@ def archive_verify_logs(
             archived.append(path)
 
     summary_path = _archive_attempt_summary(
-        _build_summary_payload(runs, category, cause_hint, role=role),
+        _build_summary_payload(
+            runs, category, cause_hint, role=role, tested_commit=tested_commit,
+        ),
         archive_root, task_id, attempt_id,
         module_prefix=module_prefix, stamp=utc_ts, archive_subdir=archive_subdir,
     )
@@ -8883,7 +8893,9 @@ async def run_verification(
     rather than the task's own archive directory (task 8927).
 
     *outcome_run* names the run each archived junit report's tests are
-    recorded under in the verify outcome store; None records nothing.
+    recorded under in the verify outcome store; None records nothing. Its
+    ``sha`` is the ``tested_commit`` every summary this call writes names;
+    without it the worktree HEAD is read once, before the first leg.
 
     *in_verify_cache* is True when the verify joined the verify-result cache:
     only then is the ``cache_record`` built, saying what each leg that ran
@@ -9644,6 +9656,15 @@ async def run_verification(
             worktree, config, verify_env=verify_env, timeout=timeout,
         )
 
+    # The tree the legs start on (task 3962): every summary this call writes
+    # names it, None when git cannot answer. A recorded run already read HEAD
+    # for the outcome store (_outcome_run), so the summary names that same
+    # read rather than a second one that could disagree with it.
+    tested_commit = (
+        outcome_run.sha if outcome_run is not None
+        else await _worktree_git_sha(worktree, 'rev-parse', 'HEAD')
+    )
+
     # Every check this call ran: each retry's three legs and the env-recovery rerun.
     ran: list[CheckRun] = []
     retries = 0
@@ -9878,7 +9899,8 @@ async def run_verification(
                 arch_paths = archive_verify_logs(
                     runs, archive_root, task_id, _archive_attempt_id(attempt_id),
                     category, cause_hint, module_prefix=module_prefix,
-                    role=role, archive_subdir=archive_subdir,
+                    role=role, tested_commit=tested_commit,
+                    archive_subdir=archive_subdir,
                 )
                 archive_log_paths = [str(p) for p in arch_paths]
             except Exception as exc:
@@ -9892,7 +9914,7 @@ async def run_verification(
         # into the archive only when the category warrants it.
         try:
             summary_record = _build_summary_payload(
-                runs, category, cause_hint, role=role,
+                runs, category, cause_hint, role=role, tested_commit=tested_commit,
             )
             # A runner's worktree dies with it: the record also ships (task 14087).
             attempt_summaries = (AttemptSummary(module_prefix, summary_record),)

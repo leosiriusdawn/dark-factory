@@ -57,3 +57,27 @@ def conflict_event_payload(evidence: ConflictEvidence | None) -> dict[str, Any]:
     if evidence is None:
         return {}
     return evidence.to_event_payload()
+
+
+@dataclass(frozen=True)
+class StaleCandidate:
+    """A verified candidate whose branch has since gained content (task 3962).
+
+    ``verified_tip`` is the branch tip the candidate merged (its second
+    parent); ``live_tip`` is the tip the branch has now. Its verdict says
+    nothing about ``live_tip``.
+    """
+
+    verified_tip: str
+    live_tip: str
+
+    def to_event_payload(self) -> dict[str, str]:
+        """The runs.db fields a ``merge_finalized`` row of this red carries: both tips."""
+        return {'stale_verified_tip': self.verified_tip, 'stale_live_tip': self.live_tip}
+
+    def __post_init__(self) -> None:
+        if not self.verified_tip or not self.live_tip or self.verified_tip == self.live_tip:
+            raise ValueError(
+                'StaleCandidate needs two distinct non-empty tips: '
+                f'verified_tip={self.verified_tip!r}, live_tip={self.live_tip!r}'
+            )

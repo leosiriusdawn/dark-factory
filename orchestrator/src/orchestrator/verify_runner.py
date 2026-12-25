@@ -1815,8 +1815,10 @@ def _merge_pass_summary_payload(
 ) -> dict[str, Any]:
     """A remote merge GREEN's audit record: SCOPE (read from the spec, the single
     source of truth after task 2822 fix a — not the host config), RESULT, TIMING and
-    each command's C4 record."""
+    each command's C4 record. ``tested_commit`` names the commit tested under the
+    key every verify summary uses (task 3962); ``merge_sha`` stays for its readers."""
     return {
+        'tested_commit': merge_sha,
         'merge_sha': merge_sha,
         'runner': runner_name,
         'passed': result.passed,
@@ -1837,8 +1839,13 @@ def _task_pass_summary_payload(
     result: VerifyResult,
     duration_ms: int,
 ) -> dict[str, Any]:
-    """A remote task GREEN's audit record: identity, RESULT, TIMING, each command's C4 record and the spec's SCOPE."""
+    """A remote task GREEN's audit record: identity, RESULT, TIMING, each command's C4 record and the spec's SCOPE.
+
+    ``tested_commit`` names the commit tested under the key every verify
+    summary uses (task 3962); ``tip_sha`` stays for its readers.
+    """
     return {
+        'tested_commit': spec.tip_sha,
         'tip_sha': spec.tip_sha,
         'task_id': spec.task_id,
         'attempt_id': spec.attempt_id,
@@ -2423,7 +2430,7 @@ class RemoteRunner:
         result = outcome.result
         if archive is not None:
             archived = self._archive_verdict(
-                archive, outcome,
+                archive, outcome, merge_sha,
                 _merge_pass_summary_payload(self.name, spec, result, merge_sha, outcome.duration_ms),
             )
             result = dataclasses.replace(result, archive_log_paths=[str(path) for path in archived])
@@ -2498,7 +2505,7 @@ class RemoteRunner:
         )
         archived = (
             self._archive_verdict(
-                archive, outcome,
+                archive, outcome, spec.tip_sha,
                 _task_pass_summary_payload(self.name, spec, outcome.result, outcome.duration_ms),
             )
             if archive is not None else []
@@ -2884,18 +2891,19 @@ class RemoteRunner:
             _no_verdict_record_payload(self.name, self._ssh_host, sha, archive, outcome),
         )
         archived = [record] if record is not None else []
-        return archived + self._archive_remote_output(archive, outcome)
+        return archived + self._archive_remote_output(archive, outcome, sha)
 
     def _archive_verdict(
         self,
         archive: _RemoteArchiveTarget,
         outcome: _DispatchOutcome,
+        sha: str,
         pass_summary_payload: dict[str, Any],
     ) -> list[Path]:
         """Archive a parsed verdict; the files a reader of its archive_log_paths is pointed at.
 
-        A red archives its output (:meth:`_archive_remote_output`) and returns
-        those paths.  A green archives *pass_summary_payload* as its
+        A red archives its output (:meth:`_archive_remote_output`), its
+        summary naming *sha*, the commit dispatched, and returns those paths.  A green archives *pass_summary_payload* as its
         pass-summary (task 2822 fix c), then each attempt summary it shipped
         (:meth:`_archive_attempt_summaries`, task 14087), and returns the
         pass-summary path alone, or [] when that write failed.  Attempt
@@ -2904,13 +2912,13 @@ class RemoteRunner:
         task path.  Shared by :meth:`run_merge_verify` and :meth:`run_task_verify`.
         """
         if not outcome.result.passed:
-            return self._archive_remote_output(archive, outcome)
+            return self._archive_remote_output(archive, outcome, sha)
         pass_summary = self._archive_record(archive, 'pass-summary', pass_summary_payload)
         self._archive_attempt_summaries(archive, outcome.result)
         return [pass_summary] if pass_summary is not None else []
 
     def _archive_remote_output(
-        self, archive: _RemoteArchiveTarget, outcome: _DispatchOutcome,
+        self, archive: _RemoteArchiveTarget, outcome: _DispatchOutcome, sha: str,
     ) -> list[Path]:
         """Archive a remote run's output: its ssh stderr (task 1920), then its captured streams (task 1921)."""
         archived: list[Path] = []
@@ -2918,7 +2926,7 @@ class RemoteRunner:
             stderr_path = self._archive_failure_stderr(archive, outcome.ssh_stderr)
             if stderr_path is not None:
                 archived.append(stderr_path)
-        archived += self._archive_failure_streams(archive, outcome.result)
+        archived += self._archive_failure_streams(archive, outcome.result, sha)
         return archived
 
     def _archive_file(
@@ -3030,7 +3038,7 @@ class RemoteRunner:
         )
 
     def _archive_failure_streams(
-        self, archive: _RemoteArchiveTarget, result: VerifyResult,
+        self, archive: _RemoteArchiveTarget, result: VerifyResult, sha: str,
     ) -> list[Path]:
         """Archive *result*'s captured test/lint/type output streams under *archive*.
 
@@ -3052,6 +3060,8 @@ class RemoteRunner:
         The load-bearing distinguishability fields — ``timed_out``, ``category``,
         ``cause_hint`` — are threaded from the real VerifyResult so summary.json can
         distinguish infra_timeout from test_failure without re-running (task 1921 goal).
+        The summary's ``tested_commit`` is *sha*, the commit this runner dispatched
+        (task 3962).
         ``leg_resources`` lists the C4 record of each command of that leg (task 10459),
         or is None when the result carries no records: a stream stands for every
         command of its leg, never for one. A leg with no output stream (a green
@@ -3106,6 +3116,7 @@ class RemoteRunner:
                 result.cause_hint,
                 module_prefix=f'remote-{self.name}',
                 role=archive.role,
+                tested_commit=sha,
                 archive_subdir=archive.subdir,
             )
         except Exception as exc:

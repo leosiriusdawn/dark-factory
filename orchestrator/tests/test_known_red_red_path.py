@@ -119,7 +119,7 @@ class _Scene:
             'git_ops': self.git_ops, 'req': self.req, 'verifier': self.verifier, 'timeouts': {}, 'max_timeouts': 3,
             'event_store': self.book_scene.event_store, 'escalation_queue': self.book_scene.escalations,
             'dry_run_handles': self.dry_runs, 'main_health_probe_handles': self.probes,
-            'merge_base_sha': None, 'main_sha': None, 'origin_is_local': True, 'own_members': 1,
+            'merge_base_sha': None, 'main_sha': None, 'merge_sha': None, 'origin_is_local': True, 'own_members': 1,
             'root_commit': ROOT, 'known_red': self.handles() if with_book else None, 'facts': _facts(*checks),
             'member_task_ids': frozenset({self.req.task_id}),
         }

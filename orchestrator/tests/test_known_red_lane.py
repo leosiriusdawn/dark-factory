@@ -97,7 +97,8 @@ class _Scene:
         return RedVerifyContext(
             git_ops=self.git_ops, req=self.req, verifier=self.verifier, timeouts={}, max_timeouts=3,
             event_store=self.events, escalation_queue=None, dry_run_handles=self.dry_runs,
-            main_health_probe_handles=self.probes, merge_base_sha=None, main_sha=None, origin_is_local=True,
+            main_health_probe_handles=self.probes, merge_base_sha=None, main_sha=None, merge_sha=None,
+            origin_is_local=True,
             own_members=own_members, root_commit=ROOT, known_red=handles, facts=_FACTS,
         )
 

@@ -3,8 +3,10 @@
 :func:`red_verify_outcome` answers one question for a verify that did not
 pass: which blocked outcome, with which frozen reason prefix, does this
 failure earn?  The arms run in a fixed order -- flock-worktree contention,
-the unscoped type-check gate, persistent ENOSPC, persistent infra-transient,
-a pre-existing main-HEAD break, and finally the task-fault outcome with its
+a stale candidate (a red single with no infra cause whose branch has moved
+past the tip the candidate merged, task 3962), the unscoped type-check gate,
+persistent ENOSPC, persistent infra-transient, a pre-existing main-HEAD
+break, and finally the task-fault outcome with its
 failing-id, merge-skew, timeout loop-breaker, dry-run and deferred main-health
 enrichments.  An entry that carries other requests (a red batch's owner)
 spawns no dry run and no main-health probe: the culprit scan decides who
@@ -55,9 +57,10 @@ from orchestrator.merge_lane.main_health_probe import (
     classify_main_health_red,
     spawn_main_health_probe,
 )
-from orchestrator.merge_lane.outcome_facts import MergeBlockCategory
+from orchestrator.merge_lane.outcome_facts import MergeBlockCategory, StaleCandidate
 from orchestrator.merge_lane.ports import VerifyPort
 from orchestrator.merge_lane.root_control import FileCheck, red_test_modules
+from orchestrator.merge_lane.stale_candidate import overtaken_candidate
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest
 from orchestrator.unblock_types import BlockClass
 from orchestrator.verify import (
@@ -501,7 +504,9 @@ class RedVerifyContext:
     for every caller but the worker's lane verify, which makes the dry-run
     spawn a no-op and runs the main-health probe synchronously.
     *merge_base_sha* and *main_sha* are the dispatch-time base facts; both
-    must be set for merge-skew attribution to run.  *origin_is_local* records
+    must be set for merge-skew attribution to run.  *merge_sha* is the
+    verified candidate; ``None`` skips the stale-candidate check
+    (:meth:`overtaken`, task 3962).  *origin_is_local* records
     (but never steers by) where the verify ran (task 2565).  *on_main_probe_answer*
     is told main's probe answer, synchronous or deferred (the merge test schedule's would-leaks).  *own_members*
     counts the requests the verified entry carries as its own; an owner of
@@ -521,6 +526,7 @@ class RedVerifyContext:
     main_health_probe_handles: MainHealthProbeHandles | None
     merge_base_sha: str | None
     main_sha: str | None
+    merge_sha: str | None
     origin_is_local: bool
     own_members: int = 1
     on_main_probe_answer: ProbeAnswer | None = None
@@ -542,6 +548,14 @@ class RedVerifyContext:
     def investigates_owner(self) -> bool:
         """Whether this red earns its owner a dry run and a main-health probe: a red single does."""
         return self.own_members < 2
+
+    async def overtaken(self) -> StaleCandidate | None:
+        """The candidate's tips when its branch has moved past the tip it merged; None for a batch owner or no *merge_sha*."""
+        if not self.investigates_owner or self.merge_sha is None:
+            return None
+        return await overtaken_candidate(
+            self.git_ops, merge_sha=self.merge_sha, branch=self.req.branch.full_name,
+        )
 
     def bump_timeouts(self, exhausted_message: str) -> None:
         """Count one more consecutive timeout; warn *exhausted_message* once the budget is spent."""
@@ -649,6 +663,15 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
             failure_category=verify.category,
         )
 
+    # Stale candidate (task 3962): the branch has moved past the tip this
+    # candidate merged, so the red says nothing about the branch as it is now.
+    # Infra reds blame no branch and keep their own routing; every arm below
+    # either blames the branch or spends a probe on a tree nobody will land.
+    if infra is None:
+        stale = await ctx.overtaken()
+        if stale is not None:
+            return _stale_candidate_outcome(verify, stale, ctx.req.branch.full_name)
+
     # Unscoped-gate sentinel: check this BEFORE the ENOSPC guard because the
     # sentinel's type_output field carries type-check output (gate.detail) that
     # could contain disk-full markers and be misclassified as transient-infra.
@@ -707,6 +730,23 @@ async def red_verify_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> Mer
     if main_health_outcome is not None:
         return main_health_outcome
     return await _task_fault_outcome(verify, ctx)
+
+
+def _stale_candidate_outcome(verify: VerifyResult, stale: StaleCandidate, branch: str) -> MergeOutcome:
+    """The blocked outcome of a red on a candidate *branch* has moved past: no dry run, probe or disposition."""
+    return MergeOutcome(
+        'blocked',
+        reason=(
+            f'Post-merge verification failed on a stale candidate: {branch} was '
+            f'verified at {stale.verified_tip} but has since moved to '
+            f'{stale.live_tip}, so this red says nothing about the live tip. '
+            f'{verify.summary} [category: {verify.category}]'
+        ),
+        failure_category=verify.category,
+        failure_cause_hint=verify.cause_hint,
+        block_category=MergeBlockCategory.POST_MERGE_VERIFY,
+        stale_candidate=stale,
+    )
 
 
 def _unscoped_gate_outcome(verify: VerifyResult, ctx: RedVerifyContext) -> MergeOutcome:

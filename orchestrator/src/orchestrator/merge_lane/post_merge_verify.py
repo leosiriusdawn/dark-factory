@@ -1086,7 +1086,7 @@ class _PostMergeVerify:
             event_store=self.event_store, escalation_queue=self.escalation_queue,
             dry_run_handles=self.dry_run_handles,
             main_health_probe_handles=self.main_health_probe_handles,
-            merge_base_sha=self.merge_base_sha, main_sha=self.main_sha,
+            merge_base_sha=self.merge_base_sha, main_sha=self.main_sha, merge_sha=self.merge_sha or None,
             origin_is_local=self.runner is None or getattr(self.runner, 'is_local', True),
             own_members=self.chain_items,
             on_main_probe_answer=(

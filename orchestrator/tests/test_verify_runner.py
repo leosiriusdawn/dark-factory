@@ -10107,6 +10107,38 @@ class TestRemoteRunnerStreamArchival:
         assert 'timed_out' in summary, 'Summary missing timed_out'
         assert 'commands' in summary, 'Summary missing commands'
 
+    async def test_a_red_summary_names_the_merge_sha_it_dispatched(self, tmp_path):
+        fail_result = VerifyResult(
+            passed=False, test_output='FAILED TESTS', lint_output='', type_output='',
+            summary='1 failed', category='test_failure', cause_hint='',
+        )
+        runner, _ = self._make_runner(fail_result)
+
+        await runner.run_merge_verify(
+            'abc123', _make_spec(), task_id='1921', archive_root=tmp_path,
+        )
+
+        import json as _json
+        summary_files = list((tmp_path / '1921').glob('attempt-1.remote-leo-laptop.summary-*.json'))
+        assert len(summary_files) == 1, f'Expected 1 summary, got {summary_files}'
+        summary = _json.loads(summary_files[0].read_text(encoding='utf-8'))
+        assert summary['tested_commit'] == 'abc123'
+
+    async def test_a_green_pass_summary_names_the_merge_sha_it_dispatched(self, tmp_path):
+        """A pass-summary names its commit under the key every summary uses (task 3962)."""
+        runner, _ = self._make_runner(VerifyResult(
+            passed=True, test_output='', lint_output='', type_output='', summary='ok',
+        ))
+
+        await runner.run_merge_verify(
+            'abc123', _make_spec(), task_id='1921', archive_root=tmp_path,
+        )
+
+        import json as _json
+        [pass_summary] = list((tmp_path / '1921').glob('*.pass-summary-*.json'))
+        payload = _json.loads(pass_summary.read_text(encoding='utf-8'))
+        assert payload['tested_commit'] == payload['merge_sha'] == 'abc123'
+
     # (c) passing result → no archive dir
     async def test_passing_result_writes_no_stream_files(self, tmp_path):
         """Passing remote verify (passed=True) → no failure stream logs / summary.

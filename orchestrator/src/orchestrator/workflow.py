@@ -15008,6 +15008,18 @@ class TaskWorkflow:
                     f'without escalation'
                 )
                 return self._observed_terminal_outcome(status)
+        # Stale candidate (task 3962): the lane verified a branch tip the
+        # branch has since moved past, so the red says nothing about the live
+        # tip. The merge phase's REQUEUED arm resubmits, and the merge worker
+        # builds a fresh candidate from the live ref. It is one of
+        # max_merge_retries, so a branch that keeps moving cannot loop.
+        if merge_phase and result.stale_candidate is not None:
+            logger.info(
+                'Task %s: the lane verified task branch tip %s, but the branch has moved to %s; '
+                're-verifying at the new tip',
+                self.task_id, result.stale_candidate.verified_tip, result.stale_candidate.live_tip,
+            )
+            return WorkflowOutcome.REQUEUED
         # Drop-guard short-circuit: a real merger-drop is the human-judgement
         # case the gate exists for.  Steward mediation (e.g. mutating plan.json
         # to silence the gate) would undermine the safeguard, so skip the L0

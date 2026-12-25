@@ -90,7 +90,8 @@ class _Scene:
             git_ops=self.git_ops, req=self.req, verifier=self.verifier, timeouts={}, max_timeouts=3,
             event_store=self.events, escalation_queue=None, dry_run_handles=self.dry_runs,
             main_health_probe_handles=self.probes if deferred else None,
-            merge_base_sha=None, main_sha=None, origin_is_local=True, own_members=own_members,
+            merge_base_sha=None, main_sha=None, merge_sha=None, origin_is_local=True,
+            own_members=own_members,
         )
 
     def spawned(self) -> set[asyncio.Task]:
@@ -132,6 +133,14 @@ class TestARedBatchOwnerInvestigatesNothing:
         assert len(scene.dry_runs.background_tasks) == 1
         assert len(scene.probes.background_tasks) == 1
         assert len(scene.verifier.investigations) == 1
+
+    async def test_a_red_single_with_no_merge_sha_is_never_called_stale(self, scene: _Scene) -> None:
+        """merge_sha=None skips the stale-candidate check (task 3962), as absent base facts skip skew."""
+        out = await _blocked_outcome(_TEST_FAILURE, scene.context(own_members=1))
+
+        assert out.stale_candidate is None
+        assert len(scene.dry_runs.background_tasks) == 1
+        assert len(scene.probes.background_tasks) == 1
 
     @pytest.mark.parametrize(('own_members', 'investigations'), [(2, 0), (1, 1)], ids=['batch', 'single'])
     async def test_the_unscoped_gate_arm_spawns_a_dry_run_only_for_a_single(
