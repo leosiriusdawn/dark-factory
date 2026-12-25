@@ -599,13 +599,13 @@ async def chain_telemetry_in_window(
     window_start_iso: str,
     window_end_iso: str,
 ) -> ChainTelemetry:
-    """Summarise merge_verify and merge_finalized events inside the half-open window.
+    """Summarise merge_verify, merge_finalized, merge_observation and merge_attempt events inside the half-open window.
 
     The read is shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window,
-    the windowed reader the dashboard's Merge Queue tab shares: both event types
-    over one run-agnostic ``window_start <= timestamp < window_end`` window, so
-    the items-landed numerator and the deep-verify denominator cover the same
-    span across fleet redeploys. Half-open because harness passes the previous
+    the windowed reader the dashboard's Merge Queue tab shares: all four event
+    types over one run-agnostic ``window_start <= timestamp < window_end``
+    window, so every numerator and its denominator cover the same span across
+    fleet redeploys. Half-open because harness passes the previous
     window's end as the next start, so consecutive digests tile and a boundary
     row counts once.
 

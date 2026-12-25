@@ -15,9 +15,9 @@ home, and this module holds no SQL text of its own.
   newest first;
 - :func:`train_throughput_counts` counts ``train_merged`` and
   ``merge_attempt`` rows in one statement;
-- :func:`chain_telemetry_in_window` summarises ``merge_verify`` and
-  ``merge_finalized`` payloads through
-  shared/src/shared/chain_telemetry.py::summarize_chain_telemetry;
+- :func:`chain_telemetry_in_window` summarises ``merge_verify``,
+  ``merge_finalized``, ``merge_observation`` and ``merge_attempt`` payloads
+  through shared/src/shared/chain_telemetry.py::summarize_chain_telemetry;
 - :func:`merge_verify_activity_in_window` reads the newest rows of each of
   :data:`MERGE_VERIFY_ACTIVITY` with their window totals, composing over
   shared/src/shared/runs_read/events.py::newest_events_per_type, as
@@ -248,30 +248,41 @@ def train_throughput_counts(
     )
 
 
+_CHAIN_TELEMETRY_TYPES: tuple[EventType, ...] = (
+    EventType.merge_verify,
+    EventType.merge_finalized,
+    EventType.merge_observation,
+    EventType.merge_attempt,
+)
+
+
 def _chain_telemetry(events: list[EventRow]) -> ChainTelemetry:
     payloads: dict[EventType | str, list[Mapping[str, object]]] = {
-        EventType.merge_verify: [], EventType.merge_finalized: [],
+        event_type: [] for event_type in _CHAIN_TELEMETRY_TYPES
     }
     for event in events:
+        if event.event_type is EventType.merge_attempt:
+            _merge_attempt(event)
         payloads[event.event_type].append(event.data)
     return summarize_chain_telemetry(
         payloads[EventType.merge_verify], payloads[EventType.merge_finalized],
+        merge_observation_data=payloads[EventType.merge_observation],
+        merge_attempt_data=payloads[EventType.merge_attempt],
     )
 
 
 def chain_telemetry_in_window(
     *, since: datetime, until: datetime | None = None,
 ) -> RunsQuery[ChainTelemetry]:
-    """The window's deep-chain telemetry: its ``merge_verify`` and ``merge_finalized``
-    payloads, in id order, summarised by summarize_chain_telemetry.
+    """The window's deep-chain telemetry: its ``merge_verify``, ``merge_finalized``,
+    ``merge_observation`` and ``merge_attempt`` payloads, in id order, summarised
+    by summarize_chain_telemetry.
 
-    Both types are read over the one window, so the items-landed numerator and
-    the deep-verify denominator cover the same span.
+    All four types are read over the one window, so every numerator and its
+    denominator cover the same span. A ``merge_attempt`` row is decoded first,
+    so one the producer could not have written is named.
     """
-    return _over_events(
-        [EventType.merge_verify, EventType.merge_finalized], _chain_telemetry,
-        since=since, until=until,
-    )
+    return _over_events(_CHAIN_TELEMETRY_TYPES, _chain_telemetry, since=since, until=until)
 
 
 MERGE_VERIFY_ACTIVITY: tuple[EventType, ...] = (

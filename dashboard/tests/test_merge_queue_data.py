@@ -1900,7 +1900,10 @@ class TestBuildPerProjectMergeQueue:
         return result[store.label]
 
     async def test_an_attempt_with_no_outcome_is_unknown_naming_its_row(self, tmp_path):
-        """The producer always records an outcome, so a row without one is named, not counted."""
+        """The producer always records an outcome, so a row without one is named, not counted.
+
+        The chains read summarises merge_attempt rows too (task 7925), so it names the row as well.
+        """
         project = await self._build_over(tmp_path, [
             _attempt(5, 'done', 100),
             {'event_type': 'merge_attempt', 'timestamp': ATTEMPTS_NOW - timedelta(minutes=4), 'data': {}},
@@ -1909,7 +1912,7 @@ class TestBuildPerProjectMergeQueue:
         ], now=ATTEMPTS_NOW)
 
         assert_unread(project['attempts'], ATTEMPTS_NOW, 'merge attempts', 'events row 2', 'no outcome')
-        fresh_read(project['chains'], ATTEMPTS_NOW)
+        assert_unread(project['chains'], ATTEMPTS_NOW, 'deep-chain telemetry', 'events row 2', 'no outcome')
 
     async def test_a_train_merged_whose_members_are_not_a_list_is_unknown_naming_its_row(self, tmp_path):
         now = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)
