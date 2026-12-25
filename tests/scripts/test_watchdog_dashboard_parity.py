@@ -24,7 +24,7 @@ from collections.abc import Callable
 import _watchdog_dashboard_parity as parity
 import pytest
 from fake_watchdog_host import FakeHost, offline_urlopen
-from shared.fleet_coordination import SUPERVISION_STATE, resolve
+from shared.fleet_coordination import FLEET_DEPLOY_CLOCK, SUPERVISION_STATE, resolve
 from systemd_doubles import recording_journal
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -533,7 +533,7 @@ def test_unit_parity_clock_is_none_of_the_watchdogs_clocks(
     wdog = _load_watchdog()
 
     assert parity.unit_parity_clock_path(wdog.REPO_DIR) not in {
-        wdog.FLEET_DEPLOY_CLOCK_PATH,
+        str(resolve(FLEET_DEPLOY_CLOCK)),
         wdog.FM_DEPLOY_CLOCK_PATH,
         str(resolve(SUPERVISION_STATE["fused-memory"])),
     }
@@ -706,10 +706,7 @@ def test_cli_report_runs_no_mutating_pass_including_unit_parity(
     monkeypatch.setattr(wdog, "report", lambda _host: 0)
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
     monkeypatch.setattr(parity, "unit_parity_verdict", lambda _repo_dir: ("parity", ""))
-    for name in (
-        "staleness_pass",
-        "unit_parity_pass",
-    ):
+    for name in ("unit_parity_pass",):
         monkeypatch.setattr(
             wdog,
             name,
