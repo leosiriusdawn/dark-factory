@@ -19,7 +19,6 @@ from _delivered_check_fixtures import (
     script_check,
 )
 
-from orchestrator import git_ops
 from orchestrator.delivered_check_flips import CheckFlip, CheckOwner, detect_check_flips
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.medium]
@@ -31,6 +30,15 @@ ABSENT_PATTERN = 'NOT_ANYWHERE_IN_THE_TREE'
 @pytest.fixture
 def repo(tmp_path: Path) -> MarkerRepo:
     return MarkerRepo(tmp_path / 'repo', branch=BRANCH)
+
+
+async def _real_git(argv: list[str]) -> tuple[int, str, str]:
+    """A wrapper runner's real side: the subprocess, returned as (rc, stdout, stderr)."""
+    proc = await asyncio.create_subprocess_exec(
+        *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    return (-1 if proc.returncode is None else proc.returncode), out.decode(), err.decode()
 
 
 def _scoped_grep(name: str = 'tree-check-variant', pattern: str = MARKER_TOKEN) -> dict[str, Any]:
@@ -109,7 +117,7 @@ async def test_an_errored_base_evaluation_is_no_flip(repo: MarkerRepo) -> None:
     async def base_grep_errors(argv: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
         if 'grep' in argv and base in argv:
             return 2, '', 'fatal: simulated'
-        return await git_ops._run(argv, *args, **kwargs)
+        return await _real_git(argv)
 
     assert await _detect(repo, [_owner('8810', _scoped_grep())], head, runner=base_grep_errors) == ()
 
@@ -120,7 +128,7 @@ async def test_a_hung_head_evaluation_is_no_flip(repo: MarkerRepo) -> None:
     async def head_grep_hangs(argv: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
         if 'grep' in argv and head in argv:
             await asyncio.sleep(5)
-        return await git_ops._run(argv, *args, **kwargs)
+        return await _real_git(argv)
 
     flips = await _detect(
         repo, [_owner('8810', _scoped_grep())], head, runner=head_grep_hangs, check_timeout_secs=0.2,
@@ -146,7 +154,7 @@ async def test_a_scoped_check_the_landing_does_not_touch_is_never_evaluated(repo
 
     async def recording(argv: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
         calls.append(list(argv))
-        return await git_ops._run(argv, *args, **kwargs)
+        return await _real_git(argv)
 
     await _detect(repo, [_owner('8810', _scoped_grep())], head, runner=recording)
 
