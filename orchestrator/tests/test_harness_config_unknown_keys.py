@@ -28,6 +28,7 @@ from orchestrator.config import (
     ConfigIgnoredKey,
     ConfigUnknownKey,
     OrchestratorConfig,
+    VerifyRunnerConfig,
     census_config_keys,
 )
 from orchestrator.harness import Harness
@@ -164,8 +165,8 @@ async def test_none_queue_is_noop(tmp_path: Path):
 # --- reload_config surfaces the census ---------------------------------------
 
 
-def _no_remote_runner(host: str):
-    raise AssertionError(f'no remote verify host is configured, yet a runner for {host!r} was asked for')
+def _no_remote_runner(entry: VerifyRunnerConfig):
+    raise AssertionError(f'no remote verify host is configured, yet a runner for {entry.name!r} was asked for')
 
 
 def _reload_harness(tmp_path):

@@ -35,7 +35,7 @@ from _poll_responsive import poll_responsive
 from _task_verify_fixtures import VERIFY_MODULE, seed_task_branch_repo
 from shared.verify_admission import acquire_task_slot
 
-from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig
+from orchestrator.config import GitConfig, ModuleConfig, OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher, TaskVerifyPolicy
@@ -445,6 +445,13 @@ def _config(tmp_path: Path, *, concurrent: bool, **overrides: Any) -> Orchestrat
     return OrchestratorConfig(**fields)
 
 
+def _host_entry(name: str) -> VerifyRunnerConfig:
+    return VerifyRunnerConfig(
+        name=name, ssh_host=f'{name}.local', git_remote=f'{name}-remote',
+        df_checkout_path=f'/home/{name}/dark-factory',
+    )
+
+
 def _rig(
     tmp_path: Path,
     *,
@@ -481,7 +488,8 @@ def _rig(
     unavailable: list[tuple[str, RunnerUnavailable]] = []
     bench_hooks: list[Callable[[str], object]] = []
 
-    def runner_for(host: str):
+    def runner_for(entry: VerifyRunnerConfig):
+        host = entry.name
         remote = remotes[host]
         return gated_remote_runner(
             host, f'{host}.local', f'{host}-remote', repo,
@@ -495,7 +503,7 @@ def _rig(
             hook(host)
 
     pool = HostPool(
-        hosts, runner_for=runner_for, quarantine=quarantine,
+        [_host_entry(host) for host in hosts], runner_for=runner_for, quarantine=quarantine,
         on_unavailable=on_unavailable, probe_sleep=_no_sleep,
     )
     git_ops = _PausableGitOps(GitConfig(main_branch='main'), repo)

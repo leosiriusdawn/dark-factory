@@ -868,8 +868,8 @@ def _local_runner() -> object:
     return object()
 
 
-def _no_turn_runner(name: str) -> RemoteRunner:
-    raise AssertionError(f'no task turn is dispatched to {name!r} here')
+def _no_turn_runner(entry: VerifyRunnerConfig) -> RemoteRunner:
+    raise AssertionError(f'no task turn is dispatched to {entry.name!r} here')
 
 
 @pytest.fixture
@@ -896,7 +896,7 @@ async def test_a_host_draining_below_the_floor_is_benched_as_power_on_both_tiers
     assert lease is not None and lease.is_local
     assert lease.reason is RunnerReason.REMOTE_QUARANTINED
     pool = HostPool(
-        (_HOST,), runner_for=_no_turn_runner, quarantine=shared,
+        [_runner_entry(_HOST)], runner_for=_no_turn_runner, quarantine=shared,
         on_unavailable=gated.quarantine.bench,
     )
     assert pool.policy(_HOST, OrchestratorConfig(project_root=gated.tmp_path)).slots == 0
