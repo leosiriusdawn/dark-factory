@@ -145,14 +145,12 @@ class StewardMetrics:
     # failover retry INSIDE one `invoke_with_cap_retry` call, which `invocations`
     # cannot see because that counter is bumped only after the whole retry loop
     # returns.  Between pool-cooldown attempts (<= _MAX_CAP_COOLDOWN_SECS,
-    # 300s) this tick keeps a HEALTHY steward visible.  A gate park on a frozen
-    # pool or a backend-window wait dispatches nothing, so it never ticks this;
-    # such a wait is seen through `limit_waits` below instead.  See
+    # 300s) this tick keeps a HEALTHY steward visible.  See
     # orchestrator/workflow.py::TaskWorkflow._steward_progress_counter, whose
     # idle-window refresh consumes this.
     subprocess_attempts: int = 0
-    # Time spent in usage-limit waits (cap windows, frozen-pool parks, reserve
-    # waits), read live by orchestrator/workflow.py::TaskWorkflow._steward_limit_waited_secs.
+    # Usage-limit waits, which never tick the counters above; see
+    # orchestrator/workflow.py::TaskWorkflow._steward_limit_waited_secs.
     limit_waits: TimeLedger = field(
         default_factory=lambda: TimeLedger(time.monotonic), compare=False, repr=False,
     )
@@ -898,12 +896,9 @@ class TaskSteward:
         makes the signal sound across pool cooldowns: there the longest gap
         between two ticks is one cooldown plus one enforced invocation ceiling
         (``timeouts.steward``), inside the waiter's
-        ``timeouts.steward + steward_completion_timeout`` window.  A gate park
-        on a frozen pool (shared/usage_gate.py::UsageGate.invoke_slot) or a
-        backend-window wait (shared/cli_invoke.py::invoke_with_cap_retry)
-        dispatches nothing and so never ticks here, however long it lasts; the
-        waiter sees it through ``metrics.limit_waits``, which
-        :meth:`_invoke_with_session` binds around the whole loop.
+        ``timeouts.steward + steward_completion_timeout`` window.  Usage-limit
+        waits never tick here; see
+        ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._steward_limit_waited_secs``.
 
         Kwargs are forwarded verbatim to :func:`invoke_agent` — including the
         ``backend`` kwarg that ``invoke_with_cap_retry`` (shared/cli_invoke.py)
@@ -1032,8 +1027,6 @@ class TaskSteward:
                 # metrics.subprocess_attempts once per subprocess attempt so a
                 # steward between this loop's pool-cooldown attempts stays visibly
                 # ALIVE to the ESCALATED waiter's idle window (task 3170, fix D4).
-                # A gate park or backend-window wait dispatches nothing; it is
-                # seen through metrics.limit_waits, bound around this call.
                 invoke_fn=self._invoke_agent_counted,
                 config_dir=self._config_dir,
                 backend=self.config.backends.steward,

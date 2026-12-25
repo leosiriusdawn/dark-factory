@@ -5599,9 +5599,8 @@ class TaskWorkflow:
         ``steward_max_attempts + steward_max_timeouts_per_escalation`` windows
         for a steward that keeps invoking its agent without resolving — bounded
         by the steward's own attempt ceilings, not by a single window.  The
-        hold also lasts while the steward waits out a usage limit, bounded by
-        the shared cap patience
-        (``shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS``).  What
+        hold also lasts while the steward waits out a usage limit (see
+        :meth:`_steward_limit_waited_secs`).  What
         this method adds is that the gate never buys a SECOND wait, and the
         expiry park reports the MEASURED elapsed time rather than the
         configured window (review amendment).  Two deliberate divergences from
@@ -5635,9 +5634,8 @@ class TaskWorkflow:
         # Measure the ACTUAL wall clock the wait consumed.  The derived window
         # below is only the IDLE deadline: _wait_for_resolution REFRESHES it by
         # another full window every time _steward_progress_counter() or
-        # _steward_limit_waited_secs() advances, so a steward that keeps
-        # invoking its agent, or waits out a usage limit, can hold this slot
-        # for N windows.  Reporting the configured window as if it
+        # _steward_limit_waited_secs() advances, so a steward can hold this
+        # slot for N windows.  Reporting the configured window as if it
         # were the elapsed time would hand the human triaging the park a number
         # several multiples smaller than reality (review amendment).
         _wait_started = asyncio.get_event_loop().time()
@@ -18089,14 +18087,11 @@ class TaskWorkflow:
           behind a single return, so the progress
           signal MUST tick per subprocess attempt rather than per completed
           invocation — which is exactly what ``metrics.subprocess_attempts``
-          does (review fix D4) between pool-cooldown attempts.  A gate park on
-          a frozen pool or a backend-window wait dispatches nothing, so no
-          tick marks it; it is seen instead as advancing limit-wait time
-          (:meth:`_steward_limit_waited_secs`), and while it lasts the bound
-          is the shared cap patience
-          (``shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS``),
-          not this window.  Without either signal, a capped steward reads as
-          silent for hours and this backstop kills a working producer.
+          does (review fix D4) between pool-cooldown attempts.  Usage-limit
+          waits, which never tick, are covered by
+          :meth:`_steward_limit_waited_secs`.  Without either signal, a capped
+          steward reads as silent for hours and this backstop kills a working
+          producer.
         - ``steward_completion_timeout`` is kept in its DOCUMENTED role
           (config.py:211-222 — the post-invocation drain grace) as the slack
           for the steward to publish/dismiss after its invocation returns or
@@ -18207,9 +18202,7 @@ class TaskWorkflow:
         #                                cooldowns stack MORE subprocesses
         #                                behind one _invoke_with_session call;
         #                                the per-attempt progress tick (review
-        #                                fix D4) keeps them visible, and the
-        #                                steward's limit-wait time keeps a
-        #                                park or backend-window wait visible.
+        #                                fix D4) keeps them visible.
         #   steward_completion_timeout   kept in its DOCUMENTED role
         #                                (config.py:211-222, the post-invocation
         #                                drain grace) as the slack for the
@@ -18234,12 +18227,8 @@ class TaskWorkflow:
         # The same argument covers the cap-retry tail (review fix D4): the
         # counter ticks per SUBPROCESS attempt, so a steward waiting out pool
         # cooldowns keeps refreshing instead of being mistaken for a dead
-        # producer and killed mid-work.  A gate park on a frozen pool or a
-        # backend-window wait dispatches nothing and never ticks; its
-        # limit-wait time advances instead, and the shared cap patience
-        # (shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS)
-        # bounds it.  Only an ADVANCE extends: a wait that has ended stops
-        # advancing, so a steward silent after it is given up on next time.
+        # producer and killed mid-work.  Usage-limit waits never tick; see
+        # TaskWorkflow._steward_limit_waited_secs.
         window = self.config.timeouts.steward + self.config.steward_completion_timeout
         last_progress = self._steward_progress_counter()
         last_limit_waited = self._steward_limit_waited_secs()
@@ -22197,10 +22186,8 @@ class TaskWorkflow:
           the retry loop is patient, and the waiter would kill a healthy steward
           mid-work.  Ticking per ATTEMPT caps the longest legitimate silence
           at one cooldown plus one enforced ``timeouts.steward`` ceiling, which
-          fits inside the waiter's window — but only for pool cooldowns.  A
-          gate park on a frozen pool or a backend-window wait dispatches
-          nothing and never ticks; :meth:`_steward_limit_waited_secs` is the
-          signal for those.
+          fits inside the waiter's window — but only for pool cooldowns.
+          Usage-limit waits never tick; see :meth:`_steward_limit_waited_secs`.
 
         Both counters are monotonically non-decreasing, so their sum is too —
         which is all the caller's ``progress > last_progress`` comparison
@@ -22234,12 +22221,27 @@ class TaskWorkflow:
         """Seconds the steward has spent waiting out usage limits, or ``None``
         when no such signal is available.
 
-        Reads ``metrics.limit_waits``
+        This is the one normative statement of how a steward's usage-limit
+        waits stay visible to the ESCALATED waiter; other sites point here.
+        A gate park on a frozen pool
+        (``shared/src/shared/usage_gate.py::UsageGate.invoke_slot``, and the
+        scoped park and reserve wait alike) or a backend-window wait
+        (``shared/src/shared/cli_invoke.py::invoke_with_cap_retry``)
+        dispatches no subprocess, so no tick of
+        :meth:`_steward_progress_counter` marks it, however long it lasts.
+        Each such wait opens a ``SpanKind.LIMIT_WAIT`` span on
+        ``metrics.limit_waits``
         (``orchestrator/src/orchestrator/steward.py::StewardMetrics``), the
-        ledger the steward binds around its cap-retry loop.  Its total
-        includes an open wait, so it keeps advancing for as long as a park or
-        a backend-window wait lasts, though neither dispatches anything.  No
-        steward, no metrics, or a value that is not a ``TimeLedger`` (a
+        ledger ``TaskSteward._invoke_with_session`` binds around its
+        cap-retry loop.  The ledger's total includes an open span, so it keeps
+        advancing for as long as the wait lasts, and
+        :meth:`_wait_for_resolution` extends its idle window on that advance.
+        While the wait lasts the bound is therefore the shared cap patience
+        (``shared/src/shared/cli_invoke.py::DEFAULT_CAP_WAIT_SANITY_SECS``),
+        not the idle window.  A wait that has ended stops advancing, so a
+        steward silent after it is given up on one window later.
+
+        No steward, no metrics, or a value that is not a ``TimeLedger`` (a
         ``MagicMock``, an older fake) gives ``None``.
         """
         metrics = getattr(self._steward, 'metrics', None)
