@@ -10,11 +10,23 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from shared.chain_telemetry import ChainBucket, ChainTelemetry
+from shared.chain_telemetry import (
+    ChainBucket,
+    ChainLandingSources,
+    ChainShare,
+    ChainTelemetry,
+    RedMainAttribution,
+)
 from test_digest import _make_digest_inputs
 
 import orchestrator.digest as digest
 from orchestrator.event_store import EventStore
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, plan_members
+from orchestrator.merge_lane.observation import ChainBuild, merge_observation_data, skipped_facts
+from orchestrator.merge_lane.rule_rates import start_rates
+from orchestrator.merge_lane.types import MergeOutcome, MergeRoute, TerminalOutcomeRecord
+from orchestrator.merge_lane.vouching_verdict import LandingAttribution
 
 _WINDOW_START = '2026-05-10T00:00:00+00:00'
 _WINDOW_END = '2026-05-10T23:59:59+00:00'
@@ -232,3 +244,108 @@ class TestRenderDigestChainTelemetrySection:
         chains = md.index(_SECTION)
         stale = md.index('## Stale lane assignments')
         assert rollup < chains < stale, md
+
+
+# ---------------------------------------------------------------------------
+# The deep-merge canary lines (task 7925), from rows the real constructors build
+
+
+def _eligible_observation(build: ChainBuild) -> dict:
+    """A merge_observation payload of a dispatch the batch rule planned."""
+    rule_plan = plan_members(
+        Candidate('req-1', Kind.NEW), [Candidate('req-2', Kind.NEW)],
+        start_rates(MergeEvidenceConfig()), caps=Caps(max_fresh=12, max_total=24), scanning=False,
+    )
+    return merge_observation_data(
+        observation_id='obs-1', request_id='req-1', merge_commit='m1', tree=None,
+        facts=skipped_facts(host='local'), rule_plan=rule_plan, chain_build=build,
+    )
+
+
+def _chain_landing(merge_sha: str, route: MergeRoute | None) -> dict:
+    """The merge_finalized payload of a request a chain walk landed at *merge_sha*."""
+    record = TerminalOutcomeRecord.of_outcome(
+        request_id=f'mr-{merge_sha}', task_id='t', branch='t', snapshot_tip=None, generation=1,
+        outcome=MergeOutcome('done', merge_sha=merge_sha).attributed(
+            LandingAttribution(landed_via_chain=1),
+        ),
+        lane=None, route=route,
+    )
+    return record.merge_finalized_data(absorbed_request_ids=[], queue_to_land_secs=None)
+
+
+def _seed_canary_rows(db_path: Path) -> None:
+    _seed_chain_events_db(db_path, [
+        (_in_window(1), 'run-a', 'merge_observation', _eligible_observation(ChainBuild(3, 3, None))),
+        (_in_window(2), 'run-a', 'merge_observation', _eligible_observation(ChainBuild(3, 1, None))),
+        (_in_window(3), 'run-a', 'merge_observation', _eligible_observation(ChainBuild(1, 1, None))),
+        (_in_window(4), 'run-a', 'merge_finalized', _chain_landing('A', MergeRoute.MCP)),
+        (_in_window(5), 'run-a', 'merge_finalized', _chain_landing('B', None)),
+        (_in_window(6), 'run-a', 'merge_attempt', {'outcome': 'main_health_red', 'main_sha': 'A'}),
+    ])
+
+
+def _line(section: str, pattern: str) -> bool:
+    return re.search(pattern, section, re.MULTILINE) is not None
+
+
+class TestDeepMergeCanaryLines:
+    def test_the_window_reads_the_canary_measures(self, tmp_path: Path) -> None:
+        db_path = tmp_path / 'events.db'
+        _seed_canary_rows(db_path)
+
+        telemetry = _read(db_path)
+
+        assert telemetry.share == ChainShare(
+            eligible_dispatches=3, chain_builds=1, build_fallbacks=1,
+        ), f'{telemetry.share=}'
+        assert dict(telemetry.chain_landing_sources.by_route) == {'mcp': 1}, f'{telemetry=}'
+        assert telemetry.chain_landing_sources.no_route == 1, f'{telemetry=}'
+        assert telemetry.red_mains == RedMainAttribution(red_mains=1, chain_attributed=1), (
+            f'{telemetry.red_mains=}'
+        )
+
+    def test_the_section_renders_the_canary_measures(self, tmp_path: Path) -> None:
+        db_path = tmp_path / 'events.db'
+        _seed_canary_rows(db_path)
+
+        section = _section(_render(_read(db_path)))
+
+        assert _line(
+            section,
+            r'^- Chain share of eligible dispatches: 33\.3% \(1/3\); planned but fell back: 1; '
+            r'unreadable observations: 0$',
+        ), section
+        assert _line(
+            section,
+            r'^- MCP singles landed via a chain: 1 \(chain landings by source: workflow 1, mcp 1; '
+            r'source unrecorded: 0\)$',
+        ), section
+        assert _line(
+            section,
+            r'^- Chain-attributed red mains: 1 of 1 red main SHAs \(red-main rows with no SHA: 0\)$',
+        ), section
+
+    def test_no_eligible_dispatch_renders_the_share_as_not_available(self) -> None:
+        section = _section(_render(ChainTelemetry(share=ChainShare(unreadable=2))))
+
+        assert _line(
+            section,
+            r'^- Chain share of eligible dispatches: n/a; planned but fell back: 0; '
+            r'unreadable observations: 2$',
+        ), section
+
+    def test_no_chain_landing_renders_zero_mcp_singles(self) -> None:
+        section = _section(_render(ChainTelemetry(
+            chain_landing_sources=ChainLandingSources(), red_mains=RedMainAttribution(),
+        )))
+
+        assert _line(
+            section,
+            r'^- MCP singles landed via a chain: 0 \(chain landings by source: workflow 0; '
+            r'source unrecorded: 0\)$',
+        ), section
+        assert _line(
+            section,
+            r'^- Chain-attributed red mains: 0 of 0 red main SHAs \(red-main rows with no SHA: 0\)$',
+        ), section
