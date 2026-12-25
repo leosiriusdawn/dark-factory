@@ -463,6 +463,27 @@ class TestBD2Completeness:
         assert disp.escalate_to_human is False
         assert disp.category is FailureCategory.NONE
 
+    def test_git_query_error_blocks_and_escalates_and_its_read_subclass_shares_the_row(self):
+        """A git query that could not answer is a BLOCK the journal names as such.
+
+        ``GitReadFailed`` raises from merge-lane reads; it inherits the row
+        rather than needing its own.
+        """
+        from orchestrator.git_run import GitQueryError
+        from orchestrator.merge_lane.git_read import GitReadFailed
+        from orchestrator.workflow_types import BlockClass, RequeueKind, _lookup_disposition
+
+        disp = _lookup_disposition(GitQueryError)
+
+        assert disp is not None
+        assert disp.requeue_kind is RequeueKind.BLOCK
+        assert disp.escalate_to_human is True
+        assert disp.counts_against_requeue_cap is True
+        assert disp.category is FailureCategory.NONE
+        assert disp.block_class is BlockClass.AGENT_FAILURE
+        assert disp.reason_prefix == 'Git query could not answer'
+        assert _lookup_disposition(GitReadFailed) == disp
+
     def test_lane_lock_self_owned_leak_requeues_loudly_without_counting_against_cap(
         self,
     ):
