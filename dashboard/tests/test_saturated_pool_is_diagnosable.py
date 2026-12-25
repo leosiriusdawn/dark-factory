@@ -71,12 +71,20 @@ class _SaturatedPoolTransport(httpx.AsyncBaseTransport):
     The message is empty because that is how httpcore raises it. A non-zero
     *host_stall_seconds* blocks the loop thread before raising, as a starved
     xdist worker does: the wall clock moves while the event loop cannot run.
+    A non-zero *pre_pool_stall_seconds* blocks it after every deadline armed
+    ahead of the request (the exchange ceiling in
+    ``dashboard/src/dashboard/data/mcp_client.py::_bounded_post``, the enclosing
+    deadline) and before the pool wait starts.
     """
 
-    def __init__(self, host_stall_seconds: float = 0.0) -> None:
+    def __init__(
+        self, host_stall_seconds: float = 0.0, *, pre_pool_stall_seconds: float = 0.0,
+    ) -> None:
         self._host_stall_seconds = host_stall_seconds
+        self._pre_pool_stall_seconds = pre_pool_stall_seconds
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        time.sleep(self._pre_pool_stall_seconds)
         await asyncio.sleep(request.extensions['timeout']['pool'])
         time.sleep(self._host_stall_seconds)
         raise httpx.PoolTimeout('')
@@ -105,6 +113,13 @@ async def saturated_client(fresh_mcp_sessions):
     """An ``httpx.AsyncClient`` over ``_SaturatedPoolTransport``."""
     async with httpx.AsyncClient(transport=_SaturatedPoolTransport()) as client:
         yield client
+
+
+def _starved_saturated_client() -> httpx.AsyncClient:
+    """An ``httpx.AsyncClient`` whose saturated pool is reached only after a host stall."""
+    return httpx.AsyncClient(
+        transport=_SaturatedPoolTransport(pre_pool_stall_seconds=_HOST_STALL_SECONDS),
+    )
 
 
 def _warnings(caplog: pytest.LogCaptureFixture, logger_name: str) -> list[str]:
@@ -224,14 +239,15 @@ async def test_metrics_memory_and_queue_samplers_name_pool_timeout(
 
 @pytest.mark.asyncio
 async def test_task_runtime_probe_names_pool_timeout_in_the_dashboard_fault_domain(
-    saturated_client, caplog,
+    fresh_mcp_sessions, caplog,
 ):
     with caplog.at_level(logging.WARNING):
-        result = await task_runtime.fetch_task_runtime(
-            saturated_client,
-            {'saturated': f'{_SATURATED_URL}/mcp'},
-            per_call_timeout=_FAST_BUDGET_SECONDS,
-        )
+        async with _starved_saturated_client() as client:
+            result = await task_runtime.fetch_task_runtime(
+                client,
+                {'saturated': f'{_SATURATED_URL}/mcp'},
+                per_call_timeout=_FAST_BUDGET_SECONDS,
+            )
 
     assert result['saturated'].offline_reason == 'deadline_exceeded', (
         "a saturated local pool is the DASHBOARD's fault domain (task 3517), "
@@ -245,12 +261,13 @@ async def test_task_runtime_probe_names_pool_timeout_in_the_dashboard_fault_doma
 
 
 @pytest.mark.asyncio
-async def test_merge_halt_probe_names_pool_timeout(saturated_client):
-    result = await merge_halt.get_merge_halt_status(
-        saturated_client,
-        {'saturated': f'{_SATURATED_URL}/mcp'},
-        per_call_timeout=_FAST_BUDGET_SECONDS,
-    )
+async def test_merge_halt_probe_names_pool_timeout(fresh_mcp_sessions):
+    async with _starved_saturated_client() as client:
+        result = await merge_halt.get_merge_halt_status(
+            client,
+            {'saturated': f'{_SATURATED_URL}/mcp'},
+            per_call_timeout=_FAST_BUDGET_SECONDS,
+        )
 
     entry = result['saturated']
     assert entry['offline'] is True
@@ -260,12 +277,13 @@ async def test_merge_halt_probe_names_pool_timeout(saturated_client):
 
 
 @pytest.mark.asyncio
-async def test_live_merge_queue_probe_names_pool_timeout(saturated_client):
-    result = await merge_queue.fetch_live_merge_queues(
-        saturated_client,
-        {'saturated': f'{_SATURATED_URL}/mcp'},
-        per_call_timeout=_FAST_BUDGET_SECONDS,
-    )
+async def test_live_merge_queue_probe_names_pool_timeout(fresh_mcp_sessions):
+    async with _starved_saturated_client() as client:
+        result = await merge_queue.fetch_live_merge_queues(
+            client,
+            {'saturated': f'{_SATURATED_URL}/mcp'},
+            per_call_timeout=_FAST_BUDGET_SECONDS,
+        )
 
     live = result['saturated']
     assert live['reachable'] is False
@@ -276,13 +294,14 @@ async def test_live_merge_queue_probe_names_pool_timeout(saturated_client):
 
 
 @pytest.mark.asyncio
-async def test_pins_probe_names_pool_timeout(saturated_client, caplog):
+async def test_pins_probe_names_pool_timeout(fresh_mcp_sessions, caplog):
     with caplog.at_level(logging.WARNING, logger=_PROBE_LOGGER):
-        result = await escalations.fetch_pins_recovery(
-            saturated_client,
-            {'saturated': f'{_SATURATED_URL}/mcp'},
-            per_call_timeout=_FAST_BUDGET_SECONDS,
-        )
+        async with _starved_saturated_client() as client:
+            result = await escalations.fetch_pins_recovery(
+                client,
+                {'saturated': f'{_SATURATED_URL}/mcp'},
+                per_call_timeout=_FAST_BUDGET_SECONDS,
+            )
 
     assert result == {'saturated': None}, 'an unread project is UNKNOWN, never an empty map'
     probe = _warnings(caplog, _PROBE_LOGGER)
