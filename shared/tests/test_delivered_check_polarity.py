@@ -37,7 +37,11 @@ import pytest
 from polarity_fixture_repo import commit_all, init_git_repo, run_git
 from pydantic import ValidationError
 
-from shared.delivered_check import MECHANICAL_CHECK_KINDS, DeliveredCheckMeta
+from shared.delivered_check import (
+    DEFAULT_SWEEP_CHECK_TIMEOUT_SECS,
+    MECHANICAL_CHECK_KINDS,
+    DeliveredCheckMeta,
+)
 from shared.delivered_check_polarity import (
     GATE_REF,
     CheckFinding,
@@ -440,6 +444,122 @@ class TestNonVacuityRule:
 
         assert [f.check_name for f in findings] == ['vacuous', 'also-vacuous']
         assert {f.code for f in findings} == {'vacuous_present'}
+
+
+# ---------------------------------------------------------------------------
+# TestScriptTimeoutAboveSweepBound (task 15423)
+# ---------------------------------------------------------------------------
+
+
+def _script_check(**overrides: object) -> dict[str, object]:
+    """A well-formed ``metadata.delivered_checks`` script entry, above the sweep bound."""
+    check: dict[str, object] = {
+        'name': 'slow',
+        'kind': 'script',
+        'script': 'scripts/x.sh',
+        'timeout_secs': DEFAULT_SWEEP_CHECK_TIMEOUT_SECS + 1,
+    }
+    check.update(overrides)
+    return check
+
+
+_SWEEP_TIMEOUT_CODE = 'timeout_above_sweep_bound'
+
+
+class TestScriptTimeoutAboveSweepBound:
+    """A script check's ``timeout_secs`` above the scheduler sweep's per-check
+    bound is never reached: the sweep cuts the run off first. The lint warns,
+    and never rejects, because a large declared value is not a slow script."""
+
+    def test_above_the_bound_is_one_warning(self, tmp_path):
+        findings = lint_delivered_checks([_script_check()], files=[], repo_root=tmp_path)
+
+        assert [(f.check_name, f.severity, f.code) for f in findings] == [
+            ('slow', 'warn', _SWEEP_TIMEOUT_CODE)
+        ]
+        message = findings[0].message
+        assert str(DEFAULT_SWEEP_CHECK_TIMEOUT_SECS + 1) in message
+        assert str(DEFAULT_SWEEP_CHECK_TIMEOUT_SECS) in message
+        assert 'check_timeout_secs' in message
+
+    def test_the_reify_6964_specimen_warns(self, tmp_path):
+        """Reify task 6964 declared 600 and held five dependents behind 235
+        timed-out sweeps."""
+        findings = lint_delivered_checks(
+            [_script_check(timeout_secs=600)], files=[], repo_root=tmp_path
+        )
+
+        assert [f.code for f in findings] == [_SWEEP_TIMEOUT_CODE]
+        assert '600' in findings[0].message
+
+    @pytest.mark.parametrize(
+        'timeout_secs',
+        [DEFAULT_SWEEP_CHECK_TIMEOUT_SECS, DEFAULT_SWEEP_CHECK_TIMEOUT_SECS - 1, 1],
+    )
+    def test_at_or_below_the_bound_is_silent(self, tmp_path, timeout_secs):
+        findings = lint_delivered_checks(
+            [_script_check(timeout_secs=timeout_secs)], files=[], repo_root=tmp_path
+        )
+
+        assert findings == []
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            pytest.param(
+                {'name': 'slow', 'kind': 'script', 'script': 'scripts/x.sh'},
+                id='missing',
+            ),
+            pytest.param(_script_check(timeout_secs=None), id='none'),
+            pytest.param(_script_check(timeout_secs='600'), id='string'),
+            pytest.param(_script_check(timeout_secs=True), id='bool'),
+            pytest.param(_script_check(timeout_secs=float('nan')), id='nan'),
+            pytest.param(_script_check(name=None), id='nameless'),
+            pytest.param(_script_check(name=''), id='empty-name'),
+        ],
+    )
+    def test_a_malformed_entry_yields_no_timeout_finding(self, tmp_path, check):
+        """Shape validation belongs to the write-path guard; the lint never
+        raises and reports nothing it cannot address to a usable value."""
+        findings = lint_delivered_checks([check], files=[], repo_root=tmp_path)
+
+        assert [f for f in findings if f.code == _SWEEP_TIMEOUT_CODE] == []
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            pytest.param(
+                _grep_check(timeout_secs=DEFAULT_SWEEP_CHECK_TIMEOUT_SECS + 1), id='grep'
+            ),
+            pytest.param(
+                {
+                    'name': 'cap',
+                    'kind': 'path',
+                    'expect': 'present',
+                    'paths': ['src/producer.py'],
+                    'timeout_secs': DEFAULT_SWEEP_CHECK_TIMEOUT_SECS + 1,
+                },
+                id='path',
+            ),
+        ],
+    )
+    def test_grep_and_path_checks_are_unaffected(self, authoring_repo, check):
+        """The bound is a script-runner fact; grep and path verdicts depend on
+        the tree, so only the timeout code is asserted absent."""
+        findings = lint_delivered_checks(
+            [check], files=['src/producer.py'], repo_root=authoring_repo
+        )
+
+        assert _SWEEP_TIMEOUT_CODE not in [f.code for f in findings]
+
+    def test_a_script_only_batch_still_costs_no_subprocess(self, tmp_path):
+        with patch(
+            'shared.delivered_check_polarity.subprocess.run',
+            side_effect=AssertionError('lint must not shell out for a script check'),
+        ):
+            findings = lint_delivered_checks([_script_check()], files=[], repo_root=tmp_path)
+
+        assert [f.code for f in findings] == [_SWEEP_TIMEOUT_CODE]
 
 
 # ---------------------------------------------------------------------------
