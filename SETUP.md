@@ -567,8 +567,10 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   `XDG_CONFIG_HOME` and `HOME` is set, fails the load.
 - A file that fails to parse fails the start. At a reload, it fails the reload
   and the live config is kept.
-- A roster edit is restart-tier until task γ: a reload reports it as
-  `verify_runners` under `restart_required`.
+- A reload re-reads it and plans each host (task 11735): a host's `enabled`
+  and `task_slots` apply live, an identity-field edit waits for a restart.
+  OPERATIONS.md §5 "Taking a verify host in or out of service by reload"
+  reads the report's `verify_hosts` rows.
 - A project's hosts have one home. If the project also has an inline
   `verify_runners` block or a non-empty `ORCH_VERIFY_RUNNERS`, the load fails
   and names both. `ORCH_VERIFY_RUNNERS='[]'` declares no inline runners, and it
@@ -576,7 +578,9 @@ project's hosts, keyed on `fused_memory.project_id`, as its runner list
   roster already names must be removed before an orchestrator that reads the
   roster (task 11734) is deployed, or its next start fails.
 - Runner names must be unique, and none may be `local`, the local slot's name.
-- `task_slots` and `trust` are read but have no effect until tasks γ and δ.
+- `task_slots` sets the host's task-verify turns (unset: the global
+  `verify_admission_task_slots`; `0`: merge verifies only). `trust` is read
+  but has no effect until task δ.
 
 ### What lives on the remote host
 

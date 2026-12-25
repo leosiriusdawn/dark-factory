@@ -563,7 +563,13 @@ def register_ops_tools(
         flag (I6).
 
         Returns the harness's report verbatim: ``{reloaded, config_path,
-        applied, restart_required, unchanged, error}``.
+        applied, restart_required, unchanged, error, unknown_config_keys,
+        ignored_config_keys, verify_hosts}``.  ``verify_hosts`` has one row per
+        verify host the reload moved (task 11735): its ``action`` and a
+        ``disposition`` of ``applied``, ``restart_required`` (no deployed sha,
+        an identity field changed, or still draining under its old identity) or
+        ``refused`` (the whole reload rolled back); OPERATIONS.md §5 "Taking a
+        verify host in or out of service by reload" reads them.
         """
         return await ops.reload_config()
 

@@ -3688,8 +3688,11 @@ this is the order to run them in. `<host>` is the host's name in the roster.
    its exit code.
 3. **Check:** `scripts/deploy/check_verify_host.py <host>` on its own, at any
    later time; `--json` for a record.
-4. **Restart the project's orchestrator.** The roster entry is its runner
-   list, and the roster is restart-tier.
+4. **Reload each orchestrator whose project the entry names**
+   (`mcp__escalation__reload_config` on each). The host joins benched in
+   class `admission` until a reprobe sweep finds it ready; see "Taking a
+   verify host in or out of service by reload" below. An orchestrator started
+   without a deployed sha refuses the host as `restart_required`: restart it.
 5. **Preflight** with `orchestrator verify-host-preflight --runner <host>`
    once task β has landed: it runs the project's full gate on the host
    through the production dispatch path.
@@ -3846,12 +3849,13 @@ remote verdict is accepted as that host's leg; otherwise that leg runs too.
 Each leg that runs takes its host's next free slot, ahead of queued merges. It
 honours the operator halt and the restart drain, and while it holds the slot
 it shows in `merge_heartbeat` `occupancy.leases` with activity `drift_check`.
-A remote leg whose host is quarantined or no longer a verify host moves to an
-eligible remote (logged at INFO) and stays there across a restart (task 7316).
+A remote leg whose host is quarantined, retiring (task 11735) or no longer a
+verify host moves to an eligible remote (logged at INFO) and stays there across
+a restart (task 7316).
 A leg held by a halt, by a remote it cannot claim when no other remote is
-eligible, by a warm lane that cannot be seeded, or by a busy persistent
-merge-verify lane runs nothing, logs why at INFO, and stays owed until a later
-landing re-arms it.
+eligible, by a remote that retired while the leg waited for it, by a warm lane
+that cannot be seeded, or by a busy persistent merge-verify lane runs nothing,
+logs why at INFO, and stays owed until a later landing re-arms it.
 The owed check, its sample and each recorded leg persist in
 `data/orchestrator/drift_check_state.json`, so a restart resumes a killed leg
 on the same commit. The env probes run once, at the tick that makes a check
@@ -3956,6 +3960,81 @@ shows the reading that triggered it.
 unit: the commit each unit's verify wire path was imported from, read from
 its fleet heartbeat. Units at different commits build different gate
 directories; they never share or overwrite one.
+
+### Taking a verify host in or out of service by reload (task 11735)
+
+A verify host joins or leaves a running orchestrator with no commit and no
+restart (`plans/verify-host-roster-and-rented-trial-prd.md` §6.3). Edit the
+roster file (or an inline `verify_runners` entry), then call
+`mcp__escalation__reload_config` on **every** orchestrator whose project uses
+the host: each process has its own pool, and nothing reloads the others for
+you.
+
+- **Out of service, or benched on purpose:** set `enabled: false` on the host
+  (or remove it) and reload. A host no merge verify holds leaves at once. A
+  host whose slot a merge or drift verify holds is **draining**: it takes no
+  new merge, drift or task verify, the running verify finishes to its verdict,
+  and the host leaves when that lease is released. A task verify already
+  running there finishes too; the host's task gate grants no new turn.
+- **Into service:** set `enabled: true` (or add the host) and reload. The host
+  joins benched in class `admission` and takes no verify until a reprobe sweep
+  (at most `verify_host_reprobe_interval_s`, default 120 s, later) finds
+  `ensure-gate` passing and the host probing clean, or until
+  `clear_verify_host_quarantine(host)`. While it stays unreachable it alarms
+  on the unreachable ladder (`verify_host_unreachable`). Enabling a draining
+  host again (`undrain`) keeps its running lease.
+- **Live fields** are `enabled` and `task_slots`. A host's `task_slots` is how
+  many task-verify turns it takes: unset means `verify_admission_task_slots`,
+  `0` means merge verifies only. A changed value applies at the next grant,
+  and queued task legs are re-offered in the same reload.
+- **Identity fields** are every other runner field (`ssh_host`, `git_remote`,
+  `config_path`, `df_checkout_path`, `gate_checkouts_path`,
+  `project_checkout_path`, `watchdog_heartbeat_timeout_secs`,
+  `min_free_disk_gib`). The host's runner is built from them, so a change is
+  refused for that host as `restart_required` and its running entry is kept.
+  To change one without a restart, add the host under a new name and disable
+  the old one.
+
+**Reading the reload's `verify_hosts` rows.** There is one row per host the
+reload moved, `{name, action, disposition, reason, speculation_headroom}`;
+`action` is `admit`, `undrain`, `retire`, `retune` or `refused`.
+
+- `applied`: the change took effect.
+- `restart_required`: the action is `refused`, and `reason` says why: this
+  orchestrator has no deployed sha (no gate to push to the host), an identity
+  field changed, or the host is still draining under its old identity (reload
+  again once it has left). The running entry is kept.
+- `refused`: the whole reload rolled back (`reloaded: false`), so no host
+  change was applied; `reason` carries the reload's error.
+
+A roster or yaml that fails to load fails the whole reload closed:
+`reloaded: false`, `error` names the file, `verify_hosts` is `[]`, and the
+running hosts are untouched. A roster that fails to parse is never read as
+"no hosts". `speculation_headroom` is the remote hosts declared at start,
+enabled or not, less the hosts enabled after the reload. The merge lane's
+speculation depth is sized once at start from the declared count, so below 0
+an admitted host may idle until the next restart; declare a future host with
+`enabled: false` to keep its room.
+
+**Reading `get_merge_queue()` host rows.** Each row carries `membership`
+(`active` or `draining`), `draining_since` (when the host was retired, else
+null) and `task_slots` (its declared task-verify turns). An admitted host shows
+`quarantined: true` with `quarantine_class: 'admission'` until it is
+readmitted. A draining host's row goes when it leaves.
+
+**Events** (runs.db; every payload carries `host`): `verify_host_admitted`
+(`action` `admit` or `undrain`), `verify_host_retiring` (a busy host began
+draining), `verify_host_retired` (`drained_secs`, `parked_at_retire`, and
+`resolved_alarms`: its open unreachable, skew and low-disk alarms are resolved
+on evidence `host_retired`), `verify_host_retuned` (`changed_fields`) and
+`verify_host_bench_ignored` (a bench requested for a draining host, or for one
+the lane no longer manages, recorded nothing). Every reload also writes a
+`config_reload` row holding the whole report.
+
+**At a restart** membership is rebuilt from the roster: every enabled host
+starts free and unbenched, draining is forgotten and the admission bench is
+dropped. Bench alarms an earlier process left open are resolved as for any
+restart (see "Reading a verify-host bench" above).
 
 ### The remote gate reaper and its `gate_reaper_stale` L1 (task 8520)
 
@@ -4837,13 +4916,18 @@ write it.
   every attempt, so a resumed session gets the current composition. A role
   name no dispatch uses logs a WARNING. Human gate task 10455 runs a
   behavioural check before any production yaml sets it.
+- `verify_runners` (task 11735), inline or from the roster file, planned host
+  by host: a host's `enabled` and `task_slots` reload, while its identity
+  fields are restart-tier for that host. Read the report's `verify_hosts`
+  rows; see [Taking a verify host in or out of service by
+  reload](#taking-a-verify-host-in-or-out-of-service-by-reload-task-11735).
 
 **Red tier (restart-only — the edit is accepted into the file but has no
 effect until a full restart):**
 
 - `max_concurrent_tasks`
 - `main_health_fix_reserved_slots`
-- Pool sizes / `verify_runners`
+- Pool sizes
 - `escalation` bind host/port
 - `sandbox.backend`
 - `project_root`
