@@ -8,6 +8,7 @@ plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md.
 from __future__ import annotations
 
 import dataclasses
+import io
 
 import pytest
 from _supervision import (
@@ -32,10 +33,12 @@ from _supervision import (
     Streak,
     TierDecision,
     TierSpec,
+    TierState,
     UnitDecision,
     UnitOutcome,
     UnitState,
     liveness_pass,
+    report,
     staleness_pass,
 )
 from _systemd import Phase, Registration, ReviveOutcome
@@ -886,3 +889,106 @@ class TestStalenessJournalRow15b:
 
         assert len(host.called("read_state")) == 1
         assert len(host.called("write_state")) == 1
+
+
+def supervised_spec() -> TierSpec:
+    return dataclasses.replace(staleness_spec(), liveness=liveness_spec().liveness)
+
+
+def report_of(specs: list[TierSpec], host: FakeHost) -> tuple[int, list[str]]:
+    out = io.StringIO()
+    rc = report(specs, host, out)
+    return rc, out.getvalue().splitlines()
+
+
+class TestReport:
+    def test_a_healthy_fresh_unit_with_no_history_reads_none_and_unknown(self) -> None:
+        host = stale_host()
+        host.commit_epoch = active_enter(host) - 1
+
+        rc, lines = report_of([supervised_spec()], host)
+
+        assert rc == 0
+        assert lines == [
+            f"{TIER}: {FM_UNIT} liveness (port {PORT} + /alive): healthy | streak: none"
+            " | LIVENESS-RESTART-AGE: unknown | DEPLOY-AGE: unknown | staleness: fresh"
+        ]
+
+    def test_the_line_shows_the_persisted_streak_ages_and_a_stale_verdict(self) -> None:
+        host = stale_host()
+        host.states[TIER] = TierState(
+            units={FM_UNIT: UnitState(streak=2, streak_updated=host.now(), last_revive=host.now() - 5400)}
+        )
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - 7200
+        wedge(host)
+
+        rc, (line,) = report_of([supervised_spec()], host)
+
+        assert rc == 1
+        assert ": wedged |" in line
+        assert "streak: 2/3" in line
+        assert "LIVENESS-RESTART-AGE: 1.5h" in line
+        assert "DEPLOY-AGE: 2.0h" in line
+        assert line.endswith("staleness: stale")
+
+    def test_a_down_port_reads_port_down(self) -> None:
+        host = stale_host()
+        host.listening[PORT] = False
+
+        _rc, (line,) = report_of([supervised_spec()], host)
+
+        assert ": port-down |" in line
+        assert host.called("http_status") == []
+
+    def test_report_makes_no_mutating_call_on_a_dead_stale_unit(self) -> None:
+        host = stale_host()
+        host.states[TIER] = TierState(units={FM_UNIT: UnitState(streak=2, streak_updated=host.now())})
+        wedge(host)
+
+        rc, _lines = report_of([supervised_spec()], host)
+
+        assert rc == 1
+        assert host.mutating_calls == 0
+        assert host.systemd.revives == host.systemd.registrations == []
+
+    def test_an_unknown_staleness_verdict_does_not_fail_the_report(self) -> None:
+        host = stale_host()
+        host.commit_epoch = None
+
+        rc, (line,) = report_of([supervised_spec()], host)
+
+        assert rc == 0
+        assert line.endswith("staleness: unknown")
+
+    @pytest.mark.parametrize(
+        ("raising", "degraded"),
+        [
+            ("http_status", ": unknown |"),
+            ("read_state", "streak: unknown | LIVENESS-RESTART-AGE: unknown"),
+            ("read_clock", "DEPLOY-AGE: unknown"),
+            ("newest_commit_epoch", "staleness: unknown"),
+        ],
+    )
+    def test_a_raising_host_call_degrades_only_its_own_field(
+        self, raising: str, degraded: str
+    ) -> None:
+        host = stale_host()
+        host.states[TIER] = TierState(units={FM_UNIT: UnitState(streak=1, streak_updated=host.now())})
+        host.clocks[FM_DEPLOY_CLOCK] = host.now() - 3600
+        host.raising[raising] = OSError(f"{raising} broke")
+
+        _rc, (line,) = report_of([supervised_spec()], host)
+
+        assert degraded in line
+        fields = line.split(" | ")
+        assert len(fields) == 5
+        assert sum("unknown" in field for field in fields) == (2 if raising == "read_state" else 1)
+        assert any(f"{raising} broke" in logged for logged in host.lines)
+
+    def test_a_spec_without_liveness_prints_nothing(self) -> None:
+        host = stale_host()
+
+        rc, lines = report_of([staleness_spec()], host)
+
+        assert lines == []
+        assert rc == 0
