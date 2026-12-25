@@ -128,6 +128,16 @@ class TestDeadUnitStreakRow15:
         assert host.systemd.revives == [(FM_UNIT, True, True)]
         assert unit_state(host).last_revive == revive_epoch
 
+    def test_mixed_non_healthy_verdicts_share_one_streak(self) -> None:
+        spec, host = liveness_spec(), running_host()
+        host.listening[PORT] = Answers(False, True, False)
+        host.statuses[ALIVE] = None
+
+        decisions = [tick(spec, host) for _ in range(3)]
+
+        assert ["port-down" in d.detail for d in decisions] == [True, False, True]
+        assert decisions[-1].kind is UnitOutcome.REVIVED
+
     def test_spec_revive_flags_reach_systemd(self) -> None:
         spec = liveness_spec(revive=Revive(no_block=False, reset_socket=False))
         host = running_host()
