@@ -1501,6 +1501,7 @@ def waiver_host() -> FakeHost:
 
 class TestRemovalWaiver:
     def test_a_due_removal_crosses_a_held_min_interval(self) -> None:
+        """The removal predates the clock stamp, as one landing mid-sweep does: a sweep stamps the clock as it finishes."""
         spec, host = waiver_spec(), waiver_host()
 
         decision = staleness_pass(spec, host)
@@ -1595,17 +1596,19 @@ class TestRemovalWaiver:
 
         staleness_pass(spec, host)
 
-        assert host.called("removed_modules_since")[0] == (
-            exec_main_start(host, FLEET_A), FLEET_WATCHED
-        )
+        assert set(host.called("removed_modules_since")) == {
+            (exec_main_start(host, FLEET_A), FLEET_WATCHED)
+        }, "the pre-delegation re-check re-probes from the same anchor"
 
-    @pytest.mark.parametrize("unreadable", ["disabled", "no-start"])
+    @pytest.mark.parametrize("unreadable", ["disabled", "no-start", "stopped"])
     def test_no_enabled_running_unit_with_a_start_probes_nothing(self, unreadable: str) -> None:
         spec, host = waiver_spec(), waiver_host()
         if unreadable == "disabled":
             host.systemd.enabled.discard(FLEET_A)
-        else:
+        elif unreadable == "no-start":
             del host.systemd.props[FLEET_A]["ExecMainStartTimestamp"]
+        else:
+            host.systemd.running.remove(FLEET_A)
 
         decision = staleness_pass(spec, host)
 
@@ -1635,6 +1638,7 @@ class TestRemovalWaiver:
 
         assert decision.kind is StalenessOutcome.RECHECK_HELD
         assert host.systemd.registrations == []
+        assert "no longer finds the removal due" in decision.detail
 
     def test_a_failing_probe_warns_once_per_skip_log_interval_and_delegates_nothing(
         self,
