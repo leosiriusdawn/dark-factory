@@ -7,7 +7,8 @@ Inputs are injected: *repo_dir* is the checkout under which the detector's
 state and escalation queue live, *log* is the caller's journal sink so every
 line lands on the CALLER's log, and the systemd status reader is passed in.
 Nothing here reads a module global of scripts/orchestrator-watchdog.py. It
-imports only _watchdog_state, downward, and is stdlib-only like its importer.
+imports only _watchdog_state and _systemd, downward, and is stdlib-only like
+its importers.
 
 Import-resolution contract, the same as scripts/_watched_module_removals.py's:
 this stays a flat sibling in scripts/, which a directly executed script finds
@@ -24,9 +25,11 @@ import subprocess
 import time
 from collections.abc import Callable
 
+from _systemd import UnitShow
 from _watchdog_state import LogSink, atomic_write_json, read_json_state, within_min_interval
 
 START_LIMIT_HIT_RESULT = "start-limit-hit"
+RESTART_STATUS_PROPS = ("NRestarts", "Result")
 
 # The detector's own state, separate from every clock the watchdog keeps.
 # ORCH_RESTART_RATE_STATE overrides it (see restart_rate_state_path).
@@ -78,6 +81,17 @@ class UnitRestartStatus:
 
 
 UNKNOWN_RESTART_STATUS = UnitRestartStatus(n_restarts=None, result=None)
+
+
+def restart_status(show: UnitShow | None) -> UnitRestartStatus:
+    """A ``show(unit, *RESTART_STATUS_PROPS)`` answer as a status; None in a field it lacks.
+
+    NRestarts counts only Restart= restarts and is flushed by any manual start
+    (task 5739 constraint 6); restart_growth counts through the flush.
+    """
+    if show is None:
+        return UNKNOWN_RESTART_STATUS
+    return UnitRestartStatus(n_restarts=show.integer("NRestarts"), result=show.text("Result"))
 
 
 class AlarmKind(enum.StrEnum):

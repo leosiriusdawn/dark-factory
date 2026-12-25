@@ -655,7 +655,7 @@ class TestCrashLoopGateRows20:
 
         crash_pass(spec, host, advance=TICK_SECS)
         assert any("NOT filed" in line for line in host.lines)
-        while host.now() - first_attempt <= CRASH_LOOP.window_secs:
+        while host.now() - first_attempt < CRASH_LOOP.window_secs:
             crash_pass(spec, host, advance=TICK_SECS)
         pages_inside_window = len(host.pages)
         crash_pass(spec, host, advance=TICK_SECS)

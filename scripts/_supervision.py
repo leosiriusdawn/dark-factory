@@ -17,6 +17,17 @@ from urllib.parse import urlsplit
 
 import _checkout as _checkout
 from _systemd import Registration, ReviveOutcome, SocketUnit, TransientOutcome, UnitShow
+from _watchdog_crash_loop import (
+    CRASH_LOOP_AGENT_ROLE,
+    CRASH_LOOP_CATEGORY,
+    CRASH_LOOP_SEVERITY,
+    RESTART_STATUS_PROPS,
+    CrashLoopAlarm,
+    UnitRestartHistory,
+    mark_page_landed,
+    observe_unit,
+    restart_status,
+)
 from _watchdog_state import min_interval_remaining_secs
 from shared.fleet_coordination import FleetFile, LeaseReading, LeaseState, Tier, describe
 
@@ -190,7 +201,12 @@ class UnitOutcome(StrEnum):
 
 
 QUIET_OUTCOMES: frozenset[UnitOutcome] = frozenset(
-    {UnitOutcome.HEALTHY, UnitOutcome.SKIPPED_DISABLED, UnitOutcome.IN_GRACE}
+    {
+        UnitOutcome.HEALTHY,
+        UnitOutcome.SKIPPED_DISABLED,
+        UnitOutcome.IN_GRACE,
+        UnitOutcome.CRASH_LOOP_PAGED,
+    }
 )
 
 
@@ -199,6 +215,7 @@ class Gate(StrEnum):
 
     SPEC = "spec"
     STATE = "state"
+    CRASH_LOOP = "crash-loop"
     ENABLED = "enabled"
     STARTUP_GRACE = "startup-grace"
     LEASE = "lease"
@@ -245,8 +262,18 @@ QUIET_STALENESS: frozenset[StalenessOutcome] = frozenset(
     }
 )
 
+class _QuietLine(StrEnum):
+    CRASH_LOOP_HELD = "crash-loop-held"
+
+
 _BUCKETED: frozenset[str] = frozenset(
-    {UnitOutcome.IN_GRACE, StalenessOutcome.MIN_INTERVAL, StalenessOutcome.HEAD_START}
+    {
+        UnitOutcome.IN_GRACE,
+        UnitOutcome.CRASH_LOOP_PAGED,
+        StalenessOutcome.MIN_INTERVAL,
+        StalenessOutcome.HEAD_START,
+        _QuietLine.CRASH_LOOP_HELD,
+    }
 )
 
 
@@ -278,7 +305,8 @@ class UnitState:
     *streak_instance* is the instance (ExecMainStartTimestampMonotonic, µs)
     the streak was counted against; *streak_updated* is the epoch of its
     latest failing check; *last_revive* is the revive cap's clock;
-    *quiet_logged* maps a bucketed outcome to the epoch it was last journaled.
+    *quiet_logged* maps a bucketed outcome to the epoch it was last journaled;
+    *restart_history* is the crash-loop gate's NRestarts samples and page epochs.
     """
 
     streak: int = 0
@@ -286,6 +314,7 @@ class UnitState:
     streak_updated: float | None = None
     last_revive: float | None = None
     quiet_logged: Mapping[str, float] = _EMPTY
+    restart_history: UnitRestartHistory = UnitRestartHistory()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "quiet_logged", _frozen(self.quiet_logged))
@@ -350,8 +379,6 @@ def unsupported(spec: TierSpec) -> tuple[str, ...]:
             found.append("PortAndActiveState over StaticUnits, which carry no socket port")
         if spec.liveness.storm_escape is not None:
             found.append("StormEscape")
-        if spec.liveness.crash_loop is not None:
-            found.append("CrashLoopPolicy")
     if spec.staleness is not None and spec.staleness.removal_waiver is not None:
         found.append("RemovalWaiver")
     return tuple(found)
@@ -375,15 +402,19 @@ def render_tier_decision(decision: TierDecision) -> str:
 
 
 def _journal_due(
-    kind: StrEnum, quiet: frozenset, quiet_logged: Mapping[str, float], now: float
+    kind: StrEnum, quiet: frozenset, quiet_logged: Mapping[str, float], now: float,
+    *, forced: bool = False,
 ) -> tuple[bool, Mapping[str, float]]:
-    """Whether *kind* is journaled this tick, and the quiet-log epochs after the decision."""
+    """Whether *kind* is journaled this tick, and the quiet-log epochs after the decision.
+
+    *forced* journals a bucketed kind inside its interval and restarts the interval.
+    """
     if kind not in quiet:
         return True, quiet_logged
     if kind not in _BUCKETED:
         return False, quiet_logged
     last = quiet_logged.get(kind.value)
-    if last is not None and now - last < SKIP_LOG_INTERVAL_SECS:
+    if not forced and last is not None and now - last < SKIP_LOG_INTERVAL_SECS:
         return False, quiet_logged
     return True, {**quiet_logged, kind.value: now}
 
@@ -512,10 +543,11 @@ class _UnitResult:
     decision: UnitDecision
     state: UnitState
     revive_attempted: bool
+    page_attempted: bool
 
 
 class _UnitCheck:
-    """One unit's liveness evaluation: the gate it reaches, the state it leaves behind, and whether it revived."""
+    """One unit's liveness evaluation: the gate it reaches, the state it leaves behind, and whether it revived or paged."""
 
     def __init__(
         self, spec: TierSpec, policy: LivenessPolicy, host: Host, target: UnitTarget,
@@ -526,6 +558,7 @@ class _UnitCheck:
         self.state, self.now, self.lease = prior, now, lease
         self.gate = Gate.ENABLED
         self.revive_attempted = False
+        self.page_attempted = False
 
     def decision(self, kind: UnitOutcome, detail: str) -> UnitDecision:
         return UnitDecision(self.spec.name, self.unit, kind, self.gate, detail)
@@ -535,9 +568,15 @@ class _UnitCheck:
             decision = self._gates()
         except Exception as exc:
             decision = self.decision(UnitOutcome.ERROR, _exception_text(exc))
-        return _UnitResult(decision, self.state, self.revive_attempted)
+        return _UnitResult(decision, self.state, self.revive_attempted, self.page_attempted)
 
     def _gates(self) -> UnitDecision:
+        crash_loop = self.policy.crash_loop
+        if crash_loop is not None:
+            held = self._crash_loop(crash_loop)
+            if held is not None:
+                return held
+        self.gate = Gate.ENABLED
         if not self.host.systemd.is_enabled(self.unit):
             return self.decision(UnitOutcome.SKIPPED_DISABLED, "unit is not enabled")
         self.gate = Gate.STARTUP_GRACE
@@ -560,6 +599,64 @@ class _UnitCheck:
             self.state = _cleared(self.state)
             return self.decision(UnitOutcome.HEALTHY, "probe answered")
         return self._unhealthy(reading, _instance_of(show))
+
+    def _crash_loop(self, policy: CrashLoopPolicy) -> UnitDecision | None:
+        """Sample the restart status, page a crash loop, and hold a start-limit-hit unit down."""
+        self.gate = Gate.CRASH_LOOP
+        status = restart_status(self.host.systemd.show(self.unit, *RESTART_STATUS_PROPS))
+        observed = observe_unit(
+            self.unit, self.state.restart_history, status, now=self.now,
+            alarm_count=policy.count, window_secs=policy.window_secs,
+        )
+        self.state = replace(self.state, restart_history=observed.history)
+        sentinel = f"{policy.page_sentinel}{self.unit}"
+        if observed.alarm is not None:
+            self._page(observed.alarm, sentinel)
+        elif observed.held is not None:
+            self._journal_held(observed.held, sentinel)
+        if not status.start_limit_hit:
+            return None
+        return self.decision(
+            UnitOutcome.CRASH_LOOP_PAGED,
+            f"systemd reports Result={status.result}; leaving it down for a human "
+            f"(crash-loop page {sentinel}); not running reset-failed or restart",
+        )
+
+    def _page(self, alarm: CrashLoopAlarm, sentinel: str) -> None:
+        self.page_attempted = True
+        filed = self.host.file_page(
+            Page(
+                sentinel=sentinel,
+                severity=CRASH_LOOP_SEVERITY,
+                category=CRASH_LOOP_CATEGORY,
+                agent_role=CRASH_LOOP_AGENT_ROLE,
+                summary=alarm.summary(),
+                detail=alarm.detail(),
+            )
+        )
+        page = f"{self.spec.name}: {self.unit} crash-loop page {sentinel} ({alarm.kind})"
+        if filed:
+            history = mark_page_landed(self.state.restart_history, alarm)
+            self.state = replace(self.state, restart_history=history)
+            self.host.log(f"{page} filed")
+            return
+        self.host.log(
+            f"{page} NOT filed; the next attempt is after the {alarm.window_secs}s window"
+        )
+
+    def _journal_held(self, held: CrashLoopAlarm, sentinel: str) -> None:
+        due, quiet_logged = _journal_due(
+            _QuietLine.CRASH_LOOP_HELD, _BUCKETED, self.state.quiet_logged, self.now
+        )
+        if not due:
+            return
+        self.state = replace(self.state, quiet_logged=quiet_logged)
+        last = self.state.restart_history.last_escalation_epoch
+        age = self.now - (self.now if last is None else last)
+        self.host.log(
+            f"{self.spec.name}: {self.unit} crash loop ({held.kind}): the last attempt at page "
+            f"{sentinel} was {age:.0f}s ago, inside the {held.window_secs}s window; not re-filing"
+        )
 
     def _leased(self) -> UnitDecision | None:
         reading = self.lease.reading()
@@ -643,8 +740,10 @@ def _tier_wide_errors(
 def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
     """Probe each unit and revive one whose streak reached its threshold, outside its cap.
 
-    Gate order per unit: enabled, startup grace (resets the streak), the held
-    lease's current units, probe, streak, revive cap, revive. The cap clock is
+    Gate order per unit: the crash-loop sample and page when the policy has
+    one (a start-limit-hit unit stops there), enabled, startup grace (resets
+    the streak), the held lease's current units, probe, streak, revive cap,
+    revive. The cap clock is
     recorded and the streak consumed even when the revive raises. A state read
     that raises is an error at gate state for every unit, and a unit
     enumeration that raises is one error at gate units; both act on nothing.
@@ -671,28 +770,39 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
     lease = _LeaseOnce(spec, host)
     units = dict(state.units)
     decisions: list[UnitDecision] = []
-    revived: list[str] = []
+    results: list[_UnitResult] = []
     for target in targets:
         unit = target.unit
         prior = units.get(unit, UnitState())
         result = _UnitCheck(spec, policy, host, target, prior, now, lease).run()
         due, quiet_logged = _journal_due(
-            result.decision.kind, QUIET_OUTCOMES, result.state.quiet_logged, now
+            result.decision.kind, QUIET_OUTCOMES, result.state.quiet_logged, now,
+            forced=result.page_attempted,
         )
         _keep(units, unit, replace(result.state, quiet_logged=quiet_logged))
         if due:
             host.log(render_unit_decision(result.decision))
-        if result.revive_attempted:
-            revived.append(unit)
+        results.append(result)
         decisions.append(result.decision)
     if not _persisted(spec, host, state, replace(state, units=units)):
-        for unit in revived:
-            host.log(
-                f"{spec.name}: {unit} revive cap is unarmed: its state file "
-                f"({spec.state_file.relpath}) could not be written, so the next failing "
-                "checks can revive it again at once"
-            )
+        _say_unarmed(spec, host, results)
     return tuple(decisions)
+
+
+def _say_unarmed(spec: TierSpec, host: Host, results: Sequence[_UnitResult]) -> None:
+    unwritten = f"its state file ({spec.state_file.relpath}) could not be written"
+    for result in results:
+        unit = result.decision.unit
+        if result.revive_attempted:
+            host.log(
+                f"{spec.name}: {unit} revive cap is unarmed: {unwritten}, so the next "
+                "failing checks can revive it again at once"
+            )
+        if result.page_attempted:
+            host.log(
+                f"{spec.name}: {unit} crash-loop page spacing is unarmed: {unwritten}, so "
+                "the next tick can page again at once"
+            )
 
 
 def _keep(units: dict[str, UnitState], unit: str, state: UnitState) -> None:
