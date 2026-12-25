@@ -38,6 +38,12 @@ from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.task_submit import SubmitFailed, SubmittedTask, SubmittedTicket
 
+from orchestrator.failing_test_owner import (
+    FAILING_TEST_KEYS,
+    FAILING_TEST_SIGHTINGS,
+    FailingTest,
+    owner_metadata,
+)
 from orchestrator.offline_lane_episode_state import (
     EPISODE_RETENTION,
     EpisodeStore,
@@ -470,9 +476,10 @@ async def test_the_six_filing_writes_happen_in_order(tmp_path):
     writes.sample()
 
     assert lane.log == [
-        'write', 'write', 'find_tasks_by_metadata', 'submit_task', 'write', 'commit_planning', 'get_task',
-        'write', 'write',
+        'write', 'write', 'find_tasks_by_metadata', 'find_tasks_by_metadata', 'submit_task', 'write',
+        'commit_planning', 'get_task', 'write', 'write',
     ]
+    assert lane.client.lookups[-2:] == ['spawn_context', FAILING_TEST_KEYS]
     states = [
         (e.filing_due, e.covering_task_id, e.planning_committed)
         for e in (record.episodes[A] for record in writes.records)
@@ -1066,8 +1073,9 @@ async def test_r13_a_pass_or_tick_looks_up_the_open_lane_tasks_once_for_all_its_
     tick = await lane.tick()
     in_tick = lane.log[tick_start:]
 
-    assert (in_pass.count('find_tasks_by_metadata'), in_pass.count('submit_task')) == (1, 2)
-    assert (in_tick.count('find_tasks_by_metadata'), in_tick.count('submit_task')) == (1, 2)
+    assert (in_pass.count('find_tasks_by_metadata'), in_pass.count('submit_task')) == (3, 2)
+    assert (in_tick.count('find_tasks_by_metadata'), in_tick.count('submit_task')) == (3, 2)
+    assert lane.client.lookups[-3:].count('spawn_context') == 1, 'R13 reads the open lane tasks once'
     assert tick.tasks_filed == ('7001', '7002')
 
 
@@ -1084,6 +1092,102 @@ async def test_r13_an_adopted_task_still_red_a_day_on_raises_one_unlanded_record
     (record,) = lane.pending(UNLANDED_RED_CATEGORY)
     assert '850' in record.summary
     assert lane.client.submitted == []
+
+
+# R13 then asks the shared failing-test owner index (task 12715): an open owner from any filer is adopted.
+
+
+def _indexed(*nodes: str, **metadata: Any) -> dict[str, Any]:
+    return {**metadata, **owner_metadata([FailingTest.parse(node) for node in nodes])}
+
+
+@pytest.mark.asyncio
+async def test_r13_an_open_task_another_filer_indexed_for_the_test_is_adopted(tmp_path):
+    lane = Lane(tmp_path)
+    lane.client.set_status('850', 'pending', **_indexed(A, spawn_context='flake_ledger_debt'))
+    await lane.red()
+
+    effect = await lane.spaced_red()
+
+    episode = lane.episode()
+    assert lane.client.submitted == []
+    assert effect.tasks_filed == ()
+    assert (episode.covering_task_id, episode.planning_committed, episode.filing_due) == ('850', True, False)
+    assert '850' in episode.prior_task_ids
+    assert lane.client.tasks['850']['metadata'][FAILING_TEST_SIGHTINGS] == [{'filer': 'offline_lane', 'test': A}]
+    assert 'commit_planning' not in lane.log
+
+
+@pytest.mark.asyncio
+async def test_r13_a_keyed_lane_task_of_another_command_covering_the_test_is_adopted(tmp_path):
+    lane = Lane(tmp_path)
+    lane.client.set_status('850', 'pending', **_indexed(A, **_engine_filed(command='nightly-deep')))
+    await lane.red()
+
+    await lane.spaced_red()
+
+    assert lane.client.submitted == []
+    assert lane.episode().covering_task_id == '850'
+
+
+@pytest.mark.asyncio
+async def test_r13_parametrized_tests_share_the_owner_of_their_function(tmp_path):
+    lane = Lane(tmp_path)
+    ax, ay = f'{A}[x]', f'{A}[y]'
+    lane.client.set_status('850', 'pending', **_indexed(f'{A}[z]', spawn_context='flake_ledger_debt'))
+    await lane.red((ax, ay))
+
+    effect = await lane.spaced_red(ax, ay)
+
+    assert lane.client.submitted == []
+    assert effect.tasks_filed == ()
+    assert (lane.episode(ax).covering_task_id, lane.episode(ay).covering_task_id) == ('850', '850')
+
+
+@pytest.mark.asyncio
+async def test_r13_a_group_submits_only_the_tests_no_indexed_owner_holds(tmp_path):
+    lane = Lane(tmp_path)
+    lane.client.set_status('850', 'pending', **_indexed(B, spawn_context='flake_ledger_debt'))
+    await lane.red((A, B))
+
+    effect = await lane.spaced_red(A, B)
+
+    assert len(lane.client.submitted) == 1
+    assert lane.lane_metadata()['nodes'] == [A]
+    assert effect.tasks_filed == ('7001',)
+    assert (lane.episode(A).covering_task_id, lane.episode(B).covering_task_id) == ('7001', '850')
+
+
+@pytest.mark.asyncio
+async def test_r13_a_failed_owner_index_lookup_files_nothing_and_the_tick_files_once_it_reads(tmp_path):
+    lane = Lane(tmp_path)
+    lane.client.lookup_errors[FAILING_TEST_KEYS] = ConnectionError('task store unreachable')
+    await lane.red()
+
+    effect = await lane.spaced_red()
+    due = lane.episode()
+    lane.client.lookup_errors.clear()
+    lane.clock.advance(minutes=1)
+    tick = await lane.tick()
+
+    assert effect.tasks_filed == ()
+    assert (due.filing_due, due.covering_task_id) == (True, None)
+    assert 'lookup' in (due.filing_failure or '')
+    assert 'task store unreachable' in (due.filing_failure or '')
+    assert tick.tasks_filed == ('7001',)
+    assert len(lane.client.submitted) == 1
+
+
+@pytest.mark.asyncio
+async def test_r13_the_command_pseudo_test_is_never_looked_up_in_the_owner_index(tmp_path):
+    lane = Lane(tmp_path)
+    await lane.unconfirmable()
+    lane.clock.advance(minutes=30)
+
+    await lane.unconfirmable()
+
+    assert len(lane.client.submitted) == 1
+    assert FAILING_TEST_KEYS not in lane.client.lookups
 
 
 # --- R14: a cold command record takes its last pass and green head from the run records

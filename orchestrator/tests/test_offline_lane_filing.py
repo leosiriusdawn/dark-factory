@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from orchestrator.failing_test_owner import FAILING_TEST_KEYS, FailingTest, owner_metadata
 from orchestrator.offline_lane_filing import (
     CountedPassEvidence,
     EvidenceNote,
@@ -223,9 +224,19 @@ def test_the_metadata_carries_the_lane_keys_and_none_of_the_retired_ones():
         'pass_ids': [FIRST_PASS.pass_id, SECOND_PASS.pass_id],
         'prior_task_ids': [],
     }
-    assert set(metadata) == {'spawn_context', 'merge_lane', 'x_offline_lane'}
+    assert set(metadata) == {'spawn_context', 'merge_lane', 'x_offline_lane', FAILING_TEST_KEYS}
     for retired in ('failing_tests', 'suspect_ranges', 'offline_lane_fingerprint'):
         assert retired not in metadata
+
+
+def test_the_fix_task_is_indexed_by_its_tests_for_the_shared_owner_lookup():
+    nodes = [NODE, 'orchestrator::tests/test_x.py::test_y[param]']
+
+    metadata = _build([_test(node=node) for node in nodes])['metadata']
+
+    assert {FAILING_TEST_KEYS: metadata[FAILING_TEST_KEYS]} == owner_metadata(
+        [FailingTest.parse(node) for node in nodes],
+    )
 
 
 def test_the_block_is_planning_mode_with_no_project_root_and_no_files():
@@ -317,6 +328,10 @@ def _command_level(**overrides):
     }
     arguments.update(overrides)
     return build_lane_command_task_arguments(**arguments)
+
+
+def test_the_command_level_task_is_not_indexed_by_its_pseudo_test():
+    assert FAILING_TEST_KEYS not in _command_level()['metadata']
 
 
 def test_the_command_level_title_names_the_head_not_a_test():

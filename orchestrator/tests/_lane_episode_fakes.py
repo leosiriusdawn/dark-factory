@@ -273,6 +273,8 @@ class FakeLedgerClient:
         self.submitted: list[dict[str, Any]] = []
         self.statuses_error: Exception | None = None
         self.lookup_error: Exception | None = None
+        self.lookup_errors: dict[str, Exception] = {}
+        self.lookups: list[str] = []
         self.write_error: Exception | None = None
         self.metadata_writes: list[tuple[str, dict, bool]] = []
         self.unreadable: set[str] = set()
@@ -323,8 +325,9 @@ class FakeLedgerClient:
 
         A ``None`` *value* is a presence lookup; *include_value* adds ``matched_value``."""
         self._called('find_tasks_by_metadata')
-        if self.lookup_error is not None:
-            return [], self.lookup_error
+        self.lookups.append(key)
+        if (error := self.lookup_errors.get(key, self.lookup_error)) is not None:
+            return [], error
         rows = []
         for task_id, task in sorted(self.tasks.items(), key=lambda item: _id_order(item[0])):
             metadata = task['metadata']
