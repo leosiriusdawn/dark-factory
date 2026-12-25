@@ -44,7 +44,8 @@ Rules the engine and its pure rules keep beyond the PRD's text:
   committed and named in ``prior_task_ids``.  Only the rest are submitted.  A failed
   lookup, or one open lane task that cannot be read, files nothing for any command in
   that pass or tick: every such filing stays due with the reason, which names that task
-  and reaches the stuck-filing record.
+  and reaches the stuck-filing record.  R13 then asks the shared failing-test owner index
+  (``failing_test_owner.py``), so an open owner from any filer is adopted.
 - R14 a command record that has observed no pass takes its last pass and last green
   head from the command's run records before the pass, so a cutover or a lost store
   keeps a green pass on record.
@@ -68,9 +69,17 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from shared.psi import PsiSample, cpu_some10_or_none, read_psi_sample
-from shared.task_statuses import OwnerLiveness, TaskStatus, owner_liveness
+from shared.task_statuses import OwnerLiveness, owner_liveness
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask, SubmittedTicket
 
+from orchestrator.failing_test_owner import (
+    OPEN_STATUSES,
+    FailingTest,
+    Filer,
+    LookupFailed,
+    find_open_owners,
+    record_sighting,
+)
 from orchestrator.flake_ledger import (
     DebtContext,
     DebtTrigger,
@@ -169,7 +178,6 @@ UNKNOWN_STATUS = 'unknown'
 CLOSED_ESCALATION_STATES = frozenset({'resolved', 'dismissed'})
 DEFERRED_STATUS = 'deferred'
 _NO_TASK_CLIENT = 'no task client'
-_OPEN_STATUSES = tuple(sorted(s.value for s in TaskStatus if owner_liveness(s) is OwnerLiveness.OPEN))
 TICK_FAILURES_BEFORE_ESCALATION = 3
 
 
@@ -356,6 +364,29 @@ def _after_submit(
         case SubmitFailed(reason=reason):
             failure = reason
     return _with_episodes(record, nodes, filing_failure=failure)
+
+
+async def _indexed_owners(
+    client: LaneTaskClient, command: str, nodes: Sequence[str],
+) -> dict[str, str] | LookupFailed:
+    """R13's cross-filer half: the open owner the shared failing-test index names for each of *nodes*.
+
+    The command's pseudo-test names no test, so it is never looked up.
+    """
+    tests = {FailingTest.parse(node): node for node in nodes if node != unconfirmable_node(command)}
+    found = await find_open_owners(client, list(tests))
+    if isinstance(found, LookupFailed):
+        return found
+    return {tests[test]: owner.task_id for test, owner in found.by_test.items()}
+
+
+async def _record_lane_sightings(client: LaneTaskClient, indexed: Mapping[str, str]) -> None:
+    """One sighting per owner the index named, of the nodes adopted onto it."""
+    by_owner: dict[str, list[FailingTest]] = {}
+    for node, task_id in indexed.items():
+        by_owner.setdefault(task_id, []).append(FailingTest.parse(node))
+    for task_id, tests in by_owner.items():
+        await record_sighting(client, task_id, tests, Filer.OFFLINE_LANE)
 
 
 def _adopted(record: CommandRecord, adopted: Mapping[str, str], now: datetime) -> CommandRecord:
@@ -1119,7 +1150,7 @@ class LaneEngine:
         filed = None
         record = await self._saved(record, _marked_due(record, nodes, reproduce, self._now()))
         if _covering(record, nodes) is None:
-            record, nodes = await self._adopt_open_tasks(open_tasks, record, nodes)
+            record, nodes = await self._adopt_open_tasks(client, open_tasks, record, nodes)
             if not nodes:
                 return record, None
             outcome = await self._submit(client, await self._fix_task_arguments(record, nodes, reproduce, opening))
@@ -1135,32 +1166,43 @@ class LaneEngine:
         return record, filed
 
     async def _adopt_open_tasks(
-        self, lookup: _OpenLaneTaskLookup, record: CommandRecord, nodes: tuple[str, ...],
+        self, client: LaneTaskClient, lookup: _OpenLaneTaskLookup, record: CommandRecord, nodes: tuple[str, ...],
     ) -> tuple[CommandRecord, tuple[str, ...]]:
-        """R13: the saved record with every node an open lane fix task, or the book, covers bound to that task;
-        the nodes left to submit."""
+        """R13: the saved record with every node an open lane fix task, the book, or the shared owner index
+        covers bound to that task; the nodes left to submit."""
         open_tasks, failure = await lookup.answer()
         if failure is not None:
-            logger.warning('offline-lane: %s: filing for %s not attempted, still due: %s',
-                           record.command, list(nodes), failure)
-            return await self._saved(record, _with_episodes(record, nodes, filing_failure=failure)), ()
+            return await self._not_attempted(record, nodes, failure)
         owned = self._book_owners(record.command, nodes)
         adopted = {
             node: task_id for node in nodes
             if (task_id := covering_lane_task(open_tasks, record.command, node, owned)) is not None
         }
+        indexed = await _indexed_owners(client, record.command, [n for n in nodes if n not in adopted])
+        if isinstance(indexed, LookupFailed):
+            return await self._not_attempted(record, nodes, indexed.reason)
+        adopted |= indexed
         if adopted:
-            logger.warning('offline-lane: %s: adopted the open lane fix tasks covering %s, not filing for them',
+            logger.warning('offline-lane: %s: adopted the open fix tasks covering %s, not filing for them',
                            record.command, adopted)
         record = await self._saved(record, _adopted(record, adopted, self._now()))
+        await _record_lane_sightings(client, indexed)
         return record, tuple(node for node in nodes if node not in adopted)
+
+    async def _not_attempted(
+        self, record: CommandRecord, nodes: tuple[str, ...], failure: str,
+    ) -> tuple[CommandRecord, tuple[str, ...]]:
+        """R13's failed lookup: the group's filing stays due with *failure*, and nothing is submitted."""
+        logger.warning('offline-lane: %s: filing for %s not attempted, still due: %s',
+                       record.command, list(nodes), failure)
+        return await self._saved(record, _with_episodes(record, nodes, filing_failure=failure)), ()
 
     async def _open_lane_tasks(self) -> _OpenLaneTasks:
         """The project's open lane fix tasks, read live, in lookup order; or why they could not be read."""
         if self._tasks is None:
             return {}, _NO_TASK_CLIENT
         try:
-            rows, error = await self._tasks.find_tasks_by_metadata(SPAWN_CONTEXT_KEY, SPAWN_CONTEXT, _OPEN_STATUSES)
+            rows, error = await self._tasks.find_tasks_by_metadata(SPAWN_CONTEXT_KEY, SPAWN_CONTEXT, OPEN_STATUSES)
         except Exception as exc:
             rows, error = [], exc
         if error is not None:
