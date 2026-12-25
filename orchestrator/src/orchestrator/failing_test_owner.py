@@ -8,7 +8,9 @@ adopter folds its sighting onto it with :func:`record_sighting`.
 A test is keyed by its function (the node cut at its parametrize ``[``), bare and,
 when its member is known, ``member::function``.  An owner is accepted for a test
 when it holds the test's qualified key, or its bare key unless it qualifies the
-same function under another member; the lowest open task id wins.
+same function under another member; the lowest open task id wins.  A filer that
+adopts ONE owner for several tests takes only their :meth:`OpenOwners.sole_owner`, so
+no task becomes the owner of a test it never met.
 """
 
 from __future__ import annotations
@@ -130,6 +132,15 @@ class OpenOwners:
 
     def first(self) -> OwnerFound | None:
         return min(self.by_test.values(), key=_id_order, default=None)
+
+    def sole_owner(self, tests: Iterable[FailingTest]) -> OwnerFound | None:
+        """The one owner the index names for every one of *tests*, or ``None`` when any
+        test is unowned or two tests have different owners."""
+        owners = {self.by_test.get(test) for test in tests}
+        if len(owners) != 1 or None in owners:
+            return None
+        (owner,) = owners
+        return owner
 
 
 def _held_keys(row: Mapping[str, object]) -> frozenset[str] | None:

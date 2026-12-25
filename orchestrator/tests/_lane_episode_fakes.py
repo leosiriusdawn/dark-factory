@@ -276,7 +276,6 @@ class FakeLedgerClient:
         self.lookup_errors: dict[str, Exception] = {}
         self.lookups: list[str] = []
         self.write_error: Exception | None = None
-        self.metadata_writes: list[tuple[str, dict, bool]] = []
         self.unreadable: set[str] = set()
         self.commit_failures = 0
         self.observers: list[Callable[[], None]] = []
@@ -346,7 +345,6 @@ class FakeLedgerClient:
     ) -> Exception | None:
         """A metadata write: an additive union (the stored scalar wins) or a shallow merge."""
         self._called('merge_task_metadata')
-        self.metadata_writes.append((task_id, metadata, additive))
         if self.write_error is not None:
             return self.write_error
         task = self.tasks[task_id]

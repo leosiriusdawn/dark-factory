@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+from collections.abc import Awaitable, Callable
 
 from shared.mcp_envelope import McpErrorType
 from shared.task_submit import SubmitFailed, SubmittedTask
@@ -51,7 +52,6 @@ class FakeTaskStore:
     ) -> None:
         self.tasks: dict[str, dict] = {}
         self.submits: list[dict] = []
-        self.updates: list[dict] = []
         self.dispatched: list[str] = []
         self.lookups: list[str] = []
         self.failing_lookup_keys: set[str] = set()
@@ -62,6 +62,8 @@ class FakeTaskStore:
         self.grant_fails = grant_fails
         self.update_fails = update_fails
         self.combine_into: str | None = None
+        self.before_next_lookup: Callable[[], Awaitable[None]] | None = None
+        """Awaited once, before the next ``find_tasks_by_metadata`` answers: a rival's move."""
 
     def add(self, *, status: str, metadata: dict) -> str:
         task_id = str(9000 + len(self.tasks))
@@ -85,6 +87,9 @@ class FakeTaskStore:
         await asyncio.sleep(0)
         self.dispatched.append(name)
         if name == 'find_tasks_by_metadata':
+            if (rival := self.before_next_lookup) is not None:
+                self.before_next_lookup = None
+                await rival()
             return _envelope(self._find(arguments))
         if name == 'get_task':
             task = self.tasks.get(str(arguments['id']))
@@ -127,7 +132,6 @@ class FakeTaskStore:
 
     def _update(self, arguments: dict) -> dict:
         """``update_task`` metadata: ``merge`` is shallow last-write-wins, ``additive`` a union."""
-        self.updates.append(copy.deepcopy(arguments))
         if self.update_fails:
             return {'error': 'store unavailable', 'error_type': 'BackendError'}
         task = self.tasks[str(arguments['id'])]

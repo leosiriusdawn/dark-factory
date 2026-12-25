@@ -9,16 +9,17 @@ cancelled one means the break came back, so a fresh task is filed.  An owner the
 scheduler can dispatch next is also pinned at the head of the queue with
 reserve_now (docs/main-health-fix-run-slot-reserve.md).  A steward reaches the
 same filer through :func:`ensure_fix_owner_for_escalation`, so the signature
-stays the one dedupe key.  When no task owns the signature, an open owner of the
-break's failing tests (``orchestrator/src/orchestrator/failing_test_owner.py``) is
-adopted and promoted.
+stays the one dedupe key.  When no task owns the signature, the one open owner of
+ALL the break's failing tests (``orchestrator/src/orchestrator/failing_test_owner.py``)
+is adopted and promoted; a break whose tests are only partly owned gets its own task.
+Either way the owner is indexed by the break's tests.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Protocol
@@ -97,6 +98,23 @@ def verify_failure_key(category: str | None, cause_hint: str | None) -> VerifyFa
     return {'category': category or '', 'cause_hint': cause_hint or ''}
 
 
+class MainHealthReport(Protocol):
+    """What a main-health-red outcome reports
+    (``orchestrator/src/orchestrator/merge_lane/types.py::MergeOutcome``)."""
+
+    @property
+    def reason(self) -> str: ...
+
+    @property
+    def failure_category(self) -> str: ...
+
+    @property
+    def failure_cause_hint(self) -> str: ...
+
+    @property
+    def failing_tests(self) -> Sequence[FailingTest]: ...
+
+
 @dataclass(frozen=True)
 class MainBreak:
     """One confirmed pre-existing break, as the classifier reported it."""
@@ -113,8 +131,16 @@ class MainBreak:
         )
 
     @classmethod
-    def of_outcome(cls, outcome: object) -> MainBreak:
-        """The break a main-health-red *outcome* reports; a field it lacks reads as empty."""
+    def of_outcome(cls, outcome: MainHealthReport) -> MainBreak:
+        """The break a main-health-red *outcome* reports."""
+        return cls(
+            outcome.failure_category or '', outcome.failure_cause_hint or '',
+            outcome.reason, tuple(outcome.failing_tests),
+        )
+
+    @classmethod
+    def of_partial_outcome(cls, outcome: object) -> MainBreak:
+        """:meth:`of_outcome` for an untyped *outcome*: a field it lacks reads as empty."""
         return cls(
             getattr(outcome, 'failure_category', None) or '',
             getattr(outcome, 'failure_cause_hint', None) or '',
@@ -267,6 +293,7 @@ class MainFixTaskFiler:
                 hit = await self._find_open(sig, project_root)
                 if hit is not None:
                     owner, status = await _adopt(tasks, sig, *hit)
+                    await _index_by_tests(tasks, owner, brk)
                 elif (test_owner := await _find_test_owner(tasks, brk)) is not None:
                     owner, status = await _adopt_test_owner(tasks, brk, test_owner)
                 else:
@@ -376,23 +403,27 @@ async def _adopt(
 async def _find_test_owner(
     tasks: SchedulerChronicFlakeTaskClient, brk: MainBreak,
 ) -> OwnerFound | None:
-    """The open owner another filer indexed for *brk*'s failing tests; ``LookupError`` when unreadable."""
+    """The one open owner indexed for EVERY failing test of *brk*; ``LookupError`` when unreadable.
+
+    A break whose tests are only partly owned, or owned by different tasks, has no
+    test owner: adopting one would hand it a failure it never met.
+    """
     if not brk.failing_tests:
         return None
     found = await find_open_owners(tasks, brk.failing_tests)
     if isinstance(found, LookupFailed):
         raise LookupError(found.reason)
-    return found.first()
+    return found.sole_owner(brk.failing_tests)
 
 
 async def _adopt_test_owner(
     tasks: SchedulerChronicFlakeTaskClient, brk: MainBreak, hit: OwnerFound,
-) -> tuple[FixOwner, str]:
+) -> tuple[FixOwner, str | None]:
     """Adopt *hit*, the open owner of *brk*'s failing tests, promoted to a fix-main owner.
 
     It gains the signature (one it already owns wins), the high merge lane and the
-    sighting.  A failed write is logged and the adoption stands: the next break
-    re-adopts it through its tests and retries.
+    sighting, then is adopted as a signature hit is.  A failed write is logged and the
+    adoption stands: the next break re-adopts it through its tests and retries.
     """
     sig = brk.signature
     for metadata, additive in (({SIGNATURE_KEY: sig}, True), ({'merge_lane': 'high'}, False)):
@@ -403,7 +434,19 @@ async def _adopt_test_owner(
                 'with %s: %s', hit.task_id, sig, sorted(metadata), error,
             )
     await record_sighting(tasks, hit.task_id, brk.failing_tests, Filer.MAIN_HEALTH)
-    return FixOwner(sig, hit.task_id), hit.status
+    return await _adopt(tasks, sig, hit.task_id, hit.status)
+
+
+async def _index_by_tests(
+    tasks: SchedulerChronicFlakeTaskClient, owner: FixOwner, brk: MainBreak,
+) -> None:
+    """Index the signature's *owner* by *brk*'s failing tests, so the other filers find it.
+
+    An owner filed without them (by the steward, before the index, or for a verify that
+    named no tests) would otherwise stay invisible to the index for good.
+    """
+    if owner.task_id is not None and brk.failing_tests:
+        await record_sighting(tasks, owner.task_id, brk.failing_tests, Filer.MAIN_HEALTH)
 
 
 async def _read_status(tasks: SchedulerChronicFlakeTaskClient, task_id: str) -> str | None:

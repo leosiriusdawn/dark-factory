@@ -11,7 +11,6 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from _fake_task_store import FakeTaskStore
@@ -24,15 +23,20 @@ from orchestrator.failing_test_owner import (
     owner_metadata,
 )
 from orchestrator.flake_ledger import DebtRow, open_debt, read_debt, resolve_debt
-from orchestrator.main_health_fix_owner import SIGNATURE_KEY, FixOwner, MainBreak, MainFixTaskFiler
-from orchestrator.merge_lane.main_health_probe import _build_main_health_outcome
-from orchestrator.merge_lane.types import MergeOutcome
-from orchestrator.verify import VerifyResult
+from orchestrator.main_health_actions import MainHealthNextAction
+from orchestrator.main_health_fix_owner import (
+    SIGNATURE_KEY,
+    FixOwner,
+    FixSpawnContext,
+    MainBreak,
+    MainFixTaskFiler,
+)
 
 PROJECT = 'dark_factory'
 T0 = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
 TEST = 'tests/x.py::t'
 QUALIFIED = 'orchestrator::tests/x.py::t'
+OTHER = 'tests/y.py::u'
 FIX = 'c0ffee' * 6
 
 
@@ -127,6 +131,7 @@ class TestFlakeLedgerAdoptsAnOpenOwner:
             row = await ledger.open(TEST)
 
         assert store.submits == []
+        assert 'update_task' not in store.dispatched
         assert row is not None and row.owner_task_id is None
         assert TEST in caplog.text
         store.lookup_fails = False
@@ -163,6 +168,28 @@ class TestFlakeLedgerAdoptsAnOpenOwner:
         assert len(store.submits) == 1, 'no replacement filing'
         assert row is not None and row.owner_task_id == other
         assert ledger.row(TEST).owner_task_id == other
+
+    async def test_a_claim_lost_after_the_lookup_leaves_the_winner_and_files_nothing(
+        self, ledger: _Ledger, store: FakeTaskStore,
+    ) -> None:
+        store.add(status='pending', metadata={})
+        owner = _indexed(store, TEST)
+        rival_store = FakeTaskStore()
+
+        async def rival_claims_the_row() -> None:
+            rival = SchedulerChronicFlakeTaskClient(rival_store, '/proj')
+            await open_debt(ledger.db, PROJECT, TEST, task_client=rival, now=ledger.now)
+
+        store.before_next_lookup = rival_claims_the_row
+
+        await ledger.open(TEST)
+
+        (winner,) = rival_store.tasks
+        assert winner != owner
+        assert ledger.row(TEST).owner_task_id == winner
+        assert store.submits == []
+        assert 'update_task' not in store.dispatched
+        assert FAILING_TEST_SIGHTINGS not in store.tasks[owner]['metadata']
 
     @pytest.mark.parametrize('status', ['deferred', 'done', 'cancelled'])
     async def test_an_indexed_owner_that_is_not_open_is_not_adopted(
@@ -263,44 +290,51 @@ class TestMainFixFilerAdoptsATestOwner:
         fix = await _ensure(store)
 
         assert store.submits == []
+        assert 'update_task' not in store.dispatched
         assert fix.task_id is None
 
+    @pytest.mark.parametrize('owned', [(TEST,), (TEST, OTHER)], ids=['one-owned', 'two-owners'])
+    async def test_a_break_whose_tests_have_no_sole_owner_files_its_own_task(
+        self, store: FakeTaskStore, owned: tuple[str, ...],
+    ) -> None:
+        owners = [_indexed(store, test, merge_lane='normal') for test in owned]
+        brk = MainBreak('test_failure', TEST, 'main red', failing_tests=(
+            FailingTest('orchestrator', TEST), FailingTest('orchestrator', OTHER),
+        ))
 
-class TestMainBreakOfOutcome:
-    def test_it_carries_the_outcomes_failure_and_tests(self) -> None:
-        tests = (FailingTest('orchestrator', TEST),)
-        outcome = MergeOutcome(
-            'blocked', reason='main red', failure_category='test_failure',
-            failure_cause_hint=TEST, failing_tests=tests,
+        fix = await _ensure(store, brk)
+
+        assert fix.filed and fix.task_id not in owners
+        assert store.submits[0]['metadata'][FAILING_TEST_KEYS] == owner_metadata(brk.failing_tests)[FAILING_TEST_KEYS]
+        for owner in owners:
+            metadata = store.tasks[owner]['metadata']
+            assert (SIGNATURE_KEY in metadata, metadata['merge_lane']) == (False, 'normal')
+            assert FAILING_TEST_SIGHTINGS not in metadata
+
+    async def test_an_adopted_auto_heal_task_is_a_heal_in_flight(self, store: FakeTaskStore) -> None:
+        owner = _indexed(
+            store, TEST, main_health_signature='another-break',
+            spawn_context=FixSpawnContext.AUTO_HEAL.value,
         )
 
-        brk = MainBreak.of_outcome(outcome)
+        fix = await _ensure(store)
 
-        assert brk == MainBreak('test_failure', TEST, 'main red', failing_tests=tests)
+        assert (fix.task_id, fix.spawn_context) == (owner, FixSpawnContext.AUTO_HEAL)
+        assert fix.behind_halt_action(heal_attempted=False) is MainHealthNextAction.AUTO_HEAL_IN_FLIGHT
 
-    def test_an_object_lacking_the_fields_reads_today_s_defaults(self) -> None:
-        result = SimpleNamespace(failure_category=None)
+    async def test_a_signature_owner_filed_without_tests_is_indexed_for_the_other_filers(
+        self, ledger: _Ledger, store: FakeTaskStore,
+    ) -> None:
+        owner = store.add(status='pending', metadata={
+            SIGNATURE_KEY: _break().signature, 'spawn_context': FixSpawnContext.STEWARD.value,
+        })
 
-        brk = MainBreak.of_outcome(result)
+        fix = await _ensure(store)
+        row = await ledger.open(TEST)
 
-        assert brk == MainBreak('', '', str(result))
-        assert brk.failing_tests == ()
-
-    def test_the_signature_ignores_the_failing_tests(self) -> None:
-        bare = MainBreak('test_failure', TEST, 'main red')
-        assert _break().signature == bare.signature
-
-
-def test_the_main_health_probe_carries_the_verifys_failing_tests() -> None:
-    verify = VerifyResult(
-        passed=False, test_output=f'FAILED {TEST}', lint_output='', type_output='',
-        summary='pytest failed', cause_hint=TEST, category='test_failure',
-        failing_test_ids=[TEST], failing_test_ids_by_module={'orchestrator': [TEST]},
-    )
-
-    outcome = _build_main_health_outcome(verify, 'deadbeef' * 5)
-
-    assert outcome.failing_tests == (FailingTest('orchestrator', TEST),)
+        assert fix.task_id == owner
+        assert store.submits == []
+        assert row is not None and row.owner_task_id == owner
 
 
 @pytest.mark.asyncio

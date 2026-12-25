@@ -75,8 +75,6 @@ class FakeLedgerTaskClient:
         self.statuses_calls: list[list[str]] = []
         self.task_calls: list[str] = []
         self.commit_calls: list[list[str]] = []
-        self.lookup_calls: list[tuple[str, str | None, tuple[str, ...], bool]] = []
-        self.metadata_writes: list[tuple[str, dict, bool]] = []
         self.filed: list[str] = []
         self.order: list[str] = order if order is not None else []
         self.planning_commits = planning_commits
@@ -167,13 +165,11 @@ class FakeLedgerTaskClient:
         self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
     ) -> tuple[list[dict], Exception | None]:
         """The owner index, empty: every filing here is the ledger's own."""
-        self.lookup_calls.append((key, value, tuple(statuses), include_value))
         return [], None
 
     async def merge_task_metadata(
         self, task_id: str, metadata: dict, *, additive: bool,
     ) -> Exception | None:
-        self.metadata_writes.append((task_id, metadata, additive))
         return None
 
     def finish(self, task_id: str, *, commit: str | None = None) -> None:

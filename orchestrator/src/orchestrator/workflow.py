@@ -15738,7 +15738,7 @@ class TaskWorkflow:
         # self._merge_outcome_signature(): the MAIN_HEALTH_RED_REASON_PREFIX
         # fast-path returns before the generic blocked path sets
         # _last_merge_failure_*, so every break would share one constant key.
-        brk = MainBreak.of_outcome(result)
+        brk = MainBreak.of_partial_outcome(result)
 
         # Branch (d): non-mechanical, no merge_worker (cannot halt lanes), or no
         # escalation_queue (cannot register a halt-owner → unhalt_lanes_owned_by can

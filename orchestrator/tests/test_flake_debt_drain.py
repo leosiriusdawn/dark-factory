@@ -1073,13 +1073,15 @@ class TestTheOwnerIndexSeamIsWatched:
         assert client.filed == []
 
     @pytest.mark.parametrize(('lookup', 'write'), [
-        ('raises', None), ('error', None), ('hangs', None), (None, 'raises'), (None, 'error'),
-        (None, 'hangs'),
+        ('raises', None), ('error', None), (None, 'raises'), (None, 'error'),
+        pytest.param('hangs', None, marks=pytest.mark.timing(reason='the drain per-call timeout is the behaviour under test')),
+        pytest.param(None, 'hangs', marks=pytest.mark.timing(reason='the drain per-call timeout is the behaviour under test')),
     ])
     async def test_a_failure_fails_the_attempt_and_is_retried_with_backoff(
         self, tmp_path: Path, monkeypatch, lookup: str | None, write: str | None,
     ) -> None:
-        monkeypatch.setattr(flake_debt_drain, '_TASK_CLIENT_CALL_TIMEOUT_SECS', 0.05)
+        if 'hangs' in (lookup, write):
+            monkeypatch.setattr(flake_debt_drain, '_TASK_CLIENT_CALL_TIMEOUT_SECS', 0.05)
         db, clock = _db(tmp_path), _Clock()
         client = _IndexFaultClient(lookup=lookup, write=write, owner='9001')
         _enqueue(db, A, 0, at=clock.now)

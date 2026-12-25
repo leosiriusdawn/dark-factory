@@ -14,6 +14,7 @@ import json
 import logging
 from os.path import commonprefix
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -30,6 +31,7 @@ from test_merge_queue_main_health import (
 )
 
 from orchestrator.artifacts import TaskArtifacts
+from orchestrator.failing_test_owner import FailingTest
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_health_fix_owner import (
@@ -46,6 +48,7 @@ from orchestrator.main_health_fix_owner import (
     verify_failure_key,
 )
 from orchestrator.merge_lane.main_health_probe import _build_main_health_outcome
+from orchestrator.merge_lane.types import MergeOutcome
 from orchestrator.merge_lane.worker import (
     MAIN_HEALTH_AUTO_HEAL_MAX_ATTEMPTS,
     SpeculativeMergeWorker,
@@ -129,6 +132,43 @@ STEWARD_TRIAGE_HEAL_METADATA = {
     'escalation_id': 'esc-6484-3',
     'files': ['orchestrator/src/orchestrator/harness.py'],
 }
+
+
+class TestMainBreakOfOutcome:
+    FAILING = 'tests/test_foo.py::test_bar'
+
+    def test_it_carries_the_outcomes_failure_and_tests(self) -> None:
+        tests = (FailingTest('orchestrator', self.FAILING),)
+        outcome = MergeOutcome(
+            'blocked', reason='main red', failure_category='test_failure',
+            failure_cause_hint=self.FAILING, failing_tests=tests,
+        )
+
+        brk = MainBreak.of_outcome(outcome)
+
+        assert brk == MainBreak('test_failure', self.FAILING, 'main red', failing_tests=tests)
+
+    def test_a_partial_outcome_lacking_the_fields_reads_today_s_defaults(self) -> None:
+        result = SimpleNamespace(failure_category=None)
+
+        brk = MainBreak.of_partial_outcome(result)
+
+        assert brk == MainBreak('', '', str(result))
+        assert brk.failing_tests == ()
+
+    def test_the_signature_ignores_the_failing_tests(self) -> None:
+        tested = dataclasses.replace(TEST_BREAK, failing_tests=(FailingTest('orchestrator', self.FAILING),))
+        assert tested.signature == TEST_BREAK.signature
+
+    def test_the_main_health_probe_carries_the_verifys_failing_tests(self) -> None:
+        verify = dataclasses.replace(
+            TEST_FAILURE_RESULT,
+            failing_test_ids=[self.FAILING], failing_test_ids_by_module={'orchestrator': [self.FAILING]},
+        )
+
+        outcome = _build_main_health_outcome(verify, MAIN_SHA)
+
+        assert outcome.failing_tests == (FailingTest('orchestrator', self.FAILING),)
 
 
 class TestIsMainHealthFix:

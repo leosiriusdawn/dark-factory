@@ -259,6 +259,24 @@ class TestFindOpenOwners:
         assert isinstance(found, OpenOwners)
         assert found.first() == OwnerFound('9003', 'pending')
 
+    @pytest.mark.parametrize(('owned', 'sole'), [
+        ({9003: ['bare', 'other']}, OwnerFound('9003', 'pending')),
+        ({9003: ['bare']}, None),
+        ({9003: ['bare'], 9005: ['other']}, None),
+    ], ids=['one-owns-all', 'one-unowned', 'two-owners'])
+    def test_the_sole_owner_owns_every_test(
+        self, owned: dict[int, list[str]], sole: OwnerFound | None,
+    ) -> None:
+        tests = {'bare': BARE, 'other': FailingTest(None, 'tests/y.py::u')}
+        client = _IndexClient()
+        for task_id, names in owned.items():
+            client.own(task_id, [tests[name] for name in names])
+
+        found = _find(client, *tests.values())
+
+        assert isinstance(found, OpenOwners)
+        assert found.sole_owner(tests.values()) == sole
+
 
 class TestRecordSighting:
     def test_one_additive_write_of_the_keys_and_the_sighting(self) -> None:

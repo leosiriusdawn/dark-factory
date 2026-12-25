@@ -2934,16 +2934,12 @@ class _FakeTaskClient:
         task_error: Exception | None = None,
         task_hangs: bool = False,
         commit_raises: BaseException | None = None,
-        indexed_rows: list[dict] | None = None,
     ) -> None:
         self.submit_calls: list[dict] = []
         self.statuses_calls: list[list[str]] = []
         self.task_calls: list[str] = []
         self.commit_calls: list[list[str]] = []
-        self.lookup_calls: list[tuple[str, str | None, tuple[str, ...], bool]] = []
-        self.metadata_writes: list[tuple[str, dict, bool]] = []
         self.calls: list[str] = []
-        self._indexed_rows = indexed_rows if indexed_rows is not None else []
         self._submit_returns = submit_returns if submit_returns is not None else _task('task-901')
         self._statuses = statuses if statuses is not None else {}
         self._tasks = tasks if tasks is not None else {}
@@ -2994,14 +2990,12 @@ class _FakeTaskClient:
         self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
     ) -> tuple[list[dict], Exception | None]:
         self.calls.append('find_tasks_by_metadata')
-        self.lookup_calls.append((key, value, tuple(statuses), include_value))
-        return list(self._indexed_rows), None
+        return [], None
 
     async def merge_task_metadata(
         self, task_id: str, metadata: dict, *, additive: bool,
     ) -> Exception | None:
         self.calls.append('merge_task_metadata')
-        self.metadata_writes.append((task_id, metadata, additive))
         return None
 
 
