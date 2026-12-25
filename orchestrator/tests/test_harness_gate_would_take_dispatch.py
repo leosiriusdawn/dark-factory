@@ -80,11 +80,13 @@ class _Scene:
         self.events = _RecordingEventStore()
 
     async def verify(self, verifier: FakeVerifier, *, with_base: bool = True, **options: Any) -> MergeOutcome | None:
+        kwargs: dict[str, Any] = {
+            'timeouts': {}, 'enospc_retries': {}, 'max_timeouts': 3, 'max_enospc': 1,
+            'event_store': self.events, 'narrow_gate_base': self.base_sha if with_base else None,
+        }
+        kwargs.update(options)
         out = await run_post_merge_verify(
-            self.git_ops, self.req, self.merge_wt,
-            timeouts={}, enospc_retries={}, max_timeouts=3, max_enospc=1,
-            merge_sha=self.merge_sha, verifier=verifier, event_store=self.events,
-            narrow_gate_base=self.base_sha if with_base else None, **options,
+            self.git_ops, self.req, self.merge_wt, merge_sha=self.merge_sha, verifier=verifier, **kwargs,
         )
         assert not isinstance(out, MainRedRelease), out
         return out

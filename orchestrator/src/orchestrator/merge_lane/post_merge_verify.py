@@ -5,8 +5,8 @@
 module boundary, the pre-verify disk guard, the merge gate decision (narrow
 or full, docs/narrow-merge-gate.md), task-file derivation and the wire spec,
 the runner pool, dispatch with the ENOSPC and infra-transient retry
-budgets, flake-observation recording, and then exactly one of the land-time
-cross-check of a remote green
+budgets, flake-observation recording, harness-gate would-take recording, and
+then exactly one of the land-time cross-check of a remote green
 (``orchestrator/src/orchestrator/merge_lane/verify_cross_check.py``), the
 red-verify outcome
 (``orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py``), or
@@ -34,6 +34,7 @@ from orchestrator.flake_recorder import record_merge_flake_suppression
 from orchestrator.git_ops import GitOps
 from orchestrator.known_red_wire import WireCover
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_lane.harness_gate_would_take import record_would_take
 from orchestrator.merge_lane.history_leg import HistoryLegRunner
 from orchestrator.merge_lane.known_red import Cover, MainRedRelease
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
@@ -678,6 +679,7 @@ class _PostMergeVerify:
                 infrastructure_red=infra_red(verify) is not None, now=datetime.now(UTC),
             )
         self._record_gate_resolution(verify, duration_ms=duration_ms, dispatched=attempts[-1])
+        await self._record_harness_would_take(verify, duration_ms=duration_ms, dispatched=attempts[-1])
         facts = self._verdict_facts(verify, dispatched=attempts[-1], started=started)
         self._deliver_verdict(verify, facts)
         if not verify.passed:
@@ -1052,6 +1054,18 @@ class _PostMergeVerify:
             'duration_ms': duration_ms,
             'runner': self._verdict_host(verify, dispatched),
         })
+
+    async def _record_harness_would_take(
+        self, verify: VerifyResult, *, duration_ms: int, dispatched: VerifyResult,
+    ) -> None:
+        """Record the log-mode harness-gate evidence (task 5417); it never alters the verdict."""
+        if self.narrow_gate_base is None or self.history_leg_command is not None:
+            return
+        await record_would_take(
+            self.event_store, task_id=self.task_id, merge_wt=self.merge_wt,
+            base_sha=self.narrow_gate_base, merge_sha=self.merge_sha, verdict=verify,
+            runner=self._verdict_host(verify, dispatched), duration_ms=duration_ms,
+        )
 
     def _verdict_host(self, verify: VerifyResult, dispatched: VerifyResult) -> str:
         """The host whose verdict *verify* is: the handed remote for its own dispatched verdict, else local."""

@@ -1,0 +1,18 @@
+{
+  "task_id": "5417",
+  "reason": "net-additive: the harness-gate observer's one dispatcher call in post_merge_verify.py; no verdict path changes",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 73,
+      "current": 75
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7303,
+      "current": 7305
+    }
+  ]
+}
