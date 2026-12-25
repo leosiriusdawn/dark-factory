@@ -121,6 +121,32 @@ class TestEnabledInLiveOnly:
         assert plan.runners_to_write == tuple(fresh)
 
 
+class TestAHostThatMayHoldALeaseKeepsItsIdentity:
+    """An undrain compares against the written entry, so it must name the identity the lease runs under."""
+
+    def test_a_retire_that_also_edits_identity_writes_the_old_identity(self):
+        live_laptop = _runner('laptop')
+
+        plan = _plan([live_laptop], [_runner('laptop', enabled=False, ssh_host='elsewhere', task_slots=1)])
+
+        change = _change(plan, 'laptop')
+        assert change.action == 'retire'
+        assert change.changed_fields == ('ssh_host',)
+        assert 'ssh_host' in change.reason
+        (written,) = plan.runners_to_write
+        assert (written.ssh_host, written.enabled, written.task_slots) == ('laptop-ssh', False, 1)
+
+    def test_an_identity_edit_to_a_draining_host_waits_until_it_has_left(self):
+        live_laptop = _runner('laptop', enabled=False)
+        edited = _runner('laptop', enabled=False, ssh_host='elsewhere')
+
+        while_draining = _plan([live_laptop], [edited], draining=frozenset({'laptop'}))
+        after_it_left = _plan([live_laptop], [edited])
+
+        assert while_draining.runners_to_write == (live_laptop,)
+        assert after_it_left.runners_to_write == (edited,)
+
+
 class TestEnabledInBoth:
     @pytest.mark.parametrize(
         ('field', 'value'), [('ssh_host', 'elsewhere'), ('config_path', '/srv/laptop/other.yaml')],
