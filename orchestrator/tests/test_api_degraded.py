@@ -7,6 +7,7 @@ plans/server-side-api-error-handling-prd.md C4 and resolved open question 4.
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +17,12 @@ from escalation.models import Escalation, Sentinel
 from escalation.queue import EscalationQueue
 from shared.api_health import GateStats
 
-from orchestrator.api_degraded import ApiDegradedLifecycle
+from orchestrator.api_degraded import (
+    API_DEGRADED_ROLE,
+    ApiDegradedLifecycle,
+    api_degraded_l1,
+    api_degraded_l2_text,
+)
 from orchestrator.api_health_policy import ProviderOutage
 
 _SINCE = datetime(2026, 12, 17, 12, 0, 0, tzinfo=UTC)
@@ -242,3 +248,99 @@ class TestPromotionAtTheEscape:
         assert superseded is not None
         assert superseded.status == 'resolved'
         assert superseded.resolution is not None and f'superseded by {seeded.id}' in superseded.resolution
+
+
+def _seed_prior_run(queue: EscalationQueue) -> tuple[Escalation, Escalation]:
+    """An L1 and a born-at-L2 as an earlier process of this orchestrator left them pending."""
+    l1 = api_degraded_l1(
+        escalation_id=queue.make_id(Sentinel.API_DEGRADED), outage=_outage(), filing_claimant_run_id='run-0',
+    )
+    queue.submit(l1)
+    summary, detail = api_degraded_l2_text(_outage(escape_reached=True))
+    l2 = Escalation(
+        id=queue.make_id(Sentinel.API_DEGRADED), task_id=Sentinel.API_DEGRADED,
+        agent_role=API_DEGRADED_ROLE, severity='urgent', category=EscalationCategory.API_DEGRADED,
+        summary=summary, detail=detail, level=2, root_cause=Sentinel.API_DEGRADED,
+    )
+    queue.submit(l2)
+    return l1, l2
+
+
+class _GetByTaskRaises(EscalationQueue):
+    def get_by_task(self, *args: object, **kwargs: object) -> list[Escalation]:
+        raise OSError('queue directory unreadable')
+
+
+class TestPriorRunSweep:
+    """The gate restarts Closed, so what an earlier process left open never sees its close edge."""
+
+    def test_a_prior_runs_records_are_resolved_benign_as_restarted(self, queue: EscalationQueue) -> None:
+        l1, l2 = _seed_prior_run(queue)
+
+        ApiDegradedLifecycle().resolve_prior_run(queue)
+
+        assert _records(queue, status='pending') == []
+        for seeded in (l1, l2):
+            resolved = queue.get(seeded.id)
+            assert resolved is not None
+            assert resolved.status == 'resolved'
+            assert resolved.resolution_class == 'benign'
+            assert resolved.resolution is not None
+            assert 'restarted' in resolved.resolution
+            assert 'closed' in resolved.resolution
+            assert 'fresh record' in resolved.resolution
+
+    def test_a_watcher_wrapper_over_them_is_discharged(self, queue: EscalationQueue) -> None:
+        l1, l2 = _seed_prior_run(queue)
+        wrapper = Escalation(
+            id=queue.make_id('cluster'), task_id='cluster', agent_role='escalation-watcher-auto',
+            severity='blocking', category=EscalationCategory.INFRA_ISSUE,
+            summary='wraps the provider outage', level=2, members=[l1.id, l2.id],
+        )
+        queue.submit(wrapper)
+
+        ApiDegradedLifecycle().resolve_prior_run(queue)
+
+        discharged = queue.get(wrapper.id)
+        assert discharged is not None
+        assert discharged.status == 'resolved'
+        assert queue.get_pending() == []
+
+    def test_another_sentinels_record_is_untouched(self, queue: EscalationQueue) -> None:
+        _seed_prior_run(queue)
+        park_stop = Escalation(
+            id=queue.make_id(Sentinel.PARK_STOP), task_id=Sentinel.PARK_STOP,
+            agent_role='orchestrator-park-stop', severity='blocking',
+            category=EscalationCategory.PARK_STOP_EXCEEDED, summary='a park-stop trip', level=1,
+        )
+        queue.submit(park_stop)
+
+        ApiDegradedLifecycle().resolve_prior_run(queue)
+
+        assert [r.id for r in queue.get_pending()] == [park_stop.id]
+
+    def test_a_renewed_outage_files_a_fresh_l1(self, queue: EscalationQueue) -> None:
+        l1, l2 = _seed_prior_run(queue)
+        lifecycle = ApiDegradedLifecycle()
+        lifecycle.resolve_prior_run(queue)
+
+        _observe(lifecycle, _outage(), queue)
+
+        [fresh] = _records(queue, status='pending')
+        assert fresh.level == 1
+        assert fresh.id not in {l1.id, l2.id}
+
+    def test_an_empty_queue_is_a_no_op(self, queue: EscalationQueue) -> None:
+        ApiDegradedLifecycle().resolve_prior_run(queue)
+        assert queue.get_pending() == []
+
+    def test_an_unreadable_queue_is_logged_not_raised(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        queue = _GetByTaskRaises(tmp_path / 'escalations')
+        with caplog.at_level(logging.WARNING, logger='orchestrator.api_degraded'):
+            ApiDegradedLifecycle().resolve_prior_run(queue)
+        assert any(
+            r.name == 'orchestrator.api_degraded' and r.levelno == logging.WARNING
+            for r in caplog.records
+        )
