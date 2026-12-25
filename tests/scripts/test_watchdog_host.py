@@ -18,12 +18,14 @@ from pathlib import Path
 
 import pytest
 from _supervision import (
+    HttpOk,
     LivenessPolicy,
     Page,
     PortAndHttp,
     RemovalProbe,
     Revive,
     StaticUnits,
+    StormEscape,
     Streak,
     TierSpec,
     TierState,
@@ -34,7 +36,7 @@ from _watchdog_crash_loop import UnitRestartHistory
 from _watchdog_host import WatchdogHost
 from _watchdog_state import stamp_clock
 from _watched_module_removals import ModuleRemovals
-from fake_uv import recorded_argvs, write_fake_uv
+from fake_uv import argv_flag, recorded_argvs, write_fake_uv
 from shared.fleet_coordination import FM_DEPLOY_CLOCK, SUPERVISION_STATE, LeaseState, Tier
 from shared.testing_fleet_lease import hold_sweep_lock
 from systemd_doubles import recording_journal
@@ -52,6 +54,22 @@ SPEC = TierSpec(
         probe=PortAndHttp("http://127.0.0.1:8002/alive", 15),
         streak=Streak(3, 300),
         revive=Revive(no_block=True, reset_socket=True),
+    ),
+    staleness=None,
+)
+DASHBOARD_UNIT = "dark-factory-dashboard.service"
+DASHBOARD_SENTINEL = "dashboard-watchdog-restart-ceiling"
+DASHBOARD_SPEC = TierSpec(
+    name="dashboard",
+    units=StaticUnits((DASHBOARD_UNIT,)),
+    startup_grace_secs=60,
+    state_file=SUPERVISION_STATE["dashboard"],
+    lease_tier=None,
+    liveness=LivenessPolicy(
+        probe=HttpOk("http://127.0.0.1:8080/api/health", 5),
+        streak=Streak(3, 0),
+        revive=Revive(no_block=False, reset_socket=False),
+        storm_escape=StormEscape(3, 3600, True, DASHBOARD_SENTINEL, "harness-dashboard-watchdog"),
     ),
     staleness=None,
 )
@@ -225,6 +243,34 @@ class TestTierStateFile:
         assert host.read_state(SPEC) == state
         assert lines == []
 
+    def test_the_storm_escape_fields_read_back_equal(self, state_environ: dict[str, str]) -> None:
+        lines: list[str] = []
+        host = host_for(lines, environ=state_environ)
+        state = TierState(
+            units={
+                "fused-memory.service": UnitState(
+                    revive_epochs=(1.0e9, 1.1e9), escape_open=True, last_page={"x": 1.2e9}
+                )
+            }
+        )
+
+        assert host.write_state(SPEC, state) is True
+        assert host.read_state(SPEC) == state
+        assert lines == []
+
+    def test_a_unit_entry_without_storm_escape_keys_reads_the_defaults(
+        self, state_environ: dict[str, str]
+    ) -> None:
+        Path(state_environ["FM_WATCHDOG_STATE"]).write_text(
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"streak": 1}}})
+        )
+        lines: list[str] = []
+
+        entry = host_for(lines, environ=state_environ).read_state(SPEC).units["fused-memory.service"]
+
+        assert (entry.revive_epochs, entry.escape_open, dict(entry.last_page)) == ((), False, {})
+        assert lines == []
+
     def test_a_unit_entry_without_history_keys_reads_an_empty_history(
         self, state_environ: dict[str, str]
     ) -> None:
@@ -281,6 +327,10 @@ class TestTierStateFile:
             json.dumps({"schema": 1, "units": {"fused-memory.service": {"streak_updated": 10**400}}}),
             json.dumps({"schema": 1, "units": {}, "last_page": {"fused-memory-lease-overrun": 10**400}}),
             json.dumps([1, 2]),
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"revive_epochs": "three"}}}),
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"revive_epochs": [True]}}}),
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"escape_open": "yes"}}}),
+            json.dumps({"schema": 1, "units": {"fused-memory.service": {"last_page": {"x": "soon"}}}}),
         ],
     )
     def test_a_corrupt_or_foreign_body_is_empty_state_with_one_warning(
@@ -300,6 +350,108 @@ class TestTierStateFile:
         environ = {"FM_WATCHDOG_STATE": str(blocker / "state.json")}
 
         assert host_for([], environ=environ).write_state(SPEC, TierState.empty()) is False
+
+
+@pytest.fixture
+def dashboard_environ(tmp_path: Path) -> dict[str, str]:
+    return {"DASHBOARD_WATCHDOG_STATE": str(tmp_path / "state.json")}
+
+
+def write_body(environ: Mapping[str, str], body: object) -> Path:
+    path = Path(environ["DASHBOARD_WATCHDOG_STATE"])
+    path.write_text(json.dumps(body))
+    return path
+
+
+class TestPreEngineDashboardState:
+    T1, T2, T3 = 1_900_000_000.0, 1_900_000_100.0, 1_900_000_200.0
+
+    def test_todays_body_reads_as_its_episode_epochs_and_page_without_the_streak(
+        self, dashboard_environ: dict[str, str]
+    ) -> None:
+        write_body(
+            dashboard_environ,
+            {
+                "streak": 2,
+                "restarts": [self.T1, self.T2, self.T3],
+                "ceiling_open": True,
+                "last_escalation_epoch": self.T3,
+            },
+        )
+        lines: list[str] = []
+
+        state = host_for(lines, environ=dashboard_environ).read_state(DASHBOARD_SPEC)
+
+        assert state == TierState(
+            units={
+                DASHBOARD_UNIT: UnitState(
+                    revive_epochs=(self.T1, self.T2, self.T3),
+                    escape_open=True,
+                    last_page={DASHBOARD_SENTINEL: self.T3},
+                )
+            }
+        )
+        assert lines == []
+
+    def test_the_live_default_body_reads_as_empty_silently(
+        self, dashboard_environ: dict[str, str]
+    ) -> None:
+        path = write_body(
+            dashboard_environ,
+            {"ceiling_open": False, "last_escalation_epoch": 0, "restarts": [], "streak": 0},
+        )
+        lines: list[str] = []
+
+        assert host_for(lines, environ=dashboard_environ).read_state(DASHBOARD_SPEC) == TierState.empty()
+        assert lines == []
+        assert json.loads(path.read_text())["restarts"] == []
+
+    def test_a_body_without_a_page_epoch_carries_no_page(
+        self, dashboard_environ: dict[str, str]
+    ) -> None:
+        write_body(dashboard_environ, {"streak": 0, "restarts": [self.T1], "ceiling_open": False})
+        lines: list[str] = []
+
+        state = host_for(lines, environ=dashboard_environ).read_state(DASHBOARD_SPEC)
+
+        assert state.units[DASHBOARD_UNIT] == UnitState(revive_epochs=(self.T1,))
+        assert lines == []
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"restarts": "x"},
+            {"restarts": [True]},
+            {"ceiling_open": "yes"},
+            {"restarts": [], "surprise": 1},
+            {"last_escalation_epoch": -1},
+        ],
+    )
+    def test_a_malformed_pre_engine_body_is_empty_with_one_warning(
+        self, dashboard_environ: dict[str, str], body: dict[str, object]
+    ) -> None:
+        path = write_body(dashboard_environ, body)
+        lines: list[str] = []
+
+        assert host_for(lines, environ=dashboard_environ).read_state(DASHBOARD_SPEC) == TierState.empty()
+        (line,) = lines
+        assert line.startswith("WARNING:") and str(path) in line
+
+    def test_todays_body_under_a_row_without_a_storm_escape_is_empty_with_one_warning(
+        self, tmp_path: Path
+    ) -> None:
+        environ = {"FM_WATCHDOG_STATE": str(tmp_path / "fm.json")}
+        path = Path(environ["FM_WATCHDOG_STATE"])
+        path.write_text(
+            json.dumps(
+                {"streak": 1, "restarts": [self.T1], "ceiling_open": True, "last_escalation_epoch": 0}
+            )
+        )
+        lines: list[str] = []
+
+        assert host_for(lines, environ=environ).read_state(SPEC) == TierState.empty()
+        (line,) = lines
+        assert line.startswith("WARNING:") and str(path) in line
 
 
 class TestReadClock:
@@ -366,6 +518,28 @@ class TestFilePage:
                 "--detail", PAGE.detail, "--agent-role", PAGE.agent_role,
             ]
         ]
+
+    def test_constructor_queue_dir_and_uv_bin_route_the_page(
+        self, tmp_path: Path, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        env_uv, env_record = write_fake_uv(tmp_path)
+        monkeypatch.setenv("ORCH_WATCHDOG_UV_BIN", str(env_uv))
+        (tmp_path / "ctor").mkdir()
+        uv, record = write_fake_uv(tmp_path / "ctor")
+        queue = tmp_path / "dashboard-escalations"
+        host = WatchdogHost(
+            repo_dir=str(tmp_path / "repo"),
+            log=recording_journal([]),
+            environ={},
+            queue_dir=str(queue),
+            uv_bin=str(uv),
+        )
+
+        assert host.file_page(PAGE) is True
+        (argv,) = recorded_argvs(record)
+        assert argv[0] == str(uv)
+        assert argv_flag(argv, "--queue-dir") == str(queue)
+        assert recorded_argvs(env_record) == []
 
     def test_a_failed_submit_is_false_with_one_line(
         self, tmp_path: Path, queue_dir: Path, monkeypatch: pytest.MonkeyPatch
