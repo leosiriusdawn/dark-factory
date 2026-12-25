@@ -4272,13 +4272,13 @@ class TestAcquireNextDeliveredGateRealFilteredFetch:
         record regardless of the filter and so smuggles terminal deps past
         the real active-only fetch.
 
-        Accepts (and ignores) ``distinguish_failure`` for signature
+        Accepts (and ignores) ``ids``, ``fields`` and ``distinguish_failure`` for signature
         compatibility with the real ``Scheduler.get_tasks`` overloads —
         ``acquire_next`` now calls with ``distinguish_failure=True``, and
         this fake never simulates a read failure, so the flag never changes
         its (always-successful) behaviour."""
 
-        async def _gt(*, statuses=None, distinguish_failure=False):
+        async def _gt(*, statuses=None, ids=None, fields=None, distinguish_failure=False):
             xs = list(records)
             return xs if statuses is None else [t for t in xs if t['status'] in statuses]
 

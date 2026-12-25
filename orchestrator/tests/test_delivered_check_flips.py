@@ -127,7 +127,7 @@ async def test_a_hung_head_evaluation_is_no_flip(repo: MarkerRepo) -> None:
 
     async def head_grep_hangs(argv: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
         if 'grep' in argv and head in argv:
-            await asyncio.sleep(5)
+            await asyncio.Event().wait()
         return await _real_git(argv)
 
     flips = await _detect(
