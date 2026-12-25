@@ -5703,7 +5703,10 @@ restart:
   held by its own `.socket` unit, so it can keep reading LISTEN across a
   dead service. A transitional state (`activating`/`deactivating`/`reloading`)
   is never treated as dead, since a unit mid-restart can take up to 90s to
-  settle. A revive is `scripts/_systemd.py::Systemd.revive`: `reset-failed`
+  settle. Neither signal sees a hung service behind a held socket: the
+  socket keeps the port listening and the service stays `active`, so it
+  reads healthy (task 9854, S24 ε, adds the probe for it). A revive is
+  `scripts/_systemd.py::Systemd.revive`: `reset-failed`
   (targeting the unit AND, when systemd reports it loaded, its `.socket`
   sibling) then `restart --no-block`, never `systemctl stop`, so a revive
   never closes a socket-activated unit's listening socket out from under an
@@ -5713,12 +5716,12 @@ restart:
   tier's state file (`SUPERVISION_STATE['orchestrator-fleet']`,
   `data/orchestrator/watchdog-orchestrator-fleet.json`, override
   `ORCH_WATCHDOG_STATE`). Liveness is not gated by any fleet-wide clock and
-  never stamps one. A single wedged-unit revive is not a fleet deploy. A unit
+  never stamps one. A single unit's revive is not a fleet deploy. A unit
   in `Result=start-limit-hit` is **not** revived: no `reset-failed`, no
   restart. It stays down with its crash-loop page open (see "Crash loop"
   below). The cap is sized so a unit that dies again straight after each
   revive is revived at most four times an hour, not once per 60s tick, while
-  a genuinely wedged unit still waits at most 15 minutes after an earlier
+  a genuinely dead unit still waits at most 15 minutes after an earlier
   revive. This cap and the start-limit-hit hold belong to the fleet row:
   `fused-memory.service` is its own tier row, with a streak-gated,
   rate-capped liveness policy since task 3764. See

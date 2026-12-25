@@ -8,9 +8,12 @@ enabled, with no list to edit here. Each unit is probed on its socket's
 port and revived through scripts/_systemd.py::Systemd.revive when the port
 is not listening, or when the port listens (socket activation holds it
 across a dead service) but the unit's ActiveState is in
-scripts/_supervision.py::DEAD_ACTIVE_STATES. That covers a wedged unit and a
-dead-but-enabled one, such as the 2026-05-27 powercut's boot-race
-dependency-cancel. A unit in Result=start-limit-hit is left down and paged
+scripts/_supervision.py::DEAD_ACTIVE_STATES. That covers a lost socket and a
+dead-but-enabled service, such as the 2026-05-27 powercut's boot-race
+dependency-cancel. It does not see a hung service behind a held socket: the
+socket keeps the port listening and the service stays ActiveState=active, so
+the probe reads it healthy (task 9854, S24 ε, is the probe for that). A unit
+in Result=start-limit-hit is left down and paged
 (task 8270). Disabled units are skipped, since disabling is explicit operator
 intent. Runs as a oneshot systemd service on a 60-second timer.
 
