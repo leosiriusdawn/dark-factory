@@ -147,3 +147,98 @@ class TestOpenAndClose:
 
         [l1] = _records(queue, status='pending')
         assert l1.level == 1
+
+
+def _by_level(records: list[Escalation], level: int) -> list[Escalation]:
+    return [r for r in records if r.level == level]
+
+
+class TestPromotionAtTheEscape:
+    """Decision 12: the escape clock that ends steward suppression promotes the record to a born-at-L2."""
+
+    def test_the_escape_files_one_born_at_l2(self, queue: EscalationQueue) -> None:
+        lifecycle = ApiDegradedLifecycle()
+        _observe(lifecycle, _outage(), queue)
+        [l1] = _records(queue, status='pending')
+
+        escaped = _outage(escape_reached=True)
+        _observe(lifecycle, escaped, queue)
+
+        [l2] = _records(queue, status='pending')
+        assert l2.level == 2
+        assert l2.severity == 'urgent'
+        assert l2.category == EscalationCategory.API_DEGRADED
+        assert l2.agent_role == l1.agent_role
+        assert l2.root_cause == Sentinel.API_DEGRADED
+        assert 'past' in l2.summary
+        assert escaped.since.isoformat() in l2.summary
+        assert 'steward suppression has ended' in l2.detail.lower()
+        assert 'api_health.enabled' in l2.detail
+
+    def test_the_escape_supersedes_the_l1(self, queue: EscalationQueue) -> None:
+        lifecycle = ApiDegradedLifecycle()
+        _observe(lifecycle, _outage(), queue)
+        [l1] = _records(queue, status='pending')
+
+        _observe(lifecycle, _outage(escape_reached=True), queue)
+
+        [l2] = _records(queue, status='pending')
+        superseded = queue.get(l1.id)
+        assert superseded is not None
+        assert superseded.status == 'resolved'
+        assert superseded.resolution is not None
+        assert f'superseded by {l2.id}' in superseded.resolution
+
+    def test_a_second_escape_files_no_second_l2(self, queue: EscalationQueue) -> None:
+        lifecycle = ApiDegradedLifecycle()
+        _observe(lifecycle, _outage(), queue)
+        _observe(lifecycle, _outage(escape_reached=True), queue)
+        [l2] = _records(queue, status='pending')
+
+        _observe(lifecycle, _outage(escape_reached=True, failures=9), queue)
+
+        assert [r.id for r in _by_level(_records(queue), 2)] == [l2.id]
+
+    def test_recovery_resolves_the_l2_benign(self, queue: EscalationQueue) -> None:
+        lifecycle = ApiDegradedLifecycle()
+        _observe(lifecycle, _outage(), queue)
+        _observe(lifecycle, _outage(escape_reached=True), queue)
+        [l2] = _records(queue, status='pending')
+
+        _observe(lifecycle, None, queue)
+
+        assert _records(queue, status='pending') == []
+        resolved = queue.get(l2.id)
+        assert resolved is not None
+        assert resolved.status == 'resolved'
+        assert resolved.resolution_class == 'benign'
+
+    def test_an_outage_first_seen_past_its_escape_files_the_l1_then_the_l2(self, queue: EscalationQueue) -> None:
+        _observe(ApiDegradedLifecycle(), _outage(escape_reached=True), queue)
+
+        records = _records(queue)
+        [l1] = _by_level(records, 1)
+        [l2] = _by_level(records, 2)
+        assert l1.status == 'resolved'
+        assert l1.resolution is not None and f'superseded by {l2.id}' in l1.resolution
+        assert l2.status == 'pending'
+
+    def test_a_pending_l2_with_the_root_cause_is_taken_not_refiled(self, queue: EscalationQueue) -> None:
+        lifecycle = ApiDegradedLifecycle()
+        _observe(lifecycle, _outage(), queue)
+        [l1] = _records(queue, status='pending')
+        seeded = Escalation(
+            id=queue.make_id(Sentinel.API_DEGRADED), task_id=Sentinel.API_DEGRADED,
+            agent_role='orchestrator-api-health', severity='urgent',
+            category=EscalationCategory.API_DEGRADED, summary='an earlier L2',
+            level=2, root_cause=Sentinel.API_DEGRADED,
+        )
+        queue.submit(seeded)
+
+        _observe(lifecycle, _outage(escape_reached=True), queue)
+
+        assert [r.id for r in _by_level(_records(queue), 2)] == [seeded.id]
+        superseded = queue.get(l1.id)
+        assert superseded is not None
+        assert superseded.status == 'resolved'
+        assert superseded.resolution is not None and f'superseded by {seeded.id}' in superseded.resolution
