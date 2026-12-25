@@ -1089,7 +1089,7 @@ def finish(
     wraps, and the default pause is an Event wait, not a sleep a cost-class raiser charges."""
     wait = pause if pause is not None else _pause
     while True:
-        parsed = _read_trace(child) if _lock_free(child.trace.lock) else None
+        parsed = _read_trace(child) if lock_released(child.trace.lock) else None
         if parsed is not None and parsed.pids:
             return FinishedTrace(ChildTrace.FINAL if parsed.pids <= parsed.ended else ChildTrace.NOT_FINAL, parsed)
         if clock() >= deadline:
@@ -1102,7 +1102,8 @@ def _pause() -> None:
     threading.Event().wait(_POLL_SECONDS)
 
 
-def _lock_free(lock: Path) -> bool:
+def lock_released(lock: Path) -> bool:
+    """Whether the tracer that created *lock* is gone: the file is there and nobody holds it."""
     try:
         with io.open_code(str(lock)) as handle:
             try:

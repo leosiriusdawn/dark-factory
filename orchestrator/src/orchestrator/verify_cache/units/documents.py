@@ -139,6 +139,10 @@ class NotRecordedReason(StrEnum):
     NEVER_TRACE = 'never_trace'
     OFFLINE = 'offline'
     CANARY_FAILED = 'canary_failed'
+    UNTRACED = 'untraced'
+    """The unit ran without the tracer: none resolved, or strace could not be started."""
+    FAULT = 'fault'
+    """The collector could not read the unit's own files."""
 
 
 class SessionEnding(StrEnum):

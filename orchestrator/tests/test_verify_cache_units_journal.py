@@ -21,7 +21,7 @@ FIRST_USE = journal.FirstUse(host='h1', pid=4100, sid=4000, cwd='/w', at=datetim
 ENTERED = journal.Entered(
     test_unit='scripts/probe.sh', unit_class=TestUnitClass.INFRA, attempt=1, limit_seconds=30.0,
     unit_dir='u-AbC123', policy_key='0123456789abcdef', untraced_reason=None, started_ns=1_798_000_000_123_456_789,
-    pid=4200, cwd='/w/scripts', unit_temp='/tmp/df-unit-x1',
+    pid=4200, cwd='/w/scripts', unit_temp='/tmp/df-unit-x1', outputs=('/w/target/count', '/w/target/mark'),
 )
 ENDED = journal.Ended(unit_dir='u-AbC123', exit_code=0, signal=None, stopped=False, cpu_seconds=0.25, wall_seconds=1.5)
 FAULT = journal.Fault(test_unit=None, reason='the session directory is gone')

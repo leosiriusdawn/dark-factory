@@ -87,7 +87,7 @@ class TestARecordableUnit:
         assert collected.wall_seconds == 1.25
         assert abs(collected.started_at.timestamp() - scene.started_ns / 1e9) < 1e-5
         assert collected.command == COMMAND
-        assert collected.command.start.env['TMPDIR'] == collector.UNIT_TEMP_PLACEHOLDER
+        assert COMMAND.start.env['TMPDIR'] == collector.UNIT_TEMP_PLACEHOLDER
         assert collected.outputs == (docs.RecordedOutput(collector.output_placeholder(1), b'counts: 3\n'),)
 
     def test_an_output_the_unit_never_wrote_is_not_recorded_as_one(self, scene: _Scene) -> None:

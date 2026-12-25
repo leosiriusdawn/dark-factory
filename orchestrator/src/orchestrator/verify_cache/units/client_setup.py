@@ -9,8 +9,7 @@ why there is no tracer. It also carries the checkout's root and second roots, fo
 That client is the conf's one reader in C; write_client_conf is its one writer, and
 read_client_conf its reader for the collector and the tests.
 
-The format needs no JSON or TOML parser: a version line, then NUL-terminated fields, each a tag
-followed by that tag's values, ending with the tag ``end``.
+The format is tagged_fields.py's framing, so the client needs no JSON or TOML parser.
 """
 from __future__ import annotations
 
@@ -29,7 +28,7 @@ from df_child_trace import NotTracing, StraceTemplate, Tracer, strace_template
 from df_child_trace_writes import UNIT_TRACE_CALLS
 from shared.project_layout import source_checkout
 
-from orchestrator.verify_cache.units import journal
+from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.documents import DocumentError, load_policy, load_session
 
 CONF_VERSION: Final = b'df-verify-units-conf/1\n'
@@ -39,22 +38,15 @@ ENTRY: Final = 'df_verify_units.py'
 _FNV_OFFSET: Final = 0xCBF29CE484222325
 _FNV_PRIME: Final = 0x100000001B3
 _FNV_MASK: Final = (1 << 64) - 1
-_NUL: Final = b'\0'
 #: Each tag of the conf and how many values follow it.
 _ROOT, _RETRY, _POLICY, _FIX, _REMOVE, _NEVER_TRACE = 'root', 'retry', 'policy', 'fix', 'remove', 'never_trace'
-_SECOND_ROOT, _STRACE_ARG, _STRACE_ENV, _NOT_TRACING, _END = (
-    'second_root', 'strace_arg', 'strace_env', 'not_tracing', 'end',
-)
+_SECOND_ROOT, _STRACE_ARG, _STRACE_ENV, _NOT_TRACING = 'second_root', 'strace_arg', 'strace_env', 'not_tracing'
 _ARITY: Final = {
     _ROOT: 1, _RETRY: 1, _POLICY: 1, _FIX: 2, _REMOVE: 1, _NEVER_TRACE: 1, _SECOND_ROOT: 1,
-    _STRACE_ARG: 1, _STRACE_ENV: 2, _NOT_TRACING: 1, _END: 0,
+    _STRACE_ARG: 1, _STRACE_ENV: 2, _NOT_TRACING: 1,
 }
 _ONCE: Final = frozenset({_ROOT, _RETRY, _POLICY})
 _FLAGS: Final = {b'0': False, b'1': True}
-
-
-class ConfError(ValueError):
-    """A client conf this module cannot read whole."""
 
 
 class PolicyRefused(ValueError):
@@ -161,67 +153,38 @@ def write_client_conf(target: Path, conf: ClientConf) -> None:
     else:
         fields.extend((_STRACE_ARG, [os.fsencode(token)]) for token in conf.tracer.argv)
         fields.extend((_STRACE_ENV, [name.encode(), os.fsencode(value)]) for name, value in conf.tracer.env)
-    fields.append((_END, []))
-    data = bytearray(CONF_VERSION)
-    for tag, values in fields:
-        for value in (tag.encode(), *values):
-            if _NUL in value:
-                raise ValueError(f'the client conf field {tag} holds a NUL byte')
-            data += value + _NUL
     temporary = target.with_name(f'.{target.name}.{os.getpid()}')
-    temporary.write_bytes(bytes(data))
+    temporary.write_bytes(tagged_fields.encode(CONF_VERSION, fields))
     os.replace(temporary, target)
 
 
 def read_client_conf(path: Path) -> ClientConf:
-    """The conf at *path*; ConfError when it is not one whole conf."""
-    data = path.read_bytes()
-    if not data.startswith(CONF_VERSION) or not data.endswith(_NUL):
-        raise ConfError(f'{path} is not a whole {CONF_VERSION.decode().strip()} conf')
-    tokens = iter(data[len(CONF_VERSION):-1].split(_NUL))
+    """The conf at *path*; tagged_fields.FieldsError when it is not one whole conf."""
     once: dict[str, bytes] = {}
     fixed: list[tuple[str, str]] = []
     lists: dict[str, list[bytes]] = {_REMOVE: [], _NEVER_TRACE: [], _SECOND_ROOT: [], _STRACE_ARG: []}
     strace_env: list[tuple[str, str]] = []
     not_tracing: str | None = None
-    for raw_tag in tokens:
-        tag = raw_tag.decode()
-        if tag not in _ARITY:
-            raise ConfError(f'{path} has an unknown field {tag!r}')
-        values = [next(tokens, None) for _ in range(_ARITY[tag])]
-        if any(value is None for value in values):
-            raise ConfError(f'{path} ends inside its field {tag!r}')
-        present = [value for value in values if value is not None]
-        if tag == _END:
-            if next(tokens, None) is not None:
-                raise ConfError(f'{path} has fields after its end')
-            return _conf(path, once, fixed, lists, strace_env, not_tracing)
+    for tag, values in tagged_fields.decode(path.read_bytes(), CONF_VERSION, _ARITY, str(path)):
         if tag in _ONCE:
             if tag in once:
-                raise ConfError(f'{path} names {tag!r} twice')
-            once[tag] = present[0]
+                raise tagged_fields.FieldsError(f'{path} names {tag!r} twice')
+            once[tag] = values[0]
         elif tag == _FIX:
-            fixed.append((present[0].decode(), present[1].decode()))
+            fixed.append((values[0].decode(), values[1].decode()))
         elif tag == _STRACE_ENV:
-            strace_env.append((present[0].decode(), os.fsdecode(present[1])))
+            strace_env.append((values[0].decode(), os.fsdecode(values[1])))
         elif tag == _NOT_TRACING:
-            not_tracing = present[0].decode()
+            not_tracing = values[0].decode()
         else:
-            lists[tag].append(present[0])
-    raise ConfError(f'{path} has no end field')
-
-
-def _conf(
-    path: Path, once: dict[str, bytes], fixed: list[tuple[str, str]], lists: dict[str, list[bytes]],
-    strace_env: list[tuple[str, str]], not_tracing: str | None,
-) -> ClientConf:
+            lists[tag].append(values[0])
     if missing := sorted(_ONCE - once.keys()):
-        raise ConfError(f'{path} has no {missing} field')
+        raise tagged_fields.FieldsError(f'{path} has no {missing} field')
     if once[_RETRY] not in _FLAGS:
-        raise ConfError(f'{path} has retry {once[_RETRY]!r}, not 0 or 1')
+        raise tagged_fields.FieldsError(f'{path} has retry {once[_RETRY]!r}, not 0 or 1')
     strace_argv = tuple(os.fsdecode(token) for token in lists[_STRACE_ARG])
     if (not_tracing is None) == (not strace_argv):
-        raise ConfError(f'{path} must carry either a strace command line or why there is no tracer')
+        raise tagged_fields.FieldsError(f'{path} must carry either a strace command line or why there is no tracer')
     return ClientConf(
         policy=once[_POLICY],
         fixed=tuple(fixed),
