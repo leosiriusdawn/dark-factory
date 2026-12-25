@@ -22163,8 +22163,8 @@ class TaskWorkflow:
           review fix D4).  This is load-bearing, not redundant:
           ``_invoke_with_session`` delegates to ``invoke_with_cap_retry``, which
           runs as many subprocess attempts as the shared cap patience allows
-          behind ONE return, sleeping a cap cooldown (<= 300s, cli_invoke.py:1295/1367)
-          between them while it waits for a usage-cap reset.  ``invocations``
+          behind ONE return, sleeping a cap cooldown (at most
+          ``shared/src/shared/cli_invoke.py::_MAX_CAP_COOLDOWN_SECS``) between them while it waits for a usage-cap reset.  ``invocations``
           cannot move during that window, so an all-accounts-capped steward — a
           routine, designed-for condition — would read as SILENT for as long as
           the retry loop is patient, and the waiter would kill a healthy steward

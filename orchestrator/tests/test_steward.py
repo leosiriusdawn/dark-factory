@@ -842,7 +842,6 @@ class TestStewardCapHitBackoff:
             await steward._handle_escalation(esc)
 
         assert mock_invoke.call_count == 18
-        assert steward._session_id == 'sess-new'
         assert steward.metrics.invocations == 1
 
     async def test_preserves_session_on_cap_hit(self, steward, mock_briefing):

@@ -28,10 +28,9 @@ from _orch_helpers import (
 )
 from _packaged_defaults import load_packaged_defaults
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
-from shared.account_state import PoolFrozen
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AllAccountsCappedException
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AllAccountsCappedException, RetryClock
 from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CapHit
@@ -2034,7 +2033,7 @@ class TestDryRunCapExhaustionRealLoop:
                 mcp=MagicMock(),
                 config=_make_config(),
                 usage_gate=gate,
-                clock=clock,
+                retry_clock=clock,
             )
 
         assert gate.work_classes
@@ -2121,11 +2120,23 @@ class TestReserveWorkClass:
         assert (declared.kind, declared.tier) == (WorkKind.TASK, 'medium')
 
 
-class TestSpentParkNamesTheFrozenPool:
-    """A patience spent parked on a frozen pool names which accounts froze it.
+def _patience_spent_after_the_first_reading() -> RetryClock:
+    """A retry clock whose first reading starts the patience and every later one is past it.
 
-    The loop is patched: a real frozen gate now parks for the full shared
-    default patience on the gate's own clock, out of reach of a test."""
+    invoke_with_cap_retry reads it once at its start, then hands the gate
+    ``max_wait_secs = deadline - now``, which this clock makes 0.
+    """
+    readings = iter([0.0])
+
+    def monotonic() -> float:
+        return next(readings, DEFAULT_CAP_WAIT_SANITY_SECS + 1)
+
+    fake, _ = fake_retry_clock()
+    return RetryClock(monotonic=monotonic, sleep=fake.async_sleep)
+
+
+class TestSpentParkNamesTheFrozenPool:
+    """A patience spent parked on a frozen pool names which accounts froze it."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('freezing_outcome', 'named', 'unnamed'), [
@@ -2135,37 +2146,45 @@ class TestSpentParkNamesTheFrozenPool:
     async def test_a_spent_park_writes_infra_failure_naming_the_frozen_accounts(
         self, tmp_path, freezing_outcome, named, unnamed,
     ):
+        from datetime import UTC, timedelta
+
+        from _orch_helpers import build_usage_gate
+        from shared.account_state import AccountPhase
+        from shared.config_models import AccountConfig
+        from shared.testing import drive_to
+
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
-        capped = freezing_outcome == 'cap'
-        frozen = PoolFrozen(
-            account_count=1,
-            capped_account_names=('only',) if capped else (),
-            auth_failed_account_names=() if capped else ('only',),
+        gate = build_usage_gate(
+            [AccountConfig(name='only', oauth_token_env='TEST_TOKEN_ONLY')], ['tok-only'],
         )
-        spent = AllAccountsCappedException(
-            retries=0,
-            elapsed_secs=DEFAULT_CAP_WAIT_SANITY_SECS,
-            label='Task 4002 [unblock_auto]',
-            pool_frozen=frozen,
-        )
+        if freezing_outcome == 'cap':
+            resets_at = (datetime.now(UTC) + timedelta(hours=5)).replace(second=0, microsecond=0)
+            drive_to(gate, 'only', AccountPhase.CAPPED, resets_at=resets_at)
+        else:
+            drive_to(gate, 'only', AccountPhase.AUTH_FAILED)
+        assert gate.is_paused, 'fixture must freeze the pool before the investigation starts'
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
+        mock_invoke = AsyncMock(return_value=_make_agent_result())
 
-        with patch(
-            'orchestrator.dry_run_unblock.invoke_with_cap_retry',
-            new=AsyncMock(side_effect=spent),
-        ):
-            await run_dry_run_unblock(
-                task_id='4002',
-                worktree=str(tmp_path),
-                reason='verify exhausted',
-                detail='',
-                scheduler=scheduler,
-                mcp=MagicMock(),
-                config=_make_config(),
-            )
+        try:
+            with patch('orchestrator.dry_run_unblock.invoke_agent', new=mock_invoke):
+                await run_dry_run_unblock(
+                    task_id='4002',
+                    worktree=str(tmp_path),
+                    reason='verify exhausted',
+                    detail='',
+                    scheduler=scheduler,
+                    mcp=MagicMock(),
+                    config=_make_config(),
+                    usage_gate=gate,
+                    retry_clock=_patience_spent_after_the_first_reading(),
+                )
+        finally:
+            await gate.shutdown()
 
+        mock_invoke.assert_not_awaited()
         _assert_one_proposal_persist(scheduler)
         entry = scheduler.update_task.call_args.args[1]['dry_run_proposals'][0]
         assert entry['status'] == 'infra_failure', entry
@@ -2212,7 +2231,7 @@ class TestCapStormIsWaitedOut:
                 mcp=MagicMock(),
                 config=_make_config(),
                 usage_gate=gate,
-                clock=clock,
+                retry_clock=clock,
             )
 
         assert sum(fake.sleeps) > 1800, (

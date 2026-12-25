@@ -612,7 +612,7 @@ async def run_dry_run_unblock(
     block_class: BlockClass | None = None,
     reviews_dir: Path | None = None,
     task_priority: TaskPriorityLookup | None = None,
-    clock: RetryClock | None = None,
+    retry_clock: RetryClock | None = None,
 ) -> None:
     """Investigate a blocked task and write a proposal to metadata.
 
@@ -631,7 +631,7 @@ async def run_dry_run_unblock(
     *task_priority* is the scheduler's tier lookup for the allowance
     reserve's task class; without it the task's own tier is used.
 
-    *clock* is the retry loop's time source, forwarded to
+    *retry_clock* is the retry loop's time source, forwarded to
     invoke_with_cap_retry; production callers pass nothing.
     """
     import time
@@ -785,7 +785,7 @@ async def run_dry_run_unblock(
                 project_id=project_id,
                 role=_ROLE,
                 work_class=work_class,
-                clock=clock,
+                clock=retry_clock,
                 # A fire-and-forget read-only investigation has no mid-work
                 # state worth resuming.
                 resume_on_cap_hit=False,
