@@ -237,7 +237,7 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
         api_l1 = _api_l1(queue)
         actionable = [esc.id for esc in actionable_l1s(queue.get_pending(), now=clock.wall())]
         assert actionable == [api_l1], 'premise: the storm filed no other actionable L1'
-        assert harness._watcher_rotation_deferred_by_api_outage() is True
+        assert harness._watcher_rotation_deferred_by_api_outage(harness._watcher_actionable_l1s()) is True
 
         # (6) STEWARD INVOCATIONS REPORT: a steward the harness's factory
         # builds reports to the same gate; its OK is the first probe success.
@@ -272,4 +272,4 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
     assert None not in handed_out, f'unthrottled again: {handed_out}'
     assert len(set(handed_out) | {second_probe}) == 4
 
-    assert harness._watcher_rotation_deferred_by_api_outage() is False
+    assert harness._watcher_rotation_deferred_by_api_outage(harness._watcher_actionable_l1s()) is False

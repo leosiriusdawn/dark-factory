@@ -138,7 +138,7 @@ class TestWatcherRotationDeferredByApiOutage:
         assert h._watcher_has_actionable_l1() is True, (
             'the API L1 is actionable: a skip must come from the deferral, not the empty-queue precheck'
         )
-        assert h._watcher_rotation_deferred_by_api_outage() is True
+        assert h._watcher_rotation_deferred_by_api_outage(h._watcher_actionable_l1s()) is True
 
         with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
             rotation_spy, sleep_durations = await _run_one_iteration(h)
@@ -175,7 +175,7 @@ class TestWatcherRotationDeferredByApiOutage:
         _submit_l1(queue, '77', category='design_concern')
         await _trip(h)
 
-        assert h._watcher_rotation_deferred_by_api_outage() is False
+        assert h._watcher_rotation_deferred_by_api_outage(h._watcher_actionable_l1s()) is False
         rotation_spy, sleep_durations = await _run_one_iteration(h)
 
         assert rotation_spy.await_count == 1
@@ -188,11 +188,11 @@ class TestWatcherRotationDeferredByApiOutage:
         h, queue = _make_harness(tmp_path)
         _submit_api_l1(queue)
         await _trip(h)
-        assert h._watcher_rotation_deferred_by_api_outage() is True
+        assert h._watcher_rotation_deferred_by_api_outage(h._watcher_actionable_l1s()) is True
 
         await _close(h)
 
-        assert h._watcher_rotation_deferred_by_api_outage() is False
+        assert h._watcher_rotation_deferred_by_api_outage(h._watcher_actionable_l1s()) is False
         rotation_spy, sleep_durations = await _run_one_iteration(h)
         assert rotation_spy.await_count == 1
         assert sleep_durations == []
@@ -209,17 +209,40 @@ class TestWatcherRotationDeferredByApiOutage:
             patch.object(queue, 'get_pending', side_effect=RuntimeError('boom')),
             caplog.at_level(logging.WARNING, logger='orchestrator.harness'),
         ):
-            assert h._watcher_rotation_deferred_by_api_outage() is False
+            assert h._watcher_actionable_l1s() is None
+            assert h._watcher_rotation_deferred_by_api_outage(None) is False
             rotation_spy, sleep_durations = await _run_one_iteration(h)
 
         assert rotation_spy.await_count == 1
         assert sleep_durations == []
         assert any(r.levelno == logging.WARNING for r in caplog.records)
 
+    @pytest.mark.asyncio
+    async def test_a_raising_policy_fails_open_and_launches(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        h, queue = _make_harness(tmp_path)
+        _submit_api_l1(queue)
+        await _trip(h)
+
+        with (
+            patch.object(
+                h._api_health, 'defers_watcher_rotation', side_effect=RuntimeError('boom'),
+            ),
+            caplog.at_level(logging.WARNING, logger='orchestrator.harness'),
+        ):
+            assert h._watcher_rotation_deferred_by_api_outage(h._watcher_actionable_l1s()) is False
+            assert any(r.levelno == logging.WARNING for r in caplog.records)
+            rotation_spy, sleep_durations = await _run_one_iteration(h)
+
+        assert rotation_spy.await_count == 1
+        assert sleep_durations == []
+
     def test_a_missing_queue_fails_open(self, tmp_path: Path) -> None:
         h, _queue = _make_harness(tmp_path)
         h._escalation_queue = None
-        assert h._watcher_rotation_deferred_by_api_outage() is False
+        assert h._watcher_actionable_l1s() is None
+        assert h._watcher_rotation_deferred_by_api_outage(None) is False
 
     def test_the_harness_builds_its_gate_from_config_api_health(self, tmp_path: Path) -> None:
         h, _queue = _make_harness(tmp_path)
