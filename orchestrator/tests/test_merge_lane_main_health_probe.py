@@ -27,6 +27,7 @@ import dataclasses
 import logging
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from os.path import commonprefix
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -35,7 +36,10 @@ import pytest
 from _main_probe_doubles import MainProbeHarness, script_bare_main
 from _orch_helpers import make_placeholder_future, wait_responsive
 from escalation.queue import EscalationQueue
+from shared.chain_telemetry import RedMainAttribution
 from shared.elision import elision_marker
+from shared.runs_read.merge_lane import chain_telemetry_in_window
+from shared.runs_read.query import Read, read_runs_db
 from shared.testing_elision import ends_in_elided
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -805,6 +809,15 @@ def _main_health_red_rows(store: EventStore) -> list[dict]:
     ]
 
 
+def _read_red_main_attribution(store: EventStore) -> RedMainAttribution:
+    """The store's red mains as the shared chain-telemetry reader counts them."""
+    result = read_runs_db(
+        store.db_path, chain_telemetry_in_window(since=datetime(2000, 1, 1, tzinfo=UTC)),
+    )
+    assert isinstance(result, Read), f'{result=}'
+    return result.value.red_main_attribution
+
+
 class TestMainHealthRedNamesItsMainSha:
     @pytest.mark.medium  # the main_probe sink runs git for main_tip_age_secs
     def test_the_synchronous_classifier_names_the_red_main(self, tmp_path: Path) -> None:
@@ -818,6 +831,7 @@ class TestMainHealthRedNamesItsMainSha:
 
         [data] = _main_health_red_rows(store)
         assert data['main_sha'] == MAIN_SHA
+        assert _read_red_main_attribution(store) == RedMainAttribution(red_mains=1)
 
     @pytest.mark.medium  # the main_probe sink runs git for main_tip_age_secs
     def test_the_deferred_probe_names_the_red_main(self, tmp_path: Path) -> None:
@@ -833,3 +847,4 @@ class TestMainHealthRedNamesItsMainSha:
         assert (data['main_sha'], data['origin_host'], data['probe_host']) == (
             MAIN_SHA, 'local', 'local',
         )
+        assert _read_red_main_attribution(store) == RedMainAttribution(red_mains=1)
