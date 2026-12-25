@@ -18,7 +18,6 @@ here may import it. ``yaml`` and ``orchestrator.config`` are reachable there,
 which the queue-dir pins below rely on.
 """
 
-import importlib.util
 import inspect
 import json
 import os
@@ -30,6 +29,7 @@ import sys
 import time
 import types
 import urllib.parse
+from collections.abc import Callable
 
 import _supervision as supervision
 import _watchdog_crash_loop
@@ -50,16 +50,6 @@ REPO_ROOT = pathlib.Path(__file__).parents[2]
 WATCHDOG_PATH = REPO_ROOT / "scripts" / "dashboard-watchdog.py"
 
 
-def _load_watchdog() -> types.ModuleType:
-    """Load scripts/dashboard-watchdog.py as a module (hyphenated name); its knobs are read from the environment at load."""
-    spec = importlib.util.spec_from_file_location("dashboard_watchdog", WATCHDOG_PATH)
-    assert spec is not None, f"Could not build spec from {WATCHDOG_PATH}"
-    assert spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 _KNOBS = (
     "DASHBOARD_WATCHDOG_PROBE_URL",
     "DASHBOARD_WATCHDOG_PROBE_TIMEOUT",
@@ -74,11 +64,11 @@ _KNOBS = (
 
 
 @pytest.fixture()
-def mod(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
+def mod(monkeypatch: pytest.MonkeyPatch, load_dashboard_watchdog: Callable[[], types.ModuleType]) -> types.ModuleType:
     """The watchdog loaded with every DASHBOARD_WATCHDOG_* knob at its default."""
     for knob in _KNOBS:
         monkeypatch.delenv(knob, raising=False)
-    return _load_watchdog()
+    return load_dashboard_watchdog()
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +76,7 @@ def mod(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
 # ---------------------------------------------------------------------------
 
 
-def test_probe_url_is_the_shallow_endpoint():
+def test_probe_url_is_the_shallow_endpoint(load_dashboard_watchdog: Callable[[], types.ModuleType]):
     """The probe targets /api/health, the bare {'status': 'ok'} handler.
 
     dashboard/src/dashboard/app.py defines /api/health with no DB access,
@@ -94,38 +84,38 @@ def test_probe_url_is_the_shallow_endpoint():
     probes.  Probing the deep endpoint is what made a merely-slow dashboard
     look dead during the 2026-07-30 restart storm.
     """
-    mod = _load_watchdog()
+    mod = load_dashboard_watchdog()
     assert mod.PROBE_URL == "http://127.0.0.1:8080/api/health"
 
 
-def test_fail_streak_is_three():
+def test_fail_streak_is_three(load_dashboard_watchdog: Callable[[], types.ModuleType]):
     """FAIL_STREAK is the MANDATED constant name (the sidecar delivered_check
     greps ``scripts/`` for it), and 3 consecutive misses × the timer's 30s
     cadence sets the ~90s sustained-outage detection latency."""
-    mod = _load_watchdog()
+    mod = load_dashboard_watchdog()
     assert mod.FAIL_STREAK == 3
 
 
-def test_grace_secs_is_sixty():
-    mod = _load_watchdog()
+def test_grace_secs_is_sixty(load_dashboard_watchdog: Callable[[], types.ModuleType]):
+    mod = load_dashboard_watchdog()
     assert mod.GRACE_SECS == 60
 
 
-def test_rate_ceiling_constants():
+def test_rate_ceiling_constants(load_dashboard_watchdog: Callable[[], types.ModuleType]):
     """At most MAX_RESTARTS restarts inside a rolling RATE_WINDOW_SECS."""
-    mod = _load_watchdog()
+    mod = load_dashboard_watchdog()
     assert mod.MAX_RESTARTS == 3
     assert mod.RATE_WINDOW_SECS == 3600
 
 
-def test_probe_timeout_is_five_seconds():
-    mod = _load_watchdog()
+def test_probe_timeout_is_five_seconds(load_dashboard_watchdog: Callable[[], types.ModuleType]):
+    mod = load_dashboard_watchdog()
     assert mod.PROBE_TIMEOUT == 5
 
 
 @pytest.mark.parametrize("raw", ["0", "-2", "three"])
 def test_a_bad_count_knob_falls_back_to_its_default_and_main_journals_it(
-    monkeypatch: pytest.MonkeyPatch, raw: str
+    monkeypatch: pytest.MonkeyPatch, raw: str, load_dashboard_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     for knob in _KNOBS:
         monkeypatch.delenv(knob, raising=False)
@@ -138,7 +128,7 @@ def test_a_bad_count_knob_falls_back_to_its_default_and_main_journals_it(
     for knob in counts:
         monkeypatch.setenv(knob, raw)
 
-    dash = Dashboard(_load_watchdog())
+    dash = Dashboard(load_dashboard_watchdog())
     dash.tick(UP)
 
     mod = dash.mod
@@ -151,23 +141,23 @@ def test_a_bad_count_knob_falls_back_to_its_default_and_main_journals_it(
 
 @pytest.mark.parametrize(("raw", "grace"), [("0", 0), ("-1", 60), ("soon", 60)])
 def test_a_zero_grace_is_honoured_and_a_negative_or_non_integer_one_falls_back(
-    monkeypatch: pytest.MonkeyPatch, raw: str, grace: int
+    monkeypatch: pytest.MonkeyPatch, raw: str, grace: int, load_dashboard_watchdog: Callable[[], types.ModuleType]
 ) -> None:
     for knob in _KNOBS:
         monkeypatch.delenv(knob, raising=False)
     monkeypatch.setenv("DASHBOARD_WATCHDOG_GRACE_SECS", raw)
 
-    mod = _load_watchdog()
+    mod = load_dashboard_watchdog()
     assert grace == mod.GRACE_SECS
 
 
-def test_dashboard_unit_name():
-    mod = _load_watchdog()
+def test_dashboard_unit_name(load_dashboard_watchdog: Callable[[], types.ModuleType]):
+    mod = load_dashboard_watchdog()
     assert mod.DASHBOARD_UNIT == "dark-factory-dashboard.service"
 
 
-def test_the_module_journal_is_the_shared_journal_log_tagged_dashboard_watchdog(monkeypatch):
-    mod = _load_watchdog()
+def test_the_module_journal_is_the_shared_journal_log_tagged_dashboard_watchdog(monkeypatch, load_dashboard_watchdog: Callable[[], types.ModuleType]):
+    mod = load_dashboard_watchdog()
     calls: list[tuple[list[str], object]] = []
 
     def fake_run(argv, *args, **kwargs):
@@ -925,7 +915,7 @@ def _dashboard_execstart_argv() -> list[str]:
     return " ".join(seg.rstrip().rstrip("\\").strip() for seg in segments).split()
 
 
-def test_b6_probe_port_matches_the_dashboard_units_listen_port():
+def test_b6_probe_port_matches_the_dashboard_units_listen_port(load_dashboard_watchdog: Callable[[], types.ModuleType]):
     """PROBE_URL's port is pinned against the dashboard unit's ``--port``.
 
     Nothing else ties the two together — the port is named here and in that
@@ -937,7 +927,7 @@ def test_b6_probe_port_matches_the_dashboard_units_listen_port():
     cannot tell apart from a real outage. Same pairing-pin idiom as
     test_b6_timer_cadence_is_thirty_seconds.
     """
-    mod = _load_watchdog()
+    mod = load_dashboard_watchdog()
     probe_port = urllib.parse.urlsplit(mod.PROBE_URL).port
 
     assert probe_port is not None, (
@@ -1030,7 +1020,7 @@ def _configured_escalation_queue_dir(cfg: object, config_path: pathlib.Path) -> 
     return pathlib.Path(resolved_root) / str(queue_dir)
 
 
-def test_b6_escalation_queue_dir_matches_the_configured_escalation_queue_dir(monkeypatch):
+def test_b6_escalation_queue_dir_matches_the_configured_escalation_queue_dir(monkeypatch, load_dashboard_watchdog: Callable[[], types.ModuleType]):
     """ESCALATION_QUEUE_DIR is pinned against the yaml's ``escalation.queue_dir``.
 
     Same pairing-pin idiom as
@@ -1053,7 +1043,7 @@ def test_b6_escalation_queue_dir_matches_the_configured_escalation_queue_dir(mon
     axes in one assertion.
     """
     # ESCALATION_QUEUE_DIR is os.environ.get("DASHBOARD_WATCHDOG_QUEUE_DIR",
-    # <default>) resolved at IMPORT time, and _load_watchdog() re-execs the
+    # <default>) resolved at IMPORT time, and load_dashboard_watchdog() re-execs the
     # module on every call, so an ambient override would silently substitute a
     # different value into the comparison. The DEFAULT is what must be pinned:
     # dashboard/dark-factory-dashboard-watchdog.service declares no
@@ -1075,7 +1065,7 @@ def test_b6_escalation_queue_dir_matches_the_configured_escalation_queue_dir(mon
     )
 
     monkeypatch.delenv("DASHBOARD_WATCHDOG_QUEUE_DIR", raising=False)
-    mod = _load_watchdog()
+    mod = load_dashboard_watchdog()
 
     # Resolve the EFFECTIVE config, not the project yaml alone: production layers
     # the project file over orchestrator's packaged defaults
@@ -1101,7 +1091,7 @@ def test_b6_escalation_queue_dir_matches_the_configured_escalation_queue_dir(mon
     )
 
 
-def test_b6_escalation_queue_dir_pin_is_not_vacuous(monkeypatch):
+def test_b6_escalation_queue_dir_pin_is_not_vacuous(monkeypatch, load_dashboard_watchdog: Callable[[], types.ModuleType]):
     """The pin above passes by construction today — prove it can still fail.
 
     A guard that cannot be shown to fire is worth no more than no guard at all,
@@ -1110,7 +1100,7 @@ def test_b6_escalation_queue_dir_pin_is_not_vacuous(monkeypatch):
     the resolved path differ from the watchdog's constant.
     """
     monkeypatch.delenv("DASHBOARD_WATCHDOG_QUEUE_DIR", raising=False)
-    mod = _load_watchdog()
+    mod = load_dashboard_watchdog()
     shipped = pathlib.Path(mod.ESCALATION_QUEUE_DIR)
     fake_path = pathlib.Path("/fake/dark-factory-orchestrator.yaml")
 
@@ -1298,12 +1288,12 @@ def test_b6_unit_is_oneshot_and_journal_logged():
     assert "StandardError=journal" in unit
 
 
-def test_b6_timer_cadence_is_thirty_seconds():
+def test_b6_timer_cadence_is_thirty_seconds(load_dashboard_watchdog: Callable[[], types.ModuleType]):
     """FAIL_STREAK × OnUnitActiveSec is the ~90s sustained-outage detection
     latency the unit-file comment documents. Changing the cadence silently
     changes that latency, so it is pinned here alongside FAIL_STREAK."""
     timer = WATCHDOG_TIMER_PATH.read_text(encoding="utf-8")
-    mod = _load_watchdog()
+    mod = load_dashboard_watchdog()
 
     assert "OnUnitActiveSec=30" in timer
     assert mod.FAIL_STREAK * 30 == 90

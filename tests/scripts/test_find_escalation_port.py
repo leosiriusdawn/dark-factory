@@ -93,8 +93,8 @@ def _load_find_escalation_port() -> types.ModuleType:
     """Load the script by file path.
 
     It is not on any package path and its directory has no ``__init__.py``, so a
-    plain ``import`` cannot reach it. Mirrors ``_load_watchdog`` in
-    ``test_orchestrator_watchdog.py``.
+    plain ``import`` cannot reach it. Mirrors
+    ``tests/scripts/conftest.py::_load_script``.
 
     THE STALE-BYTECODE GUARD IS NOT DEFENSIVE PADDING — it was added after this
     module was OBSERVED loading a stale ``__pycache__`` .pyc.

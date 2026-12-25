@@ -10,7 +10,6 @@ The module is imported by name, so ``triage`` is the sys.modules instance: the
 same object scripts/orchestrator-watchdog.py's from-import binds.
 """
 
-import importlib.util
 import json
 import os
 import pathlib
@@ -19,6 +18,7 @@ import subprocess
 import time
 import types
 import urllib.request
+from collections.abc import Callable
 
 import _triage_watchdog as triage
 import pytest
@@ -38,7 +38,6 @@ from systemd_doubles import recording_journal
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
-WATCHDOG_PATH = REPO_ROOT / "scripts" / "orchestrator-watchdog.py"
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "fused-memory-triage.sh"
 UV_BIN = "/opt/fake/uv"
 
@@ -51,14 +50,6 @@ def _isolated(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> pathli
     fleet.mkdir()
     monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet))
     return fleet
-
-
-def _load_watchdog() -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location("orchestrator_watchdog", WATCHDOG_PATH)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 def _repo(tmp_path: pathlib.Path) -> pathlib.Path:
@@ -457,9 +448,9 @@ def test_print_triage_status_with_no_watch_recorded_says_so(tmp_path, capsys):
 # (g) wiring into orchestrator-watchdog.py
 # ---------------------------------------------------------------------------
 
-def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
+def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch, load_orchestrator_watchdog: Callable[[], types.ModuleType]):
     """The supervision passes run on the injected host first, so no subprocess runs outside it."""
-    wdog = _load_watchdog()
+    wdog = load_orchestrator_watchdog()
     monkeypatch.setattr(
         subprocess, "run", lambda argv, *_a, **_k: pytest.fail(f"a pass ran {argv} outside the host")
     )
@@ -488,8 +479,8 @@ def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
 
 
 @pytest.mark.parametrize("report_rc", [0, 1])
-def test_cli_report_prints_the_triage_row_and_keeps_reports_exit_code(monkeypatch, report_rc):
-    wdog = _load_watchdog()
+def test_cli_report_prints_the_triage_row_and_keeps_reports_exit_code(monkeypatch, report_rc, load_orchestrator_watchdog: Callable[[], types.ModuleType]):
+    wdog = load_orchestrator_watchdog()
     order: list[str] = []
     monkeypatch.setattr(wdog, "report", lambda _host: report_rc)
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
