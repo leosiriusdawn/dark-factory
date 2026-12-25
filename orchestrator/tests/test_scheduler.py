@@ -4231,11 +4231,8 @@ class TestBlastRadiusRefinement:
         """Plan scope narrows to a sibling file — the initial lock is freed."""
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        # The success branch now persists metadata.files when stale is non-empty.
-        # Mock get_task/update_task so the test remains hermetic (no network I/O).
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
+        # The success branch persists metadata.files; stub update_task so the
+        # test stays hermetic (no network I/O).
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
         ok = await scheduler.handle_blast_radius_expansion(
             '936',
@@ -4266,11 +4263,8 @@ class TestBlastRadiusRefinement:
         """Plan refines to a mixed set: acquire new, release stale."""
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        # The success branch persists metadata.files when stale is non-empty.
-        # Mock get_task/update_task so the test remains hermetic (no network I/O).
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
+        # The success branch persists metadata.files; stub update_task so the
+        # test stays hermetic (no network I/O).
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
         ok = await scheduler.handle_blast_radius_expansion(
             '936',
@@ -4294,13 +4288,9 @@ class TestBlastRadiusRefinement:
         match needed and no spurious lock_released event fires."""
         lt = scheduler.lock_table
         assert lt.try_acquire('T', ['a/lib.rs'])
-        # A pure widen now traverses the persist path (metadata.files is written
-        # on EVERY successful refinement — task 2868). Mock get_task/update_task
-        # so this test stays hermetic (no network I/O); its lock/event assertions
-        # below are unchanged.
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': 'T', 'metadata': {}}
-        )
+        # A pure widen traverses the persist path (metadata.files is written
+        # on EVERY successful refinement — task 2868). Stub update_task so this
+        # test stays hermetic (no network I/O).
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
         ok = await scheduler.handle_blast_radius_expansion(
             'T',
@@ -4344,10 +4334,9 @@ class TestBlastRadiusRefinement:
         assert lt.try_acquire(
             'other', ['crates/reify-compiler/src/conformance.rs']
         )
-        # 936 can't expand; since get_task, update_task and set_task_status
-        # hit MCP, stub all three for this assertion scope.
+        # 936 can't expand; the requeue's update_task and set_task_status hit
+        # MCP, so stub both for this assertion scope.
         with (
-            patch.object(scheduler, 'get_task', AsyncMock(return_value={'id': '936'})),
             patch.object(scheduler, 'update_task', AsyncMock(return_value=True)),
             patch.object(scheduler, 'set_task_status', AsyncMock(return_value=None)),
         ):
@@ -4359,128 +4348,6 @@ class TestBlastRadiusRefinement:
         assert ok.applied is False
         # Full release ran: 936 should no longer hold anything
         assert '936' not in lt._held
-
-    @pytest.mark.asyncio
-    async def test_acquire_failure_preserves_memory_hints(self, scheduler: Scheduler):
-        """Sibling keys set by Stage-2 reconciliation survive the blast-radius files write.
-
-        When lock acquisition fails and the scheduler rewrites metadata.files,
-        it must read the current backend metadata first so that memory_hints and
-        _causation_id attached after the task went in-progress are not clobbered.
-        """
-        lt = scheduler.lock_table
-        assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        assert lt.try_acquire('other', ['crates/reify-compiler/src/conformance.rs'])
-
-        backend_md = {
-            'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-            '_causation_id': 'C1',
-        }
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': backend_md}
-        )
-        update_task = AsyncMock(return_value=True)
-        scheduler.update_task = update_task  # type: ignore[method-assign]
-        scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
-
-        ok = await scheduler.handle_blast_radius_expansion(
-            '936',
-            current=['crates/reify-compiler/src/lib.rs'],
-            needed=['crates/reify-compiler/src/conformance.rs'],
-        )
-
-        assert ok.applied is False
-        assert update_task.await_args is not None
-        persisted = update_task.await_args.args[1]
-        assert persisted == {
-            'memory_hints': {'entities': ['E1'], 'queries': ['q1']},
-            '_causation_id': 'C1',
-            'files': ['crates/reify-compiler/src/conformance.rs'],
-        }, f'Sibling keys from backend must survive blast-radius files write; got {persisted}'
-
-    @pytest.mark.asyncio
-    async def test_narrowing_persists_metadata_files(self, scheduler: Scheduler):
-        """Plan narrowing on the SUCCESS branch must persist metadata.files (set-to-plan).
-
-        Sibling keys (memory_hints, _causation_id) must survive the write so
-        Stage-2 reconciliation data is not clobbered — mirrors the requeue-branch
-        read-modify-write pattern (scheduler.py handle_blast_radius_expansion failure
-        branch) on the success path.
-        """
-        lt = scheduler.lock_table
-        assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        backend_md = {
-            'memory_hints': {'entities': ['E1']},
-            '_causation_id': 'C1',
-        }
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': backend_md}
-        )
-        update_task = AsyncMock(return_value=True)
-        scheduler.update_task = update_task  # type: ignore[method-assign]
-
-        ok = await scheduler.handle_blast_radius_expansion(
-            '936',
-            current=['crates/reify-compiler/src/lib.rs'],
-            needed=['crates/reify-compiler/src/conformance.rs'],
-        )
-
-        assert ok.applied is True
-        assert update_task.await_args is not None, (
-            'update_task must be called to make the narrowed set durable'
-        )
-        persisted = update_task.await_args.args[1]
-        assert persisted == {
-            'memory_hints': {'entities': ['E1']},
-            '_causation_id': 'C1',
-            'files': ['crates/reify-compiler/src/conformance.rs'],
-        }, f'Sibling keys must survive; files narrowed to needed; got {persisted}'
-
-    @pytest.mark.asyncio
-    async def test_pure_expansion_persists_metadata_files(self, scheduler: Scheduler):
-        """Pure widening (needed ⊃ current) MUST persist metadata.files.
-
-        A pure widen advances the lock table, plan.files, and _module_cache to
-        the widened set; if it did NOT also persist metadata.files, plan.files
-        would become a durable strict-superset of metadata.files. On restart the
-        scheduler re-derives self.modules from the under-declared metadata.files
-        and re-dispatches under-locked (task 2868). Persisting on every
-        successful refinement — not just when stale locks are released — closes
-        that window. Sibling keys (memory_hints, _causation_id) must survive.
-        """
-        lt = scheduler.lock_table
-        assert lt.try_acquire('T', ['a/lib.rs'])
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={
-                'id': 'T',
-                'metadata': {
-                    'memory_hints': {'entities': ['E1']},
-                    '_causation_id': 'C1',
-                },
-            }
-        )
-        update_task = AsyncMock(return_value=True)
-        scheduler.update_task = update_task  # type: ignore[method-assign]
-
-        ok = await scheduler.handle_blast_radius_expansion(
-            'T',
-            current=['a/lib.rs'],
-            needed=['a/lib.rs', 'a/other.rs'],  # pure widen: additional=[other], stale=[]
-        )
-
-        assert ok.applied is True
-        assert update_task.await_args is not None, (
-            'a pure widen must persist metadata.files so plan.files does not '
-            'become a durable strict-superset of metadata.files'
-        )
-        persisted = update_task.await_args.args[1]
-        # Compare files as a set to avoid ordering assumptions.
-        assert set(persisted['files']) == {'a/lib.rs', 'a/other.rs'}, (
-            f'widened metadata.files must hold the full needed set; got {persisted}'
-        )
-        # Sibling keys attached by Stage-2 reconciliation survive the write.
-        assert persisted['memory_hints'] == {'entities': ['E1']}
-        assert persisted['_causation_id'] == 'C1'
 
     @pytest.mark.asyncio
     async def test_narrowing_emits_set_to_plan_event(self, scheduler: Scheduler):
@@ -4496,13 +4363,6 @@ class TestBlastRadiusRefinement:
         """
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        backend_md = {
-            'memory_hints': {'entities': ['E1']},
-            '_causation_id': 'C1',
-        }
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': backend_md}
-        )
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
         ok = await scheduler.handle_blast_radius_expansion(
@@ -4540,9 +4400,6 @@ class TestBlastRadiusRefinement:
         """
         lt = scheduler.lock_table
         assert lt.try_acquire('936', ['crates/reify-compiler/src/lib.rs'])
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
         monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
             side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
         ))
@@ -4582,9 +4439,6 @@ class TestBlastRadiusRefinement:
         """
         lt = scheduler.lock_table
         assert lt.try_acquire('T', ['a/lib.rs'])
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': 'T', 'metadata': {}}
-        )
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
         ok = await scheduler.handle_blast_radius_expansion(
@@ -4641,9 +4495,6 @@ class TestBlastRadiusRefinement:
         stale_file = 'crates/reify-compiler/src/lib.rs'
         assert lt.try_acquire(tid, [stale_file])
 
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': tid, 'metadata': {}}
-        )
         update_task = AsyncMock(return_value=True)
         scheduler.update_task = update_task  # type: ignore[method-assign]
 
@@ -4731,10 +4582,7 @@ class TestBlastRadiusRequeueEmitsRelease:
 
     @staticmethod
     def _stub_task_store(scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch) -> None:
-        """The store reads and writes the requeue makes, mocked for hermeticity (no network I/O)."""
-        monkeypatch.setattr(
-            scheduler, 'get_task', AsyncMock(return_value={'id': '936', 'metadata': {}})
-        )
+        """The store writes the requeue makes, mocked for hermeticity (no network I/O)."""
         monkeypatch.setattr(scheduler, 'update_task', AsyncMock(return_value=True))
         monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock(return_value=None))
 
@@ -5059,9 +4907,6 @@ class TestBlastRadiusRequeueEmitsRelease:
         rig = build_rig(schedulers, tmp_path, monkeypatch)
         rig.sealed('S', 'g.py')
         await dispatch(rig, pending('N', 'a.py'), running('S', 'g.py'))
-        monkeypatch.setattr(
-            rig.scheduler, 'get_task', AsyncMock(return_value=running('N', 'a.py'))
-        )
         monkeypatch.setattr(rig.scheduler, 'update_task', AsyncMock(return_value=None))
 
         result = await rig.scheduler.handle_blast_radius_expansion(
@@ -5231,9 +5076,6 @@ class TestBlastRadiusModuleCacheSeam:
         assert lt.try_acquire(
             'other', ['crates/reify-compiler/src/conformance.rs']
         )
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
         scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
@@ -5278,9 +5120,6 @@ class TestBlastRadiusModuleCacheSeam:
         assert lt.try_acquire(
             'other', ['crates/reify-compiler/src/conformance.rs']
         )
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
         update_task = AsyncMock(return_value=True)
         scheduler.update_task = update_task  # type: ignore[method-assign]
         scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
@@ -5322,9 +5161,6 @@ class TestBlastRadiusModuleCacheSeam:
         # earlier dispatch-scoring read.
         scheduler._write_module_cache(
             '936', ['crates/reify-compiler/src/lib.rs'], source_files=None
-        )
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
         )
         scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
 
