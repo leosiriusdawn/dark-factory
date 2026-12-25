@@ -20,7 +20,6 @@ pytestmark = pytest.mark.asyncio
 
 _LOCK_DEPTH = 2
 _CURRENT = ['10/src.py']
-_DEFECT_REF = 'followup:15367:11b4433908bc08fa'
 
 held_records = pytest.mark.parametrize(
     'held', [(DEFECTS_METADATA_KEY,), (DONE_PROVENANCE_KEY,)], ids=['defects', 'done_provenance'],
@@ -69,7 +68,7 @@ def _rig(schedulers: Schedulers, held: tuple[str, ...]) -> _Rig:
     return _Rig(scheduler, session, seeded)
 
 
-@pytest.mark.defect(_DEFECT_REF)
+@pytest.mark.defect('followup:15367:11b4433908bc08fa')
 @held_records
 async def test_a_granted_shift_persists_only_the_refined_files(
     schedulers: Schedulers, held: tuple[str, ...],
@@ -82,7 +81,7 @@ async def test_a_granted_shift_persists_only_the_refined_files(
     rig.assert_siblings_survive()
 
 
-@pytest.mark.defect(_DEFECT_REF)
+@pytest.mark.defect('followup:15367:11b4433908bc08fa')
 @held_records
 async def test_a_granted_pure_widen_persists_the_widened_files(
     schedulers: Schedulers, held: tuple[str, ...],
@@ -95,7 +94,7 @@ async def test_a_granted_pure_widen_persists_the_widened_files(
     rig.assert_siblings_survive()
 
 
-@pytest.mark.defect(_DEFECT_REF)
+@pytest.mark.defect('followup:15367:11b4433908bc08fa')
 @held_records
 async def test_a_refused_acquire_requeues_with_the_refined_files(
     schedulers: Schedulers, held: tuple[str, ...],
