@@ -934,8 +934,10 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             block_class=BlockClass.AGENT_FAILURE,
         ),
         # BD-2-completeness-only rows (task 7332), the same category as
-        # EphemeralWorktreeError above: raised only by GitOps'
-        # find_merge_marker_checked / find_task_citation_commit_checked and
+        # EphemeralWorktreeError above. GitQueryError is any read-only git
+        # query that could not answer, on main or in a worktree. Both are
+        # raised by GitOps' checked lookups
+        # (find_merge_marker_checked / find_task_citation_commit_checked) and
         # caught at source -- by the fail-safe twins
         # (git_run.py::none_if_query_failed and git_ops.py's
         # find_task_citation_commit) and by
@@ -951,7 +953,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
             escalate_to_human=True,
             requeue_kind=RequeueKind.BLOCK,
             counts_against_requeue_cap=True,
-            reason_prefix='Git lookup on main could not answer',
+            reason_prefix='Git query could not answer',
             block_class=BlockClass.AGENT_FAILURE,
         ),
         CitationPatternInvalid: BlockDisposition(
