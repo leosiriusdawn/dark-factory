@@ -10,10 +10,10 @@ is exercised rather than stubbed.
 The two route scenarios run through ``httpx.ASGITransport`` on
 ``shared/src/shared/testing_virtual_clock.py::virtual_clock_test``: TestClient's
 portal loop runs on the host clock, where a stall can expire an enclosing
-deadline before the pool's own failure is observed. The curator scenario's host
-stall is what pins that. The escalation-probe scenarios run on the virtual clock
-too, and their pre-pool stall pins that the pool budget expires before the
-exchange ceiling and the enclosing deadline armed ahead of it.
+deadline before the pool's own failure is observed. The escalation-probe
+scenarios run on the virtual clock too. In the curator scenario and every probe
+scenario, a host stall before the pool wait pins that the pool budget expires
+before the exchange ceiling and the enclosing deadline armed ahead of it.
 
 Each per-request budget is a private module constant with no config seam (the
 same constants ``test_app_http_limits.py`` and ``test_metrics_curator.py``
@@ -37,6 +37,7 @@ import httpx
 import pytest
 from shared.testing_virtual_clock import virtual_clock_test
 
+from dashboard.api.clock import live_clock
 from dashboard.app import app
 from dashboard.config import DashboardConfig
 from dashboard.data import (
@@ -71,24 +72,19 @@ class _SaturatedPoolTransport(httpx.AsyncBaseTransport):
     """httpcore on a full pool: wait out THIS request's pool budget, then raise.
 
     The message is empty because that is how httpcore raises it. A non-zero
-    *host_stall_seconds* blocks the loop thread before raising, as a starved
-    xdist worker does: the wall clock moves while the event loop cannot run.
-    A non-zero *pre_pool_stall_seconds* blocks it after every deadline armed
-    ahead of the request (the exchange ceiling in
+    *host_stall_seconds* blocks the loop thread as a starved xdist worker does:
+    the wall clock moves while the event loop cannot run. The stall lands after
+    every deadline armed ahead of the request (the exchange ceiling in
     ``dashboard/src/dashboard/data/mcp_client.py::_bounded_post``, the enclosing
     deadline) and before the pool wait starts.
     """
 
-    def __init__(
-        self, host_stall_seconds: float = 0.0, *, pre_pool_stall_seconds: float = 0.0,
-    ) -> None:
+    def __init__(self, host_stall_seconds: float = 0.0) -> None:
         self._host_stall_seconds = host_stall_seconds
-        self._pre_pool_stall_seconds = pre_pool_stall_seconds
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        time.sleep(self._pre_pool_stall_seconds)
-        await asyncio.sleep(request.extensions['timeout']['pool'])
         time.sleep(self._host_stall_seconds)
+        await asyncio.sleep(request.extensions['timeout']['pool'])
         raise httpx.PoolTimeout('')
 
 
@@ -119,9 +115,7 @@ async def saturated_client(fresh_mcp_sessions):
 
 def _starved_saturated_client() -> httpx.AsyncClient:
     """An ``httpx.AsyncClient`` whose saturated pool is reached only after a host stall."""
-    return httpx.AsyncClient(
-        transport=_SaturatedPoolTransport(pre_pool_stall_seconds=_HOST_STALL_SECONDS),
-    )
+    return httpx.AsyncClient(transport=_SaturatedPoolTransport(_HOST_STALL_SECONDS))
 
 
 def _warnings(caplog: pytest.LogCaptureFixture, logger_name: str) -> list[str]:
@@ -143,6 +137,7 @@ async def _get_saturated_route(
             mp.setattr(app.state, 'config', config, raising=False)
             mp.setattr(app.state, 'db', pool, raising=False)
             mp.setattr(app.state, 'http_client', mcp, raising=False)
+            mp.setattr(app.state, 'clock', live_clock, raising=False)
             try:
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url='http://test',
