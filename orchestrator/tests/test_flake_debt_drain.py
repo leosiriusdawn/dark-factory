@@ -88,6 +88,16 @@ class _RaisingTaskClient:
     async def commit_planning(self, task_ids: list[str]) -> None:
         raise RuntimeError('commit_planning exploded')
 
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        raise RuntimeError('find_tasks_by_metadata exploded')
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        raise RuntimeError('merge_task_metadata exploded')
+
 
 class _FakeAncestry:
     """The drain's ancestry port: ``{(commit, head): True | False | None}``, *default* for

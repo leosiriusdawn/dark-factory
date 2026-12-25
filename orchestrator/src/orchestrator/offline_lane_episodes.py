@@ -196,11 +196,7 @@ class LaneGit(Protocol):
 
 
 class LaneTaskClient(FlakeLedgerTaskClient, Protocol):
-    """The lane's task seam: the flake ledger's, and the metadata lookup R13 adopts open fix tasks through."""
-
-    async def find_tasks_by_metadata(
-        self, key: str, value: str, statuses: Sequence[str],
-    ) -> tuple[list[dict], Exception | None]: ...
+    """The lane's task seam: the flake ledger's, whose metadata lookup R13 also adopts open fix tasks through."""
 
 
 @dataclass(frozen=True)

@@ -75,6 +75,8 @@ from shared.task_metadata import DoneProvenance, parse_metadata
 from shared.task_statuses import TERMINAL, owner_liveness
 from shared.task_submit import SubmitFailed, SubmitOutcome, SubmittedTask, SubmittedTicket
 
+from orchestrator.failing_test_owner import OwnerIndexClient
+
 logger = logging.getLogger(__name__)
 
 # Sentinel test_id for an `unconfirmable` observation that identified no node-ids.
@@ -1791,11 +1793,15 @@ def read_debt(db_path: Path, test_id: str) -> DebtRow | None:
         return None
 
 
-class FlakeLedgerTaskClient(Protocol):
+class FlakeLedgerTaskClient(OwnerIndexClient, Protocol):
     """The task seam :func:`open_debt` needs to enforce §5.9, and :func:`resolve_debt`
     needs to corroborate a resolution — declared STRUCTURALLY (``typing.Protocol``) so
     it is machine-checked (INV-1) rather than prose, and so no import edge is created to
     the module that satisfies it.
+
+    The two methods inherited from ``orchestrator/src/orchestrator/failing_test_owner.py::OwnerIndexClient``
+    serve owner adoption before a filing: an open task another filer owns for the same
+    failing test becomes the row's owner, and nothing is filed.
 
     ``orchestrator/src/orchestrator/chronic_flake.py::SchedulerChronicFlakeTaskClient``
     is the concrete adapter.  It is NOT imported here, deliberately: this module depends

@@ -51,7 +51,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import logging
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -231,6 +231,42 @@ class _WatchedTaskClient:
             raise
         except Exception:
             self.failed = True
+
+    async def find_tasks_by_metadata(
+        self, key: str, value: str | None, statuses: Sequence[str], *, include_value: bool = False,
+    ) -> tuple[list[dict], Exception | None]:
+        try:
+            rows, error = await asyncio.wait_for(
+                self._inner.find_tasks_by_metadata(key, value, statuses, include_value=include_value),
+                _TASK_CLIENT_CALL_TIMEOUT_SECS,
+            )
+        except asyncio.CancelledError:
+            self.failed = True
+            raise
+        except Exception as exc:
+            self.failed = True
+            return [], exc
+        if error is not None:
+            self.failed = True
+        return rows, error
+
+    async def merge_task_metadata(
+        self, task_id: str, metadata: dict, *, additive: bool,
+    ) -> Exception | None:
+        try:
+            error = await asyncio.wait_for(
+                self._inner.merge_task_metadata(task_id, metadata, additive=additive),
+                _TASK_CLIENT_CALL_TIMEOUT_SECS,
+            )
+        except asyncio.CancelledError:
+            self.failed = True
+            raise
+        except Exception as exc:
+            self.failed = True
+            return exc
+        if error is not None:
+            self.failed = True
+        return error
 
 
 class _HeadCheck:
