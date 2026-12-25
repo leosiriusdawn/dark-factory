@@ -11,7 +11,7 @@ from typing import Any
 import pydantic
 import yaml
 from escalation.models import CheckSidecarSite, DeliveredCheckOwner, SidecarOnMain
-from shared.capability_manifest import parse_capability_manifest, sidecar_for
+from shared.capability_manifest import CHECK_SUBJECT_FIELD, parse_capability_manifest, sidecar_for
 from shared.delivered_check_polarity import GATE_REF, CheckOutcome, evaluate_path_at_tree
 
 _GIT_SHOW_TIMEOUT_SECS = 30
@@ -118,6 +118,23 @@ def render_declaration_sites(owner: DeliveredCheckOwner) -> str:
         else _SIDECAR_LINE[site['on_main']].format(path=site['path'], o=o)
     )
     return '\n'.join([_DECLARED_IN_LINE.format(o=o, check_name=owner['check_name']), sidecar_line])
+
+
+def render_check_descriptor(check: Mapping[str, Any]) -> list[str]:
+    """The descriptor lines of *check*: its kind's subject field, script args, paths, expect.
+
+    The subject field comes from ``CHECK_SUBJECT_FIELD``, so a new kind never renders a
+    field its descriptor lacks. A path check is its own subject, already on the
+    ``paths:`` line, so it gets no separate subject line.
+    """
+    kind = str(check.get('kind') or '')
+    subject_field = CHECK_SUBJECT_FIELD.get(kind, 'pattern')
+    lines = [] if subject_field == 'paths' else [f'{subject_field}: {check.get(subject_field)}']
+    if kind == 'script':
+        lines.append(f'args: {check.get("args", [])}')
+    lines.append(f'paths: {check.get("paths", [])}')
+    lines.append(f'expect: {check.get("expect")}')
+    return lines
 
 
 def _sidecar_on_main(

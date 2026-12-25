@@ -1,9 +1,10 @@
 """File one report per (owner, check) that a landing flipped from DELIVERED to FAILED.
 
-The report reaches the watcher before any dependent blocks: the scheduler's delivered-check
-gate waits ``delivered_checks.grace_cycles`` failing ticks first. It is filed against the
-OWNER, the task whose metadata a repair edits, under ``delivered_check_flipped``; there is no
-blocked dependent yet, so it is not a ``dependency_capability`` record. Detection is
+The report is filed in the background once the landing lands, usually before the scheduler's
+delivered-check gate has counted ``delivered_checks.grace_cycles`` failing ticks for a
+dependent; it races that gate rather than being ordered ahead of it. It is filed against the
+OWNER, the task whose metadata a repair edits, under ``delivered_check_flipped``, not as a
+per-dependent ``dependency_capability`` record. Detection is
 :mod:`orchestrator.delivered_check_flips`; this module adds the task-store join, the text and
 the filing, and never fails the landing that triggered it.
 """
@@ -18,19 +19,20 @@ from typing import Any, Literal, Protocol
 
 from escalation.categories import EscalationCategory
 from escalation.models import DeliveredCheckOwner, Escalation
-from shared.capability_manifest import CHECK_SUBJECT_FIELD
 from shared.declared_checks import declared_checks
 from shared.task_fields import dependency_ids
 from shared.task_metadata_wire import coerce_task_metadata
 from shared.task_statuses import ACTIVE
 
 from orchestrator import git_ops
-from orchestrator.delivered_check_flips import CheckFlip, CheckOwner, Runner, detect_check_flips
+from orchestrator.delivered_check_flips import CheckFlip, CheckOwner, detect_check_flips
 from orchestrator.delivered_check_owner import (
     derive_check_owner,
+    render_check_descriptor,
     render_declaration_sites,
     verify_check_owner,
 )
+from orchestrator.delivered_checks import Runner
 from orchestrator.task_status import TERMINAL_STATUSES
 from orchestrator.triage_text import clip_summary
 
@@ -182,6 +184,8 @@ async def _file_flip(
     summary, detail = _render_flip(
         flip, owner, merging_task_id=merging_task_id, base_sha=base_sha, head_sha=head_sha,
     )
+    if _already_reported(flip, escalations):
+        return
     try:
         escalations.submit(Escalation(
             id=escalations.make_id(flip.owner_id),
@@ -238,11 +242,7 @@ def _render_flip(
         f'Delivered check {name!r} (kind={kind}) of task {o} is DELIVERED at {base12} '
         f'and FAILED at {head12}.',
     ]
-    subject_field = CHECK_SUBJECT_FIELD.get(str(kind or ''), 'pattern')
-    if subject_field != 'paths':
-        lines.append(f'{subject_field}: {check.get(subject_field)}')
-    lines.append(f'paths: {check.get("paths", [])}')
-    lines.append(f'expect: {check.get("expect")}')
+    lines.extend(render_check_descriptor(check))
     lines.append(
         'Open dependents: ' + ', '.join(f'task {t}' for t in flip.open_dependents)
         + '. The delivered-check gate blocks each of them after delivered_checks.grace_cycles '

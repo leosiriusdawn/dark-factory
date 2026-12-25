@@ -122,6 +122,7 @@ async def test_an_errored_base_evaluation_is_no_flip(repo: MarkerRepo) -> None:
     assert await _detect(repo, [_owner('8810', _scoped_grep())], head, runner=base_grep_errors) == ()
 
 
+@pytest.mark.timing(reason='check_timeout_secs bounding a hung evaluation is the behaviour under test')
 async def test_a_hung_head_evaluation_is_no_flip(repo: MarkerRepo) -> None:
     head = _move(repo)
 
@@ -174,3 +175,72 @@ async def test_two_owners_flipped_by_one_move_give_two_sorted_flips(repo: Marker
     assert [(flip.owner_id, flip.check_name) for flip in flips] == [
         ('8810', 'a-check'), ('8810', 'z-check'), ('9001', 'b-check'),
     ]
+
+
+def _recording(calls: list[list[str]], fake_diff_rc: int | None = None):
+    async def runner(argv: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
+        calls.append(list(argv))
+        if fake_diff_rc is not None and 'diff' in argv:
+            return fake_diff_rc, '', 'fatal: simulated'
+        return await _real_git(argv)
+    return runner
+
+
+def _greps(calls: list[list[str]]) -> list[list[str]]:
+    return [argv for argv in calls if 'grep' in argv]
+
+
+async def test_a_touched_check_still_delivered_at_head_is_grepped_only_at_head(repo: MarkerRepo) -> None:
+    base = repo.tip_sha
+    head = repo.commit_on(BRANCH, MARKER_PATH, f'{MARKER_TOKEN}\n# touched\n')
+    calls: list[list[str]] = []
+
+    flips = await _detect(repo, [_owner('8810', _scoped_grep())], head, runner=_recording(calls))
+
+    assert flips == ()
+    greps = _greps(calls)
+    assert len(greps) == 1
+    assert head in greps[0] and base not in greps[0]
+
+
+async def test_a_git_diff_error_reads_as_touched_and_the_check_still_flips(repo: MarkerRepo) -> None:
+    head = _move(repo)
+    calls: list[list[str]] = []
+
+    flips = await _detect(
+        repo, [_owner('8810', _scoped_grep())], head, runner=_recording(calls, fake_diff_rc=128),
+    )
+
+    assert [flip.check_name for flip in flips] == ['tree-check-variant']
+    assert [argv for argv in calls if 'diff' in argv]
+
+
+@pytest.mark.timing(reason='check_timeout_secs bounding a hung git diff is the behaviour under test')
+async def test_a_hung_git_diff_reads_as_touched_and_the_call_returns(repo: MarkerRepo) -> None:
+    head = _move(repo)
+
+    async def diff_hangs_grep_flips(argv: list[str], *args: Any, **kwargs: Any) -> tuple[int, str, str]:
+        if 'diff' in argv:
+            await asyncio.Event().wait()
+        return (1 if head in argv else 0), '', ''
+
+    flips = await _detect(
+        repo, [_owner('8810', _scoped_grep())], head, runner=diff_hangs_grep_flips,
+        check_timeout_secs=0.2,
+    )
+
+    assert [flip.check_name for flip in flips] == ['tree-check-variant']
+
+
+async def test_checks_sharing_a_pathspec_are_diffed_once_per_landing(repo: MarkerRepo) -> None:
+    head = _move(repo)
+    calls: list[list[str]] = []
+    owners = [
+        _owner('8810', _scoped_grep(name='a-check'), _scoped_grep(name='b-check')),
+        _owner('9001', _scoped_grep(name='c-check')),
+    ]
+
+    flips = await _detect(repo, owners, head, runner=_recording(calls))
+
+    assert len(flips) == 3
+    assert len([argv for argv in calls if 'diff' in argv]) == 1

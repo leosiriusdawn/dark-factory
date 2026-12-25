@@ -6,6 +6,8 @@ the task store is a recording fake and the escalation queue is a real one on tmp
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -15,12 +17,14 @@ from _delivered_check_fixtures import MARKER_PATH, MARKER_TOKEN, MarkerRepo
 from escalation.queue import EscalationQueue
 from shared.task_statuses import ACTIVE, TERMINAL
 
+from orchestrator import delivered_check_flip_report as flip_report
 from orchestrator.delivered_check_flip_report import (
     owners_with_open_dependents,
     read_check_owners,
     report_check_flips,
 )
 from orchestrator.delivered_check_flips import CheckOwner
+from orchestrator.delivered_check_owner import verify_check_owner
 
 pytestmark = pytest.mark.medium
 
@@ -195,7 +199,10 @@ class TestReportCheckFlips:
         assert '12463' in record.summary
         assert '8810' in record.summary
         assert 'tree-check-variant' in record.summary
-        for needle in ('12463', base[:12], head[:12], MARKER_TOKEN, MARKER_PATH, '20', '21', '22', 'Declared in:'):
+        for needle in (
+            '12463', base[:12], head[:12], MARKER_TOKEN, MARKER_PATH,
+            'Open dependents: task 20, task 21, task 22.', 'Declared in:',
+        ):
             assert needle in record.detail, needle
         assert 'stale' not in (record.summary + record.detail).lower()
 
@@ -207,6 +214,24 @@ class TestReportCheckFlips:
 
         await _report(repo, store, queue, head)
         await _report(repo, store, queue, head)
+
+        assert len(queue.get_by_task('8810', status='pending')) == 1
+
+    async def test_overlapping_reports_that_both_reach_owner_verification_file_one_record(
+        self, repo: MarkerRepo, queue: EscalationQueue, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        head = _move(repo)
+        both_verifying = threading.Barrier(2, timeout=30)
+
+        def verify_once_both_arrive(owner: Any, **kwargs: Any) -> Any:
+            both_verifying.wait()
+            return verify_check_owner(owner, **kwargs)
+
+        monkeypatch.setattr(flip_report, 'verify_check_owner', verify_once_both_arrive)
+
+        await asyncio.gather(*(
+            _report(repo, _Store(_OPEN_TASKS, _owner_rows()), queue, head) for _ in range(2)
+        ))
 
         assert len(queue.get_by_task('8810', status='pending')) == 1
 

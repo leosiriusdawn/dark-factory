@@ -6,7 +6,8 @@ which is neither ref, so it is never run here. An ERRORED evaluation at either r
 
 A scoped check the landing did not touch is skipped: git's own pathspec engine answers that,
 through ``git diff --quiet``, so the check's paths are never matched a second way. A check with
-no paths greps the whole tree and is always evaluated. The head is read first, and the base only
+no paths greps the whole tree and is always evaluated. Each distinct pathspec is diffed once per
+landing, and a diff is bounded by the check timeout. The head is read first, and the base only
 when the head FAILED, so a still-delivered check costs one evaluation.
 """
 
@@ -14,21 +15,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from shared.declared_checks import declared_checks
 
 from orchestrator import git_ops
-from orchestrator.delivered_checks import DeliveredCheckResult, run_delivered_check_bounded
+from orchestrator.delivered_checks import DeliveredCheckResult, Runner, run_delivered_check_bounded
 
 __all__ = ['MAX_CONCURRENT_EVALUATIONS', 'CheckFlip', 'CheckOwner', 'detect_check_flips']
 
 logger = logging.getLogger(__name__)
-
-Runner = Callable[..., Awaitable[tuple[int, str, str]]]
 
 _EVALUATED_KINDS = frozenset({'grep', 'path'})
 
@@ -113,6 +112,9 @@ class _Landing:
     project_root: str
     check_timeout_secs: float
     runner: Runner
+    _diffs: dict[tuple[str, ...], asyncio.Task[bool]] = field(
+        default_factory=dict, init=False, compare=False, repr=False,
+    )
 
     async def classify(self, owner: CheckOwner, check: dict[str, Any]) -> _Outcome:
         if not await self._touches(check.get('paths')):
@@ -129,14 +131,26 @@ class _Landing:
         """Whether the landing changed any of *paths*; no paths, or a git fault, reads as yes."""
         if not paths or not isinstance(paths, list):
             return True
+        pathspec = tuple(str(path) for path in paths)
+        diff = self._diffs.get(pathspec)
+        if diff is None:
+            diff = self._diffs[pathspec] = asyncio.create_task(self._diff(pathspec))
+        return await asyncio.shield(diff)
+
+    async def _diff(self, pathspec: tuple[str, ...]) -> bool:
         argv = [
             'git', '-C', self.project_root, 'diff', '--quiet', '--no-renames',
-            self.base_sha, self.head_sha, '--', *(str(path) for path in paths),
+            self.base_sha, self.head_sha, '--', *pathspec,
         ]
         try:
-            rc, _out, _err = await self.runner(argv)
+            rc, _out, _err = await asyncio.wait_for(
+                self.runner(argv), timeout=self.check_timeout_secs,
+            )
+        except TimeoutError:
+            logger.warning('delivered-check flips: git diff timed out for %r', pathspec)
+            return True
         except Exception:
-            logger.warning('delivered-check flips: git diff raised for %r', paths, exc_info=True)
+            logger.warning('delivered-check flips: git diff raised for %r', pathspec, exc_info=True)
             return True
         return rc != 0
 

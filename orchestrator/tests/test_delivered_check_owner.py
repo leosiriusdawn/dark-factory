@@ -22,6 +22,7 @@ from shared.capability_manifest import sidecar_for, sidecar_path
 
 from orchestrator.delivered_check_owner import (
     derive_check_owner,
+    render_check_descriptor,
     render_check_owner,
     render_declaration_sites,
     verify_check_owner,
@@ -416,3 +417,24 @@ class TestRenderDeclarationSites:
         owner: DeliveredCheckOwner = {'task_id': _DEP_ID, 'check_name': _CHECK_NAME, 'sidecar': sidecar}
 
         assert render_declaration_sites(owner) in render_check_owner(owner, dependent_id='5542')
+
+
+class TestRenderCheckDescriptor:
+    def test_a_grep_check_names_its_pattern_then_paths_and_expect(self) -> None:
+        check = {'name': 'c', 'kind': 'grep', 'pattern': 'TOKEN', 'paths': ['src/a.py'], 'expect': 'present'}
+
+        assert render_check_descriptor(check) == [
+            'pattern: TOKEN', "paths: ['src/a.py']", 'expect: present',
+        ]
+
+    def test_a_path_check_is_its_own_subject_and_prints_paths_once(self) -> None:
+        check = {'name': 'c', 'kind': 'path', 'paths': ['src/a.py'], 'expect': 'absent'}
+
+        assert render_check_descriptor(check) == ["paths: ['src/a.py']", 'expect: absent']
+
+    def test_a_script_check_names_its_script_and_args(self) -> None:
+        check = {'name': 'c', 'kind': 'script', 'script': 'checks/p.sh', 'args': ['-v']}
+
+        assert render_check_descriptor(check) == [
+            'script: checks/p.sh', "args: ['-v']", 'paths: []', 'expect: None',
+        ]
