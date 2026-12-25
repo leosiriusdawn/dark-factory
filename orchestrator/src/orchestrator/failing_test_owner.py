@@ -91,8 +91,9 @@ def _keys(tests: Iterable[FailingTest]) -> list[str]:
 
 
 def owner_metadata(tests: Iterable[FailingTest]) -> dict[str, list[str]]:
-    """The metadata slice a filer stamps on a task it files for *tests*."""
-    return {FAILING_TEST_KEYS: _keys(tests)}
+    """The metadata slice a filer stamps on a task it files for *tests*; none for no tests."""
+    keys = _keys(tests)
+    return {FAILING_TEST_KEYS: keys} if keys else {}
 
 
 class OwnerIndexClient(Protocol):

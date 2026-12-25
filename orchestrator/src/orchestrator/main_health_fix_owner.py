@@ -9,7 +9,9 @@ cancelled one means the break came back, so a fresh task is filed.  An owner the
 scheduler can dispatch next is also pinned at the head of the queue with
 reserve_now (docs/main-health-fix-run-slot-reserve.md).  A steward reaches the
 same filer through :func:`ensure_fix_owner_for_escalation`, so the signature
-stays the one dedupe key.
+stays the one dedupe key.  When no task owns the signature, an open owner of the
+break's failing tests (``orchestrator/src/orchestrator/failing_test_owner.py``) is
+adopted and promoted.
 """
 
 from __future__ import annotations
@@ -35,6 +37,15 @@ from shared.task_statuses import ACTIVE, TERMINAL, OwnerLiveness, TaskStatus, ow
 from shared.task_submit import SubmitOutcome, SubmittedTask
 
 from orchestrator.chronic_flake import SchedulerChronicFlakeTaskClient
+from orchestrator.failing_test_owner import (
+    FailingTest,
+    Filer,
+    LookupFailed,
+    OwnerFound,
+    find_open_owners,
+    owner_metadata,
+    record_sighting,
+)
 from orchestrator.main_health_actions import MainHealthNextAction
 
 logger = logging.getLogger(__name__)
@@ -93,11 +104,22 @@ class MainBreak:
     category: str
     cause_hint: str
     reason: str
+    failing_tests: tuple[FailingTest, ...] = ()
 
     @property
     def signature(self) -> str:
         return RetryLedger.compute_merge_outcome_signature(
             self.category, self.cause_hint, self.reason,
+        )
+
+    @classmethod
+    def of_outcome(cls, outcome: object) -> MainBreak:
+        """The break a main-health-red *outcome* reports; a field it lacks reads as empty."""
+        return cls(
+            getattr(outcome, 'failure_category', None) or '',
+            getattr(outcome, 'failure_cause_hint', None) or '',
+            getattr(outcome, 'reason', str(outcome)),
+            tuple(getattr(outcome, 'failing_tests', None) or ()),
         )
 
     @classmethod
@@ -140,6 +162,7 @@ def build_main_fix_task_arguments(
         'merge_lane': 'high',
         'spawn_context': spawn_context.value,
         SIGNATURE_KEY: brk.signature,
+        **owner_metadata(brk.failing_tests),
     }
     if escalation_id is not None:
         metadata['main_health_escalation_id'] = escalation_id
@@ -244,6 +267,8 @@ class MainFixTaskFiler:
                 hit = await self._find_open(sig, project_root)
                 if hit is not None:
                     owner, status = await _adopt(tasks, sig, *hit)
+                elif (test_owner := await _find_test_owner(tasks, brk)) is not None:
+                    owner, status = await _adopt_test_owner(tasks, brk, test_owner)
                 else:
                     arguments = build_main_fix_task_arguments(
                         brk, project_root=project_root,
@@ -346,6 +371,39 @@ async def _adopt(
         await tasks.commit_planning([task_id])
         return owner, await _read_status(tasks, task_id)
     return owner, status
+
+
+async def _find_test_owner(
+    tasks: SchedulerChronicFlakeTaskClient, brk: MainBreak,
+) -> OwnerFound | None:
+    """The open owner another filer indexed for *brk*'s failing tests; ``LookupError`` when unreadable."""
+    if not brk.failing_tests:
+        return None
+    found = await find_open_owners(tasks, brk.failing_tests)
+    if isinstance(found, LookupFailed):
+        raise LookupError(found.reason)
+    return found.first()
+
+
+async def _adopt_test_owner(
+    tasks: SchedulerChronicFlakeTaskClient, brk: MainBreak, hit: OwnerFound,
+) -> tuple[FixOwner, str]:
+    """Adopt *hit*, the open owner of *brk*'s failing tests, promoted to a fix-main owner.
+
+    It gains the signature (one it already owns wins), the high merge lane and the
+    sighting.  A failed write is logged and the adoption stands: the next break
+    re-adopts it through its tests and retries.
+    """
+    sig = brk.signature
+    for metadata, additive in (({SIGNATURE_KEY: sig}, True), ({'merge_lane': 'high'}, False)):
+        error = await tasks.merge_task_metadata(hit.task_id, metadata, additive=additive)
+        if error is not None:
+            logger.warning(
+                'main-health fix owner: could not promote adopted task %s (signature %s) '
+                'with %s: %s', hit.task_id, sig, sorted(metadata), error,
+            )
+    await record_sighting(tasks, hit.task_id, brk.failing_tests, Filer.MAIN_HEALTH)
+    return FixOwner(sig, hit.task_id), hit.status
 
 
 async def _read_status(tasks: SchedulerChronicFlakeTaskClient, task_id: str) -> str | None:

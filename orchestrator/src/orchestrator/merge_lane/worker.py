@@ -14668,9 +14668,7 @@ class SpeculativeMergeWorker:
         primitive directly (``auto_heal_registry``, ``halt_lane``, etc.), so
         that branch collapses into the non-mechanical / no-queue check.
         """
-        brk = MainBreak(
-            outcome.failure_category or '', outcome.failure_cause_hint or '', outcome.reason,
-        )
+        brk = MainBreak.of_outcome(outcome)
 
         # Branch (d): non-mechanical, or no escalation_queue (cannot register
         # a halt-owner → unhalt_lanes_owned_by can never match → the 'normal'

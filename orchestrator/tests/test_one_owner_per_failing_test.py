@@ -245,7 +245,7 @@ class TestMainFixFilerAdoptsATestOwner:
 
         assert fix.filed
         (filed,) = store.submits
-        assert filed['metadata'][FAILING_TEST_KEYS] == [TEST, QUALIFIED]
+        assert filed['metadata'][FAILING_TEST_KEYS] == [QUALIFIED, TEST]
 
     async def test_a_break_naming_no_tests_asks_only_for_its_signature(self, store: FakeTaskStore) -> None:
         _indexed(store, TEST)
@@ -255,7 +255,7 @@ class TestMainFixFilerAdoptsATestOwner:
 
         assert fix.filed
         assert store.lookups == [SIGNATURE_KEY]
-        assert store.submits[0]['metadata'].get(FAILING_TEST_KEYS, []) == []
+        assert FAILING_TEST_KEYS not in store.submits[0]['metadata']
 
     async def test_a_failed_test_lookup_files_nothing(self, store: FakeTaskStore) -> None:
         store.failing_lookup_keys.add(FAILING_TEST_KEYS)
@@ -322,6 +322,7 @@ class TestOneRedOneTask:
             await ledger.open(test_id)
         fix = await _ensure(store)
 
-        assert len(store.tasks) == 1
-        assert {ledger.row(test_id).owner_task_id for test_id in self.LEDGER_IDS} == {fix.task_id}
-        assert store.tasks[fix.task_id]['metadata'][SIGNATURE_KEY] == _break().signature
+        [owner] = store.tasks
+        assert fix.task_id == owner
+        assert {ledger.row(test_id).owner_task_id for test_id in self.LEDGER_IDS} == {owner}
+        assert store.tasks[owner]['metadata'][SIGNATURE_KEY] == _break().signature
