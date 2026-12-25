@@ -159,13 +159,14 @@ NO_STATED_CANCEL_CAUSE = 'cancelled with no stated cause'
 
 def abandoned_reason(future: asyncio.Future) -> str:
     """The reason a cancelled *future*'s terminal record states: its cancel message's cause."""
-    for message in _cancel_args(future):
-        match message:
-            case OperatorMergeCancel() | LastWaiterDetached():
-                return message.describe()
-            case _:
-                return f'cancelled: {message}'
-    return NO_STATED_CANCEL_CAUSE
+    args = _cancel_args(future)
+    if not args:
+        return NO_STATED_CANCEL_CAUSE
+    match args[0]:
+        case OperatorMergeCancel() | LastWaiterDetached() as typed:
+            return typed.describe()
+        case message:
+            return f'cancelled: {message}'
 
 
 def raised_reason(error: BaseException) -> str:
@@ -1426,7 +1427,7 @@ class MergeOutcome:
     no conflict was probed, the probe failed open, or git could not name the
     paths (task 7302)."""
     conflict_base: ConflictBase | None = None
-    """The commit the merge was attempted on; set only on a ``conflict`` outcome, by :meth:`conflicted`."""
+    """The commit the merge was attempted on; set only on a ``conflict`` outcome, by :meth:`conflicted`, and ``None`` there when no sha named it."""
     stale_candidate: StaleCandidate | None = None
     """The tip a red verify merged and the tip its branch has moved to since,
     set only on a ``blocked`` red whose branch has moved past the verified tip
@@ -1438,7 +1439,7 @@ class MergeOutcome:
 
     @classmethod
     def conflicted(
-        cls, *, details: str, evidence: ConflictEvidence | None, base: ConflictBase,
+        cls, *, details: str, evidence: ConflictEvidence | None, base: ConflictBase | None,
     ) -> MergeOutcome:
         """The one constructor of a ``conflict`` outcome: its facts, and the reason rendered from them."""
         return cls(

@@ -98,22 +98,32 @@ def conflict_base_payload(base: ConflictBase | None) -> dict[str, Any]:
     return base.to_event_payload()
 
 
-def conflict_reason(base: ConflictBase, evidence: ConflictEvidence | None) -> str:
+MAX_REASON_CONFLICTED_PATHS = 5
+"""How many paths a conflict's one-line reason names; ``conflicted_paths`` carries the list."""
+
+
+def conflict_reason(base: ConflictBase | None, evidence: ConflictEvidence | None) -> str:
     """The one-line reason a conflict outcome states, rendered from its *base* and *evidence*."""
+    return f'merge conflict on {_base_text(base)} in {_conflicted_paths_text(evidence)}'
+
+
+def _base_text(base: ConflictBase | None) -> str:
+    if base is None:
+        return 'an unknown base'
     relation = 'unknown' if base.relation is None else base.relation.value
-    return (
-        f'merge conflict on base {base.sha} (relation {relation}, depth {base.depth}) '
-        f'in {_conflicted_paths_text(evidence)}'
-    )
+    return f'base {base.sha} (relation {relation}, depth {base.depth})'
 
 
 def _conflicted_paths_text(evidence: ConflictEvidence | None) -> str:
     if evidence is None or not evidence.conflicted_paths:
         return 'paths git could not name'
     total = len(evidence.conflicted_paths)
-    shown = ', '.join(evidence.conflicted_paths[:MAX_RECORDED_CONFLICTED_PATHS])
-    if total > MAX_RECORDED_CONFLICTED_PATHS:
-        return f'{total} paths, the first {MAX_RECORDED_CONFLICTED_PATHS} of them: {shown}'
+    shown = ', '.join(evidence.conflicted_paths[:MAX_REASON_CONFLICTED_PATHS])
+    if total > MAX_REASON_CONFLICTED_PATHS:
+        return (
+            f'{total} paths, {shown} and {total - MAX_REASON_CONFLICTED_PATHS} more '
+            '(conflicted_paths lists them)'
+        )
     return f'{total} path{"" if total == 1 else "s"}: {shown}'
 
 
