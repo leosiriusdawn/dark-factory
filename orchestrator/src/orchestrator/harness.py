@@ -14439,6 +14439,7 @@ class Harness:
             task_claimant_lookup=self._build_task_claimant_lookup(),
             merge_inflight_registry=self._merge_inflight_registry,
             merge_hold=self.prepare_merge_hold,
+            task_priority=self._task_priority,
             store_identity=StoreIdentity(  # type: ignore[possibly-unbound]
                 kind='project',
                 queue_dir=self._escalation_queue.queue_dir,

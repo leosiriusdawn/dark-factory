@@ -1,6 +1,6 @@
 """``merge_request`` queues a submitted request at its task's tier (task 10118).
 
-The MCP door hands the live scheduler's tier lookup to the enqueue, so the
+The MCP door hands the tier lookup create_server was given to the enqueue, so the
 merge_queued row it writes carries the task's ``tier`` and ``pinned`` instead
 of null.
 """
@@ -37,9 +37,6 @@ async def test_a_submitted_request_is_queued_at_its_tasks_tier(tmp_path: Path) -
         ),
         scheduler=types.SimpleNamespace(
             read_task=AsyncMock(return_value=TaskFound({'metadata': {}})),
-            task_priority=lambda task_id: TaskPriority(
-                tier='critical', pinned=False, base_tier='critical',
-            ),
         ),
     )
     store = EventStore(tmp_path / 'events.db', 'run-10118')
@@ -50,6 +47,9 @@ async def test_a_submitted_request_is_queued_at_its_tasks_tier(tmp_path: Path) -
         event_store=store,
         harness=harness,
         merge_inflight_registry=InFlightMergeRegistry(),
+        task_priority=lambda task_id: TaskPriority(
+            tier='critical', pinned=False, base_tier='critical',
+        ),
     )
 
     await call_merge_request(
