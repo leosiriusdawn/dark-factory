@@ -765,6 +765,8 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
     that raises is an error at gate state for every unit, and a unit
     enumeration that raises is one error at gate units; both act on nothing.
     A socket enumeration that finds nothing journals one WARNING naming its glob.
+    A unit a non-empty enumeration no longer lists keeps its state until every
+    window the row reads that state over has passed, then it is forgotten.
     """
     policy = spec.liveness
     if policy is None:
@@ -803,9 +805,46 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
             host.log(render_unit_decision(result.decision))
         results.append(result)
         decisions.append(result.decision)
+    if targets:
+        _forget_unchecked(units, targets, _retention_secs(policy), now)
     if not _persisted(spec, host, state, replace(state, units=units)):
         _say_unarmed(spec, host, results)
     return tuple(decisions)
+
+
+def _retention_secs(policy: LivenessPolicy) -> int:
+    """The longest window over which any of the row's gates reads a unit's state."""
+    windows = [SKIP_LOG_INTERVAL_SECS, policy.streak.max_age_secs]
+    if policy.revive_cap is not None:
+        windows.append(policy.revive_cap.min_interval_secs)
+    if policy.crash_loop is not None:
+        windows.append(policy.crash_loop.window_secs)
+    if policy.storm_escape is not None:
+        windows.append(policy.storm_escape.window_secs)
+    return max(windows)
+
+
+def _newest_epoch(state: UnitState) -> float | None:
+    history = state.restart_history
+    epochs = (
+        state.streak_updated,
+        state.last_revive,
+        history.last_escalation_epoch,
+        *state.quiet_logged.values(),
+        *(epoch for epoch, _count in history.samples),
+    )
+    return max((epoch for epoch in epochs if epoch is not None), default=None)
+
+
+def _forget_unchecked(
+    units: dict[str, UnitState], targets: Sequence[UnitTarget], retention_secs: int, now: float
+) -> None:
+    """Drop the state of each unit this pass did not check once its newest epoch is older than *retention_secs*."""
+    checked = {target.unit for target in targets}
+    for unit, state in list(units.items()):
+        newest = _newest_epoch(state)
+        if unit not in checked and (newest is None or now - newest > retention_secs):
+            del units[unit]
 
 
 def _say_unarmed(spec: TierSpec, host: Host, results: Sequence[_UnitResult]) -> None:

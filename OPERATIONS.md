@@ -5718,7 +5718,10 @@ restart:
   both signals. Its clock is each unit's `UnitState.last_revive` in the fleet
   tier's state file (`SUPERVISION_STATE['orchestrator-fleet']`,
   `data/orchestrator/watchdog-orchestrator-fleet.json`, override
-  `ORCH_WATCHDOG_STATE`). Liveness is not gated by any fleet-wide clock and
+  `ORCH_WATCHDOG_STATE`). A unit whose socket is uninstalled keeps its entry
+  there until every window the row reads it over has passed (1800s at the
+  defaults), and the next tick whose enumeration finds any socket then drops
+  it. Liveness is not gated by any fleet-wide clock and
   never stamps one. A single unit's revive is not a fleet deploy. A unit
   in `Result=start-limit-hit` is **not** revived: no `reset-failed`, no
   restart. It stays down with its crash-loop page open (see "Crash loop"

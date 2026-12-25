@@ -474,6 +474,52 @@ class TestInstalledSocketsRow17:
         assert host.mutating_calls == 0
 
 
+def uninstall(host: FakeHost, unit: str) -> None:
+    host.systemd.sockets = [socket for socket in host.systemd.sockets if socket.service != unit]
+
+
+class TestUninstalledUnitState:
+    """A unit gone from the enumeration keeps its state until every window the row reads has passed."""
+
+    RETENTION_SECS = SKIP_LOG_INTERVAL_SECS
+
+    def revived_then_uninstalled(self) -> tuple[TierSpec, FakeHost]:
+        spec = crash_loop_spec(revive_cap=ReviveCap(900))
+        host = fleet_host(FLEET_A, FLEET_B)
+        restarts(host, FLEET_A, 0)
+        restarts(host, FLEET_B, 0)
+        host.listening[FLEET_PORTS[FLEET_B]] = False
+        liveness_pass(spec, host)
+        assert host.states[FLEET].units[FLEET_B].last_revive == host.now()
+        uninstall(host, FLEET_B)
+        return spec, host
+
+    def test_it_is_kept_while_any_window_it_feeds_is_open(self) -> None:
+        spec, host = self.revived_then_uninstalled()
+        host.advance(self.RETENTION_SECS)
+
+        decisions = liveness_pass(spec, host)
+
+        assert [d.unit for d in decisions] == [FLEET_A]
+        assert FLEET_B in host.states[FLEET].units
+
+    def test_it_is_forgotten_once_every_window_has_passed(self) -> None:
+        spec, host = self.revived_then_uninstalled()
+        host.advance(self.RETENTION_SECS + TICK_SECS)
+
+        liveness_pass(spec, host)
+
+        assert set(host.states[FLEET].units) == {FLEET_A}
+
+    def test_an_empty_enumeration_forgets_nothing(self) -> None:
+        spec, host = self.revived_then_uninstalled()
+        host.systemd.sockets = []
+        host.advance(self.RETENTION_SECS + TICK_SECS)
+
+        assert liveness_pass(spec, host) == ()
+        assert set(host.states[FLEET].units) == {FLEET_A, FLEET_B}
+
+
 def active_state_reads(host: FakeHost) -> list[tuple[object, ...]]:
     return [args for args in host.called("show") if "ActiveState" in args]
 
