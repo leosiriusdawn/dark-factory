@@ -8966,9 +8966,9 @@ class TaskWorkflow:
            the value, adopt it into the in-memory copy and return (no persist
            needed).
         4. **Stamp** — call ``time.time()``, write ``str(epoch)`` into the merged
-           ledger (preserving its other fields), update the in-memory task, and
-           best-effort persist via ``scheduler.update_task`` (wrapped in a logged
-           try/except).
+           ledger (preserving its other fields), refresh the in-memory mirror
+           from the read, and best-effort persist only ``retry_ledger`` via
+           ``scheduler.update_task`` (wrapped in a logged try/except).
 
         ζ (task 1887) consumes this value at ``MergeIntake.pop_next_pickable`` for aging-
         priority ordering and owns the ``enqueued_at`` fallback for legacy
@@ -9003,8 +9003,9 @@ class TaskWorkflow:
             self.task['metadata'] = new_metadata
             return float(legacy_existing)
 
-        # Slow-path: consult backend to adopt a persisted value and protect
-        # memory_hints on the subsequent write.
+        # Slow-path: consult backend to adopt a persisted value; the read also
+        # refreshes the mirror, while the write carries only retry_ledger
+        # (see _merge_fresh_metadata).
         fresh = await self._merge_fresh_metadata(
             metadata, log_context='merge_first_enqueued_at stamp',
         )
@@ -9024,11 +9025,10 @@ class TaskWorkflow:
         stamped = time.time()
         new_ledger = dict(fresh_ledger)
         new_ledger['merge_first_enqueued_at'] = str(stamped)
-        fresh['retry_ledger'] = new_ledger
-        self.task['metadata'] = fresh
+        self.task['metadata'] = {**fresh, 'retry_ledger': new_ledger}
         try:
             await self.scheduler.update_task(
-                self.task_id, metadata=fresh, metadata_mode='merge',
+                self.task_id, metadata={'retry_ledger': new_ledger}, metadata_mode='merge',
             )
         except Exception as exc:  # best-effort, log and proceed
             logger.warning(
