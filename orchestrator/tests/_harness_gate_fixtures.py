@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import shlex
-from collections.abc import Iterable
+import subprocess
+from collections.abc import Iterable, Mapping
 from pathlib import Path
+
+from _orch_helpers import git_env_with_ceiling
 
 from orchestrator.merge_lane.harness_gate_would_take import MANIFEST_PATH
 from orchestrator.verify import PIPELINE_GUARD_SCRIPT
@@ -70,3 +73,18 @@ def guard_calls(log_path: Path) -> list[str]:
     if not log_path.exists():
         return []
     return log_path.read_text(encoding='utf-8').splitlines()
+
+
+def commit_files(repo: Path, files: Mapping[str, str]) -> str:
+    """Write *files* into *repo*, commit everything on disk (modes included) and return the new HEAD sha."""
+    for relpath, text in files.items():
+        target = repo / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding='utf-8')
+    env = git_env_with_ceiling(repo)
+    for args in (['add', '-A'], ['commit', '-q', '-m', f'commit {sorted(files)}']):
+        subprocess.run(['git', *args], cwd=repo, env=env, check=True, capture_output=True, text=True)
+    head = subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=repo, env=env, check=True, capture_output=True, text=True,
+    )
+    return head.stdout.strip()

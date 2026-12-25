@@ -3,11 +3,16 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
+from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
-from _harness_gate_fixtures import guard_calls, write_fake_guard, write_manifest
+from _git_fixtures import seed_repo
+from _harness_gate_fixtures import commit_files, guard_calls, write_fake_guard, write_manifest
 
+from orchestrator.event_store import EventType
 from orchestrator.merge_lane.harness_gate_would_take import (
     LIST_CAP,
     MANIFEST_PATH,
@@ -17,8 +22,9 @@ from orchestrator.merge_lane.harness_gate_would_take import (
     classify_harness_delta,
     full_gate_record,
     load_allowlist,
+    record_would_take,
 )
-from orchestrator.narrow_gate_class import ChangedPath
+from orchestrator.narrow_gate_class import ChangedPath, MergeGateResolution
 from orchestrator.verify import VerifyResult
 
 pytestmark = pytest.mark.medium
@@ -279,3 +285,144 @@ class TestClassifyHarnessDelta:
         assert diff is not None
         assert diff.guard_requires_full_gate is None
         assert diff.guard_match == ''
+
+
+class _RecordingEventStore:
+    def __init__(self) -> None:
+        self.events: list[tuple[EventType, str | None, str | None, dict[str, Any]]] = []
+
+    def emit(
+        self, event_type: EventType, *, task_id: str | None = None, role: str | None = None,
+        data: dict[str, Any] | None = None, **_kw: Any,
+    ) -> int | None:
+        self.events.append((event_type, task_id, role, dict(data or {})))
+        return None
+
+
+class _RaisingEventStore:
+    def emit(self, event_type: EventType, **_kw: Any) -> int | None:
+        raise RuntimeError('event store down')
+
+
+_HARNESS_CHANGE = {'tests/infra/test_new.sh': 'echo new\n', 'scripts/helper.py': 'print(1)\n'}
+_NEXTEST_RED = _red(test_output=_nextest_line('FAIL', 'some::test'))
+_GREEN = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
+
+
+class _Repo:
+    """A real repo whose base commit carries the guard (and the manifest unless told not to)."""
+
+    def __init__(self, tmp_path: Path, *, manifest: bool = True) -> None:
+        self.repo = seed_repo(tmp_path / 'repo')
+        self.log = tmp_path / 'guard-calls.log'
+        if manifest:
+            write_manifest(self.repo, [*_HARNESS_GLOBS, '!*.rs'])
+        write_fake_guard(self.repo, listed=_GUARD_LISTED, log_path=self.log)
+        self.base_sha = commit_files(self.repo, {})
+
+    def change(self, files: dict[str, str]) -> str:
+        return commit_files(self.repo, files)
+
+
+async def _record_on(
+    store: object, scene: _Repo, merge_sha: str, verdict: VerifyResult, *, base_sha: str | None = None,
+) -> None:
+    await record_would_take(
+        store,
+        task_id='5417',
+        merge_wt=scene.repo,
+        base_sha=scene.base_sha if base_sha is None else base_sha,
+        merge_sha=merge_sha,
+        verdict=verdict,
+        runner='local',
+        duration_ms=99,
+    )
+
+
+@pytest.mark.asyncio
+class TestRecordWouldTake:
+    async def test_a_harness_only_red_records_one_row(self, tmp_path: Path) -> None:
+        scene = _Repo(tmp_path)
+        merge_sha = scene.change(_HARNESS_CHANGE)
+        store = _RecordingEventStore()
+        await _record_on(store, scene, merge_sha, _NEXTEST_RED)
+        assert len(store.events) == 1
+        event_type, task_id, role, raw = store.events[0]
+        assert event_type == EventType.merge_gate_would_take
+        assert (task_id, role) == ('5417', 'merge')
+        data = json.loads(json.dumps(raw))
+        assert set(data) == {'would_take', 'base_sha', 'merge_sha', 'measured_at', 'classifier', 'full_gate'}
+        assert data['would_take'] == 'harness_gate'
+        assert (data['base_sha'], data['merge_sha']) == (scene.base_sha, merge_sha)
+        assert data['classifier']['changed_paths'] == sorted(_HARNESS_CHANGE)
+        assert data['full_gate'] == full_gate_record(_NEXTEST_RED, runner='local', duration_ms=99)
+        assert data['full_gate']['red_class'] == 'skipped_class'
+        datetime.fromisoformat(data['measured_at'])
+
+    async def test_no_manifest_records_nothing(self, tmp_path: Path) -> None:
+        scene = _Repo(tmp_path, manifest=False)
+        merge_sha = scene.change(_HARNESS_CHANGE)
+        store = _RecordingEventStore()
+        await _record_on(store, scene, merge_sha, _NEXTEST_RED)
+        assert store.events == []
+        assert guard_calls(scene.log) == []
+
+    @pytest.mark.parametrize('verdict', [
+        dataclasses.replace(_NEXTEST_RED, narrow_gate=MergeGateResolution.DOCS),
+        dataclasses.replace(_NEXTEST_RED, trivial=True),
+    ], ids=['narrow', 'trivial'])
+    async def test_a_verdict_that_ran_no_suite_records_nothing(self, tmp_path: Path, verdict: VerifyResult) -> None:
+        scene = _Repo(tmp_path)
+        merge_sha = scene.change(_HARNESS_CHANGE)
+        store = _RecordingEventStore()
+        await _record_on(store, scene, merge_sha, verdict)
+        assert store.events == []
+        assert guard_calls(scene.log) == []
+
+    async def test_a_worktree_not_at_merge_sha_records_nothing(self, tmp_path: Path) -> None:
+        scene = _Repo(tmp_path)
+        scene.change(_HARNESS_CHANGE)
+        store = _RecordingEventStore()
+        await _record_on(store, scene, scene.base_sha, _NEXTEST_RED)
+        assert store.events == []
+        assert guard_calls(scene.log) == []
+
+    async def test_a_source_change_records_nothing(self, tmp_path: Path) -> None:
+        scene = _Repo(tmp_path)
+        merge_sha = scene.change({**_HARNESS_CHANGE, 'crates/x/src/lib.rs': 'fn main() {}\n'})
+        store = _RecordingEventStore()
+        await _record_on(store, scene, merge_sha, _NEXTEST_RED)
+        assert store.events == []
+        assert guard_calls(scene.log) == []
+
+    async def test_no_event_store_returns_quietly(self, tmp_path: Path) -> None:
+        scene = _Repo(tmp_path)
+        merge_sha = scene.change(_HARNESS_CHANGE)
+        await _record_on(None, scene, merge_sha, _NEXTEST_RED)
+        assert guard_calls(scene.log) == []
+
+    async def test_a_failing_emit_is_logged_not_raised(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        scene = _Repo(tmp_path)
+        merge_sha = scene.change(_HARNESS_CHANGE)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane.harness_gate_would_take'):
+            await _record_on(_RaisingEventStore(), scene, merge_sha, _NEXTEST_RED)
+        assert any(record.levelno == logging.WARNING and record.exc_info for record in caplog.records)
+
+    async def test_an_unknown_base_records_nothing(self, tmp_path: Path) -> None:
+        scene = _Repo(tmp_path)
+        merge_sha = scene.change(_HARNESS_CHANGE)
+        store = _RecordingEventStore()
+        await _record_on(store, scene, merge_sha, _NEXTEST_RED, base_sha='0' * 40)
+        assert store.events == []
+
+    async def test_a_passed_verdict_records_green(self, tmp_path: Path) -> None:
+        scene = _Repo(tmp_path)
+        merge_sha = scene.change(_HARNESS_CHANGE)
+        store = _RecordingEventStore()
+        await _record_on(store, scene, merge_sha, _GREEN)
+        assert len(store.events) == 1
+        full_gate = store.events[0][3]['full_gate']
+        assert full_gate['passed'] is True
+        assert full_gate['red_class'] == 'green'
