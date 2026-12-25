@@ -462,6 +462,20 @@ class TestSweepTimeoutWarning:
 
     @pytest.mark.asyncio
     @_SWEEP_BOUND_CASES
+    async def test_set_task_status_release(self, stack, timeout_secs, expected_codes):
+        task_id = await stack.seed(
+            'deferred', metadata=_metadata(script_check(timeout_secs=timeout_secs))
+        )
+
+        result = await stack.call('set_task_status', id=str(task_id), status='pending')
+
+        assert 'error' not in result, result
+        assert _warning_codes(result) == expected_codes
+        statuses = await stack.interceptor.get_statuses(stack.root)
+        assert statuses[str(task_id)] == 'pending'
+
+    @pytest.mark.asyncio
+    @_SWEEP_BOUND_CASES
     async def test_submit_task(self, mocked_submit, tmp_path, timeout_secs, expected_codes):
         """A script-only batch makes no git call, so the root need not be a repo."""
         root = tmp_path / 'project'
