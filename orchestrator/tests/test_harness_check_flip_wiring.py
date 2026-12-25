@@ -137,3 +137,45 @@ async def test_a_failing_store_still_notifies_the_restart_coordinators(
     note_merge.assert_awaited_once()
     assert queue.get_pending() == []
 
+
+
+async def test_the_landing_returns_before_the_report_reads_the_store(
+    harness: Harness, repo: MarkerRepo, queue: EscalationQueue, get_tasks: AsyncMock,
+) -> None:
+    """The merge lane awaits on_merge_landed inline, so the report must not hold it.
+
+    The store read blocks until released. An inline report would hang _note_merge_all,
+    and the test would fail at pytest's own timeout.
+    """
+    read_started = asyncio.Event()
+    release_read = asyncio.Event()
+
+    async def blocked_read(
+        *,
+        statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
+        distinguish_failure: bool = False,
+    ) -> list[dict]:
+        read_started.set()
+        await release_read.wait()
+        return await _answer_projected_reads(statuses=statuses, ids=ids, fields=fields)
+
+    get_tasks.side_effect = blocked_read
+    note_merge = AsyncMock()
+    coordinator = MagicMock()
+    coordinator.note_merge = note_merge
+    harness._service_restart_coordinators = [coordinator]
+    base = repo.tip_sha
+    head = repo.move_on(BRANCH, MARKER_PATH, 'src/elsewhere.py')
+
+    await harness._note_merge_all('12463', base, head)
+    await read_started.wait()
+
+    note_merge.assert_awaited_once()
+    assert queue.get_pending() == []
+
+    release_read.set()
+    await asyncio.gather(*harness._background_tasks)
+
+    assert [r.category for r in queue.get_by_task('8810', status='pending')] == [CATEGORY]
