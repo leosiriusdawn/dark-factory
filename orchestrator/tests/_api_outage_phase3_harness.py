@@ -1,0 +1,524 @@
+"""One provider storm across every role, driven through the real harness scheduler.
+
+``run_full_storm`` runs a cast through the ``_api_outage_sim`` substrate while
+the provider is down and after it recovers: the real harness scheduler admits
+each dispatch (``acquire_next``), the real ``_run_slot`` runs it through the real
+workflow, and the real cap-retry executor classifies every agent attempt and
+reports it to the harness's provider-health gate. The gate's consumers (the
+dispatch throttle, the api_degraded lifecycle, the steward deferral and the
+watcher deferral) therefore see the storm as production would.
+
+The provider is one state, DOWN until ``T_UP`` and UP after it. The agent
+boundary is ``invoke_agent``, below the executor: each call is attributed to
+its task and role by the structured spawn identity ``TaskWorkflow`` passes
+(``CLAUDE_SPAWN_TASK_ID`` / ``CLAUDE_SPAWN_ROLE``), and answered from the
+member's kind under the provider state.
+
+The cast:
+- execute members, whose implementer meets the incident 529 kill while DOWN
+  and works while UP;
+- a review member, whose branch is already implemented at dispatch, so its
+  plan is pre-satisfied and the real review arm runs; every reviewer meets the
+  529 kill while DOWN and passes while UP.
+
+The run advances on a fixed tick. Each tick runs waves: a wave records what is
+due, asks ``acquire_next`` for assignments until it returns None, starts each as
+a dispatch, and settles once every started dispatch is done or deferring its
+steward, as the scheduler's own probe rule reads them. Waves repeat within the
+tick until one admits nothing. After the first wave that ends Closed following
+the trip, the clock jumps to the latest pending cooldown expiry, so the whole
+requeued cast is due together when full dispatch resumes.
+
+Departures from production, beyond the substrate's:
+- dispatch is driven by these waves rather than by the harness's slot loop,
+  so a wave may admit more tasks than ``max_concurrent_tasks``;
+- the api_error forensics store is attached to the policy directly, as
+  ``Harness.run`` attaches it, while ``harness.cost_store`` stays None, so no
+  invocation rows are written;
+- ``harness.usage_gate`` is None, so the executor runs ungated.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from enum import Enum, StrEnum
+from pathlib import Path
+
+import pytest
+from _api_outage_sim import (
+    CliScript,
+    OutageTaskStore,
+    SimClock,
+    brief_every_role,
+    build_outage_harness,
+    dispatch,
+    healthy_implementer_result,
+    incident_529_result,
+    one_step_plan,
+    open_lane,
+    package_default_config,
+    seed_task_branch,
+    stub_lane_setup,
+    stub_merge_landing,
+    stub_recovery_probes,
+    stub_review_passing,
+    stub_verify_passing,
+)
+from _poll_responsive import poll_responsive
+from _workflow_helpers import agent_side_artifacts
+from escalation.models import Escalation, Sentinel
+from escalation.queue import EscalationQueue
+from shared.cost_store import API_ERROR_EVENT_TYPE, CostStore
+from shared.scheduler_state import RequeueCooldown
+
+from orchestrator.agents.invoke import AgentResult
+from orchestrator.agents.roles import reviewers_for
+from orchestrator.artifacts import TaskArtifacts
+from orchestrator.config import OrchestratorConfig
+from orchestrator.mcp.verdict_tools import SCHEMA_VERSION
+from orchestrator.run_reports import TaskReport
+from orchestrator.scheduler import TaskAssignment
+from orchestrator.workflow import TaskWorkflow
+from orchestrator.workflow import build_workflow as real_build_workflow
+
+__all__ = [
+    'ApiErrorRow',
+    'StormCast',
+    'StormDispatch',
+    'StormLedger',
+    'Wave',
+    'run_full_storm',
+]
+
+SEED = 3330
+TICK_SECS = 60.0
+T_UP = 1_200.0
+_MAX_TICKS = 120
+# expires_at is rounded to the microsecond and the scheduler's deadline is not, so a
+# jump lands clear of the latest expiry rather than on it.
+_JUMP_MARGIN_SECS = 1.0
+
+_EXECUTE_IDS = ('9401', '9402', '9403', '9404')
+_REVIEW_ID = '9405'
+
+_ROWS_FROM = '1970-01-01T00:00:00+00:00'
+_ROWS_TO = '9999-12-31T23:59:59+00:00'
+
+
+@dataclass(frozen=True)
+class StormCast:
+    execute: tuple[str, ...]
+    review: str
+
+    @property
+    def all_ids(self) -> tuple[str, ...]:
+        return (*self.execute, self.review)
+
+    @property
+    def expected_blocks(self) -> frozenset[str]:
+        """The members whose block is part of the scenario; nobody else may be written blocked."""
+        return frozenset()
+
+
+@dataclass(frozen=True)
+class Wave:
+    """One round of ``acquire_next`` calls, as it stood when it started."""
+
+    started_at: float
+    started_degraded: bool
+    gate_state: str
+    due: tuple[str, ...]
+    admitted: tuple[str, ...]
+    paused: bool
+    api_degraded_pending: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class StormDispatch:
+    task_id: str
+    started_at: float
+    report: TaskReport
+    transient_requeue_count: int
+    cooldown: RequeueCooldown | None
+    paused: bool
+
+
+@dataclass(frozen=True)
+class ApiErrorRow:
+    """One ``api_error`` account event, decoded from its details."""
+
+    status: int
+    task_id: str | None
+    role: str
+    state_after: str
+
+
+@dataclass(frozen=True)
+class StormLedger:
+    config: OrchestratorConfig
+    cast: StormCast
+    park_stop_wired: bool
+    waves: tuple[Wave, ...]
+    dispatches: tuple[StormDispatch, ...]
+    api_errors: tuple[ApiErrorRow, ...]
+    api_degraded: tuple[Escalation, ...]
+    escalations: tuple[Escalation, ...]
+    escalations_by_task: Mapping[str, tuple[Escalation, ...]]
+    status_writes: Mapping[str, tuple[str, ...]]
+    final_status: Mapping[str, str]
+    paused_at_end: bool
+    gate_state_at_end: str
+    seeded_l1_id: str | None
+
+    def dispatches_of(self, task_id: str) -> tuple[StormDispatch, ...]:
+        return tuple(d for d in self.dispatches if d.task_id == task_id)
+
+
+async def run_full_storm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> StormLedger:
+    """Requires conftest's ``code_default_config`` fixture."""
+    simulation = _Simulation(tmp_path, monkeypatch)
+    async with CostStore(tmp_path / 'runs.db') as cost_store:
+        simulation.attach_cost_store(cost_store)
+        await simulation.run()
+        return await simulation.ledger(cost_store)
+
+
+class _MemberKind(StrEnum):
+    EXECUTE = 'execute'
+    REVIEW = 'review'
+
+
+class _Provider(Enum):
+    DOWN = 'down'
+    UP = 'up'
+
+
+@dataclass(frozen=True)
+class _Member:
+    task_id: str
+    kind: _MemberKind
+    arrives_at: float = 0.0
+
+    def task(self, status: str, pending_since: datetime) -> dict:
+        return {
+            'id': self.task_id, 'title': f'task {self.task_id}',
+            'description': f'{self.kind} storm cast member', 'status': status,
+            'priority': 'medium', 'dependencies': [],
+            'metadata': {
+                'files': [f'storm/member_{self.task_id}.py'],
+                'pending_since': pending_since.isoformat(),
+            },
+        }
+
+
+class _StormStore(OutageTaskStore):
+    """The task store, answering ``get_tasks`` with every member that has arrived.
+
+    Each landing in pending stamps the task's ``pending_since``, as fused-memory does.
+    """
+
+    def __init__(self, members: tuple[_Member, ...], clock: SimClock) -> None:
+        super().__init__(tuple(m.task_id for m in members))
+        self._members = members
+        self._clock = clock
+        self._pending_since = {m.task_id: clock.wall() + timedelta(seconds=m.arrives_at) for m in members}
+
+    def visible(self) -> tuple[_Member, ...]:
+        return tuple(m for m in self._members if m.arrives_at <= self._clock.now)
+
+    async def call_tool(self, name: str, arguments: dict, timeout: float = 30) -> dict:
+        if name == 'set_task_status' and arguments['status'] == 'pending':
+            self._pending_since[str(arguments['id'])] = self._clock.wall()
+        if name != 'get_tasks':
+            return await super().call_tool(name, arguments, timeout)
+        wanted = arguments.get('statuses')
+        statuses = self.statuses()
+        tasks = [
+            m.task(statuses[m.task_id], self._pending_since[m.task_id]) for m in self.visible()
+            if wanted is None or statuses[m.task_id] in wanted
+        ]
+        return self._envelope(json.dumps({'tasks': tasks}))
+
+
+def _pass_verdict(role: str, session_id: str) -> dict:
+    return {
+        'role': role,
+        'schema_version': SCHEMA_VERSION,
+        'session_id': session_id,
+        'emitted_at': datetime.now(UTC).isoformat(),
+        'verdict': {'reviewer': role, 'verdict': 'PASS', 'issues': [], 'summary': f'{role}: PASS'},
+    }
+
+
+def _healthy_review_result() -> AgentResult:
+    return AgentResult(
+        success=True, output='review complete', timed_out=False, turns=8, cost_usd=0.2,
+        duration_ms=60_000, transcript_turns=8,
+    )
+
+
+@dataclass
+class _ProviderBoundary:
+    """``invoke_agent`` for the cast: each call answered by its member's kind under the provider."""
+
+    members: Mapping[str, _Member]
+    reviewers: frozenset[str]
+    provider: _Provider = _Provider.DOWN
+    artifacts: dict[str, TaskArtifacts] = field(default_factory=dict)
+    unexpected: list[tuple[str, str]] = field(default_factory=list)
+
+    async def __call__(self, **kwargs: object) -> AgentResult:
+        spawn_env = kwargs['spawn_env']
+        assert isinstance(spawn_env, Mapping), f'invoke_agent got no spawn identity: {spawn_env!r}'
+        task_id, role = str(spawn_env['CLAUDE_SPAWN_TASK_ID']), str(spawn_env['CLAUDE_SPAWN_ROLE'])
+        member = self.members[task_id]
+        if member.kind is _MemberKind.EXECUTE and role == 'implementer':
+            return self._implementer(task_id)
+        if member.kind is _MemberKind.REVIEW and role in self.reviewers:
+            return self._reviewer(role, Path(str(kwargs['cwd'])), str(kwargs['session_id']))
+        self.unexpected.append((task_id, role))
+        raise AssertionError(f'task {task_id}: unexpected {role} invocation for a {member.kind} member')
+
+    def _implementer(self, task_id: str) -> AgentResult:
+        if self.provider is _Provider.DOWN:
+            return incident_529_result()
+        self.artifacts[task_id].update_step_status('step-1', 'done')
+        return healthy_implementer_result()
+
+    def _reviewer(self, role: str, cwd: Path, session_id: str) -> AgentResult:
+        if self.provider is _Provider.DOWN:
+            return incident_529_result()
+        agent_side_artifacts(cwd).write_verdict(role, _pass_verdict(role, session_id))
+        return _healthy_review_result()
+
+
+class _WorkflowFactory:
+    """``build_workflow`` for ``_run_slot``: the real workflow, its peripheral phases stubbed.
+
+    Only the review member runs the real review arm; it starts on a branch
+    already one commit ahead, with its plan's step done at that commit.
+    """
+
+    def __init__(
+        self,
+        members: Mapping[str, _Member],
+        boundary: _ProviderBoundary,
+        dispatch_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        self._members = members
+        self._boundary = boundary
+        self._dispatch_root = dispatch_root
+        self._monkeypatch = monkeypatch
+        self._sequence = 0
+
+    def __call__(self, **kwargs) -> TaskWorkflow:
+        assignment: TaskAssignment = kwargs['assignment']
+        member = self._members[assignment.task_id]
+        self._sequence += 1
+        lane = self._dispatch_root / f'{self._sequence:03d}-{member.task_id}' / 'lane'
+        plan = one_step_plan(member.task_id)
+        if member.kind is _MemberKind.REVIEW:
+            seed_task_branch(lane, member.task_id, implemented=True)
+            plan['steps'][0] |= {'status': 'done', 'commit': _head(lane)}
+        else:
+            lane.mkdir(parents=True)
+        wf = real_build_workflow(**{
+            **kwargs, 'steward_factory': None,
+            'initial_plan': plan, 'initial_plan_origin': 'injected',
+        })
+        stub_lane_setup(wf, self._monkeypatch, self._setup(wf, lane))
+        stub_recovery_probes(wf, self._monkeypatch)
+        stub_verify_passing(wf, self._monkeypatch)
+        if member.kind is not _MemberKind.REVIEW:
+            stub_review_passing(wf, self._monkeypatch)
+        stub_merge_landing(wf, self._monkeypatch)
+        return wf
+
+    def _setup(self, wf: TaskWorkflow, lane: Path):
+        async def setup_worktree_and_artifacts(branch_name: str) -> None:
+            # The substrate's CliScript is never called: the boundary is below it.
+            self._boundary.artifacts[wf.task_id] = open_lane(wf, lane, CliScript({}))
+
+        return setup_worktree_and_artifacts
+
+
+def _head(checkout: Path) -> str:
+    return subprocess.run(
+        ['git', 'rev-parse', 'HEAD'], cwd=checkout, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+class _Simulation:
+    def __init__(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.cast = StormCast(execute=_EXECUTE_IDS, review=_REVIEW_ID)
+        self.members = (
+            *(_Member(tid, _MemberKind.EXECUTE) for tid in _EXECUTE_IDS),
+            _Member(_REVIEW_ID, _MemberKind.REVIEW),
+        )
+        by_id = {m.task_id: m for m in self.members}
+        self.config = package_default_config(tmp_path, reviewer_stagger_secs=0.0)
+        self.clock = SimClock()
+        self.store = _StormStore(self.members, self.clock)
+        self.queue = EscalationQueue(tmp_path / 'escalations')
+        self.harness = build_outage_harness(self.config, self.store, self.clock, self.queue, seed=SEED)
+        self.harness.usage_gate = None
+        monkeypatch.setattr(self.harness.mcp, 'mcp_config_json', lambda **_: {'mcpServers': {}})
+        brief_every_role(self.harness, monkeypatch)
+        self.policy = self.harness.api_health
+        self.policy.attach_general_run_slots(self.config.max_concurrent_tasks)
+        self.scheduler = self.harness.scheduler
+        reviewers = frozenset(r.name for r in reviewers_for(self.config.review.reviewer_briefing))
+        self.boundary = _ProviderBoundary(by_id, reviewers)
+        factory = _WorkflowFactory(by_id, self.boundary, tmp_path / 'dispatches', monkeypatch)
+        monkeypatch.setattr('orchestrator.harness.build_workflow', factory)
+        monkeypatch.setattr('orchestrator.workflow.invoke_agent', self.boundary)
+        self.waves: list[Wave] = []
+        self.dispatches: list[StormDispatch] = []
+        self.in_flight: dict[str, asyncio.Task[StormDispatch]] = {}
+        self.tripped = False
+        self.jumped = False
+
+    def attach_cost_store(self, cost_store: CostStore) -> None:
+        self.policy.attach_cost_store(
+            cost_store, project_id=self.config.fused_memory.project_id, run_id=self.harness._run_id,
+        )
+
+    async def run(self) -> None:
+        for tick in range(_MAX_TICKS):
+            if tick:
+                self.clock.advance_to(self.clock.now + TICK_SECS)
+            if self.clock.now >= T_UP:
+                self.boundary.provider = _Provider.UP
+            await self._waves()
+            if self._finished():
+                return
+        unfinished = sorted(tid for tid, s in self.store.statuses().items() if s != 'done')
+        raise AssertionError(
+            f'the storm did not finish within {_MAX_TICKS} ticks: {unfinished} unfinished, '
+            f'{sorted(self.in_flight)} in flight'
+        )
+
+    def _finished(self) -> bool:
+        return not self.in_flight and all(s == 'done' for s in self.store.statuses().values())
+
+    async def _waves(self) -> None:
+        while True:
+            due = self._due()
+            started_at = self.clock.now
+            degraded = self.policy.throttles_dispatch()
+            gate_state = type(self.policy.gate.state()).__name__
+            paused = self.scheduler.is_paused
+            pending_record = tuple(
+                esc.id for esc in self.queue.get_by_task(Sentinel.API_DEGRADED, status='pending')
+            )
+            admitted: list[str] = []
+            while (assignment := await self.scheduler.acquire_next()) is not None:
+                admitted.append(assignment.task_id)
+                self.in_flight[assignment.task_id] = asyncio.create_task(self._dispatch(assignment))
+            if due or admitted:
+                self.waves.append(Wave(
+                    started_at=started_at, started_degraded=degraded, gate_state=gate_state,
+                    due=due, admitted=tuple(admitted), paused=paused,
+                    api_degraded_pending=pending_record,
+                ))
+            if not admitted:
+                return
+            await self._settle()
+            self.tripped = self.tripped or self.policy.gate.is_degraded
+            if self.tripped and not self.jumped and not self.policy.gate.is_degraded:
+                self.jumped = True
+                self.clock.advance_to(
+                    max(self.clock.now, self._latest_cooldown_expiry() + _JUMP_MARGIN_SECS),
+                )
+
+    async def _settle(self) -> None:
+        await poll_responsive(
+            lambda: all(
+                task.done() or tid in self.policy.deferring_task_ids()
+                for tid, task in self.in_flight.items()
+            ),
+            label='every started dispatch is done or deferring its steward',
+        )
+        for tid, task in list(self.in_flight.items()):
+            if task.done():
+                del self.in_flight[tid]
+                self.dispatches.append(task.result())
+
+    async def _dispatch(self, assignment: TaskAssignment) -> StormDispatch:
+        task_id = assignment.task_id
+        started_at = self.clock.now
+        report = await dispatch(self.harness, assignment)
+        return StormDispatch(
+            task_id=task_id,
+            started_at=started_at,
+            report=report,
+            transient_requeue_count=self.scheduler.transient_requeue_count(task_id),
+            cooldown=self.scheduler.get_state_snapshot().requeue_cooldowns.get(task_id),
+            paused=self.scheduler.is_paused,
+        )
+
+    def _cooldown_expiries(self) -> dict[str, float]:
+        """Each armed cooldown's expiry, in seconds on the simulated clock."""
+        wall = self.clock.wall()
+        return {
+            tid: self.clock.now + (datetime.fromisoformat(cd.expires_at) - wall).total_seconds()
+            for tid, cd in self.scheduler.get_state_snapshot().requeue_cooldowns.items()
+        }
+
+    def _due(self) -> tuple[str, ...]:
+        expiries = self._cooldown_expiries()
+        statuses = self.store.statuses()
+        return tuple(
+            m.task_id for m in self.store.visible()
+            if statuses[m.task_id] == 'pending' and expiries.get(m.task_id, 0.0) <= self.clock.now
+        )
+
+    def _latest_cooldown_expiry(self) -> float:
+        statuses = self.store.statuses()
+        pending = [t for tid, t in self._cooldown_expiries().items() if statuses.get(tid) == 'pending']
+        return max(pending, default=self.clock.now)
+
+    def _all_escalations(self) -> tuple[Escalation, ...]:
+        records = (self.queue.get(path.stem) for path in sorted(self.queue.queue_dir.glob('esc-*.json')))
+        return tuple(esc for esc in records if esc is not None)
+
+    async def ledger(self, cost_store: CostStore) -> StormLedger:
+        assert not self.boundary.unexpected, f'unexpected agent invocations: {self.boundary.unexpected}'
+        rows = await cost_store.account_events_in_window(
+            _ROWS_FROM, _ROWS_TO, event_type=API_ERROR_EVENT_TYPE,
+        )
+        api_errors = tuple(_decode_api_error(row) for row in rows)
+        return StormLedger(
+            config=self.config,
+            cast=self.cast,
+            park_stop_wired=self.scheduler.callbacks.on_park_stop_trip is not None,
+            waves=tuple(self.waves),
+            dispatches=tuple(self.dispatches),
+            api_errors=api_errors,
+            api_degraded=tuple(self.queue.get_by_task(Sentinel.API_DEGRADED)),
+            escalations=self._all_escalations(),
+            escalations_by_task={
+                tid: tuple(self.queue.get_by_task(tid)) for tid in self.cast.all_ids
+            },
+            status_writes=self.store.writes(),
+            final_status=self.store.statuses(),
+            paused_at_end=self.scheduler.is_paused,
+            gate_state_at_end=type(self.policy.gate.state()).__name__,
+            seeded_l1_id=None,
+        )
+
+
+def _decode_api_error(row: Mapping[str, object]) -> ApiErrorRow:
+    details = json.loads(str(row['details']))
+    return ApiErrorRow(
+        status=int(details['status']),
+        task_id=details['task_id'],
+        role=str(details['role']),
+        state_after=str(details['state_after']),
+    )

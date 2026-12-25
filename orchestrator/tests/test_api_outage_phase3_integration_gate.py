@@ -70,10 +70,9 @@ def _assert_storm_reports(ledger: StormLedger) -> None:
     assert not missing, f'row 11: the storm crossed roles, but {sorted(missing)} never reported a 5xx'
     first_open = next((i for i, row in enumerate(rows) if row.state_after == 'Open'), None)
     assert first_open is not None, 'row 11: no api_error row records the trip to Open'
-    before = {row.task_id for row in rows[:first_open + 1]}
-    assert len(before - {None}) >= 3, (
-        f'row 11: the trip needed 3 distinct tasks, but only {sorted(before - {None})} had reported'
-    )
+    before = {row.task_id for row in rows[:first_open + 1] if row.task_id is not None}
+    assert len(before) >= 3, f'row 11: the trip needed 3 distinct tasks, but only {sorted(before)} had reported'
+
 
 
 def _assert_row_11_record(ledger: StormLedger) -> None:
