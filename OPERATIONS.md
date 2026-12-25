@@ -6601,7 +6601,7 @@ that fused-memory loads. The coordinator is built by
   `shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.FUSED_MEMORY]`:
   the `src/` of fused-memory, shared, escalation and orchestrator, the root
   `uv.lock`, and those members' `pyproject.toml`. The row is fused-memory's
-  import closure, pinned by `tests/scripts/test_watched_paths_import_closure.py`.
+  import closure, pinned by `tests/scripts/test_fleet_supervision_boundary.py::TestRow24ClosureTable`.
 - **Interval.** At most one restart per `fused_memory_restart_min_interval_secs`,
   default `shared/src/shared/fleet_coordination.py::FM_ON_MERGE_MIN_INTERVAL_SECS`
   (3,600 s, 1 h). The field is restart-only. Force-fire never bypasses it.

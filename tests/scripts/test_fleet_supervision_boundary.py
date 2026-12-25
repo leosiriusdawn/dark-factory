@@ -5,6 +5,10 @@ watchdog tick against it, across processes. The sweep holds the kernel sweep
 lock and writes the lease through the real fleet_coordination CLI; the tick is
 FLEET_TIER's liveness pass then its staleness pass, in the timer's order, on a
 real WatchdogHost whose systemctl and ss calls reach the fakes below on PATH.
+
+Row 24 (C5) holds the watched-path facts W1-W5 and W7 on the committed tree,
+one test per W row: the closure table, both on-merge coordinators' defaults,
+the watchdog's rows, and the fused-memory coordinator's interval and switch.
 """
 from __future__ import annotations
 
@@ -19,10 +23,20 @@ from typing import NamedTuple
 
 import _supervision as supervision
 import pytest
+import yaml
 from _watchdog_host import WatchdogHost
 from drain_check import heartbeat_path
-from shared.fleet_coordination import Lease, Tier, read_leases
+from orchestrator.config import RELOADABLE_FIELDS, OrchestratorConfig
+from shared.fleet_coordination import (
+    FM_ON_MERGE_MIN_INTERVAL_SECS,
+    WATCH_CLOSURE,
+    Lease,
+    Tier,
+    read_leases,
+)
+from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 from systemd_doubles import recording_journal
+from watch_closure_derivation import closure_drift
 
 from df_pytest_isolation import assert_synthetic_units, run_in_new_session_until, synthetic_unit
 
@@ -30,6 +44,7 @@ pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 REPO_ROOT = pathlib.Path(__file__).parents[2]
 RESTART_ALL_SCRIPT = REPO_ROOT / "scripts" / "restart-all-orchestrators.sh"
+DF_CONFIG_PATH = REPO_ROOT / "dark-factory-orchestrator.yaml"
 
 # Answers both callers from one state file and appends every call, with its
 # session id, to the ledger. The sweep's calls carry the sweep's session id,
@@ -263,3 +278,71 @@ class TestRow23SweepAndTick:
         assert watchdog_calls, "the tick made no systemctl call through the fakes on PATH"
         assert not [argv for argv in watchdog_calls if argv[1:2] in (("restart",), ("reset-failed",))]
         assert not [call for call in calls if call.argv[0] == "systemd-run"]
+
+
+def _field_default(name: str) -> object:
+    return OrchestratorConfig.model_fields[name].get_default(call_default_factory=True)
+
+
+def _committed_df_config() -> dict[str, object]:
+    return yaml.safe_load(DF_CONFIG_PATH.read_text(encoding="utf-8"))
+
+
+class TestRow24ClosureTable:
+    """The watched-path facts on the committed tree; a failure names its W row."""
+
+    pytestmark = [pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
+
+    def test_w1_each_closure_row_is_exactly_the_members_its_tier_loads(self) -> None:
+        problems = closure_drift(REPO_ROOT)
+        assert not problems, (
+            "W1: WATCH_CLOSURE must list, per tier, the src/ and pyproject.toml of exactly the "
+            "workspace members that tier's process loads, plus the root uv.lock:\n"
+            + "\n".join(problems)
+        )
+
+    def test_w2_the_orchestrator_coordinator_watches_its_closure_row(
+        self, root_config: OrchestratorConfig
+    ) -> None:
+        row = list(WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET])
+
+        assert _field_default("orchestrator_restart_watch_prefixes") == row
+        assert "orchestrator_restart_watch_prefixes" not in _committed_df_config()
+        assert root_config.orchestrator_restart_watch_prefixes == row
+
+    def test_w3_the_fused_memory_coordinator_watches_its_closure_row(
+        self, root_config: OrchestratorConfig
+    ) -> None:
+        row = list(WATCH_CLOSURE[Tier.FUSED_MEMORY])
+
+        assert _field_default("fused_memory_restart_watch_prefixes") == row
+        assert "fused_memory_restart_watch_prefixes" not in _committed_df_config()
+        assert root_config.fused_memory_restart_watch_prefixes == row
+
+    def test_w4_the_backstop_watches_what_the_on_merge_coordinators_watch(
+        self,
+        root_config: OrchestratorConfig,
+        load_orchestrator_watchdog: Callable[[], types.ModuleType],
+    ) -> None:
+        watchdog = load_orchestrator_watchdog()
+        fleet, fm = watchdog.FLEET_TIER.staleness, watchdog.FM_TIER.staleness
+
+        assert fleet.watched_paths == WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET]
+        assert fleet.removal_waiver.watched_paths == WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET]
+        assert fm.watched_paths == WATCH_CLOSURE[Tier.FUSED_MEMORY]
+        assert list(fleet.watched_paths) == root_config.orchestrator_restart_watch_prefixes
+        assert list(fleet.removal_waiver.watched_paths) == root_config.orchestrator_restart_watch_prefixes
+        assert list(fm.watched_paths) == root_config.fused_memory_restart_watch_prefixes
+
+    def test_w5_the_fused_memory_restart_interval_is_its_constant_and_restart_only(self) -> None:
+        assert _field_default("fused_memory_restart_min_interval_secs") == FM_ON_MERGE_MIN_INTERVAL_SECS
+        assert "fused_memory_restart_min_interval_secs" not in RELOADABLE_FIELDS
+
+    def test_w7_the_fused_memory_coordinator_is_off_by_default_and_on_in_dark_factory(
+        self, root_config: OrchestratorConfig
+    ) -> None:
+        committed = _committed_df_config()
+
+        assert _field_default("fused_memory_restart_on_merge_enabled") is False
+        assert committed.get("fused_memory_restart_on_merge_enabled") is True
+        assert root_config.fused_memory_restart_on_merge_enabled is True
