@@ -180,10 +180,7 @@ if ! flock -w "$LEASE_WAIT_SECS" 9; then
     echo "$_FLEET_CLI_OUT" >&2
     exit 75
 fi
-fleet_cli "0|75" lease acquire --tier fused-memory --pid "$$"
-if [[ $_FLEET_CLI_STATUS -eq 75 ]]; then
-    exit 75
-fi
+fleet_cli 0 lease acquire --tier fused-memory --pid "$$"
 
 publish_restart_unit() {
     # Status 1 (the entry no longer names this pid) costs only the liveness

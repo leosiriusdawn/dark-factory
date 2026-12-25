@@ -2,9 +2,8 @@
 and which code each tier loads, so which merges make it stale.
 
 Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1, C2 and C5.
-Imports only the stdlib, shared.project_layout, shared.safe_io and
-shared.proc_liveness, so the stdlib watchdog, scripts/drain_check.py and
-df_pytest_isolation can import it.
+Imports only the stdlib, shared.project_layout and shared.safe_io, so the
+stdlib watchdog, scripts/drain_check.py and df_pytest_isolation can import it.
 """
 
 from __future__ import annotations
@@ -25,7 +24,6 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Final, NamedTuple, TypeGuard
 
-from shared.proc_liveness import pid_alive
 from shared.project_layout import default_project_root
 from shared.safe_io import atomic_write_text
 
@@ -46,7 +44,6 @@ __all__ = [
     'Lease',
     'LeaseReading',
     'LeaseState',
-    'Refused',
     'SweepLockNotHeld',
     'Tier',
     'acquire',
@@ -207,7 +204,6 @@ class LeaseState(StrEnum):
     FUTURE_DATED = 'future-dated'
     UNREADABLE = 'unreadable'
     HOLDER_GONE = 'holder-gone'
-    EXPIRED = 'expired'
 
 
 class LeaseReading(NamedTuple):
@@ -245,16 +241,12 @@ def sweep_held(tier: Tier, environ: Mapping[str, str] = os.environ, *, log: Log)
         os.close(fd)
 
 
-_LEGACY_KEYS: Final = ('pid', 'started_ts', 'current_unit')
-
-
 class _Slot(NamedTuple):
     lease: Lease | None
     unusable: bool
-    legacy: bool
 
 
-_EMPTY_SLOT: Final = _Slot(None, False, False)
+_EMPTY_SLOT: Final = _Slot(None, False)
 
 
 @dataclass(frozen=True)
@@ -264,16 +256,11 @@ class _Body:
     unreadable: bool = False
     raw: Mapping[str, object] = field(default_factory=dict)
     keyed: Mapping[Tier, _Slot] = field(default_factory=dict)
-    legacy: _Slot = _EMPTY_SLOT
 
     def slot(self, tier: Tier) -> _Slot:
         if self.unreadable:
-            return _Slot(None, True, False)
-        if tier in self.keyed:
-            return self.keyed[tier]
-        if tier is Tier.ORCHESTRATOR_FLEET:
-            return self.legacy
-        return _EMPTY_SLOT
+            return _Slot(None, True)
+        return self.keyed.get(tier, _EMPTY_SLOT)
 
 
 def _usable_pid(value: object) -> TypeGuard[int]:
@@ -293,13 +280,6 @@ def _keyed_entry(tier: Tier, entry: object) -> Lease | None:
     if not all(isinstance(unit, str) for unit in units):
         return None
     return Lease(tier, pid, float(started_ts), tuple(units))
-
-
-def _legacy_entry(raw: Mapping[str, object]) -> Lease | None:
-    pid, started_ts, unit = (raw.get(key) for key in _LEGACY_KEYS)
-    if not (_usable_pid(pid) and _usable_ts(started_ts) and isinstance(unit, str | None)):
-        return None
-    return Lease(Tier.ORCHESTRATOR_FLEET, pid, float(started_ts), (unit,) if unit else ())
 
 
 def _read_body(path: Path, log: Log) -> _Body:
@@ -329,19 +309,12 @@ def _read_body(path: Path, log: Log) -> _Body:
         lease = _keyed_entry(tier, tiers[tier.value])
         if lease is None:
             log(f'the redeploy lease {path} has an unusable {tier.value} entry: {tiers[tier.value]!r}')
-        keyed[tier] = _Slot(lease, lease is None, False)
-    legacy = _EMPTY_SLOT
-    if 'pid' in raw:
-        lease = _legacy_entry(raw)
-        if lease is None:
-            log(f'the redeploy lease {path} has an unusable legacy entry: '
-                f'{ {key: raw.get(key) for key in _LEGACY_KEYS}!r}')
-        legacy = _Slot(lease, lease is None, True)
-    return _Body(raw=raw, keyed=MappingProxyType(keyed), legacy=legacy)
+        keyed[tier] = _Slot(lease, lease is None)
+    return _Body(raw=raw, keyed=MappingProxyType(keyed))
 
 
 def read_leases(environ: Mapping[str, str] = os.environ, *, log: Log) -> Mapping[Tier, Lease]:
-    """Every usable entry in the lease file, a legacy body read as the orchestrator-fleet entry."""
+    """Every usable keyed entry in the lease file."""
     body = _read_body(resolve(REDEPLOY_LEASE, environ), log)
     slots = {tier: body.slot(tier) for tier in Tier}
     return MappingProxyType({tier: s.lease for tier, s in slots.items() if s.lease is not None})
@@ -361,15 +334,6 @@ def _judge_held(tier: Tier, lease: Lease, now: float, environ: Mapping[str, str]
     return LeaseState.LIVE
 
 
-def _judge_legacy(lease: Lease, now: float, environ: Mapping[str, str], log: Log) -> LeaseReading:
-    if not pid_alive(lease.pid):
-        return LeaseReading(LeaseState.HOLDER_GONE, lease, False)
-    state = _judge_held(lease.tier, lease, now, environ, log)
-    if state is LeaseState.OVERRUN:
-        return LeaseReading(LeaseState.EXPIRED, lease, False)
-    return LeaseReading(state, lease, state is LeaseState.LIVE)
-
-
 def classify(
     tier: Tier, *, now: float, environ: Mapping[str, str] = os.environ, log: Log = _log.warning
 ) -> LeaseReading:
@@ -382,8 +346,6 @@ def classify(
         return LeaseReading(LeaseState.LIVE if held else LeaseState.NONE, None, held)
     if held:
         return LeaseReading(_judge_held(tier, slot.lease, now, environ, log), slot.lease, True)
-    if slot.legacy:
-        return _judge_legacy(slot.lease, now, environ, log)
     return LeaseReading(LeaseState.HOLDER_GONE, slot.lease, False)
 
 
@@ -395,11 +357,6 @@ class SweepLockNotHeld(RuntimeError):
 class Acquired(NamedTuple):
     lease: Lease
     displaced: Lease | None
-
-
-class Refused(NamedTuple):
-    holder: Lease
-    age_secs: float
 
 
 @contextmanager
@@ -419,21 +376,17 @@ def _entry_json(lease: Lease) -> dict[str, object]:
     return {'pid': lease.pid, 'started_ts': lease.started_ts, 'current_units': list(lease.current_units)}
 
 
-def _write_body(path: Path, tiers: Mapping[str, object], legacy_keys: Mapping[str, object]) -> None:
-    if not tiers and not legacy_keys:
+def _write_body(path: Path, tiers: Mapping[str, object]) -> None:
+    if not tiers:
         path.unlink(missing_ok=True)
         return
-    body = {**legacy_keys, 'schema': 1, 'tiers': dict(tiers)}
+    body = {'schema': 1, 'tiers': dict(tiers)}
     atomic_write_text(path, json.dumps(body) + '\n', mkdir=True)
 
 
 def _raw_tiers(body: _Body) -> dict[str, object]:
     tiers = body.raw.get('tiers', {})
     return dict(tiers) if isinstance(tiers, dict) else {}
-
-
-def _raw_legacy_keys(body: _Body) -> dict[str, object]:
-    return {key: body.raw[key] for key in _LEGACY_KEYS if key in body.raw}
 
 
 def _unreadable_size(path: Path) -> int:
@@ -451,7 +404,7 @@ def acquire(
     now: float,
     environ: Mapping[str, str] = os.environ,
     log: Log = _log.warning,
-) -> Acquired | Refused:
+) -> Acquired:
     """Record *pid* as *tier*'s holder; the caller must already hold the tier's sweep lock."""
     if not sweep_held(tier, environ, log=log):
         raise SweepLockNotHeld(
@@ -463,19 +416,13 @@ def acquire(
         body = _read_body(path, log)
         if body.unreadable:
             log(f'rewriting the unreadable redeploy lease {path} ({_unreadable_size(path)} bytes displaced)')
-        tiers, legacy_keys = _raw_tiers(body), _raw_legacy_keys(body)
+        tiers = _raw_tiers(body)
         slot = body.slot(tier)
-        if slot.legacy and slot.lease is not None:
-            reading = _judge_legacy(slot.lease, now, environ, log)
-            if reading.held:
-                return Refused(slot.lease, _age_secs(slot.lease, now))
-        if slot.legacy:
-            legacy_keys = {}
         if slot.lease is not None:
             log(f'displacing the {tier.value} lease entry its holder left behind ({describe(slot.lease, now=now)})')
         lease = Lease(tier, pid, now, tuple(units))
         tiers[tier.value] = _entry_json(lease)
-        _write_body(path, tiers, legacy_keys)
+        _write_body(path, tiers)
     return Acquired(lease, slot.lease)
 
 
@@ -503,7 +450,7 @@ def _rewrite_own_entry(
             del tiers[tier.value]
         else:
             tiers[tier.value] = _entry_json(changed)
-        _write_body(path, tiers, _raw_legacy_keys(body))
+        _write_body(path, tiers)
     return True
 
 
@@ -601,9 +548,6 @@ def _acquire_verb(_parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     except SweepLockNotHeld as exc:
         _stderr(str(exc))
         return 2
-    if isinstance(result, Refused):
-        _stderr(f'REFUSED: {describe(result.holder, now=now)}')
-        return 75
     print(json.dumps(_entry_json(result.lease)))
     return 0
 
