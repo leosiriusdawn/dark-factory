@@ -39,7 +39,7 @@ from _api_outage_sim import (
     stub_review_passing,
     stub_verify_passing,
 )
-from _api_steward_scene import BOUND, REASON, StewardScene
+from _api_steward_scene import REASON, StewardScene
 from _orch_helpers import wait_responsive
 from _park_test_helpers import make_task
 from _poll_responsive import poll_responsive
@@ -268,7 +268,7 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
         assert isinstance(gate.state(), Closed), f'two consecutive OKs close it; state={gate.state()!r}'
         assert policy.throttles_dispatch() is False
 
-        outcome = await asyncio.wait_for(mark, BOUND)
+        outcome = await wait_responsive(mark, label='the deferred steward starts once the gate closes')
     finally:
         if not mark.done():
             mark.cancel()

@@ -16,7 +16,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from _api_steward_scene import BOUND, REASON, StewardScene
+from _api_steward_scene import REASON, StewardScene
 from _orch_helpers import wait_responsive
 from _poll_responsive import poll_responsive
 
@@ -46,7 +46,7 @@ async def test_a_5xx_block_files_its_l0_and_defers_the_steward_until_close(tmp_p
         assert scene.steward_cls.instances == [], 'Probing is still degraded'
 
         await scene.probe_ok()
-        outcome = await asyncio.wait_for(mark, BOUND)
+        outcome = await wait_responsive(mark, label='the deferred steward starts once the gate closes')
     finally:
         if not mark.done():
             mark.cancel()
@@ -102,8 +102,9 @@ async def test_a_non_5xx_block_starts_the_steward_at_once(tmp_path: Path, status
     workflow = await scene.workflow(api_health=scene.policy)
     await scene.storm()
 
-    outcome = await asyncio.wait_for(
-        workflow._mark_blocked(REASON, api_error_status=status), BOUND,
+    outcome = await wait_responsive(
+        workflow._mark_blocked(REASON, api_error_status=status),
+        label='a non-5xx block starts its steward at once',
     )
     assert len(scene.steward_cls.instances) == 1
     assert outcome == WorkflowOutcome.REQUEUED
@@ -115,7 +116,10 @@ async def test_a_disabled_policy_starts_the_steward_at_once(tmp_path: Path) -> N
     await scene.storm()
     scene.config.value = ApiHealthConfig(enabled=False)
 
-    outcome = await asyncio.wait_for(workflow._mark_blocked(REASON, api_error_status=529), BOUND)
+    outcome = await wait_responsive(
+        workflow._mark_blocked(REASON, api_error_status=529),
+        label='a disabled policy starts the steward at once',
+    )
     assert len(scene.steward_cls.instances) == 1
     assert outcome == WorkflowOutcome.REQUEUED
 
@@ -126,7 +130,10 @@ async def test_the_escape_starts_the_steward_at_once(tmp_path: Path) -> None:
     await scene.storm()
     scene.wall.now += timedelta(hours=3)
 
-    outcome = await asyncio.wait_for(workflow._mark_blocked(REASON, api_error_status=529), BOUND)
+    outcome = await wait_responsive(
+        workflow._mark_blocked(REASON, api_error_status=529),
+        label='the escape starts the steward at once',
+    )
     assert len(scene.steward_cls.instances) == 1
     assert outcome == WorkflowOutcome.REQUEUED
 
@@ -136,7 +143,10 @@ async def test_no_policy_keeps_todays_behaviour(tmp_path: Path) -> None:
     workflow = await scene.workflow(api_health=None)
     await scene.storm()
 
-    outcome = await asyncio.wait_for(workflow._mark_blocked(REASON, api_error_status=529), BOUND)
+    outcome = await wait_responsive(
+        workflow._mark_blocked(REASON, api_error_status=529),
+        label='with no policy the steward starts at once',
+    )
     assert len(scene.steward_cls.instances) == 1
     assert outcome == WorkflowOutcome.REQUEUED
 
@@ -145,11 +155,17 @@ async def test_nothing_is_deferred_when_no_steward_would_start(tmp_path: Path) -
     """With no steward factory there is no spawn to defer: the block ends as without a policy."""
     baseline_scene = StewardScene(tmp_path / 'baseline')
     baseline = await baseline_scene.workflow(api_health=None, with_steward=False)
-    expected = await asyncio.wait_for(baseline._mark_blocked(REASON, api_error_status=529), BOUND)
+    expected = await wait_responsive(
+        baseline._mark_blocked(REASON, api_error_status=529),
+        label='the block with no steward factory and no policy ends',
+    )
 
     scene = StewardScene(tmp_path / 'degraded')
     workflow = await scene.workflow(api_health=scene.policy, with_steward=False)
     await scene.storm()
 
-    outcome = await asyncio.wait_for(workflow._mark_blocked(REASON, api_error_status=529), BOUND)
+    outcome = await wait_responsive(
+        workflow._mark_blocked(REASON, api_error_status=529),
+        label='the block with no steward factory ends without deferring',
+    )
     assert outcome == expected

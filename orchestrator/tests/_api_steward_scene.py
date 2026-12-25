@@ -34,10 +34,9 @@ from orchestrator.config import UnblockAutoConfig
 from orchestrator.workflow import TaskWorkflow, build_workflow
 from orchestrator.workflow_types import PublishedStewardOutcome, StewardResolved
 
-__all__ = ['BOUND', 'REASON', 'SettableConfig', 'SettableWall', 'StewardScene', 'steward_spy']
+__all__ = ['REASON', 'SettableConfig', 'SettableWall', 'StewardScene', 'steward_spy']
 
 REASON = 'Execution iterations exhausted'
-BOUND = 10.0
 
 
 class SettableWall:
