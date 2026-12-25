@@ -8,6 +8,8 @@ plans/server-side-api-error-handling-prd.md C4, decisions 10 and 12.
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -20,6 +22,7 @@ from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.api_health_policy import (
     STEWARD_DEFERRAL_RECHECK_SECS,
     ApiHealthPolicy,
+    ProviderOutage,
     RecheckWait,
     is_api_attributed,
     wait_for_report,
@@ -86,13 +89,18 @@ def _policy(
     *,
     recheck_wait: RecheckWait = wait_for_report,
     general_run_slots: int | None = 3,
+    on_report: Callable[[ProviderOutage | None], None] | None = None,
     **leaves: object,
 ) -> tuple[ApiHealthPolicy, ApiHealthGate, _Config, _FakeWall]:
-    """A policy over a real gate; ``general_run_slots`` is the pool attached to it, None for none."""
+    """A policy over a real gate; ``general_run_slots`` is the pool attached to it, None for none.
+
+    ``on_report`` is the outage observer handed to the policy; None keeps the policy's default.
+    """
     wall = _FakeWall()
     gate = ApiHealthGate(monotonic_clock=_FakeMonotonic(), wall_clock=wall)
     config = _Config(**leaves)
-    policy = ApiHealthPolicy(gate, config, wall_clock=wall, recheck_wait=recheck_wait)
+    observer = {} if on_report is None else {'on_report': on_report}
+    policy = ApiHealthPolicy(gate, config, wall_clock=wall, recheck_wait=recheck_wait, **observer)
     if general_run_slots is not None:
         policy.attach_general_run_slots(general_run_slots)
     return policy, gate, config, wall
@@ -512,6 +520,122 @@ class TestNothingToDefer:
         wall.advance(hours=3)
         assert await _returns_at_once(_wait(policy, 'p')) is False
         assert policy.deferring_task_ids() == frozenset()
+
+
+class _RecordingObserver:
+    """An outage observer that keeps every value the policy hands it, in order."""
+
+    def __init__(self) -> None:
+        self.seen: list[ProviderOutage | None] = []
+
+    def __call__(self, outage: ProviderOutage | None) -> None:
+        self.seen.append(outage)
+
+    @property
+    def last(self) -> ProviderOutage | None:
+        return self.seen[-1]
+
+
+def _observed_policy(**leaves: object) -> tuple[ApiHealthPolicy, ApiHealthGate, _Config, _FakeWall, _RecordingObserver]:
+    observer = _RecordingObserver()
+    policy, gate, config, wall = _policy(on_report=observer, **leaves)
+    return policy, gate, config, wall, observer
+
+
+@pytest.mark.asyncio
+class TestOutageObserver:
+    """Every report hands the injected observer the policy's outage, or None (task 3328)."""
+
+    async def test_a_closed_gate_hands_none_once_per_report(self) -> None:
+        policy, gate, _config, _wall, observer = _observed_policy()
+        await _storm(policy, 1)
+        await _ok(policy)
+        assert isinstance(gate.state(), Closed)
+        assert observer.seen == [None, None]
+
+    async def test_the_trip_hands_the_outage_on_the_escape_clock(self) -> None:
+        policy, gate, _config, _wall, observer = _observed_policy(max_open_before_l2_hours=2.0)
+        await _storm(policy)
+
+        state = gate.state()
+        assert isinstance(state, Open)
+        assert len(observer.seen) == 8
+        assert observer.seen[:7] == [None] * 7, 'the gate tripped on the eighth 5xx'
+        assert observer.last == ProviderOutage(
+            since=state.since,
+            stats=state.stats,
+            escape_at=state.since + timedelta(hours=2.0),
+            escape_reached=False,
+        )
+
+    async def test_a_5xx_past_the_escape_hands_escape_reached(self) -> None:
+        policy, _gate, _config, wall, observer = _observed_policy(max_open_before_l2_hours=2.0)
+        await _storm(policy)
+        wall.advance(hours=2.5)
+        await _storm(policy, 1)
+        assert observer.last is not None
+        assert observer.last.escape_reached is True
+
+    async def test_a_probing_ok_past_the_escape_hands_escape_reached(self) -> None:
+        policy, gate, _config, wall, observer = _observed_policy(max_open_before_l2_hours=2.0)
+        await _storm(policy)
+        wall.advance(hours=2.5)
+        await _ok(policy)
+        assert isinstance(gate.state(), Probing)
+        assert observer.last is not None
+        assert observer.last.escape_reached is True
+
+    async def test_a_reloaded_longer_bound_turns_the_escape_back_off(self) -> None:
+        policy, _gate, config, wall, observer = _observed_policy(max_open_before_l2_hours=2.0)
+        await _storm(policy)
+        wall.advance(hours=2.5)
+        await _storm(policy, 1)
+        assert observer.last is not None and observer.last.escape_reached is True
+
+        config.set(max_open_before_l2_hours=4.0)
+        await _storm(policy, 1)
+
+        assert observer.last is not None
+        assert observer.last.escape_reached is False
+        assert observer.last.escape_at == observer.last.since + timedelta(hours=4.0)
+
+    async def test_the_two_oks_that_close_the_gate_end_with_none(self) -> None:
+        policy, gate, _config, _wall, observer = _observed_policy()
+        await _storm(policy)
+        await _ok(policy)
+        assert isinstance(observer.last, ProviderOutage), 'Probing is still an outage'
+        await _ok(policy)
+        assert isinstance(gate.state(), Closed)
+        assert observer.last is None
+
+    async def test_a_disabled_breaker_hands_none_mid_outage(self) -> None:
+        policy, gate, config, _wall, observer = _observed_policy()
+        await _storm(policy)
+        assert gate.is_degraded
+        config.set(enabled=False)
+
+        returned = await policy.report(ServerError(status=529), task_id='t0', account='max-a', role='implementer')
+
+        assert returned is None
+        assert len(observer.seen) == 9
+        assert observer.last is None
+
+    async def test_a_raising_observer_does_not_break_the_report(self, caplog: pytest.LogCaptureFixture) -> None:
+        def explode(_outage: ProviderOutage | None) -> None:
+            raise RuntimeError('escalation queue unavailable')
+
+        policy, gate, _config, _wall = _policy(on_report=explode)
+        with caplog.at_level(logging.WARNING, logger='orchestrator.api_health_policy'):
+            await _storm(policy, 7)
+            returned = await policy.report(
+                ServerError(status=529), task_id='t1', account='max-a', role='implementer'
+            )
+
+        assert isinstance(returned, Open)
+        assert returned == gate.state()
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert warnings and all('observer' in r.getMessage() for r in warnings)
+        assert all(r.exc_info is not None for r in warnings)
 
 
 class TestWatcherRotationDeferral:
