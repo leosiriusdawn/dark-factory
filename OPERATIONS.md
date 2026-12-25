@@ -10032,9 +10032,12 @@ every project root fused-memory knows. Each parking keeps its work on its own
 - **Reading the output.** Stdout is one JSON object per line per root, in
   root order, each printed as its root finishes. A watchdog reads `repo` (the
   root), `root` (its parking dir), `failed`, `skipped`, `refused_target` and
-  `pruned`. The script exits 0 on every run that parses its arguments, so
-  these keys are the signal, and a `failed` unit means the wrapper or its
-  interpreter broke.
+  `pruned`. These keys are the signal: a skip, a failure or a refusal still
+  exits 0. One case exits 1. If a root's sweep raises, that root's line
+  carries only `repo`, `root` and `error`, and a WARNING with its traceback
+  names the root. The remaining roots are still swept, and then the script
+  exits 1. That is a defect in the script, so a `failed` unit means that, or a
+  broken wrapper or interpreter.
 - **Live check.** Run `systemctl --user start
   reclaim-orphaned-worktrees.service`. Then `journalctl --user -u
   reclaim-orphaned-worktrees.service` shows one report line per

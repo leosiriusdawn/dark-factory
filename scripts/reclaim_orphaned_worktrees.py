@@ -53,13 +53,15 @@ root (a band guard mirroring ``GitOps._refuse_foreign_band``). Non-registered
 "skeleton" dirs are OUT of scope (too data-loss-risky to automate) — skipped +
 logged for manual handling.
 
-Posture: best-effort, LOUD, never-raise, always-exit-0 (mirrors
-scripts/gc_agent_transcripts.py and docs/legibility/design-invariants.md INV-4
-loud-over-silent). Every skip / removal / failure and a summary count are logged
-with a stable greppable ``reclaim_orphaned_worktrees:`` prefix; a per-worktree
-failure is logged + counted while its siblings are still reclaimed; the run
-always exits 0. An empty or absent parking root is a no-op, and a root that is
-not a verified git toplevel is refused on its own without stopping the others.
+Posture: best-effort, LOUD, never-raise, exit 0 on every routine outcome
+(mirrors scripts/gc_agent_transcripts.py and docs/legibility/design-invariants.md
+INV-4 loud-over-silent). Every skip / removal / failure and a summary count are
+logged with a stable greppable ``reclaim_orphaned_worktrees:`` prefix; a
+per-worktree failure is logged + counted while its siblings are still
+reclaimed. An empty or absent parking root is a no-op, and a root that is not
+a verified git toplevel is refused on its own without stopping the others. A
+root whose sweep raises gets an ``error`` report line and the others are still
+swept; only that run exits 1 (:func:`main`).
 
 Usage
 -----
@@ -288,7 +290,7 @@ def _run_git(args: list[str], cwd: Path) -> tuple[int, str, str]:
     than propagated. That keeps EVERY git chokepoint fail-safe — including the
     unguarded ``git worktree list`` in :func:`worktree_registrations` and the
     ``git worktree prune`` in :func:`_prune_when_confined` — so the never-raise /
-    always-exit-0 posture holds even under routine git contention, without each
+    exit-0 posture holds even under routine git contention, without each
     caller needing its own ``try/except``.
 
     It is also where AMBIENT GIT REDIRECTION is removed
@@ -676,7 +678,7 @@ class ReclaimOutcome:
     ``refused`` is DEFAULTED so every existing construction stays valid; it is
     surfaced as ``refused_target`` in the JSON report because ``skipped`` alone
     cannot distinguish "detached branch" from "refused target", and the
-    always-0 exit code carries no signal at all (INV-4 loud-over-silent).
+    0 exit code carries no signal at all (INV-4 loud-over-silent).
     """
 
     reclaimed: list[Path] = field(default_factory=list)
@@ -859,7 +861,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def build_report(
     repo: Path,
-    root: Path,
+    parking_root: Path,
     now: float,
     check: bool,
     min_age_hours: float,
@@ -870,11 +872,13 @@ def build_report(
 ) -> dict:
     """Assemble one root's machine-readable JSON report (pure — no I/O).
 
-    ``repo`` names the swept root and ``root`` its parking dir. ``reclaimed`` is the count actually removed (0 in a dry-run); ``kept`` is the
+    The ``repo`` key names the swept root and the ``root`` key its
+    *parking_root*, a key name kept for existing consumers. ``reclaimed`` is
+    the count actually removed (0 in a dry-run); ``kept`` is the
     count classified as too-young by the age floor. ``skipped`` / ``failed``
     carry the best-effort data-loss-guard skips and per-worktree failures — the
     machine-readable signal (INV-4) a cron/watchdog wrapper reads without
-    alarming on the always-0 exit code.
+    alarming on the 0 exit code.
 
     ``refused_target`` is that same channel for the fail-closed target verify:
     true when ``repo`` could not be verified as the root of the repository git
@@ -887,7 +891,7 @@ def build_report(
     no young parking is present, which on a real nightly is the uncommon case.
     It is reported SEPARATELY because
     ``skipped`` alone cannot distinguish "detached branch" from "refused
-    target", and the always-0 exit code carries no signal at all. A refused
+    target", and the 0 exit code carries no signal at all. A refused
     sweep is a MISSED nightly the next run retries — never a wedged timer, and
     never a sweep of a repository the caller did not name.
 
@@ -896,7 +900,7 @@ def build_report(
     """
     return {
         'repo': str(repo),
-        'root': str(root),
+        'root': str(parking_root),
         'now': now,
         'check': check,
         'min_age_hours': min_age_hours,
@@ -915,6 +919,20 @@ def build_report(
     }
 
 
+def build_error_report(target: SweepTarget, err: Exception) -> dict:
+    """The report line for a root whose sweep raised (pure — no I/O).
+
+    It carries only ``repo``, ``root`` (the parking dir, as in
+    :func:`build_report`) and ``error``. No count is known for that root, and
+    leaving the count keys out keeps a reader from taking zeros as a result.
+    """
+    return {
+        'repo': str(target.repo),
+        'root': str(target.parking_root),
+        'error': f'{type(err).__name__}: {err}',
+    }
+
+
 def sweep_root(
     target: SweepTarget, *, now: float, min_age_hours: float, check: bool
 ) -> dict:
@@ -930,7 +948,7 @@ def sweep_root(
 
     When that verify fails, nothing in this root is swept, committed or pruned
     and the report carries ``refused_target: true`` — the machine-readable
-    channel a cron/watchdog wrapper reads, since the always-0 exit code cannot
+    channel a cron/watchdog wrapper reads, since the 0 exit code cannot
     carry it. A refused sweep is a MISSED nightly the next run retries, which is
     strictly better than a sweep of a repository the caller never named.
     """
@@ -976,7 +994,7 @@ def sweep_root(
 
     report = build_report(
         repo=repo,
-        root=parking_root,
+        parking_root=parking_root,
         now=now,
         check=check,
         min_age_hours=min_age_hours,
@@ -1005,13 +1023,21 @@ def sweep_root(
 def main(argv: list[str] | None = None) -> int:
     """Sweep every root :func:`sweep_targets` resolves, printing one report line each.
 
-    Best-effort and never-raising by design — each root's JSON report on stdout
-    (one object per line, flushed as that root finishes, in target order) and
-    the LOUD summaries on stderr carry the signal (including any skips,
-    failures and refusals); the process always exits 0 so a nightly timer does
-    not alarm on a routine per-worktree hiccup or one unverifiable root. The
-    one non-zero exit is argparse's usage error (2), raised before any root is
-    touched, for ``--parking-root`` without ``--repo``.
+    Each root's JSON report on stdout (one object per line, flushed as that
+    root finishes, in target order) and the LOUD summaries on stderr carry the
+    signal, including any skips, failures and refusals, so the process exits 0
+    on a routine per-worktree hiccup or an unverifiable root.
+
+    The non-zero exits:
+
+    - 1 when a root's sweep raised. That root's line is
+      :func:`build_error_report`'s, and every other root is still swept first.
+      Such an exception is a defect in this module, not a routine skip.
+    - 2, argparse's usage error, for ``--parking-root`` without ``--repo``,
+      before any root is touched.
+    - 1 with a traceback when no roots are listed and
+      ``default_project_root`` raises ``CheckoutRootError``, before any root is
+      touched.
     """
     logging.basicConfig(level=logging.INFO)
     parser = build_parser()
@@ -1035,12 +1061,26 @@ def main(argv: list[str] | None = None) -> int:
             args.min_age_hours,
         )
 
+    exit_code = 0
     for target in targets:
-        report = sweep_root(
-            target, now=args.now, min_age_hours=args.min_age_hours, check=args.check
-        )
+        try:
+            report = sweep_root(
+                target, now=args.now, min_age_hours=args.min_age_hours, check=args.check
+            )
+        except Exception as err:  # one root's defect must not starve the roots after it
+            report = build_error_report(target, err)
+            logger.warning(
+                '%s UNEXPECTED ERROR sweeping repo %s: %s — reported as that '
+                "root's error line; the remaining roots are still swept and the "
+                'run exits 1',
+                _LOG_PREFIX,
+                target.repo,
+                report['error'],
+                exc_info=True,
+            )
+            exit_code = 1
         print(json.dumps(report), flush=True)
-    return 0
+    return exit_code
 
 
 if __name__ == '__main__':

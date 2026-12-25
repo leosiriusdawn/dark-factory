@@ -21,6 +21,7 @@ import dataclasses
 import json
 import logging
 import os
+import shlex
 import shutil
 import subprocess
 from datetime import UTC, datetime
@@ -1300,6 +1301,102 @@ def test_cli_skips_the_prune_when_a_prunable_registration_lies_outside_the_parki
     assert str(foreign.resolve()) in result.stderr
 
 
+@pytest.mark.parametrize(
+    ("relative_path", "prunable", "foreign"),
+    [
+        (PARKING_ROOT_NAME, True, False),
+        (f"{PARKING_ROOT_NAME}/2920-{TS_OLD}", True, False),
+        (".worktrees/lane-0", True, True),
+        (".worktrees/lane-0", False, False),
+        (f"{PARKING_ROOT_NAME}-x/2920-{TS_OLD}", True, True),
+    ],
+    ids=[
+        "prunable-at-the-parking-root",
+        "prunable-under-the-parking-root",
+        "prunable-outside-it",
+        "live-outside-it-never-blocks",
+        "name-prefix-sibling-is-outside",
+    ],
+)
+def test_foreign_prunable_paths_names_only_prunable_registrations_outside_the_parking_root(
+    tmp_path, relative_path, prunable, foreign
+):
+    repo = tmp_path.resolve()
+    path = repo / relative_path
+    registrations = [
+        row.WorktreeRegistration(repo, "main", prunable=False),
+        row.WorktreeRegistration(path, "task/x", prunable=prunable),
+    ]
+
+    assert row.foreign_prunable_paths(registrations, repo / PARKING_ROOT_NAME) == (
+        [path] if foreign else []
+    )
+
+
+def test_foreign_prunable_paths_resolves_a_symlinked_parking_root(tmp_path):
+    real = tmp_path.resolve() / "real-parking"
+    real.mkdir()
+    link = tmp_path / "parking-link"
+    link.symlink_to(real)
+    registrations = [row.WorktreeRegistration(real / f"2920-{TS_OLD}", "task/2920", prunable=True)]
+
+    assert row.foreign_prunable_paths(registrations, link) == []
+
+
+def _env_with_git_worktree_failing(tmp_path: Path, subcommand: str) -> dict[str, str]:
+    """This env with a `git` first on PATH that fails `git worktree <subcommand>` and is real git otherwise."""
+    bin_dir = tmp_path / "failing-git-bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "git"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$1" = worktree ] && [ "$2" = {subcommand} ]; then\n'
+        f'  echo "fatal: simulated {subcommand} failure" >&2\n'
+        "  exit 128\n"
+        "fi\n"
+        f'exec {shlex.quote(shutil.which("git") or "/usr/bin/git")} "$@"\n'
+    )
+    fake.chmod(0o755)
+    return {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+
+def test_cli_a_failing_prune_reports_pruned_false(tmp_path):
+    repo, live, stale, _young = _cli_repo_with_live_and_prunable_parkings(tmp_path)
+
+    result = _run_cli(
+        "--repo", str(repo), "--now", str(CLI_NOW), "--min-age-hours", "48",
+        env=_env_with_git_worktree_failing(tmp_path, "prune"),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report = json.loads(result.stdout)
+    assert report["reclaimed"] == 1
+    assert not live.exists()
+    assert report["pruned"] is False
+    assert "`git worktree prune` failed" in result.stderr
+    assert "simulated prune failure" in result.stderr
+    assert _is_prunable(_porcelain_blocks(repo)[stale.resolve()])
+
+
+def test_cli_a_failing_listing_skips_the_prune_fail_closed(tmp_path):
+    repo, live, stale, young = _cli_repo_with_live_and_prunable_parkings(tmp_path)
+
+    result = _run_cli(
+        "--repo", str(repo), "--now", str(CLI_NOW), "--min-age-hours", "48",
+        env=_env_with_git_worktree_failing(tmp_path, "list"),
+    )
+
+    assert result.returncode == 0, f"stdout={result.stdout!r} stderr={result.stderr!r}"
+    report = json.loads(result.stdout)
+    assert report["refused_target"] is False
+    assert report["scanned"] == 0
+    assert report["pruned"] is False
+    assert "skipping the prune, fail-closed" in result.stderr
+    assert live.exists()
+    assert young.exists()
+    assert _is_prunable(_porcelain_blocks(repo)[stale.resolve()])
+
+
 # ---------------------------------------------------------------------------
 # Root resolution: sweep_targets(repo, parking_root, environ)
 # ---------------------------------------------------------------------------
@@ -1416,6 +1513,7 @@ def test_cli_sweeps_every_known_root_one_report_per_root(tmp_path):
     assert first["reclaimed"] == 2
     assert first["park_committed"] == 1
     assert first["refused_target"] is False
+    assert first["pruned"] is True
     assert not clean.exists()
     assert not dirty.exists()
     assert _branch_resolves(r1, f"task/2920-{TS_OLD}")
@@ -1432,8 +1530,50 @@ def test_cli_sweeps_every_known_root_one_report_per_root(tmp_path):
 
     assert third["refused_target"] is True
     assert third["reclaimed"] == 0
+    assert third["pruned"] is False
     assert "REFUSING" in result.stderr
     assert str(r3) in result.stderr
+
+
+def test_a_root_whose_sweep_raises_is_reported_and_the_later_roots_are_still_swept(
+    tmp_path, capsys, caplog, monkeypatch
+):
+    """One root's unexpected error costs that root alone, and the run still exits non-zero.
+
+    Driven in-process because the error is injected: `Path.resolve()` raising
+    RuntimeError on a symlink loop is a real trigger only under Python 3.12.
+    """
+    roots = [_repo_under(tmp_path, name) for name in ("r1", "r2", "r3")]
+    parkings = [_add_parking(root, f"2920-{TS_OLD}") for root in roots]
+    broken = roots[1]
+    scan = row.list_parked_worktrees
+
+    def raises_in_the_broken_root(repo, parking_root):
+        if Path(repo) == broken:
+            raise RuntimeError(f"Symlink loop from {str(broken)!r}")
+        return scan(repo, parking_root)
+
+    monkeypatch.setattr(row, "list_parked_worktrees", raises_in_the_broken_root)
+    monkeypatch.setenv(KNOWN_PROJECT_ROOTS_ENV, ",".join(str(root) for root in roots))
+    caplog.set_level(logging.WARNING, logger="reclaim_orphaned_worktrees")
+
+    rc = row.main(["--now", str(CLI_NOW), "--min-age-hours", "48"])
+
+    assert rc == 1
+    first, second, third = _reports(capsys.readouterr().out)
+    assert second == {
+        "repo": str(broken),
+        "root": str(broken / PARKING_ROOT_NAME),
+        "error": f"RuntimeError: Symlink loop from {str(broken)!r}",
+    }
+    assert first["reclaimed"] == third["reclaimed"] == 1
+    assert not parkings[0].exists()
+    assert parkings[1].exists()
+    assert not parkings[2].exists()
+    naming_the_root = [message for message in _warnings(caplog) if str(broken) in message]
+    assert len(naming_the_root) == 1, _warnings(caplog)
+    assert LOG_PREFIX in naming_the_root[0]
+    assert "Symlink loop" in naming_the_root[0]
 
 
 def test_cli_repo_narrows_to_one_root_even_when_roots_are_listed(tmp_path):
