@@ -8,8 +8,9 @@ that drifts the day the home changes.
 
 The spellings this module looks for are themselves derived from the homes at
 import (``shared.project_layout``, ``shared.merge_subject``,
-``shared.agent_identity``, ``shared.capability_manifest``), so renaming a
-store, a prefix or a suffix there moves the guard with it.
+``shared.agent_identity``, ``shared.capability_manifest``,
+``shared.fleet_coordination``), so renaming a store, a prefix, a suffix or a
+fleet-state file there moves the guard with it.
 
 Pure ``ast``: no I/O, and it never parses. :func:`python_findings` takes an
 already-parsed module, so the gate walks the trees the session's
@@ -48,6 +49,7 @@ from typing import NamedTuple
 from occurrence_keys import occurrence_keys
 from shared.agent_identity import AGENT_KIND_PREFIXES, AgentKind
 from shared.capability_manifest import MD_TWIN_SUFFIX, SIDECAR_SUFFIX
+from shared.fleet_coordination import HEARTBEAT_DIR, PROTECTED_FILES
 from shared.merge_subject import format_merge_subject
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
@@ -89,6 +91,7 @@ class Family(StrEnum):
     OVERRIDE_STORE_DDL = 'override-store-ddl'
     CAPABILITY_MANIFEST_SIDECAR_SUFFIX = 'capability-manifest-sidecar-suffix'
     CAPABILITY_MANIFEST_MD_TWIN_SUFFIX = 'capability-manifest-md-twin-suffix'
+    FLEET_STATE_PATH = 'fleet-state-path'
 
 
 class Finding(NamedTuple):
@@ -129,8 +132,17 @@ def _recon_stage_prefixes() -> tuple[str, ...]:
     return prefixes
 
 
+def _fleet_state_relpaths() -> tuple[str, ...]:
+    relpaths = tuple(sorted({file.relpath for file in (*PROTECTED_FILES, HEARTBEAT_DIR)}))
+    if not relpaths:
+        # An empty alternation compiles to a pattern that matches every shell line.
+        raise RuntimeError('shared.fleet_coordination exposes no fleet-state file; the fleet-state-path family has nothing to match')
+    return relpaths
+
+
 _MERGE_HEAD, _MERGE_JOINER = _merge_head_and_joiner()
 _RECON_STAGE_PREFIXES = _recon_stage_prefixes()
+_FLEET_STATE_RELPATHS = _fleet_state_relpaths()
 
 _WHITESPACE = re.compile(r'\s')
 _CLASS_NAME = re.compile(r'[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+')
@@ -206,8 +218,9 @@ TemplateMatcher = Callable[[str, ast.expr, _Module], str | None]
 NodeMatcher = Callable[[ast.AST], str | None]
 
 
-def _directory_store(relpath: str) -> TemplateMatcher:
-    pattern = re.compile(r'(?:^|/)' + re.escape(relpath) + r'(?:/|$)')
+def _directory_store(*relpaths: str) -> TemplateMatcher:
+    """A whitespace-free template holding any of *relpaths* as whole path components."""
+    pattern = re.compile(r'(?:^|/)(?:' + '|'.join(map(re.escape, relpaths)) + r')(?:/|$)')
 
     def match(template: str, node: ast.expr, module: _Module) -> str | None:
         if _WHITESPACE.search(template) or not pattern.search(template):
@@ -331,10 +344,11 @@ _PROJECT_LAYOUT_HOME = _SHARED + 'project_layout.py'
 _CAPABILITY_MANIFEST_HOME = _SHARED + 'capability_manifest.py'
 
 
-def _directory_store_rule(relpath: str) -> _Rule:
-    """In a shell line: *relpath* after the line start, '/', a quote, '=', ':' or a blank."""
-    line = re.compile(r'(?:^|[/\'"=:\s])' + re.escape(relpath) + r'(?![\w.-])')
-    return _Rule(_PROJECT_LAYOUT_HOME, _OnTemplate(_directory_store(relpath)), line)
+def _directory_store_rule(*relpaths: str, home: str = _PROJECT_LAYOUT_HOME) -> _Rule:
+    """In a shell line: any of *relpaths* after the line start, '/', a quote, '=', ':' or a blank."""
+    alternation = '|'.join(map(re.escape, relpaths))
+    line = re.compile(r'(?:^|[/\'"=:\s])(?:' + alternation + r')(?![\w.-])')
+    return _Rule(home, _OnTemplate(_directory_store(*relpaths)), line)
 
 
 def _suffix_rule(suffix: str) -> _Rule:
@@ -380,6 +394,7 @@ _RULES: Mapping[Family, _Rule] = MappingProxyType({
     Family.OVERRIDE_STORE_DDL: _Rule(_SHARED + 'scheduler_overrides.py', _OnTemplate(_override_store_ddl), _DDL),
     Family.CAPABILITY_MANIFEST_SIDECAR_SUFFIX: _suffix_rule(SIDECAR_SUFFIX),
     Family.CAPABILITY_MANIFEST_MD_TWIN_SUFFIX: _suffix_rule(MD_TWIN_SUFFIX),
+    Family.FLEET_STATE_PATH: _directory_store_rule(*_FLEET_STATE_RELPATHS, home=_SHARED + 'fleet_coordination.py'),
 })
 
 #: Each family's home: the one module allowed to spell its fact.

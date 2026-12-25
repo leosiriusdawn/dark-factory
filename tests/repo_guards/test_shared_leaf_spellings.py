@@ -6,8 +6,9 @@ landing-merge subject in ``shared/src/shared/merge_subject.py``, the recon-stage
 prefixes in ``shared/src/shared/agent_identity.py``, the wire ``error_type``
 codes in ``shared/src/shared/mcp_envelope.py``, the MCP initialize handshake in
 ``shared/src/shared/mcp_session.py``, the override-store DDL in
-``shared/src/shared/scheduler_overrides.py`` and the capability-manifest sidecar
-and ``.md`` twin suffixes in ``shared/src/shared/capability_manifest.py``. This
+``shared/src/shared/scheduler_overrides.py``, the capability-manifest sidecar
+and ``.md`` twin suffixes in ``shared/src/shared/capability_manifest.py`` and
+the fleet-state file paths in ``shared/src/shared/fleet_coordination.py``. This
 gate fails when a tracked non-test file spells one of those facts a second time.
 
 The matchers live in ``shared_leaf_spellings_scan.py``; the tolerated second
