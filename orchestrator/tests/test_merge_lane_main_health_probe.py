@@ -27,6 +27,7 @@ import dataclasses
 import logging
 import time
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from os.path import commonprefix
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -35,7 +36,10 @@ import pytest
 from _main_probe_doubles import MainProbeHarness, script_bare_main
 from _orch_helpers import make_placeholder_future, wait_responsive
 from escalation.queue import EscalationQueue
+from shared.chain_telemetry import RedMainAttribution
 from shared.elision import elision_marker
+from shared.runs_read.merge_lane import chain_telemetry_in_window
+from shared.runs_read.query import Read, read_runs_db
 from shared.testing_elision import ends_in_elided
 
 from orchestrator.config import GitConfig, OrchestratorConfig
@@ -239,14 +243,14 @@ def _git_ops_answering(tmp_path: Path, *main_shas: str) -> GitOps:
 
 def _settle_deferred_probe(
     tmp_path: Path, git_ops: GitOps, handles: MainHealthProbeHandles,
-    queue: EscalationQueue | None = None,
+    queue: EscalationQueue | None = None, event_store: EventStore | None = None,
 ) -> None:
     config = _config(tmp_path)
 
     async def spawn_and_settle() -> None:
         assert spawn_main_health_probe(
             handles, git_ops, _request(tmp_path, config), COMPILE_ERROR,
-            escalation_queue=queue,
+            escalation_queue=queue, event_store=event_store,
         )
         await asyncio.gather(*handles.background_tasks)
 
@@ -792,3 +796,55 @@ class TestMergeLaneMainProbeEvents:
         assert outcome is None
         assert _probe_rows(store) == []
         assert _info_lines(info) == []
+
+
+# ---------------------------------------------------------------------------
+# (h) A main_health_red merge_attempt row names the main SHA it judged red (task 7925)
+
+
+def _main_health_red_rows(store: EventStore) -> list[dict]:
+    return [
+        row['data'] for row in store.fetch_events_by_type(EventType.merge_attempt)
+        if row['data']['outcome'] == 'main_health_red'
+    ]
+
+
+def _read_red_main_attribution(store: EventStore) -> RedMainAttribution:
+    """The store's red mains as the shared chain-telemetry reader counts them."""
+    result = read_runs_db(
+        store.db_path, chain_telemetry_in_window(since=datetime(2000, 1, 1, tzinfo=UTC)),
+    )
+    assert isinstance(result, Read), f'{result=}'
+    return result.value.red_main_attribution
+
+
+class TestMainHealthRedNamesItsMainSha:
+    @pytest.mark.medium  # the main_probe sink runs git for main_tip_age_secs
+    def test_the_synchronous_classifier_names_the_red_main(self, tmp_path: Path) -> None:
+        config = _config(tmp_path)
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        script_bare_main(COMPILE_ERROR, fails=True, main_sha=MAIN_SHA)
+
+        asyncio.run(classify_main_health_red(
+            _git_ops(tmp_path), _request(tmp_path, config), COMPILE_ERROR, store,
+        ))
+
+        [data] = _main_health_red_rows(store)
+        assert data['main_sha'] == MAIN_SHA
+        assert _read_red_main_attribution(store) == RedMainAttribution(red_mains=1)
+
+    @pytest.mark.medium  # the main_probe sink runs git for main_tip_age_secs
+    def test_the_deferred_probe_names_the_red_main(self, tmp_path: Path) -> None:
+        store = EventStore(tmp_path / 'runs.db', 'run-a')
+        script_bare_main(COMPILE_ERROR, fails=True, main_sha=MAIN_SHA)
+
+        _settle_deferred_probe(
+            tmp_path, _git_ops_answering(tmp_path, MAIN_SHA, MAIN_SHA),
+            MainHealthProbeHandles(background_tasks=set()), event_store=store,
+        )
+
+        [data] = _main_health_red_rows(store)
+        assert (data['main_sha'], data['origin_host'], data['probe_host']) == (
+            MAIN_SHA, 'local', 'local',
+        )
+        assert _read_red_main_attribution(store) == RedMainAttribution(red_mains=1)

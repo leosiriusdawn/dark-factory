@@ -33,7 +33,7 @@ from typing import Any, Generic, TypeVar, get_origin, get_type_hints
 
 import pytest
 import shared.runs_read
-from shared.chain_telemetry import ChainTelemetry
+from shared.chain_telemetry import ChainShare, ChainTelemetry
 from shared.cost_store import CostStore
 from shared.merge_outcomes import OutcomeKind
 from shared.pin_vocab import OverrideSource, PinActor, PinTransitionKind
@@ -136,7 +136,11 @@ from orchestrator.flake_ledger import (
     ensure_schema,
     record_flake_occurrence,
 )
+from orchestrator.merge_evidence_config import MergeEvidenceConfig
+from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, plan_members
 from orchestrator.merge_lane.dead_base_ledger import DeadBaseKiller, DeadBaseSite, VoidPoint
+from orchestrator.merge_lane.observation import ChainBuild, skipped_facts, write_merge_observation
+from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.verify_cancellation import (
     VerifyCancel,
     VerifyCancelCause,
@@ -255,6 +259,7 @@ def _check_train_throughput_counts(counts: TrainThroughputCounts) -> None:
 def _check_chain_telemetry(telemetry: ChainTelemetry) -> None:
     assert telemetry.deep_verifies == 1
     assert telemetry.items_landed_via_chain == 1
+    assert telemetry.chain_share == ChainShare(eligible_dispatches=1, build_fallbacks=1)
 
 
 def _check_merge_verify_activity(activity: MergeVerifyActivity) -> None:
@@ -718,6 +723,15 @@ def _write_through_the_real_producers(db: Path) -> Path:
                 members=ChainMembers(request_ids=("r1", "r2"), task_ids=(_TASK, _TRAIN_MEMBER)),
             ).event_fields(),
         },
+    ) is not None
+    assert write_merge_observation(
+        events, task_id=_TASK, request_id="r1", merge_commit=_DONE_SHA, tree=None,
+        facts=skipped_facts(host="local"),
+        rule_plan=plan_members(
+            Candidate("r1", Kind.NEW), [Candidate("r2", Kind.NEW)],
+            start_rates(MergeEvidenceConfig()), caps=Caps(max_fresh=12, max_total=24), scanning=False,
+        ),
+        chain_build=ChainBuild(reserved=2, built=1, truncated_reason=None),
     ) is not None
     assert events.emit(
         EventType.merge_verify_cancelled, task_id=_TASK,

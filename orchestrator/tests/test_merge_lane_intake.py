@@ -56,6 +56,7 @@ from orchestrator.merge_lane.types import (
     QueuedBranch,
     WaiterRecord,
 )
+from orchestrator.merge_lane.vouching_verdict import LandingAttribution
 
 pytestmark = pytest.mark.medium
 
@@ -640,6 +641,56 @@ async def test_a_request_with_no_route_emits_no_source(
 
     [queued] = events.data_of(EventType.merge_queued)
     assert 'source' not in queued
+
+
+# ---------------------------------------------------------------------------
+# The route a request entered by tags its merge_finalized source (task 7925)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_chain_landed_request_s_route_tags_its_merge_finalized_source(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    req = merge_request(config, route=MergeRoute.MCP)
+
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+    req.result.set_result(
+        MergeOutcome('done', merge_sha='abc123').attributed(LandingAttribution(landed_via_chain=1)),
+    )
+    await settle()
+
+    [finalized] = events.data_of(EventType.merge_finalized)
+    assert (finalized['source'], finalized['landed_via_chain']) == ('mcp', 1)
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_request_s_merge_finalized_source_is_null(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    req = merge_request(config)
+
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+    req.result.set_result(MergeOutcome('done', merge_sha='abc123'))
+    await settle()
+
+    [finalized] = events.data_of(EventType.merge_finalized)
+    assert 'source' in finalized
+    assert finalized['source'] is None
+
+
+@pytest.mark.asyncio
+async def test_an_abandoned_request_s_merge_finalized_row_names_its_route(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    req = merge_request(config, route=MergeRoute.STRANDED_REAPER)
+
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+    req.result.cancel()
+    await settle()
+
+    [finalized] = events.data_of(EventType.merge_finalized)
+    assert (finalized['state'], finalized['source']) == ('abandoned', 'stranded-reaper')
 
 
 # ---------------------------------------------------------------------------

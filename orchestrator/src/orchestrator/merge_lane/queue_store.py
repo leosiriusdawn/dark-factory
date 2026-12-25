@@ -771,6 +771,7 @@ async def _finalize_dropped_landing(
             generation=record.generation,
             outcome=outcome,
             lane=normalize_lane(record.lane),
+            route=MergeRoute.RESTART_RECOVERY,
         )
         event_store.emit(
             EventType.merge_finalized,

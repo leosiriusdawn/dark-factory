@@ -17,7 +17,7 @@ import httpx
 import pytest
 from _dashboard_helpers import PerPortMcpHandler, escalation_urls
 from _project_runs_db import write_project_runs_db
-from shared.chain_telemetry import ChainBucket, ChainTelemetry
+from shared.chain_telemetry import ChainBucket, ChainLandingSources, ChainTelemetry
 from shared.project_layout import runs_db
 from shared.run_events import EventType
 from shared.runs_read.fixture import write_runs_db_fixture
@@ -1324,6 +1324,7 @@ class TestChainsInWindow:
             items_landed_via_chain=3,
             items_landed_per_deep_verify=1.5,
             excluded_legacy_depth=1,
+            chain_landing_sources=ChainLandingSources(unrecorded=3),
         )
 
     async def test_the_read_follows_the_window(self, tmp_path):
@@ -1899,7 +1900,10 @@ class TestBuildPerProjectMergeQueue:
         return result[store.label]
 
     async def test_an_attempt_with_no_outcome_is_unknown_naming_its_row(self, tmp_path):
-        """The producer always records an outcome, so a row without one is named, not counted."""
+        """The producer always records an outcome, so a row without one is named, not counted.
+
+        The chains read summarises merge_attempt rows too (task 7925), so it names the row as well.
+        """
         project = await self._build_over(tmp_path, [
             _attempt(5, 'done', 100),
             {'event_type': 'merge_attempt', 'timestamp': ATTEMPTS_NOW - timedelta(minutes=4), 'data': {}},
@@ -1908,7 +1912,7 @@ class TestBuildPerProjectMergeQueue:
         ], now=ATTEMPTS_NOW)
 
         assert_unread(project['attempts'], ATTEMPTS_NOW, 'merge attempts', 'events row 2', 'no outcome')
-        fresh_read(project['chains'], ATTEMPTS_NOW)
+        assert_unread(project['chains'], ATTEMPTS_NOW, 'deep-chain telemetry', 'events row 2', 'no outcome')
 
     async def test_a_train_merged_whose_members_are_not_a_list_is_unknown_naming_its_row(self, tmp_path):
         now = datetime(2026, 1, 10, 12, 0, 0, tzinfo=UTC)

@@ -574,10 +574,11 @@ _MERGE_QUEUE_TRAINS = (
 )
 
 _MERGE_QUEUE_CHAINS = (
-    "the Merge tab's Deep chains card summarises the window's merge_verify and merge_finalized "
-    'payloads through shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window; '
+    "the Merge tab's Deep chains card summarises the window's merge_verify, merge_finalized, "
+    'merge_observation and merge_attempt payloads through '
+    'shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window; '
     'that is deep-chain telemetry, a merge-queue fact and not a per-landing quality fact '
-    '(task 10621)'
+    '(tasks 10621, 7925)'
 )
 
 _QUALITY_GRANTS: tuple[AccessGrant, ...] = (

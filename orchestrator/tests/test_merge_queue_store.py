@@ -622,6 +622,22 @@ class TestRecoveryFinalizesAProvenLanding:
         assert store.load() == []
         assert _drop_log_verdicts(caplog) == [True]
 
+    async def test_a_proven_landing_reports_the_restart_recovery_route(
+        self, tmp_path: Path,
+    ) -> None:
+        """The journal does not carry the request's route, so recovery's row
+        names the door every recovered request reports (task 7925)."""
+        config, store, req = _journaled_on_main(tmp_path)
+        event_store = EventStore(tmp_path / 'runs.db', 'run-restart')
+
+        await _recover_journal(
+            store, config, _git_ops_with_on_main('task/7810', _LANDED_SHA),
+            event_store, {req.task_id: _landed_row(req.task_id, req.request_id)}.get,
+        )
+
+        [row] = event_store.fetch_events_by_type(EventType.merge_finalized)
+        assert (row['data']['state'], row['data']['source']) == ('done', 'restart-recovery')
+
     @pytest.mark.parametrize(
         ('row_is_this_requests', 'advanced_on_main', 'with_lookup', 'with_event_store'),
         [

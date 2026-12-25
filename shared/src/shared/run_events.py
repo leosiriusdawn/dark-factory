@@ -171,6 +171,8 @@ class EventType(StrEnum):
     # read failed.  lines_*: added+deleted lines of merge_sha^1..merge_sha,
     # null (never 0) when git fails.  Reader: θ.
     declared_scope_outcome = 'declared_scope_outcome'
+    # One merge attempt's outcome; writer: orchestrator/src/orchestrator/merge_lane/gates.py::_emit_merge_attempt.
+    # A main_health_red row adds main_sha, the bare-main SHA it judged red (task 7925).
     merge_attempt = 'merge_attempt'
     # The merge worker's POST-rebase verify verdict (task_id-keyed).  data:
     # {runner, merge_sha, passed, duration_ms, attempt, depth, speculative}
@@ -485,9 +487,13 @@ class EventType(StrEnum):
     # Emitted from enqueue_merge_request's terminal done-callback when a
     # MergeRequest future reaches its final state (resolved, cancelled, or
     # exception).  Payload shape: {request_id, branch, state, snapshot_tip,
-    # merge_sha, superseded_by, generation, reason, landed_via_chain,
-    # absorbed_request_ids, queue_to_land_secs, vouching_request_id,
-    # vouching_merge_sha, vouching_host}.  state
+    # merge_sha, superseded_by, generation, reason, landed_via_chain, lane,
+    # source, absorbed_request_ids, queue_to_land_secs, vouching_request_id,
+    # vouching_merge_sha, vouching_host}.  source (task 7925) is the request's
+    # MergeRoute value (orchestrator/src/orchestrator/merge_lane/types.py::MergeRoute),
+    # null for an ordinary workflow merge phase, and present on every row
+    # written since task 7925; a request recovered at start-up reports
+    # 'restart-recovery', because the journal does not carry its route.  state
     # is one of MergeOutcome.status values, 'abandoned' (cancelled future), or
     # 'error' (unexpected exception).  landed_via_chain is 1 on an item landed
     # by a deep merge-ahead chain walk and None otherwise (task 3186 δ); it is

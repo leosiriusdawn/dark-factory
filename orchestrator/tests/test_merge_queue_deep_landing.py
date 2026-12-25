@@ -513,7 +513,7 @@ class TestLandedViaChainCarrier:
         assert set(rows[0]) == {
             'request_id', 'branch', 'state', 'snapshot_tip', 'merge_sha',
             'superseded_by', 'generation', 'reason', 'landed_via_chain', 'lane',
-            'absorbed_request_ids', 'queue_to_land_secs',
+            'source', 'absorbed_request_ids', 'queue_to_land_secs',
             'vouching_request_id', 'vouching_merge_sha', 'vouching_host',
         }
         assert rows[0]['absorbed_request_ids'] == []
