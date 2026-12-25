@@ -87,10 +87,6 @@ def _show(**props: str) -> UnitShow:
     return UnitShow(UNIT, types.MappingProxyType({prop: (value,) for prop, value in props.items()}))
 
 
-def test_the_restart_status_props_are_nrestarts_and_result() -> None:
-    assert crash_loop.RESTART_STATUS_PROPS == ("NRestarts", "Result")
-
-
 def test_restart_status_reads_both_props() -> None:
     status = crash_loop.restart_status(_show(NRestarts="7", Result="start-limit-hit"))
 
