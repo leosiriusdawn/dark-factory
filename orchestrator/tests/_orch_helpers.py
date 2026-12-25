@@ -22,7 +22,7 @@ import types
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple, TypeVar
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, TypeVar
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -37,6 +37,7 @@ from orchestrator.agent_cgroups import AgentCgroups
 from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
 from orchestrator.dispatch_row import FreshRow
+from orchestrator.verify_hosts import HostPool
 
 if TYPE_CHECKING:
     from shared.prompt_artifact import PromptArtifactStore
@@ -1327,8 +1328,12 @@ async def reap_leaked_aiosqlite_connections() -> int:
     return closed
 
 
+def _no_remote_verify_runner(host: object) -> NoReturn:
+    raise AssertionError(f'no remote verify host is configured, yet a runner for {host!r} was asked for')
+
+
 def _init_harness_state_for_test(h: Harness) -> None:
-    """Initialise the state every __new__-built Harness needs: digest counters and the api-health policy.
+    """Initialise the state every __new__-built Harness needs: digest counters, the api-health policy and the no-remote-host verify pool.
 
     Fixtures that construct ``Harness`` via ``Harness.__new__(Harness)`` and
     manually set only the attributes their tests exercise must call this helper
@@ -1354,6 +1359,11 @@ def _init_harness_state_for_test(h: Harness) -> None:
     h._api_health = ApiHealthPolicy(ApiHealthGate(), lambda: h.config.api_health)
     # Unprepared, so it never reads the config it holds: fixtures set h.config later.
     h.agent_cgroups = AgentCgroups(OrchestratorConfig.model_construct())
+    # The pool Harness.__init__ builds when no remote verify host is configured.
+    h._host_pool = HostPool(
+        (), runner_for=_no_remote_verify_runner, quarantine=set(),
+        on_unavailable=lambda _host, _exc: None,
+    )
 
 
 _LANE_TIMING_INPUTS = (
