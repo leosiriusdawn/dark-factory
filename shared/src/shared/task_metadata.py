@@ -1300,6 +1300,8 @@ _BLESSED_METADATA_KEYS: frozenset[str] = frozenset(
         'escalation_id',
         'execution_class',
         'execution_path',
+        'failing_test_keys',
+        'failing_test_sightings',
         FILED_FROM_PROJECT_KEY,
         'files_tagged_at',
         'force_full_path',
