@@ -226,13 +226,7 @@ class FakeScheduler:
     async def get_task(self, task_id: str) -> dict | None:
         return self.task_data.get(task_id)
 
-    async def get_tasks(
-        self,
-        *,
-        statuses: Iterable[str] | None = None,
-        ids: Iterable[str] | None = None,
-        fields: Iterable[str] | None = None,
-    ) -> list[dict]:
+    async def get_tasks(self, *, statuses: Iterable[str] | None = None) -> list[dict]:
         """Return all tracked task data as a list."""
         return list(self.task_data.values())
 
