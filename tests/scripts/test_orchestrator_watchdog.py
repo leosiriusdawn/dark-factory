@@ -6001,11 +6001,13 @@ def test_service_bounds_the_whole_tick() -> None:
     timer's OnUnitActiveSec measures from the unit's last activation — so a
     tick that never returns does not merely run late, it ENDS supervision:
     the timer never re-triggers and nothing reports it. The bound must clear
-    the script's own worst realistic sequential path (main() walking all 7
-    WATCHED units plus the fm liveness pass plus the staleness passes,
-    each unit's own children already individually bounded) — roughly 1100s —
-    or the whole-tick kill could land mid-way through a legitimate multi-unit
-    restart rather than only on a genuine wedge.
+    the script's own worst realistic sequential path, each child already
+    individually bounded: the fleet liveness pass over the 9 installed
+    orchestrator sockets with every unit paging and reviving (~165s each),
+    the socket enumeration, the fm liveness pass, both staleness passes and
+    the observers — roughly 2000s. Otherwise the whole-tick kill could land
+    mid-way through a legitimate multi-unit revive tick rather than only on
+    a genuine wedge.
 
     systemd honours TimeoutStartSec= only in [Service]; under [Unit] or
     [Install] it is silently ignored, which would leave the tick unbounded
@@ -6042,11 +6044,12 @@ def test_service_bounds_the_whole_tick() -> None:
         "'infinity' would leave the tick unbounded and a unit suffix is not "
         "parsed here — keep it a bare integer"
     )
-    assert int(values[0]) > 1100, (
+    assert int(values[0]) > 2000, (
         f"TimeoutStartSec={values[0]} does not clear the script's own "
-        "~1100s worst-case sequential path (7 WATCHED units + fm liveness + "
-        "the staleness passes), so the whole-tick kill could land on a "
-        "legitimate multi-unit restart tick instead of only a genuine wedge"
+        "~2000s worst-case sequential path (9 installed orchestrator sockets, "
+        "each paging and reviving, + their enumeration + fm liveness + the "
+        "staleness passes + the observers), so the whole-tick kill could land "
+        "on a legitimate multi-unit revive tick instead of only a genuine wedge"
     )
 
 
