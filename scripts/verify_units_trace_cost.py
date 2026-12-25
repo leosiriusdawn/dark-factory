@@ -11,6 +11,13 @@ it needs nothing of that project's own virtualenv:
   started as nextest starts it, by argv and working directory. None of nextest's variables is added;
   a project whose tests need them adds them to each unit's ``env``.
 - ``units scripts --class C --start CMD PATH...`` prints one unit per script, started by CMD.
+- ``measure --units FILE --policy FILE`` runs each unit twice through the compiled client
+  (df_verify_units.py) in a session of its own on a private store: first traced, with the production
+  tracing options, then untraced, as the client runs any later attempt. The policy file must lie in
+  the checkout. It prints each unit's outcome both ways with the test's CPU, the tracer's and the wall
+  time, the class's totals, and the units whose outcome changed under tracing; a unit that changed
+  is run once more under a diagnostic trace that adds ptrace, and named as using ptrace when its own
+  processes call it, which a traced process cannot do.
 - ``compare-builds A B`` compares every ELF file in ``<profile>/deps`` and ``<triple>/<profile>/deps``
   of two target directories by content identity (units/content_identity.py), paired by relative path,
   and names those whose contents differ, with the sections that differ.
@@ -21,17 +28,25 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
+import shutil
+import signal
+import subprocess
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+import tempfile
+import time
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Any, Final
+from typing import IO, Any, Final
 
 import _checkout as _checkout
 import _repo_root as _repo_root
+from orchestrator.verify_cache.units import collector, journal
 from orchestrator.verify_cache.units.content_identity import (
     ContentIdentity,
     ElfError,
@@ -39,8 +54,31 @@ from orchestrator.verify_cache.units.content_identity import (
     differing_sections,
     is_elf,
 )
-from orchestrator.verify_cache.units.documents import DocumentError, TestUnitClass, rust_unit_id
+from orchestrator.verify_cache.units.documents import (
+    SESSION_VARIABLE_PREFIX,
+    DocumentError,
+    NotRecordedReason,
+    TestUnitClass,
+    TestUnitEnding,
+    rust_unit_id,
+)
 from orchestrator.verify_cache.wire import typed_field, wire_fields
+from shared.python_env import without_python_env_selection
+
+import df_verify_units
+from df_child_trace import (
+    NotCompiled,
+    NotTracing,
+    ShimNotBuilt,
+    TracePaths,
+    Tracer,
+    build_shim,
+    lock_released,
+    probe_tracer,
+    read_given,
+    strace_command,
+)
+from df_child_trace_writes import UNIT_TRACE_CALLS
 
 UNITS_SCHEMA: Final = 'df.verify-trace-cost-units/1'
 REPORT_SCHEMA: Final = 'df.verify-trace-cost/1'
@@ -52,6 +90,22 @@ _SUITES: Final = 'rust-suites'
 _MATCHES: Final = 'matches'
 #: Where cargo puts test programs in a target directory: per profile, and per target triple and profile.
 _DEPS_PATTERNS: Final = ('*/deps/*', '*/*/deps/*')
+#: The client traces a unit's first attempt and runs any later one untraced.
+TRACED_ATTEMPT: Final = 1
+UNTRACED_ATTEMPT: Final = 2
+#: How long one run may take, by default; how long a stopped run has to end before it is killed; how
+#: long the collector has, at the end, to collect every run; how long a diagnostic tracer has to finish.
+RUN_LIMIT_SECONDS: Final = 600.0
+STOP_GRACE_SECONDS: Final = 10.0
+COLLECT_WAIT_SECONDS: Final = 600.0
+TRACER_WAIT_SECONDS: Final = 60.0
+_POLL_SECONDS: Final = 0.01
+#: The call a diagnostic trace adds, and the reasons a first attempt was not traced after all.
+_PTRACE: Final = 'ptrace'
+_NOT_TRACED: Final = frozenset({NotRecordedReason.UNTRACED, NotRecordedReason.NEVER_TRACE})
+_ENDINGS: Final = MappingProxyType({
+    TestUnitEnding.PASSED: 'passed', TestUnitEnding.FAILED: 'failed', TestUnitEnding.STOPPED: 'stopped',
+})
 
 
 @dataclass(frozen=True)
@@ -341,6 +395,169 @@ def render_measurement(measurement: ClassMeasurement) -> str:
     ]) + '\n'
 
 
+class HarnessError(RuntimeError):
+    """The harness cannot measure here, and why."""
+
+
+@dataclass(frozen=True)
+class Measuring:
+    """Where and how a measurement runs: the checkout, the policy file, a work directory outside the
+    checkout, each run's time limit, and where each run's output goes (None: nowhere)."""
+
+    checkout: Path
+    policy: Path
+    work: Path
+    limit_seconds: float
+    logs: Path | None
+
+
+@dataclass(frozen=True)
+class _Ran:
+    """What the harness saw of one client call: its exit status, and whether it was stopped at the limit."""
+
+    returncode: int
+    timed_out: bool
+
+
+def measure(document: UnitsDocument, measuring: Measuring) -> ClassMeasurement:
+    """Every unit of *document*, traced then untraced through the client in one session."""
+    tracer = _tracer(measuring.work / 'bin')
+    built = df_verify_units.build(measuring.work / 'bin')
+    if isinstance(built, NotCompiled):
+        raise HarnessError(f'the client did not build: {built.reason}')
+    session = df_verify_units.new_session(measuring.work / 'store', str(built.path), on=frozenset(), role='task')
+    base = _unit_environment(os.environ, measuring.work / 'tmp')
+    ran = {
+        (unit.unit, attempt): _run_client(built.path, document.unit_class, unit, attempt, measuring,
+                                          {**base, **session.exports})
+        for unit in document.units for attempt in (TRACED_ATTEMPT, UNTRACED_ATTEMPT)
+    }
+    stopped = collector.stop(session.directory, collector.REAL_SEAMS.clock() + COLLECT_WAIT_SECONDS)
+    if isinstance(stopped, collector.Late):
+        print(f'measure: {stopped.reason}; units it had not collected are not measured', file=sys.stderr)
+    collected = {(unit.test_unit, unit.attempt): unit for unit in collector.load_collected(session.directory)}
+    faults = _faults(session.directory)
+    measured: list[UnitMeasurement] = []
+    for unit in document.units:
+        traced, untraced = (
+            _run_of(collected.get((unit.unit, attempt)), ran[unit.unit, attempt], faults.get(unit.unit))
+            for attempt in (TRACED_ATTEMPT, UNTRACED_ATTEMPT)
+        )
+        change = change_of(traced, untraced)
+        if change is Change.CHANGED and _uses_ptrace(unit, tracer, base, measuring):
+            change = Change.USES_PTRACE
+        measured.append(UnitMeasurement(unit.unit, traced, untraced, change))
+    return ClassMeasurement(document.unit_class, tuple(measured))
+
+
+def _tracer(directory: Path) -> Tracer:
+    shim = build_shim(directory)
+    if isinstance(shim, ShimNotBuilt):
+        raise HarnessError(f'the tracer shim did not build: {shim.reason}')
+    tracer = probe_tracer(shim.path)
+    if isinstance(tracer, NotTracing):
+        raise HarnessError(f'no tracer on this host: {tracer.reason}')
+    return tracer
+
+
+def _unit_environment(environ: Mapping[str, str], temp: Path) -> dict[str, str]:
+    """What a unit starts with: this process's environment without dark-factory's Python environment
+    or any session's variables, and its own TMPDIR."""
+    temp.mkdir(parents=True, exist_ok=True)
+    kept = without_python_env_selection(environ)
+    return {**{name: value for name, value in kept.items() if not name.startswith(SESSION_VARIABLE_PREFIX)},
+            'TMPDIR': str(temp)}
+
+
+def _cwd(unit: HarnessUnit, checkout: Path) -> Path:
+    return checkout / unit.cwd
+
+
+def _run_client(client: Path, unit_class: TestUnitClass, unit: HarnessUnit, attempt: int, measuring: Measuring,
+                env: Mapping[str, str]) -> _Ran:
+    argv = [str(client), 'run', '--class', unit_class.value, '--unit', unit.unit, '--attempt', str(attempt),
+            '--policy', str(measuring.policy), '--', *unit.argv]
+    with _output(measuring.logs, unit, attempt) as output:
+        return _bounded(argv, _cwd(unit, measuring.checkout), {**env, **unit.env}, output, measuring.limit_seconds)
+
+
+@contextmanager
+def _output(logs: Path | None, unit: HarnessUnit, attempt: int) -> Iterator[IO[bytes] | int]:
+    """The file one run's output goes to under *logs*, or /dev/null."""
+    if logs is None:
+        yield subprocess.DEVNULL
+        return
+    logs.mkdir(parents=True, exist_ok=True)
+    with (logs / f'{unit.unit.replace("/", "_")}.{attempt}.log').open('wb') as handle:
+        yield handle
+
+
+def _bounded(argv: Sequence[str | bytes], cwd: Path, env: Mapping[str, str] | Mapping[bytes, bytes],
+             output: IO[bytes] | int, limit: float) -> _Ran:
+    """Runs *argv* in a process group of its own; past *limit* the group is sent SIGTERM, which the
+    client passes on to its test, and SIGKILL STOP_GRACE_SECONDS later."""
+    process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=output,
+                               stderr=subprocess.STDOUT, process_group=0)
+    try:
+        return _Ran(process.wait(timeout=limit), timed_out=False)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            return _Ran(process.wait(timeout=STOP_GRACE_SECONDS), timed_out=True)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            return _Ran(process.wait(), timed_out=True)
+
+
+def _faults(session_dir: Path) -> dict[str, str]:
+    """Each unit's journalled faults, joined."""
+    faults: dict[str, list[str]] = {}
+    for line in journal.read_lines(session_dir)[0]:
+        if isinstance(line.record, journal.Fault) and line.record.test_unit is not None:
+            faults.setdefault(line.record.test_unit, []).append(line.record.reason)
+    return {unit: '; '.join(reasons) for unit, reasons in faults.items()}
+
+
+def _run_of(collected: collector.CollectedUnit | None, ran: _Ran, fault: str | None) -> Run:
+    """One run as the collector read it from the journal and the unit's files; not measured when it
+    left no end there, or when a first attempt ran untraced after all."""
+    if collected is None:
+        stopped = 'stopped at the time limit; ' if ran.timed_out else ''
+        why = f'{stopped}no end in the journal, the client exited {ran.returncode}'
+        return Run(Ending.NOT_MEASURED, None, None, None, None, None, why if fault is None else f'{why}: {fault}')
+    untraced = collected.reasons & _NOT_TRACED if collected.attempt == TRACED_ATTEMPT else frozenset()
+    if untraced or collected.ended not in _ENDINGS:
+        why = ', '.join(sorted(reason.value for reason in untraced)) or collected.ended.value
+        return Run(Ending.NOT_MEASURED, None, None, None, None, None, f'ran {why}')
+    return Run(Ending(_ENDINGS[collected.ended]), collected.exit_code, collected.signal, collected.cpu_seconds,
+               collected.tracer_cpu_seconds, collected.wall_seconds, None)
+
+
+def _uses_ptrace(unit: HarnessUnit, tracer: Tracer, base: Mapping[str, str], measuring: Measuring) -> bool:
+    """Whether *unit*'s own processes call ptrace, read from one more run of it under the production
+    trace with ptrace added."""
+    scratch = Path(tempfile.mkdtemp(prefix='ptrace-', dir=measuring.work))
+    paths = TracePaths(scratch / 'trace', scratch / 'lock')
+    env = {**base, **unit.env, 'TMPDIR': str(scratch)}
+    preload = env.get('LD_PRELOAD')
+    argv, added = strace_command(
+        tracer, paths, [os.fsencode(word) for word in unit.argv],
+        preload=None if preload is None else os.fsencode(preload), also_trace=(*UNIT_TRACE_CALLS, _PTRACE),
+    )
+    cwd = _cwd(unit, measuring.checkout)
+    _bounded(argv, cwd, {**{os.fsencode(name): os.fsencode(value) for name, value in env.items()}, **added},
+             subprocess.DEVNULL, measuring.limit_seconds)
+    deadline = time.monotonic() + TRACER_WAIT_SECONDS
+    while not lock_released(paths.lock) and time.monotonic() < deadline:
+        time.sleep(_POLL_SECONDS)
+    try:
+        trace = paths.trace.read_bytes()
+    except FileNotFoundError:
+        return False
+    given = read_given(trace, PurePosixPath(cwd), also=frozenset({_PTRACE}))
+    return any(traced.call.name == _PTRACE for traced in given.other_calls)
+
+
 @dataclass(frozen=True)
 class Unreadable:
     """A file that starts as an ELF file and that the content-identity reader refused, and why."""
@@ -454,8 +671,10 @@ def main(argv: Sequence[str]) -> int:
     try:
         if arguments.command == 'units':
             return _units(arguments)
+        if arguments.command == 'measure':
+            return _measure(parser, arguments)
         return _compare_builds(parser, arguments)
-    except DocumentError as exc:
+    except (DocumentError, HarnessError) as exc:
         print(exc, file=sys.stderr)
         return 1
 
@@ -471,6 +690,16 @@ def _parser() -> argparse.ArgumentParser:
     scripts.add_argument('--class', dest='unit_class', required=True, choices=[member.value for member in TestUnitClass])
     scripts.add_argument('--start', required=True, metavar='CMD', help="the command a script is given to, e.g. 'bash'")
     scripts.add_argument('paths', nargs='+', metavar='PATH')
+    measuring = commands.add_parser('measure', help='run each unit traced and untraced, and compare')
+    measuring.add_argument('--units', required=True, metavar='FILE', help="a units document, or '-' for stdin")
+    measuring.add_argument('--policy', required=True, type=Path, metavar='FILE', help="the project's policy file")
+    measuring.add_argument('--checkout', type=Path, default=Path.cwd(), metavar='DIR',
+                           help='what relative unit directories are joined to (default: here)')
+    measuring.add_argument('--limit', type=float, default=RUN_LIMIT_SECONDS, metavar='SECONDS', help='per run')
+    measuring.add_argument('--logs', type=Path, metavar='DIR', help="keep each run's output here")
+    measuring.add_argument('--work', type=Path, metavar='DIR',
+                           help='keep the client, store and session here (default: a temporary directory, removed)')
+    measuring.add_argument('--json', type=Path, metavar='FILE', help='also write the JSON document here')
     builds = commands.add_parser('compare-builds', help='compare the test programs of two target directories')
     builds.add_argument('first', type=Path, metavar='A')
     builds.add_argument('second', type=Path, metavar='B')
@@ -486,6 +715,27 @@ def _units(arguments: argparse.Namespace) -> int:
         document = units_from_scripts(TestUnitClass(arguments.unit_class), shlex.split(arguments.start),
                                       arguments.paths)
     print(json.dumps(document.to_wire(), indent=2))
+    return 0
+
+
+def _measure(parser: argparse.ArgumentParser, arguments: argparse.Namespace) -> int:
+    text = sys.stdin.read() if arguments.units == '-' else Path(arguments.units).read_text()
+    document = load_units(text, arguments.units)
+    checkout: Path = arguments.checkout.absolute()
+    policy: Path = arguments.policy.absolute()
+    if not policy.is_file():
+        parser.error(f'the policy {policy} is not a file')
+    work = Path(tempfile.mkdtemp(prefix='df-trace-cost-')) if arguments.work is None else arguments.work.absolute()
+    if work.resolve().is_relative_to(checkout.resolve()):
+        parser.error(f'the work directory {work} lies in the checkout {checkout}; units would see it')
+    try:
+        measured = measure(document, Measuring(checkout, policy, work, arguments.limit, arguments.logs))
+    finally:
+        if arguments.work is None:
+            shutil.rmtree(work, ignore_errors=True)
+    if arguments.json is not None:
+        arguments.json.write_text(json.dumps(measured.to_wire(), indent=2) + '\n')
+    print(render_measurement(measured), end='')
     return 0
 
 
