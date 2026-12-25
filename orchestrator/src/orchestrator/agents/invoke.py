@@ -40,6 +40,7 @@ from shared.secret_env import agent_subprocess_env
 from shared.sysprompt_digest import sysprompt_sha
 from shared.uncalled_builtins import UNCALLED_BUILTIN_TOOLS
 
+from orchestrator.agent_cgroups import placement_kwargs
 from orchestrator.agents.agent_run_home import require_operator_home
 from orchestrator.agents.agy_backend import (
     AGY_SHUTDOWN_GRACE_SECS,
@@ -87,6 +88,7 @@ from orchestrator.agents.zcode_backend import (
 from orchestrator.mcp_connect_limit import apply_mcp_startup_env
 
 if TYPE_CHECKING:
+    from shared.cgroup_placement import CgroupPlacement
     from shared.sandbox.backends import ResolvedBackend
 
 logger = logging.getLogger(__name__)
@@ -201,6 +203,7 @@ async def invoke_agent(
     runner: CliRunner = run_cli_subprocess,
     canon_root: str = '',
     codex_auth: CodexAuth = CodexAuth.ANY,
+    placement: CgroupPlacement | None = None,
 ) -> AgentResult:
     """Invoke an agent via CLI and return structured result.
 
@@ -256,6 +259,9 @@ async def invoke_agent(
     *canon_root*, when set, is the canonical build path a sandboxed session
     sees its worktree at (``build_canon.root``, PRD C8); an unsandboxed
     launch ignores it.
+    *placement* (claude backend ONLY) puts the spawn in its own cgroup and
+    returns its reading on ``AgentResult.cgroup_resources``; the other
+    backends ignore it, so their rows' resource columns stay null.
     Every backend that takes *disallowed_tools* (all but gemini, which is
     never passed it) receives it with the uncalled built-ins
     (``shared/src/shared/uncalled_builtins.py::UNCALLED_BUILTIN_TOOLS``)
@@ -289,6 +295,7 @@ async def invoke_agent(
             required_mcp_servers=required_mcp_servers,
             runner=runner,
             canon_root=canon_root,
+            placement=placement,
         )
     elif backend == 'codex':
         return await _invoke_codex(
@@ -456,6 +463,7 @@ async def _invoke_claude_with_sandbox(
     required_mcp_servers: frozenset[str] = frozenset(),
     runner: CliRunner,
     canon_root: str = '',
+    placement: CgroupPlacement | None = None,
 ) -> AgentResult:
     """Invoke Claude Code CLI with optional bwrap sandboxing.
 
@@ -474,6 +482,7 @@ async def _invoke_claude_with_sandbox(
     # miss a dispatch site.  setdefault lets explicit caller values win.
     # claude_md_in_system_prompt: see shared/src/shared/claude_md_system_prompt.py.
     env_overrides = apply_bash_cwd_reset_env(apply_mcp_startup_env(env_overrides))
+    placement_kw = placement_kwargs(placement)
     if claude_md_in_system_prompt:
         system_prompt, env_overrides = await claude_md_dispatch(
             system_prompt, env_overrides, session_dir=cwd,
@@ -548,6 +557,7 @@ async def _invoke_claude_with_sandbox(
                         server_error_startup_grace_secs=server_error_startup_grace_secs,
                         required_mcp_servers=required_mcp_servers,
                     ),
+                    **placement_kw,
                 )
                 agent_result = parse_claude_output(
                     result,
@@ -585,6 +595,7 @@ async def _invoke_claude_with_sandbox(
         server_error_startup_grace_secs=server_error_startup_grace_secs,
         required_mcp_servers=required_mcp_servers,
         runner=runner,
+        **placement_kw,
     )
 
 

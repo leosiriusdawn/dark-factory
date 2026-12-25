@@ -57,6 +57,7 @@ from shared.task_priorities import DEFAULT_TIER, PINNED, PRIORITY_RANK, tier_tab
 from shared.watchdog_bounds import require_startup_extension_covers_grace
 from shared.yaml_memo import load_yaml_file
 
+from orchestrator.agent_cgroups_config import AgentCgroupsConfig
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.build_canon_config import BuildCanonConfig
@@ -6912,6 +6913,9 @@ class OrchestratorConfig(BaseSettings):
     # The known-red book (plans/rotating-merge-test-schedule-prd.md §6.11). Off by default.
     merge_known_red: MergeKnownRedConfig = Field(default_factory=MergeKnownRedConfig)
 
+    # Per-attempt agent cgroups (plans/per-consumer-resource-recording-prd.md D10). On by default.
+    agent_cgroups: AgentCgroupsConfig = Field(default_factory=AgentCgroupsConfig)
+
     # Agent-transcript archival (task 2742, plans/agent-transcript-archival-prd.md
     # alpha). An absent stanza yields the enabled-by-default instance; the
     # producer hook lives in TaskWorkflow._invoke's finally and resolves its
@@ -8517,6 +8521,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('leaf_owner_path', LeafOwnerPathConfig),
     # Build canon: read at each leg launch and agent launch, so a reload applies to the next one.
     _submodel_leaf_paths('build_canon', BuildCanonConfig),
+    # Read per spawn, so a reload applies from the next spawn; the sweep interval is restart-tier.
+    frozenset({'agent_cgroups.enabled'}),
     {
         # Steward grace
         'steward_completion_timeout',

@@ -69,6 +69,7 @@ from shared.cli_invoke import (
 from shared.proc_group import terminate_process_group
 from shared.process_cost import next_resume_prior
 
+from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agents.briefing import caller_agent_id
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
@@ -172,6 +173,7 @@ class TaskSteward:
         event_store: EventStore | None = None,
         cost_store: CostStore | None = None,
         shadow: StewardShadowSink | None = None,
+        agent_cgroups: AgentCgroups | None = None,
     ):
         self.task_id = task_id
         self.task = task
@@ -185,6 +187,8 @@ class TaskSteward:
         self.event_store = event_store
         self.cost_store = cost_store
         self._shadow = shadow
+        # Places each steward spawn in its own cgroup; an unprepared one places none.
+        self.agent_cgroups = AgentCgroups(config) if agent_cgroups is None else agent_cgroups
         # One lineage per instance: the steward shadow carries its session across exactly these L0s.
         self._lineage_id = uuid.uuid4().hex
 
@@ -1006,6 +1010,9 @@ class TaskSteward:
             kwargs['resume_session_id'] = self._session_id
             if self._session_reported_total_usd is not None:
                 kwargs['resume_prior_total_cost_usd'] = self._session_reported_total_usd
+        kwargs.update(placement_kwargs(
+            self.agent_cgroups.placement_for(task_id=self.task_id, role=STEWARD.name)
+        ))
         armed = kwargs.get('resume_session_id')
 
         # `backend` below reaches invoke_agent: invoke_with_cap_retry forwards

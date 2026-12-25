@@ -47,6 +47,7 @@ from shared.task_submit import SubmitOutcome, SubmittedTask
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator import flake_debt_drain
+from orchestrator.agent_cgroups_config import AgentCgroupsConfig
 from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
 from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
 from orchestrator.config import OrchestratorConfig
@@ -138,6 +139,7 @@ _CANONICAL_ORDER = [
     'merge-test-schedule-fit',
     'known-red-tick',
     'known-red-search',
+    'agent-cgroup-sweep',
     'shadow-settle',
 ]
 
@@ -251,6 +253,22 @@ class TestLifecycleRegistrationOrder:
         assert harness._lifecycle is not None
         names = [s.name for s in harness._lifecycle.services]
         assert names == [n for n in _CANONICAL_ORDER if n != 'task-meta-gc']
+
+    @pytest.mark.asyncio
+    async def test_the_agent_cgroup_sweep_runs_at_its_interval_and_is_a_no_op_unsplit(
+        self, tmp_path: Path,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, agent_cgroups=AgentCgroupsConfig(sweep_interval_secs=123.0))
+        harness = Harness(config)
+        [sweep] = [s for s in harness.lifecycle_services() if s.name == 'agent-cgroup-sweep']
+        assert isinstance(sweep, BackgroundService)
+        assert sweep.interval_secs == 123.0
+
+        with patch.object(harness.agent_cgroups, 'sweep', wraps=harness.agent_cgroups.sweep) as swept:
+            await sweep.pass_fn()
+
+        swept.assert_called_once_with()
+        assert harness.agent_cgroups.sweep() is None
 
     @pytest.mark.asyncio
     async def test_a_scheduled_deploy_settle_pass_without_a_queue_warns(

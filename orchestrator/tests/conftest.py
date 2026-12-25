@@ -114,6 +114,7 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
+    AgentCgroupsConfig,
     BuildCanonConfig,
     EscalationConfig,
     FusedMemoryConfig,
@@ -1146,7 +1147,7 @@ def make_steward(tmp_path: Path):
         below (``test_steward.py``'s ``steward_max_attempts=1`` rides this channel)
       - ``task`` — the task dict; ``task_id`` is derived from ``task['id']`` so
         the two can never disagree
-      - ``event_store`` / ``cost_store`` / ``shadow`` — forwarded verbatim
+      - ``event_store`` / ``cost_store`` / ``shadow`` / ``agent_cgroups`` — forwarded verbatim
       - ``escalation_queue`` — substitutes a caller-built queue (e.g. a real
         filesystem-backed ``EscalationQueue``) for the mock one; when supplied,
         no mock queue is built and the caller's own ``queue_dir`` is left alone
@@ -1198,6 +1199,7 @@ def make_steward(tmp_path: Path):
         cost_store=None,
         escalation_queue=None,
         shadow=None,
+        agent_cgroups=None,
     ):
         from orchestrator.steward import TaskSteward
 
@@ -1292,6 +1294,7 @@ def make_steward(tmp_path: Path):
             event_store=event_store,
             cost_store=cost_store,
             shadow=shadow,
+            agent_cgroups=agent_cgroups,
         )
 
     return _make
@@ -1422,6 +1425,8 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # Always-on services (task 5344): no enable gate, so the interval must be real.
     config.merge_heartbeat_interval_secs = 15.0
     config.stale_service_restart_interval_secs = 15.0
+    # The agent-cgroup sweep is always registered, so its interval must be real.
+    config.agent_cgroups = AgentCgroupsConfig()
     give_lane_timing_inputs(config)
     point_harness_stores_at(config, tmp_path)
     # Production default (task 4757). Unassigned, TaskWorkflow._invoke would
