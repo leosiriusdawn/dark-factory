@@ -8106,12 +8106,14 @@ def test_delegate_fm_restart_argv_shape(monkeypatch: pytest.MonkeyPatch) -> None
         (a for a in argv if "restart-fused-memory.sh" in a), None
     )
     assert payload is not None, f"argv must carry a restart-fused-memory.sh payload: {argv}"
+    wdog_file = wdog.__file__
+    assert wdog_file is not None, "the watchdog module must be loaded from a file"
     assert shlex.split(payload) == [
         os.path.join(wdog.REPO_DIR, "scripts", "restart-fused-memory.sh"),
         "--drain",
         "&&",
         sys.executable,
-        os.path.abspath(wdog.__file__),
+        os.path.abspath(wdog_file),
         "--stamp-fm-deploy-clock",
     ], f"payload must be `restart-fused-memory.sh --drain && <self> --stamp-fm-deploy-clock`: {payload!r}"
 
