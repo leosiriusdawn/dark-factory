@@ -1,0 +1,30 @@
+{
+  "task_id": "11735",
+  "reason": "A verify host a config reload retires must never take a drift leg: _unclaimable_because gains a 'retiring' guard and _claim_remote turns the allocator's HostRetired into a held leg (plans/verify-host-roster-and-rented-trial-prd.md \u00a76.3, hazards \u00a78). Net-additive behaviour, not a refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py",
+      "baseline": 68,
+      "current": 70
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py::DriftCheck::_claim_remote",
+      "baseline": 1,
+      "current": 2
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/drift.py::_unclaimable_because",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7317,
+      "current": 7319
+    }
+  ]
+}
