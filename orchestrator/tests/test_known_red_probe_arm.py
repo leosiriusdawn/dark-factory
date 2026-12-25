@@ -300,6 +300,14 @@ CROSS_MODULE_DEFECT = 'followup:15254:3d2f3f4729ba382a'
 #: Module a's check, and the line both module a's red and main print for a failure under the same relative id.
 A_CHECK = FileCheck(Check(CheckKind.TEST, None, 'tests/test_x.py::test_y'), 'a/tests/test_x.py')
 PRINTED_RELATIVE = 'FAILED tests/test_x.py::test_y - AssertionError'
+MAIN_FAILING_RELATIVE = replace(
+    MAIN_FAILING_V1, test_output=f'{PRINTED_RELATIVE}\n1 failed in 1.00s\n', cause_hint=PRINTED_RELATIVE,
+)
+MODULE_A = ModuleConfig('a', 'pytest tests', None, None)
+MODULE_B = ModuleConfig('b', 'pytest tests', None, None)
+B_TEST_Y = 'b/tests/test_x.py::test_y'
+#: The relative path ``tests/test_x.py`` under both modules, so the confirm gate's attribution is ambiguous.
+TEST_X_IN_BOTH = ('a/tests/test_x.py', 'b/tests/test_x.py')
 
 
 def _module_a_red() -> VerifyResult:
@@ -369,24 +377,48 @@ class TestAProbeArmsOnlyWhatMainFailed:
 
     @pytest.mark.defect(CROSS_MODULE_DEFECT)
     async def test_another_modules_failure_under_the_same_relative_id_arms_nothing(self, scenes) -> None:
-        scene = await scenes(
-            verify_admission_enabled=False,
-            module_configs=[ModuleConfig('a', 'pytest tests', None, None), ModuleConfig('b', 'pytest tests', None, None)],
-        )
+        scene = await scenes(verify_admission_enabled=False, module_configs=[MODULE_A, MODULE_B])
         scene.runner.problem = TreeProblem.OVER_BUDGET
-        main = replace(
-            MAIN_FAILING_V1, test_output=f'{PRINTED_RELATIVE}\n1 failed in 1.00s\n', cause_hint=PRINTED_RELATIVE,
-        )
 
         outcome = await scene.red_probed_by_main(
-            _module_a_red(), A_CHECK, main=main, probe_files=['b/tests/test_x.py'],
-            main_ids={'b': ['b/tests/test_x.py::test_y']},
-            module_output={'b': 'FAILED b/tests/test_x.py::test_y - AssertionError\n1 failed\n'},
+            _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=['b/tests/test_x.py'],
+            main_ids={'b': [B_TEST_Y]}, module_output={'b': f'FAILED {B_TEST_Y} - AssertionError\n1 failed\n'},
         )
 
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert len(scene.book_scene.filer.breaks) == 1
         assert scene.entries() == {}
+
+    async def test_an_id_under_two_modules_rerun_in_the_other_module_arms_nothing(self, scenes, caplog) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.verify')
+        scene = await scenes(verify_admission_enabled=False, module_configs=[MODULE_B, MODULE_A])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+
+        outcome = await scene.red_probed_by_main(
+            _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=TEST_X_IN_BOTH,
+            main_ids={'b': [B_TEST_Y]}, module_output={'b': f'FAILED {B_TEST_Y} - AssertionError\n1 failed\n'},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert len(scene.book_scene.filer.breaks) == 1
+        assert scene.entries() == {}
+        assert "using 'b'" in caplog.text
+
+    async def test_an_id_under_two_modules_arms_the_check_of_the_module_rerun_first(self, scenes, caplog) -> None:
+        """``verify.py::_group_node_ids_by_subproject``'s first candidate picks the module, not main's output."""
+        caplog.set_level(logging.WARNING, logger='orchestrator.verify')
+        scene = await scenes(verify_admission_enabled=False, module_configs=[MODULE_A, MODULE_B])
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+        a_test_y = _run_id(A_CHECK)
+
+        outcome = await scene.red_probed_by_main(
+            _module_a_red(), A_CHECK, main=MAIN_FAILING_RELATIVE, probe_files=TEST_X_IN_BOTH,
+            main_ids={'a': [a_test_y]}, module_output={'a': f'FAILED {a_test_y} - AssertionError\n1 failed\n'},
+        )
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert scene.entries()[A_CHECK].armed_by is ArmSource.PROBE
+        assert "using 'a'" in caplog.text
 
     @pytest.mark.defect(PROBE_ARM_DEFECT)
     async def test_a_signature_cache_hit_confirms_but_arms_nothing(self, scenes, caplog) -> None:
