@@ -37,6 +37,8 @@ from shared.fleet_coordination import FM_DEPLOY_CLOCK, SUPERVISION_STATE, LeaseS
 from shared.testing_fleet_lease import hold_sweep_lock
 from systemd_doubles import recording_journal
 
+pytestmark = pytest.mark.whole_tree_guard
+
 REPO_ROOT = Path(__file__).parents[2]
 SPEC = TierSpec(
     name="fused-memory",

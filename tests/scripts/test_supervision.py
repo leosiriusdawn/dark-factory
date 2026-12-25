@@ -52,6 +52,8 @@ from shared.fleet_coordination import (
     describe,
 )
 
+pytestmark = pytest.mark.whole_tree_guard
+
 TIER = "fused-memory"
 FM_UNIT = "fused-memory.service"
 ALIVE = "http://127.0.0.1:8002/alive"
