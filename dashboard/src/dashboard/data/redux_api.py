@@ -777,6 +777,7 @@ def shape_costs(
     trend: Mapping[str, Iterable[Mapping[str, Any]]],
     events: Iterable[Mapping[str, Any]],
     by_model_role: Mapping[str, Any] | None = None,
+    provider_health: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Reduce per-project aggregator output to the flat ``COSTS`` shape.
 
@@ -793,6 +794,11 @@ def shape_costs(
     (the default — no per-project DBs, or the caller predates task 2534)
     renders as the empty-but-well-formed ``{'rows': [], 'turn_cap_saturation':
     {}}`` block.
+
+    ``provider_health`` is the (already cross-DB-merged)
+    ``dashboard.data.provider_health.read_api_error_series`` output, threaded
+    through as-is.  ``None`` means no runs DB was readable, and stays ``null``
+    on the wire so the strip never renders a read fault as a quiet provider.
     """
     # ── summary ──
     total = sum(float(p.get('total_spend') or 0.0) for p in summary.values())
@@ -940,6 +946,7 @@ def shape_costs(
         'trend': trend_block,
         'events': events_list,
         'by_model_role': by_model_role_block,
+        'provider_health': provider_health,
     }}
 
 
