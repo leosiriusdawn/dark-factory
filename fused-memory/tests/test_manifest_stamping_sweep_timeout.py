@@ -22,7 +22,7 @@ from shared.delivered_check import DEFAULT_SWEEP_CHECK_TIMEOUT_SECS
 
 from fused_memory.server.manifest_stamping import stamp_capability_manifests
 
-pytestmark = [pytest.mark.medium]
+pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
 _PRD_STEM = 'sweep'
 _LABEL = 'alpha'
