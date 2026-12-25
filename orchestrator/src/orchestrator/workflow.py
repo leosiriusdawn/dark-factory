@@ -3013,10 +3013,9 @@ class TaskWorkflow:
         None instead of recovering when the diff is empty).
 
         Sibling keys such as ``memory_hints`` and ``_causation_id`` (added by
-        Stage-2 reconciliation after the workflow loaded ``self.task``) are
-        preserved via the ``_merge_fresh_metadata`` read-modify-write; a
-        pre-fix bare ``{'files': files}`` write clobbered them under a
-        whole-blob replace.
+        Stage-2 reconciliation after the workflow loaded ``self.task``)
+        survive because the write is a narrow merge of ``files`` alone, per
+        :meth:`_merge_fresh_metadata`.
 
         Directory-shaped entries from the merge diff (extension-less files like
         ``Dockerfile``, or non-allowlisted dotfiles like ``.gitignore``) are
@@ -3043,8 +3042,9 @@ class TaskWorkflow:
             log_context='done metadata files reconcile',
         )
         # Same merge policy as _merge_fresh_metadata: an unreadable backend
-        # (None) falls back to in-memory metadata for the write, never for
-        # the stamp's record of what the write overwrites.
+        # (None) falls back to in-memory metadata for the mirror and the
+        # files=None fallback, never for the stamp's record of what the write
+        # overwrites.
         merged = {**(self.task.get('metadata') or {}), **(backend or {})}
         if landed is not None:
             recorded = None if backend is None else declared_files(backend)
@@ -3061,10 +3061,11 @@ class TaskWorkflow:
     async def _persist_metadata_files(
         self, files: list[str] | None, *, log_context: str,
     ) -> list[str] | None:
-        """Read-modify-write ``metadata.files`` through :meth:`_merge_fresh_metadata`.
+        """Persist ``metadata.files`` through :meth:`_write_metadata_files`.
 
-        Sibling keys (``memory_hints``, ``_causation_id``) survive and backend
-        keys win on collision; the write itself is :meth:`_write_metadata_files`.
+        The :meth:`_merge_fresh_metadata` read supplies the ``files=None``
+        keep-what-the-backend-has fallback and the in-memory mirror, in which
+        backend keys win on collision; it is not the payload.
         """
         merged = await self._merge_fresh_metadata(
             self.task.get('metadata') or {}, log_context=log_context,
@@ -3076,27 +3077,31 @@ class TaskWorkflow:
     ) -> list[str] | None:
         """The one orchestrator-side write seam for ``metadata.files``.
 
-        *merged* is a fresh :meth:`_merge_fresh_metadata` read.  ``files=None``
-        means "uncomputable here; keep what the backend has".  The chosen list
-        is sanitized to file-level paths (``sanitize_files_for_persist``).
-        ``self.task['metadata']`` mirrors the payload only once the write lands,
-        so in-session reads never see a record the backend refused.  Any other
+        *merged* is a fresh :meth:`_merge_fresh_metadata` read.  It supplies the
+        ``files=None`` fallback ("uncomputable here; keep what the backend
+        has") and the in-memory mirror; it is not the payload, which is a
+        narrow merge of ``files`` alone.  The chosen list is sanitized to
+        file-level paths (``sanitize_files_for_persist``).
+        ``self.task['metadata']`` mirrors the write only once it lands, so
+        in-session reads never see a record the backend refused.  Any other
         exception propagates: each caller owns its failure policy.
         Returns the persisted list, or None (logged at WARNING with the
         failure's reason) when the write did not land.
         """
         chosen = (merged.get('files') or []) if files is None else files
-        merged['files'] = sanitize_files_for_persist(chosen)
+        sanitized = sanitize_files_for_persist(chosen)
         try:
-            await self.scheduler.update_task(self.task_id, merged, metadata_mode='merge')
+            await self.scheduler.update_task(
+                self.task_id, {'files': sanitized}, metadata_mode='merge',
+            )
         except MetadataWriteFailed as exc:
             logger.warning(
                 'Task %s: metadata.files=%s write did not land: %s',
-                self.task_id, merged['files'], exc,
+                self.task_id, sanitized, exc,
             )
             return None
-        self.task['metadata'] = merged
-        return merged['files']
+        self.task['metadata'] = {**merged, 'files': sanitized}
+        return sanitized
 
     def _stamp_landed_scope(
         self, landed: list[str], *, recorded: list[str] | None,
