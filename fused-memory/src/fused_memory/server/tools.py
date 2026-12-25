@@ -21,8 +21,10 @@ from graphiti_core.errors import EdgeNotFoundError
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field, StrictBool
 from shared.agent_identity import AgentIdentity, parse_agent_identity
+from shared.declared_checks import DELIVERED_CHECKS_METADATA_KEY
 from shared.defects import DeclareEvent, MalformedDefectRef, OutcomeEvent
 from shared.delivered_check_polarity import extract_delivered_checks
+from shared.delivered_check_siblings import NO_SIBLINGS
 from shared.locking import directory_locks
 from shared.mcp_envelope import error_envelope, wire_error_type
 from shared.pin_vocab import PinActor
@@ -116,6 +118,7 @@ from fused_memory.middleware.delivered_check_polarity_gate import (
     gate_submission,
     gate_update,
     lint_checks,
+    read_sibling_claims,
     with_polarity_warnings,
 )
 from fused_memory.middleware.delivered_checks_guard import delivered_checks_error
@@ -11710,7 +11713,9 @@ def create_mcp_server(
         and the payload names each offending check, its diagnosis code
         (``vacuous_present`` / ``vacuous_absent`` / ``filename_shaped`` /
         ``unevaluable_descriptor``, plus the ``vacuous_present_self_referential``
-        and ``vacuous_present_comment_only`` refinements) and the remedy. Repair
+        and ``vacuous_present_comment_only`` refinements, and
+        ``substrate_not_green`` for a ``role='substrate'`` check that does not
+        hold at the authoring tree) and the remedy. Repair
         the descriptor and re-commit; ``shared.delivered_check_polarity`` holds
         the rules, ``fused_memory.middleware.delivered_check_polarity_gate`` the
         write-path gate every task write shares, and ``docs/task-authoring.md``
@@ -11726,9 +11731,12 @@ def create_mcp_server(
         could not be evaluated at all (no git, root not a repo, unresolvable
         ref) is neither rejected nor silently passed: it is reported under the
         ``delivered_check_warnings`` response key, alongside the non-blocking
-        ``absent_overbroad`` and ``filename_self_scoped`` warnings (each is
-        genuinely undecidable at authoring time, so it is advisory by
-        design). Each entry is ``{task_id, name, code, severity, message}``.
+        ``absent_overbroad``, ``absent_overbroad_sibling``,
+        ``present_anchor_moved_by_sibling`` and ``filename_self_scoped``
+        warnings (each is genuinely undecidable at authoring time, so it is
+        advisory by design). For the two sibling codes the lint consults the
+        ``expect=absent`` descriptors of the project's other non-terminal
+        tasks, batch members included; a task is never its own sibling. Each entry is ``{task_id, name, code, severity, message}``.
         Like ``manifest_stamping``, the key is attached ONLY when non-empty,
         so a clean batch's response is byte-identical to the pre-gate one.
 
@@ -11810,6 +11818,23 @@ def create_mcp_server(
         # lock-charter rejection. Rules and rationale:
         # fused_memory.middleware.delivered_check_polarity_gate.
         polarity_warnings: list[dict[str, Any]] = []
+        # The other open tasks' removal claims (task 7150), read once and only
+        # when a released batch carries checks; a failed read judges without.
+        siblings = NO_SIBLINGS
+        if target_status == 'pending' and any(
+            extract_delivered_checks(task.get('metadata') if isinstance(task, dict) else None)
+            for task in tasks_data
+        ):
+            siblings = await read_sibling_claims(
+                lambda limit, offset: task_interceptor.find_tasks_by_metadata(
+                    project_root,
+                    DELIVERED_CHECKS_METADATA_KEY,
+                    statuses=sorted(s.value for s in ACTIVE),
+                    limit=limit,
+                    offset=offset,
+                    include_value=True,
+                )
+            )
         for tid, task in zip(ids, tasks_data, strict=False):
             meta = task.get('metadata') if isinstance(task, dict) else None
             dirs = directory_locks(extract_files(meta))
@@ -11824,6 +11849,7 @@ def create_mcp_server(
                 files=extract_files(meta),
                 project_root=project_root,
                 task_id=tid,
+                siblings=siblings,
             )
             if verdict.rejection is not None:
                 return verdict.rejection

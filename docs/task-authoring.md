@@ -643,6 +643,10 @@ per-kind fields are mutually exclusive and cross-validated):
   # any kind — the dated claim a world-claim check rests on; never part of
   # the verdict (see "Dated premises on world-claim checks" below)
   premise: {stated: str, as_of: "YYYY-MM-DD"},  # optional, any kind
+
+  # any kind — what the check asserts: a deliverable or a precondition
+  # (see "Producer and substrate checks" below)
+  role: "producer" | "substrate",  # optional, any kind; default producer
 }
 ```
 
@@ -653,6 +657,26 @@ listed entry must exist for `expect: "present"`, every one must be gone for
 `expect: "absent"`. `script` is the escape hatch for capabilities that can't
 be expressed as either, at the cost of running against the working checkout
 rather than a materialized `main` tree.
+
+**Producer and substrate checks**
+
+A check's `role` says what it asserts:
+
+- A **producer** check (the default) asserts something this task delivers.
+  It must fail at the authoring tree and pass once the producer lands. That
+  is the one rule the 2x2 below enforces.
+- A **substrate** check asserts a precondition the task relies on, never a
+  deliverable, so it is green by design. Its sidecar capability's verdict
+  must be `PASS`, and the schema enforces that
+  (`shared/src/shared/capability_manifest.py::ManifestCapability`). Declare
+  it `role: substrate`. The gate then requires it to be green at authoring
+  and rejects it as `substrate_not_green` when it is not. The stamper and the
+  manifest re-sync refuse to copy it, as they do every reject.
+
+At runtime both roles gate alike. A substrate check that fails at runtime
+held at authoring, so its failure is the precondition regressing; its
+escalation carries no `AUTHORING DIAGNOSIS`. The specimen is the reify
+clerk-seat refusal.
 
 **Non-vacuity: a delivered_check must FAIL when you write it**
 
@@ -665,7 +689,8 @@ decidable at authoring time with nothing but the manifest and git. The lint
 reads `main` — the ref the runtime gate reads
 (`shared/src/shared/delivered_check_polarity.py::GATE_REF`) — never the
 checkout's `HEAD`, which may sit on another branch; where `main` does not
-resolve, every check is reported `unevaluable` rather than judged:
+resolve, every check is reported `unevaluable` rather than judged. For
+producer checks:
 
 | | `expect: present` | `expect: absent` |
 |---|---|---|
@@ -683,7 +708,7 @@ unguarded. The opposite failure is worse — a check that can *never* go green
 blocks its dependent forever, and at runtime that is indistinguishable from a
 genuinely undelivered capability.
 
-**Reject codes** (all eight block; the `_self_referential` and `_comment_only`
+**Reject codes** (all nine block; the `_self_referential` and `_comment_only`
 entries are diagnostic refinements of `vacuous_present` for grep, not separate
 gates):
 
@@ -696,13 +721,16 @@ gates):
 | `filename_shaped` | `kind: grep`, `expect: present` pattern has zero content matches and either names a tracked **filename**, or is exactly the basename or stem of a file the task declares in `metadata.files` inside the check's `paths` (the file need not exist yet); a `paths` naming nothing but that declared file is the `filename_self_scoped` warn instead | task **3536**'s `test_workflow_merge_gating_strand` — authored before 3536 created that module, and a test module does not mention its own name, so `git grep` (which reads *contents*) could never see it. The rejection names the `kind: "path"` descriptor that says what was meant (see *Choosing a descriptor*) |
 | `shim_path` | a `kind: grep`, `expect: present` check whose `paths` names a `.py` file that rebinds `sys.modules[__name__]`: an alias shim, so the code it asserts lives elsewhere | task **5036** left `orchestrator/src/orchestrator/merge_queue.py`, `landing_evidence.py`, `merge_gates.py` and others as 12-line shims over `orchestrator/merge_lane/`, stranding checks of 2886, 2887, 4033, 4646–4648, 4651, 4652, 4830 and 5388 |
 | `removed_path` | an `expect: present` grep or path check naming a path a mainline (first-parent) commit deleted or moved away; the message names that commit | the move-shaped twin of `shim_path`: the path can never reappear unless someone re-creates it |
+| `substrate_not_green` | a `role: substrate` check does not hold at the authoring tree (the pattern or path it asserts present is missing, or the one it asserts absent is there) | a substrate check is green by design, so red at authoring means the precondition is absent (record the capability `FAIL`, or make it a producer check) or the descriptor is wrong |
 | `unevaluable_descriptor` | git cannot evaluate the descriptor at a ref that resolves: an ERE `git grep -E` rejects (`foo(`, `a{1,99999}`), or an absolute, `..` or bad-magic pathspec. The finding carries git's own error line | at runtime the check is `ERRORED` on every pass and holds its dependent forever; measured on git 2.43, each of these exits 128 once `main` resolves |
 
 **Warn codes** (reported, never blocking):
 
 | Code | What fired | Why it is not a reject |
 |---|---|---|
-| `absent_overbroad` | an `expect: absent` pattern also matches files outside the task's declared `metadata.files` | genuinely undecidable at authoring time — task **3534**'s pattern legitimately matched inside the very file it owned. On a hard gate a false reject costs more than a missed catch |
+| `absent_overbroad` | an `expect: absent` pattern also matches files outside the task's declared `metadata.files` | genuinely undecidable at authoring time — task **3534**'s pattern legitimately matched inside the very file it owned. On a hard gate a false reject costs more than a missed catch. Specimen: SCP task **1205**, whose whole-package pattern also matched a `def` another stream keeps |
+| `absent_overbroad_sibling` | every match of an `expect: absent` pattern outside the task's declared files is removed by another open task's own `expect: absent` check (it deletes the file, or retires the line) | the check goes green only after that task lands, which is an ordering the author may already have chosen. Add a dependency on the named task, or narrow `paths` |
+| `present_anchor_moved_by_sibling` | another open task's `kind: path`, `expect: absent` check deletes a path (or a directory above it) that this `expect: present` check is scoped to | if that task lands first the check can never go green, but it may land second. Re-path the check to where the code will live, or order the tasks. Specimen: reify's moved-file corrections |
 | `filename_self_scoped` | a `kind: grep`, `expect: present` pattern names a declared file and every `paths` entry IS that file, so the grep goes green only if the file names itself | true for a component or class that defines its own name, often false for a module or test file, and nothing at authoring time tells the two apart. Measured on SCP tasks 209, 448, 453, 470, 474 and 475; `consent_enums.py` is the shape where it fails. Prefer the symbol the producer defines, or `kind: "path"` |
 
 **The standing authoring preference.** Assert the **new** symbol positively
@@ -730,7 +758,10 @@ that genuinely re-creates a removed file scopes a grep to its parent directory.
 **Where it is enforced.** Every write that introduces or changes a
 delivered_check, through one gate
 (`fused-memory/src/fused_memory/middleware/delivered_check_polarity_gate.py`),
-with two deliberately different contracts:
+with two deliberately different contracts. Only `commit_planning` consults the
+`expect: absent` descriptors of the project's other non-terminal tasks, which
+the two sibling warn codes need (a sibling's `metadata.files` is not a delete
+declaration); the other entry points and the stamper judge without siblings.
 
 - **Live-agent writes REJECT**: the caller can fix the metadata and retry. A
   reject-tier finding returns `error_type: "DeliveredCheckPolarityViolation"`

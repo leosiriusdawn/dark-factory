@@ -33,6 +33,7 @@ from pydantic import (
     model_validator,
 )
 
+from shared.declared_checks import SUBSTRATE
 from shared.delivered_check import (
     MECHANICAL_CHECK_KINDS,
     CheckFieldsBase,
@@ -278,6 +279,10 @@ class DeliveredCheck(CheckFieldsBase):
     ``stamp_capability_manifests`` run at authoring time (task 3500). Authors
     hitting a ``DeliveredCheckPolarityViolation`` should read that module's
     docstring, not this one.
+
+    ``role`` (from :class:`CheckFieldsBase`) says whether the check is a
+    PRODUCER deliverable or a SUBSTRATE precondition; ``docs/task-authoring.md``
+    §3.3 holds the rule each must meet.
     """
 
     kind: Literal['grep', 'script', 'path', 'manual']
@@ -305,7 +310,9 @@ class ManifestCapability(BaseModel):
     ``verdict`` is the authoring-time G3/G6 verdict; PASS is required to
     queue (enforced upstream of this schema, not here). ``delivered_check``
     is optional — omitted (or ``kind='manual'``) excludes the capability
-    from the automated gate.
+    from the automated gate. A ``role='substrate'`` check asserts a
+    precondition that already holds, so its capability's verdict must be
+    PASS, and this model enforces that (``docs/task-authoring.md`` §3.3).
 
     The ``verdict`` vocabulary is closed and three-valued:
 
@@ -349,6 +356,18 @@ class ManifestCapability(BaseModel):
     binding: str
     verdict: Literal['PASS', 'FAIL', 'OPEN']
     delivered_check: DeliveredCheck | None = None
+
+    @model_validator(mode='after')
+    def _check_substrate_verdict(self) -> ManifestCapability:
+        check = self.delivered_check
+        if check is not None and check.role == SUBSTRATE and self.verdict != 'PASS':
+            raise ValueError(
+                f'ManifestCapability {self.name!r}: verdict {self.verdict!r} on a '
+                "role='substrate' delivered_check; a substrate check asserts a precondition "
+                'that already holds, so its verdict must be PASS. Record an absent '
+                'capability as a producer check instead (docs/task-authoring.md §3.3).'
+            )
+        return self
 
 
 class ManifestTask(BaseModel):

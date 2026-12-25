@@ -1492,6 +1492,74 @@ def _capability(name: str, check: DeliveredCheck | None) -> ManifestCapability:
     return ManifestCapability(name=name, binding='b', verdict='PASS', delivered_check=check)
 
 
+class TestDescriptorRole:
+    """``role``: a PRODUCER deliverable or a SUBSTRATE precondition (docs/task-authoring.md §3.3)."""
+
+    RAW = {
+        'grep': {'kind': 'grep', 'pattern': 'Foo', 'expect': 'present'},
+        'path': {'kind': 'path', 'expect': 'present', 'paths': ['a.py']},
+        'script': {'kind': 'script', 'script': 'scripts/x.sh', 'timeout_secs': 30},
+    }
+
+    @pytest.mark.parametrize('kind', ['grep', 'path', 'script'])
+    @pytest.mark.parametrize('role', ['producer', 'substrate'])
+    @pytest.mark.parametrize('model', [DeliveredCheck, DeliveredCheckMeta], ids=['sidecar', 'meta'])
+    def test_every_mechanical_kind_accepts_both_roles(self, model, role, kind):
+        raw = {**self.RAW[kind], 'role': role}
+        if model is DeliveredCheckMeta:
+            raw['name'] = 'c'
+        assert model.model_validate(raw).role == role
+
+    @pytest.mark.parametrize(
+        ('model', 'raw'),
+        [(DeliveredCheck, RAW['grep']), (DeliveredCheckMeta, {**RAW['grep'], 'name': 'c'})],
+        ids=['sidecar', 'meta'],
+    )
+    def test_an_unknown_role_is_rejected_at_the_role(self, model, raw):
+        with pytest.raises(ValidationError) as exc_info:
+            model.model_validate({**raw, 'role': 'deliverable'})
+        assert exc_info.value.errors()[0]['loc'][0] == 'role'
+
+    @pytest.mark.parametrize('role', [{}, {'role': 'producer'}], ids=['absent', 'explicit'])
+    def test_a_producer_dump_omits_the_role(self, role):
+        assert 'role' not in DeliveredCheckMeta.model_validate({**_GREP_ENTRY, **role}).model_dump()
+        assert 'role' not in DeliveredCheck.model_validate({**self.RAW['grep'], **role}).model_dump()
+
+    def test_a_substrate_dump_keeps_the_role(self):
+        entry = {**_GREP_ENTRY, 'role': 'substrate'}
+        assert DeliveredCheckMeta.model_validate(entry).model_dump()['role'] == 'substrate'
+
+    def test_an_explicit_producer_digests_like_an_absent_role(self):
+        explicit = {**_GREP_ENTRY, 'role': 'producer'}
+        assert canonical_check_entries([explicit]) == canonical_check_entries([_GREP_ENTRY])
+        assert checks_digest([explicit]) == checks_digest([_GREP_ENTRY])
+        assert checks_digest([{**_GREP_ENTRY, 'role': 'substrate'}]) != checks_digest([_GREP_ENTRY])
+
+    def test_mechanical_check_entries_carries_a_substrate_role(self):
+        check = DeliveredCheck.model_validate({**self.RAW['path'], 'role': 'substrate'})
+        block = ManifestTask(label='α', capabilities=[_capability('floor', check)])
+        assert mechanical_check_entries(block)[0]['role'] == 'substrate'
+
+    def test_predicate_of_accepts_a_role(self):
+        entry = {**_GREP_ENTRY, 'role': 'substrate'}
+        assert DeliveredCheckMeta.predicate_of(entry).role == 'substrate'
+
+    @pytest.mark.parametrize('verdict', ['FAIL', 'OPEN'])
+    def test_a_substrate_check_requires_a_pass_verdict(self, verdict):
+        check = DeliveredCheck.model_validate({**self.RAW['grep'], 'role': 'substrate'})
+        with pytest.raises(ValidationError, match='substrate'):
+            ManifestCapability(name='floor', binding='b', verdict=verdict, delivered_check=check)
+
+    @pytest.mark.parametrize(
+        ('role', 'verdict'),
+        [('substrate', 'PASS'), ('producer', 'PASS'), ('producer', 'FAIL'), ('producer', 'OPEN')],
+    )
+    def test_pass_validates_either_role_and_a_producer_keeps_every_verdict(self, role, verdict):
+        check = DeliveredCheck.model_validate({**self.RAW['grep'], 'role': role})
+        capability = ManifestCapability(name='c', binding='b', verdict=verdict, delivered_check=check)
+        assert capability.verdict == verdict
+
+
 class TestMechanicalCheckEntries:
     """mechanical_check_entries — the one per-label sidecar → metadata copy rule."""
 

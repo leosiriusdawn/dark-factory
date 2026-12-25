@@ -1365,3 +1365,92 @@ class TestReferenceTreeIsTheGateRef:
         )
 
         assert findings == []
+
+
+# ---------------------------------------------------------------------------
+# TestSubstrateRole (task 7150 — step-3 RED / step-4 GREEN)
+# ---------------------------------------------------------------------------
+
+
+class TestSubstrateRole:
+    """A ``role='substrate'`` check inverts the producer 2x2: it asserts a
+    precondition the task relies on, so it must already hold at authoring,
+    and a miss is ``substrate_not_green`` (docs/task-authoring.md §3.3)."""
+
+    def _lint(self, check: dict[str, object], root: Path) -> list[CheckFinding]:
+        return lint_delivered_checks([check], files=['src/producer.py'], repo_root=root, ref='HEAD')
+
+    @staticmethod
+    def _codes(findings: list[CheckFinding]) -> list[tuple[str, str]]:
+        return [(f.severity, f.code) for f in findings]
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            _grep_check(role='substrate'),
+            _grep_check(role='substrate', pattern='not_yet_landed_symbol', expect='absent'),
+            _path_check(role='substrate'),
+            _path_check(role='substrate', expect='absent', paths=['src/new_module.py']),
+        ],
+        ids=['grep-present-matches', 'grep-absent-no-match', 'path-present-exists', 'path-absent-gone'],
+    )
+    def test_a_substrate_green_at_authoring_is_accepted(self, authoring_repo, check):
+        assert self._lint(check, authoring_repo) == []
+
+    @pytest.mark.parametrize(
+        'check',
+        [
+            _grep_check(role='substrate', pattern='not_yet_landed_symbol'),
+            _grep_check(role='substrate', expect='absent'),
+            _path_check(role='substrate', paths=['src/new_module.py']),
+            _path_check(role='substrate', expect='absent'),
+        ],
+        ids=['grep-present-no-match', 'grep-absent-matches', 'path-present-missing', 'path-absent-exists'],
+    )
+    def test_a_substrate_red_at_authoring_is_rejected(self, authoring_repo, check):
+        findings = self._lint({**check, 'name': 'floor'}, authoring_repo)
+
+        assert self._codes(findings) == [('reject', 'substrate_not_green')]
+        assert findings[0].check_name == 'floor'
+        assert 'substrate' in findings[0].message
+
+    def test_the_substrate_reject_enters_polarity_error(self, authoring_repo):
+        findings = self._lint(
+            _grep_check(name='floor', role='substrate', pattern='not_yet_landed_symbol'),
+            authoring_repo,
+        )
+
+        payload = polarity_error(findings, task_id='7150')
+
+        assert [c['code'] for c in payload['checks']] == ['substrate_not_green']
+        assert [c['name'] for c in payload['checks']] == ['floor']
+
+    @pytest.mark.parametrize('role', [{'role': 'producer'}, {}], ids=['explicit', 'absent'])
+    def test_the_producer_rule_is_unchanged(self, authoring_repo, role):
+        findings = self._lint(_grep_check(**role), authoring_repo)
+
+        assert self._codes(findings) == [('reject', 'vacuous_present')]
+
+    @pytest.mark.parametrize(
+        ('check', 'code'),
+        [
+            (_grep_check(), 'vacuous_present'),
+            (_grep_check(pattern='not_yet_landed_symbol', expect='absent'), 'vacuous_absent'),
+            (_path_check(), 'vacuous_present'),
+            (_path_check(expect='absent', paths=['src/new_module.py']), 'vacuous_absent'),
+        ],
+        ids=['grep-present', 'grep-absent', 'path-present', 'path-absent'],
+    )
+    def test_the_vacuous_messages_point_at_the_substrate_role(self, authoring_repo, check, code):
+        findings = self._lint(check, authoring_repo)
+
+        assert self._codes(findings) == [('reject', code)]
+        assert 'substrate' in findings[0].message
+
+    def test_an_unevaluable_substrate_stays_errored(self, tmp_path):
+        not_a_repo = tmp_path / 'not-a-repo'
+        not_a_repo.mkdir()
+
+        findings = self._lint(_grep_check(role='substrate'), not_a_repo)
+
+        assert self._codes(findings) == [('errored', 'unevaluable')]

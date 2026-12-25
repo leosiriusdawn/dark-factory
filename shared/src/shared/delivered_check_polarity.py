@@ -11,9 +11,9 @@ measured specimen: task 5799 authored ``expect=present`` checks for a
 pattern its own diff was scoped to REMOVE, and 5919 sat blocked behind
 them.
 
-THE ONE RULE. A sound delivered_check must FAIL at the authoring tree
-and PASS after its producer lands (a 0→N or N→0 transition across the
-task). At authoring time the reference tree is free — the task has not
+THE ONE RULE. A sound PRODUCER delivered_check (the default ``role``) must
+FAIL at the authoring tree and PASS after its producer lands (a 0→N or N→0
+transition across the task). At authoring time the reference tree is free — the task has not
 landed yet, so ``main`` *is* the pre-task tree — which collapses the
 whole classification into a single measured predicate:
 
@@ -27,6 +27,13 @@ whole classification into a single measured predicate:
 The rule is about POLARITY, so it covers every kind that carries an
 ``expect``: ``grep`` (does the pattern match) and ``path`` (does every
 listed path exist). ``script`` has no ``expect`` and is not linted.
+
+That 2x2 is the PRODUCER rule. A ``role='substrate'`` check asserts a
+precondition the task relies on, never a deliverable, so it inverts the
+rule: it must already be green at the authoring tree, and a check that is
+not is rejected as ``substrate_not_green``. A substrate check skips the
+refinements and the MODE 2/3 advisories below, which are statements about
+deliverables. ``docs/task-authoring.md`` §3.3 holds the vocabulary.
 
 That subsumes the three fold-in modes (esc-4545-2) without parsing
 English or guessing at author intent from the check's NAME:
@@ -117,6 +124,18 @@ a path the mainline deleted or moved away can never go green either (task
 ``shared.delivered_check_scope``; the lint reports them as ``shim_path`` and
 ``removed_path`` rejects alongside any polarity finding.
 
+THE THIRD AXIS: SIBLINGS. ``metadata.files`` declares no delete, so the only
+structured removal promises are other open tasks' own PRODUCER
+``expect=absent`` checks, which ``shared.delivered_check_siblings`` reads into
+a :class:`~shared.delivered_check_siblings.SiblingClaims`. Given one, the lint
+reports an over-broad ``expect=absent`` whose every outside match a sibling
+removes as ``absent_overbroad_sibling`` (green only once that sibling lands),
+and an ``expect=present`` check scoped to a path a sibling deletes as
+``present_anchor_moved_by_sibling``. Both are WARN, by the same
+undecidability argument as MODE 2: whether the sibling lands first is an
+ordering the author may already have chosen. Without claims every finding is
+exactly what it was before siblings existed.
+
 NEVER RAISES. :func:`lint_delivered_checks` returns findings for any
 iterable of entries — malformed check entries, values no argv can carry
 (a NUL byte, a lone surrogate), a non-repo root, a missing ``git``. Both wire points depend on that
@@ -150,7 +169,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from shared.capability_manifest import prd_key_for_sidecar
-from shared.declared_checks import declared_checks
+from shared.declared_checks import SUBSTRATE, check_role, declared_checks
 from shared.delivered_check_scope import (
     GIT_PROBE_FAILURES,
     GIT_TIMEOUT_SECS,
@@ -159,9 +178,11 @@ from shared.delivered_check_scope import (
     PathState,
     ScopePath,
     classify_scope_paths,
+    path_is_under,
     resolve_commit,
     stale_scope_paths,
 )
+from shared.delivered_check_siblings import NO_SIBLINGS, SiblingClaims
 from shared.posix_ere import compile_ere, top_level_arms
 
 __all__ = [
@@ -317,9 +338,11 @@ class CheckFinding:
     ranking of confidence — they are three different contracts:
 
     ``'reject'``
-        A measured defect. Either the check is green at the authoring tree,
-        so landing its producer cannot change its verdict and it gates
-        nothing, or its scope is stale, so it can never go green, or git
+        A measured defect. Either a producer check is green at the
+        authoring tree, so landing its producer cannot change its verdict
+        and it gates nothing, or a ``role='substrate'`` check is NOT green
+        there (``substrate_not_green``), so the precondition it asserts
+        does not hold, or its scope is stale, so it can never go green, or git
         refuses the descriptor itself at a ref that resolved
         (``unevaluable_descriptor``), so the runtime reads it as ERRORED
         forever.
@@ -490,6 +513,42 @@ _INVARIANT = (
 )
 
 
+#: The producer/substrate distinction, appended to every PLAIN vacuity
+#: message: a check that is green at authoring may be a precondition the
+#: author meant as substrate. Not appended to the self-referential or
+#: comment-only refinements: a prose-only match is no substrate.
+_SUBSTRATE_REMEDY = (
+    " If this check asserts a precondition this task relies on rather than "
+    "something it delivers, declare it role='substrate', which must be green at "
+    'authoring instead.'
+)
+
+
+def _substrate_finding(
+    name: str, outcome: CheckOutcome, *, describe: str, ref: str, detail: tuple[str, ...] = ()
+) -> CheckFinding | None:
+    """The substrate rule: ``None`` when green at the authoring tree, else a reject.
+
+    *outcome* is an evaluated (PASS or FAIL) verdict; ERRORED is disposed of
+    before this is reached.
+    """
+    if outcome is CheckOutcome.PASS:
+        return None
+    return CheckFinding(
+        check_name=name,
+        severity='reject',
+        code='substrate_not_green',
+        message=(
+            f"delivered_check {name!r} {describe} is declared role='substrate': it "
+            f'asserts a precondition this task relies on, so it must already hold at '
+            f'the authoring tree at {ref}. It does not. Either the precondition is '
+            f'absent (record the capability as FAIL, or make this a producer check '
+            f'that this task delivers) or the descriptor is wrong.'
+        ),
+        detail=detail,
+    )
+
+
 def _vacuous_present_message(name: str, pattern: str, ref: str) -> str:
     return (
         f'delivered_check {name!r} (expect=present, pattern {pattern!r}) ALREADY '
@@ -497,6 +556,7 @@ def _vacuous_present_message(name: str, pattern: str, ref: str) -> str:
         f'its verdict: it is green the day it is written and therefore gates '
         f'nothing. {_INVARIANT} Assert a symbol this task will INTRODUCE — or, if '
         f'this task REMOVES the pattern, flip the check to expect=absent.'
+        f'{_SUBSTRATE_REMEDY}'
     )
 
 
@@ -507,6 +567,7 @@ def _vacuous_absent_message(name: str, pattern: str, ref: str) -> str:
         f'task to remove, so the check is green the day it is written and therefore '
         f'gates nothing. {_INVARIANT} Assert a pattern this task will actually '
         f'REMOVE — or, if this task ADDS it, flip the check to expect=present.'
+        f'{_SUBSTRATE_REMEDY}'
     )
 
 
@@ -549,6 +610,7 @@ def lint_delivered_checks(
     files: Sequence[str] | None,
     repo_root: str | Path,
     ref: str = GATE_REF,
+    siblings: SiblingClaims = NO_SIBLINGS,
 ) -> list[CheckFinding]:
     """Lint a whole ``metadata.delivered_checks`` list against the authoring tree.
 
@@ -568,18 +630,25 @@ def lint_delivered_checks(
     not resolve makes every such check unevaluable: handed to ``git grep``
     unresolved, a name like ``main`` with no such branch would be read as a
     PATHSPEC and answered from the working tree.
+
+    *siblings* are the removals other open tasks declare (the module
+    docstring's THIRD AXIS); the default, no claims, means no sibling is
+    known, and under it every finding is one the lint would raise with no
+    sibling claims at all. They add at most
+    one sibling WARN per check and never a reject.
     """
     tree = functools.cache(lambda: resolve_commit(repo_root, ref))
     findings: list[CheckFinding] = []
     for check in checks:
         finding = _lint_one_check(
-            check, files=files, repo_root=repo_root, ref=ref, tree=tree
+            check, files=files, repo_root=repo_root, ref=ref, tree=tree, siblings=siblings
         )
         if finding is not None:
             findings.append(finding)
         findings.extend(
             _stale_scope_findings(check, repo_root=repo_root, ref=ref, tree=tree)
         )
+        findings.extend(_sibling_anchor_findings(check, siblings=siblings))
     return findings
 
 
@@ -627,6 +696,7 @@ def _lint_one_check(
     repo_root: str | Path,
     ref: str,
     tree: Callable[[], str | None],
+    siblings: SiblingClaims,
 ) -> CheckFinding | None:
     """Route one check to its kind's 2x2. ``None`` means healthy (or not
     our business).
@@ -653,7 +723,9 @@ def _lint_one_check(
     linter = _POLARITY_LINTERS.get(kind) if isinstance(kind, str) else None
     if linter is None:
         return None
-    return linter(check, name=name, files=files, repo_root=repo_root, ref=ref, tree=tree)
+    return linter(
+        check, name=name, files=files, repo_root=repo_root, ref=ref, tree=tree, siblings=siblings
+    )
 
 
 def _lint_grep_check(
@@ -664,6 +736,7 @@ def _lint_grep_check(
     repo_root: str | Path,
     ref: str,
     tree: Callable[[], str | None],
+    siblings: SiblingClaims,
 ) -> CheckFinding | None:
     """The 2x2 for a ``kind='grep'`` check, plus the two rules it cannot see.
 
@@ -691,6 +764,10 @@ def _lint_grep_check(
 
     if outcome is CheckOutcome.ERRORED:
         return _errored_finding(name, ref, repo_root, evaluation)
+    if check_role(check) == SUBSTRATE:
+        return _substrate_finding(
+            name, outcome, describe=f'(expect={expect}, pattern {pattern!r})', ref=ref
+        )
 
     if outcome is CheckOutcome.PASS:
         # The whole rule: a check that is ALREADY green at the authoring
@@ -739,7 +816,8 @@ def _lint_grep_check(
             ) or _declared_filename_finding(name, pattern, paths, files=files)
         if expect == 'absent':
             return _absent_overbroad_finding(
-                name, pattern, paths, files=files, repo_root=repo_root, ref=sha
+                name, pattern, paths, files=files, repo_root=repo_root, ref=sha,
+                siblings=siblings,
             )
     except Exception:  # these are advisory; never fail the lint
         # Degrading here loses only a diagnosis, never a rejection: the 2x2
@@ -762,6 +840,7 @@ def _vacuous_path_message(name: str, paths: Sequence[str], expect: str | None, r
             f'landing this task cannot change its verdict: it is green the day it is '
             f'written and therefore gates nothing. {_INVARIANT} List a path this task '
             f'will CREATE — or, if this task DELETES it, flip the check to expect=absent.'
+            f'{_SUBSTRATE_REMEDY}'
         )
     return (
         f"delivered_check {name!r} (kind='path', expect=absent, paths {list(paths)!r}) "
@@ -769,6 +848,7 @@ def _vacuous_path_message(name: str, paths: Sequence[str], expect: str | None, r
         f'nothing left for this task to delete, so the check is green the day it is '
         f'written and therefore gates nothing. {_INVARIANT} List a path this task will '
         f'actually DELETE — or, if this task CREATES it, flip the check to expect=present.'
+        f'{_SUBSTRATE_REMEDY}'
     )
 
 
@@ -780,6 +860,7 @@ def _lint_path_check(
     repo_root: str | Path,
     ref: str,
     tree: Callable[[], str | None],
+    siblings: SiblingClaims,
 ) -> CheckFinding | None:
     """The 2x2 for a ``kind='path'`` check, read as existence.
 
@@ -789,7 +870,8 @@ def _lint_path_check(
     no comment lines, no self-matching ``pattern:`` line, and nothing to
     confuse with a filename. A check without a usable ``paths`` entry is a
     SCHEMA defect the metadata validator owns, skipped before any
-    subprocess.
+    subprocess. Like *files*, *siblings* is accepted for the shared linter
+    signature and unused: a path check has no match sites to attribute.
     """
     paths = _strings_only(check.get('paths'))
     if not paths:
@@ -802,6 +884,14 @@ def _lint_path_check(
     outcome = evaluation.outcome
     if outcome is CheckOutcome.ERRORED:
         return _errored_finding(name, ref, repo_root, evaluation)
+    if check_role(check) == SUBSTRATE:
+        return _substrate_finding(
+            name,
+            outcome,
+            describe=f"(kind='path', expect={expect}, paths {list(paths)!r})",
+            ref=ref,
+            detail=tuple(paths),
+        )
     if outcome is CheckOutcome.FAIL:
         return None
     return CheckFinding(
@@ -901,6 +991,44 @@ def _stale_scope_findings(
             detail=tuple(entry.path for entry in entries),
         )
         for state, entries in by_state.items()
+    ]
+
+
+def _sibling_anchor_findings(check: Any, *, siblings: SiblingClaims) -> list[CheckFinding]:
+    """One WARN when an ``expect=present`` check is scoped to a path a sibling deletes.
+
+    No git call: the claims are already read. Skipped unless *check* is a
+    named ``expect=present`` check of a polarity kind with string ``paths``.
+    """
+    name = _check_name(check)
+    if name is None:
+        return []
+    kind = check.get('kind')
+    if not (isinstance(kind, str) and kind in _POLARITY_LINTERS) or check.get('expect') != 'present':
+        return []
+    moved = [
+        (entry, deleters)
+        for entry in dict.fromkeys(_strings_only(check.get('paths')))
+        if (deleters := siblings.deleting(entry))
+    ]
+    if not moved:
+        return []
+    owners = sorted({task_id for _, deleters in moved for task_id in deleters})
+    return [
+        CheckFinding(
+            check_name=name,
+            severity='warn',
+            code='present_anchor_moved_by_sibling',
+            message=(
+                f'delivered_check {name!r} (expect=present) is scoped to path(s) that other '
+                f'open task(s) {", ".join(owners)} delete or move away. If they land first, '
+                f'the check can never go green and its dependent is blocked: re-path it to '
+                f'where the code will live, or order the tasks. Reported, NOT blocking.'
+            ),
+            detail=tuple(
+                f'{entry} (deleted by task {", ".join(deleters)})' for entry, deleters in moved
+            ),
+        )
     ]
 
 
@@ -1064,12 +1192,7 @@ def _covered_by_declared_files(path: str, declared: Sequence[str]) -> bool:
     beneath it. Treating a directory as covering nothing would warn on the
     common shape.
     """
-    return any(_is_under(path, entry) for entry in declared)
-
-
-def _is_under(path: str, entry: str) -> bool:
-    """*path* is *entry* itself, or lies beneath it as a directory."""
-    return path == entry or path.startswith(entry.rstrip('/') + '/')
+    return any(path_is_under(path, entry) for entry in declared)
 
 
 def _format_sites(matches: Sequence[_GrepMatch], *, limit: int = 5) -> tuple[str, ...]:
@@ -1245,7 +1368,7 @@ def _declared_filename_finding(
     if len(matchers) != len(arms):
         return None
     for declared in files:
-        if declared.endswith('/') or not all(_is_under(declared, scope) for scope in paths):
+        if declared.endswith('/') or not all(path_is_under(declared, scope) for scope in paths):
             continue
         base = posixpath.basename(declared)
         names = (base, posixpath.splitext(base)[0])
@@ -1303,6 +1426,7 @@ def _absent_overbroad_finding(
     files: Sequence[str] | None,
     repo_root: str | Path,
     ref: str,
+    siblings: SiblingClaims,
 ) -> CheckFinding | None:
     """MODE 2/2b, as a WARN that is never promoted.
 
@@ -1311,6 +1435,12 @@ def _absent_overbroad_finding(
     it is genuinely UNDECIDABLE at authoring time — task 3534's pattern
     legitimately matched inside the very file it owned — and this gate is
     hard-blocking, so a false reject costs more than a missed catch.
+
+    When *siblings* remove EVERY outside match (a deleted file, or a line
+    their own ``expect=absent`` pattern retires), the code is
+    ``absent_overbroad_sibling``: the check goes green once those tasks
+    land, so the remedy is a dependency rather than a narrower pattern. One
+    unclaimed outside match keeps the plain ``absent_overbroad``.
     """
     matches = _grep_matches(pattern, paths, repo_root=repo_root, ref=ref)
     if not matches:
@@ -1320,6 +1450,29 @@ def _absent_overbroad_finding(
     if not outside:
         return None
     offenders = sorted({m.path for m in outside})
+    by_path: dict[str, list[str]] = {}
+    for m in outside:
+        by_path.setdefault(m.path, []).append(m.text)
+    removers = [
+        ids for path, lines in by_path.items() for ids in siblings.retiring_lines(path, lines)
+    ]
+    if all(removers):
+        ids = sorted({task_id for ids in removers for task_id in ids})
+        return CheckFinding(
+            check_name=name,
+            severity='warn',
+            code='absent_overbroad_sibling',
+            message=(
+                f'delivered_check {name!r} (expect=absent, pattern {pattern!r}) currently '
+                f'matches {len(outside)} line(s) in {len(offenders)} file(s) OUTSIDE this '
+                f'task\'s declared files: {", ".join(offenders[:5])}, all of which other '
+                f'open task(s) {", ".join(ids)} remove (each by an expect=absent check of '
+                f'its own). The check goes green only after those tasks land, so make '
+                f'this task depend on them, or narrow `paths` to the code this task '
+                f'removes. Reported, NOT blocking.'
+            ),
+            detail=_format_sites(outside),
+        )
     return CheckFinding(
         check_name=name,
         severity='warn',
@@ -1413,7 +1566,12 @@ _POLARITY_HINT = (
     'shim, or to a path the mainline removed, is that kind: repath `paths` to '
     'where the code lives now. So is a descriptor git refuses to evaluate at a '
     'ref that resolves (an ERE `git grep -E` cannot compile, or a pathspec '
-    'outside the repository): fix the pattern or the paths.'
+    'outside the repository): fix the pattern or the paths. A check that '
+    'asserts a precondition this task relies on, not a deliverable, is '
+    "declared role='substrate' and inverts the invariant: it must already be "
+    'green at the authoring tree, so a substrate check that is not is rejected '
+    '(substrate_not_green) until the precondition holds or the descriptor is '
+    'fixed.'
 )
 
 
@@ -1443,7 +1601,8 @@ def polarity_error(
     return {
         'error': (
             f'metadata.delivered_checks contains {rejected_checks} check(s) that are '
-            f'already satisfied at the authoring tree, or can never be satisfied'
+            f'already satisfied at the authoring tree, or can never be satisfied, '
+            f"or are declared role='substrate' and do not hold at the authoring tree"
             f'{task_clause}: {check_list}. Such a check gates nothing (or gates '
             f'forever), and at runtime a mis-authored check is indistinguishable '
             f'from a genuinely undelivered capability.'

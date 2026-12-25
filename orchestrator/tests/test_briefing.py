@@ -341,7 +341,9 @@ class TestFormatDeliveredChecks:
         instead of the thing that drifts.
         """
         union = '\n'.join(
-            _bullet_lines(_render([{**self.GREP_CHECK, 'premise': self.PREMISE}]))
+            _bullet_lines(
+                _render([{**self.GREP_CHECK, 'premise': self.PREMISE, 'role': 'substrate'}])
+            )
             + _bullet_lines(_render([self.SCRIPT_CHECK]))
         )
         missing = [f for f in DeliveredCheckMeta.model_fields if f not in union]
@@ -357,6 +359,14 @@ class TestFormatDeliveredChecks:
 
     def test_check_without_premise_has_no_premise_segment(self):
         assert 'premise' not in '\n'.join(_bullet_lines(_render([self.GREP_CHECK])))
+
+    def test_substrate_role_renders_on_its_bullet(self):
+        bullet = '\n'.join(_bullet_lines(_render([{**self.GREP_CHECK, 'role': 'substrate'}])))
+        assert 'role' in bullet
+        assert 'substrate' in bullet
+
+    def test_check_without_role_has_no_role_segment(self):
+        assert 'role:' not in '\n'.join(_bullet_lines(_render([self.GREP_CHECK])))
 
 class TestFormatDeliveredChecksDegradesSafely:
     """``_format_delivered_checks`` runs on the hot path of every dispatch over
