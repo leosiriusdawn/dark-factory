@@ -744,7 +744,8 @@ carries the brief. Check "Always ask — keyed on record content" below first: i
     whole, and its sidecar on main when `on_main` is `declares` (plus the `.md` twin if that quotes
     the old form), as a docs-only change landed through `/merge-queue`. Verify yourself before the resume: the new check passes at
     `main`, the owner's other checks still pass, and the new form still states what the check meant.
-    A capability missing from main is case 2 and still goes to Leo (Leo, 2026-10-30,
+    Close the matching `delivered_check_flipped` record for that owner and check too, if one is
+    pending, or it will suppress the report of a later flip. A capability missing from main is case 2 and still goes to Leo (Leo, 2026-10-30,
     solar_challenge esc-224-3 and its six twins: "Always fix this sort of check breakage").
 14. Curating a memory-only follow-up yourself when it was routed to the TDD pipeline (its architect
     reports it unactionable for want of `update_memory` or `consolidate_memories`), then marking it
@@ -2314,9 +2315,10 @@ serves them all, so close each against the ruling.
 Filed by the merge-landed hook (`agent_role='orchestrator-check-flip'`) when a landing turned a
 terminal task's grep or path delivered check from DELIVERED at the landing's base to FAILED at its
 head while that task still has open dependents. The record's task is the OWNER, the task declaring
-the check; no dependent is blocked yet, and the scheduler files a `dependency_capability` record per
-dependent only after `delivered_checks.grace_cycles` failing ticks. `delivered_check_owner` names the
-check and the owner's sidecar; `detail` names the merging task, the landing's `base..head`, the
+the check. It is filed in the background once the landing lands, usually before the scheduler has
+counted `delivered_checks.grace_cycles` failing ticks for any dependent, but the two race: by the
+time you read it, `dependency_capability` records for the same owner and check may already exist.
+`delivered_check_owner` names the check and the owner's sidecar; `detail` names the merging task, the landing's `base..head`, the
 check's subject and the open dependents.
 
 The record says only that this landing flipped the check. It does not say the check is stale. Tell
@@ -2329,8 +2331,14 @@ apart the same two cases the `dependency_capability` handler describes:
    question is about the merging task's change.
 
 Put both cases to Leo as one decision item naming the owner, the check, the merging task and the
-open dependents. This section grants no self-execute authority: item 13 applies only once a
-`dependency_capability` record exists for that check.
+open dependents. Before you do, look for pending `dependency_capability` records for the same owner
+and check, and fold them into that one item rather than raising them apart. This section grants no
+self-execute authority: item 13 applies only once a `dependency_capability` record exists for that
+check.
+
+Close this record once the check passes on main again, or once Leo rules on case 2. The moot sweep
+never closes it, and while it stays pending it suppresses the report of any later flip of the same
+owner and check.
 
 ### `review_due` (born-at-L2, human gate)
 
