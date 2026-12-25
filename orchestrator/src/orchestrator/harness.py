@@ -2618,6 +2618,11 @@ class Harness:
         return self._shadow_coordinator
 
     @property
+    def api_health(self) -> ApiHealthPolicy:
+        """The provider-health policy every invocation, dispatch, steward and watcher consults (task 3327)."""
+        return self._api_health
+
+    @property
     def _merge_pipeline_depth(self) -> Callable[[], int] | None:
         """The merge worker's pipeline-depth accessor the harness's own enqueues
         (startup recovery, the stranded reaper) hand to merge_queued (task 5622).

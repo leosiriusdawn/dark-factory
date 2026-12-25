@@ -198,7 +198,7 @@ async def test_a_storm_trips_the_harness_gate_and_two_oks_restore_every_consumer
     monkeypatch.setattr('orchestrator.steward.invoke_agent', AsyncMock(
         return_value=healthy_implementer_result(),
     ))
-    policy = harness._api_health
+    policy = harness.api_health
     gate = policy.gate
 
     # (1) The harness built its gate from config.api_health.
@@ -295,7 +295,7 @@ async def test_a_probe_that_defers_its_steward_frees_the_probe_slot(
         seed=_SEED,
     )
     schedulers.own(harness.scheduler)
-    policy = harness._api_health
+    policy = harness.api_health
     thresholds = config.api_health
     for i in range(max(thresholds.min_failures, thresholds.min_distinct_tasks)):
         await policy.report(

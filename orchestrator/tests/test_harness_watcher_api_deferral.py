@@ -88,19 +88,19 @@ async def _trip(h: Harness) -> None:
     """A storm across distinct tasks, reported through the harness's own policy."""
     config = h.config.api_health
     for i in range(config.min_failures):
-        await h._api_health.report(
+        await h.api_health.report(
             ServerError(status=529),
             task_id=f't{i % config.min_distinct_tasks}',
             account='max-a',
             role='implementer',
         )
-    assert isinstance(h._api_health.gate.state(), Open)
+    assert isinstance(h.api_health.gate.state(), Open)
 
 
 async def _close(h: Harness) -> None:
     for _ in range(2):
-        await h._api_health.report(OK(), task_id='t9', account='max-a', role='implementer')
-    assert isinstance(h._api_health.gate.state(), Closed)
+        await h.api_health.report(OK(), task_id='t9', account='max-a', role='implementer')
+    assert isinstance(h.api_health.gate.state(), Closed)
 
 
 async def _run_one_iteration(h: Harness) -> tuple[AsyncMock, list[float]]:
@@ -227,7 +227,7 @@ class TestWatcherRotationDeferredByApiOutage:
 
         with (
             patch.object(
-                h._api_health, 'defers_watcher_rotation', side_effect=RuntimeError('boom'),
+                h.api_health, 'defers_watcher_rotation', side_effect=RuntimeError('boom'),
             ),
             caplog.at_level(logging.WARNING, logger='orchestrator.harness'),
         ):
@@ -246,7 +246,7 @@ class TestWatcherRotationDeferredByApiOutage:
 
     def test_the_harness_builds_its_gate_from_config_api_health(self, tmp_path: Path) -> None:
         h, _queue = _make_harness(tmp_path)
-        gate = h._api_health.gate
+        gate = h.api_health.gate
         config = h.config.api_health
         assert (
             gate.window_secs, gate.min_failures, gate.min_distinct_tasks, gate.failure_rate_threshold,
@@ -273,5 +273,5 @@ class TestWatcherRotationReportsToTheGate:
         with patch('orchestrator.harness.invoke_with_cap_retry', fake_invoke):
             await h._run_watcher_rotation()
 
-        assert captured['api_health'] is h._api_health
+        assert captured['api_health'] is h.api_health
         assert captured['task_id'] == ''
