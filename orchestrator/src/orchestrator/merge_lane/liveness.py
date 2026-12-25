@@ -904,6 +904,32 @@ def _clear_bench_alarms_of_an_earlier_process(
     )
 
 
+def resolve_bench_alarms_on_retire(
+    escalation_queue: Any, host: str, *, other_sentinels: tuple[str, ...] = (),
+) -> int:
+    """Resolve *host*'s pending unreachability and skew alarms, and those on *other_sentinels*, as it retires.
+
+    A config reload took the host out of the pool, so its bench no longer
+    applies.  The resolution names evidence ``host_retired`` and this emits no
+    verify_host_recovered: nothing observed the host recover.  The low-disk
+    sentinel comes in through *other_sentinels*, because its module imports
+    this one.  Returns how many records were resolved; None-safe on
+    *escalation_queue*.
+    """
+    if escalation_queue is None:
+        return 0
+    resolution = (
+        f'Host {host!r} retired from the verify pool, on '
+        f'{RecoveryEvidence.HOST_RETIRED.describe()}.'
+    )
+    sentinels = (
+        _verify_host_unreachable_sentinel(host), _verify_host_skew_sentinel(host), *other_sentinels,
+    )
+    return sum(
+        len(_resolve_pending_alarm(escalation_queue, sentinel, resolution)) for sentinel in sentinels
+    )
+
+
 def _clear_verify_host_unreachable(
     escalation_queue: Any,
     event_store: Any,

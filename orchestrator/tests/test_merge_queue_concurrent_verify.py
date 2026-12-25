@@ -31,6 +31,7 @@ import contextlib
 import dataclasses
 import inspect
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypeGuard
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -5129,8 +5130,13 @@ class TestStopDrainSurvivesARaisingRemoteAbort:
         remote_b = _remote_whose_abort_raises('remote-b', entered=entered_b, reaped=reaped_b)
 
         class _AlsoManagesRemoteB(HostAllocator):
-            def __init__(self, remote_runners: list, *, quarantine: set[str] | None = None) -> None:
-                super().__init__([*remote_runners, remote_b], quarantine=quarantine)
+            def __init__(
+                self, remote_runners: list, *, quarantine: set[str] | None = None,
+                on_dropped: Callable[[str, bool], None] | None = None,
+            ) -> None:
+                super().__init__(
+                    [*remote_runners, remote_b], quarantine=quarantine, on_dropped=on_dropped,
+                )
 
         config = lane_scene_config(git_repo, git_config, verify_host_policy='prefer_remote')
         wt_a = await _make_branch_with_file(git_ops, 'task/drain-a', 'drain_a.py', 'a = 1\n')

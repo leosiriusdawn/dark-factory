@@ -33,6 +33,7 @@ import json as _json
 import logging
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -226,14 +227,18 @@ def _real_worker(
     remotes: list[str] | None = None,
     escalation_queue: _FakeEscalationQueue | EscalationQueue | None = None,
     clock: ClockPort = PRODUCTION_CLOCK,
+    before_build: Callable[[SpeculativeMergeWorker], None] | None = None,
 ):
     """Bare worker + a REAL HostAllocator sharing its HostQuarantine's set.
 
     Deliberately NOT a MagicMock: slot state and quarantine membership must be
-    genuine for these tests to mean anything.
+    genuine for these tests to mean anything.  *before_build* runs on the
+    worker before its allocator exists.
     """
     q: asyncio.Queue[MergeRequest] = asyncio.Queue()
     worker = SpeculativeMergeWorker(git_ops, q, escalation_queue=escalation_queue, clock=clock)
+    if before_build is not None:
+        before_build(worker)
     runners = [_FakeRemoteRunner(n) for n in (remotes if remotes is not None else ['laptop'])]
     alloc = worker._host_quarantine.allocator_over(runners)
     worker._host_allocator = alloc
@@ -542,15 +547,16 @@ class TestSnapshotHostsBlock:
     async def test_orphan_ru_entry_is_reported(self, git_ops: GitOps) -> None:
         """An RU-tracked host with no allocator slot is still reported.
 
-        _runner_unavailable is pruned only on recovery while the allocator is
-        built once and cached for the worker's lifetime, so a removed/renamed
-        remote can keep a live streak with no slot behind it.  Enumerating only
-        allocator hosts would make exactly that host invisible — the same blind
-        spot this block exists to close.
+        A bench recorded before the allocator is built is kept when the build
+        leaves its host out (a later bench of an unmanaged name is ignored,
+        task 11735), so that host keeps a live streak with no slot behind it.
+        Enumerating only allocator hosts would make exactly that host
+        invisible — the same blind spot this block exists to close.
         """
-        worker, alloc, _ = _real_worker(git_ops)
-        _seed_ru(worker, 'departed-host', streak=7, first_unavailable_at=500.0,
-                 reason='host removed from pool')
+        worker, alloc, _ = _real_worker(git_ops, before_build=lambda w: _seed_ru(
+            w, 'departed-host', streak=7, first_unavailable_at=500.0,
+            reason='host removed from pool',
+        ))
         # A departed host has NO slot, so acquire_remote() cannot issue a lease
         # for it and the quarantine write goes in with a SYNTHESISED one —
         # unlike _quarantine_remote() above, which uses the acquire/quarantine

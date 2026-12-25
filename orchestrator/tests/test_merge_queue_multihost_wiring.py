@@ -3244,7 +3244,7 @@ class TestReprobeIsTrackerDriven:
         The sweep pops entries itself (on recovery), so it must iterate a
         snapshot of the tracker, not the live dict.
         """
-        scene = _HostBenchScene(tmp_path, remotes=('mutator-host',))
+        scene = _HostBenchScene(tmp_path, remotes=('mutator-host', 'late-host'))
 
         async def _health_that_benches_another_host():
             scene.bench('late-host')
@@ -3276,9 +3276,11 @@ class TestReprobeIsTrackerDriven:
 
     async def test_unresolvable_runner_does_not_abort_sweep(self, tmp_path):
         """A tracked host with no resolvable runner is skipped, not fatal."""
-        scene = _HostBenchScene(tmp_path, remotes=('ok-host',))
-        # 'ghost-host' is tracked but the allocator knows nothing about it.
+        scene = _HostBenchScene(tmp_path, remotes=('ok-host',), build=False)
+        # 'ghost-host' is tracked but the allocator built after knows nothing
+        # about it; a bench of it after the build would be ignored (task 11735).
         scene.bench('ghost-host')
+        scene.build()
         scene.bench('ok-host')
 
         await scene.sweep(advance=10.0)
@@ -3397,9 +3399,10 @@ class TestReprobeObservability:
         It must also not cost the rest of the sweep: a second, resolvable
         tracked host is still probed and still recovered.
         """
-        scene = _HostBenchScene(tmp_path, remotes=('ok-host',))
-        assert scene.allocator.remote_runner('ghost-host') is None, 'fixture precondition'
+        scene = _HostBenchScene(tmp_path, remotes=('ok-host',), build=False)
         scene.bench('ghost-host')
+        scene.build()
+        assert scene.allocator.remote_runner('ghost-host') is None, 'fixture precondition'
         scene.bench('ok-host')
 
         with caplog.at_level(logging.INFO, logger='orchestrator.merge_lane'):
@@ -4614,8 +4617,8 @@ class _ParkingAllocator(HostAllocator):
       is still the production one.
     """
 
-    def __init__(self, runners, *, quarantine=None):
-        super().__init__(runners, quarantine=quarantine)
+    def __init__(self, runners, *, quarantine=None, on_dropped=None):
+        super().__init__(runners, quarantine=quarantine, on_dropped=on_dropped)
         self.cancel_and_release_calls = []
 
     async def cancel_and_release(self, lease, *, sleep=None, max_attempts=10):

@@ -27,9 +27,9 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 
-from orchestrator.config import OrchestratorConfig
+from orchestrator.config import OrchestratorConfig, VerifyRunnerConfig
 from orchestrator.deployed_sha import DeployedSha
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.host_disk import HostDiskReading
@@ -40,6 +40,7 @@ from orchestrator.merge_lane.liveness import (
     _clear_bench_alarms_of_an_earlier_process,
     _clear_verify_host_skew,
     _clear_verify_host_unreachable,
+    resolve_bench_alarms_on_retire,
 )
 from orchestrator.merge_lane.ports import ClockPort
 from orchestrator.merge_lane.types import (
@@ -55,8 +56,10 @@ from orchestrator.merge_lane.verify_host_low_disk import (
     clear_verify_host_low_disk,
     clear_verify_host_low_disk_of_an_earlier_process,
 )
+from orchestrator.merge_lane.verify_host_low_disk import sentinel as low_disk_sentinel
 from orchestrator.remote_gate import GateIdentityPair
 from orchestrator.verify_host_power import BatteryPolicy, HostPowerGate
+from orchestrator.verify_host_roster import HostChange, HostPlan
 from orchestrator.verify_hosts import build_remote_runners
 from orchestrator.verify_runner import HostAllocator, RunnerUnavailable, SshHealthProbe
 
@@ -213,6 +216,9 @@ class HostQuarantine:
         self._last_gate_reap_at: float | None = None
         # Task 8520: judges each launch's reap-stamp reading per host.
         self._gate_reaper_watch = GateReaperWatch(escalation_queue=escalation_queue)
+        # Task 11735: when each draining host was retired, popped when it
+        # leaves (:meth:`_forget_dropped_host`) or is enabled again.
+        self._draining_since: dict[str, float] = {}
 
     # ── the pool this lane hands out ─────────────────────────────────────
 
@@ -224,8 +230,11 @@ class HostQuarantine:
         HostAllocator-driven (RunnerUnavailable) and cross-check divergence
         quarantines then share one source of truth, and a bench here stops
         ``acquire_remote`` handing the host out with no allocator rebuild.
+        A host the allocator drops is forgotten here (:meth:`_forget_dropped_host`).
         """
-        return factory(list(remotes), quarantine=self._runner_quarantine)
+        return factory(
+            list(remotes), quarantine=self._runner_quarantine, on_dropped=self._forget_dropped_host,
+        )
 
     def remote_runners_from(self, config: OrchestratorConfig, cwd: Path) -> list:
         """The config's remote runners, gated on this process's deployed sha.
@@ -262,6 +271,144 @@ class HostQuarantine:
         )
         self._low_disk_escalate_after_secs = config.verify_host_low_disk_escalate_after_secs
         self._power_gate = HostPowerGate(BatteryPolicy.of(config.verify_host_battery))
+
+    # ── the live roster: a config reload's host plan (task 11735) ────────
+
+    def apply_host_plan(
+        self, plan: HostPlan, *, build_runner: Callable[[VerifyRunnerConfig], Any],
+    ) -> None:
+        """Apply a config reload's host *plan* to the merge lane: admit, undrain, retire, retune.
+
+        The lane's half of plans/verify-host-roster-and-rented-trial-prd.md
+        §6.3.  Synchronous, so no acquire runs between plan and apply.  An
+        admitted host gets a FREE slot benched in class 'admission'; the next
+        reprobe sweep readmits it once ensure-gate passes and it probes clean.
+        A retired host leaves at once unless a lease holds it, else it drains
+        and leaves when that lease is released.  Refused and unchanged names
+        are not touched.  With no allocator built it applies nothing: the
+        build reads the reloaded config.
+        """
+        allocator = self._host_allocator()
+        if allocator is None:
+            logger.info('host plan not applied to the merge lane: no host allocator is built yet')
+            return
+        for change in plan.changes:
+            self._apply_host_change(allocator, change, build_runner)
+
+    def _apply_host_change(
+        self, allocator: HostAllocator, change: HostChange,
+        build_runner: Callable[[VerifyRunnerConfig], Any],
+    ) -> None:
+        match change.action:
+            case 'admit':
+                self._admit_host(allocator, change, build_runner)
+            case 'undrain':
+                self._undrain_host(allocator, change.name)
+            case 'retire':
+                self._retire_host(allocator, change.name)
+            case 'retune':
+                self._emit_host_event(
+                    EventType.verify_host_retuned, change.name,
+                    changed_fields=list(change.changed_fields),
+                )
+
+    def _admit_host(
+        self, allocator: HostAllocator, change: HostChange,
+        build_runner: Callable[[VerifyRunnerConfig], Any],
+    ) -> None:
+        assert change.entry is not None, 'an admit change always carries the entry it admits'
+        allocator.admit(build_runner(change.entry))
+        self._emit_host_event(EventType.verify_host_admitted, change.name, action='admit')
+        self.quarantine_unreachable(
+            change.name,
+            'admitted by a config reload: benched until ensure-gate passes and it probes clean',
+            self._clock.now(), kind='admission',
+        )
+
+    def _undrain_host(self, allocator: HostAllocator, name: str) -> None:
+        if allocator.undrain(name):
+            self._draining_since.pop(name, None)
+            self._emit_host_event(EventType.verify_host_admitted, name, action='undrain')
+
+    def _retire_host(self, allocator: HostAllocator, name: str) -> None:
+        now = self._clock.now()
+        if allocator.retire(name) == 'draining':
+            self._draining_since[name] = now
+            self._emit_host_event(EventType.verify_host_retiring, name)
+            logger.info('verify host %r retiring: it leaves when its running verify releases it', name)
+
+    def _forget_dropped_host(self, name: str, parked_at_retire: bool) -> None:
+        """The allocator's ``on_dropped`` hook: forget every lane record of *name* and close its alarms.
+
+        A dropped host is no longer managed, so its tracker entry, divergence
+        bench, skew count, floor-0 disk probe and still-down throttle would
+        describe nothing; it leaves the shared quarantine set too.  Its open
+        bench alarms are resolved on evidence ``host_retired``.
+        """
+        since = self._draining_since.pop(name, None)
+        self._runner_unavailable.pop(name, None)
+        self._reprobe_last_info.pop(name, None)
+        self._divergence_benched.pop(name, None)
+        self._runner_quarantine.discard(name)
+        for key in [key for key in self._skew_benches if key[0] == name]:
+            del self._skew_benches[key]
+        self._disk_probes_without_a_floor -= {
+            key for key in self._disk_probes_without_a_floor if key[0] == name
+        }
+        self._emit_host_event(
+            EventType.verify_host_retired, name,
+            drained_secs=0.0 if since is None else max(0.0, self._clock.now() - since),
+            parked_at_retire=parked_at_retire,
+            resolved_alarms=self._resolve_alarms_on_retire(name),
+        )
+
+    def _resolve_alarms_on_retire(self, name: str) -> int | None:
+        """How many of *name*'s bench alarms were resolved; None when the queue failed.
+
+        The drop runs inside the allocator's release paths, so a queue fault is
+        logged here and never raised into them.
+        """
+        try:
+            return resolve_bench_alarms_on_retire(
+                self._escalation_queue(), name, other_sentinels=(low_disk_sentinel(name),),
+            )
+        except Exception:
+            logger.exception('could not resolve the bench alarms of retired verify host %r', name)
+            return None
+
+    def draining_hosts(self) -> frozenset[str]:
+        """The hosts retired while a lease held them, still waiting for it to be released."""
+        allocator = self._host_allocator()
+        return frozenset() if allocator is None else allocator.draining_hosts()
+
+    def _emit_host_event(self, event_type: EventType, host: str, **data: Any) -> None:
+        event_store = self._event_store()
+        if event_store is not None:
+            event_store.emit(event_type, data={'host': host, **data})
+
+    def _ignores_bench(self, host: str, reason: str) -> bool:
+        """Whether a bench of *host* is refused: it is draining, or a built allocator does not manage it.
+
+        Such a bench would describe a host leaving, or no longer in, the pool,
+        so it records nothing and emits ``verify_host_bench_ignored``.  With no
+        allocator built every bench is recorded, so the build can adopt it.
+        """
+        membership = self._unbenchable_membership(host)
+        if membership is None:
+            return False
+        logger.info('bench of verify host %r ignored, it is %s: %s', host, membership, reason)
+        self._emit_host_event(
+            EventType.verify_host_bench_ignored, host, membership=membership, reason=reason,
+        )
+        return True
+
+    def _unbenchable_membership(self, host: str) -> Literal['draining', 'unmanaged'] | None:
+        allocator = self._host_allocator()
+        if allocator is None:
+            return None
+        if allocator.is_draining(host):
+            return 'draining'
+        return 'unmanaged' if allocator.remote_runner(host) is None else None
 
     # ── reads ────────────────────────────────────────────────────────────
 
@@ -460,6 +607,8 @@ class HostQuarantine:
                 host, reason,
             )
             return
+        if self._ignores_bench(host, reason):
+            return
 
         self._runner_quarantine.add(host)
         if host in self._divergence_benched:
@@ -500,8 +649,11 @@ class HostQuarantine:
         The bench records *reason* and this clock's time (task 7267), which
         the host's snapshot row and the clear's result show.  A host's first
         recorded bench wins; a host held from an injected set, which has no
-        reason, takes the first real one.
+        reason, takes the first real one.  A host that is draining, or that a
+        built allocator does not manage, is not benched (:meth:`_ignores_bench`).
         """
+        if self._ignores_bench(name, reason):
+            return
         self._runner_quarantine.add(name)
         if self._divergence_benched.get(name) is None:
             self._divergence_benched[name] = _DivergenceBench(
@@ -559,7 +711,7 @@ class HostQuarantine:
 
             {name, is_local, slot_state, quarantined, quarantine_class,
              unavailable_since, unavailable_secs, streak, reason,
-             kind, sticky, identity, task_held_by}
+             kind, sticky, identity, task_held_by, membership, draining_since}
 
         *now* is the snapshot's own clock (``time.time()``), passed in so
         ``unavailable_secs`` is measured against the same instant as every
@@ -580,8 +732,10 @@ class HostQuarantine:
           cleared only by an operator; else the tracked entry's
           :func:`quarantine_class` — ``'ru'`` (re-probed by ``ssh true``),
           ``'skew'`` (re-probed by ensure-gate, task 6565), ``'power'``
-          (readmitted once its battery recharges, task 9050) or ``'disk'``
-          (re-probed by ``orchestrator host-disk``, task 7038).  A divergence
+          (readmitted once its battery recharges, task 9050), ``'disk'``
+          (re-probed by ``orchestrator host-disk``, task 7038) or
+          ``'admission'`` (admitted by a config reload, re-probed by
+          ensure-gate and ``probe_clean``, task 11735).  A divergence
           bench never has a tracker entry, the predicate the reprobe sweep
           loops on, and :meth:`probe_host` dispatches on the same function,
           so this snapshot and the reprobe can never disagree.  ``kind``, ``sticky``
@@ -602,11 +756,14 @@ class HostQuarantine:
           host been down") and matches how every other time-valued field in
           the snapshot is expressed.  Clamped at 0 so a clock step backwards
           cannot surface a negative duration.
-        - **Orphan RU entries.** ``_runner_unavailable`` is only pruned on
-          recovery (:meth:`_record_runner_recovered`), while the allocator is
-          built once and cached for the worker's lifetime, so a host that
-          leaves the managed set (renamed/removed remote) can keep a live RU
-          streak that no allocator slot corresponds to.  Those names are
+        - ``membership`` is the allocator's ``'active'`` or ``'draining'``
+          (task 11735), None for an orphan; ``draining_since`` is when a
+          draining host was retired, else None.
+        - **Orphan RU entries.** A bench recorded before the allocator is
+          built is kept for a host the build leaves out (a bench after the
+          build of an unmanaged name is ignored, and a dropped host's entry
+          is forgotten), so it can keep a live RU streak that no allocator
+          slot corresponds to.  Those names are
           appended after the managed hosts with ``slot_state=None``
           (``None`` = "not allocator-managed", keeping the non-null slot
           vocabulary exactly :data:`~orchestrator.verify_runner._SLOT_WIRE`)
@@ -638,7 +795,7 @@ class HostQuarantine:
         holders = self._host_holder_reader() if self._host_holder_reader is not None else {}
 
         def _entry(name: str, *, is_local: bool, slot_state: str | None,
-                   quarantined: bool) -> dict:
+                   quarantined: bool, membership: str | None) -> dict:
             return {
                 'name': name,
                 'is_local': is_local,
@@ -647,6 +804,8 @@ class HostQuarantine:
                 'quarantine_class': self._quarantine_class_of(name, benched=quarantined),
                 **self._bench_wire(name, now),
                 'task_held_by': holders.get(name),
+                'membership': membership,
+                'draining_since': self._draining_since.get(name),
             }
 
         out: list[dict] = [
@@ -655,6 +814,7 @@ class HostQuarantine:
                 is_local=st['is_local'],
                 slot_state=st['slot_state'],
                 quarantined=bool(st['quarantined']),
+                membership=st['membership'],
             )
             for st in allocator.host_states()
         ]
@@ -669,6 +829,7 @@ class HostQuarantine:
                 is_local=False,
                 slot_state=None,
                 quarantined=allocator.is_quarantined(_orphan),
+                membership=None,
             ))
         return out
 
@@ -706,7 +867,7 @@ class HostQuarantine:
     async def sweep(self, now: float) -> None:
         """One reprobe sweep: the worker's reprobe loop runs it every reprobe interval.
 
-        Four steps: :meth:`_bench_draining_hosts`, the battery watch, first;
+        Four steps: :meth:`_bench_low_battery_hosts`, the battery watch, first;
         the tracker-driven :meth:`_reprobe_quarantined_hosts` next, which
         skips the hosts the watch has just benched (their battery was read a
         moment ago), then :meth:`_reprobe_untracked_parked_slots`, the
@@ -720,9 +881,9 @@ class HostQuarantine:
         """
         just_benched: frozenset[str] = frozenset()
         try:
-            just_benched = await self._bench_draining_hosts(now)
+            just_benched = await self._bench_low_battery_hosts(now)
         except Exception:
-            logger.exception('bench_draining_hosts: unexpected error in loop')
+            logger.exception('bench_low_battery_hosts: unexpected error in loop')
         try:
             await self._reprobe_quarantined_hosts(now, skip=just_benched)
         except Exception:
@@ -736,7 +897,7 @@ class HostQuarantine:
         except Exception:
             logger.exception('reap_idle_gates: unexpected error in loop')
 
-    async def _bench_draining_hosts(self, now: float) -> frozenset[str]:
+    async def _bench_low_battery_hosts(self, now: float) -> frozenset[str]:
         """Bench each admitted remote whose battery drains below the floor, as 'power' (task 9050).
 
         A host already benched is the reprobe's to judge.  A host the battery
@@ -768,8 +929,11 @@ class HostQuarantine:
         return frozenset(benched)
 
     def _is_admitted(self, allocator: HostAllocator, name: str) -> bool:
-        """Whether *name* is in the pool: neither tracked unavailable nor quarantined."""
-        return name not in self._runner_unavailable and not allocator.is_quarantined(name)
+        """Whether *name* is in the pool: neither tracked unavailable, quarantined nor draining."""
+        return (
+            name not in self._runner_unavailable and not allocator.is_quarantined(name)
+            and not allocator.is_draining(name)
+        )
 
     async def _reprobe_quarantined_hosts(
         self, now: float, *, skip: frozenset[str] = frozenset(),
@@ -967,9 +1131,10 @@ class HostQuarantine:
         so a host only comes back once it can run this dispatcher's gate.  A
         'disk' bench answers ``runner.disk_reading()`` (``orchestrator
         host-disk`` through the gate), giving ``HOST_DISK_PROBE`` once the host
-        reads at least its floor free (task 7038).  A
-        sticky bench is never probed: it waits for an operator clear or a
-        restart.
+        reads at least its floor free (task 7038).  An 'admission' bench
+        answers ensure-gate and then ``runner.probe_clean()``, giving
+        ``ENSURE_GATE`` (task 11735).  A sticky bench is never probed: it
+        waits for an operator clear or a restart.
         """
         entry = self._runner_unavailable[name]
         if entry.sticky:
@@ -981,13 +1146,33 @@ class HostQuarantine:
             return await self._ssh_health_evidence(runner)
         if bench_class == 'disk':
             return await self._disk_evidence(name, runner)
+        if bench_class == 'admission':
+            return await self._admission_evidence(name, runner)
+        return RecoveryEvidence.ENSURE_GATE if await self._gate_passes(name, runner, bench_class) else None
+
+    async def _gate_passes(self, name: str, runner: Any, bench_class: str) -> bool:
         try:
             await runner.ensure_gate(event_store=self._event_store())
         except RunnerUnavailable as exc:
-            logger.info('reprobe: ensure-gate for skew-benched host %r failed (%s): %s',
-                        name, exc.kind, exc)
+            logger.info('reprobe: ensure-gate for %s-benched host %r failed (%s): %s',
+                        bench_class, name, exc.kind, exc)
+            return False
+        return True
+
+    async def _admission_evidence(self, name: str, runner: Any) -> RecoveryEvidence | None:
+        """``ENSURE_GATE`` once admitted host *name* runs this dispatcher's gate and probes clean, else None.
+
+        A host new to this orchestrator may still be running a verify an
+        earlier process started there, so it must probe clean as a PARKED
+        slot must before it takes one.
+        """
+        if not await self._gate_passes(name, runner, 'admission'):
             return None
-        return RecoveryEvidence.ENSURE_GATE
+        if await runner.probe_clean():
+            return RecoveryEvidence.ENSURE_GATE
+        logger.info('reprobe: admitted host %r passed ensure-gate but a verify still runs there; '
+                    'it stays benched', name)
+        return None
 
     @staticmethod
     async def _ssh_health_evidence(runner: Any) -> RecoveryEvidence | None:

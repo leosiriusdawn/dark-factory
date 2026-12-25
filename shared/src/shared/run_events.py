@@ -480,6 +480,31 @@ class EventType(StrEnum):
     # Payload: {host, kind, reason, sticky, code_sha, identity} where identity
     # is GateIdentityPair.to_wire() or null.
     verify_host_skew = 'verify_host_skew'
+    # Task 11735: the live verify-host roster.  Emitted by
+    # orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine
+    # when a config reload's host plan is applied to the merge lane.  Every
+    # payload carries host.
+    # A host joined the pool (benched in class 'admission' when action is
+    # 'admit'), or a draining host was enabled again.  Payload: {host, action}
+    # with action 'admit' | 'undrain'.
+    verify_host_admitted = 'verify_host_admitted'
+    # A busy host was retired: it takes no new verify and leaves when its
+    # lease is released.  Payload: {host}.
+    verify_host_retiring = 'verify_host_retiring'
+    # A retired host left the merge lane.  Payload: {host, drained_secs,
+    # parked_at_retire, resolved_alarms}: seconds it drained (0 for a host
+    # dropped at once), whether a failed cancel would have parked it, and how
+    # many open bench alarms were resolved on evidence host_retired (null when
+    # the escalation queue could not be read).
+    verify_host_retired = 'verify_host_retired'
+    # A host's live fields changed with no change to its slot state.
+    # Payload: {host, changed_fields}.
+    verify_host_retuned = 'verify_host_retuned'
+    # A bench was requested for a host that is draining or that the lane's
+    # allocator does not manage, so nothing was recorded.  Payload: {host,
+    # membership, reason} with membership 'draining' | 'unmanaged' and the
+    # requested bench's reason.
+    verify_host_bench_ignored = 'verify_host_bench_ignored'
     # A verify wanted a warm lane and built cold (task 11488). Payload: cold_fallback.py::ColdFallback.event_data.
     cold_build_fallback = 'cold_build_fallback'
     # Emitted from enqueue_merge_request's terminal done-callback when a

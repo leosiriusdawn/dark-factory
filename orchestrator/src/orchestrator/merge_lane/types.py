@@ -2749,17 +2749,20 @@ class VerifyInFlight:
         }
 
 
-# What benched a remote host: a RunnerUnavailable's kind, or 'power' for a
-# reached host whose battery is draining below the floor (task 9050), which is
-# never raised as a RunnerUnavailable.
-BenchKind = RunnerUnavailableKind | Literal['power']
+# What benched a remote host: a RunnerUnavailable's kind, 'power' for a
+# reached host whose battery is draining below the floor (task 9050), or
+# 'admission' for a host a config reload has just admitted (task 11735).
+# Neither of the last two is ever raised as a RunnerUnavailable.
+BenchKind = RunnerUnavailableKind | Literal['power', 'admission']
 
 # How a benched remote host is held and re-probed (design D6): 'ru' hosts are
 # unreachable and come back when ``ssh true`` answers; 'skew' hosts were reached
 # but could not run the dispatcher's gate, and come back when ensure-gate passes;
 # 'power' hosts come back once their battery recharges (task 9050).
 # 'disk' hosts were below their disk floor and come back when `host-disk` reads it (task 7038).
-QuarantineClass = Literal['ru', 'skew', 'power', 'disk']
+# 'admission' hosts were admitted by a config reload and come back once
+# ensure-gate passes and they probe clean (task 11735); they alarm on the 'ru' ladder.
+QuarantineClass = Literal['ru', 'skew', 'power', 'disk', 'admission']
 
 # When a bench files its L1: at once, on the 3-consecutive / 600 s ladder, never,
 # or 'timed': only once the bench has lasted its after_secs (> 0).  A benched host
@@ -2771,6 +2774,8 @@ def quarantine_class(kind: BenchKind) -> QuarantineClass:
     """The quarantine class of a bench *kind* (design D6)."""
     if kind == 'power':
         return 'power'
+    if kind == 'admission':
+        return 'admission'
     if kind == 'host_disk_pressure':
         return 'disk'
     return 'ru' if kind == 'transport' else 'skew'
@@ -2809,10 +2814,11 @@ def escalation_policy(kind: BenchKind, *, sticky: bool) -> EscalationTiming:
 
 
 class RecoveryEvidence(StrEnum):
-    """What re-admitted a benched host: the only facts a verify-host alarm may be resolved on.
+    """What re-admitted or retired a benched host: the only facts a verify-host alarm may be resolved on.
 
     Occupancy is deliberately not a member (task 5290): a lease on a host is
     a proxy, and recovery is a measurement or an explicit operator act.
+    ``HOST_RETIRED`` closes a bench by removing the host, not by readmitting it.
     """
 
     SSH_HEALTH_PROBE = 'ssh_health_probe'
@@ -2820,6 +2826,7 @@ class RecoveryEvidence(StrEnum):
     OPERATOR_CLEAR = 'operator_clear'
     BATTERY_RECOVERED = 'battery_recovered'
     HOST_DISK_PROBE = 'host_disk_probe'
+    HOST_RETIRED = 'host_retired'
 
     def describe(self) -> str:
         """The clause an alarm resolution names this evidence with, led by its value."""
@@ -2839,6 +2846,8 @@ _RECOVERY_EVIDENCE_DETAIL: Mapping[RecoveryEvidence, str] = MappingProxyType({
         'or charging at the floor or above, or could not be read (fail-open)',
     RecoveryEvidence.HOST_DISK_PROBE:
         'the host reported at least its disk floor free (`orchestrator host-disk` through the gate)',
+    RecoveryEvidence.HOST_RETIRED:
+        'a config reload disabled or removed the host, so it left the verify pool and its bench no longer applies',
 })
 
 
