@@ -7,13 +7,12 @@ like a dead endpoint. The fake saturates at the transport layer, so the real
 fan-out seam (``first_success``, the shielded exchange, ``safe_gather_result``)
 is exercised rather than stubbed.
 
-The two route scenarios run through ``httpx.ASGITransport`` on
-``shared/src/shared/testing_virtual_clock.py::virtual_clock_test``: TestClient's
-portal loop runs on the host clock, where a stall can expire an enclosing
-deadline before the pool's own failure is observed. The escalation-probe
-scenarios run on the virtual clock too. In the curator scenario and every probe
-scenario, a host stall before the pool wait pins that the pool budget expires
-before the exchange ceiling and the enclosing deadline armed ahead of it.
+Scenarios on ``shared/src/shared/testing_virtual_clock.py::virtual_clock_test``
+are there because each decides that the pool budget expires before its
+enclosing deadline: on the host clock a stall can expire that deadline before
+the pool's own failure is observed. A scenario's ``_HOST_STALL_SECONDS`` stall
+is what pins that. The route scenarios reach the app through
+``httpx.ASGITransport`` because TestClient's portal loop runs on the host clock.
 
 Each per-request budget is a private module constant with no config seam (the
 same constants ``test_app_http_limits.py`` and ``test_metrics_curator.py``
@@ -199,16 +198,16 @@ async def test_memory_route_names_pool_timeout(fresh_mcp_sessions, tmp_path, cap
     )
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_metrics_memory_and_queue_samplers_name_pool_timeout(
     fresh_mcp_sessions, tmp_path, caplog, monkeypatch,
 ):
     monkeypatch.setattr(_SAMPLER_BUDGET, _FAST_BUDGET_SECONDS)
-    monkeypatch.setattr('dashboard.data.metrics.find_running_orchestrators', lambda: [])
+    # The orchestrator sampler's to_thread is refused on this loop and contained by its own try.
 
     async def _gate_unread(*_args, **_kwargs):
-        # The curator sampler's gate read carries mcp_tool_call's 10s default
-        # budget, which would stall this test; it is not what is asserted here.
+        # The curator sampler's gate read is not what is asserted here, and
+        # every saturated request costs a host stall.
         return {}
 
     monkeypatch.setattr('dashboard.data.metrics.get_curator_state', _gate_unread)
