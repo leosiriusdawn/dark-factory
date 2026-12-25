@@ -40,7 +40,7 @@ from orchestrator.merge_lane.culprit_scan import (
 from orchestrator.merge_lane.known_red import ArmSource, KnownRed
 from orchestrator.merge_lane.known_red_arm import arm_confirmed
 from orchestrator.merge_lane.ports import escalation_port
-from orchestrator.merge_lane.root_control import FileCheck
+from orchestrator.merge_lane.root_control import FileCheck, file_checks_of
 from orchestrator.merge_lane.rule_rates import start_rates
 from orchestrator.merge_lane.scan_known_red import (
     UNCHANGED,
@@ -257,6 +257,41 @@ class TestScanBookOutcome:
         assert {entry.check: entry.fix_task_id for entry in scene.book.open()}[T_FILE] == 'B1'
         assert (outcome.owned, outcome.armed) == ({T}, frozenset())
         assert outcome.uncounted == frozenset()
+
+    async def test_an_owned_check_beside_an_armed_one_keeps_every_release_counted(self, tmp_path: Path) -> None:
+        scene = await make_book(tmp_path, mode='on')
+        await own_t(scene, 'B1')
+        scan = scan_of(T, U, V, red_test_modules=RED_MODULES)
+        members = {m: run(m, {V: FAIL} if m == 'B2' else {V: PASS}) for m in MEMBERS}
+        runs = [
+            run('root', {T: FAIL, U: FAIL, V: PASS}), run('tip', {T: FAIL, U: FAIL, V: FAIL}), *members.values(),
+        ]
+        verdict = attribute(scan, runs)
+        assert verdict.main_failed == (T, U)
+        assert armed_only(scan, runs, frozenset({T, U})) == {'S', 'B1', 'B3'}
+
+        outcome = await scan_book_outcome(scene.book, scan, runs, verdict)
+
+        assert (outcome.armed, outcome.owned) == ({U}, {T})
+        assert (outcome.uncounted, outcome.releases) == (frozenset(), ())
+        assert outcome.probes(verdict) is False
+
+    async def test_a_main_file_that_does_not_collect_and_a_member_s_task_owns_gets_no_probe(
+        self, tmp_path: Path,
+    ) -> None:
+        scene = await make_book(tmp_path, mode='on')
+        [w_file] = file_checks_of((W,), RED_MODULES)
+        await arm_confirmed(scene.book, [w_file], ROOT, source=ArmSource.PROBE, fix_task_id='B1')
+        scan = scan_of(W, red_test_modules=RED_MODULES)
+        runs = [run('root', {W: FAIL}), run('tip', {W: FAIL})]
+        verdict = attribute(scan, runs)
+
+        outcome = await scan_book_outcome(scene.book, scan, runs, verdict)
+
+        [entry] = scene.book.open()
+        assert (entry.collects, entry.fix_task_id) == (False, 'B1')
+        assert (outcome.armed, outcome.owned, outcome.releases) == (frozenset(), {W}, ())
+        assert outcome.probes(verdict) is False
 
     async def test_a_check_the_root_failed_once_is_not_armed_and_the_probe_runs(self, tmp_path: Path) -> None:
         scene = await make_book(tmp_path, mode='on')
