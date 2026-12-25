@@ -37,7 +37,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -53,7 +53,13 @@ from orchestrator.requeue_cause import RequeueCause
 if TYPE_CHECKING:
     from shared.cost_store import CostStore
 
-__all__ = ['STEWARD_DEFERRAL_RECHECK_SECS', 'ApiHealthPolicy', 'is_api_attributed']
+__all__ = [
+    'STEWARD_DEFERRAL_RECHECK_SECS',
+    'ApiHealthPolicy',
+    'RecheckWait',
+    'is_api_attributed',
+    'wait_for_report',
+]
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +70,15 @@ Waiters wake on every report, but a degraded gate throttles traffic, so a
 hot-reloaded ``enabled`` or ``max_open_before_l2_hours`` edit must also be seen
 without one.
 """
+
+RecheckWait = Callable[[asyncio.Event, float], Awaitable[None]]
+"""How a deferred steward waits: until the report event is set or the timeout passes."""
+
+
+async def wait_for_report(reported: asyncio.Event, timeout: float) -> None:
+    """Return once *reported* is set or *timeout* seconds have passed, whichever is first."""
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(reported.wait(), timeout=timeout)
 
 
 def is_api_attributed(esc: Escalation) -> bool:
@@ -91,6 +106,7 @@ class ApiHealthPolicy:
         config: Callable[[], ApiHealthConfig],
         *,
         wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        recheck_wait: RecheckWait = wait_for_report,
     ) -> None:
         self._gate = gate
         self._config = config
@@ -100,7 +116,7 @@ class ApiHealthPolicy:
         # Set (and replaced) on every report, so a deferred steward re-checks
         # when evidence arrives rather than on a timer alone.
         self._reported = asyncio.Event()
-        self.recheck_secs = STEWARD_DEFERRAL_RECHECK_SECS
+        self._recheck_wait = recheck_wait
         # Tasks whose block is waiting in wait_until_steward_allowed right now.
         self._deferring: set[str] = set()
 
@@ -188,7 +204,7 @@ class ApiHealthPolicy:
 
         While deferring, *task_id* is listed in :meth:`deferring_task_ids`.  The
         wait wakes on every report and at the latest every
-        :attr:`recheck_secs`, and never sleeps past the escape.
+        :data:`STEWARD_DEFERRAL_RECHECK_SECS`, and never sleeps past the escape.
         """
         if not self.suppresses_steward(api_error_status):
             return False
@@ -205,10 +221,8 @@ class ApiHealthPolicy:
         self._deferring.add(task_id)
         try:
             while self.suppresses_steward(api_error_status):
-                reported = self._reported
                 remaining = self._seconds_to_escape() or 0.0
-                with contextlib.suppress(TimeoutError):
-                    await asyncio.wait_for(reported.wait(), timeout=min(remaining, self.recheck_secs))
+                await self._recheck_wait(self._reported, min(remaining, STEWARD_DEFERRAL_RECHECK_SECS))
         finally:
             self._deferring.discard(task_id)
         return True

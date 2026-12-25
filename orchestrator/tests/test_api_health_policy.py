@@ -17,7 +17,13 @@ from shared.api_health import ApiHealthGate, ApiHealthReporter, Closed, Open, Pr
 from shared.invocation_outcome import OK, ServerError
 
 from orchestrator.api_health_config import ApiHealthConfig
-from orchestrator.api_health_policy import ApiHealthPolicy, is_api_attributed
+from orchestrator.api_health_policy import (
+    STEWARD_DEFERRAL_RECHECK_SECS,
+    ApiHealthPolicy,
+    RecheckWait,
+    is_api_attributed,
+    wait_for_report,
+)
 from orchestrator.requeue_cause import RequeueCause
 
 _WALL = datetime(2026, 12, 17, 12, 0, 0, tzinfo=UTC)
@@ -55,11 +61,35 @@ class _Config:
         return self.value
 
 
-def _policy(**leaves: object) -> tuple[ApiHealthPolicy, ApiHealthGate, _Config, _FakeWall]:
+class _VirtualRecheck:
+    """The policy's recheck wait on a virtual clock: a wait ends only when the test elapses it.
+
+    Records each timeout it is handed.  It ignores the report event, so it
+    stands in only where no report arrives.
+    """
+
+    def __init__(self) -> None:
+        self.timeouts: list[float] = []
+        self._elapsed = asyncio.Event()
+
+    async def __call__(self, reported: asyncio.Event, timeout: float) -> None:
+        self.timeouts.append(timeout)
+        await self._elapsed.wait()
+        self._elapsed = asyncio.Event()
+
+    def elapse(self) -> None:
+        """End the wait in progress, as its timeout passing would."""
+        self._elapsed.set()
+
+
+def _policy(
+    *, recheck_wait: RecheckWait = wait_for_report, **leaves: object,
+) -> tuple[ApiHealthPolicy, ApiHealthGate, _Config, _FakeWall]:
     wall = _FakeWall()
     gate = ApiHealthGate(monotonic_clock=_FakeMonotonic(), wall_clock=wall)
     config = _Config(**leaves)
-    return ApiHealthPolicy(gate, config, wall_clock=wall), gate, config, wall
+    policy = ApiHealthPolicy(gate, config, wall_clock=wall, recheck_wait=recheck_wait)
+    return policy, gate, config, wall
 
 
 async def _storm(policy: ApiHealthPolicy, n: int = 8, *, status: int = 529) -> None:
@@ -231,7 +261,7 @@ async def _returns_at_once(waiter: asyncio.Task[bool]) -> bool:
     return waiter.result()
 
 
-async def _cancel(*waiters: asyncio.Task[bool]) -> None:
+async def _cancel(*waiters: asyncio.Task[object]) -> None:
     for waiter in waiters:
         waiter.cancel()
     await asyncio.gather(*waiters, return_exceptions=True)
@@ -286,16 +316,64 @@ class TestWaitUntilStewardAllowed:
             label='a non-5xx block releases the steward at once',
         )
 
-    async def test_a_disable_with_no_traffic_is_seen_within_the_recheck_bound(self) -> None:
-        policy, _gate, config, _wall = _policy()
-        policy.recheck_secs = 0.01
+    async def test_a_disable_with_no_traffic_is_seen_at_the_next_recheck(self) -> None:
+        recheck = _VirtualRecheck()
+        policy, _gate, config, _wall = _policy(recheck_wait=recheck)
         await _storm(policy)
 
-        waiter = asyncio.create_task(policy.wait_until_steward_allowed(529, task_id='p', general_run_slots=3))
-        await _yield()
-        assert not waiter.done()
-        config.set(enabled=False)
-        await wait_responsive(waiter, label='a disable is seen within the recheck bound')
+        waiter = _wait(policy, 'p')
+        try:
+            await _yield()
+            assert recheck.timeouts == [STEWARD_DEFERRAL_RECHECK_SECS]
+            config.set(enabled=False)
+            await _yield()
+            assert not waiter.done(), 'with no report, only the recheck re-reads the config'
+
+            recheck.elapse()
+            assert await wait_responsive(waiter, label='the recheck sees the disable') is True
+        finally:
+            await _cancel(waiter)
+        assert recheck.timeouts == [STEWARD_DEFERRAL_RECHECK_SECS]
+
+    async def test_the_recheck_never_sleeps_past_the_escape(self) -> None:
+        recheck = _VirtualRecheck()
+        policy, _gate, _config, wall = _policy(recheck_wait=recheck, max_open_before_l2_hours=2.0)
+        await _storm(policy)
+        wall.advance(hours=2.0 - 30 / 3600)
+
+        waiter = _wait(policy, 'p')
+        try:
+            await _yield()
+            assert recheck.timeouts == [pytest.approx(30.0)]
+
+            wall.advance(hours=1)
+            recheck.elapse()
+            assert await wait_responsive(waiter, label='the recheck at the escape releases the steward') is True
+        finally:
+            await _cancel(waiter)
+        assert len(recheck.timeouts) == 1
+
+
+@pytest.mark.asyncio
+class TestWaitForReport:
+    """The real recheck wait: whichever comes first of a report and the timeout."""
+
+    async def test_returns_when_the_report_arrives(self) -> None:
+        reported = asyncio.Event()
+        waiter = asyncio.create_task(wait_for_report(reported, STEWARD_DEFERRAL_RECHECK_SECS))
+        try:
+            await _yield()
+            assert not waiter.done()
+            reported.set()
+            await wait_responsive(waiter, label='a report ends the wait')
+        finally:
+            await _cancel(waiter)
+
+    @pytest.mark.timing(reason='steward-deferral recheck bound')
+    async def test_returns_when_the_timeout_passes_with_no_report(self) -> None:
+        await wait_responsive(
+            wait_for_report(asyncio.Event(), 0.01), label='the timeout ends a wait with no report',
+        )
 
 
 @pytest.mark.asyncio
