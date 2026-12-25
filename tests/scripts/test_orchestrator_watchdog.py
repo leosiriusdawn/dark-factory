@@ -6009,10 +6009,10 @@ def test_service_bounds_the_whole_tick() -> None:
     tick that never returns does not merely run late, it ENDS supervision:
     the timer never re-triggers and nothing reports it. The bound must clear
     the script's own worst realistic sequential path, each child already
-    individually bounded: the fleet liveness pass over the 9 installed
+    individually bounded: the fleet liveness pass over the 11 installed
     orchestrator sockets with every unit paging and reviving (~165s each),
     the socket enumeration, the fm liveness pass, both staleness passes and
-    the observers — roughly 2000s. Otherwise the whole-tick kill could land
+    the observers — roughly 2320s. Otherwise the whole-tick kill could land
     mid-way through a legitimate multi-unit revive tick rather than only on
     a genuine wedge.
 
@@ -6051,9 +6051,9 @@ def test_service_bounds_the_whole_tick() -> None:
         "'infinity' would leave the tick unbounded and a unit suffix is not "
         "parsed here — keep it a bare integer"
     )
-    assert int(values[0]) > 2000, (
+    assert int(values[0]) > 2320, (
         f"TimeoutStartSec={values[0]} does not clear the script's own "
-        "~2000s worst-case sequential path (9 installed orchestrator sockets, "
+        "~2320s worst-case sequential path (11 installed orchestrator sockets, "
         "each paging and reviving, + their enumeration + fm liveness + the "
         "staleness passes + the observers), so the whole-tick kill could land "
         "on a legitimate multi-unit revive tick instead of only a genuine wedge"

@@ -23,21 +23,27 @@ ExecStart=/home/leo/src/dark-factory/scripts/orchestrator-watchdog.py
 # registrations 10s, the fm /alive fetch 15s, a crash-loop page's
 # `escalation submit` 60s, the parity check 30s, the triage watch 120s, and
 # systemd-cat itself 5s), but a single tick runs many of those sequentially:
-# the fleet liveness pass walks every installed orchestrator-*.socket unit (9
-# today), and one unit that pages and is revived costs ~165s on its own
+# the fleet liveness pass walks every installed orchestrator-*.socket unit (11
+# on this host, measured 2026-12-25 with `systemctl --user list-unit-files
+# 'orchestrator-*.socket'`; three of them have no committed template), and one
+# unit that pages and is revived costs ~165s on its own
 # (restart-status show, the page, is-enabled, start show, ss, ActiveState
 # show, then the revive's LoadState show, reset-failed and restart, plus four
 # journal lines). Absolute worst case in one tick, for N installed sockets —
 # every unit paging and revived, their enumeration, fused-memory wedged and
 # revived, both staleness passes walking every running unit, then the
-# observers — is roughly N*165 + (5 + N*5) + 100 + 195 + 150, which is
-# ≈ 1980s at N=9. 2700 clears that with margin, so this can only ever fire on
-# a genuine wedge (stuck journald, uninterruptible I/O), never on a
-# legitimately slow multi-unit revive tick.
+# observers — is roughly N*165 + (5 + N*5) + 100 + 195 + 150 = 170N + 450,
+# which is ≈ 2320s at N=11. 2700 clears that by ~16%, so this can only ever
+# fire on a genuine wedge (stuck journald, uninterruptible I/O), never on a
+# legitimately slow multi-unit revive tick. It stops clearing it at N=14
+# (≈ 2830s), and at N=13 (≈ 2660s) the margin is gone: installing a new
+# orchestrator socket needs no watchdog edit, so nothing else prompts this
+# re-check, and skills/factory-init/references/supervised-unit.md's Layer 3
+# says to re-derive this before the 13th socket is installed.
 #
 # Why 2700 and not the 300 the sibling orchestrator-*.service / dashboard-
 # watchdog units use, given that a wedge then goes unsupervised for up to 45min:
-#   1. A bound BELOW the ~1980s worst case does not just abort one slow tick,
+#   1. A bound BELOW the ~2320s worst case does not just abort one slow tick,
 #      it starves the tail. The fleet liveness pass walks the installed
 #      sockets in the same order, so a kill at, say, 600s lands mid-recovery
 #      every time and the last units are never reached — a permanent hole in
@@ -50,7 +56,7 @@ ExecStart=/home/leo/src/dark-factory/scripts/orchestrator-watchdog.py
 #      SIGTERM nor SIGKILL clears, so a tighter number would not shorten the
 #      real outage either. It is a last-resort unwedge, not the working bound.
 # If the installed socket count grows or the per-child bounds rise, re-derive
-# the ~1980s figure above and keep this comfortably clear of it rather than
+# the ~2320s figure above and keep this comfortably clear of it rather than
 # tuning it downward.
 TimeoutStartSec=2700
 StandardOutput=journal

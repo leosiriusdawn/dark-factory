@@ -103,3 +103,5 @@ The live unit alone is lost if `setup-host.sh` re-provisions the host. Persist i
 ## Layer 3 — watchdog port-probe (nothing to do)
 
 The `orchestrator-watchdog` probes the escalation port of every installed `orchestrator-*.socket` unit's service, and revives one that is wedged or dead while enabled. Installing and enabling `orchestrator-<NAME>.socket` in Layer 2 is therefore all the coverage needs: there is no list to edit. `tests/scripts/test_orchestrator_socket_units.py::test_socket_port_matches_configured_escalation_port` pins the socket's `ListenStream` port against `escalation.port` in the yaml the unit's `--config` names; Layer 2's step 4 runs it.
+
+One re-check remains, because nothing else prompts it: the watchdog's whole-tick bound, `TimeoutStartSec=` in `scripts/orchestrator-watchdog.service`, is derived from the installed socket count and stops clearing its worst case at 14 sockets. Count them with `systemctl --user list-unit-files 'orchestrator-*.socket'`; if this project's socket would be the 13th or later, re-derive that bound as its comment says before installing it.
