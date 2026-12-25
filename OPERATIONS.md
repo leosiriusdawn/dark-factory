@@ -6045,10 +6045,10 @@ transient unit is currently active, and reports one of two lines:
 - **`<unit> is already in flight; this tick's registration is a no-op`** — the
   previous redeploy is still running and the fixed unit name did its job as an
   overlap guard. **No action.** This is expected rather than exceptional: a
-  redeploy routinely outlives the 60s tick — `restart-fused-memory.sh`'s
-  default defer-if-busy path alone can hold up to `RECON_GATE_TIMEOUT` (2100s
-  / 35 min), and fleet sweeps of ~81 minutes are on record above. The next
-  tick retries.
+  redeploy routinely outlives the 60s tick — the fm staleness redeploy's
+  `restart-fused-memory.sh --drain` alone can hold up to the 7,200 s drain
+  bound ([fused-memory drain restart](#fused-memory-drain-restart---drain)),
+  and fleet sweeps of ~81 minutes are on record above. The next tick retries.
 - **`systemd-run registration of <unit> failed with exit <N>: <stderr>`** —
   the unit is not running and the submission did not take. **Actionable**: the
   line carries systemd-run's own captured stderr, so it names the actual
@@ -6370,6 +6370,20 @@ that fused-memory loads. The coordinator is built by
 `scripts/restart-fused-memory.sh --drain` restarts fused-memory without
 cutting a reconciliation run short, unless one outlasts the bound.
 
+- **Who runs it.** Every automated fused-memory restart drains:
+  - the on-merge coordinator, as `fm-on-merge-restart-<n>.service`
+    ([fused-memory on-merge restart](#fused-memory-on-merge-restart));
+  - the watchdog's 8 h staleness backstop, as `fm-staleness-redeploy.service`
+    running `restart-fused-memory.sh --drain && orchestrator-watchdog.py
+    --stamp-fm-deploy-clock` (`scripts/orchestrator-watchdog.py::_delegate_fm_restart`,
+    task 9951);
+  - a deterministic deploy task's `before_done`, under the rule in
+    `docs/task-authoring.md` beside `metadata.before_done`.
+
+  Not callers: the liveness revive restarts a wedged fused-memory directly
+  ([fused-memory liveness revive](#fused-memory-liveness-revive)), and
+  `scripts/deploy-w5-recon-reliability.sh` is the W5 batch's one-time
+  plain-restart capstone, which no live task runs.
 - **What it waits for.** The script sends SIGUSR1
   (`fused-memory/src/fused_memory/server/main.py::_register_drain_signal_handler`),
   which calls
@@ -6414,8 +6428,9 @@ cutting a reconciliation run short, unless one outlasts the bound.
   (fused-memory inactive, or the user bus unreachable), nothing is draining,
   so the script logs `failed to signal fused-memory`, skips the wait and
   files no drain-timeout escalation, and restarts at once.
-- **Unchanged.** The default path's recon gate (`RECON_GATE_TIMEOUT`, 2,100 s)
-  and `--now` do not read the drain bound.
+- **Unchanged, and for hand runs.** The default path's recon gate
+  (`RECON_GATE_TIMEOUT`, 2,100 s) and `--now` are for hand runs; no automated
+  caller uses them, and neither reads the drain bound.
 
 ### fused-memory manifest re-sync sweep
 

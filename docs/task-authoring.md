@@ -1718,6 +1718,16 @@ environment variable names, matching `[A-Za-z_][A-Za-z0-9_]*`. A deploy
 and does not run the script. The mechanism is
 `orchestrator/src/orchestrator/proc_supervision.py::RestartPlan`.
 
+A deploy whose `before_done.script` is `scripts/restart-fused-memory.sh`
+passes `--drain` in `args` and sets `timeout_secs` to at least the
+fused-memory lease max-age,
+`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`
+(`Tier.FUSED_MEMORY`, 7,800 s). The runner's timeout SIGTERMs the script
+mid-drain, and the script's exit trap then restarts fused-memory at once,
+cutting the reconciliation run the drain was waiting for. A default-path
+deploy cuts it at the 2,100 s recon-gate cap (OPERATIONS.md §"fused-memory
+drain restart (`--drain`)").
+
 **`metadata.always_escalates`** (`bool`, default `false`) — file a
 born-at-L2 escalation after the action completes (or immediately if no
 action); task goes `blocked` until resolved.
