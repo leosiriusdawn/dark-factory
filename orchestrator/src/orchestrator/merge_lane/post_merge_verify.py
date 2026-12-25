@@ -5,8 +5,8 @@
 module boundary, the pre-verify disk guard, the merge gate decision (narrow
 or full, docs/narrow-merge-gate.md), task-file derivation and the wire spec,
 the runner pool, dispatch with the ENOSPC and infra-transient retry
-budgets, flake-observation recording, and then exactly one of the land-time
-cross-check of a remote green
+budgets, flake-observation recording, harness-gate would-take recording, and
+then exactly one of the land-time cross-check of a remote green
 (``orchestrator/src/orchestrator/merge_lane/verify_cross_check.py``), the
 red-verify outcome
 (``orchestrator/src/orchestrator/merge_lane/verify_failure_outcome.py``), or
@@ -34,6 +34,7 @@ from orchestrator.flake_recorder import record_merge_flake_suppression
 from orchestrator.git_ops import GitOps
 from orchestrator.known_red_wire import WireCover
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
+from orchestrator.merge_lane.harness_gate_would_take import record_would_take
 from orchestrator.merge_lane.history_leg import HistoryLegRunner
 from orchestrator.merge_lane.known_red import Cover, MainRedRelease
 from orchestrator.merge_lane.known_red_arm import KnownRedHandles
@@ -549,6 +550,11 @@ class _PostMergeVerify:
         return self.req.task_id
 
     @property
+    def _own_gate_base(self) -> str | None:
+        """The delta base of a verify whose gate this dispatcher decides; None with no narrow_gate_base or for a history leg."""
+        return self.narrow_gate_base if self.history_leg_command is None else None
+
+    @property
     def archive_root(self) -> Path:
         return verify_logs_dir(self.req.config.project_root)
 
@@ -574,14 +580,11 @@ class _PostMergeVerify:
         """
         if self.decided_gate is not None:
             return self.decided_gate.decision
-        if (
-            self.narrow_gate_base is None
-            or self.history_leg_command is not None
-            or not self.req.config.narrow_merge_gate.enabled
-        ):
+        base_sha = self._own_gate_base
+        if base_sha is None or not self.req.config.narrow_merge_gate.enabled:
             return None
         return await narrow_merge_gate_decision(
-            self.merge_wt, self.req.config, base_sha=self.narrow_gate_base, merge_sha=self.merge_sha,
+            self.merge_wt, self.req.config, base_sha=base_sha, merge_sha=self.merge_sha,
         )
 
     def _under_gate(self, decision: NarrowGateDecision | None) -> _PostMergeVerify:
@@ -679,6 +682,7 @@ class _PostMergeVerify:
             )
         self._record_gate_resolution(verify, duration_ms=duration_ms, dispatched=attempts[-1])
         facts = self._verdict_facts(verify, dispatched=attempts[-1], started=started)
+        await self._record_harness_would_take(verify, duration_ms=duration_ms, dispatched=attempts[-1])
         self._deliver_verdict(verify, facts)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
@@ -1052,6 +1056,19 @@ class _PostMergeVerify:
             'duration_ms': duration_ms,
             'runner': self._verdict_host(verify, dispatched),
         })
+
+    async def _record_harness_would_take(
+        self, verify: VerifyResult, *, duration_ms: int, dispatched: VerifyResult,
+    ) -> None:
+        """Record the log-mode harness-gate evidence (task 5417); it never alters the verdict."""
+        base_sha = self._own_gate_base
+        if base_sha is None:
+            return
+        await record_would_take(
+            self.event_store, task_id=self.task_id, merge_wt=self.merge_wt,
+            base_sha=base_sha, merge_sha=self.merge_sha, verdict=verify,
+            runner=self._verdict_host(verify, dispatched), duration_ms=duration_ms,
+        )
 
     def _verdict_host(self, verify: VerifyResult, dispatched: VerifyResult) -> str:
         """The host whose verdict *verify* is: the handed remote for its own dispatched verdict, else local."""

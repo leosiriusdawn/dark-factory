@@ -589,6 +589,13 @@ class EventType(StrEnum):
     # (docs/narrow-merge-gate.md). task_id-keyed; data carries {resolution, miss_reason,
     # miss_path, changed_paths, commands (None on the full gate), passed, base_sha, merge_sha}.
     merge_gate_resolution = 'merge_gate_resolution'
+    # Task 5417: log-mode evidence that a post-merge verify's change would have taken a narrow gate
+    # not yet deployed (would_take 'harness_gate') while the full gate ran; its verdict is on the row.
+    # Recorded on the dispatcher by merge_lane/harness_gate_would_take.py::record_would_take, so
+    # remote verdicts land. task_id-keyed; data carries {would_take, base_sha, merge_sha,
+    # measured_at, classifier, full_gate}, full_gate.red_class ∈ {green, skipped_class, run_class,
+    # undetermined}. A re-verified tree records one row per settled verify: dedupe by merge_sha.
+    merge_gate_would_take = 'merge_gate_would_take'
     # Task 10996: a docs-lane request whose own change was not docs-only, at the merge or on the
     # rebased tree, returned to the normal lane (docs/narrow-merge-gate.md). task_id-keyed; data
     # carries {request_id, branch, reason, path}.
