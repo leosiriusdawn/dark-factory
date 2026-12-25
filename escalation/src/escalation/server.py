@@ -191,6 +191,7 @@ if TYPE_CHECKING:
         LaneMetadataWrite,
         QueuedBranch,
     )
+    from orchestrator.task_priority import TaskPriorityLookup
 
 logger = logging.getLogger(__name__)
 
@@ -573,6 +574,11 @@ def _get_merge_worker(harness: Any | None) -> Any | None:
     if harness is None:
         return None
     return getattr(harness, '_merge_worker', None)
+
+
+def _task_priority_lookup(harness: Any | None) -> TaskPriorityLookup | None:
+    """The live scheduler's ``orchestrator/src/orchestrator/scheduler.py::Scheduler.task_priority``, or None without one."""
+    return getattr(getattr(harness, 'scheduler', None), 'task_priority', None)
 
 
 def _granted_files_blocker(harness: Any | None, task_id: str) -> GrantDelivery | None:
@@ -4861,6 +4867,7 @@ def create_server(
             classifier_git_ops=git_ops_for_scan,
             hold=intake_hold,
             pipeline_depth=pipeline_depth,
+            task_priority=_task_priority_lookup(harness),
         )
         held_payload: dict[str, list] = (
             dispatch.merge_hold.as_payload() if dispatch.merge_hold is not None
