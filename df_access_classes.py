@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import enum
 import ipaddress
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cached_property
@@ -129,6 +130,27 @@ class TrackedTree:
             return TreeEntry.DIRECTORY
         return TreeEntry.UNTRACKED
 
+
+#: The mode git gives a submodule's gitlink, and the stage field of one ``git ls-files -s`` entry.
+GITLINK_MODE = '160000'
+_INDEX_STAGE = re.compile(r'([0-7]{6}) [0-9a-f]+ [0-3]')
+
+
+def tracked_tree_from_ls_files(listing: str) -> TrackedTree:
+    """The tree that ``git ls-files -s -z`` output lists: each NUL-ended ``<mode> <object>
+    <stage>\\t<path>`` entry is a gitlink when its mode is GITLINK_MODE and a file otherwise. An
+    entry this does not read whole raises ValueError naming it."""
+    files: set[PurePosixPath] = set()
+    gitlinks: set[PurePosixPath] = set()
+    for entry in listing.split('\0'):
+        if not entry:
+            continue
+        stage, tab, path = entry.partition('\t')
+        matched = _INDEX_STAGE.fullmatch(stage)
+        if not tab or matched is None:
+            _refuse('an ls-files entry', 'read <mode> <object> <stage>\\t<path>', entry)
+        (gitlinks if matched.group(1) == GITLINK_MODE else files).add(PurePosixPath(path))
+    return TrackedTree(frozenset(files), frozenset(gitlinks))
 
 TOOL_CACHE_NAMES = frozenset({'__pycache__', '.pytest_cache', '.ruff_cache', '.hypothesis'})
 NAME_SERVICE_CACHE_SOCKETS = frozenset({PurePosixPath('/run/nscd/socket'), PurePosixPath('/var/run/nscd/socket')})

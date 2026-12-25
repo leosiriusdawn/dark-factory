@@ -63,9 +63,9 @@ from df_access_classes import (
     PathAccess,
     PathAccessKind,
     ProcessTree,
-    TrackedTree,
     UnixSocket,
     classify,
+    tracked_tree_from_ls_files,
 )
 from df_observation_file import (
     COLLECTION,
@@ -103,7 +103,6 @@ ACCESS_KINDS: frozenset[type[interception.Call]] = frozenset(get_args(intercepti
 _NOT_A_WORKER = 'master'
 #: The variables that would point git away from the repository root it is asked about.
 _GIT_REDIRECTS = frozenset({'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'})
-_GITLINK_MODE = '160000'
 #: The tracer an observer has when none was given: children are recorded, untraced, saying so.
 NOT_ASKED = df_child_trace.NotTracing('no tracer was given to the observer')
 _SPAWN_ROUTES: Mapping[interception.SpawnEntry, ChildRoute] = MappingProxyType({
@@ -892,13 +891,7 @@ def _session_layout(root: str, config: pytest.Config) -> Layout:
     git_common_dir = PurePosixPath(os.path.normpath(
         _git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir').strip(),
     ))
-    files: set[PurePosixPath] = set()
-    gitlinks: set[PurePosixPath] = set()
-    for entry in _git(root, 'ls-files', '-s', '-z').split('\0'):
-        if entry:
-            stage, _, path = entry.partition('\t')
-            (gitlinks if stage.partition(' ')[0] == _GITLINK_MODE else files).add(PurePosixPath(path))
-    tree = TrackedTree(frozenset(files), frozenset(gitlinks))
+    tree = tracked_tree_from_ls_files(_git(root, 'ls-files', '-s', '-z'))
     factory = getattr(config, '_tmp_path_factory', None)
     if not isinstance(factory, pytest.TempPathFactory):
         raise RuntimeError('the session has no tmp_path_factory to name its temp directory')
