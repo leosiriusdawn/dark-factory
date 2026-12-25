@@ -35,7 +35,7 @@ from escalation.queue import EscalationQueue
 from shared.cancel_dispositions import REASON_MAX_CHARS
 from shared.escalation_endpoint import ORCHESTRATOR_CONFIG_NAME
 from shared.project_layout import escalation_queue_dir
-from shared.task_refile import CROSS_REPO_REFILE_OF_KEY
+from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
 from shared.task_transitions import ActorClass
 
 pytestmark = pytest.mark.medium
@@ -324,3 +324,75 @@ async def test_a_source_without_an_escalation_endpoint_is_warned_about(
     assert len(reply['open_escalations']) == 2
     assert reply['escalation_server'] == {'project_root': world.a.root, 'url': None}
     assert 'escalation_endpoint_unknown' in _codes({'refusals': reply['warnings']})
+
+
+# --- the refile --------------------------------------------------------------------
+
+
+async def _refile(world: World, **args: Any) -> dict[str, Any]:
+    return await world.stack.call(
+        'refile_task',
+        **{
+            'source_project_root': world.a.root,
+            'source_task_id': int(world.source),
+            'dest_project_root': world.dest.root,
+            'reason': _REASON,
+            **args,
+        },
+    )
+
+
+def _external_deps(task: dict[str, Any]) -> list[str]:
+    return list((task.get('metadata') or {}).get('external_deps') or [])
+
+
+def _ids(values: Any) -> set[str]:
+    return {str(value) for value in values or ()}
+
+
+@pytest.mark.asyncio
+async def test_a_refile_moves_the_task_and_its_dependents_and_cancels_the_source(
+    build_stack: StackBuilder,
+) -> None:
+    world = await _world(build_stack, reason_enforce=True)
+    source_ref = world.a.ref(world.source)
+
+    reply = await _refile(world)
+
+    assert reply['outcome'] == 'complete', reply
+    assert reply['success'] is True
+    assert reply['dest_project_id'] == world.dest.project_id
+    new_id = str(reply['dest_task_id'])
+    new_ref = world.dest.ref(new_id)
+
+    created = await world.stack.read(new_id, world.dest.root)
+    assert created['status'] == 'pending'
+    metadata = created['metadata']
+    assert metadata[CROSS_REPO_REFILE_OF_KEY] == source_ref
+    assert not {'files', 'cross_repo', 'filed_from_project'} & set(metadata)
+    assert (created['title'], created['description'], created['details']) == (
+        'Misfiled work', 'Fix the thing that lives in project B.', 'Step one, then step two.',
+    )
+    assert world.a.ref(world.live_dep) in _external_deps(created)
+    assert await world.stack.ticket_store.list_tickets(world.dest.project_id) == []
+
+    local_dependent = await world.stack.read(world.local_dependent)
+    assert new_ref in _external_deps(local_dependent)
+    assert world.source not in _ids(local_dependent.get('dependencies'))
+    dest_dependent = await world.stack.read(world.dest_dependent, world.dest.root)
+    assert new_id in _ids(dest_dependent.get('dependencies'))
+    assert source_ref not in _external_deps(dest_dependent)
+
+    source = await world.stack.read(world.source)
+    assert source['status'] == 'cancelled'
+    assert source['metadata'][REFILED_AS_KEY] == new_ref
+    assert source['metadata']['cancel_reason']['kind'] == 'refiled'
+    assert source['metadata']['cancel_reason']['note'] == _REASON
+    kept = (await world.stack.read(world.spawned_child))['metadata']['cancel_dispositions']
+    assert [(entry['parent'], entry['action']) for entry in kept] == [(source_ref, 'keep')]
+
+    assert sorted((row['project_id'], row['task_id']) for row in reply['repointed']) == sorted([
+        (world.a.project_id, int(world.local_dependent)),
+        (world.dest.project_id, int(world.dest_dependent)),
+    ])
+    assert reply['open_escalations'] == []

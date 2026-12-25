@@ -105,6 +105,7 @@ class Stack:
     event_buffer: EventBuffer
     config: FusedMemoryConfig
     server: Any
+    ticket_store: TicketStore
     others: list[Project] = field(default_factory=list)
     reconciler: TargetedReconciler | None = None
 
@@ -331,6 +332,7 @@ class StackFactory:
             server=create_mcp_server(
                 AsyncMock(), task_interceptor=interceptor, known_projects=known_projects,
             ),
+            ticket_store=ticket_store,
             others=others,
             reconciler=reconciler,
         )

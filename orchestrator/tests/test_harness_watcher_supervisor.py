@@ -324,6 +324,8 @@ class TestWatcherSpawnArgv:
         for hidden in (
             'mcp__fused-memory__delete_memory',
             'mcp__escalation__halt_scheduler',
+            # The mutating refile is operator-only (task 3124).
+            'mcp__fused-memory__refile_task',
             # Deliberately ungranted: SKILL.md "Declared pins".
             'mcp__escalation__declare_pin',
         ):
