@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from functools import partial
 from types import MappingProxyType
 from typing import Protocol, TextIO, TypeVar
 from urllib.parse import urlsplit
@@ -53,7 +54,7 @@ class StartProperty(StrEnum):
 
 @dataclass(frozen=True)
 class PortAndActiveState:
-    pass
+    """The unit's installed socket port down is 'port-down'; a DEAD_ACTIVE_STATES ActiveState behind a listening port is 'unit-dead'."""
 
 
 @dataclass(frozen=True)
@@ -342,8 +343,11 @@ def unsupported(spec: TierSpec) -> tuple[str, ...]:
     if isinstance(spec.units, InstalledSockets) and spec.staleness is not None:
         found.append("InstalledSockets")
     if spec.liveness is not None:
-        if not isinstance(spec.liveness.probe, PortAndHttp):
-            found.append(type(spec.liveness.probe).__name__)
+        probe = spec.liveness.probe
+        if not isinstance(probe, PortAndHttp | PortAndActiveState):
+            found.append(type(probe).__name__)
+        elif isinstance(probe, PortAndActiveState) and isinstance(spec.units, StaticUnits):
+            found.append("PortAndActiveState over StaticUnits, which carry no socket port")
         if spec.liveness.storm_escape is not None:
             found.append("StormEscape")
         if spec.liveness.crash_loop is not None:
@@ -408,26 +412,58 @@ def _targets(spec: TierSpec, host: Host) -> tuple[UnitTarget, ...]:
     )
 
 
+DEAD_ACTIVE_STATES: frozenset[str] = frozenset({"inactive", "failed"})
+
+
 class Verdict(StrEnum):
     HEALTHY = "healthy"
     WEDGED = "wedged"
     PORT_DOWN = "port-down"
+    UNIT_DEAD = "unit-dead"
 
 
-def probe_verdict(probe: PortAndHttp, host: Host) -> Verdict:
-    """Port down short-circuits before the HTTP fetch; a port probe that cannot run counts as up."""
+@dataclass(frozen=True)
+class ProbeReading:
+    """A probe's verdict and the values it compared; PortAndHttp's evidence is empty."""
+
+    verdict: Verdict
+    evidence: str = ""
+
+
+def read_probe(probe: Probe, target: UnitTarget, host: Host) -> ProbeReading:
+    """A port probe that cannot run counts as up, and a down port short-circuits the second check."""
+    if isinstance(probe, PortAndHttp):
+        return _http_reading(probe, host)
+    if isinstance(probe, PortAndActiveState):
+        return _active_state_reading(target, host)
+    raise TypeError(f"unsupported probe {type(probe).__name__}")
+
+
+def _http_reading(probe: PortAndHttp, host: Host) -> ProbeReading:
     if host.port_listening(probe.port) is False:
-        return Verdict.PORT_DOWN
+        return ProbeReading(Verdict.PORT_DOWN)
     if host.http_status(probe.url, probe.timeout_secs) is None:
-        return Verdict.WEDGED
-    return Verdict.HEALTHY
+        return ProbeReading(Verdict.WEDGED)
+    return ProbeReading(Verdict.HEALTHY)
 
 
-def _http_probe(policy: LivenessPolicy) -> PortAndHttp:
-    probe = policy.probe
-    if not isinstance(probe, PortAndHttp):
-        raise TypeError(f"unsupported probe {type(probe).__name__}")
-    return probe
+def _active_state_reading(target: UnitTarget, host: Host) -> ProbeReading:
+    port = _socket_port(target)
+    if host.port_listening(port) is False:
+        return ProbeReading(Verdict.PORT_DOWN, f"port {port} not listening")
+    show = host.systemd.show(target.unit, "ActiveState")
+    active_state = show.text("ActiveState") if show is not None else None
+    if active_state in DEAD_ACTIVE_STATES:
+        return ProbeReading(
+            Verdict.UNIT_DEAD, f"ActiveState {active_state!r} while port {port} listens"
+        )
+    return ProbeReading(Verdict.HEALTHY)
+
+
+def _socket_port(target: UnitTarget) -> int:
+    if target.port is None:
+        raise TypeError(f"{target.unit} has no installed socket port to probe")
+    return target.port
 
 
 def _instance_of(show: UnitShow | None) -> int | None:
@@ -519,11 +555,11 @@ class _UnitCheck:
         if leased is not None:
             return leased
         self.gate = Gate.PROBE
-        verdict = probe_verdict(_http_probe(self.policy), self.host)
-        if verdict is Verdict.HEALTHY:
+        reading = read_probe(self.policy.probe, self.target, self.host)
+        if reading.verdict is Verdict.HEALTHY:
             self.state = _cleared(self.state)
             return self.decision(UnitOutcome.HEALTHY, "probe answered")
-        return self._unhealthy(verdict, _instance_of(show))
+        return self._unhealthy(reading, _instance_of(show))
 
     def _leased(self) -> UnitDecision | None:
         reading = self.lease.reading()
@@ -538,14 +574,15 @@ class _UnitCheck:
             "restarting this unit; not probed",
         )
 
-    def _unhealthy(self, verdict: Verdict, instance: int | None) -> UnitDecision:
+    def _unhealthy(self, reading: ProbeReading, instance: int | None) -> UnitDecision:
         self.gate = Gate.STREAK
         threshold = self.policy.streak.threshold
         count = _continued_streak(self.policy.streak, self.state, instance, self.now)
         self.state = replace(
             self.state, streak=count, streak_instance=instance, streak_updated=self.now
         )
-        observed = f"verdict {verdict.value}, streak {count}/{threshold}"
+        evidence = f" ({reading.evidence})" if reading.evidence else ""
+        observed = f"verdict {reading.verdict.value}{evidence}, streak {count}/{threshold}"
         if count < threshold:
             return self.decision(UnitOutcome.STREAK_PENDING, f"{observed}; not reviving yet")
         self.gate = Gate.REVIVE_CAP
@@ -934,9 +971,11 @@ def _hours(epoch: float | None, now: float) -> str:
     return _UNKNOWN if epoch is None else f"{(now - epoch) / 3600:.1f}h"
 
 
-def _probe_label(probe: Probe) -> str:
+def _probe_label(probe: Probe, target: UnitTarget) -> str:
     if isinstance(probe, PortAndHttp):
         return f"port {probe.port} + {urlsplit(probe.url).path}"
+    if isinstance(probe, PortAndActiveState):
+        return f"port {target.port} + ActiveState"
     return type(probe).__name__
 
 
@@ -987,14 +1026,14 @@ def _report_tier(spec: TierSpec, policy: LivenessPolicy, host: Host, out: TextIO
     any_stale = False
     for target in _guarded(host, f"the {spec.name} units", lambda: _targets(spec, host)) or ():
         unit = target.unit
-        verdict = _guarded(
-            host, f"{unit}'s probe", lambda: probe_verdict(_http_probe(policy), host)
+        reading = _guarded(
+            host, f"{unit}'s probe", partial(read_probe, policy.probe, target, host)
         )
         raw = _raw_staleness(host, unit, staleness, commit)
         any_stale = any_stale or raw == "stale"
         print(
-            f"{spec.name}: {unit} liveness ({_probe_label(policy.probe)}): "
-            f"{_UNKNOWN if verdict is None else verdict.value} "
+            f"{spec.name}: {unit} liveness ({_probe_label(policy.probe, target)}): "
+            f"{_UNKNOWN if reading is None else reading.verdict.value} "
             f"| streak: {_streak_label(state, unit, policy.streak)} "
             f"| LIVENESS-RESTART-AGE: {_revive_age(state, unit, now)} "
             f"| DEPLOY-AGE: {_hours(deploy, now)} | staleness: {raw}",
