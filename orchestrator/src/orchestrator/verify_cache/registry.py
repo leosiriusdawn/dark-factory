@@ -371,7 +371,7 @@ class Registry:
         return read_only(self._db_path, self._busy_timeout_ms, lambda conn: _summarize(conn, self._db_path))
 
 
-def _open_registry(db_path: Path, busy_timeout_ms: int, schema: str) -> sqlite3.Connection:
+def _open(db_path: Path, busy_timeout_ms: int, schema: str) -> sqlite3.Connection:
     """A connection to the registry file with the durability pragmas and *schema*; closed if either fails."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path))
@@ -390,7 +390,7 @@ def in_transaction(
     """*operation* in one transaction on a fresh connection to the registry file, which has *schema*'s
     tables; a RegistryError naming the file on any failure. Every store of the file writes through here."""
     try:
-        conn = _open_registry(db_path, busy_timeout_ms, schema)
+        conn = _open(db_path, busy_timeout_ms, schema)
         try:
             with conn:
                 return operation(conn)
