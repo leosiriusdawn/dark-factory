@@ -9,10 +9,12 @@ C2 builds the session report from those documents.
 
 The collector's life: ``df_verify_units.py collect`` serves one session, detached, holding an flock
 on collector.lock for its life (a dead collector releases it). drain answers C1's begin through
-the drain request and done files, or collects in-process while the lock is free; stop, for close,
-ends the serving collector and sweeps once more. A serving collector ends by itself, recording
-SessionEnding.ABANDONED, when no live process carries the session id journalled at first use or
-the session's stop_at has passed.
+the drain request and done files, or collects in-process while the lock is free; either way it
+returns once every unit whose end the journal held at the call is collected, whatever ended
+since. stop, for close, ends the serving collector and sweeps until the same holds. A journal line
+that is no record is skipped; close prints it. A serving collector ends by itself, recording
+SessionEnding.ABANDONED, when no live process carries the session id journalled at first use
+(asked every ALIVE_CHECK_SECONDS) or the session's stop_at has passed.
 """
 from __future__ import annotations
 
@@ -77,7 +79,7 @@ _UNTRACED: Final = MappingProxyType({
     journal.UntracedReason.NO_TRACER: NotRecordedReason.UNTRACED,
 })
 #: Every fault reading a unit's own files: it costs that unit's recording, never the collector.
-_UNIT_FAULTS: Final = (OSError, ValueError, TypeError, LookupError)
+_UNIT_FAULTS: Final = (OSError, ValueError)
 
 
 def output_placeholder(index: int) -> str:
@@ -184,16 +186,16 @@ def collect_unit(
 ) -> CollectedUnit:
     """The unit *entered* and *ended* journal, read from its directory now. Its trace counts only
     when final: its lock released and every pid in it ended. Any fault reading the unit's own files
-    gives FAULT, and nothing else is read."""
+    gives FAULT, and nothing else is read; what observing the files read raises is not a fault of
+    the unit's, and is raised."""
     directory = journal.unit_directory(session_dir, entered.unit_dir)
     run = _run_reasons(entered, ended, session)
     try:
-        command = read_command((directory / journal.COMMAND).read_bytes())
-        outputs = _outputs(directory, entered.outputs)
-        traced = _traced(directory, entered, checkout, asker)
+        files = _read_unit_files(directory, entered)
     except _UNIT_FAULTS as exc:
         return _faulted(entered, ended, session, f'{type(exc).__name__}: {exc}')
-    return _collected(entered, ended, command, outputs, replace(traced, reasons=traced.reasons | run), None)
+    traced = _traced(files.trace, entered, checkout, asker)
+    return _collected(entered, ended, files.command, files.outputs, replace(traced, reasons=traced.reasons | run), None)
 
 
 def _faulted(entered: journal.Entered, ended: journal.Ended, session: Session, fault: str) -> CollectedUnit:
@@ -265,15 +267,52 @@ class _Traced:
     reasons: frozenset[NotRecordedReason]
 
 
-def _traced(directory: Path, entered: journal.Entered, checkout: Checkout, asker: Asker) -> _Traced:
+@dataclass(frozen=True)
+class _Untraced:
+    """A unit with no trace to read: its tracer's CPU, if any, and why there is none."""
+
+    tracer_cpu_seconds: float | None
+    reason: NotRecordedReason
+
+
+@dataclass(frozen=True)
+class _FinalTrace:
+    """A unit's whole trace, its tracer gone: the tracer's CPU and the trace's bytes."""
+
+    tracer_cpu_seconds: float | None
+    data: bytes
+
+
+@dataclass(frozen=True)
+class _UnitFiles:
+    """Everything collect_unit reads from a unit's own directory."""
+
+    command: TestUnitCommand
+    outputs: tuple[RecordedOutput, ...]
+    trace: _Untraced | _FinalTrace
+
+
+def _read_unit_files(directory: Path, entered: journal.Entered) -> _UnitFiles:
+    command = read_command((directory / journal.COMMAND).read_bytes())
+    return _UnitFiles(command, _outputs(directory, entered.outputs), _read_trace(directory, entered))
+
+
+def _read_trace(directory: Path, entered: journal.Entered) -> _Untraced | _FinalTrace:
     if entered.untraced_reason is not None:
-        return _Traced(None, (), (), (), frozenset({_UNTRACED[entered.untraced_reason]}))
+        return _Untraced(None, _UNTRACED[entered.untraced_reason])
     if (directory / journal.UNTRACED_MARK).exists():
-        return _Traced(None, (), (), (), frozenset({NotRecordedReason.UNTRACED}))
+        return _Untraced(None, NotRecordedReason.UNTRACED)
     tracer_cpu = read_tracer_cpu(directory / journal.TRACER_CPU)
     if not lock_released(directory / journal.TRACE_LOCK):
-        return _Traced(tracer_cpu, (), (), (), frozenset({NotRecordedReason.INCOMPLETE}))
-    trace = read_unit_trace((directory / journal.TRACE).read_bytes(), PurePosixPath(entered.cwd))
+        return _Untraced(tracer_cpu, NotRecordedReason.INCOMPLETE)
+    return _FinalTrace(tracer_cpu, (directory / journal.TRACE).read_bytes())
+
+
+def _traced(read: _Untraced | _FinalTrace, entered: journal.Entered, checkout: Checkout, asker: Asker) -> _Traced:
+    if isinstance(read, _Untraced):
+        return _Traced(read.tracer_cpu_seconds, (), (), (), frozenset({read.reason}))
+    tracer_cpu = read.tracer_cpu_seconds
+    trace = read_unit_trace(read.data, PurePosixPath(entered.cwd))
     context = UnitContext(
         root=checkout.root, git_common_dir=checkout.git_common_dir, tree=checkout.tree,
         unit_temp=PurePosixPath(entered.unit_temp), started_ns=entered.started_ns,
@@ -350,6 +389,8 @@ def _text(value: object, where: str) -> str:
 
 #: How often a serving collector sweeps, and a drain or stop looks again.
 POLL_SECONDS: Final = 0.05
+#: How often a serving collector asks whether the session's process tree is still alive.
+ALIVE_CHECK_SECONDS: Final = 5.0
 #: How long after a unit's end, as the collector first saw it, its tracer may keep its lock.
 FINAL_WAIT_SECONDS: Final = DEFAULT_FINAL_WAIT_SECONDS
 _LOCK_ATTEMPTS: Final = 20
@@ -391,19 +432,21 @@ def _pause(seconds: float) -> None:
 
 
 def session_alive(sid: int) -> bool:
-    """Whether any process on this host is in session *sid* (field 6 of /proc/<pid>/stat)."""
-    wanted = str(sid)
-    for entry in os.scandir('/proc'):
-        if not entry.name.isdigit():
-            continue
-        try:
-            text = Path(entry.path, 'stat').read_text()
-        except OSError:
-            continue
-        after_name = text[text.rfind(')') + 2:].split()
-        if len(after_name) > 3 and after_name[3] == wanted:
-            return True
-    return False
+    """Whether any process on this host is in session *sid* (field 6 of /proc/<pid>/stat): its
+    leader, whose pid is *sid*, when that still lives, else any process found by a scan of /proc."""
+    if _session_of(Path('/proc', str(sid))) == sid:
+        return True
+    return any(_session_of(Path(entry.path)) == sid for entry in os.scandir('/proc') if entry.name.isdigit())
+
+
+def _session_of(process: Path) -> int | None:
+    """The session id of the process whose /proc directory is *process*; None once it is gone."""
+    try:
+        text = (process / 'stat').read_text()
+    except OSError:
+        return None
+    after_name = text[text.rfind(')') + 2:].split()
+    return int(after_name[3]) if len(after_name) > 3 else None
 
 
 def checkout_from_conf(session_dir: Path, policy_key: str) -> Checkout:
@@ -451,7 +494,9 @@ class Collector:
         self._offset = 0
         self._entered: dict[str, journal.Entered] = {}
         self._ended: dict[str, journal.Ended] = {}
+        self._ended_at: dict[str, int] = {}
         self._first_use: journal.FirstUse | None = None
+        self._alive_asked_at: float | None = None
         self._first_seen: dict[str, float] = {}
         self._done: set[str] = set()
         self._checkouts: dict[str, Checkout | str] = {}
@@ -484,6 +529,26 @@ class Collector:
             collected += 1
         return Swept(collected, pending)
 
+    def drained(self, offset: int) -> bool:
+        """Whether every unit whose end the journal holds before byte *offset* is collected: this
+        collector has read that far, and collected each of them; an end with no entry is none."""
+        return self._offset >= offset and not self._uncollected_before(offset)
+
+    def _uncollected_before(self, offset: int) -> int:
+        return sum(1 for unit_dir, at in self._ended_at.items()
+                   if at < offset and unit_dir in self._entered and unit_dir not in self._done)
+
+    def settle(self, offset: int, deadline: float) -> Drained | Late:
+        """Sweeps until drained to *offset*, or until *deadline* on the seams' clock."""
+        while True:
+            self.sweep()
+            if self.drained(offset):
+                return Drained()
+            if self._seams.clock() >= deadline:
+                return Late(f'{self._uncollected_before(offset)} units that ended before byte {offset} '
+                            'still had no final trace')
+            self._seams.pause(POLL_SECONDS)
+
     def serve(self) -> Served:
         """Holds collector.lock and sweeps until told to stop, or until the session's process tree
         is gone or its stop_at has passed, which it records as ABANDONED; returns HELD at once while
@@ -493,9 +558,8 @@ class Collector:
             if not self._lock(descriptor):
                 return Served.HELD
             while not (self._session_dir / journal.COLLECTOR_STOP).exists():
-                swept = self.sweep()
-                if swept.pending == 0:
-                    _answer_drain(self._session_dir, self._offset)
+                self.sweep()
+                self._answer_drain()
                 if self._abandoned():
                     atomic_write_text(self._session_dir / journal.COLLECTOR_STATE,
                                       json.dumps({_ENDING_KEY: SessionEnding.ABANDONED.value}))
@@ -506,14 +570,25 @@ class Collector:
             os.close(descriptor)
 
     def _read(self) -> None:
-        records, self._offset = journal.read_journal(self._session_dir, self._offset)
-        for record in records:
+        lines, self._offset = journal.read_lines(self._session_dir, self._offset)
+        for line in lines:
+            record = line.record
             if isinstance(record, journal.Entered):
                 self._entered[record.unit_dir] = record
             elif isinstance(record, journal.Ended):
                 self._ended[record.unit_dir] = record
+                self._ended_at.setdefault(record.unit_dir, line.offset)
             elif isinstance(record, journal.FirstUse) and self._first_use is None:
                 self._first_use = record
+
+    def _answer_drain(self) -> None:
+        """Answers the drain request once this collector has drained the journal to its offset."""
+        try:
+            requested = int((self._session_dir / journal.DRAIN_REQUEST).read_text())
+        except FileNotFoundError:
+            return
+        if self.drained(requested) and _drained_to(self._session_dir) < requested:
+            atomic_write_text(self._session_dir / journal.DRAIN_DONE, str(requested))
 
     def _waiting(self, entered: journal.Entered, directory: Path) -> bool:
         first_seen = self._first_seen.setdefault(entered.unit_dir, self._seams.clock())
@@ -548,19 +623,25 @@ class Collector:
     def _abandoned(self) -> bool:
         if self._seams.now() >= self._session.stop_at:
             return True
-        return self._first_use is not None and not self._seams.alive(self._first_use.sid)
+        if self._first_use is None:
+            return False
+        at = self._seams.clock()
+        if self._alive_asked_at is not None and at - self._alive_asked_at < ALIVE_CHECK_SECONDS:
+            return False
+        self._alive_asked_at = at
+        return not self._seams.alive(self._first_use.sid)
 
 
 def drain(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drained | Late:
     """Returns once every unit that ended before the call is collected: by the serving collector,
     through the drain request and done files, or in-process while no collector holds the lock.
     *deadline* is on *seams*.clock."""
-    _, offset = journal.read_journal(session_dir)
+    _, offset = journal.read_lines(session_dir)
     requested = False
     while True:
         with _lock_if_free(session_dir) as free:
             if free:
-                return _settle(Collector(session_dir, seams), deadline, seams)
+                return Collector(session_dir, seams).settle(offset, deadline)
         if not requested:
             atomic_write_text(session_dir / journal.DRAIN_REQUEST, str(offset))
             requested = True
@@ -572,13 +653,14 @@ def drain(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drai
 
 
 def stop(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drained | Late:
-    """Tells the serving collector to stop, waits for its lock, then sweeps in-process for what
-    ended after its last sweep."""
+    """Tells the serving collector to stop, waits for its lock, then sweeps in-process until every
+    unit that ended before the call is collected."""
+    _, offset = journal.read_lines(session_dir)
     (session_dir / journal.COLLECTOR_STOP).touch()
     while True:
         with _lock_if_free(session_dir) as free:
             if free:
-                return _settle(Collector(session_dir, seams), deadline, seams)
+                return Collector(session_dir, seams).settle(offset, deadline)
         if seams.clock() >= deadline:
             return Late('the collector did not stop before the deadline')
         seams.pause(POLL_SECONDS)
@@ -591,16 +673,6 @@ def read_ending(session_dir: Path) -> SessionEnding | None:
     except FileNotFoundError:
         return None
     return SessionEnding(state[_ENDING_KEY])
-
-
-def _settle(collector: Collector, deadline: float, seams: Seams) -> Drained | Late:
-    while True:
-        swept = collector.sweep()
-        if swept.pending == 0:
-            return Drained()
-        if seams.clock() >= deadline:
-            return Late(f'{swept.pending} ended units still had no final trace')
-        seams.pause(POLL_SECONDS)
 
 
 @contextmanager
@@ -616,15 +688,6 @@ def _lock_if_free(session_dir: Path) -> Iterator[bool]:
             yield True
     finally:
         os.close(descriptor)
-
-
-def _answer_drain(session_dir: Path, offset: int) -> None:
-    try:
-        requested = int((session_dir / journal.DRAIN_REQUEST).read_text())
-    except FileNotFoundError:
-        return
-    if offset >= requested and _drained_to(session_dir) < offset:
-        atomic_write_text(session_dir / journal.DRAIN_DONE, str(offset))
 
 
 def _drained_to(session_dir: Path) -> int:

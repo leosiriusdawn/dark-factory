@@ -6,10 +6,13 @@ them out, over a checkout that is a plain directory with its TrackedTree written
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -136,6 +139,22 @@ class TestNotRecorded:
 
         assert collected.command is None and collected.fault
 
+    def test_a_fault_observing_what_was_read_is_raised_not_called_the_units(self, scene: _Scene) -> None:
+        def broken_open(path: str) -> Any:
+            raise KeyError(path)
+        reads = replace(observations.REAL_READS, open_bytes=broken_open)
+        entered, ended = write_unit(
+            scene.session_dir, UnitSpec(trace=_read_data(scene)), started_ns=scene.started_ns, cwd=scene.root,
+            unit_temp=scene.unit_temp,
+        )
+        assert ended is not None
+
+        with pytest.raises(KeyError):
+            collector.collect_unit(
+                scene.session_dir, entered, ended, _session(), scene.checkout,
+                observations.Asker(object_format='sha1', reads=reads),
+            )
+
     def test_observes_own_reasons_pass_through(self, scene: _Scene) -> None:
         made = f'openat(AT_FDCWD<{scene.root}>, "made.txt", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3<{scene.root}/made.txt>'
 
@@ -255,6 +274,19 @@ class TestSweep:
         [unit] = collector.load_collected(scene.session_dir)
         assert docs.NotRecordedReason.INCOMPLETE in unit.reasons
 
+    def test_a_journal_line_that_is_no_record_is_skipped_and_the_units_around_it_are_collected(
+        self, scene: _Scene,
+    ) -> None:
+        _ended_unit(scene, 'u-000001')
+        with open(scene.session_dir / journal.JOURNAL, 'a') as handle:
+            handle.write('{"record":"ent{"record":"exploded"}\n')
+        _ended_unit(scene, 'u-000002')
+
+        swept = collector.Collector(scene.session_dir, _seams(scene)).sweep()
+
+        assert swept == collector.Swept(collected=2, pending=0)
+        assert _collected_dirs(scene) == ['u-000001', 'u-000002']
+
     def test_an_entered_unit_with_no_end_is_left_as_it_is(self, scene: _Scene) -> None:
         write_unit(scene.session_dir, UnitSpec(), started_ns=scene.started_ns, cwd=scene.root,
                    unit_temp=scene.unit_temp, ended=False)
@@ -301,6 +333,27 @@ class TestServe:
         records, _ = journal.read_journal(scene.session_dir)
         assert [entered.unit_dir for entered in journal.units_without_end(records)] == ['u-000001']
 
+    def test_it_asks_whether_the_session_lives_only_once_every_alive_check(self, scene: _Scene) -> None:
+        _first_use(scene)
+        asked: list[float] = []
+
+        def at_pause(clock: _Clock) -> None:
+            if clock.now - start > 2.5 * collector.ALIVE_CHECK_SECONDS:
+                (scene.session_dir / journal.COLLECTOR_STOP).touch()
+        ticking = _Clock(at_pause)
+        start = ticking.now
+
+        def alive(sid: int) -> bool:
+            asked.append(ticking.now - start)
+            return True
+
+        served = collector.Collector(scene.session_dir, _seams(scene, ticking, alive=alive)).serve()
+
+        assert served is collector.Served.STOPPED
+        assert ticking.pauses > len(asked) == 3
+        assert asked[0] == 0 and all(later - earlier >= collector.ALIVE_CHECK_SECONDS
+                                     for earlier, later in pairwise(asked))
+
     def test_it_ends_by_itself_once_the_sessions_stop_at_has_passed(self, scene: _Scene) -> None:
         _first_use(scene)
 
@@ -344,6 +397,61 @@ class TestDrain:
         assert (scene.session_dir / journal.DRAIN_DONE).exists()
         assert _collected_dirs(scene) == ['u-000001']
 
+    def test_a_unit_that_ends_after_the_call_does_not_hold_up_an_in_process_drain(self, scene: _Scene) -> None:
+        before = _ended_unit(scene, 'u-000001')
+        with ExitStack() as first_lock, ExitStack() as later_lock:
+            first_lock.enter_context(held(journal.unit_directory(scene.session_dir, before.unit_dir) / journal.TRACE_LOCK))
+
+            def at_pause(clock: _Clock) -> None:
+                if clock.pauses == 1:
+                    later = _ended_unit(scene, 'u-000002')
+                    later_lock.enter_context(
+                        held(journal.unit_directory(scene.session_dir, later.unit_dir) / journal.TRACE_LOCK))
+                    first_lock.close()
+            seams = _seams(scene, _Clock(at_pause))
+
+            drained = collector.drain(scene.session_dir, seams.clock() + 0.5 * collector.FINAL_WAIT_SECONDS, seams)
+
+        assert drained == collector.Drained()
+        assert _collected_dirs(scene) == ['u-000001']
+
+    def test_a_serving_collector_answers_once_the_units_ended_before_the_call_are_collected(
+        self, scene: _Scene,
+    ) -> None:
+        _first_use(scene)
+        before = _ended_unit(scene, 'u-000001')
+        serving_paused = threading.Event()
+
+        def serving_pause(seconds: float) -> None:
+            serving_paused.set()
+            collector.REAL_SEAMS.pause(seconds)
+
+        later: list[journal.Entered] = []
+        with ExitStack() as first_lock, ExitStack() as later_lock:
+            first_lock.enter_context(held(journal.unit_directory(scene.session_dir, before.unit_dir) / journal.TRACE_LOCK))
+
+            def drain_pause(seconds: float) -> None:
+                if not later:
+                    later.append(_ended_unit(scene, 'u-000002'))
+                    later_lock.enter_context(
+                        held(journal.unit_directory(scene.session_dir, later[0].unit_dir) / journal.TRACE_LOCK))
+                    first_lock.close()
+                collector.REAL_SEAMS.pause(seconds)
+
+            frozen = _seams(scene, clock=lambda: 1000.0, pause=serving_pause)
+            thread = threading.Thread(target=collector.Collector(scene.session_dir, frozen).serve)
+            thread.start()
+            try:
+                assert serving_paused.wait(_SERVING_WAIT_SECS)
+                drained = collector.drain(scene.session_dir, time.monotonic() + _SERVING_WAIT_SECS,
+                                          _seams(scene, clock=time.monotonic, pause=drain_pause))
+            finally:
+                (scene.session_dir / journal.COLLECTOR_STOP).touch()
+                thread.join(_SERVING_WAIT_SECS)
+
+        assert drained == collector.Drained()
+        assert _collected_dirs(scene) == ['u-000001']
+
     def test_a_drain_past_its_deadline_is_late(self, scene: _Scene) -> None:
         _ended_unit(scene)
         seams = _seams(scene)
@@ -377,3 +485,13 @@ class TestStop:
 
         assert isinstance(stopped, collector.Late)
         assert (scene.session_dir / journal.COLLECTOR_STOP).exists()
+
+
+class TestSessionAlive:
+    def test_this_processs_own_session_is_alive(self) -> None:
+        assert collector.session_alive(os.getsid(0))
+
+    def test_a_session_id_no_process_can_have_is_not(self) -> None:
+        pid_max = int(Path('/proc/sys/kernel/pid_max').read_text())
+
+        assert not collector.session_alive(pid_max + 1)

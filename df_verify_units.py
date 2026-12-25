@@ -7,8 +7,9 @@ client runs ``run`` itself, so no interpreter starts for each test, and it execs
 this file: ``prepare`` once per session and policy (units/client_setup.py) and ``collect``, the
 session's detached collector (units/collector.py). ``session --store`` prepares a session on a
 private store, for use by hand or by a fixture. ``close`` stops the collector and prints each
-collected unit, and with ``--show`` everything it observed and wrote. ``run`` given to this file
-execs the client, so both answer the same calls.
+collected unit, and with ``--show`` everything it observed and wrote; it names on stderr each
+journal line that is no record, and then exits 1. ``run`` given to this file execs the client, so
+both answer the same calls.
 """
 from __future__ import annotations
 
@@ -66,8 +67,15 @@ SESSION_LIFETIME: Final = timedelta(hours=24)
 #: How long close waits for the collector to stop and every ended unit's trace to be final.
 CLOSE_WAIT_SECONDS: Final = 60.0
 CLIENT_SOURCE: Final = Path(__file__).with_name('df_verify_units_client.c')
+#: This file, as the client is built to exec it and prepare starts the collector through it.
+ENTRY: Final = Path(__file__).absolute()
 _CLIENT_FLAGS: Final = ('-std=c99', '-O2', '-Wall', '-Wextra')
 _RUN: Final = 'run'
+
+
+def spawn_collector(session_dir: Path) -> None:
+    """Starts the session's collector through ENTRY, the file this prepare runs as."""
+    client_setup.spawn_collector(session_dir, entry=ENTRY)
 
 
 @dataclass(frozen=True)
@@ -78,7 +86,7 @@ class Seams:
     clock: Callable[[], datetime] = utc_now
     host: Callable[[], str] = socket.gethostname
     probe: Callable[[Path], Tracer | NotTracing] = probe_tracer
-    spawn_collector: Callable[[Path], None] = client_setup.spawn_collector
+    spawn_collector: Callable[[Path], None] = spawn_collector
     top_level: Callable[[Path], Path] = client_setup.git_top_level
     collector: collector.Seams = collector.REAL_SEAMS
     execv: Callable[[str, list[str]], NoReturn] = os.execv
@@ -93,8 +101,7 @@ def build(directory: Path) -> Compiled | NotCompiled:
     shim = build_shim(directory)
     if isinstance(shim, ShimNotBuilt):
         return NotCompiled(shim.reason)
-    defines = {'DF_VU_PYTHON': sys.executable, 'DF_VU_ENTRY': str(Path(__file__).absolute()),
-               'DF_VU_SHIM': str(shim.path)}
+    defines = {'DF_VU_PYTHON': sys.executable, 'DF_VU_ENTRY': str(ENTRY), 'DF_VU_SHIM': str(shim.path)}
     return compile_c(CLIENT_SOURCE, directory, flags=_CLIENT_FLAGS, defines=defines, suffix='')
 
 
@@ -212,10 +219,13 @@ def _close(arguments: argparse.Namespace, seams: Seams) -> int:
         if arguments.show:
             for line in _shown(unit):
                 print(f'  {line}')
+    unreadable = [line.record for line in journal.read_lines(session_dir)[0]
+                  if isinstance(line.record, journal.JournalError)]
+    for error in unreadable:
+        print(f'close: skipped a journal line that is no record: {error}', file=sys.stderr)
     if isinstance(stopped, collector.Late):
         print(f'close: {stopped.reason}', file=sys.stderr)
-        return 1
-    return 0
+    return 1 if unreadable or isinstance(stopped, collector.Late) else 0
 
 
 def _unit_line(unit: collector.CollectedUnit) -> str:

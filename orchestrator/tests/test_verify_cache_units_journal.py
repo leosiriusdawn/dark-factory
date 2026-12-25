@@ -96,6 +96,21 @@ class TestPartialAndInvalidLines:
         with pytest.raises(journal.JournalError, match=rf'byte {offset}\b.*exploded'):
             journal.read_journal(tmp_path)
 
+    def test_read_lines_keeps_a_line_that_is_no_record_as_its_error_and_reads_on(self, tmp_path: Path) -> None:
+        journal.append(tmp_path, ENTERED)
+        bad = (tmp_path / journal.JOURNAL).stat().st_size
+        with open(tmp_path / journal.JOURNAL, 'a') as handle:
+            handle.write('{"record":"ent{"record":"exploded"}\n')
+        after = (tmp_path / journal.JOURNAL).stat().st_size
+        journal.append(tmp_path, ENDED)
+
+        lines, offset = journal.read_lines(tmp_path)
+
+        assert [line.offset for line in lines] == [0, bad, after]
+        assert (lines[0].record, lines[2].record) == (ENTERED, ENDED)
+        assert isinstance(lines[1].record, journal.JournalError) and f'byte {bad}' in str(lines[1].record)
+        assert offset == (tmp_path / journal.JOURNAL).stat().st_size
+
     @pytest.mark.parametrize(('change', 'field'), [
         (lambda line: line.pop('attempt'), 'attempt'),
         (lambda line: line.update(colour='blue'), 'colour'),

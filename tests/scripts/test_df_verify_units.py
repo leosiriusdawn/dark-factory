@@ -209,6 +209,20 @@ class TestClose:
         assert (session_dir / journal.COLLECTOR_STOP).exists()
         assert 'scripts/reads.sh' in capsys.readouterr().out
 
+    def test_close_names_a_journal_line_that_is_no_record_and_exits_1_after_printing_every_unit(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        session_dir = _session_dir(tmp_path, capsys)
+        _with_collected(session_dir, RECORDED)
+        (session_dir / journal.JOURNAL).write_text('{"record":"exploded"}\n')
+
+        status = df_verify_units.main(['close', '--session', str(session_dir)], seams=_seams())
+
+        assert status == 1
+        printed = capsys.readouterr()
+        assert 'scripts/reads.sh' in printed.out
+        assert 'byte 0' in printed.err and 'exploded' in printed.err
+
     def test_close_without_a_session_exits_2(
         self, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
     ) -> None:

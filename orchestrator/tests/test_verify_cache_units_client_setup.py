@@ -139,6 +139,26 @@ class TestTheConf:
         assert sorted(path.name for path in written.parent.iterdir()) == [written.name]
 
 
+class TestSpawnCollector:
+    @pytest.mark.medium
+    def test_the_collector_runs_the_entry_given_with_no_python_variable_of_the_callers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        said = tmp_path / 'said'
+        os.mkfifo(said)
+        entry = tmp_path / 'entry.py'
+        entry.write_text(
+            'import pathlib, sys\n'
+            'pathlib.Path(__file__).with_name("said").write_text(repr((bool(sys.flags.ignore_environment), sys.argv[1:])))\n'
+        )
+        monkeypatch.setenv('PYTHONPATH', str(tmp_path / 'elsewhere'))
+        session_dir = tmp_path / 's1'
+
+        client_setup.spawn_collector(session_dir, entry=entry)
+
+        assert said.read_text() == repr((True, ['collect', '--session', str(session_dir)]))
+
+
 class TestPolicyKey:
     @pytest.mark.parametrize(('text', 'key'), [
         ('', 'cbf29ce484222325'),

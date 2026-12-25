@@ -6,7 +6,9 @@ single O_APPEND write of one whole line, so concurrent writers never interleave 
 meets a partial last line (a writer killed mid-write) stops before it. Python appends FirstUse
 records, and Fault records for faults it meets itself; the C client df_verify_units_client.c writes
 Entered, Ended and Fault records in this same format, with the same append discipline. The host
-tests in tests/scripts/test_df_verify_units_run.py pin that agreement.
+tests in tests/scripts/test_df_verify_units_run.py pin that agreement. read_lines keeps a complete
+line that is no record as its JournalError and reads on, so one damaged line costs only itself;
+read_journal raises it.
 
 Every path the other units modules and the client use inside a session derives from the name
 constants below; collector_running says whether a collector holds the session's lock.
@@ -257,8 +259,16 @@ def append(session_dir: Path, record: Record) -> None:
         raise OSError(f'appended {written} of {len(line)} bytes to {session_dir / JOURNAL}')
 
 
-def read_journal(session_dir: Path, offset: int = 0) -> tuple[tuple[Record, ...], int]:
-    """Every complete record from byte *offset* on, and the offset after the last of them; a
+@dataclass(frozen=True)
+class JournalLine:
+    """One complete journal line: the byte offset it starts at, and its record, or why it is none."""
+
+    offset: int
+    record: Record | JournalError
+
+
+def read_lines(session_dir: Path, offset: int = 0) -> tuple[tuple[JournalLine, ...], int]:
+    """Every complete line from byte *offset* on, and the offset after the last of them; a
     session with no journal yet has none."""
     try:
         with open(session_dir / JOURNAL, 'rb') as handle:
@@ -267,12 +277,24 @@ def read_journal(session_dir: Path, offset: int = 0) -> tuple[tuple[Record, ...]
     except FileNotFoundError:
         return (), offset
     complete = data[:data.rfind(_NEWLINE) + 1]
-    records: list[Record] = []
+    lines: list[JournalLine] = []
     at = offset
     for line in complete.splitlines(keepends=True):
-        records.append(_record(line, at, session_dir / JOURNAL))
+        lines.append(JournalLine(at, _record(line, at, session_dir / JOURNAL)))
         at += len(line)
-    return tuple(records), offset + len(complete)
+    return tuple(lines), offset + len(complete)
+
+
+def read_journal(session_dir: Path, offset: int = 0) -> tuple[tuple[Record, ...], int]:
+    """Every complete record from byte *offset* on, and the offset after the last of them; the
+    first line that is no record raises its JournalError."""
+    lines, after = read_lines(session_dir, offset)
+    records: list[Record] = []
+    for line in lines:
+        if isinstance(line.record, JournalError):
+            raise line.record
+        records.append(line.record)
+    return tuple(records), after
 
 
 def units_without_end(records: Sequence[Record]) -> tuple[Entered, ...]:
@@ -281,7 +303,7 @@ def units_without_end(records: Sequence[Record]) -> tuple[Entered, ...]:
     return tuple(record for record in records if isinstance(record, Entered) and record.unit_dir not in ended)
 
 
-def _record(line: bytes, offset: int, path: Path) -> Record:
+def _record(line: bytes, offset: int, path: Path) -> Record | JournalError:
     try:
         raw = json.loads(line)
         kind = raw.get(_RECORD_KEY) if isinstance(raw, dict) else None
@@ -291,7 +313,7 @@ def _record(line: bytes, offset: int, path: Path) -> Record:
         fields = {name: value for name, value in raw.items() if name != _RECORD_KEY}
         return record.from_wire(wire_fields(fields, record.keys, record.kind))
     except (TypeError, ValueError, KeyError) as exc:
-        raise JournalError(f'{path} at byte {offset}: {exc}') from None
+        return JournalError(f'{path} at byte {offset}: {exc}')
 
 
 def _require_unit_dir(unit_dir: str) -> None:

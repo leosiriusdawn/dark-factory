@@ -26,14 +26,11 @@ from typing import Final
 
 from df_child_trace import NotTracing, StraceTemplate, Tracer, strace_template
 from df_child_trace_writes import UNIT_TRACE_CALLS
-from shared.project_layout import source_checkout
 
 from orchestrator.verify_cache.units import journal, tagged_fields
 from orchestrator.verify_cache.units.documents import DocumentError, load_policy, load_session
 
 CONF_VERSION: Final = b'df-verify-units-conf/1\n'
-#: The root entry the collector is started through.
-ENTRY: Final = 'df_verify_units.py'
 
 _FNV_OFFSET: Final = 0xCBF29CE484222325
 _FNV_PRIME: Final = 0x100000001B3
@@ -111,7 +108,7 @@ def prepare(
                 tracer, also_trace=UNIT_TRACE_CALLS, cpu_report=True,
             ),
         )
-        if not any(isinstance(record, journal.FirstUse) for record in journal.read_journal(session_dir)[0]):
+        if not any(isinstance(line.record, journal.FirstUse) for line in journal.read_lines(session_dir)[0]):
             journal.append(session_dir, journal.FirstUse(host, os.getpid(), os.getsid(0), os.getcwd(), clock()))
         if not journal.collector_running(session_dir):
             spawn_collector(session_dir)
@@ -120,10 +117,12 @@ def prepare(
     return target
 
 
-def spawn_collector(session_dir: Path) -> None:
-    """Starts the session's collector detached: its own session, stdio from and to /dev/null."""
+def spawn_collector(session_dir: Path, *, entry: Path) -> None:
+    """Starts the session's collector detached, through *entry* run by this interpreter as the
+    client runs prepare: with -E, so no PYTHON* variable of the test runner's reaches it; its own
+    session, stdio from and to /dev/null."""
     subprocess.Popen(
-        [sys.executable, str(source_checkout() / ENTRY), 'collect', '--session', str(session_dir)],
+        [sys.executable, '-E', str(entry), 'collect', '--session', str(session_dir)],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
     )
 
