@@ -21,7 +21,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -36,9 +36,8 @@ pytestmark = [pytest.mark.host, pytest.mark.whole_tree_guard]
 
 #: How long one client call may take before the case calls it hung.
 CALL_TIMEOUT_SECONDS = 120
-#: How long a case waits for a running unit to reach a state it polls for.
+#: How long a case waits for a signalled client, or a collector told to stop, before it calls it hung.
 WAIT_SECONDS = 60
-POLL_SECONDS = 0.05
 R = docs.NotRecordedReason
 
 PROBE_SCRIPT = '''\
@@ -212,6 +211,7 @@ def test_a_second_run_in_a_prepared_session_starts_no_python(scene: Scene, tmp_p
     )
 
     scene.call(['close'], session)
+    assert watched.returncode == 0, watched.stderr
     executed = [line for line in execs.read_text().splitlines() if 'execve(' in line]
     assert any(str(scene.built.client) in line for line in executed), (watched.stderr, executed)
     interpreters = {sys.executable, os.path.realpath(sys.executable)}
@@ -246,13 +246,6 @@ def _ran_untraced(result: subprocess.CompletedProcess[str]) -> None:
 
 def _faults(session: Mapping[str, str], unit: str) -> list[journal.Fault]:
     return [record for record in _records(session) if isinstance(record, journal.Fault) and record.test_unit == unit]
-
-
-def _wait_for(predicate: Callable[[], bool], what: str) -> None:
-    deadline = time.monotonic() + WAIT_SECONDS
-    while not predicate():
-        assert time.monotonic() < deadline, f'gave up waiting for {what}'
-        time.sleep(POLL_SECONDS)
 
 
 class TestAFaultBeforeTheTestStarts:
@@ -301,12 +294,21 @@ def test_a_failed_exec_of_strace_runs_the_test_untraced_and_is_collected_untrace
     assert _collected(session)['scripts/untraced.sh'].reasons == {R.UNTRACED, R.FAILED}
 
 
-@pytest.mark.timing(reason='a signal is sent to the client only once its unit is running under the tracer')
+#: A unit that says it is running, from under the tracer, then sleeps until it is signalled.
+READY_THEN_SLEEP = ('sh', '-c', 'echo ready; exec sleep 30')
+
+
+def _await_ready(client: subprocess.Popen[str]) -> None:
+    """Blocks until the client's unit prints that it is running."""
+    assert client.stdout is not None
+    assert client.stdout.readline() == 'ready\n'
+
+
 def test_sigterm_to_the_client_alone_reaches_the_test_and_the_client_dies_of_it(scene: Scene) -> None:
     session = scene.session()
-    client = scene.start(_run_arguments('scripts/sleeps.sh', 'sleep', '30'), session)
+    client = scene.start(_run_arguments('scripts/sleeps.sh', *READY_THEN_SLEEP), session)
     try:
-        _wait_for(lambda: _sleeping(session, 'scripts/sleeps.sh'), 'the unit to exec sleep under the tracer')
+        _await_ready(client)
         client.send_signal(signal.SIGTERM)
         client.wait(timeout=WAIT_SECONDS)
     finally:
@@ -319,12 +321,11 @@ def test_sigterm_to_the_client_alone_reaches_the_test_and_the_client_dies_of_it(
     assert (ended.stopped, ended.signal) == (True, signal.SIGTERM), ended
 
 
-@pytest.mark.timing(reason='the client is killed only once its unit is running under the tracer')
 def test_sigkill_of_the_client_leaves_an_entered_unit_with_no_end(scene: Scene) -> None:
     session = scene.session()
-    client = scene.start(_run_arguments('scripts/sleeps.sh', 'sleep', '30'), session)
+    client = scene.start(_run_arguments('scripts/sleeps.sh', *READY_THEN_SLEEP), session)
     try:
-        _wait_for(lambda: _sleeping(session, 'scripts/sleeps.sh'), 'the unit to exec sleep under the tracer')
+        _await_ready(client)
         client.kill()
         client.wait(timeout=WAIT_SECONDS)
         records = _records(session)
@@ -334,15 +335,6 @@ def test_sigkill_of_the_client_leaves_an_entered_unit_with_no_end(scene: Scene) 
         client.communicate()
 
     assert [entered.test_unit for entered in journal.units_without_end(records)] == ['scripts/sleeps.sh']
-
-
-def _sleeping(session: Mapping[str, str], unit: str) -> bool:
-    entered = [record for record in _records(session) if isinstance(record, journal.Entered) and record.test_unit == unit]
-    if not entered:
-        return False
-    trace = journal.unit_directory(Path(session[df_verify_units.SESSION_VARIABLE]), entered[0].unit_dir) / journal.TRACE
-    return trace.exists() and any('execve(' in line and 'sleep' in line and ' = 0' in line
-                                  for line in trace.read_text(errors='replace').splitlines())
 
 
 NEVER_TRACE_POLICY = """schema = "df.verify-policy/1"

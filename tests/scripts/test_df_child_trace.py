@@ -29,6 +29,7 @@ from df_child_trace import (
     LOCK_ENV,
     LOCK_TOKEN,
     NO_CANDIDATE,
+    NOT_HOOKABLE,
     PRELOAD_TOKEN,
     STRACE_OPTIONS,
     TRACE_TOKEN,
@@ -1231,14 +1232,13 @@ class TestProbeTracer:
         assert probe_tracer(tmp_path / 'no-shim.so', strace=locking) == NotTracing(
             f'the shim {tmp_path / "no-shim.so"} is not a file')
 
-    def test_the_probe_needs_no_hook_point_and_resolve_still_does(
-        self, tmp_path: Path, shim: Path, monkeypatch: pytest.MonkeyPatch,
+    def test_without_a_hook_point_resolve_refuses_and_the_probe_still_finds_the_tracer(
+        self, tmp_path: Path, shim: Path,
     ) -> None:
         locking = _file(tmp_path / 'strace', text=f'#!/bin/sh\ntouch "${LOCK_ENV}"\nexit 0\n')
-        monkeypatch.setattr('df_child_trace._FORK_EXEC', '_no_such_hook_point')
 
+        assert resolve(shim, strace=locking, hookable=lambda: False) == NOT_HOOKABLE
         assert probe_tracer(shim, strace=locking) == Tracer(strace=locking, shim=shim)
-        assert resolve(shim, strace=locking) == NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
 
 
 #: A stand-in compiler: it logs each call and writes the output it is given.

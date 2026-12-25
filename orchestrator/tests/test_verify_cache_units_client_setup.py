@@ -122,21 +122,20 @@ class TestTheConf:
 
         assert conf.tracer == refused
 
-    def test_the_conf_is_written_whole_under_a_temp_name_then_renamed(
-        self, session_dir: Path, checkout: Path, monkeypatch: pytest.MonkeyPatch,
+    def test_a_reader_of_the_conf_still_reads_it_whole_while_prepare_rewrites_it(
+        self, session_dir: Path, checkout: Path,
     ) -> None:
-        renames: list[tuple[str, str]] = []
-        real_replace = os.replace
+        policy = checkout / 'ci' / 'policy.toml'
+        written = _prepare(session_dir, policy)
+        before = written.read_bytes()
 
-        def replace(source: Any, target: Any) -> None:
-            renames.append((str(source), str(target)))
-            real_replace(source, target)
-        monkeypatch.setattr(client_setup.os, 'replace', replace)
+        with open(written, 'rb') as reader:
+            policy.write_text(POLICY.replace('C.UTF-8', 'C'))
+            _prepare(session_dir, policy)
+            read_meanwhile = reader.read()
 
-        written = _prepare(session_dir, checkout / 'ci' / 'policy.toml')
-
-        [(source, target)] = renames
-        assert target == str(written) and Path(source).parent == written.parent and source != target
+        assert read_meanwhile == before
+        assert client_setup.read_client_conf(written).fixed == (('LANG', 'C'),)
         assert sorted(path.name for path in written.parent.iterdir()) == [written.name]
 
 

@@ -680,6 +680,9 @@ class NotTracing:
     reason: str
 
 
+NOT_HOOKABLE = NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
+
+
 @dataclass(frozen=True)
 class TracePaths:
     """Where one child's trace is written and the lock its tracer holds while it runs."""
@@ -975,8 +978,8 @@ def install(tracer: Tracer | NotTracing, claim: Claim) -> Installed:
     takes a child, so no child is traced twice. Without a trace directory, or a _fork_exec to hook,
     it installs untraced, saying why, rather than raise. The uninstall removes this install's trace
     directory; the hook leaves when the last install does."""
-    if _FORK_EXEC not in vars(subprocess):
-        return Installed(NotTracing("this interpreter's subprocess module has no _fork_exec to hook"), lambda: None)
+    if not has_fork_exec():
+        return Installed(NOT_HOOKABLE, lambda: None)
     tracing = _tracing(tracer)
     registered = _Install(tracing, claim)
     _HOOK.add(registered)
@@ -1207,11 +1210,16 @@ def build_shim(directory: Path, *, path: str | None = None) -> BuiltShim | ShimN
     return BuiltShim(compiled.path) if isinstance(compiled, Compiled) else ShimNotBuilt(compiled.reason)
 
 
-def resolve(shim: Path, *, strace: Path = STRACE) -> Tracer | NotTracing:
-    """probe_tracer's Tracer, once this interpreter's subprocess module has the _fork_exec the
-    hook replaces; otherwise NotTracing, saying why."""
-    if _FORK_EXEC not in vars(subprocess):
-        return NotTracing("this interpreter's subprocess module has no _fork_exec to hook")
+def has_fork_exec() -> bool:
+    """Whether this interpreter's subprocess module has the _fork_exec the hook replaces."""
+    return _FORK_EXEC in vars(subprocess)
+
+
+def resolve(shim: Path, *, strace: Path = STRACE, hookable: Callable[[], bool] = has_fork_exec) -> Tracer | NotTracing:
+    """probe_tracer's Tracer, once *hookable* says there is a hook point; otherwise NotTracing,
+    saying why."""
+    if not hookable():
+        return NOT_HOOKABLE
     return probe_tracer(shim, strace=strace)
 
 
