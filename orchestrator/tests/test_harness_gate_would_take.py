@@ -5,16 +5,20 @@ import dataclasses
 import json
 from pathlib import Path
 
-from _harness_gate_fixtures import write_manifest
+import pytest
+from _harness_gate_fixtures import guard_calls, write_fake_guard, write_manifest
 
 from orchestrator.merge_lane.harness_gate_would_take import (
     LIST_CAP,
     MANIFEST_PATH,
     HarnessAllowlist,
+    HarnessOnlyDiff,
     RedClass,
+    classify_harness_delta,
     full_gate_record,
     load_allowlist,
 )
+from orchestrator.narrow_gate_class import ChangedPath
 from orchestrator.verify import VerifyResult
 
 _HARNESS_GLOBS = ('tests/infra/*', 'scripts/*', 'hooks/*')
@@ -170,3 +174,106 @@ class TestFullGateRecord:
         record = _record(_red(test_output=_nextest_line('FAIL', 'some::test'), failing_leg_categories=['test']))
         assert json.loads(json.dumps(record)) == record
         assert type(record['red_class']) is str
+
+
+_ALLOWLIST = HarnessAllowlist(include=_HARNESS_GLOBS, exclude=('*.rs',))
+_GUARD_LISTED = ('scripts/verify.sh', 'tests/infra/run_all.sh')
+
+
+def _added(*paths: str) -> tuple[ChangedPath, ...]:
+    return tuple(ChangedPath(path, 'A', '000000', '100644') for path in paths)
+
+
+def _on_disk(root: Path, delta: tuple[ChangedPath, ...]) -> tuple[ChangedPath, ...]:
+    for change in delta:
+        target = root / change.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text('x\n', encoding='utf-8')
+    return delta
+
+
+@pytest.mark.asyncio
+class TestClassifyHarnessDelta:
+    @pytest.fixture
+    def log(self, tmp_path: Path) -> Path:
+        return tmp_path.parent / f'{tmp_path.name}-guard-calls.log'
+
+    @pytest.fixture
+    def root(self, tmp_path: Path, log: Path) -> Path:
+        write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log)
+        return tmp_path
+
+    async def test_a_harness_only_delta_records_the_literal_5256_answer(self, root: Path) -> None:
+        delta = _on_disk(root, _added('tests/infra/test_new.sh', 'scripts/helper.py', 'hooks/pre-commit'))
+        diff = await classify_harness_delta(root, delta, _ALLOWLIST)
+        assert isinstance(diff, HarnessOnlyDiff)
+        assert diff.changed_paths == ('hooks/pre-commit', 'scripts/helper.py', 'tests/infra/test_new.sh')
+        assert diff.guard_requires_full_gate is True
+        assert diff.guard_match == 'tests/infra/test_new.sh'
+        data = diff.event_data()
+        assert json.loads(json.dumps(data)) == data
+        assert data == {
+            'manifest': str(MANIFEST_PATH),
+            'include': list(_HARNESS_GLOBS),
+            'exclude': ['*.rs'],
+            'changed_paths': ['hooks/pre-commit', 'scripts/helper.py', 'tests/infra/test_new.sh'],
+            'changed_count': 3,
+            'guard_requires_full_gate': True,
+            'guard_match': 'tests/infra/test_new.sh',
+        }
+
+    async def test_a_delta_outside_5256_reads_guard_no(self, root: Path) -> None:
+        delta = _on_disk(root, _added('scripts/helper.py', 'hooks/pre-commit'))
+        diff = await classify_harness_delta(root, delta, _ALLOWLIST)
+        assert diff is not None
+        assert diff.guard_requires_full_gate is False
+        assert diff.guard_match == ''
+
+    @pytest.mark.parametrize('listed_path', _GUARD_LISTED)
+    async def test_a_path_the_guard_lists_is_not_harness_only(self, root: Path, listed_path: str) -> None:
+        delta = _on_disk(root, _added('scripts/helper.py', listed_path))
+        assert await classify_harness_delta(root, delta, _ALLOWLIST) is None
+
+    @pytest.mark.parametrize('path', ['crates/x/src/lib.rs', 'scripts/gen.rs'])
+    async def test_a_path_the_allowlist_refuses_forks_no_guard(self, root: Path, log: Path, path: str) -> None:
+        delta = _on_disk(root, _added('scripts/helper.py', path))
+        assert await classify_harness_delta(root, delta, _ALLOWLIST) is None
+        assert guard_calls(log) == []
+
+    @pytest.mark.parametrize('change', [
+        ChangedPath('scripts/old.sh', 'D', '100644', '000000'),
+        ChangedPath('scripts/helper.py', 'M', '100644', '100755'),
+        ChangedPath('scripts/absent.sh', 'M', '100644', '100644'),
+    ])
+    async def test_a_deletion_mode_change_or_missing_file_forks_no_guard(
+        self, root: Path, log: Path, change: ChangedPath,
+    ) -> None:
+        (root / 'scripts' / 'helper.py').write_text('x\n', encoding='utf-8')
+        assert await classify_harness_delta(root, (change,), _ALLOWLIST) is None
+        assert guard_calls(log) == []
+
+    async def test_an_empty_delta_is_not_harness_only(self, root: Path, log: Path) -> None:
+        assert await classify_harness_delta(root, (), _ALLOWLIST) is None
+        assert guard_calls(log) == []
+
+    async def test_a_missing_guard_fails_closed(self, tmp_path: Path) -> None:
+        delta = _on_disk(tmp_path, _added('scripts/helper.py'))
+        assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST) is None
+
+    async def test_a_failing_list_fails_closed(self, tmp_path: Path, log: Path) -> None:
+        write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log, list_rc=1)
+        delta = _on_disk(tmp_path, _added('scripts/helper.py'))
+        assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST) is None
+
+    async def test_a_list_past_its_timeout_fails_closed(self, tmp_path: Path, log: Path) -> None:
+        write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log, list_sleep_secs=5)
+        delta = _on_disk(tmp_path, _added('scripts/helper.py'))
+        assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST, guard_timeout_secs=0.5) is None
+
+    async def test_an_unreadable_literal_answer_is_recorded_as_none(self, tmp_path: Path, log: Path) -> None:
+        write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log, rfg_rc=2)
+        delta = _on_disk(tmp_path, _added('scripts/helper.py'))
+        diff = await classify_harness_delta(tmp_path, delta, _ALLOWLIST)
+        assert diff is not None
+        assert diff.guard_requires_full_gate is None
+        assert diff.guard_match == ''

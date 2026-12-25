@@ -1,10 +1,34 @@
 """Builders shared by the harness-gate would-take tests: a manifest, a fake guard script and committed changes."""
 from __future__ import annotations
 
+import shlex
 from collections.abc import Iterable
 from pathlib import Path
 
 from orchestrator.merge_lane.harness_gate_would_take import MANIFEST_PATH
+from orchestrator.verify import PIPELINE_GUARD_SCRIPT
+
+_FAKE_GUARD = """#!/usr/bin/env bash
+printf '%s\\n' "$*" >> {log}
+listed=({listed})
+if [ "$1" = "--list" ]; then
+  sleep {list_sleep}
+  printf '%s\\n' "${{listed[@]}}"
+  exit {list_rc}
+fi
+if [ "$1" = "requires-full-gate" ]; then
+  shift
+  {rfg_override}
+  for arg in "$@"; do
+    for known in "${{listed[@]}}"; do
+      if [ "$arg" = "$known" ]; then echo "$arg"; exit 0; fi
+    done
+    if [[ "$arg" =~ ^tests/infra/[^/]*\\.(sh|py)$ ]]; then echo "$arg"; exit 0; fi
+  done
+  exit 1
+fi
+exit 2
+"""
 
 
 def write_manifest(root: Path, lines: Iterable[str]) -> Path:
@@ -13,3 +37,36 @@ def write_manifest(root: Path, lines: Iterable[str]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(''.join(f'{line}\n' for line in lines), encoding='utf-8')
     return path
+
+
+def write_fake_guard(
+    root: Path,
+    *,
+    listed: Iterable[str],
+    log_path: Path,
+    list_rc: int = 0,
+    list_sleep_secs: float = 0,
+    rfg_rc: int | None = None,
+) -> Path:
+    """An executable guard: `--list` prints *listed*; `requires-full-gate` models reify's #5256 glob.
+
+    Every call appends its argv as one line to the absolute *log_path*.
+    """
+    script = root / PIPELINE_GUARD_SCRIPT
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(_FAKE_GUARD.format(
+        log=shlex.quote(str(log_path.resolve())),
+        listed=' '.join(shlex.quote(path) for path in listed),
+        list_sleep=list_sleep_secs,
+        list_rc=list_rc,
+        rfg_override='' if rfg_rc is None else f'exit {rfg_rc}',
+    ), encoding='utf-8')
+    script.chmod(0o755)
+    return script
+
+
+def guard_calls(log_path: Path) -> list[str]:
+    """The argv lines the fake guard logged, oldest first; none when it never ran."""
+    if not log_path.exists():
+        return []
+    return log_path.read_text(encoding='utf-8').splitlines()
