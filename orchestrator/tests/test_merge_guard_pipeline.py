@@ -64,6 +64,7 @@ from orchestrator.merge_lane.worker import (
     SpeculativeMergeWorker,
     item_merge_wt,
 )
+from orchestrator.merge_verify_facts import BaseRelation
 
 pytestmark = pytest.mark.medium
 
@@ -1199,6 +1200,39 @@ class TestDropGuardJudgesTheMergedBranch:
                 ['git', 'worktree', 'remove', '--force', str(reused)],
                 cwd=git_ops.project_root,
             )
+
+    async def test_a_speculative_conflict_on_a_dead_base_is_recorded_stale(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ):
+        """A conflict against a speculative base that never landed and is on
+        no in-flight frontier names that base, and relates it as stale (task 10719)."""
+        from orchestrator.merge_lane.worker import classify_and_merge
+
+        side_wt = (await git_ops.create_worktree('dead-base')).path
+        (side_wt / 'README.md').write_text('# Dead base version\n')
+        spec_base = await git_ops.commit(side_wt, 'Dead base: edit README.md')
+        assert spec_base
+
+        worktree = (await git_ops.create_worktree('stale-conflict')).path
+        (worktree / 'README.md').write_text('# Task version\n')
+        await git_ops.commit(worktree, 'Task: edit README.md')
+
+        queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
+        worker = SpeculativeMergeWorker(git_ops, queue, event_store=_make_event_store(tmp_path))
+        req = _make_request('stale-conflict', 'stale-conflict', worktree, config)
+
+        result = await classify_and_merge(
+            worker, req, spec_base, speculative=True, started_monotonic=time.monotonic(),
+        )
+        try:
+            assert isinstance(result, Decided), result
+            assert result.outcome.status == 'conflict', result.outcome
+            base = result.outcome.conflict_base
+            assert base is not None
+            assert (base.sha, base.relation, base.depth) == (spec_base, BaseRelation.STALE, 0)
+        finally:
+            if isinstance(result, MergedOk) and result.merge_wt:
+                await git_ops.cleanup_merge_worktree(result.merge_wt)
 
 
 # ---------------------------------------------------------------------------

@@ -27,10 +27,12 @@ from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps, MergeResult
 from orchestrator.merge_lane.outcome_facts import (
     MAX_RECORDED_CONFLICTED_PATHS,
+    ConflictBase,
     ConflictEvidence,
     MergeBlockCategory,
 )
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
+from orchestrator.merge_verify_facts import BaseRelation
 
 pytestmark = pytest.mark.medium
 
@@ -132,6 +134,30 @@ class TestOutcomeFacts:
 
         assert outcome.block_category is MergeBlockCategory.MERGE_ERROR
         assert outcome.conflict_evidence is None
+
+    def test_a_conflict_base_rejects_a_negative_depth(self) -> None:
+        with pytest.raises(ValueError, match=r'depth.*-1'):
+            ConflictBase(sha='a' * 40, relation=BaseRelation.MAIN, depth=-1)
+
+    def test_a_conflicted_outcome_states_its_base_and_paths(self) -> None:
+        evidence = ConflictEvidence(conflicted_paths=('a.py',))
+        base = ConflictBase('b' * 40, BaseRelation.STACKED, 2)
+
+        outcome = MergeOutcome.conflicted(details='d', evidence=evidence, base=base)
+
+        assert (outcome.status, outcome.conflict_details) == ('conflict', 'd')
+        assert outcome.conflict_evidence == evidence
+        assert outcome.conflict_base == base
+        for fact in ('b' * 40, 'stacked', '2', 'a.py'):
+            assert fact in outcome.reason, (fact, outcome.reason)
+
+    def test_a_conflict_git_could_not_name_still_states_its_base(self) -> None:
+        base = ConflictBase('c' * 40, BaseRelation.MAIN, 0)
+
+        outcome = MergeOutcome.conflicted(details='d', evidence=None, base=base)
+
+        assert outcome.reason
+        assert 'c' * 40 in outcome.reason
 
 
 @pytest.mark.asyncio
@@ -295,3 +321,18 @@ class TestConflictFinalizationRecordsPaths:
         assert outcome.conflict_evidence is None
         assert 'conflicted_paths' not in data, data
         assert 'conflicted_paths_total' not in data, data
+        assert outcome.reason
+        assert outcome.conflict_base is not None
+
+    async def test_the_conflict_outcome_states_the_main_it_conflicted_on(
+        self, git_ops: GitOps, config: OrchestratorConfig, tmp_path: Path,
+    ) -> None:
+        store = EventStore(tmp_path / 'runs.db', run_id='run-conflict-base')
+
+        outcome, _ = await _conflict_through_lane(git_ops, config, store)
+        main = await git_ops.get_main_sha()
+
+        # conf-a has landed and nothing is in verify when conf-b merges.
+        assert outcome.conflict_base == ConflictBase(main, BaseRelation.MAIN, 0)
+        assert main in outcome.reason
+        assert 'clash.py' in outcome.reason
