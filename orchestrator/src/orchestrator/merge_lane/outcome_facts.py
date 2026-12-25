@@ -75,12 +75,27 @@ class ConflictBase:
     relation: BaseRelation | None
     depth: int
 
+    def to_event_payload(self) -> dict[str, Any]:
+        """The runs.db fields a conflict row carries about its base; the relation is null when unknown."""
+        return {
+            'conflict_base_sha': self.sha,
+            'conflict_base_relation': None if self.relation is None else self.relation.value,
+            'conflict_base_depth': self.depth,
+        }
+
     def __post_init__(self) -> None:
         if not self.sha or self.depth < 0:
             raise ValueError(
                 'ConflictBase needs a non-empty sha and a depth >= 0: '
                 f'sha={self.sha!r}, depth={self.depth!r}'
             )
+
+
+def conflict_base_payload(base: ConflictBase | None) -> dict[str, Any]:
+    """The fields *base* adds to a merge event's data; none when the outcome is not a conflict."""
+    if base is None:
+        return {}
+    return base.to_event_payload()
 
 
 def conflict_reason(base: ConflictBase, evidence: ConflictEvidence | None) -> str:

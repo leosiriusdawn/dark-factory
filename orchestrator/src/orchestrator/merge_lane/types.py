@@ -50,6 +50,7 @@ from orchestrator.merge_lane.outcome_facts import (
     ConflictEvidence,
     MergeBlockCategory,
     StaleCandidate,
+    conflict_base_payload,
     conflict_event_payload,
     conflict_reason,
 )
@@ -294,6 +295,8 @@ class TerminalOutcomeRecord:
     row of a red ruled stale names both tips."""
     conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.conflict_evidence` into the row (task 5733)."""
+    conflict_base: ConflictBase | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.conflict_base` into the row (task 10719)."""
     route: MergeRoute | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeRequest.route` into the row as ``source`` (task 7925)."""
 
@@ -340,6 +343,7 @@ class TerminalOutcomeRecord:
             lane=lane,
             stale_candidate=outcome.stale_candidate,
             conflict_evidence=outcome.conflict_evidence,
+            conflict_base=outcome.conflict_base,
             route=route,
         )
 
@@ -349,7 +353,10 @@ class TerminalOutcomeRecord:
         """The ``merge_finalized`` payload: the one serializer of this record.
 
         A red ruled stale adds ``stale_verified_tip`` and ``stale_live_tip``
-        (:meth:`StaleCandidate.to_event_payload`); every other row is unchanged.
+        (:meth:`StaleCandidate.to_event_payload`); a conflict adds
+        ``conflict_base_sha``, ``conflict_base_relation`` and
+        ``conflict_base_depth`` (:meth:`ConflictBase.to_event_payload`); every
+        other row is unchanged.
         """
         stale = {} if self.stale_candidate is None else self.stale_candidate.to_event_payload()
         return {
@@ -369,6 +376,7 @@ class TerminalOutcomeRecord:
             **finalized_fields(self.vouched_by),
             **stale,
             **conflict_event_payload(self.conflict_evidence),
+            **conflict_base_payload(self.conflict_base),
         }
 
 
