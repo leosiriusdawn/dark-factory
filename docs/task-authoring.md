@@ -647,7 +647,7 @@ per-kind fields are mutually exclusive and cross-validated):
   # `<project_root>/<script> <args>`, bounded by timeout_secs
   script: str,                     # required iff kind="script"
   args: [str],                     # optional, kind="script" only
-  timeout_secs: int,                # required (>0) iff kind="script"
+  timeout_secs: int,                # required (>0) iff kind="script"; warned above the sweep's `check_timeout_secs`
 
   # any kind — the dated claim a world-claim check rests on; never part of
   # the verdict (see "Dated premises on world-claim checks" below)
@@ -709,7 +709,8 @@ producer checks:
 The table covers every kind that carries an `expect`. For `kind: "grep"`,
 "matches" means the pattern matches; for `kind: "path"` it means every listed
 path already exists — the gate's own conjunctive reading. `script` has no
-`expect`, so it has no cell and is not linted.
+`expect`, so it has no cell and is not linted for polarity; it is checked only
+against the sweep bound (`timeout_above_sweep_bound`).
 
 A check in a rejected cell is already green the day it is written: landing the
 producer cannot change its verdict, so the dependent is dispatched as if
@@ -741,6 +742,7 @@ gates):
 | `absent_overbroad_sibling` | every match of an `expect: absent` pattern outside the task's declared files is removed by another open task's own `expect: absent` check (it deletes the file, or retires the line) | the check goes green only after that task lands, which is an ordering the author may already have chosen. Add a dependency on the named task, or narrow `paths` |
 | `present_anchor_moved_by_sibling` | another open task's `kind: path`, `expect: absent` check deletes a path (or a directory above it) that this `expect: present` check is scoped to | if that task lands first the check can never go green, but it may land second. Re-path the check to where the code will live, or order the tasks. Specimen: reify's moved-file corrections |
 | `filename_self_scoped` | a `kind: grep`, `expect: present` pattern names a declared file and every `paths` entry IS that file, so the grep goes green only if the file names itself | true for a component or class that defines its own name, often false for a module or test file, and nothing at authoring time tells the two apart. Measured on SCP tasks 209, 448, 453, 470, 474 and 475; `consent_enums.py` is the shape where it fails. Prefer the symbol the producer defines, or `kind: "path"` |
+| `timeout_above_sweep_bound` | a `kind: script` check declares `timeout_secs` above the default of the scheduler sweep's per-check bound, the orchestrator's `delivered_checks.check_timeout_secs`; that default lives in `shared/src/shared/delivered_check.py::DEFAULT_SWEEP_CHECK_TIMEOUT_SECS`. Under the default the sweep cuts a longer run off at the bound and reads it `ERRORED`, so the declared value is not reached | a large declared value does not make a script slow: reify task **5285** declares 300 and finishes in 2 s. Declare `timeout_secs` at or below the bound; if the script really needs longer, make it faster or split it. Specimen: reify task **6964**'s `gui-pass-carries-no-filterset` declared 600, ran 4 min 3 s, timed out on 235 sweeps and held 8951, 8953, 8954, 8955 and 11605 |
 
 **The standing authoring preference.** Assert the **new** symbol positively
 rather than banning the old one: `kind: grep`, `expect: present`, `pattern` = a

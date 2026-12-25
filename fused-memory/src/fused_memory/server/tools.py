@@ -11739,9 +11739,10 @@ def create_mcp_server(
         ref) is neither rejected nor silently passed: it is reported under the
         ``delivered_check_warnings`` response key, alongside the non-blocking
         ``absent_overbroad``, ``absent_overbroad_sibling``,
-        ``present_anchor_moved_by_sibling`` and ``filename_self_scoped``
-        warnings (each is genuinely undecidable at authoring time, so it is
-        advisory by design). For the two sibling codes the lint consults the
+        ``present_anchor_moved_by_sibling``, ``filename_self_scoped`` and
+        ``timeout_above_sweep_bound`` warnings (each is advisory by design:
+        whether it bites is undecidable at authoring time, or rests on a
+        runtime a declared value does not measure). For the two sibling codes the lint consults the
         ``expect=absent`` descriptors of the project's other non-terminal
         tasks, batch members included; a task is never its own sibling. Each entry is ``{task_id, name, code, severity, message}``.
         Like ``manifest_stamping``, the key is attached ONLY when non-empty,

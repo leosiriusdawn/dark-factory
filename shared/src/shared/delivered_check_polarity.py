@@ -26,7 +26,7 @@ whole classification into a single measured predicate:
 
 The rule is about POLARITY, so it covers every kind that carries an
 ``expect``: ``grep`` (does the pattern match) and ``path`` (does every
-listed path exist). ``script`` has no ``expect`` and is not linted.
+listed path exist). ``script`` has no ``expect`` and is not linted for polarity.
 
 That 2x2 is the PRODUCER rule. A ``role='substrate'`` check asserts a
 precondition the task relies on, never a deliverable, so it inverts the
@@ -136,6 +136,12 @@ undecidability argument as MODE 2: whether the sibling lands first is an
 ordering the author may already have chosen. Without claims every finding is
 exactly what it was before siblings existed.
 
+THE FOURTH AXIS: THE SWEEP BOUND. A ``script`` check whose ``timeout_secs``
+exceeds the scheduler sweep's per-check bound is cut off there, so the declared
+value is never reached. That is a WARN (``timeout_above_sweep_bound``), never a
+reject: a large declared value does not make the script slow (reify task 5285
+declares 300 and finishes in 2 s). ``docs/task-authoring.md`` §3.3 holds the rule.
+
 NEVER RAISES. :func:`lint_delivered_checks` returns findings for any
 iterable of entries — malformed check entries, values no argv can carry
 (a NUL byte, a lone surrogate), a non-repo root, a missing ``git``. Both wire points depend on that
@@ -152,7 +158,9 @@ depend on (fused-memory must not import orchestrator), so this is the sole
 placement that lets the authoring-time and runtime call sites share code at
 all. Beyond the stdlib and ``shared``'s own stdlib modules, pydantic and yaml
 arrive only through ``shared.capability_manifest``, imported for the one
-sidecar → PRD key inverse ``prd_key_for_sidecar``.
+sidecar → PRD key inverse ``prd_key_for_sidecar``, and ``shared.delivered_check``,
+which that module already loads, imported for the sweep bound
+``DEFAULT_SWEEP_CHECK_TIMEOUT_SECS``.
 """
 
 from __future__ import annotations
@@ -170,6 +178,7 @@ from typing import Any, Literal
 
 from shared.capability_manifest import prd_key_for_sidecar
 from shared.declared_checks import SUBSTRATE, check_role, declared_checks
+from shared.delivered_check import DEFAULT_SWEEP_CHECK_TIMEOUT_SECS
 from shared.delivered_check_scope import (
     GIT_PROBE_FAILURES,
     GIT_TIMEOUT_SECS,
@@ -636,6 +645,10 @@ def lint_delivered_checks(
     known, and under it every finding is one the lint would raise with no
     sibling claims at all. They add at most
     one sibling WARN per check and never a reject.
+
+    A script check adds at most one sweep-timeout WARN (the module docstring's
+    FOURTH AXIS), with no git call, so a script-only batch still costs no
+    subprocess.
     """
     tree = functools.cache(lambda: resolve_commit(repo_root, ref))
     findings: list[CheckFinding] = []
@@ -649,6 +662,7 @@ def lint_delivered_checks(
             _stale_scope_findings(check, repo_root=repo_root, ref=ref, tree=tree)
         )
         findings.extend(_sibling_anchor_findings(check, siblings=siblings))
+        findings.extend(_sweep_timeout_findings(check))
     return findings
 
 
@@ -1027,6 +1041,40 @@ def _sibling_anchor_findings(check: Any, *, siblings: SiblingClaims) -> list[Che
             ),
             detail=tuple(
                 f'{entry} (deleted by task {", ".join(deleters)})' for entry, deleters in moved
+            ),
+        )
+    ]
+
+
+def _sweep_timeout_findings(check: Any) -> list[CheckFinding]:
+    """One WARN when a script check declares a ``timeout_secs`` above the sweep's default bound.
+
+    No git call. Skipped unless *check* is a named ``kind='script'`` check
+    whose ``timeout_secs`` is a real number strictly above the bound, so a
+    malformed value is left to the write-path guard and NaN stays silent.
+    """
+    name = _check_name(check)
+    if name is None or check.get('kind') != 'script':
+        return []
+    declared = check.get('timeout_secs')
+    if isinstance(declared, bool) or not isinstance(declared, (int, float)):
+        return []
+    if not declared > DEFAULT_SWEEP_CHECK_TIMEOUT_SECS:
+        return []
+    return [
+        CheckFinding(
+            check_name=name,
+            severity='warn',
+            code='timeout_above_sweep_bound',
+            message=(
+                f"delivered_check {name!r} (kind='script') declares timeout_secs={declared}, "
+                f'above the {DEFAULT_SWEEP_CHECK_TIMEOUT_SECS} s per-check bound the '
+                f"scheduler's sweep applies (the default of the orchestrator config key "
+                f'delivered_checks.check_timeout_secs). Under that default the sweep cuts a '
+                f'longer run off at the bound and reads it as ERRORED, never as a verdict, so '
+                f'the declared value is not honoured. Declare timeout_secs at or below the '
+                f'bound; if the script really needs longer, make it faster or split it. '
+                f'Reported, NOT blocking.'
             ),
         )
     ]

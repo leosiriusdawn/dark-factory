@@ -36,6 +36,7 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.billing_mode import BillingMode, bills_api_key
+from shared.delivered_check import DEFAULT_SWEEP_CHECK_TIMEOUT_SECS
 from shared.fleet_coordination import FM_ON_MERGE_MIN_INTERVAL_SECS, WATCH_CLOSURE, Tier
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
@@ -1241,7 +1242,7 @@ class DeliveredChecksConfig(BaseModel):
         ),
     )
     check_timeout_secs: float = Field(
-        default=120.0,
+        default=float(DEFAULT_SWEEP_CHECK_TIMEOUT_SECS),
         gt=0,
         description=(
             'Per-check wall-clock timeout (seconds) for each run_delivered_check '

@@ -1,4 +1,4 @@
-"""The typed models of a task's ``metadata.delivered_checks`` entries and its ``metadata.delivered_checks_stamp``."""
+"""The typed models of a task's ``metadata.delivered_checks`` entries and its ``metadata.delivered_checks_stamp``, and the sweep's default per-check bound."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from shared.declared_checks import PRODUCER, ROLE_FIELD, CheckRole
 from shared.delivered_check_premise import CheckPremise
 
 __all__ = [
+    'DEFAULT_SWEEP_CHECK_TIMEOUT_SECS',
     'MECHANICAL_CHECK_KINDS',
     'CheckFieldsBase',
     'DeliveredCheckMeta',
@@ -26,6 +27,9 @@ __all__ = [
     'MechanicalCheckKind',
     'check_kind_conditional_fields',
 ]
+
+DEFAULT_SWEEP_CHECK_TIMEOUT_SECS: Final[int] = 120
+"""Default of the orchestrator's ``delivered_checks.check_timeout_secs``, the per-check bound the scheduler's sweep applies, so a script entry's ``timeout_secs`` above it is never reached."""
 
 _PREMISE_FIELD: Final = 'premise'
 

@@ -32,6 +32,7 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from df_pytest_isolation import PIPE_CLOSING_LEAKER_SRC, read_leaked_pid, wait_pid_gone
 from pydantic import ValidationError
+from shared.delivered_check import DEFAULT_SWEEP_CHECK_TIMEOUT_SECS
 from shared.delivered_check_polarity import (
     CheckOutcome,
     build_grep_argv,
@@ -2241,6 +2242,13 @@ class TestDeliveredChecksConfig:
     def test_default_check_timeout_secs_is_120(self):
         config = OrchestratorConfig()
         assert config.delivered_checks.check_timeout_secs == 120
+
+    @pytest.mark.usefixtures("code_default_config")
+    def test_default_check_timeout_secs_is_the_authoring_lints_bound(self):
+        """The shipped sweep bound is the one fused-memory's authoring lint
+        warns above, so a defaults.yaml or Field edit cannot drift from it."""
+        config = OrchestratorConfig()
+        assert config.delivered_checks.check_timeout_secs == DEFAULT_SWEEP_CHECK_TIMEOUT_SECS
 
     def test_check_timeout_secs_rejects_zero(self):
         with pytest.raises(ValidationError):
