@@ -1152,7 +1152,7 @@ class _StalenessCheck:
         except Exception as exc:
             if unit not in self._unreadable:
                 self._unreadable.add(unit)
-                self.host.log(
+                self.host.warning(
                     render_unit_decision(
                         UnitDecision(
                             self.spec.name, unit, UnitOutcome.ERROR, gate,

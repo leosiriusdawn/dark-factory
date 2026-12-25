@@ -809,7 +809,7 @@ def test_a_unit_whose_reads_raise_is_left_out_and_the_rest_still_redeploy() -> N
     assert decision.kind is _Outcome.DELEGATED
     assert decision.stale_units == (_REIFY_UNIT, _KNOW_LIVE_UNIT)
     (error,) = [line for line in host.lines if "systemctl exploded" in line]
-    assert error.startswith(f"{_FLEET}: {_DF_UNIT} error at gate enabled: "), error
+    assert error.startswith(f"WARNING: {_FLEET}: {_DF_UNIT} error at gate enabled: "), error
 
 
 def test_the_watchdogs_own_unit_is_never_a_fleet_member_to_redeploy() -> None:
