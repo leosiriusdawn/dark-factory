@@ -108,7 +108,7 @@ _TIER_FIELDS = frozenset(field.name for field in dataclasses.fields(TierSpec))
 
 def fleet_liveness_spec(**overrides: object) -> TierSpec:
     """An orchestrator-fleet-shaped liveness spec; each override replaces a TierSpec or LivenessPolicy field."""
-    liveness = LivenessPolicy(probe=FM_PROBE, streak=INSTANT, revive=FM_REVIVE)
+    liveness = LivenessPolicy(probe=PortAndActiveState(), streak=INSTANT, revive=FM_REVIVE)
     spec = TierSpec(
         name=FLEET,
         units=InstalledSockets(FLEET_GLOB),
@@ -456,6 +456,78 @@ class TestInstalledSocketsRow17:
         assert FLEET in line and FLEET_GLOB in line
 
 
+def active_state_reads(host: FakeHost) -> list[tuple[object, ...]]:
+    return [args for args in host.called("show") if "ActiveState" in args]
+
+
+class TestPortAndActiveStateProbe:
+    def test_a_down_port_revives_without_reading_the_active_state(self) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = False
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.REVIVED
+        assert "port-down" in decision.detail
+        assert str(FLEET_PORTS[FLEET_A]) in decision.detail
+        assert host.systemd.revives == [(FLEET_A, True, True)]
+        assert active_state_reads(host) == []
+
+    @pytest.mark.parametrize("active_state", ["inactive", "failed"])
+    def test_a_dead_active_state_behind_a_listening_port_revives(self, active_state: str) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A)
+        host.systemd.props[FLEET_A]["ActiveState"] = active_state
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.REVIVED
+        assert f"'{active_state}'" in decision.detail
+        assert str(FLEET_PORTS[FLEET_A]) in decision.detail
+        assert host.systemd.revives == [(FLEET_A, True, True)]
+        assert active_state_reads(host) == [(FLEET_A, "ActiveState")]
+
+    @pytest.mark.parametrize("active_state", ["active", "activating", "deactivating", "reloading", None])
+    def test_a_live_or_transitional_active_state_is_healthy(self, active_state: str | None) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A)
+        if active_state is not None:
+            host.systemd.props[FLEET_A]["ActiveState"] = active_state
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.HEALTHY
+        assert host.systemd.revives == []
+        assert host.lines == []
+
+    def test_a_port_probe_that_cannot_run_reads_up(self) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A)
+        host.listening[FLEET_PORTS[FLEET_A]] = None
+        host.systemd.props[FLEET_A]["ActiveState"] = "active"
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.HEALTHY
+        assert host.systemd.revives == []
+
+    def test_each_unit_is_probed_on_its_own_sockets_port(self) -> None:
+        spec, host = fleet_liveness_spec(), fleet_host(FLEET_A, FLEET_B)
+
+        liveness_pass(spec, host)
+
+        assert host.called("port_listening") == [(FLEET_PORTS[FLEET_A],), (FLEET_PORTS[FLEET_B],)]
+
+    def test_over_static_units_it_is_refused(self) -> None:
+        spec = liveness_spec(streak=INSTANT, probe=PortAndActiveState())
+        host = running_host()
+        host.listening[PORT] = False
+
+        (decision,) = liveness_pass(spec, host)
+
+        assert decision.kind is UnitOutcome.ERROR
+        assert decision.gate is Gate.SPEC
+        assert "PortAndActiveState" in decision.detail
+        assert host.mutating_calls == 0
+
+
 class TestIsolationAndRefusal:
     def test_an_exception_in_one_unit_is_an_error_and_the_next_unit_still_runs(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"))
@@ -482,7 +554,6 @@ class TestIsolationAndRefusal:
                 ),
             ),
             ("CrashLoopPolicy", liveness_spec(streak=INSTANT, crash_loop=CrashLoopPolicy(5, 1800, "crash-loop-"))),
-            ("PortAndActiveState", liveness_spec(streak=INSTANT, probe=PortAndActiveState())),
             ("HttpOk", liveness_spec(streak=INSTANT, probe=HttpOk("http://127.0.0.1:8080/health", 5))),
         ],
     )
