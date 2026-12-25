@@ -818,6 +818,82 @@ class TestLivenessCoverageRow17:
         assert_read_only(host)
 
 
+PARITY_SPEC = crash_loop_spec(revive_cap=ReviveCap(900))
+PROBED_GATES = frozenset({Gate.PROBE, Gate.STREAK, Gate.REVIVE_CAP, Gate.REVIVE})
+COVERAGE_OF_A_SKIP_AT = {
+    Gate.CRASH_LOOP: LivenessCoverage.START_LIMIT_HIT,
+    Gate.ENABLED: LivenessCoverage.DISABLED,
+    Gate.STARTUP_GRACE: LivenessCoverage.IN_GRACE,
+    Gate.LEASE: LivenessCoverage.LEASED,
+}
+
+
+def _disabled(host: FakeHost) -> None:
+    host.systemd.enabled.discard(FLEET_A)
+
+
+def _young(host: FakeHost) -> None:
+    host.start_unit(FLEET_A, ago_secs=30)
+
+
+def _leased(host: FakeHost) -> None:
+    host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+        FLEET_A, tier=Tier.ORCHESTRATOR_FLEET, started_ts=host.now()
+    )
+
+
+def _start_limit_hit(host: FakeHost) -> None:
+    restarts(host, FLEET_A, 0, "start-limit-hit")
+
+
+def _port_down(host: FakeHost) -> None:
+    host.listening[FLEET_PORTS[FLEET_A]] = False
+
+
+def _dead_behind_its_socket(host: FakeHost) -> None:
+    host.systemd.props[FLEET_A]["ActiveState"] = "failed"
+
+
+def _recently_revived(host: FakeHost) -> None:
+    host.states[FLEET] = TierState(units={FLEET_A: UnitState(last_revive=host.now() - 60)})
+
+
+PARITY_SCENARIOS = {
+    "healthy": ((), Gate.PROBE),
+    "disabled": ((_disabled,), Gate.ENABLED),
+    "in-grace": ((_young,), Gate.STARTUP_GRACE),
+    "leased": ((_leased,), Gate.LEASE),
+    "start-limit-hit": ((_start_limit_hit,), Gate.CRASH_LOOP),
+    "start-limit-hit-and-disabled": ((_start_limit_hit, _disabled), Gate.CRASH_LOOP),
+    "leased-and-disabled": ((_leased, _disabled), Gate.ENABLED),
+    "port-down": ((_port_down,), Gate.REVIVE),
+    "dead-behind-its-socket": ((_dead_behind_its_socket,), Gate.REVIVE),
+    "dead-and-capped": ((_port_down, _recently_revived), Gate.REVIVE_CAP),
+}
+
+
+class TestCoverageMatchesThePass:
+    """liveness_coverage restates the pass's gate order; this is what fails when the two drift."""
+
+    @pytest.mark.parametrize("scenario", list(PARITY_SCENARIOS))
+    def test_coverage_names_the_gate_this_ticks_pass_stops_at(self, scenario: str) -> None:
+        arrange, stopped_at = PARITY_SCENARIOS[scenario]
+        host = fleet_host(FLEET_A)
+        for step in arrange:
+            step(host)
+
+        (covered,) = liveness_coverage(PARITY_SPEC, host)
+        (decision,) = liveness_pass(PARITY_SPEC, host)
+
+        assert decision.gate is stopped_at, decision
+        expected = (
+            LivenessCoverage.PROBED
+            if decision.gate in PROBED_GATES
+            else COVERAGE_OF_A_SKIP_AT[decision.gate]
+        )
+        assert covered == UnitCoverage(FLEET_A, expected)
+
+
 class TestIsolationAndRefusal:
     def test_an_exception_in_one_unit_is_an_error_and_the_next_unit_still_runs(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"))
