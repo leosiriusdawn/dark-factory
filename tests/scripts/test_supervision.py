@@ -199,6 +199,49 @@ def unit_state(host: FakeHost, unit: str = FM_UNIT) -> UnitState:
     return host.states[TIER].units[unit]
 
 
+DASH = "dashboard"
+DASH_UNIT = "dash.service"
+DASH_URL = "http://127.0.0.1:8080/api/health"
+DASH_TICK_SECS = 30
+
+
+def http_ok_spec(*, storm_escape: StormEscape | None = None, **overrides: object) -> TierSpec:
+    """A dashboard-shaped TierSpec: one static unit probed by HttpOk; each override replaces a TierSpec field."""
+    spec = TierSpec(
+        name=DASH,
+        units=StaticUnits((DASH_UNIT,)),
+        startup_grace_secs=60,
+        state_file=SUPERVISION_STATE[DASH],
+        lease_tier=None,
+        liveness=LivenessPolicy(
+            probe=HttpOk(DASH_URL, 5),
+            streak=Streak(3, 0),
+            revive=Revive(no_block=False, reset_socket=False),
+            storm_escape=storm_escape,
+        ),
+        staleness=None,
+    )
+    return dataclasses.replace(spec, **overrides)
+
+
+def dash_host() -> FakeHost:
+    host = FakeHost()
+    host.start_unit(DASH_UNIT, ago_secs=3600)
+    return host
+
+
+def dash_tick(spec: TierSpec, host: FakeHost, status: int | None = None) -> UnitDecision:
+    """One dashboard pass with the probe answering *status* (None: no answer), then 30 s pass."""
+    host.statuses[DASH_URL] = status
+    (decision,) = liveness_pass(spec, host)
+    host.advance(DASH_TICK_SECS)
+    return decision
+
+
+def dash_state(host: FakeHost) -> UnitState:
+    return host.states.get(DASH, TierState.empty()).units.get(DASH_UNIT, UnitState())
+
+
 class TestDeadUnitStreakRow15:
     def test_two_unhealthy_checks_do_not_revive_and_the_third_revives_once(self) -> None:
         spec, host = liveness_spec(), running_host()
@@ -400,6 +443,43 @@ class TestProbeVerdicts:
 
     def test_the_probe_port_comes_from_the_url(self) -> None:
         assert PortAndHttp("http://127.0.0.1:8123/alive", 5).port == 8123
+
+
+class TestHttpOkProbe:
+    def test_a_200_is_healthy_and_no_port_is_probed(self) -> None:
+        spec, host = http_ok_spec(), dash_host()
+
+        assert dash_tick(spec, host, 200).kind is UnitOutcome.HEALTHY
+        assert host.called("http_status") == [(DASH_URL, 5)]
+        assert host.called("port_listening") == []
+
+    @pytest.mark.parametrize("status", [503, 404, 500])
+    def test_any_other_status_is_not_ok_naming_the_status(self, status: int) -> None:
+        spec, host = http_ok_spec(), dash_host()
+
+        decision = dash_tick(spec, host, status)
+
+        assert decision.kind is UnitOutcome.STREAK_PENDING
+        assert decision.gate is Gate.STREAK
+        assert "not-ok" in decision.detail
+        assert str(status) in decision.detail
+
+    def test_no_answer_is_not_ok_naming_no_response(self) -> None:
+        spec, host = http_ok_spec(), dash_host()
+
+        decision = dash_tick(spec, host, None)
+
+        assert decision.kind is UnitOutcome.STREAK_PENDING
+        assert "not-ok" in decision.detail
+        assert "no HTTP response" in decision.detail
+
+    def test_three_not_ok_checks_revive_once(self) -> None:
+        spec, host = http_ok_spec(), dash_host()
+
+        kinds = [dash_tick(spec, host, status).kind for status in (503, None, 500)]
+
+        assert kinds[-1] is UnitOutcome.REVIVED
+        assert host.systemd.revives == [(DASH_UNIT, False, False)]
 
 
 class TestLivenessGates:
@@ -1008,7 +1088,6 @@ class TestIsolationAndRefusal:
                     storm_escape=StormEscape(3, 3600, True, "ceiling", "orchestrator-watchdog"),
                 ),
             ),
-            ("HttpOk", liveness_spec(streak=INSTANT, probe=HttpOk("http://127.0.0.1:8080/health", 5))),
         ],
     )
     def test_a_policy_the_engine_does_not_implement_is_refused(
