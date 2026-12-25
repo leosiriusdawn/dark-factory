@@ -15394,9 +15394,9 @@ async def confirm_isolated_rerun_verdict(
     body is common.
 
     Returns a ``FlakeSuppression`` ALWAYS — never ``None``, never a bare list
-    (INV-2). Both existing gates map every non-``passes_in_isolation`` verdict
-    back to ``None`` at their wrapper, so no gate's behaviour changes today;
-    what changes is that the reason is now stated instead of dropped.
+    (INV-2). Both gates' wrappers return it unchanged: the merge gate's since
+    task ε, the main probe's since task 15275, whose verdict reads
+    ``failed_again`` off a ``fails_in_isolation`` to arm the known-red book.
 
     NEVER RAISES (INV-1), and an unexpected exception deliberately maps to
     ``fails_in_isolation`` rather than ``unconfirmable``: the merge path
@@ -15680,11 +15680,13 @@ async def confirm_isolated_rerun_verdict(
         # labelled `unconfirmable` or `fails_in_isolation` run to run, and a
         # run where one group hit an infra sentinel while another was genuinely
         # red would report the "some groups were uninformative" case the
-        # doctrine forbids. Both verdicts still map to None at today's
-        # wrappers; what this buys is an HONEST verdict for ε's ledger row and
-        # θ's class-1 unconfirmable rate. A `failed` group still returns at
-        # once: no later group can outrank it, so there is nothing to gain by
-        # continuing and a full re-run's cost to lose.
+        # doctrine forbids. Both wrappers return the verdict unchanged, so what
+        # this buys is an HONEST verdict for ε's ledger row, θ's class-1
+        # unconfirmable rate and the main probe's known-red arm. A `failed`
+        # group still returns at once: no later group can outrank it, so there
+        # is nothing to gain by continuing and a full re-run's cost to lose.
+        # Its `failed_again` is that group's alone: the groups before it passed
+        # and the groups after it never re-ran, so neither names anything.
         unconfirmable_observation: _RerunObservation | None = None
         for prefix, group_node_ids in groups.items():
             scoped_mc = _node_id_test_config(
@@ -15701,8 +15703,8 @@ async def confirm_isolated_rerun_verdict(
             if policy.log_group_not_confirmed is not None:
                 policy.log_group_not_confirmed(prefix, observation)
             if observation.outcome is not _RerunOutcome.unconfirmable:
-                # A genuine red anywhere is decisive — return at once,
-                # preserving today's early `return None`.
+                # A genuine red anywhere is decisive — return at once, naming
+                # only this group's failed_again (see the precedence note).
                 return _observe(
                     FlakeVerdict.fails_in_isolation, node_ids, failing=failing_output,
                     stamp=stamp, failed_again=observation.failed_again,

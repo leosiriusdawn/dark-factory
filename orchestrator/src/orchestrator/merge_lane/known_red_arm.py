@@ -591,9 +591,9 @@ async def arm_from_probe(
 ) -> None:
     """Arm those of *checks* the confirming *verdict* says main failed twice, owned by *fix_task_id* (PRD §6.6).
 
-    K1's two failures are main's probe run and its isolated confirm re-run. A check is matched by its
-    repo-relative id only, as that re-run named it, so another module's test under the same relative id never
-    arms it. It is armed on ``verdict.main_sha``; none is when none matches.
+    K1's two failures are main's probe run and its isolated confirm re-run. A check matches by its repo-relative
+    id only, so only in the module that re-run ran it in; a relative id under two modules is re-run in the first,
+    by ``verify.py::_group_node_ids_by_subproject``. It is armed on ``verdict.main_sha``; none is when none matches.
     """
     failed_twice = [check for check in checks if check.run_check.test_id in verdict.failed_twice_on_main]
     await arm_confirmed(book, failed_twice, verdict.main_sha, source=ArmSource.PROBE, fix_task_id=fix_task_id)
