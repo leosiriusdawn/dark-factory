@@ -55,24 +55,32 @@ def _moves_key(key: str, stored: Mapping[str, Any], payload: Mapping[str, Any], 
     return not _json_identical(stored.get(key, _ABSENT), payload.get(key, _ABSENT))
 
 
-def write_authority_refusal(
+def write_authority_rejection(
     task_id: str, stored: Mapping[str, Any], payload: Mapping[str, Any], mode: MetadataMode,
-) -> MetadataWriteFailed | None:
-    """The refusal update_task answers *payload* with, against the *stored* blob, or None if it lands.
+) -> dict[str, Any] | None:
+    """The reply update_task refuses *payload* with, against the *stored* blob, or None if it lands.
 
     Outside replace any carried key is refused, an unchanged echo included.
     Under replace a key whose presence or value differs from *stored* is refused.
     """
     for key, (code, error_type) in PASSTHROUGH_ONLY_REFUSALS.items():
         if _moves_key(key, stored, payload, mode):
-            return MetadataWriteFailed.refused(task_id, {
+            return {
                 'success': False,
                 'error': code,
                 'error_type': error_type.value,
                 'task_id': task_id,
                 'key': key,
-            })
+            }
     return None
+
+
+def write_authority_refusal(
+    task_id: str, stored: Mapping[str, Any], payload: Mapping[str, Any], mode: MetadataMode,
+) -> MetadataWriteFailed | None:
+    """``write_authority_rejection``'s reply as the ``MetadataWriteFailed`` Scheduler.update_task raises, or None."""
+    reply = write_authority_rejection(task_id, stored, payload, mode)
+    return None if reply is None else MetadataWriteFailed.refused(task_id, reply)
 
 
 def metadata_with_write_authority_records(
