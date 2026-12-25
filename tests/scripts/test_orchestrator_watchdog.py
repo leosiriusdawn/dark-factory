@@ -1109,6 +1109,13 @@ class _FleetRunner:
         return [argv for argv in self.calls if verb in argv[:4]]
 
 
+def _assert_zero_mutating_calls(recorded_calls: list[list[str]]) -> None:
+    """Assert no recorded argv carries a mutating systemctl verb (I5)."""
+    mutating_verbs = {"stop", "start", "restart", "reset-failed"}
+    for call in recorded_calls:
+        assert not mutating_verbs & set(call), f"a mutating systemctl call ran: {call}"
+
+
 def _watchdog_scene(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, runner: _FleetRunner, now: float
 ) -> tuple[WatchdogHost, list[str], pathlib.Path]:
@@ -1240,49 +1247,6 @@ def test_an_unreadable_real_fleet_clock_file_fails_the_clock_gates_open(
     supervision.staleness_pass(wdog.FLEET_TIER, host)
 
     assert len(runner.ran("systemd-run")) == 1
-
-
-# ---------------------------------------------------------------------------
-# _unit_restart_status: the --report RESTARTS column's NRestarts/Result read
-# ---------------------------------------------------------------------------
-
-# The property a restart-status show requests; fakes dispatch on it.
-_RESTARTS_PROP = "NRestarts"
-
-
-def _fake_show(stdout: str = "", returncode: int = 0, raises: BaseException | None = None):
-    calls: list[list[str]] = []
-
-    def fake_run(argv, **_kwargs):
-        calls.append(list(argv))
-        if raises is not None:
-            raise raises
-        return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr="")
-
-    return fake_run, calls
-
-
-@pytest.mark.parametrize(
-    "stdout",
-    ["Result=start-limit-hit\nNRestarts=7\n", "NRestarts=7\nResult=start-limit-hit\n"],
-)
-def test_unit_restart_status_parses_by_key_in_either_order(
-    monkeypatch: pytest.MonkeyPatch, stdout: str
-) -> None:
-    """systemd prints Result before NRestarts whatever the --property order."""
-    wdog = _load_watchdog()
-    fake_run, calls = _fake_show(stdout)
-    monkeypatch.setattr(wdog.subprocess, "run", fake_run)
-
-    status = wdog._unit_restart_status(_DF_UNIT)
-
-    assert status == wdog.UnitRestartStatus(n_restarts=7, result="start-limit-hit")
-    assert calls == [
-        [
-            "systemctl", "--user", "show", _DF_UNIT, "--timestamp=unix",
-            "-p", "NRestarts", "-p", "Result",
-        ]
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1507,331 +1471,163 @@ def test_orch_restart_min_interval_secs_malformed_env_falls_back(
     assert wdog.ORCH_RESTART_MIN_INTERVAL_SECS == 259200
 
 
-#: orchestrator-watchdog.timer's OnUnitActiveSec — the staleness passes' tick
-#: cadence, and the resolution at which a throttled skip line can be emitted.
-
-
-def _assert_zero_mutating_calls(recorded_calls: list[list[str]]) -> None:
-    """Assert no recorded argv contains a mutating systemctl verb.
-
-    Mirrors test_report_mixed_fleet_returns_1_and_lists_all_units's
-    mutating-verbs check (report()'s I7 read-only guarantee) — reused here
-    for staleness_pass()'s restraint gates (I5).
-    """
-    mutating_verbs = {"stop", "start", "restart", "reset-failed"}
-    for call in recorded_calls:
-        for token in call:
-            assert token not in mutating_verbs, (
-                f"staleness_pass() must perform zero mutating systemctl calls in this "
-                f"restraint scenario; saw {call}"
-            )
-
-
 # ---------------------------------------------------------------------------
-# report() tests
+# report(): the fleet --report table, rendered from the engine's staleness
+# view and liveness coverage on a FakeHost. report() reads systemd and git
+# only through the host, so every test fails any subprocess.run; heartbeats
+# and leases sit under tmp_path through ORCH_FLEET_DIR and ORCH_FLEET_LEASE.
 # ---------------------------------------------------------------------------
+
+_REPORT_NOW = 2_000_000_000.0
+_REPORT_COMMIT = 1_800_000_000
+
+
+def _guard_live_reads(wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Fail any subprocess the watchdog starts outside its host, and journal into the returned list."""
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, *_a, **_k: pytest.fail(f"a pass reached a subprocess outside the host: {argv}"),
+    )
+    lines: list[str] = []
+    monkeypatch.setattr(wdog, "log", recording_journal(lines))
+    return lines
+
+
+def _report_host(
+    *units: str,
+    stale: Sequence[str] = (),
+    commit: int | None = _REPORT_COMMIT,
+    now: float = _REPORT_NOW,
+) -> FakeHost:
+    """*units* installed and running an hour, after *commit* unless named in *stale*, none restarted."""
+    host = FakeHost(now=now)
+    host.commit_epoch = commit
+    for port, unit in enumerate(units, start=8190):
+        host.install_socket(unit, port)
+        _restarts(host, unit, 0)
+    for unit in stale:
+        host.systemd.props[unit]["ExecMainStartTimestamp"] = f"@{_REPORT_COMMIT - 100}"
+    return host
+
+
+def _write_heartbeats(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, heartbeats: dict[str, dict | None]
+) -> None:
+    """Point ORCH_FLEET_DIR at tmp_path/'fleet' and write each unit's heartbeat (None: no file)."""
+    fleet_dir = tmp_path / "fleet"
+    fleet_dir.mkdir()
+    monkeypatch.setenv(fleet_coordination.HEARTBEAT_DIR.env_var, str(fleet_dir))
+    base = {"merge_idle": True, "depth": 0, "queue_empty": True, "ts_epoch": _REPORT_NOW - 5}
+    for unit, extra in heartbeats.items():
+        if extra is not None:
+            (fleet_dir / f"{unit}.json").write_text(json.dumps({"unit": unit, **base, **extra}))
+
+
+class _Report:
+    def __init__(self, rc: int, out: str, journal: list[str]) -> None:
+        self.rc, self.lines, self.journal = rc, out.splitlines(), journal
+        self.header = next(line for line in self.lines if line.startswith("UNIT"))
+        start = self.lines.index(self.header)
+        self.above_header = self.lines[:start]
+        self.rows = {line.split()[0]: line.split() for line in self.lines[start + 1 :]}
+
+
+def _run_report(
+    wdog: types.ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    host: FakeHost,
+    heartbeats: dict[str, dict | None] | None = None,
+) -> _Report:
+    """report(host) with every live read guarded; a row's tokens end RESTARTS LIVENESS VERDICT DEPLOY-AGE MERGE-IDLE WOULD-DEFER."""
+    journal = _guard_live_reads(wdog, monkeypatch)
+    _write_heartbeats(monkeypatch, tmp_path, heartbeats or {})
+    rc = wdog.report(host)
+    report = _Report(rc, capsys.readouterr().out, journal)
+    assert host.mutating_calls == 0, "report() mutates nothing (I7)"
+    return report
 
 
 def test_report_mixed_fleet_returns_1_and_lists_all_units(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
-    """report() lists every unit with a verdict, returns 1 if any is stale, mutates nothing (I7).
-
-    Drives report() through its REAL helpers (_enumerate_running_units,
-    _newest_watched_commit_epoch, _unit_start_epoch) against a single faked
-    subprocess.run, dispatching on argv shape. This way recorded_calls captures the actual systemctl/git argv
-    report() drives, so the "zero mutating calls" assertion below is
-    meaningful — a prior version of this test monkeypatched all three
-    helpers directly, so subprocess.run was never invoked inside report()
-    and that assertion passed vacuously (recorded_calls was always empty).
-    """
     wdog = _load_watchdog()
+    units = [synthetic_unit(f"unit{i}") for i in range(6)]
+    host = _report_host(*units, stale=units[:1])
 
-    commit_epoch = 1_800_000_000
-    units = [f"orchestrator-unit{i}.service" for i in range(6)]
-    # unit0 is stale; the rest are fresh.
-    start_epochs = {units[0]: commit_epoch - 100}
-    for u in units[1:]:
-        start_epochs[u] = commit_epoch + 100
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    recorded_calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            unit = cmd[3]
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epochs[unit]}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 1, "report() must return 1 when any unit is stale"
-
-    captured = capsys.readouterr()
-    for u in units:
-        assert u in captured.out, f"report() output must list {u}: {captured.out}"
-    assert "stale" in captured.out
-    assert "fresh" in captured.out
-
-    assert recorded_calls, (
-        "report() must have driven subprocess.run through its real helpers "
-        "for this assertion to mean anything"
-    )
-    mutating_verbs = {"stop", "start", "restart", "reset-failed"}
-    for call in recorded_calls:
-        for token in call:
-            assert token not in mutating_verbs, (
-                f"report() must perform zero mutating systemctl calls; saw {call}"
-            )
-
-
-def test_report_all_fresh_returns_0(monkeypatch: pytest.MonkeyPatch) -> None:
-    """report() returns 0 when every unit is fresh."""
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    units = [f"orchestrator-unit{i}.service" for i in range(6)]
-    start_epochs = {u: commit_epoch + 100 for u in units}
-
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: list(units))
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda u: start_epochs[u])
-
-    assert wdog.report(FakeHost()) == 0
-
-
-def test_report_unknown_verdict_does_not_force_exit_1(monkeypatch: pytest.MonkeyPatch) -> None:
-    """report() returns 0 when verdicts are 'unknown' (undeterminable), not forced to 1.
-
-    An 'unknown' verdict (either epoch undeterminable) must not be treated as
-    a failure signal — only a confirmed-stale unit should force exit 1.
-    """
-    wdog = _load_watchdog()
-    units = ["orchestrator-x.service"]
-
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
-    )
-    monkeypatch.setattr(wdog, "_enumerate_running_units", lambda: list(units))
-    monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: None)  # undeterminable
-    monkeypatch.setattr(wdog, "_unit_start_epoch", lambda u: 12345)
-
-    assert wdog.report(FakeHost()) == 0
-
-
-def test_report_includes_deploy_age_column(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """report() gains a DEPLOY-AGE column: the fleet-wide age since the
-    shared fleet-deploy clock (task 2396 β), rendered in hours to one
-    decimal and repeated on every row — like the existing NEWEST WATCHED
-    COMMIT column. Pre-existing UNIT/START/NEWEST WATCHED COMMIT/VERDICT
-    columns must still be present. Fails today: report() has no DEPLOY-AGE
-    column yet.
-    """
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    unit = "orchestrator-unit0.service"
-    start_epoch = commit_epoch + 100  # fresh
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{unit} loaded active running desc\n", stderr=""
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epoch}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    now = 2_000_000_000.0
-    clock_file = tmp_path / "clock.json"
-    clock_file.write_text(
-        f'{{"ts": {now - 3 * 3600}, "iso": "2026-07-15T21:00:00+00:00"}}'
-    )
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    wdog.report(FakeHost())
-
-    captured = capsys.readouterr()
-    header_line = next(line for line in captured.out.splitlines() if line.startswith("UNIT"))
-    for col in ("UNIT", "START", "NEWEST WATCHED COMMIT", "VERDICT", "DEPLOY-AGE"):
-        assert col in header_line, f"expected column {col!r} in header: {header_line!r}"
-
-    unit_line = next(line for line in captured.out.splitlines() if line.startswith(unit))
-    assert "3.0h" in unit_line, f"expected DEPLOY-AGE ~3.0h in row: {unit_line!r}"
-
-
-def test_report_deploy_age_unknown_when_clock_absent(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """DEPLOY-AGE renders 'unknown' when the shared fleet-deploy clock file
-    is absent (no fleet deploy has ever verified fresh, or a fresh checkout
-    with no data/ yet) — mirrors _read_last_fleet_deploy_epoch's fail-open
-    contract. Fails today: report() has no DEPLOY-AGE column yet.
-    """
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    unit = "orchestrator-unit0.service"
-    start_epoch = commit_epoch + 100  # fresh
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{unit} loaded active running desc\n", stderr=""
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epoch}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent.json"))
-    monkeypatch.setattr(wdog.time, "time", lambda: 2_000_000_000.0)
-
-    wdog.report(FakeHost())
-
-    captured = capsys.readouterr()
-    unit_line = next(line for line in captured.out.splitlines() if line.startswith(unit))
-    assert "unknown" in unit_line, f"expected DEPLOY-AGE 'unknown' in row: {unit_line!r}"
-
-
-def test_report_includes_merge_idle_and_would_defer_columns(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """report() gains MERGE-IDLE (idle/busy/stale/absent, matching
-    drain_check.classify exactly) and WOULD-DEFER (yes iff MERGE-IDLE is
-    'busy') columns, populated from real per-unit heartbeat files under a
-    tmp ORCH_FLEET_DIR. Fails today: report() has neither column yet.
-
-    All four units share the same start/commit relationship (fresh) so the
-    pre-existing VERDICT column can't be confused with the new MERGE-IDLE
-    values in this assertion; row values are extracted positionally
-    (the last four whitespace-separated tokens are VERDICT, DEPLOY-AGE,
-    MERGE-IDLE, WOULD-DEFER, in that order) so the START/NEWEST WATCHED
-    COMMIT timestamp columns' embedded spaces can't misalign a naive split.
-    """
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    now = 2_000_000_000.0
-    # unit->(merge_idle, ts_epoch) heartbeat fixture, or None for "no file".
-    # SYNTHETIC names (task 4890): these four feed a local _write_heartbeat
-    # closure, so they name FILES. synthetic_unit(...) still matches the real
-    # `orchestrator-*.service` glob the script enumerates with, so the fake
-    # list-units stdout below stays faithful.
-    units = [
-        synthetic_unit("alpha"),  # idle: fresh + merge_idle=True
-        synthetic_unit("bravo"),  # busy: fresh + merge_idle=False
-        synthetic_unit("charlie"),  # stale: ts_epoch far outside the fresh window
-        synthetic_unit("delta"),  # absent: no heartbeat file at all
-    ]
-    start_epochs = {u: commit_epoch + 100 for u in units}  # all fresh vs. commit
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            unit = cmd[3]
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epochs[unit]}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    # Keep DEPLOY-AGE deterministically 'unknown' — irrelevant to this test.
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
-
-    fleet_dir = tmp_path / "fleet"
-    fleet_dir.mkdir()
-    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
-
-    def _write_heartbeat(unit: str, *, merge_idle: bool, ts_epoch: float) -> None:
-        (fleet_dir / f"{unit}.json").write_text(
-            json.dumps(
-                {
-                    "unit": unit,
-                    "merge_idle": merge_idle,
-                    "depth": 0,
-                    "queue_empty": merge_idle,
-                    "ts_epoch": ts_epoch,
-                }
-            )
-        )
-
-    _write_heartbeat(units[0], merge_idle=True, ts_epoch=now - 10)
-    _write_heartbeat(units[1], merge_idle=False, ts_epoch=now - 10)
-    _write_heartbeat(units[2], merge_idle=True, ts_epoch=now - 100_000)
-    # units[3] ("delta"/absent): deliberately no heartbeat file written.
-
-    wdog.report(FakeHost())
-
-    captured = capsys.readouterr()
-    header_line = next(line for line in captured.out.splitlines() if line.startswith("UNIT"))
-    assert "MERGE-IDLE" in header_line, f"expected MERGE-IDLE in header: {header_line!r}"
-    assert "WOULD-DEFER" in header_line, f"expected WOULD-DEFER in header: {header_line!r}"
-
-    expected_merge = {
-        units[0]: "idle",
-        units[1]: "busy",
-        units[2]: "stale",
-        units[3]: "absent",
+    assert report.rc == 1, "a confirmed-stale running unit sets the exit code"
+    assert {unit: tokens[-4] for unit, tokens in report.rows.items()} == {
+        units[0]: "stale", **{unit: "fresh" for unit in units[1:]}
     }
-    expected_defer = {
-        units[0]: "no",
-        units[1]: "yes",
-        units[2]: "no",
-        units[3]: "no",
+
+
+@pytest.mark.parametrize(("commit", "verdict"), [(_REPORT_COMMIT, "fresh"), (None, "unknown")])
+def test_report_returns_0_unless_a_running_unit_is_confirmed_stale(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    commit: int | None,
+    verdict: str,
+) -> None:
+    """An undeterminable commit reads 'unknown' on every row, which is no failure signal."""
+    wdog = _load_watchdog()
+    units = [synthetic_unit(f"unit{i}") for i in range(3)]
+
+    stale = units[:1] if commit is None else ()
+    host = _report_host(*units, stale=stale, commit=commit)
+
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+
+    assert report.rc == 0
+    assert {tokens[-4] for tokens in report.rows.values()} == {verdict}
+
+
+@pytest.mark.parametrize(("clock", "age"), [(_REPORT_NOW - 3 * 3600, "3.0h"), (None, "unknown")])
+def test_report_deploy_age_is_the_fleet_clocks_age_on_every_row(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    clock: float | None,
+    age: str,
+) -> None:
+    wdog = _load_watchdog()
+    host = _report_host(synthetic_unit("unit0"), synthetic_unit("unit1"))
+    if clock is not None:
+        host.clocks[FLEET_DEPLOY_CLOCK] = clock
+
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+
+    for column in ("UNIT", "START", "NEWEST WATCHED COMMIT", "VERDICT", "DEPLOY-AGE"):
+        assert column in report.header, report.header
+    assert {tokens[-3] for tokens in report.rows.values()} == {age}
+    assert (FLEET_DEPLOY_CLOCK,) in host.called("read_clock")
+
+
+def test_report_merge_idle_and_would_defer_predict_the_drain_gate(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """MERGE-IDLE is drain_check.classify's verdict on the unit's heartbeat; only 'busy' defers."""
+    wdog = _load_watchdog()
+    idle, busy, stale, absent = (synthetic_unit(n) for n in ("alpha", "bravo", "charlie", "delta"))
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(idle, busy, stale, absent),
+        {
+            idle: {"ts_epoch": _REPORT_NOW - 10},
+            busy: {"merge_idle": False, "queue_empty": False, "ts_epoch": _REPORT_NOW - 10},
+            stale: {"ts_epoch": _REPORT_NOW - 100_000},
+            absent: None,
+        },
+    )
+
+    assert "MERGE-IDLE" in report.header and "WOULD-DEFER" in report.header
+    assert {unit: tokens[-2:] for unit, tokens in report.rows.items()} == {
+        idle: ["idle", "no"], busy: ["busy", "yes"], stale: ["stale", "no"], absent: ["absent", "no"]
     }
-    for unit in units:
-        line = next(entry for entry in captured.out.splitlines() if entry.startswith(unit))
-        tokens = line.split()
-        _verdict_tok, _deploy_age_tok, merge_tok, defer_tok = tokens[-4:]
-        assert merge_tok == expected_merge[unit], (
-            f"{unit}: expected MERGE-IDLE={expected_merge[unit]!r}, got {merge_tok!r} "
-            f"in line {line!r}"
-        )
-        assert defer_tok == expected_defer[unit], (
-            f"{unit}: expected WOULD-DEFER={expected_defer[unit]!r}, got {defer_tok!r} "
-            f"in line {line!r}"
-        )
 
 
 def _fleet_dir_unresolvable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1862,348 +1658,345 @@ def test_report_merge_idle_degrades_to_unknown_when_the_heartbeat_lookup_raises(
     tmp_path: pathlib.Path,
     arm_failure: Callable[[pytest.MonkeyPatch], None],
 ) -> None:
-    """_classify_unit_heartbeat's fail-soft branch (scripts/orchestrator-
-    watchdog.py): when locating or reading the unit's heartbeat raises for any
-    reason, report() must still complete rather than crash, render
-    MERGE-IDLE='unknown' with WOULD-DEFER='no' for the affected row (never
-    silently drop the row, never guess a verdict), and log a WARNING naming
-    the swallowed exception -- honoring the loud-over-silent-degradation norm.
-
-    Two failure points, one per case. fleet-dir-unresolvable is the real way
-    resolving C1's HEARTBEAT_DIR fails: no ORCH_FLEET_DIR and no main checkout
-    for shared.fleet_coordination.fleet_home to find. It would go red if a
-    refactor moved that resolution out of the try, e.g. to resolve once per
-    report() run. drain-check-raises fails inside the lazily imported
-    drain_check instead.
-
-    Regression lock for the except-block in _classify_unit_heartbeat, which
-    the four real-heartbeat-file cases above (idle/busy/stale/absent) never
-    exercise -- a future refactor that turned the swallow into a crash, or
-    that dropped the WARNING, would otherwise pass CI.
-    """
+    """The row stays, reads unknown / no, and one WARNING names the swallowed exception."""
     wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    now = 2_000_000_000.0
-    unit = "orchestrator-foxtrot.service"
-    start_epoch = commit_epoch + 100  # fresh vs. commit -- irrelevant to this test
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{unit} loaded active running desc\n", stderr=""
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epoch}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
+    unit = synthetic_unit("foxtrot")
+    host = _report_host(unit)
+    journal = _guard_live_reads(wdog, monkeypatch)
     arm_failure(monkeypatch)
 
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
+    rc = wdog.report(host)
 
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 0
-    captured = capsys.readouterr()
-    line = next(entry for entry in captured.out.splitlines() if entry.startswith(unit))
-    tokens = line.split()
-    _verdict_tok, _deploy_age_tok, merge_tok, defer_tok = tokens[-4:]
-    assert merge_tok == "unknown", (
-        f"expected MERGE-IDLE='unknown' when the heartbeat lookup raises, got {merge_tok!r} "
-        f"in line {line!r}"
-    )
-    assert defer_tok == "no", (
-        f"expected WOULD-DEFER='no' when MERGE-IDLE is unknown, got {defer_tok!r} "
-        f"in line {line!r}"
-    )
+    report = _Report(rc, capsys.readouterr().out, journal)
+    assert report.rc == 0
+    assert report.rows[unit][-2:] == ["unknown", "no"]
     assert any(
-        "WARNING" in msg and "_classify_unit_heartbeat" in msg for msg in logged
-    ), f"expected a WARNING naming _classify_unit_heartbeat's swallowed exception, got {logged!r}"
+        line.startswith("WARNING") and "_classify_unit_heartbeat" in line for line in journal
+    ), journal
 
 
-def test_report_extended_columns_stay_read_only(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+def test_report_restarts_column_renders_nrestarts_and_result_left_of_verdict(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
-    """I8 guard: report(), now populating DEPLOY-AGE/MERGE-IDLE/WOULD-DEFER,
-    still performs zero mutating systemctl calls and never writes the shared
-    fleet-deploy clock file.
-
-    Pre-seeds BOTH the clock file (with a sentinel payload, captured
-    byte-for-byte) and a per-unit heartbeat under a tmp ORCH_FLEET_DIR — so
-    the new columns are actually populated from real reads, not the
-    trivially-true empty/absent path — before driving report() through its
-    real helpers with a recording fake subprocess.run. Regression lock for
-    the read-only contract, independent of the mixed-fleet acceptance test
-    (scenario 9) added later.
-    """
+    """Task 8270: one whitespace-free token per unit, '?' for a field systemd did not report."""
     wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    now = 2_000_000_000.0
-    unit = synthetic_unit("echo")  # SYNTHETIC: a heartbeat FILE is written for it
-    start_epoch = commit_epoch + 100  # fresh
-
-    recorded_calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"{unit} loaded active running desc\n", stderr=""
-            )
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epoch}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    clock_file = tmp_path / "clock.json"
-    clock_payload = '{"ts": 1783000000.0, "iso": "2026-07-16T00:00:00+00:00"}'
-    clock_file.write_text(clock_payload)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-
-    fleet_dir = tmp_path / "fleet"
-    fleet_dir.mkdir()
-    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
-    (fleet_dir / f"{unit}.json").write_text(
-        json.dumps(
-            {
-                "unit": unit,
-                "merge_idle": True,
-                "depth": 0,
-                "queue_empty": True,
-                "ts_epoch": now - 10,
-            }
-        )
+    looping, stuck, unreadable = (
+        synthetic_unit(n) for n in ("restarts-looping", "restarts-stuck", "restarts-unreadable")
     )
-    host = FakeHost()
-    host.install_socket(unit, 8197)
+    host = _report_host(looping, stuck, unreadable)
+    _restarts(host, looping, 3)
+    _restarts(host, stuck, 10, "start-limit-hit")
+    del host.systemd.props[unreadable]["NRestarts"], host.systemd.props[unreadable]["Result"]
 
-    exit_code = wdog.report(host)
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    assert exit_code == 0
-    assert recorded_calls, "report() must have driven subprocess.run for this test to mean anything"
-    _assert_zero_mutating_calls(recorded_calls)
-    assert host.called("installed_sockets"), "the LIVENESS column must have read the host"
-    assert host.mutating_calls == 0
-    assert clock_file.read_text() == clock_payload, (
-        "report() must never write the shared fleet-deploy clock file"
-    )
-
-
-# ---------------------------------------------------------------------------
-# RESTARTS column (task 8270)
-#
-# NRestarts/Result per unit, one whitespace-free token left of LIVENESS and
-# VERDICT, so the whitespace-positional readers above keep their indices
-# (tokens[-4:] is still VERDICT/DEPLOY-AGE/MERGE-IDLE/WOULD-DEFER).
-# ---------------------------------------------------------------------------
-
-
-def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    wdog = _load_watchdog()
-    commit_epoch = 1_800_000_000
-    looping = synthetic_unit("restarts-looping")
-    stuck = synthetic_unit("restarts-stuck")
-    unreadable = synthetic_unit("restarts-unreadable")
-    restart_answers = {
-        looping: "Result=success\nNRestarts=3\n",
-        stuck: "Result=start-limit-hit\nNRestarts=10\n",
+    assert report.rc == 0, "staleness alone decides the exit code"
+    assert report.header.index("RESTARTS") < report.header.index("VERDICT")
+    assert {unit: tokens[-6] for unit, tokens in report.rows.items()} == {
+        looping: "3/success", stuck: "10/start-limit-hit", unreadable: "?/?"
     }
-    recorded_calls: list[list[str]] = []
-
-    def fake_run(cmd, **_kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(
-                f"{u} loaded active running desc\n" for u in (looping, stuck, unreadable)
-            )
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"] and _RESTARTS_PROP in cmd:
-            unit = cmd[3]
-            if unit not in restart_answers:
-                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such unit")
-            return subprocess.CompletedProcess(cmd, 0, stdout=restart_answers[unit], stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{commit_epoch + 100}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    journal: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(journal))
-
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 0, "staleness alone decides the exit code"
-    warnings = [line for line in journal if line.startswith("WARNING: ")]
-    assert len(warnings) == 1 and unreadable in warnings[0] and "no such unit" in warnings[0], (
-        f"the one unreadable NRestarts/Result probe journals one WARNING naming it: {journal}"
-    )
-    lines = capsys.readouterr().out.splitlines()
-    header = next(line for line in lines if line.startswith("UNIT"))
-    assert "RESTARTS" in header
-    assert header.index("RESTARTS") < header.index("VERDICT")
-    rows = {line.split()[0]: line.split() for line in lines if line.split()[:1]}
-    expected = {looping: "3/success", stuck: "10/start-limit-hit", unreadable: "?/?"}
-    for unit, restarts in expected.items():
-        tokens = rows[unit]
-        assert tokens[-4] == "fresh", tokens
-        assert tokens[-6] == restarts, tokens
-    systemctl_verbs = {c[2] for c in recorded_calls if c[:1] == ["systemctl"]}
-    assert systemctl_verbs <= {"list-units", "show"}, systemctl_verbs
-
-
-# ---------------------------------------------------------------------------
-# LIVENESS column (row 17's report half)
-#
-# What this tick's FLEET_TIER liveness pass would do with each unit, from the
-# installed-socket enumeration and gates the pass itself walks; `unwatched` is a
-# running unit with no installed socket. One token between RESTARTS and VERDICT.
-# ---------------------------------------------------------------------------
-
-
-def _report_run(running: Sequence[str], recorded_calls: list[list[str]], commit_epoch: int):
-    """A report()-shaped subprocess.run: *running* are listed and started after *commit_epoch*.
-
-    Any other unit is stopped and, as systemd keeps it on an inactive unit,
-    still reports its last ExecMainStartTimestamp, from before *commit_epoch*.
-    """
-
-    def fake_run(cmd, **_kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in running)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"] and _RESTARTS_PROP in cmd:
-            return subprocess.CompletedProcess(cmd, 0, stdout="Result=success\nNRestarts=0\n", stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            started = commit_epoch + 100 if cmd[3] in running else commit_epoch - 1000
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{started}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    return fake_run
-
-
-def _report_rows(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    host: FakeHost,
-    running: Sequence[str],
-) -> tuple[str, dict[str, list[str]], list[list[str]]]:
-    """Run report(host) over *running*; return its header, its rows' tokens by unit, and the argv it ran."""
-    recorded_calls: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", _report_run(running, recorded_calls, 1_800_000_000))
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    assert wdog.report(host) == 0
-
-    lines = capsys.readouterr().out.splitlines()
-    header = next(line for line in lines if line.startswith("UNIT"))
-    rows = lines[lines.index(header) + 1 :]
-    return header, {row.split()[0]: row.split() for row in rows}, recorded_calls
+    for unit in (looping, stuck, unreadable):
+        assert (unit, *crash_loop.RESTART_STATUS_PROPS) in host.called("show")
 
 
 def test_report_liveness_column_sits_between_restarts_and_verdict(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
     wdog = _load_watchdog()
     unit = synthetic_unit("liveness-header")
-    host = FakeHost()
-    host.install_socket(unit, 8190)
 
-    header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [unit])
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, _report_host(unit))
 
-    assert header.index("RESTARTS") < header.index("LIVENESS") < header.index("VERDICT"), header
-    tokens = rows[unit]
-    assert tokens[-6:] == ["0/success", "probed", "fresh", tokens[-3], "absent", "no"], tokens
+    assert report.header.index("RESTARTS") < report.header.index("LIVENESS") < report.header.index(
+        "VERDICT"
+    ), report.header
+    tokens = report.rows[unit]
+    assert tokens[-6:] == ["0/success", "probed", "fresh", "unknown", "absent", "no"], tokens
 
 
-def test_report_liveness_column_walks_the_installed_sockets_and_stays_read_only(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_report_rows_are_the_running_units_then_the_installed_ones_that_are_not(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
-    """Running A and B, installed-but-stopped disabled C, and running D with no socket: four rows, C after the running ones."""
+    """Running A and B, installed-but-stopped disabled C, and running D with no socket: four rows, C last."""
     wdog = _load_watchdog()
-    a, b, c, d = (synthetic_unit(stem) for stem in ("liveness-a", "liveness-b", "liveness-c", "liveness-d"))
-    host = FakeHost()
-    host.install_socket(a, 8191)
-    host.install_socket(b, 8192)
+    a, b, c, d = (synthetic_unit(f"liveness-{stem}") for stem in "abcd")
+    host = _report_host(a, b)
     host.install_socket(c, 8193, enabled=False)
+    host.systemd.running.remove(c)
+    host.systemd.props[c]["ExecMainStartTimestamp"] = f"@{_REPORT_COMMIT - 1000}"
+    host.start_unit(d, ago_secs=3600)
+    _restarts(host, d, 0)
 
-    _header, rows, recorded_calls = _report_rows(wdog, monkeypatch, capsys, host, [a, b, d])
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    assert list(rows) == [a, b, d, c]
-    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {
+    assert list(report.rows) == [a, b, d, c]
+    assert {unit: tokens[-5] for unit, tokens in report.rows.items()} == {
         a: "probed", b: "probed", c: "disabled", d: "unwatched"
     }
-    assert rows[c][-4] == "not-running", (
+    assert report.rows[c][-4] == "not-running", (
         "a stopped unit's retained start predates the commit, yet it is a revive "
         "candidate, not a redeploy one, and leaves the exit code at 0"
     )
-    assert host.mutating_calls == 0
+    assert report.rows[d][-4] == "fresh", "an unwatched unit still shows its raw verdict"
+    assert report.rc == 0
     assert not host.called("read_state")
     assert not host.called("port_listening")
-    _assert_zero_mutating_calls(recorded_calls)
-    systemctl_verbs = {call[2] for call in recorded_calls if call[:1] == ["systemctl"]}
-    assert systemctl_verbs <= {"list-units", "show"}, systemctl_verbs
 
 
 def test_report_liveness_column_names_the_gate_that_would_skip_a_unit(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
     wdog = _load_watchdog()
-    leased, young, held = (synthetic_unit(stem) for stem in ("liveness-leased", "liveness-young", "liveness-held"))
-    host = FakeHost()
-    host.install_socket(leased, 8194)
+    leased, young, held = (
+        synthetic_unit(n) for n in ("liveness-leased", "liveness-young", "liveness-held")
+    )
+    host = _report_host(leased, held)
     host.install_socket(young, 8195, ago_secs=30)
-    host.install_socket(held, 8196)
     _restarts(host, held, 10, "start-limit-hit")
     host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(leased, tier=Tier.ORCHESTRATOR_FLEET)
 
-    _header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [leased, young, held])
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {
+    assert {unit: tokens[-5] for unit, tokens in report.rows.items()} == {
         leased: "leased", young: "in-grace", held: "start-limit-hit"
     }
-    assert host.mutating_calls == 0
 
 
 def test_report_liveness_column_is_unknown_not_unwatched_when_no_socket_is_enumerated(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
 ) -> None:
     """An empty enumeration is how a failed list-unit-files reaches the report, so it proves nothing about any unit."""
     wdog = _load_watchdog()
-    a, b = (synthetic_unit(stem) for stem in ("liveness-empty-a", "liveness-empty-b"))
-    host = FakeHost()
+    a, b = (synthetic_unit(n) for n in ("liveness-empty-a", "liveness-empty-b"))
+    host = _report_host(a, b)
     host.systemd.sockets = []
 
-    _header, rows, _calls = _report_rows(wdog, monkeypatch, capsys, host, [a, b])
+    report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
 
-    assert {unit: tokens[-5] for unit, tokens in rows.items()} == {a: "unknown", b: "unknown"}
-    assert host.mutating_calls == 0
+    assert {unit: tokens[-5] for unit, tokens in report.rows.items()} == {a: "unknown", b: "unknown"}
+
+
+def test_boundary9_report_mixed_fleet_seven_columns(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """Scenario 9 (I8): a stale busy unit and a fresh idle one under a 3h-old fleet clock."""
+    wdog = _load_watchdog()
+    unit_stale, unit_fresh = synthetic_unit("stale"), synthetic_unit("fresh")
+    host = _report_host(unit_stale, unit_fresh, stale=[unit_stale])
+    host.clocks[FLEET_DEPLOY_CLOCK] = _REPORT_NOW - 3 * 3600
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, host,
+        {
+            unit_stale: {"merge_idle": False, "depth": 1, "queue_empty": False},
+            unit_fresh: {},
+        },
+    )
+
+    assert report.rc == 1
+    for column in (
+        "UNIT", "START", "NEWEST WATCHED COMMIT", "VERDICT", "DEPLOY-AGE", "MERGE-IDLE",
+        "WOULD-DEFER",
+    ):
+        assert column in report.header, report.header
+    assert report.rows[unit_stale][-4:] == ["stale", "3.0h", "busy", "yes"]
+    assert report.rows[unit_fresh][-4:] == ["fresh", "3.0h", "idle", "no"]
+
+
+def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """Task 6565 D1: '?' marks an indeterminate sha and '*' a dirty wire path; no block reads 'none'."""
+    wdog = _load_watchdog()
+    clean, flagged, old, missing = (synthetic_unit(n) for n in ("clean", "flagged", "old", "missing"))
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(clean, flagged, old, missing),
+        {
+            clean: {"deployed_sha": {"sha": "1" * 40, "indeterminate": False, "dirty_wire_path": False}},
+            flagged: {"deployed_sha": {"sha": "2" * 40, "indeterminate": True, "dirty_wire_path": True}},
+            old: {},
+            missing: None,
+        },
+    )
+
+    assert report.header.index("START") < report.header.index("CODE-SHA") < report.header.index(
+        "NEWEST"
+    )
+    # START renders as three tokens ("YYYY-MM-DD HH:MM:SS UTC"), so CODE-SHA is the fifth.
+    assert {unit: tokens[4] for unit, tokens in report.rows.items()} == {
+        clean: "1" * 12, flagged: "2" * 12 + "?*", old: "none", missing: "none"
+    }
+
+
+# FLEET-LEASE: one line per tier above the table (4755, C2), rendered by
+# fleet_coordination.report_line; --report creates no lock or body-lock file.
+
+
+def _lease_env(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> dict[str, str]:
+    """Point C2 at tmp_path/'lease.json' for this test; return that environment."""
+    env = {"ORCH_FLEET_LEASE": str(tmp_path / "lease.json")}
+    monkeypatch.setenv("ORCH_FLEET_LEASE", env["ORCH_FLEET_LEASE"])
+    return env
+
+
+def _keyed_body(entries: dict[Tier, dict]) -> dict:
+    return {"schema": 1, "tiers": {tier.value: entry for tier, entry in entries.items()}}
+
+
+def _entry(*, started_ts: float, units: tuple[str, ...] = ()) -> dict:
+    return {"pid": os.getpid(), "started_ts": started_ts, "current_units": list(units)}
+
+
+def _lease_scene(state: str, tier: Tier, env: dict[str, str], now: float, stack) -> None:
+    if state == "live":
+        write_lease_body(env, _keyed_body({
+            tier: _entry(started_ts=now - 600, units=(synthetic_unit("mid-restart"),)),
+        }))
+        stack.enter_context(hold_sweep_lock(tier, env))
+    elif state == "overrun":
+        write_lease_body(env, _keyed_body({tier: _entry(started_ts=now - 7200)}))
+        stack.enter_context(hold_sweep_lock(tier, env))
+    elif state == "unreadable":
+        write_lease_body(env, "{not json")
+
+
+@pytest.mark.parametrize("tier", list(Tier), ids=lambda t: t.value)
+@pytest.mark.parametrize("state", ["none", "live", "overrun", "unreadable"])
+def test_report_prints_one_fleet_lease_line_per_tier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    state: str,
+    tier: Tier,
+) -> None:
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "3600")
+    monkeypatch.setenv("FM_LEASE_MAX_AGE_SECS", "3600")
+    now = time.time()
+    host = _report_host(synthetic_unit("reported"), now=now)
+
+    with contextlib.ExitStack() as stack:
+        _lease_scene(state, tier, env, now, stack)
+        report = _run_report(wdog, monkeypatch, capsys, tmp_path, host)
+        expected = [
+            fleet_coordination.report_line(t, now=now, log=lambda _m: None)
+            for t in (Tier.ORCHESTRATOR_FLEET, Tier.FUSED_MEMORY)
+        ]
+
+    lines = [line for line in report.above_header if line.startswith("FLEET-LEASE:")]
+    assert lines == expected, lines
+    line = lines[list(Tier).index(tier)]
+    assert line.startswith(f"FLEET-LEASE: {tier.value} {state}"), line
+    if state == "live":
+        assert f"pid {os.getpid()}" in line, line
+        assert synthetic_unit("mid-restart") in line, line
+        assert "age 600s" in line, line
+
+
+def test_report_never_creates_or_removes_the_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """I7/I8 extended to the lease: the body is never rewritten or removed, and no lock file is created."""
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    unit = synthetic_unit("untouched")
+    lease_file = write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_REPORT_NOW, units=(unit,)),
+    }))
+    before = lease_file.read_bytes()
+
+    _run_report(wdog, monkeypatch, capsys, tmp_path, _report_host(unit))
+
+    assert lease_file.read_bytes() == before
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["fleet", "lease.json"]
+
+
+# VERIFY-HOST-BENCHES (task 9050): one fleet LINE per unit with benched verify
+# hosts beside FLEET-LEASE above the header, so the table rows keep their positions.
+
+_POWER_REASON = "battery BAT1 Discharging 30%: discharging below the floor (floor 40%, readmit at 60%)"
+_POWER_BENCH = {
+    "host": "leo-laptop", "quarantine_class": "power", "kind": "power",
+    "reason": f"{_POWER_REASON}\nsecond line", "unavailable_since": 1_999_999_000.0,
+}
+
+
+def _bench_lines(report: _Report) -> list[str]:
+    return [line for line in report.above_header if line.startswith("VERIFY-HOST-BENCHES")]
+
+
+def test_report_names_each_units_benched_verify_hosts_above_the_header(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    benched, clear = synthetic_unit("benched"), synthetic_unit("clear")
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(benched, clear),
+        {benched: {"verify_host_benches": [_POWER_BENCH]}, clear: {"verify_host_benches": []}},
+    )
+
+    (line,) = _bench_lines(report)
+    assert benched in line and clear not in line
+    assert "leo-laptop=power" in line and _POWER_REASON in line
+    assert "second line" not in line
+
+
+def test_report_says_none_when_no_unit_reports_a_bench(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    clear, silent = synthetic_unit("clear"), synthetic_unit("silent")
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(clear, silent),
+        {clear: {"verify_host_benches": []}, silent: None},
+    )
+
+    assert _bench_lines(report) == ["VERIFY-HOST-BENCHES: none"]
+
+
+def test_report_degrades_one_unit_whose_bench_field_is_malformed(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    """A pre-9050 heartbeat (no field) and a malformed field each cost only that unit."""
+    wdog = _load_watchdog()
+    benched, legacy, broken = (synthetic_unit(n) for n in ("benched", "legacy", "broken"))
+
+    report = _run_report(
+        wdog, monkeypatch, capsys, tmp_path, _report_host(benched, legacy, broken),
+        {
+            benched: {"verify_host_benches": [_POWER_BENCH]},
+            legacy: {},
+            broken: {"verify_host_benches": "oops"},
+        },
+    )
+
+    assert report.rc == 0
+    (line,) = _bench_lines(report)
+    assert benched in line and legacy not in line and broken not in line
+    assert any("_unit_verify_host_benches" in m and broken in m for m in report.journal)
+
+
+def test_report_bench_line_leaves_the_table_rows_intact(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    unit = synthetic_unit("benched")
+    rows: dict[bool, list[str]] = {}
+    for with_bench in (False, True):
+        scene = tmp_path / f"bench-{with_bench}"
+        scene.mkdir()
+        report = _run_report(
+            wdog, monkeypatch, capsys, scene, _report_host(unit),
+            {unit: {"verify_host_benches": [_POWER_BENCH] if with_bench else []}},
+        )
+        assert report.rc == 0
+        rows[with_bench] = report.rows[unit]
+
+    assert rows[True] == rows[False]
 
 
 # ---------------------------------------------------------------------------
@@ -2214,31 +2007,22 @@ def test_report_liveness_column_is_unknown_not_unwatched_when_no_socket_is_enume
 TIMER_PASSES = ("unit_parity_pass", "triage_watchdog_pass")
 
 
-def _guard_live_reads(wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    """Fail any subprocess the watchdog starts outside its host, and journal into the returned list."""
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda argv, *_a, **_k: pytest.fail(f"a pass reached a subprocess outside the host: {argv}"),
-    )
-    lines: list[str] = []
-    monkeypatch.setattr(wdog, "log", recording_journal(lines))
-    return lines
-
-
 def _offline_recon_busy(monkeypatch: pytest.MonkeyPatch) -> None:
     """--report's recon-busy line fetches fm's /health; fail that fetch in-process."""
     monkeypatch.setattr(urllib.request, "urlopen", offline_urlopen)
 
 
-@pytest.mark.parametrize("report_rc", [0, 1])
+@pytest.mark.parametrize("stale_fleet", [False, True], ids=["fresh-fleet", "stale-fleet"])
 def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], report_rc: int
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: pathlib.Path,
+    stale_fleet: bool,
 ) -> None:
-    """--report runs the read-only rows only, and fm's raw-stale verdict does not move the exit code."""
+    """--report runs the read-only rows only; fm's raw-stale verdict does not move the exit code, the fleet's does."""
     wdog = _load_watchdog()
-    calls: list[object] = []
-    monkeypatch.setattr(wdog, "report", lambda on: calls.append(on) or report_rc)
+    _guard_live_reads(wdog, monkeypatch)
+    _write_heartbeats(monkeypatch, tmp_path, {})
     for name in TIMER_PASSES:
         monkeypatch.setattr(
             wdog, name, lambda *_a, name=name, **_k: pytest.fail(f"{name} must not run under --report")
@@ -2248,11 +2032,13 @@ def test_cli_report_prints_the_fm_section_and_keeps_the_fleet_exit_code(
     monkeypatch.setattr(wdog, "print_triage_status", lambda *_: None)
     _offline_recon_busy(monkeypatch)
     host = _stale_fm_host()
+    host.install_socket(_DF_UNIT, _DF_PORT, ago_secs=3600 if stale_fleet else 600)
 
-    assert wdog._cli(["--report"], host=host) == report_rc
+    assert wdog._cli(["--report"], host=host) == (1 if stale_fleet else 0)
 
     out = capsys.readouterr().out.splitlines()
-    assert calls == [host], "the fleet table reads the same host the fm section does"
+    (fleet_row,) = [line for line in out if line.startswith(_DF_UNIT)]
+    assert fleet_row.split()[-4] == ("stale" if stale_fleet else "fresh")
     (fm_line,) = [line for line in out if line.startswith("fused-memory: ")]
     assert fm_line.startswith(
         "fused-memory: fused-memory.service liveness (port 8002 + /alive): healthy | streak: none"
@@ -3510,129 +3296,6 @@ def test_boundary8_coordinator_fire_while_busy_link_seam(
     assert cfg.orchestrator_restart_force_fire_after_secs == 4500.0
 
 
-def test_boundary9_report_mixed_fleet_seven_columns(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """Scenario 9 (I8) -- `--report` on a mixed fleet: the flagship
-    user-observable signal, combining what
-    test_report_mixed_fleet_returns_1_and_lists_all_units /
-    test_report_includes_deploy_age_column /
-    test_report_includes_merge_idle_and_would_defer_columns /
-    test_report_extended_columns_stay_read_only exercise separately into one
-    integrated acceptance scenario: >=2 units (one stale start_epoch with a
-    busy heartbeat, one fresh with an idle heartbeat) and a tmp
-    ORCH_FLEET_DEPLOY_CLOCK ~3h old, pre-seeded and byte-captured.
-
-    Asserts report() lists every unit; the header carries all seven columns
-    (UNIT/START/NEWEST WATCHED COMMIT/VERDICT/DEPLOY-AGE/MERGE-IDLE/
-    WOULD-DEFER); each row's VERDICT/DEPLOY-AGE/MERGE-IDLE/WOULD-DEFER
-    values (extracted positionally -- the last four whitespace-separated
-    tokens -- since the START/NEWEST WATCHED COMMIT date columns embed
-    spaces, mirroring test_report_includes_merge_idle_and_would_defer_
-    columns's technique) are correct; report() returns 1 (a stale unit is
-    present); recorded subprocess argv contains ZERO mutating systemctl
-    verbs; and the clock file is byte-identical afterward (no clock write).
-    """
-    wdog = _load_watchdog()
-
-    commit_epoch = 1_800_000_000
-    now = 2_000_000_000.0
-    # SYNTHETIC (task 4890): heartbeat FILES are written for both below.
-    unit_stale = synthetic_unit("stale")  # started before the commit, busy heartbeat
-    unit_fresh = synthetic_unit("fresh")  # started after the commit, idle heartbeat
-    units = [unit_stale, unit_fresh]
-    start_epochs = {unit_stale: commit_epoch - 100, unit_fresh: commit_epoch + 100}
-
-    recorded_calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            unit = cmd[3]
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{start_epochs[unit]}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-
-    clock_file = tmp_path / "clock.json"
-    clock_payload = json.dumps({"ts": now - 3 * 3600, "iso": "2026-07-15T21:00:00+00:00"})
-    clock_file.write_text(clock_payload)
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock_file))
-
-    fleet_dir = tmp_path / "fleet"
-    fleet_dir.mkdir()
-    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
-    (fleet_dir / f"{unit_stale}.json").write_text(
-        json.dumps(
-            {
-                "unit": unit_stale,
-                "merge_idle": False,
-                "depth": 1,
-                "queue_empty": False,
-                "ts_epoch": now - 10,
-            }
-        )
-    )
-    (fleet_dir / f"{unit_fresh}.json").write_text(
-        json.dumps(
-            {
-                "unit": unit_fresh,
-                "merge_idle": True,
-                "depth": 0,
-                "queue_empty": True,
-                "ts_epoch": now - 10,
-            }
-        )
-    )
-
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 1, "a stale unit is present -> report() must return 1"
-
-    captured = capsys.readouterr()
-    header_line = next(line for line in captured.out.splitlines() if line.startswith("UNIT"))
-    for col in (
-        "UNIT", "START", "NEWEST WATCHED COMMIT", "VERDICT",
-        "DEPLOY-AGE", "MERGE-IDLE", "WOULD-DEFER",
-    ):
-        assert col in header_line, f"expected column {col!r} in header: {header_line!r}"
-
-    for unit in units:
-        assert unit in captured.out, f"report() output must list {unit}: {captured.out}"
-
-    stale_line = next(line for line in captured.out.splitlines() if line.startswith(unit_stale))
-    fresh_line = next(line for line in captured.out.splitlines() if line.startswith(unit_fresh))
-
-    s_verdict, s_deploy_age, s_merge, s_defer = stale_line.split()[-4:]
-    f_verdict, f_deploy_age, f_merge, f_defer = fresh_line.split()[-4:]
-
-    assert s_verdict == "stale"
-    assert s_deploy_age == "3.0h"
-    assert s_merge == "busy"
-    assert s_defer == "yes"
-
-    assert f_verdict == "fresh"
-    assert f_deploy_age == "3.0h"
-    assert f_merge == "idle"
-    assert f_defer == "no"
-
-    assert recorded_calls, "report() must have driven subprocess.run through its real helpers"
-    _assert_zero_mutating_calls(recorded_calls)
-    assert clock_file.read_text() == clock_payload, (
-        "report() must never write the shared fleet-deploy clock file"
-    )
-
-
 def test_boundary10_recover_pending_merges_link_seam() -> None:
     """Scenario 10 (I9) -- crash-safe force-restart, existing-behavior LINK
     test. The drain gate's force-restart-after-grace path (scenario 5 above)
@@ -4087,8 +3750,7 @@ def test_fm_deploy_clock_path_env_override(monkeypatch: pytest.MonkeyPatch) -> N
     """FM_DEPLOY_CLOCK_PATH honors the FM_DEPLOY_CLOCK env override.
 
     _load_watchdog() re-execs the module, so an env var set before the call is
-    picked up at (re)import time — mirrors FLEET_DEPLOY_CLOCK_PATH's
-    ORCH_FLEET_DEPLOY_CLOCK override.
+    picked up at (re)import time, as ORCH_FLEET_DEPLOY_CLOCK is for the fleet clock.
     """
     monkeypatch.setenv("FM_DEPLOY_CLOCK", "/tmp/custom_fm_clock.json")
     wdog = _load_watchdog()
@@ -4579,345 +4241,3 @@ def test_fm_deploy_clock_still_roundtrips_through_shared_helpers(
     read_back = read_clock_epoch(str(clock_file), "fm-deploy clock", print)
     assert read_back == pytest.approx(1783000000.0)
     assert isinstance(read_back, float)
-
-
-# ---------------------------------------------------------------------------
-# The redeploy lease, read through shared.fleet_coordination (S24 C2)
-#
-# "In flight" is a held sweep lock (C2 L2), so every gate below is driven by a
-# REAL lock taken in-process with shared.testing_fleet_lease.hold_sweep_lock;
-# C2 reads ORCH_FLEET_LEASE at call time, so a per-test lease file is the seam.
-# The classify matrix itself (pid, age, unusable and legacy bodies) lives in
-# shared/tests/test_fleet_coordination.py.
-# ---------------------------------------------------------------------------
-
-
-def _lease_env(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> dict[str, str]:
-    """Point C2 at tmp_path/'lease.json' for this test; return that environment."""
-    env = {"ORCH_FLEET_LEASE": str(tmp_path / "lease.json")}
-    monkeypatch.setenv("ORCH_FLEET_LEASE", env["ORCH_FLEET_LEASE"])
-    return env
-
-
-def _keyed_body(entries: dict[Tier, dict]) -> dict:
-    return {"schema": 1, "tiers": {tier.value: entry for tier, entry in entries.items()}}
-
-
-def _entry(*, started_ts: float, units: tuple[str, ...] = (), pid: int | None = None) -> dict:
-    return {
-        "pid": os.getpid() if pid is None else pid,
-        "started_ts": started_ts,
-        "current_units": list(units),
-    }
-
-
-# ---------------------------------------------------------------------------
-# Read-then-act: the gates are re-evaluated at the DELEGATE call site (4755)
-#
-# Between the top-of-pass gates and the delegation there is a `git log` plus
-# is_unit_enabled and TWO `systemctl show` calls PER UNIT, a multi-second
-# window. A sweep started, or a clock stamped, by another tier inside that
-# window would otherwise be raced by a decision taken before it existed. The
-# re-check lives AT THE CALL SITE: every gate test stubs the delegate as a
-# recorder, so a check buried inside it would be invisible here.
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# --report surfaces both tiers' leases, and still mutates nothing (4755, C2)
-#
-# One FLEET-LEASE: line per tier, orchestrator-fleet then fused-memory, above
-# the per-unit table, each rendered by fleet_coordination.report_line so the
-# format has one home. The read-only contract (I7/I8) covers the lock and
-# body-lock files too: --report creates none of them.
-# ---------------------------------------------------------------------------
-
-
-def _fresh_fleet_run(
-    units: list[str], recorded_calls: list[list[str]]
-) -> Callable[..., subprocess.CompletedProcess]:
-    """A subprocess.run for report() over *units*, all running and fresh; records every argv."""
-    commit_epoch = 1_800_000_000
-
-    def fake_run(cmd, **kwargs):
-        recorded_calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "list-units"]:
-            stdout = "".join(f"{u} loaded active running desc\n" for u in units)
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"]:
-            return subprocess.CompletedProcess(
-                cmd, 0, stdout=f"ExecMainStartTimestamp=@{commit_epoch + 100}\n", stderr=""
-            )
-        if cmd[0] == "git":
-            return subprocess.CompletedProcess(cmd, 0, stdout=f"{commit_epoch}\n", stderr="")
-        pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
-
-    return fake_run
-
-
-def _wire_report_fleet(
-    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch
-) -> list[list[str]]:
-    """Drive report() over a one-unit fresh fleet; record every subprocess argv."""
-    recorded_calls: list[list[str]] = []
-    monkeypatch.setattr(
-        subprocess, "run", _fresh_fleet_run([synthetic_unit("reported")], recorded_calls)
-    )
-    return recorded_calls
-
-
-def _fleet_lease_lines(captured_out: str) -> list[str]:
-    """Every FLEET-LEASE: line, asserted to sit above the per-unit table."""
-    out_lines = captured_out.splitlines()
-    lines = [ln for ln in out_lines if ln.startswith("FLEET-LEASE:")]
-    header_index = next(i for i, ln in enumerate(out_lines) if ln.startswith("UNIT"))
-    assert all(out_lines.index(ln) < header_index for ln in lines), (
-        f"the FLEET-LEASE lines belong above the per-unit table: {captured_out}"
-    )
-    return lines
-
-
-def _report_scene(state: str, tier: Tier, env: dict[str, str], now: float, stack) -> None:
-    if state == "live":
-        write_lease_body(env, _keyed_body({
-            tier: _entry(started_ts=now - 600, units=(synthetic_unit("mid-restart"),)),
-        }))
-        stack.enter_context(hold_sweep_lock(tier, env))
-    elif state == "overrun":
-        write_lease_body(env, _keyed_body({tier: _entry(started_ts=now - 7200)}))
-        stack.enter_context(hold_sweep_lock(tier, env))
-    elif state == "unreadable":
-        write_lease_body(env, "{not json")
-
-
-@pytest.mark.parametrize("tier", list(Tier), ids=lambda t: t.value)
-@pytest.mark.parametrize("state", ["none", "live", "overrun", "unreadable"])
-def test_report_prints_one_fleet_lease_line_per_tier(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    capsys: pytest.CaptureFixture[str],
-    state: str,
-    tier: Tier,
-) -> None:
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "3600")
-    monkeypatch.setenv("FM_LEASE_MAX_AGE_SECS", "3600")
-    now = time.time()
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    _wire_report_fleet(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "log", recording_journal([]))
-
-    with contextlib.ExitStack() as stack:
-        _report_scene(state, tier, env, now, stack)
-        wdog.report(FakeHost())
-        expected = [
-            fleet_coordination.report_line(t, now=now, log=lambda _m: None)
-            for t in (Tier.ORCHESTRATOR_FLEET, Tier.FUSED_MEMORY)
-        ]
-
-    lines = _fleet_lease_lines(capsys.readouterr().out)
-    assert lines == expected, lines
-    line = lines[list(Tier).index(tier)]
-    assert line.startswith(f"FLEET-LEASE: {tier.value} {state}"), line
-    if state == "live":
-        assert f"pid {os.getpid()}" in line, line
-        assert synthetic_unit("mid-restart") in line, line
-        assert "age 600s" in line, line
-
-
-def test_report_never_creates_or_removes_the_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """I7/I8 extended to the lease: read-only means it never removes or
-    rewrites the body, and creates no sweep-lock or body-lock file."""
-    wdog = _load_watchdog()
-    env = _lease_env(monkeypatch, tmp_path)
-    recorded_calls = _wire_report_fleet(wdog, monkeypatch)
-    lease_file = write_lease_body(env, _keyed_body({
-        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=(synthetic_unit("untouched"),)),
-    }))
-    before = lease_file.read_bytes()
-
-    wdog.report(FakeHost())
-
-    assert lease_file.read_bytes() == before, "--report must never rewrite or remove the lease"
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["lease.json"], (
-        f"--report must create no lock file: {sorted(tmp_path.iterdir())}"
-    )
-    assert recorded_calls, "report() must have driven its real helpers"
-    _assert_zero_mutating_calls(recorded_calls)
-    capsys.readouterr()
-
-
-def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """Task 6565 D1: CODE-SHA sits beside START and is read from the unit's heartbeat.
-
-    ``?`` marks an indeterminate sha and ``*`` a dirty wire path; a heartbeat
-    without the block (a pre-6565 unit) or with a null block reads ``none``,
-    and a unit with no heartbeat file reads ``none`` too.
-    """
-    clean, flagged, old, missing = (
-        synthetic_unit(n) for n in ("clean", "flagged", "old", "missing")
-    )
-    units = [clean, flagged, old, missing]
-    wdog, _, _ = _heartbeat_report_scene(monkeypatch, tmp_path, {
-        clean: {"deployed_sha": {"sha": "1" * 40, "indeterminate": False, "dirty_wire_path": False}},
-        flagged: {"deployed_sha": {"sha": "2" * 40, "indeterminate": True, "dirty_wire_path": True}},
-        old: {},
-        missing: None,
-    })
-
-    wdog.report(FakeHost())
-
-    out = capsys.readouterr().out
-    header = next(line for line in out.splitlines() if line.startswith("UNIT"))
-    assert header.index("START") < header.index("CODE-SHA") < header.index("NEWEST")
-    rows = [line.split() for line in out.splitlines()]
-    # START renders as three tokens ("YYYY-MM-DD HH:MM:SS UTC"), so CODE-SHA is the fifth.
-    code_sha = {row[0]: row[4] for row in rows if row and row[0] in units}
-    assert code_sha == {
-        clean: "1" * 12,
-        flagged: "2" * 12 + "?*",
-        old: "none",
-        missing: "none",
-    }
-
-
-# ---------------------------------------------------------------------------
-# VERIFY-HOST-BENCHES line (task 9050)
-#
-# One fleet LINE per unit with benched verify hosts, printed beside
-# FLEET-LEASE above the header, so the whitespace-indexed table rows keep
-# their positions.
-# ---------------------------------------------------------------------------
-
-_POWER_REASON = "battery BAT1 Discharging 30%: discharging below the floor (floor 40%, readmit at 60%)"
-_POWER_BENCH = {
-    "host": "leo-laptop", "quarantine_class": "power", "kind": "power",
-    "reason": f"{_POWER_REASON}\nsecond line", "unavailable_since": 1_999_999_000.0,
-}
-
-
-def _heartbeat_report_scene(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    heartbeats: dict[str, dict | None],
-) -> tuple[types.ModuleType, list[list[str]], list[str]]:
-    """A watchdog whose running fleet is *heartbeats*' units, each written as given (None: no file)."""
-    wdog = _load_watchdog()
-    now = 2_000_000_000.0
-    recorded_calls: list[list[str]] = []
-    logged: list[str] = []
-    monkeypatch.setattr(subprocess, "run", _fresh_fleet_run(list(heartbeats), recorded_calls))
-    monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "log", recording_journal(logged))
-    monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
-    fleet_dir = tmp_path / "fleet"
-    fleet_dir.mkdir()
-    monkeypatch.setenv("ORCH_FLEET_DIR", str(fleet_dir))
-    base = {"merge_idle": True, "depth": 0, "queue_empty": True, "ts_epoch": now - 5}
-    for unit, extra in heartbeats.items():
-        if extra is not None:
-            (fleet_dir / f"{unit}.json").write_text(json.dumps({"unit": unit, **base, **extra}))
-    return wdog, recorded_calls, logged
-
-
-def _lines_above_header(out: str) -> list[str]:
-    lines = out.splitlines()
-    return lines[: next(i for i, line in enumerate(lines) if line.startswith("UNIT"))]
-
-
-def test_report_names_each_units_benched_verify_hosts_above_the_header(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    benched, clear = synthetic_unit("benched"), synthetic_unit("clear")
-    wdog, _, _ = _heartbeat_report_scene(monkeypatch, tmp_path, {
-        benched: {"verify_host_benches": [_POWER_BENCH]},
-        clear: {"verify_host_benches": []},
-    })
-
-    wdog.report(FakeHost())
-
-    [line] = [
-        line for line in _lines_above_header(capsys.readouterr().out)
-        if line.startswith("VERIFY-HOST-BENCHES")
-    ]
-    assert benched in line
-    assert clear not in line
-    assert "leo-laptop=power" in line
-    assert _POWER_REASON in line
-    assert "second line" not in line
-
-
-def test_report_says_none_when_no_unit_reports_a_bench(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    wdog, _, _ = _heartbeat_report_scene(monkeypatch, tmp_path, {
-        synthetic_unit("clear"): {"verify_host_benches": []},
-        synthetic_unit("silent"): None,
-    })
-
-    wdog.report(FakeHost())
-
-    assert "VERIFY-HOST-BENCHES: none" in _lines_above_header(capsys.readouterr().out)
-
-
-def test_report_degrades_one_unit_whose_bench_field_is_malformed(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    """A pre-9050 heartbeat (no field) and a malformed field each cost only that unit."""
-    benched, legacy, broken = (synthetic_unit(n) for n in ("benched", "legacy", "broken"))
-    wdog, _, logged = _heartbeat_report_scene(monkeypatch, tmp_path, {
-        benched: {"verify_host_benches": [_POWER_BENCH]},
-        legacy: {},
-        broken: {"verify_host_benches": "oops"},
-    })
-
-    exit_code = wdog.report(FakeHost())
-
-    assert exit_code == 0
-    bench_lines = [
-        line for line in _lines_above_header(capsys.readouterr().out)
-        if line.startswith("VERIFY-HOST-BENCHES")
-    ]
-    assert len(bench_lines) == 1 and benched in bench_lines[0]
-    assert not any(legacy in line or broken in line for line in bench_lines)
-    assert any("_unit_verify_host_benches" in m and broken in m for m in logged), logged
-
-
-def test_report_bench_line_leaves_the_table_rows_and_read_only_contract_intact(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    tmp_path: pathlib.Path,
-) -> None:
-    unit = synthetic_unit("benched")
-    rows_by_benches: dict[bool, list[list[str]]] = {}
-    for with_bench in (False, True):
-        scene_dir = tmp_path / f"bench-{with_bench}"
-        scene_dir.mkdir()
-        wdog, recorded_calls, _ = _heartbeat_report_scene(monkeypatch, scene_dir, {
-            unit: {"verify_host_benches": [_POWER_BENCH] if with_bench else []},
-        })
-
-        assert wdog.report(FakeHost()) == 0
-
-        out = capsys.readouterr().out
-        rows_by_benches[with_bench] = [
-            line.split() for line in out.splitlines() if line.startswith(unit)
-        ]
-        assert recorded_calls
-        _assert_zero_mutating_calls(recorded_calls)
-
-    assert rows_by_benches[True] == rows_by_benches[False]
-    assert len(rows_by_benches[True]) == 1
