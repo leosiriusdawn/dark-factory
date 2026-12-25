@@ -2268,18 +2268,20 @@ of scope"): a recurring chain of act-then-done deploys has no agreed
 semantics for what re-running the action means. A future ruling can lift the
 restriction; until one exists, the rejection *is* the contract.
 
-**Exemplar** — a daily staleness check, seed link (note: no `minted_from`):
+**Exemplar** — the daily orphaned-worktree reclaim, seed link (note: no
+`minted_from`). Its chain is documented in OPERATIONS.md
+§"Orphaned-worktree reclaim (04:00)":
 
 ```
 {
   "task_kind": "deterministic",
-  "milestone": {"mode": "dated", "at": "2026-09-01T00:00:00+00:00"},
+  "milestone": {"mode": "dated", "at": "2027-01-01T04:00:00+00:00"},
   "before_done": {
     "kind": "predicate",
-    "script": "scripts/check_reify_closure_staleness.sh",
-    "timeout_secs": 120
+    "script": "scripts/reclaim-orphaned-worktrees-predicate.sh",
+    "timeout_secs": 900
   },
-  "recurrence": {"key": "reify-closure-staleness", "interval_secs": 86400}
+  "recurrence": {"key": "orphaned-worktree-reclaim", "interval_secs": 86400}
 }
 ```
 

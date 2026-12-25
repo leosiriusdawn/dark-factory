@@ -8335,7 +8335,7 @@ instead of a one-line unit edit and a re-run of the installer.
 
 Slots are staggered deliberately: these jobs share one machine and, in two
 cases, the same backing stores. **Check this table before adding a job** —
-04:00 is already double-booked.
+04:00 is held by two recurrence chains, named below the table.
 
 **A row here is a claim about the host, not about `scripts/`.** An installer
 committed to main installs nothing; only running it does. So a timer job is
@@ -8373,8 +8373,6 @@ declared registry and its `LoadState`-aware detector).
 | 03:15 | Scheduled memory evals (produce, judge, file `eval_regression`); runs for hours because of e6, see its section | `fused-memory-memory-eval.timer` |
 | 03:30 | fused-memory flag-marker drain | `fused-memory-flag-marker-sweep.timer` |
 | 03:45 | Quality-metrics snapshot of main, one instance per Python project (no LLM, never commits) | `quality-snapshot@.timer` |
-| 04:00 | Orphaned-worktree reclaim (every `fused-memory.service` project root, one report line each) | `reclaim-orphaned-worktrees.timer` |
-| 04:00 | Legibility transcript check | `legibility-transcript-check@.timer` |
 | 04:30 | Legibility trickle health probe | `legibility-trickle-health@.timer` |
 | 05:00 | Canonical/topic coverage census + retro-stamp rehearsal | `memory-metadata-coverage-census.timer` |
 | 05:30 | Cross-project return brief (Fable prepare + render) | `return-brief.timer` |
@@ -8385,6 +8383,13 @@ All ladder timers carry `Persistent=true` (a night missed to a sleeping laptop i
 caught up on next boot/login rather than silently skipped) and
 `RandomizedDelaySec=300`.
 
+The 04:00 orphaned-worktree reclaim and legibility transcript check run as
+recurrence chains since task 4681, with no timer: each run is a deterministic
+predicate task in dark_factory's task store. See
+[Orphaned-worktree reclaim (04:00)](#orphaned-worktree-reclaim-0400),
+[Nightly legibility transcript check (04:00)](#nightly-legibility-transcript-check-0400)
+and [Retiring a user timer for a recurrence chain](#retiring-a-user-timer-for-a-recurrence-chain).
+
 Per-job docs: [Transcript retention sweep (01:15)](#transcript-retention-sweep-0115)
 for the 01:15 job; [Timeout headroom self-check (01:30)](#timeout-headroom-self-check-0130)
 for the 01:30 job; [§9a Cross-repo lock-charter reconciliation](#9a-cross-repo-lock-charter-reconciliation)
@@ -8392,8 +8397,7 @@ for the 01:45 job; [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-ma
 for the 02:00 job; [docs/flag-marker-sweep-recurring.md](docs/flag-marker-sweep-recurring.md)
 for the 03:30 job; [Nightly link-heal sweep (02:15)](#nightly-link-heal-sweep-0215) for the
 02:15 one; [Nightly overtaken-claim adjudicator (02:45)](#nightly-overtaken-claim-adjudicator-0245)
-for the 02:45 one; [Orphaned-worktree reclaim (04:00)](#orphaned-worktree-reclaim-0400)
-for the reclaim at 04:00; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
+for the 02:45 one; the sections below for the 02:30, 03:00, 03:15, 03:45 and 05:00 ones,
 [Cross-project return brief (05:30)](#cross-project-return-brief-0530) for the 05:30 one, and
 [The owner sweep timer (06:00) and its age](#the-owner-sweep-timer-0600-and-its-age) in §12a
 for the 06:00 one, and
@@ -9564,7 +9568,8 @@ is tracked separately from landing it. The adjacent precedent:
 `legibility-transcript-check@.{service,timer}` and its installer shipped under
 task 2901 ("wire the transcript-persistence detector to run periodically"),
 and that task went `done` while the timer stayed uninstalled on this host
-until deterministic deploy tasks 5855/5856 installed it on 2026-09-24.
+until deterministic deploy tasks 5855/5856 installed it on 2026-09-24. Task
+4681 later replaced that timer with recurrence chains.
 Once the timer below is installed for a project, the "nothing runs the
 probes" claim becomes historical **for that project only** — a second project
 without the timer is back to the pre-4514 state.
@@ -10013,26 +10018,26 @@ The job reclaims the worktrees the orchestrator parked under
 `<root>/.worktrees-orphaned/`
 (`orchestrator/src/orchestrator/git_ops.py::GitOps.quarantine_worktree`), in
 every project root fused-memory knows. Each parking keeps its work on its own
-`task/<branch>-<ts>` branch, so removing the tree loses nothing.
+`task/<branch>-<ts>` branch, so removing the tree loses nothing. It runs as the
+`orphaned-worktree-reclaim` recurrence chain, one deterministic predicate link
+a day, since task 4681 retired its timer.
 
 | File | Role |
 |---|---|
-| `scripts/reclaim-orphaned-worktrees.sh` | The wrapper, `ExecStart` of the unit |
-| `scripts/reclaim-orphaned-worktrees.service` | `Type=oneshot`, runs the main checkout's wrapper |
-| `scripts/reclaim-orphaned-worktrees.timer` | `OnCalendar=*-*-* 04:00:00` |
-| `scripts/install-reclaim-orphaned-worktrees-timer.sh` | Idempotent, self-verifying installer; also starts one run at once |
-| `scripts/reclaim_orphaned_worktrees.py` | The sweep: stdlib only, run by plain `python3` |
+| `scripts/reclaim-orphaned-worktrees-predicate.sh` | The chain's predicate: execs the wrapper with `--predicate`. Its path is a contract with the seed link |
+| `scripts/reclaim-orphaned-worktrees.sh` | The wrapper: reads the fleet's roots, then execs the script under plain `python3` |
+| `scripts/reclaim_orphaned_worktrees.py` | The sweep: stdlib only, no `uv`, no `.env` |
 
 - **Which roots.** The wrapper reads `DASHBOARD_KNOWN_PROJECT_ROOTS` from the
   installed `fused-memory.service` through `scripts/lib/known_project_roots.sh`.
   The script sweeps each of those roots in order
   (`shared/src/shared/project_layout.py::known_project_roots`). Adding a
-  project to `fused-memory.service` needs nothing on this timer. No drop-in or
-  `Environment=` line should set the variable for it: the unit's value
-  replaces an inherited one, and a WARNING names the difference. When nothing
-  is read, the run sweeps the main checkout only, and the script logs one
-  WARNING naming the variable. `--repo R` narrows a hand run to one root, as
-  in `scripts/reclaim-orphaned-worktrees.sh --repo R --check`, and
+  project to `fused-memory.service` needs nothing on this chain. Nothing else
+  should set the variable for it: the unit's value replaces an inherited one,
+  and a WARNING names the difference. When nothing is read, the run sweeps the
+  main checkout only, and the script logs one WARNING naming the variable.
+  `--repo R` narrows a hand run to one root, as in
+  `scripts/reclaim-orphaned-worktrees.sh --repo R --check`, and
   `--parking-root` is accepted only with it.
 - **What it does per root.** A parking older than the 48 h floor is
   park-committed if dirty, and removed only once its branch resolves. The age
@@ -10045,46 +10050,137 @@ every project root fused-memory knows. Each parking keeps its work on its own
   That is task 2099's wipe: a prune run while the warm-lane mount was down
   dropped every lane registration. `pruned` says whether the prune ran.
 - **Reading the output.** Stdout is one JSON object per line per root, in
-  root order, each printed as its root finishes. A watchdog reads `repo` (the
+  root order, each printed as its root finishes. Each carries `repo` (the
   root), `root` (its parking dir), `failed`, `skipped`, `refused_target` and
-  `pruned`. These keys are the signal: a skip, a failure or a refusal still
-  exits 0. One case exits 1. If a root's sweep raises, that root's line
-  carries only `repo`, `root` and `error`, and a WARNING with its traceback
-  names the root. The remaining roots are still swept, and then the script
-  exits 1. That is a defect in the script, so a `failed` unit means that, or a
-  broken wrapper or interpreter.
-- **Live check.** Run `systemctl --user start
-  reclaim-orphaned-worktrees.service`. Then `journalctl --user -u
-  reclaim-orphaned-worktrees.service` shows one report line per
-  `fused-memory.service` root. A change to the wrapper or the script needs no
-  re-install once merged, because the unit runs the main checkout's wrapper.
+  `pruned`. Without `--predicate`, a skip, a failure or a refusal still exits
+  0. If a root's sweep raises, that root's line carries only `repo`, `root`
+  and `error`, and a WARNING with its traceback names the root. The remaining
+  roots are still swept, and then the script exits 1. That is a defect in the
+  script.
+- **The gate.** With `--predicate`, a summary line follows the per-root lines,
+  as the LAST stdout line: `clean`, `roots`, `failed_roots`, `refused_roots`,
+  `error_roots`, `reclaimed`, `skipped`
+  (`scripts/reclaim_orphaned_worktrees.py::RunVerdict`). The run exits 1 when
+  any root has `failed > 0`, `refused_target` or an `error` line, 0 otherwise,
+  and 2 on a usage error. `skipped` is counted, not gated. A skip is the
+  data-loss guard doing its job (a detached branch, or a dirty parking that
+  cannot be park-committed), and failing on it would hold the chain at L2
+  every night until someone hand-cleans a parking the sweep deliberately
+  refuses to touch. The summary comes last because the runner keeps only the
+  output's last 2,000 characters and stamps a trailing JSON object as the
+  link's verdict note.
+- **The predicate acts.** It reclaims as it checks, rather than running a
+  read-only `--check`, which would report `failed` 0 by construction and gate
+  nothing. Resolving a failed link re-runs the whole sweep, and that is safe:
+  the sweep is idempotent, reclaims only what is still eligible, never deletes
+  a branch, and a parking already removed is simply absent.
+- **Hand run.** `scripts/reclaim-orphaned-worktrees-predicate.sh --check` runs
+  the gate as a dry run: nothing is removed, but a refusal or an error still
+  fails it. A change to the scripts needs no deploy once merged, because each
+  link runs the main checkout's copy.
 - **Out of scope.** A project whose `worktree_base` is relocated parks at
   `<worktree_base>-orphaned` (`GitOps.quarantine_base`), outside its root.
   This sweep does not cover it.
+
+**Reading a failed link.** A link that exits non-zero files a born-at-L2
+`milestone_check_failed`. Its detail carries the output tail, whose last line
+is the summary naming the roots:
+
+- `refused_roots`: that root is not a verified git toplevel, because it moved,
+  was deleted, or is a stale `fused-memory.service` entry. Fix the roster or
+  the checkout.
+- `failed_roots`: a `git worktree remove` failed. The
+  `reclaim_orphaned_worktrees:` lines above the summary name the parking, and
+  `scripts/reclaim-orphaned-worktrees.sh --repo <root> --check` lists it
+  again. Fix the cause.
+- `error_roots`: the sweep raised in that root, a defect in the script. The
+  WARNING with its traceback names it.
+
+Then resolve the escalation. That re-runs the predicate, and the chain moves
+on only when it passes.
+
+**The seed link** is filed by task 4681's seeding follow-up, which records its
+id here. It could only be filed once the predicate was on main, because
+`deterministic_task_guard` rejects a `before_done.script` that does not exist
+yet. It depends on the timer-retirement task
+([Retiring a user timer for a recurrence chain](#retiring-a-user-timer-for-a-recurrence-chain)),
+so the chain never runs beside the timer it replaces. Every link carries the
+recurrence key `orphaned-worktree-reclaim`, and the `chains` section of
+`/api/v2/dashboard/invariants` names the current link and its state. The
+hourly re-mint sweep repairs a broken chain, so file a new seed only for a
+chain that has ended (its current link `cancelled`). The link's metadata:
+
+```
+task_kind:   deterministic
+milestone:   {mode: dated, at: <the first 04:00 Europe/London, ISO-8601 with its offset>}
+before_done: {kind: predicate, script: scripts/reclaim-orphaned-worktrees-predicate.sh, timeout_secs: 900}
+recurrence:  {key: orphaned-worktree-reclaim, interval_secs: 86400}
+```
+
+The interval runs from each link's terminal time (`docs/task-authoring.md`
+§6.1), so the slot drifts later by each run's duration. The timer's last runs
+took seconds. 900 s leaves room for a night with many parkings, each removal a
+`git worktree remove`.
 
 ### Nightly legibility transcript check (04:00)
 
 **What it does.** Runs `check_transcript_persistence.py`, task 2893's
 registry-to-transcript reconciliation detector, once a day per project. It
-alarms on "a session ran but left no transcript". Exit 0 means clean. Exit 1
-means a lost-transcript finding; the detector also best-effort POSTs an
-`escalate_info`, but the non-zero exit is the authoritative signal, since a
-down escalation server is swallowed. So a night with a finding leaves the
-unit `failed`. That is the alarm, not a broken unit, and the liveness probe
-below tells the two apart. A record the session reaper marked orphaned
-(exit_code 200, `orchestrator/src/orchestrator/session_reaper.py::ORPHAN_EXIT_CODE`)
-that no session hook ever bound (no `claude_session_id` or
-`claude_launch_session_id`) is not checked, because nothing shows its
-session started. The unit's output line counts such records ("N unbound
-orphan record(s) not checked") without changing the exit code. A sudden rise
-in that count means hooks stopped binding session ids, which would also hide
-lost transcripts from sibling-mode spawns.
+alarms on "a session ran but left no transcript". On a finding the detector
+posts an `escalate_info`, its own alarm pipeline. A record the session reaper
+marked orphaned (exit_code 200,
+`shared/src/shared/session/reaper.py::ORPHAN_EXIT_CODE`) that no session
+hook ever bound (no `claude_session_id` or `claude_launch_session_id`)
+is not checked, because nothing shows its session started. The output line
+counts such records ("N unbound orphan record(s) not checked") without
+changing the exit code. A sudden rise in that count means hooks stopped
+binding session ids, which would also hide lost transcripts from sibling-mode
+spawns.
 
-**Why no `--check-preventer`.** With the flag, the detector also exits 1 when `skills/spawn/spawn-claude.sh` stops
-exporting `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1`. Task 5859 decided to
-leave it off. The reason task 2901 gave (DD2: the guard regex missed the
-script's mid-line export, so the timer would exit 1 every night) has been
-false since task 2923 fixed the regex on 2026-07-23, and
+It runs as two recurrence chains in dark_factory's task store since task 4681
+retired the timers: `legibility-transcript-check-dark-factory` and
+`legibility-transcript-check-reify`. Reify's chain lives here because the
+detector's code and the timer instance it replaces both ran from this
+checkout (`--project-id reify`), so a dark_factory link running the same
+command is exactly equivalent.
+
+| File | Role |
+|---|---|
+| `scripts/legibility/transcript-check-predicate.sh` | The chains' predicate, `<project_id>`: runs the detector with `--predicate` under `uv run --no-sync --project shared`. Its path is a contract with the seed links |
+| `scripts/legibility/check_transcript_persistence.py` | The detector |
+
+**The gate.** `--predicate` exits 0 when the detector reached a verdict and
+every lost-transcript finding reached its own `escalate_info`
+(`scripts/legibility/check_transcript_persistence.py::predicate_exit_code`).
+It exits 1 on a finding the alarm could not post, and a crash or usage error
+exits non-zero anyway. A finding alone does not fail the link. It names a
+session that already ran, and the detector re-finds it for the whole 48 h
+lookback, so a failed link resolved by a re-run would re-post a duplicate info
+and fail again until the session aged out. Findings keep their own pipeline,
+so nothing is filed twice. The case the timer lost silently, a finding while
+the escalation server was down, now lands as a durable born-at-L2 carrying
+the output tail. The last stdout line is
+`{missing, escalated, skipped_unbound_orphans}`: counts, never session ids,
+because the verdict note is ingested into memory.
+
+**Reading a failed link.** If the last line reads `escalated: false` with
+`missing` of 1 or more, the escalation server was unreachable: check it is
+up, then resolve the escalation. That re-runs the check, which re-posts the
+finding and passes. If there is no JSON last line, the detector crashed, and
+the traceback is in the tail.
+
+**Liveness.** The chain gauge (`scheduled`, `overdue`, `paused` in the
+`chains` section of `/api/v2/dashboard/invariants`) is the "does it run?"
+signal. It replaces `check_transcript_check_liveness.sh`, deleted with the
+timers. That probe's only bindings, the one-shot predicates of tasks 5857 and
+5858, were `done`, and a done predicate never runs again.
+
+**Why no `--check-preventer`.** With the flag, the detector also fails when
+`skills/spawn/spawn-claude.sh` stops exporting
+`CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1`. Task 5859 decided to leave it off,
+and the chains inherit that decision. The reason task 2901 gave (DD2: the
+guard regex missed the script's mid-line export, so the check would fail every
+night) has been false since task 2923 fixed the regex on 2026-07-23, and
 `scripts/tests/test_legibility_transcript_persistence.py::test_main_check_preventer_passes_on_committed_spawn_script`
 now pins that the guard recognises the committed script. The current
 reasons:
@@ -10096,48 +10192,79 @@ reasons:
   to `1`, so a change that drops the export cannot land. The nightly guard
   would only re-check a tracked file after the fact, by regex.
 - **A preventer-only failure files nothing.** `run_check` POSTs only when
-  there is a lost-transcript finding, and the liveness probe reads exit 1 as
-  ALIVE, so no reader is bound to that exit.
-- **It would give exit 1 a second meaning**, where this section and the
-  probe read it as a lost-transcript finding.
+  there is a lost-transcript finding, so the link's born-at-L2 would be the
+  only record of a fact the merge gate already pins.
+- **It would give a failed link a second meaning**, where this section reads
+  it as an unposted finding.
 - **It is not per-project.** The guard reads the dark-factory checkout's
-  spawn script whatever `%i` names, so the `dark_factory` and `reify`
-  instances would both report the same fact.
+  spawn script whatever `--project-id` names, so both chains would report the
+  same fact.
 
-The r6 chain carrier (task 4681, below) runs the same command without the
-flag and inherits this decision.
+**The seed links** are filed by task 4681's seeding follow-up, which records
+their ids here, under the same rules as the reclaim's seed above: each
+depends on the timer-retirement task, and a new seed is filed only for a
+chain that has ended. The two differ only in `args` and the key:
 
-| File | Role |
-|---|---|
-| `scripts/legibility/check_transcript_persistence.py` | The detector |
-| `scripts/legibility-transcript-check@.service` | `Type=oneshot`, `%i` = project_id |
-| `scripts/legibility-transcript-check@.timer` | `OnCalendar=*-*-* 04:00:00` |
-| `scripts/legibility/install-transcript-check-timer.sh` | Idempotent, self-verifying installer |
-| `scripts/legibility/check_transcript_check_liveness.sh` | The "did the unit run?" probe |
+```
+task_kind:   deterministic
+milestone:   {mode: dated, at: <the first 04:00 Europe/London, ISO-8601 with its offset>}
+before_done: {kind: predicate, script: scripts/legibility/transcript-check-predicate.sh, args: [dark_factory], timeout_secs: 300}
+recurrence:  {key: legibility-transcript-check-dark-factory, interval_secs: 86400}
 
-**Deploy.** `scripts/legibility/install-transcript-check-timer.sh
-<project_id>`, run from `/home/leo/src/dark-factory` once per project
-(`dark_factory`, `reify`). It runs as a deterministic `before_done` task,
-because the sandbox cannot write `~/.config/systemd/user/`: task 5855
-(dark_factory) and task 5856 (reify).
+task_kind:   deterministic
+milestone:   {mode: dated, at: <the first 04:00 Europe/London, ISO-8601 with its offset>}
+before_done: {kind: predicate, script: scripts/legibility/transcript-check-predicate.sh, args: [reify], timeout_secs: 300}
+recurrence:  {key: legibility-transcript-check-reify, interval_secs: 86400}
+```
 
-**Liveness.** Tasks 5857 (dark_factory) and 5858 (reify) are delayed-milestone
-predicates. Each runs `check_transcript_check_liveness.sh <project_id> 72`
-seven days after its project's deploy lands. Both a clean run
-(`Result=success`, `ExecMainStatus=0`) and a firing run (`Result=exit-code`,
-`ExecMainStatus=1`) count as ALIVE, because for this detector exit 1 is the
-normal alarm. Never-ran, staleness, an abnormal `Result`, or `ExecMainStatus`
-empty or ≥2 all FAIL. That is the opposite of `check_trickle_liveness.sh`,
-where exit 1 means the pipeline broke. These milestones are one-shot: a `done`
-predicate never runs again.
+The timer runs these replace took 1 to 5 s. Their history: task 2901 shipped
+the units, and deploys 5855/5856 (task 4557) installed them on 2026-09-24.
 
-**Superseded by a recurring chain.** This timer is the interim runner. The
-recurring-deterministic-tasks PRD
-([docs/prds/recurring-deterministic-tasks.md](docs/prds/recurring-deterministic-tasks.md),
-r6 = task 4681) makes transcript-check a chain of predicate tasks. When that
-chain is seeded, retire this timer and `check_transcript_check_liveness.sh` in
-the same change, or every finding is filed twice. Do not add a second
-recurring probe here.
+### Retiring a user timer for a recurrence chain
+
+When a recurrence chain takes over a timer's job, the timer must go, or the
+job has two runners. For the reclaim, two sweeps at 04:00 would race on the
+same parkings, and the loser of each `git worktree remove` counts a spurious
+`failed` that blocks the chain. For the transcript check, every finding would
+be filed twice. The repo half lands with the chain's predicate: the committed
+units, installers and `scripts/expected_user_timers.py::EXPECTED_TIMERS`
+entries are deleted, because setup-host arms every entry and a committed
+timer is a re-arm vector. The host half cannot land that way, because
+`~/.config/systemd/user` is outside every agent lane's write-set
+(`orchestrator/src/orchestrator/agents/write_set.py`). It runs as a
+deterministic deploy task, R, through `scripts/retire-user-timers.sh`:
+
+- **What it does.** It runs `disable --now` on each `--timer`, tolerating a
+  failure. It removes each `--unit-file`, a bare name in the user unit dir,
+  then reloads the daemon. It exits 0 only when
+  `systemctl --user list-timers --all` lists none of the timers and none of
+  the files exist. Success is the end state, so re-running R is safe and a
+  second run is a no-op. A `--unit-file` containing `/` is a usage error
+  (exit 2) before anything runs.
+- **Order.** Every seed carrier depends on R (`add_dependency`, under
+  planning mode). So a failed retirement holds the chains back with R's own
+  born-at-L2, and the timer stays the only runner. Minted successors copy no
+  dependencies, so only link-1 waits.
+- **The gap is safe.** Deleting the committed units before R runs costs
+  nothing: the installed copies are full copies, and their `ExecStart`
+  targets survive, so the timers keep running unchanged until R retires
+  them.
+- **Before seeding**, check that no live link already carries the chain's
+  key: the `chains` section of `/api/v2/dashboard/invariants` names it.
+
+Task 4681's R:
+
+```
+task_kind:   deterministic
+before_done: {kind: deploy, script: scripts/retire-user-timers.sh, timeout_secs: 120,
+              args: [--timer, reclaim-orphaned-worktrees.timer,
+                     --timer, legibility-transcript-check@dark_factory.timer,
+                     --timer, legibility-transcript-check@reify.timer,
+                     --unit-file, reclaim-orphaned-worktrees.service,
+                     --unit-file, reclaim-orphaned-worktrees.timer,
+                     --unit-file, legibility-transcript-check@.service,
+                     --unit-file, legibility-transcript-check@.timer]}
+```
 
 ### Nightly canonical/topic coverage census (05:00)
 
