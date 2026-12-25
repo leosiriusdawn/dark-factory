@@ -8358,7 +8358,7 @@ declared registry and its `LoadState`-aware detector).
 | 03:15 | Scheduled memory evals (produce, judge, file `eval_regression`); runs for hours because of e6, see its section | `fused-memory-memory-eval.timer` |
 | 03:30 | fused-memory flag-marker drain | `fused-memory-flag-marker-sweep.timer` |
 | 03:45 | Quality-metrics snapshot of main, one instance per Python project (no LLM, never commits) | `quality-snapshot@.timer` |
-| 04:00 | Orphaned-worktree reclaim | `reclaim-orphaned-worktrees.timer` |
+| 04:00 | Orphaned-worktree reclaim (every `fused-memory.service` project root, one report line each) | `reclaim-orphaned-worktrees.timer` |
 | 04:00 | Legibility transcript check | `legibility-transcript-check@.timer` |
 | 04:30 | Legibility trickle health probe | `legibility-trickle-health@.timer` |
 | 05:00 | Canonical/topic coverage census + retro-stamp rehearsal | `memory-metadata-coverage-census.timer` |
@@ -8377,7 +8377,8 @@ for the 01:45 job; [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-ma
 for the 02:00 job; [docs/flag-marker-sweep-recurring.md](docs/flag-marker-sweep-recurring.md)
 for the 03:30 job; [Nightly link-heal sweep (02:15)](#nightly-link-heal-sweep-0215) for the
 02:15 one; [Nightly overtaken-claim adjudicator (02:45)](#nightly-overtaken-claim-adjudicator-0245)
-for the 02:45 one; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
+for the 02:45 one; [Orphaned-worktree reclaim (04:00)](#orphaned-worktree-reclaim-0400)
+for the reclaim at 04:00; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
 [Cross-project return brief (05:30)](#cross-project-return-brief-0530) for the 05:30 one, and
 [The owner sweep timer (06:00) and its age](#the-owner-sweep-timer-0600-and-its-age) in §12a
 for the 06:00 one, and
@@ -9990,6 +9991,58 @@ mining, verify and synthesis. Two levers:
 
 Do not edit `legibility.yaml` uncommitted in the main checkout to pause it:
 that trips the same dirty-tree guard.
+
+### Orphaned-worktree reclaim (04:00)
+
+The job reclaims the worktrees the orchestrator parked under
+`<root>/.worktrees-orphaned/`
+(`orchestrator/src/orchestrator/git_ops.py::GitOps.quarantine_worktree`), in
+every project root fused-memory knows. Each parking keeps its work on its own
+`task/<branch>-<ts>` branch, so removing the tree loses nothing.
+
+| File | Role |
+|---|---|
+| `scripts/reclaim-orphaned-worktrees.sh` | The wrapper, `ExecStart` of the unit |
+| `scripts/reclaim-orphaned-worktrees.service` | `Type=oneshot`, runs the main checkout's wrapper |
+| `scripts/reclaim-orphaned-worktrees.timer` | `OnCalendar=*-*-* 04:00:00` |
+| `scripts/install-reclaim-orphaned-worktrees-timer.sh` | Idempotent, self-verifying installer; also starts one run at once |
+| `scripts/reclaim_orphaned_worktrees.py` | The sweep: stdlib only, run by plain `python3` |
+
+- **Which roots.** The wrapper reads `DASHBOARD_KNOWN_PROJECT_ROOTS` from the
+  installed `fused-memory.service` through `scripts/lib/known_project_roots.sh`.
+  The script sweeps each of those roots in order
+  (`shared/src/shared/project_layout.py::known_project_roots`). Adding a
+  project to `fused-memory.service` needs nothing on this timer. No drop-in or
+  `Environment=` line should set the variable for it: the unit's value
+  replaces an inherited one, and a WARNING names the difference. When nothing
+  is read, the run sweeps the main checkout only, and the script logs one
+  WARNING naming the variable. `--repo R` narrows a hand run to one root, as
+  in `scripts/reclaim-orphaned-worktrees.sh --repo R --check`, and
+  `--parking-root` is accepted only with it.
+- **What it does per root.** A parking older than the 48 h floor is
+  park-committed if dirty, and removed only once its branch resolves. The age
+  model and the zero-content-loss guard are in the module docstring of
+  `scripts/reclaim_orphaned_worktrees.py`. A root that is not a verified git
+  toplevel reports `refused_target: true`. Nothing in that root is touched,
+  and the other roots still run. The final `git worktree prune` acts on the
+  whole repository. So it is skipped, with a WARNING naming the paths, when
+  any registration git marks `prunable` lies outside the root's parking dir.
+  That is task 2099's wipe: a prune run while the warm-lane mount was down
+  dropped every lane registration. `pruned` says whether the prune ran.
+- **Reading the output.** Stdout is one JSON object per line per root, in
+  root order, each printed as its root finishes. A watchdog reads `repo` (the
+  root), `root` (its parking dir), `failed`, `skipped`, `refused_target` and
+  `pruned`. The script exits 0 on every run that parses its arguments, so
+  these keys are the signal, and a `failed` unit means the wrapper or its
+  interpreter broke.
+- **Live check.** Run `systemctl --user start
+  reclaim-orphaned-worktrees.service`. Then `journalctl --user -u
+  reclaim-orphaned-worktrees.service` shows one report line per
+  `fused-memory.service` root. A change to the wrapper or the script needs no
+  re-install once merged, because the unit runs the main checkout's wrapper.
+- **Out of scope.** A project whose `worktree_base` is relocated parks at
+  `<worktree_base>-orphaned` (`GitOps.quarantine_base`), outside its root.
+  This sweep does not cover it.
 
 ### Nightly legibility transcript check (04:00)
 
