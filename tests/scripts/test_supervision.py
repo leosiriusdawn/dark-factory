@@ -482,6 +482,219 @@ class TestHttpOkProbe:
         assert host.systemd.revives == [(DASH_UNIT, False, False)]
 
 
+ESCAPE = StormEscape(3, 3600, True, "dash-ceiling", "harness-dash")
+
+
+def fail_streak(spec: TierSpec, host: FakeHost) -> UnitDecision:
+    """Three not-ok ticks; the third's decision."""
+    for _ in range(2):
+        assert dash_tick(spec, host, 503).kind is UnitOutcome.STREAK_PENDING
+    return dash_tick(spec, host, 503)
+
+
+def revive_three_times(spec: TierSpec, host: FakeHost) -> None:
+    for _ in range(3):
+        assert fail_streak(spec, host).kind is UnitOutcome.REVIVED
+
+
+def open_episode(spec: TierSpec, host: FakeHost) -> UnitDecision:
+    revive_three_times(spec, host)
+    return fail_streak(spec, host)
+
+
+def recover(spec: TierSpec, host: FakeHost) -> None:
+    assert dash_tick(spec, host, 200).kind is UnitOutcome.HEALTHY
+
+
+class TestStormEscape:
+    def test_each_revive_records_its_epoch(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+
+        for _ in range(2):
+            dash_tick(spec, host, 503)
+        revived_at = host.now()
+        fail_streak(spec, host)
+
+        assert dash_state(host).revive_epochs == (revived_at,)
+
+    def test_a_raising_revive_still_records_its_epoch(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        host.systemd.revive_result = RuntimeError("systemctl broke")
+
+        for _ in range(2):
+            dash_tick(spec, host, 503)
+        revived_at = host.now()
+        decision = dash_tick(spec, host, 503)
+
+        assert decision.kind is UnitOutcome.ERROR
+        assert dash_state(host).revive_epochs == (revived_at,)
+
+    def test_a_row_without_a_storm_escape_records_no_revive_epochs(self) -> None:
+        spec, host = http_ok_spec(), dash_host()
+        assert fail_streak(spec, host).kind is UnitOutcome.REVIVED
+        assert dash_state(host).revive_epochs == ()
+
+        fm_spec, fm_host = liveness_spec(), running_host()
+        wedge(fm_host)
+        assert [tick(fm_spec, fm_host).kind for _ in range(3)][-1] is UnitOutcome.REVIVED
+        assert unit_state(fm_host).revive_epochs == ()
+
+    def test_the_streak_past_the_ceiling_opens_the_episode_pages_once_and_does_not_revive(
+        self,
+    ) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+
+        decision = open_episode(spec, host)
+
+        assert decision.kind is UnitOutcome.ESCAPE_OPEN
+        assert decision.gate is Gate.STORM_ESCAPE
+        assert len(host.systemd.revives) == 3
+        (page,) = host.pages
+        assert (page.sentinel, page.agent_role, page.severity, page.category) == (
+            "dash-ceiling", "harness-dash", "critical", "infra_issue",
+        )
+        assert "\n" not in page.summary and len(page.summary) <= 400
+        assert DASH_UNIT in page.summary and "3" in page.summary
+        assert DASH_URL in page.detail
+        assert dash_state(host).escape_open is True
+        assert dash_state(host).streak == 0
+
+    def test_an_open_episode_holds_every_failing_tick_with_one_line_and_no_streak(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        open_episode(spec, host)
+
+        for _ in range(20):
+            lines_before = len(host.lines)
+            decision = dash_tick(spec, host, None)
+            assert decision.kind is UnitOutcome.ESCAPE_OPEN
+            assert decision.gate is Gate.STORM_ESCAPE
+            (line,) = host.lines[lines_before:]
+            assert DASH in line and DASH_UNIT in line and "gate storm-escape" in line
+            assert dash_state(host).streak == 0
+
+        assert len(host.systemd.revives) == 3
+        assert len(host.pages) == 1
+
+    def test_an_open_episode_outlives_its_window_while_the_probe_fails(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        open_episode(spec, host)
+
+        host.advance(3700)
+        for _ in range(6):
+            assert dash_tick(spec, host, 503).kind is UnitOutcome.ESCAPE_OPEN
+
+        assert len(host.systemd.revives) == 3
+
+    def test_the_first_200_closes_the_episode_with_one_line_and_keeps_the_epochs(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        open_episode(spec, host)
+        epochs = dash_state(host).revive_epochs
+        lines_before = len(host.lines)
+
+        recover(spec, host)
+
+        assert dash_state(host).escape_open is False
+        assert dash_state(host).revive_epochs == epochs
+        (line,) = host.lines[lines_before:]
+        assert DASH_UNIT in line and "closed" in line
+        recover(spec, host)
+        assert len(host.lines) == lines_before + 1
+
+    def test_a_reopening_inside_the_window_pages_nothing_and_after_it_pages_again(
+        self,
+    ) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        open_episode(spec, host)
+        recover(spec, host)
+
+        assert fail_streak(spec, host).kind is UnitOutcome.ESCAPE_OPEN
+        assert len(host.pages) == 1
+        assert len(host.systemd.revives) == 3
+
+        recover(spec, host)
+        host.advance(3600)
+        assert open_episode(spec, host).kind is UnitOutcome.ESCAPE_OPEN
+        assert len(host.pages) == 2
+        assert len(host.systemd.revives) == 6
+
+    def test_epochs_older_than_the_window_are_pruned(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        now = host.now()
+        aged = (now - 4000, now - 3900, now - 3700)
+        host.states[DASH] = TierState(units={DASH_UNIT: UnitState(revive_epochs=aged)})
+
+        for _ in range(2):
+            dash_tick(spec, host, 503)
+        revived_at = host.now()
+        assert dash_tick(spec, host, 503).kind is UnitOutcome.REVIVED
+
+        assert dash_state(host).revive_epochs == (revived_at,)
+
+    def test_two_recent_epochs_still_revive(self) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        now = host.now()
+        recent = (now - 600, now - 300)
+        host.states[DASH] = TierState(units={DASH_UNIT: UnitState(revive_epochs=recent)})
+
+        assert fail_streak(spec, host).kind is UnitOutcome.REVIVED
+        assert len(dash_state(host).revive_epochs) == 3
+
+    def test_a_failed_page_still_opens_the_episode_and_is_not_retried_inside_the_window(
+        self,
+    ) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        host.page_fails = True
+
+        assert open_episode(spec, host).kind is UnitOutcome.ESCAPE_OPEN
+        assert any("NOT filed" in line for line in host.lines)
+        assert dash_state(host).last_page["dash-ceiling"] > 0
+        recover(spec, host)
+        assert fail_streak(spec, host).kind is UnitOutcome.ESCAPE_OPEN
+
+        assert len(host.pages) == 1
+        assert len(host.systemd.revives) == 3
+
+    def test_without_stop_reviving_the_episode_pages_once_and_revives_continue(self) -> None:
+        escape = dataclasses.replace(ESCAPE, stop_reviving=False)
+        spec, host = http_ok_spec(storm_escape=escape), dash_host()
+
+        assert open_episode(spec, host).kind is UnitOutcome.REVIVED
+        assert dash_state(host).escape_open is True
+        assert len(host.pages) == 1
+        assert len(host.systemd.revives) == 4
+
+        for _ in range(3):
+            assert fail_streak(spec, host).kind is UnitOutcome.REVIVED
+        assert len(host.pages) == 1
+        assert len(host.systemd.revives) == 7
+
+    @pytest.mark.parametrize(
+        ("max_revives", "window_secs", "named"),
+        [(0, 3600, "max_revives.*0"), (3, 0, "window_secs.*0")],
+    )
+    def test_a_ceiling_or_window_below_one_is_refused_naming_the_value(
+        self, max_revives: int, window_secs: int, named: str
+    ) -> None:
+        with pytest.raises(ValueError, match=named):
+            StormEscape(max_revives, window_secs, True, "dash-ceiling", "harness-dash")
+
+    def test_a_failed_state_write_on_the_paging_tick_says_page_spacing_is_unarmed(
+        self,
+    ) -> None:
+        spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()
+        revive_three_times(spec, host)
+        for _ in range(2):
+            dash_tick(spec, host, 503)
+        host.write_fails = True
+
+        assert dash_tick(spec, host, 503).kind is UnitOutcome.ESCAPE_OPEN
+
+        assert host.pages
+        last = host.lines[-1]
+        assert DASH in last and DASH_UNIT in last
+        assert "page spacing" in last and "unarmed" in last
+
+
 class TestLivenessGates:
     def test_a_disabled_unit_is_skipped_without_a_probe_or_state_change(self) -> None:
         spec = liveness_spec()
@@ -712,6 +925,8 @@ class TestPortAndActiveStateProbe:
         assert decision.gate is Gate.SPEC
         assert "PortAndActiveState" in decision.detail
         assert host.mutating_calls == 0
+        assert host.systemd.revives == []
+        assert len(host.lines) == 1
 
 
 CRASH_LOOP = CrashLoopPolicy(
@@ -1077,32 +1292,6 @@ class TestIsolationAndRefusal:
         assert "show broke" in first.detail
         assert second.unit == "b.service"
         assert second.kind is UnitOutcome.HEALTHY
-
-    @pytest.mark.parametrize(
-        ("element", "spec"),
-        [
-            (
-                "StormEscape",
-                liveness_spec(
-                    streak=INSTANT,
-                    storm_escape=StormEscape(3, 3600, True, "ceiling", "orchestrator-watchdog"),
-                ),
-            ),
-        ],
-    )
-    def test_a_policy_the_engine_does_not_implement_is_refused(
-        self, element: str, spec: TierSpec
-    ) -> None:
-        host = running_host()
-        wedge(host)
-
-        (decision,) = liveness_pass(spec, host)
-
-        assert decision.kind is UnitOutcome.ERROR
-        assert element in decision.detail
-        assert host.mutating_calls == 0
-        assert host.systemd.revives == []
-        assert len(host.lines) == 1
 
     def test_a_raising_state_read_is_an_error_for_every_unit_and_acts_on_nothing(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"), streak=INSTANT)
