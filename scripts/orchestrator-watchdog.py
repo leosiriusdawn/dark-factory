@@ -187,6 +187,44 @@ FM_STALENESS_REDEPLOY_UNIT = "fm-staleness-redeploy.service"
 FLEET_STALENESS_REDEPLOY_UNIT = "orch-fleet-staleness-redeploy.service"
 
 
+# Each liveness row's storm ceiling (S24 ε; OPERATIONS.md §8 "Storm ceilings").
+# The PRD rules these values, so they carry no env knob.
+FM_STORM_ESCAPE = supervision.StormEscape(
+    max_revives=3,
+    window_secs=21600,
+    stop_reviving=False,
+    page_sentinel="fused-memory-liveness-ceiling",
+    agent_role="orchestrator-watchdog",
+)
+FLEET_STORM_ESCAPE = supervision.StormEscape(
+    max_revives=3,
+    window_secs=3600,
+    stop_reviving=True,
+    page_sentinel="orchestrator-liveness-ceiling",
+    agent_role="orchestrator-watchdog",
+)
+
+_KNOB_FALLBACKS: list[str] = []
+
+
+def _revive_cap_secs(name: str, default: int, ceiling: supervision.StormEscape) -> int:
+    """*name*'s revive cap: *default* when unset or not an integer, and when *ceiling* could never open under it.
+
+    That cap falls back rather than raising, because the rows are built at
+    import and a oneshot that dies there supervises nothing; _cli journals the
+    fallback every tick.
+    """
+    try:
+        value = int(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+    unreachable = ceiling.unreachable_under(supervision.ReviveCap(value))
+    if unreachable is None:
+        return value
+    _KNOB_FALLBACKS.append(f"{name}={value} is refused ({unreachable}); using the default {default}")
+    return default
+
+
 # fused-memory's dead-unit streak and revive cap (task 3764; sizing in
 # OPERATIONS.md §8 "fused-memory liveness revive"). The threshold is clamped
 # to at least 1: a non-positive one would revive on every failing check, the
@@ -203,24 +241,19 @@ try:
 except (KeyError, ValueError):
     FM_LIVENESS_STREAK_MAX_AGE_SECS = 300
 
-try:
-    FM_LIVENESS_RESTART_MIN_INTERVAL_SECS = int(
-        os.environ["FM_LIVENESS_RESTART_MIN_INTERVAL_SECS"]
-    )
-except (KeyError, ValueError):
-    FM_LIVENESS_RESTART_MIN_INTERVAL_SECS = 3600
+FM_LIVENESS_RESTART_MIN_INTERVAL_SECS = _revive_cap_secs(
+    "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600, FM_STORM_ESCAPE
+)
 
 # The orchestrator liveness revive cap (task 8270): the per-unit sibling of
 # FM_LIVENESS_RESTART_MIN_INTERVAL_SECS, so a wedged unit is still revived
 # within this interval while a crash-looping one is revived at most once per
-# it. Sizing: OPERATIONS.md §8. <=0 disables the cap; env-with-fallback. The
-# cap's clock is each unit's UnitState.last_revive in FLEET_TIER's state file.
-try:
-    ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS = int(
-        os.environ["ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS"]
-    )
-except (KeyError, ValueError):
-    ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS = 900
+# it. Sizing: OPERATIONS.md §8. <=0 disables the cap; env-with-fallback, a cap
+# too wide for FLEET_STORM_ESCAPE to open included. The cap's clock is each
+# unit's UnitState.last_revive in FLEET_TIER's state file.
+ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS = _revive_cap_secs(
+    "ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", 900, FLEET_STORM_ESCAPE
+)
 
 
 def _fm_redeploy_argv() -> tuple[str, ...]:
@@ -250,13 +283,7 @@ FM_TIER = supervision.TierSpec(
         streak=supervision.Streak(FM_LIVENESS_STREAK_THRESHOLD, FM_LIVENESS_STREAK_MAX_AGE_SECS),
         revive=supervision.Revive(no_block=True, reset_socket=True),
         revive_cap=supervision.ReviveCap(FM_LIVENESS_RESTART_MIN_INTERVAL_SECS),
-        storm_escape=supervision.StormEscape(
-            max_revives=3,
-            window_secs=21600,
-            stop_reviving=False,
-            page_sentinel="fused-memory-liveness-ceiling",
-            agent_role="orchestrator-watchdog",
-        ),
+        storm_escape=FM_STORM_ESCAPE,
     ),
     staleness=supervision.StalenessPolicy(
         start_property=supervision.StartProperty.ACTIVE_ENTER,
@@ -286,13 +313,7 @@ FLEET_TIER = supervision.TierSpec(
         streak=supervision.Streak(1, 300),
         revive=supervision.Revive(no_block=True, reset_socket=True),
         revive_cap=supervision.ReviveCap(ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS),
-        storm_escape=supervision.StormEscape(
-            max_revives=3,
-            window_secs=3600,
-            stop_reviving=True,
-            page_sentinel="orchestrator-liveness-ceiling",
-            agent_role="orchestrator-watchdog",
-        ),
+        storm_escape=FLEET_STORM_ESCAPE,
         crash_loop=supervision.CrashLoopPolicy(
             count=RESTART_RATE_ALARM_COUNT,
             window_secs=RESTART_RATE_ALARM_WINDOW_SECS,
@@ -633,6 +654,8 @@ def _cli(argv: list[str] | None = None, *, host: supervision.Host | None = None)
         _stamp_fm_deploy_clock()
         return 0
     host = host if host is not None else WatchdogHost(repo_dir=REPO_DIR, log=log)
+    for fallback in _KNOB_FALLBACKS:
+        host.warning(fallback)
     if "--report" in argv:
         rc = report(host)
         supervision.report([FM_TIER], host, sys.stdout)

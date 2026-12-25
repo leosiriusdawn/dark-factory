@@ -238,6 +238,7 @@ def _fm_row_knobs(tier: supervision.TierSpec) -> dict[str, int]:
         ("FM_LIVENESS_STREAK_MAX_AGE_SECS", "5m", 300),
         ("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", "60", 60),
         ("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", "1h", 3600),
+        ("FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", "10800", 3600),
         ("FM_RESTART_MIN_INTERVAL_SECS", "100", 100),
         ("FM_RESTART_MIN_INTERVAL_SECS", "8h", 28800),
         ("STALENESS_GRACE_SECS", "900", 900),
@@ -417,7 +418,8 @@ def test_the_fleet_delegate_registers_a_byte_identical_systemd_run_argv() -> Non
 
 
 @pytest.mark.parametrize(
-    ("raw", "expected"), [(None, 900), ("60", 60), ("15m", 900), ("0", 0)]
+    ("raw", "expected"),
+    [(None, 900), ("60", 60), ("15m", 900), ("0", 0), ("1799", 1799), ("1800", 900)],
 )
 def test_liveness_revive_min_interval_knob(
     monkeypatch: pytest.MonkeyPatch, raw: str | None, expected: int
@@ -430,6 +432,30 @@ def test_liveness_revive_min_interval_knob(
 
     assert liveness is not None and liveness.revive_cap is not None
     assert liveness.revive_cap.min_interval_secs == expected
+
+
+def test_a_revive_cap_too_wide_for_the_fleet_ceiling_falls_back_and_warns_every_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """3 revives at least 1800 s apart cannot fit inside the 3600 s window, so that ceiling could never open."""
+    monkeypatch.setenv("ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS", "1800")
+    wdog = _load_watchdog()
+    _guard_live_reads(wdog, monkeypatch)
+    for name in TIMER_PASSES:
+        monkeypatch.setattr(wdog, name, lambda *_a, **_k: None)
+    host = _stale_fm_host()
+
+    for _ in range(2):
+        assert wdog._cli([], host=host) == 0
+        host.advance(60)
+
+    refused = [line for line in host.lines if "ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS=1800" in line]
+    assert len(refused) == 2
+    for line in refused:
+        assert line.startswith("WARNING:")
+        assert "orchestrator-liveness-ceiling" in line and "3600s window" in line
+        assert "using the default 900" in line
+    assert wdog.ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS == 900
 
 
 def test_the_fleet_state_file_is_its_own_family(monkeypatch: pytest.MonkeyPatch) -> None:

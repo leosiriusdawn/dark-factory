@@ -683,6 +683,26 @@ class TestStormEscape:
         with pytest.raises(ValueError, match=named):
             StormEscape(max_revives, window_secs, True, "dash-ceiling", "harness-dash")
 
+    @pytest.mark.parametrize("cap_secs", [0, -1, 1799])
+    def test_a_cap_whose_revives_fit_inside_the_window_is_accepted(self, cap_secs: int) -> None:
+        policy = fleet_liveness_spec(revive_cap=ReviveCap(cap_secs), storm_escape=ESCAPE).liveness
+
+        assert policy is not None and policy.storm_escape is ESCAPE
+
+    @pytest.mark.parametrize("cap_secs", [1800, 3600])
+    def test_a_cap_too_wide_for_the_ceiling_to_open_is_refused_naming_both_values(
+        self, cap_secs: int
+    ) -> None:
+        with pytest.raises(ValueError) as refused:
+            LivenessPolicy(
+                probe=PortAndActiveState(), streak=INSTANT, revive=FM_REVIVE,
+                revive_cap=ReviveCap(cap_secs), storm_escape=ESCAPE,
+            )
+
+        message = str(refused.value)
+        assert ESCAPE.page_sentinel in message
+        assert f"{cap_secs}s revive cap" in message and "3600s window" in message
+
     def test_a_failed_state_write_on_the_paging_tick_says_page_spacing_is_unarmed(
         self,
     ) -> None:

@@ -143,6 +143,23 @@ class StormEscape:
         if self.window_secs < 1:
             raise ValueError(f"StormEscape window_secs must be at least 1, got {self.window_secs}")
 
+    def unreachable_under(self, cap: ReviveCap | None) -> str | None:
+        """Why this ceiling could never open under *cap*, or None when it can.
+
+        The episode opens only while the window still holds the first of
+        max_revives revives, and the cap spaces them at least its interval apart.
+        """
+        if cap is None or cap.min_interval_secs <= 0:
+            return None
+        span = (self.max_revives - 1) * cap.min_interval_secs
+        if span < self.window_secs:
+            return None
+        return (
+            f"storm escape {self.page_sentinel} could never open: {self.max_revives} revives "
+            f"at least the {cap.min_interval_secs}s revive cap apart span {span}s, which does "
+            f"not fit inside its {self.window_secs}s window"
+        )
+
 
 @dataclass(frozen=True)
 class HeartbeatProbe:
@@ -193,6 +210,12 @@ class LivenessPolicy:
     storm_escape: StormEscape | None = None
     crash_loop: CrashLoopPolicy | None = None
     wedge_signal: HeartbeatProbe | None = None
+
+    def __post_init__(self) -> None:
+        if self.storm_escape is not None:
+            unreachable = self.storm_escape.unreachable_under(self.revive_cap)
+            if unreachable is not None:
+                raise ValueError(unreachable)
 
 
 @dataclass(frozen=True)

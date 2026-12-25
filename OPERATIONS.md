@@ -5856,7 +5856,7 @@ are read with a fallback, so a typo'd value cannot crash the oneshot watchdog:
 |---|---|---|
 | `ORCH_RESTART_RATE_ALARM_COUNT` | `5` | **Clamped to >=1.** `0` would page every unit on zero growth. |
 | `ORCH_RESTART_RATE_ALARM_WINDOW_SECS` | `1800` | **Clamped to >=1.** Also the one-page-per-unit dedup window. |
-| `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `900` | Disables the per-unit revive cap. |
+| `ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `900` | Disables the per-unit revive cap. 1800 or more falls back to `900`: see "Storm ceilings". |
 | `ORCH_CRASH_LOOP_QUEUE_DIR` | `data/escalations` | Path override for the queue pages are filed into (not a duration). |
 | `ORCH_WATCHDOG_UV_BIN` | `/home/leo/.local/bin/uv` | The uv that runs `escalation submit`. Absolute, because the watchdog unit sets no PATH. |
 
@@ -5939,6 +5939,15 @@ pages once. The page's detail states the evidence behind that due revive:
 the dead verdict or the stale heartbeat, with its streak. A page is attempted
 at most once per window per unit, and the episode closes at the unit's first
 healthy check.
+
+A ceiling can open only while its window still holds the first of its 3
+revives, and the revive cap spaces revives at least its interval apart. So
+two cap intervals must fit inside the window: a revive cap of 1800 s or more
+would keep the fleet ceiling from ever opening, and one of 10800 s or more
+fm's. `scripts/_supervision.py::LivenessPolicy` refuses that pairing, and
+`ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS` or
+`FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` set that wide falls back to its
+default, with a WARNING naming both values on every tick.
 
 - `orchestrator-liveness-ceiling` (fleet row; 3 revives inside 3600 s;
   `critical`, `infra_issue`, role `orchestrator-watchdog`; the summary names
@@ -6568,7 +6577,7 @@ typo'd value cannot crash the oneshot watchdog:
 |---|---|---|
 | `FM_LIVENESS_STREAK_THRESHOLD` | `3` | **Clamped to >=1 — cannot be disabled.** `0` would make the gate `streak < threshold` never hold, silently restoring the one-verdict-per-kill behaviour task 3764 exists to remove. To get unbounded revives, zero a min-interval knob instead. |
 | `FM_LIVENESS_STREAK_MAX_AGE_SECS` | `300` | No age-based expiry: the count survives any gap, and continuity is then enforced only by a `healthy` verdict and by the instance-boundary expiry (which stays in force, so evidence about a dead fm process still cannot count toward killing its successor). Before task 4131 this knob was the one place `<=0` was *unsafe* — `0` expired every entry, pinning the count at 1, so at the default threshold fm could never be revived at all. |
-| `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `3600` | Disables the revive cap, without even reading the clock. |
+| `FM_LIVENESS_RESTART_MIN_INTERVAL_SECS` | `3600` | Disables the revive cap, without even reading the clock. 10800 or more falls back to `3600`: see "Storm ceilings" above. |
 | `FM_WATCHDOG_STATE` | `data/fused-memory/watchdog-fused-memory.json` | Path override for the tier's state file (not a duration). |
 
 ### fused-memory on-merge restart
