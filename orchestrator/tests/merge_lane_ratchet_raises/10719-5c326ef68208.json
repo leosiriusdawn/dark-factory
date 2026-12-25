@@ -1,0 +1,30 @@
+{
+  "task_id": "10719",
+  "reason": "every non-landed terminal record states a reason; a conflict outcome carries its base and paths as data",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/outcome_facts.py",
+      "baseline": 4,
+      "current": 12
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/types.py",
+      "baseline": 116,
+      "current": 124
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/worker.py",
+      "baseline": 1541,
+      "current": 1544
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7306,
+      "current": 7325
+    }
+  ]
+}
