@@ -13,21 +13,38 @@ attempt reading columns from ``shared.cgroup_placement``; neither is spelled her
 """
 from __future__ import annotations
 
+import json
 import sqlite3
-from collections.abc import Sequence
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
+from types import MappingProxyType
+from typing import Generic, NamedTuple, TypeVar
 
 import _checkout as _checkout
-from _report_stats import parse_instant
+from _report_stats import nearest_rank_percentile, parse_instant
+from orchestrator.verify_command_resources import CommandResources
 from resource_report_holds import RootStatus
 from shared.cgroup_placement import RESOURCE_COLUMNS
 from shared.project_layout import runs_db
 from shared.run_events import EventType
 
-__all__ = ['CostsReport', 'RootCosts', 'SourceRead', 'SourceState', 'read_costs_report']
+__all__ = [
+    'CostKey',
+    'CostRow',
+    'CostsReport',
+    'Distribution',
+    'Reading',
+    'RootCosts',
+    'SourceRead',
+    'SourceState',
+    'VerifyKey',
+    'cost_rows',
+    'read_costs_report',
+]
 
 _VERIFY_EVENT = EventType.verify_command_resources.value
 _RESOURCE_NAMES: tuple[str, ...] = tuple(name for name, _ in RESOURCE_COLUMNS)
@@ -46,6 +63,84 @@ def _read_only(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f'{path.absolute().as_uri()}?mode=ro', uri=True)
 
 
+class VerifyKey(NamedTuple):
+    """A verify run's group, from its C4 record; any field the record lacks is None."""
+
+    role: str | None
+    leg: str | None
+    host: str | None
+
+
+CostKey = TypeVar('CostKey', bound=VerifyKey)
+_Figure = TypeVar('_Figure', int, float)
+_Row = TypeVar('_Row')
+
+
+@dataclass(frozen=True)
+class Reading(Generic[CostKey]):
+    """One run's measured cost; a figure the producer did not measure is None, never 0."""
+
+    key: CostKey
+    capture: StrEnum
+    cpu_usec: int | None
+    memory_peak_bytes: int | None
+
+
+@dataclass(frozen=True)
+class Distribution(Generic[_Figure]):
+    """Nearest-rank percentiles over the readings that carry the figure; None when none do."""
+
+    p50: _Figure | None
+    p90: _Figure | None
+    max: _Figure | None
+
+
+@dataclass(frozen=True)
+class CostRow(Generic[CostKey]):
+    key: CostKey
+    runs: int
+    captures: Mapping[str, int]
+    cpu_seconds_total: float | None
+    cpu_seconds: Distribution[float]
+    memory_peak_bytes: Distribution[int]
+
+
+_USEC_PER_SECOND = 1_000_000
+_PERCENTILES = (50, 90, 100)
+
+
+def _distribution(values: Sequence[_Figure]) -> Distribution[_Figure]:
+    p50, p90, top = (nearest_rank_percentile(values, pct) for pct in _PERCENTILES)
+    return Distribution(p50, p90, top)
+
+
+def _total(values: Iterable[float | None]) -> float | None:
+    present = [value for value in values if value is not None]
+    return sum(present) if present else None
+
+
+def _cost_row(key: CostKey, readings: Sequence[Reading[CostKey]]) -> CostRow[CostKey]:
+    cpu = [r.cpu_usec / _USEC_PER_SECOND for r in readings if r.cpu_usec is not None]
+    peaks = [r.memory_peak_bytes for r in readings if r.memory_peak_bytes is not None]
+    captures = Counter(str(r.capture) for r in readings)
+    return CostRow(
+        key, len(readings), MappingProxyType(dict(sorted(captures.items()))),
+        _total(cpu), _distribution(cpu), _distribution(peaks),
+    )
+
+
+def _none_first(key: tuple[str | None, ...]) -> tuple[tuple[bool, str], ...]:
+    return tuple((value is not None, value or '') for value in key)
+
+
+def cost_rows(readings: Iterable[Reading[CostKey]]) -> tuple[CostRow[CostKey], ...]:
+    """One row per key, sorted by key with a missing field first."""
+    groups: dict[CostKey, list[Reading[CostKey]]] = {}
+    for reading in readings:
+        groups.setdefault(reading.key, []).append(reading)
+    return tuple(_cost_row(key, groups[key]) for key in sorted(groups, key=_none_first))
+
+
 class SourceState(StrEnum):
     ROWS = 'rows'
     QUIET = 'quiet'
@@ -53,7 +148,7 @@ class SourceState(StrEnum):
 
 
 @dataclass(frozen=True)
-class SourceRead:
+class SourceRead(Generic[CostKey]):
     """One source of one runs.db over the report's window.
 
     ``detail`` says why there is no producer. ``latest`` is the newest row the
@@ -66,7 +161,15 @@ class SourceRead:
     latest: datetime | None
     skipped: int = 0
     unplaced: int = 0
-    rows: tuple[()] = ()
+    rows: tuple[CostRow[CostKey], ...] = ()
+
+    @property
+    def runs(self) -> int:
+        return sum(row.runs for row in self.rows)
+
+    @property
+    def cpu_seconds_total(self) -> float | None:
+        return _total(row.cpu_seconds_total for row in self.rows)
 
 
 @dataclass(frozen=True)
@@ -77,8 +180,8 @@ class RootCosts:
     runs_db: Path
     status: RootStatus
     detail: str | None
-    verify: SourceRead | None = None
-    agents: SourceRead | None = None
+    verify: SourceRead[VerifyKey] | None = None
+    agents: SourceRead[VerifyKey] | None = None
 
 
 @dataclass(frozen=True)
@@ -87,39 +190,70 @@ class CostsReport:
     since: datetime
 
 
-def _unproduced(detail: str, *, unplaced: int = 0) -> SourceRead:
-    return SourceRead(SourceState.NO_PRODUCER, detail, None, unplaced=unplaced)
+def _decoded(
+    rows: Iterable[_Row], decode: Callable[[_Row], Reading[CostKey]]
+) -> tuple[list[Reading[CostKey]], int]:
+    """Each row *decode* reads, and how many it refused with ValueError or TypeError."""
+    readings: list[Reading[CostKey]] = []
+    skipped = 0
+    for row in rows:
+        try:
+            readings.append(decode(row))
+        except (ValueError, TypeError):
+            skipped += 1
+    return readings, skipped
 
 
-def _produced(latest: object, window_rows: int, *, unplaced: int = 0) -> SourceRead:
-    state = SourceState.ROWS if window_rows else SourceState.QUIET
-    return SourceRead(state, None, parse_instant(latest), unplaced=unplaced)
+def _produced(
+    latest: object, readings: Sequence[Reading[CostKey]], *, skipped: int, unplaced: int = 0
+) -> SourceRead[CostKey]:
+    state = SourceState.ROWS if readings or skipped else SourceState.QUIET
+    return SourceRead(state, None, parse_instant(latest), skipped, unplaced, cost_rows(readings))
 
 
 def _tables(conn: sqlite3.Connection) -> frozenset[str]:
     return frozenset(name for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'"))
 
 
-def _read_verify(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -> SourceRead:
+def _verify_reading(row: tuple[object]) -> Reading[VerifyKey]:
+    """The reading one verify event's C4 record carries; ValueError or TypeError when it does not decode."""
+    (data,) = row
+    payload = json.loads(data) if isinstance(data, str) else None
+    record = payload.get('record') if isinstance(payload, dict) else None
+    if not isinstance(record, dict):
+        raise ValueError(f'not a verify event payload carrying a record: {data!r}')
+    resources = CommandResources.from_dict(record)
+    return Reading(
+        VerifyKey(resources.role, resources.leg, resources.host),
+        resources.capture, resources.cpu_usec, resources.memory_peak_bytes,
+    )
+
+
+def _read_verify(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -> SourceRead[VerifyKey]:
     if 'events' not in tables:
-        return _unproduced('runs.db has no events table')
+        return SourceRead(SourceState.NO_PRODUCER, 'runs.db has no events table', None)
     (latest,) = conn.execute(
         'SELECT MAX(timestamp) FROM events WHERE event_type = ?', (_VERIFY_EVENT,)
     ).fetchone()
     if latest is None:
-        return _unproduced('no verify run has been recorded in this runs.db')
+        return SourceRead(
+            SourceState.NO_PRODUCER, 'no verify run has been recorded in this runs.db', None
+        )
     window = conn.execute(
         'SELECT data FROM events WHERE event_type = ? AND timestamp >= ?', (_VERIFY_EVENT, bound)
-    ).fetchall()
-    return _produced(latest, len(window))
+    )
+    readings, skipped = _decoded(window, _verify_reading)
+    return _produced(latest, readings, skipped=skipped)
 
 
-def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -> SourceRead:
+def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -> SourceRead[VerifyKey]:
     if 'invocations' not in tables:
-        return _unproduced('runs.db has no invocations table')
+        return SourceRead(SourceState.NO_PRODUCER, 'runs.db has no invocations table', None)
     columns = {name for (name,) in conn.execute("SELECT name FROM pragma_table_info('invocations')")}
     if not columns.issuperset(_RESOURCE_NAMES):
-        return _unproduced('the invocations table predates the cgroup reading columns')
+        return SourceRead(
+            SourceState.NO_PRODUCER, 'the invocations table predates the cgroup reading columns', None
+        )
     (unplaced,) = conn.execute(
         f'SELECT COUNT(*) FROM invocations WHERE completed_at >= ? AND {_CAPTURE} IS NULL', (bound,)
     ).fetchone()
@@ -127,11 +261,14 @@ def _read_agents(conn: sqlite3.Connection, tables: frozenset[str], bound: str) -
         f'SELECT MAX(completed_at) FROM invocations WHERE {_CAPTURE} IS NOT NULL'
     ).fetchone()
     if latest is None:
-        return _unproduced('no attempt carries a cgroup reading', unplaced=unplaced)
+        return SourceRead(
+            SourceState.NO_PRODUCER, 'no attempt carries a cgroup reading', None, unplaced=unplaced
+        )
     (window_rows,) = conn.execute(
         f'SELECT COUNT(*) FROM invocations WHERE completed_at >= ? AND {_CAPTURE} IS NOT NULL', (bound,)
     ).fetchone()
-    return _produced(latest, window_rows, unplaced=unplaced)
+    state = SourceState.ROWS if window_rows else SourceState.QUIET
+    return SourceRead(state, None, parse_instant(latest), unplaced=unplaced)
 
 
 def _read_root(root: Path, since: datetime) -> RootCosts:
