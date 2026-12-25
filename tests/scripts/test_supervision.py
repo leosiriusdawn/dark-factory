@@ -17,6 +17,7 @@ from _supervision import (
     Gate,
     HttpOk,
     InstalledSockets,
+    LivenessCoverage,
     LivenessPolicy,
     Page,
     PortAndActiveState,
@@ -35,9 +36,11 @@ from _supervision import (
     TierDecision,
     TierSpec,
     TierState,
+    UnitCoverage,
     UnitDecision,
     UnitOutcome,
     UnitState,
+    liveness_coverage,
     liveness_pass,
     report,
     staleness_pass,
@@ -706,6 +709,80 @@ class TestCrashLoopGateRows20:
         assert history.samples == ((sampled_at, 3), (sampled_at + 600, 4))
         assert history.sampling_since == sampled_at
         assert host.pages == []
+
+
+def coverage_of(host: FakeHost) -> list[tuple[str, LivenessCoverage]]:
+    covered = liveness_coverage(crash_loop_spec(), host)
+    assert all(isinstance(entry, UnitCoverage) for entry in covered)
+    return [(entry.unit, entry.coverage) for entry in covered]
+
+
+def assert_read_only(host: FakeHost) -> None:
+    assert host.mutating_calls == 0
+    assert host.called("read_state") == []
+    assert host.called("port_listening") == host.called("http_status") == []
+    assert active_state_reads(host) == []
+
+
+class TestLivenessCoverageRow17:
+    def test_each_installed_unit_is_probed_or_disabled_in_socket_order(self) -> None:
+        host = fleet_host(FLEET_A, FLEET_B, FLEET_C, disabled=(FLEET_C,))
+
+        first = coverage_of(host)
+        host.install_socket(FLEET_D, FLEET_PORTS[FLEET_D])
+        second = coverage_of(host)
+
+        assert first == [
+            (FLEET_A, LivenessCoverage.PROBED),
+            (FLEET_B, LivenessCoverage.PROBED),
+            (FLEET_C, LivenessCoverage.DISABLED),
+        ]
+        assert second[-1] == (FLEET_D, LivenessCoverage.PROBED)
+        assert_read_only(host)
+
+    def test_a_unit_inside_its_startup_grace_is_in_grace(self) -> None:
+        host = FakeHost()
+        host.install_socket(FLEET_A, FLEET_PORTS[FLEET_A], ago_secs=30)
+
+        assert coverage_of(host) == [(FLEET_A, LivenessCoverage.IN_GRACE)]
+        assert_read_only(host)
+
+    @pytest.mark.parametrize("state", [LeaseState.LIVE, LeaseState.OVERRUN])
+    def test_a_unit_in_the_held_fleet_lease_is_leased(self, state: LeaseState) -> None:
+        host = fleet_host(FLEET_A, FLEET_B)
+        host.leases[Tier.ORCHESTRATOR_FLEET] = held_lease(
+            FLEET_A, tier=Tier.ORCHESTRATOR_FLEET, state=state, started_ts=host.now()
+        )
+
+        assert coverage_of(host) == [
+            (FLEET_A, LivenessCoverage.LEASED),
+            (FLEET_B, LivenessCoverage.PROBED),
+        ]
+        assert_read_only(host)
+
+    def test_a_start_limit_hit_unit_is_start_limit_hit(self) -> None:
+        host = fleet_host(FLEET_A, FLEET_B)
+        restarts(host, FLEET_A, 0, "start-limit-hit")
+
+        assert coverage_of(host) == [
+            (FLEET_A, LivenessCoverage.START_LIMIT_HIT),
+            (FLEET_B, LivenessCoverage.PROBED),
+        ]
+        assert_read_only(host)
+
+    def test_a_unit_whose_reads_raise_is_unknown_with_one_warning(self) -> None:
+        host = fleet_host(FLEET_A, FLEET_B)
+        host.systemd.failing_units[FLEET_A] = RuntimeError("is-enabled broke")
+
+        covered = coverage_of(host)
+
+        assert covered == [
+            (FLEET_A, LivenessCoverage.UNKNOWN),
+            (FLEET_B, LivenessCoverage.PROBED),
+        ]
+        (line,) = host.lines
+        assert line.startswith("WARNING:") and FLEET_A in line and "is-enabled broke" in line
+        assert_read_only(host)
 
 
 class TestIsolationAndRefusal:
