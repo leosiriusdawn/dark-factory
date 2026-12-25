@@ -742,7 +742,7 @@ class TestHostAllocatorCancelReleaseIdempotent:
 # ---------------------------------------------------------------------------
 
 
-_STATE_KEYS = {'name', 'is_local', 'slot_state', 'quarantined'}
+_STATE_KEYS = {'name', 'is_local', 'slot_state', 'quarantined', 'membership'}
 
 
 @pytest.mark.asyncio
@@ -781,7 +781,7 @@ class TestHostAllocatorStateAccessors:
         assert [h['name'] for h in states] == alloc.host_names
 
     async def test_host_states_uniform_schema(self):
-        """Every entry carries exactly {name, is_local, slot_state, quarantined}."""
+        """Every entry carries exactly {name, is_local, slot_state, quarantined, membership}."""
         alloc = self._make_allocator()
         for entry in alloc.host_states():
             assert set(entry) == _STATE_KEYS, (
@@ -3001,6 +3001,7 @@ class TestHostAllocatorMembership:
         quarantine: set[str] = set()
         alloc, dropped = _membership_allocator(_FakeRemoteRunner('laptop'), quarantine=quarantine)
         lease = alloc.acquire_remote(name='laptop')
+        assert lease is not None
         assert alloc.retire('laptop') == 'draining'
 
         await alloc.quarantine_and_release(lease)
@@ -3012,6 +3013,7 @@ class TestHostAllocatorMembership:
     async def test_undrain_keeps_the_running_lease_and_its_release_frees_the_host(self):
         alloc, dropped = _membership_allocator(_FakeRemoteRunner('laptop'))
         lease = alloc.acquire_remote(name='laptop')
+        assert lease is not None
         assert alloc.retire('laptop') == 'draining'
 
         assert alloc.undrain('laptop') is True
@@ -3030,6 +3032,7 @@ class TestHostAllocatorMembership:
 
         alloc, _ = _membership_allocator(_FakeRemoteRunner('laptop'))
         holder = alloc.acquire_remote(name='laptop')
+        assert holder is not None
         claimant = await _parked_on_remote(alloc, 'laptop')
         assert alloc.retire('laptop') == 'draining'
 
