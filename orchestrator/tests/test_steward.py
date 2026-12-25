@@ -815,6 +815,81 @@ class TestStewardCapHitBackoff:
             f'got {steward.metrics.invocations}'
         )
 
+    async def test_a_park_on_a_frozen_pool_accrues_limit_wait_time_on_the_steward(
+        self, steward, mock_briefing,
+    ):
+        """A steward parked on a frozen pool dispatches nothing, so no
+        ``subprocess_attempts`` tick shows it is alive.  The open park must
+        accrue on ``metrics.limit_waits`` instead, which the ESCALATED waiter
+        reads; and the steward's binding must not hide the park from an
+        enclosing ledger.
+        """
+        from datetime import UTC, datetime, timedelta
+
+        from _orch_helpers import build_usage_gate
+        from shared.account_state import AccountPhase
+        from shared.config_models import AccountConfig
+        from shared.testing import drive_to
+        from shared.testing_fake_clock import FakeClock
+        from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger
+
+        class _ParkSignallingLedger(TimeLedger):
+            def __init__(self, monotonic) -> None:
+                super().__init__(monotonic)
+                self.span_opened = asyncio.Event()
+
+            @contextlib.contextmanager
+            def span(self, kind: SpanKind):
+                self.span_opened.set()
+                with super().span(kind):
+                    yield
+
+        esc = _make_escalation()
+        steward.escalation_queue.get.return_value = esc
+        gate = build_usage_gate(
+            [AccountConfig(name='only', oauth_token_env='TEST_TOKEN_ONLY')], ['tok-only'],
+        )
+        resets_at = (datetime.now(UTC) + timedelta(hours=5)).replace(second=0, microsecond=0)
+        drive_to(gate, 'only', AccountPhase.CAPPED, resets_at=resets_at)
+        assert gate.is_paused, 'fixture must freeze the pool before the steward runs'
+        steward.usage_gate = gate
+        clock = FakeClock()
+        steward.metrics = StewardMetrics(limit_waits=TimeLedger(clock))
+        outer = _ParkSignallingLedger(clock)
+
+        call: asyncio.Task | None = None
+        try:
+            with (
+                patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
+                bound_ledger(outer),
+            ):
+                call = asyncio.create_task(steward._handle_escalation(esc))
+                await wait_responsive(
+                    outer.span_opened.wait(), label='the steward to open its park span',
+                )
+                clock.advance(3600)
+
+                assert steward.metrics.limit_waits.waited() == 3600, (
+                    'an open park on a frozen pool must count as limit-wait '
+                    f'time on the steward; got {steward.metrics.limit_waits.waited()}'
+                )
+                assert outer.waited() == 3600, (
+                    "the steward's binding must not hide its park from an "
+                    f'enclosing ledger; got {outer.waited()}'
+                )
+                assert mock_invoke.await_count == 0, (
+                    'precondition: a park dispatches no subprocess'
+                )
+                assert steward.metrics.subprocess_attempts == 0, (
+                    'precondition: the per-attempt tick is blind to a park'
+                )
+        finally:
+            if call is not None:
+                call.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await call
+            await gate.shutdown()
+
     async def test_a_cap_storm_past_sixteen_hits_is_waited_out(
         self, steward, mock_briefing,
     ):
