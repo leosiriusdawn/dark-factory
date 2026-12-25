@@ -27,6 +27,7 @@ from collections.abc import Callable
 import _watchdog_crash_loop as crash_loop
 import pytest
 import shared.fleet_coordination as fleet_coordination
+from _systemd import Phase, ReviveOutcome
 from fake_uv import argv_flag, recorded_argvs, write_fake_uv
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
@@ -46,6 +47,7 @@ from shared.testing_script_virtual_clock import install_virtual_clock
 # directory on sys.path, which pytest's --import-mode=importlib deliberately
 # does not.  This module's private `_unit_sections` copy was the third
 # hand-copy of the section parse; task 3913 retired it.
+from systemd_doubles import recording_journal, recording_revive, revive_outcome
 from systemd_unit_invariants import parse_sections
 
 from df_pytest_isolation import (
@@ -321,161 +323,13 @@ def test_probe_port_returns_true_on_timeout(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 # ---------------------------------------------------------------------------
-# restart_unit tests
+# restart closing lines (task 5700): what main() and the fm liveness pass journal
+# after a revive
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("unit", "socket_unit"),
-    [
-        ("orchestrator-dark-factory.service", "orchestrator-dark-factory.socket"),
-        ("fused-memory.service", "fused-memory.socket"),
-    ],
-)
-def test_restart_unit_reset_failed_then_restart_no_block(
-    monkeypatch: pytest.MonkeyPatch, unit: str, socket_unit: str
-) -> None:
-    """restart_unit must reset-failed the service AND its socket, then restart --no-block.
-
-    Under systemd socket activation (task fm-socket-activation) reset-failed
-    must target both units to clear a shared start-limit, and the restart
-    must pass --no-block so the oneshot watchdog never blocks on a
-    Type=notify start.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    wdog.restart_unit(unit)
-
-    assert len(calls) == 2, f"Expected exactly 2 systemctl calls, got {len(calls)}: {calls}"
-    assert calls[0] == ["systemctl", "--user", "reset-failed", unit, socket_unit]
-    assert calls[1] == ["systemctl", "--user", "restart", "--no-block", unit]
-
-
-def test_restart_unit_never_stops_the_unit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """restart_unit must never call `systemctl stop`.
-
-    Each socket-activated unit's ExecStopPost hook closes its socket only for
-    a genuine `stop` job — a watchdog-issued stop would sever every open MCP
-    connection for the whole restart instead of leaving the socket bound
-    (task fm-socket-activation).
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    wdog.restart_unit("orchestrator-dark-factory.service")
-
-    verbs = [c[2] for c in calls if c[0] == "systemctl"]
-    assert "stop" not in verbs, f"restart_unit must never stop the unit: {calls}"
-
-
-def test_restart_unit_never_uses_kill(monkeypatch: pytest.MonkeyPatch) -> None:
-    """restart_unit must not invoke systemctl kill or any -KILL/-9 signal."""
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    wdog.restart_unit("orchestrator-dark-factory.service")
-
-    for argv in calls:
-        for token in argv:
-            assert "kill" not in token.lower(), (
-                f"Forbidden 'kill' token found in argv {argv}"
-            )
-            assert token not in {"-9", "-KILL", "SIGKILL"}, (
-                f"Forbidden signal token {token!r} found in argv {argv}"
-            )
-
-
-def test_restart_unit_handles_reset_failed_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """restart_unit must not raise if systemctl reset-failed times out.
-
-    After a reset-failed timeout the restart call must still execute so the
-    unit is not left un-revived.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        if cmd[:3] == ["systemctl", "--user", "reset-failed"]:
-            raise subprocess.TimeoutExpired(cmd, 10)
-        if cmd[0] == "systemd-cat":
-            log_messages.append(" ".join(cmd))
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    # Must not raise
-    timed_out = wdog.restart_unit("orchestrator-dark-factory.service")
-
-    systemctl_cmds = [c for c in calls if c[0] == "systemctl"]
-    verbs = [c[2] for c in systemctl_cmds]
-    assert "restart" in verbs, "restart must be called even after reset-failed timeout"
-    assert len(log_messages) >= 1, "reset-failed timeout must be logged via log()"
-    assert timed_out == ("reset-failed",)
-
-
-def test_restart_unit_handles_restart_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """restart_unit must not raise if systemctl restart --no-block times out."""
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-
-    def fake_run(cmd, **kwargs):
-        if cmd[:3] == ["systemctl", "--user", "restart"]:
-            raise subprocess.TimeoutExpired(cmd, 45)
-        if cmd[0] == "systemd-cat":
-            log_messages.append(" ".join(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    # Must not raise
-    timed_out = wdog.restart_unit("orchestrator-dark-factory.service")
-
-    assert len(log_messages) >= 1, "restart timeout must be logged via log()"
-    assert timed_out == ("restart",)
-
-
-def test_restart_unit_reports_no_timed_out_phases_when_clean(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    wdog = _load_watchdog()
-    monkeypatch.setattr(
-        subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "", "")
-    )
-    assert wdog.restart_unit("fused-memory.service") == ()
-
-
-def test_restart_unit_reports_every_timed_out_phase(monkeypatch: pytest.MonkeyPatch) -> None:
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        if cmd[0] == "systemctl":
-            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog.restart_unit("fused-memory.service") == ("reset-failed", "restart")
-
-
-_TIMED_OUT_PHASES = ("reset-failed", "restart")
+def _both_phases_timed_out(unit: str) -> ReviveOutcome:
+    return revive_outcome(unit, timed_out=(Phase.RESET_FAILED, Phase.RESTART))
 
 
 def _restart_closing_lines(logged: list[str], unit: str) -> list[str]:
@@ -483,14 +337,10 @@ def _restart_closing_lines(logged: list[str], unit: str) -> list[str]:
 
 
 def _assert_restart_closed_unconfirmed(logged: list[str], unit: str) -> None:
-    """A timed-out restart closes with a qualified line, never a bare 'issued'."""
+    """A timed-out restart closes with its outcome's qualified line, never a bare 'issued'."""
     closing = _restart_closing_lines(logged, unit)
-    assert len(closing) == 1, f"expected one closing line for {unit}: {logged}"
-    assert closing[0] != f"{unit} restart issued", (
-        f"a timed-out restart must not close with the unqualified line: {logged}"
-    )
-    assert ", ".join(_TIMED_OUT_PHASES) in closing[0]
-    assert "timed out" in closing[0]
+    assert closing == [_both_phases_timed_out(unit).describe()], logged
+    assert "reset-failed, restart timed out" in closing[0]
     assert "unconfirmed" in closing[0]
 
 
@@ -500,7 +350,7 @@ def _drive_main_restart_of_df(
     _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
     monkeypatch.setenv("ORCH_FLEET_LEASE", str(tmp_path / "absent-lease.json"))
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     return logged
 
 
@@ -520,7 +370,7 @@ def test_main_closes_a_timed_out_restart_as_unconfirmed(
 ) -> None:
     wdog = _load_watchdog()
     logged = _drive_main_restart_of_df(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "restart_unit", lambda _u: _TIMED_OUT_PHASES)
+    monkeypatch.setattr(wdog, "restart_unit", _both_phases_timed_out)
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -533,7 +383,7 @@ def _drive_liveness_pass_to_restart(
     threshold = wdog.FM_LIVENESS_STREAK_THRESHOLD
     _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * threshold)
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     return logged
 
 
@@ -555,12 +405,190 @@ def test_liveness_pass_closes_a_timed_out_restart_as_unconfirmed(
 ) -> None:
     wdog = _load_watchdog()
     logged = _drive_liveness_pass_to_restart(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "restart_unit", lambda _u: _TIMED_OUT_PHASES)
+    monkeypatch.setattr(wdog, "restart_unit", _both_phases_timed_out)
 
     for _ in range(wdog.FM_LIVENESS_STREAK_THRESHOLD):
         wdog.fused_memory_liveness_pass()
 
     _assert_restart_closed_unconfirmed(logged, wdog.FUSED_MEMORY_UNIT)
+
+
+# ---------------------------------------------------------------------------
+# Host-reader wiring (S24 β): the helpers read systemd through
+# scripts/_systemd.py::Systemd, whose parsing and failure rules are pinned in
+# tests/scripts/test_systemd_host.py. These drive the watchdog's real code path
+# through a patched subprocess.run.
+# ---------------------------------------------------------------------------
+
+
+def _systemctl_run(
+    *, reset_failed: int | None = 0, restart: int | None = 0
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    """A subprocess.run answering the two revive phases; None raises TimeoutExpired.
+
+    Every ``show`` reports a loaded unit, so the revive's socket probe keeps the
+    socket in its ``reset-failed``.
+    """
+
+    def fake_run(cmd, **kwargs):
+        rc = {"reset-failed": reset_failed, "restart": restart}.get(cmd[2], 0)
+        if rc is None:
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
+        stdout = "LoadState=loaded\n" if cmd[2] == "show" else ""
+        return subprocess.CompletedProcess(cmd, rc, stdout=stdout, stderr="")
+
+    return fake_run
+
+
+def test_a_timed_out_start_probe_is_journalled_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INV-11: the probe's None is no longer silent (its allowlist entry is retired)."""
+    wdog = _load_watchdog()
+    lines: list[str] = []
+    unit = "orchestrator-dark-factory.service"
+
+    def fake_run(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout", 0))
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(wdog, "log", recording_journal(lines))
+
+    assert wdog._unit_start_elapsed_secs(unit) is None
+    assert len(lines) == 1, lines
+    assert lines[0].startswith("WARNING: ")
+    assert f"systemctl --user show {unit}" in lines[0]
+    assert "ExecMainStartTimestampMonotonic" in lines[0]
+    assert "timeout" in lines[0]
+
+
+def test_restart_unit_returns_the_revive_outcome(monkeypatch: pytest.MonkeyPatch) -> None:
+    wdog = _load_watchdog()
+    calls: list[list[str]] = []
+    fake_run = _systemctl_run(restart=None)
+
+    def recording_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return fake_run(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
+
+    outcome = wdog.restart_unit(_DF_UNIT)
+
+    assert isinstance(outcome, ReviveOutcome)
+    assert outcome.timed_out == (Phase.RESTART,)
+    df_socket = _DF_UNIT.replace(".service", ".socket")
+    assert calls == [
+        ["systemctl", "--user", "show", df_socket, "--timestamp=unix", "-p", "LoadState"],
+        ["systemctl", "--user", "reset-failed", _DF_UNIT, df_socket],
+        ["systemctl", "--user", "restart", "--no-block", _DF_UNIT],
+    ]
+
+
+_REAL_REVIVE_CASES = pytest.mark.parametrize(
+    ("phases", "expected_phases"),
+    [
+        ({"restart": None}, ((Phase.RESTART,), ())),
+        ({"reset_failed": 1}, ((), (Phase.RESET_FAILED,))),
+    ],
+    ids=["restart-timed-out", "reset-failed-non-zero"],
+)
+
+
+@_REAL_REVIVE_CASES
+def test_main_closes_a_real_revive_with_its_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    phases: dict[str, int | None],
+    expected_phases: tuple[tuple[Phase, ...], tuple[Phase, ...]],
+) -> None:
+    wdog = _load_watchdog()
+    real_restart_unit = wdog.restart_unit
+    logged = _drive_main_restart_of_df(wdog, monkeypatch, tmp_path)
+    monkeypatch.setattr(wdog, "restart_unit", real_restart_unit)
+    monkeypatch.setattr(subprocess, "run", _systemctl_run(**phases))
+
+    wdog.main(read_status=_healthy_restart_status)
+
+    expected = ReviveOutcome(_DF_UNIT, *expected_phases)
+    assert _restart_closing_lines(logged, _DF_UNIT) == [expected.describe()]
+
+
+@_REAL_REVIVE_CASES
+def test_liveness_pass_closes_a_real_revive_with_its_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    phases: dict[str, int | None],
+    expected_phases: tuple[tuple[Phase, ...], tuple[Phase, ...]],
+) -> None:
+    wdog = _load_watchdog()
+    real_restart_unit = wdog.restart_unit
+    logged = _drive_liveness_pass_to_restart(wdog, monkeypatch, tmp_path)
+    monkeypatch.setattr(wdog, "restart_unit", real_restart_unit)
+    monkeypatch.setattr(subprocess, "run", _systemctl_run(**phases))
+
+    for _ in range(wdog.FM_LIVENESS_STREAK_THRESHOLD):
+        wdog.fused_memory_liveness_pass()
+
+    unit = wdog.FUSED_MEMORY_UNIT
+    expected = ReviveOutcome(unit, *expected_phases)
+    assert _restart_closing_lines(logged, unit) == [expected.describe()]
+
+
+def _registered_argv(
+    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, delegate: str
+) -> list[str]:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
+    getattr(wdog, delegate)()
+    assert len(calls) == 1, calls
+    return calls[0]
+
+
+def test_the_fm_delegate_registers_a_byte_identical_systemd_run_argv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wdog = _load_watchdog()
+    restart_script = os.path.join(
+        os.path.dirname(os.path.abspath(WATCHDOG_PATH)), "restart-fused-memory.sh"
+    )
+    stamp = (
+        f"{shlex.quote(sys.executable)} {shlex.quote(os.path.abspath(WATCHDOG_PATH))}"
+        " --stamp-fm-deploy-clock"
+    )
+    assert _registered_argv(wdog, monkeypatch, "_delegate_fm_restart") == [
+        "systemd-run",
+        "--user",
+        "--collect",
+        "--no-block",
+        f"--setenv=FM_DEPLOY_CLOCK={wdog.FM_DEPLOY_CLOCK_PATH}",
+        "--unit=fm-staleness-redeploy.service",
+        "/bin/bash",
+        "-c",
+        f"{shlex.quote(restart_script)} --drain && {stamp}",
+    ]
+
+
+def test_the_fleet_delegate_registers_a_byte_identical_systemd_run_argv(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wdog = _load_watchdog()
+    assert _registered_argv(wdog, monkeypatch, "_delegate_fleet_restart") == [
+        "systemd-run",
+        "--user",
+        "--collect",
+        "--no-block",
+        "--unit=orch-fleet-staleness-redeploy.service",
+        os.path.join(wdog.REPO_DIR, "scripts", "restart-all-orchestrators.sh"),
+        "--drain",
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -595,54 +623,6 @@ def test_elapsed_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result == pytest.approx(300.0)
 
 
-def test_elapsed_nonzero_rc_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs returns None when systemctl exits non-zero."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_systemctl_show_result("5000000", rc=1)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_elapsed_secs("some.service") is None
-
-
-def test_elapsed_unparseable_value_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs returns None when the property value is not an int."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_systemctl_show_result("notanint", rc=0)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_elapsed_secs("some.service") is None
-
-
-def test_elapsed_zero_sentinel_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs returns None for the zero sentinel (unit never started)."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_systemctl_show_result("0", rc=0)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_elapsed_secs("some.service") is None
-
-
-def test_elapsed_clock_failure_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs returns None when clock_gettime raises OSError."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_systemctl_show_result("5000000", rc=0)
-
-    def fake_clock_gettime(clk_id):
-        raise OSError("clock unavailable")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.time, "clock_gettime", fake_clock_gettime)
-    assert wdog._unit_start_elapsed_secs("some.service") is None
-
-
 def test_elapsed_clamp_future_start_returns_zero(monkeypatch: pytest.MonkeyPatch) -> None:
     """_unit_start_elapsed_secs clamps to 0.0 when start_us/1e6 > now (max(0,…))."""
     wdog = _load_watchdog()
@@ -661,48 +641,6 @@ def test_elapsed_clamp_future_start_returns_zero(monkeypatch: pytest.MonkeyPatch
 
     result = wdog._unit_start_elapsed_secs("some.service")
     assert result == pytest.approx(0.0)
-
-
-def test_elapsed_empty_stdout_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs returns None when stdout has no '=' line."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_elapsed_secs("some.service") is None
-
-
-def test_elapsed_systemctl_timeout_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs returns None when the systemctl call times out.
-
-    subprocess.TimeoutExpired from the timeout=5 call is the most likely real-world
-    failure mode (systemctl hung).  The outer except Exception guard must convert it
-    to None so callers treat the grace window as not applicable and proceed to probe.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_elapsed_secs("some.service") is None
-
-
-def test_elapsed_systemctl_not_found_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_elapsed_secs returns None when systemctl binary is not found.
-
-    FileNotFoundError (systemctl absent) must be absorbed by the outer except
-    Exception guard and converted to None so callers proceed to probe normally.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "systemctl")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_elapsed_secs("some.service") is None
 
 
 # ---------------------------------------------------------------------------
@@ -884,20 +822,14 @@ def test_main_restarts_only_failed_probe(monkeypatch: pytest.MonkeyPatch) -> Non
         # 8102 (df) fails, 8100 (reify) is fine
         return port != 8102
 
-    def fake_restart(unit: str) -> None:
-        restarted.append(unit)
-
-    def fake_log(msg: str) -> None:
-        pass
-
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
     monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", fake_restart)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     # reify's port is up, so main() also consults ActiveState for it (module
     # docstring) — stub it 'active' so this test never touches real systemd.
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "log", fake_log)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -917,18 +849,12 @@ def test_main_logs_each_action(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_probe(port: int) -> bool:
         return port != 8102  # df probe fails
 
-    def fake_restart(unit: str) -> None:
-        pass
-
-    def fake_log(msg: str) -> None:
-        log_messages.append(msg)
-
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
     monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", fake_restart)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive([]))
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "log", fake_log)
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -956,17 +882,11 @@ def test_main_isolates_per_unit_failure(monkeypatch: pytest.MonkeyPatch) -> None
             raise RuntimeError("ss exploded")
         return False  # reify probe also fails → should trigger restart
 
-    def fake_restart(unit: str) -> None:
-        restarted.append(unit)
-
-    def fake_log(msg: str) -> None:
-        pass
-
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
     monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", fake_restart)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "log", fake_log)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     # Must not raise
     wdog.main(read_status=_healthy_restart_status)
@@ -993,13 +913,10 @@ def test_main_skips_probe_in_grace_window(monkeypatch: pytest.MonkeyPatch) -> No
         probed.append(port)
         return True
 
-    def fake_log(msg: str) -> None:
-        pass
-
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
     monkeypatch.setattr(wdog, "probe_port", fake_probe)
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "log", fake_log)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -1021,21 +938,15 @@ def test_main_probes_after_grace_window(monkeypatch: pytest.MonkeyPatch) -> None
         probed.append(port)
         return True  # listening — no restart needed
 
-    def fake_restart(unit: str) -> None:
-        restarted.append(unit)
-
-    def fake_log(msg: str) -> None:
-        pass
-
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
     monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", fake_restart)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     # Every port reads up, so main() also consults ActiveState per unit
     # (module docstring) — stub it 'active' so "no restart expected" holds
     # regardless of real systemd state.
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "log", fake_log)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -1063,9 +974,6 @@ def test_main_grace_window_skipped_when_elapsed_is_none(
         probed.append(port)
         return True
 
-    def fake_log(msg: str) -> None:
-        pass
-
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
     monkeypatch.setattr(wdog, "probe_port", fake_probe)
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
@@ -1074,81 +982,12 @@ def test_main_grace_window_skipped_when_elapsed_is_none(
     # call is never reachable from this test.
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
     monkeypatch.setattr(wdog, "restart_unit", lambda _u: pytest.fail("must not restart"))
-    monkeypatch.setattr(wdog, "log", fake_log)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
     assert len(probed) == len(wdog.WATCHED), (
         f"When elapsed is None, all watched ports must be probed; probed: {probed}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# is_unit_enabled() tests
-# ---------------------------------------------------------------------------
-
-
-def test_is_unit_enabled_true_on_zero_exit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """is_unit_enabled returns True when ``systemctl is-enabled`` exits 0."""
-    wdog = _load_watchdog()
-
-    class _R:
-        returncode = 0
-
-    def fake_run(*_a, **_kw):
-        return _R()
-
-    monkeypatch.setattr(wdog.subprocess, "run", fake_run)
-    assert wdog.is_unit_enabled("orchestrator-reify.service") is True
-
-
-def test_is_unit_enabled_false_on_nonzero_exit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """is_unit_enabled returns False when ``systemctl is-enabled`` exits non-zero.
-
-    Non-zero is what ``disabled``/``masked``/unknown all return — the watchdog
-    must respect the disabled state and skip the unit.
-    """
-    wdog = _load_watchdog()
-
-    class _R:
-        returncode = 1
-
-    def fake_run(*_a, **_kw):
-        return _R()
-
-    monkeypatch.setattr(wdog.subprocess, "run", fake_run)
-    assert wdog.is_unit_enabled("orchestrator-reify.service") is False
-
-
-def test_is_unit_enabled_false_on_missing_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """is_unit_enabled returns False (skip) if systemctl isn't on PATH."""
-    wdog = _load_watchdog()
-    logged: list[str] = []
-
-    def fake_run(*_a, **_kw):
-        raise FileNotFoundError("systemctl")
-
-    monkeypatch.setattr(wdog.subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
-    assert wdog.is_unit_enabled("orchestrator-reify.service") is False
-    assert any("FileNotFoundError" in m for m in logged), (
-        "missing-systemctl path must emit a diagnostic"
-    )
-
-
-def test_is_unit_enabled_false_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """is_unit_enabled returns False (skip) if the systemctl call times out."""
-    wdog = _load_watchdog()
-    logged: list[str] = []
-
-    def fake_run(*_a, **_kw):
-        raise subprocess.TimeoutExpired(cmd="systemctl", timeout=5)
-
-    monkeypatch.setattr(wdog.subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
-    assert wdog.is_unit_enabled("orchestrator-reify.service") is False
-    assert any("TimeoutExpired" in m for m in logged), (
-        "timeout path must emit a diagnostic"
     )
 
 
@@ -1178,14 +1017,11 @@ def test_main_skips_disabled_unit_entirely(monkeypatch: pytest.MonkeyPatch) -> N
         probed.append(port)
         return False  # would normally trigger a restart
 
-    def fake_restart(unit: str) -> None:
-        restarted.append(unit)
-
     monkeypatch.setattr(wdog, "is_unit_enabled", fake_enabled)
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", fake_elapsed)
     monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "restart_unit", fake_restart)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -1199,91 +1035,6 @@ def test_main_skips_disabled_unit_entirely(monkeypatch: pytest.MonkeyPatch) -> N
     # reify is enabled → probed, and the failed probe triggers a restart
     assert probed == [8100]
     assert restarted == ["orchestrator-reify.service"]
-
-
-# ---------------------------------------------------------------------------
-# _unit_active_state() direct tests (task fm-socket-activation)
-# ---------------------------------------------------------------------------
-
-
-def test_unit_active_state_returns_stripped_value(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_state returns the trimmed --value output on a zero exit."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="inactive\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_state("orchestrator-dark-factory.service") == "inactive"
-
-
-def test_unit_active_state_queries_value_only(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_state must query ActiveState with --value, naming the unit."""
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    wdog._unit_active_state("orchestrator-dark-factory.service")
-
-    assert calls == [
-        [
-            "systemctl",
-            "--user",
-            "show",
-            "-p",
-            "ActiveState",
-            "--value",
-            "orchestrator-dark-factory.service",
-        ]
-    ]
-
-
-def test_unit_active_state_none_on_nonzero_exit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_state fails safe to None when systemctl exits non-zero."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such unit")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_state("orchestrator-dark-factory.service") is None
-
-
-def test_unit_active_state_none_on_blank_output(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_state fails safe to None on a zero exit with empty stdout."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_state("orchestrator-dark-factory.service") is None
-
-
-def test_unit_active_state_none_on_missing_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_state fails safe to None when systemctl isn't on PATH."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "systemctl")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_state("orchestrator-dark-factory.service") is None
-
-
-def test_unit_active_state_none_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_active_state fails safe to None when the systemctl call times out."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_active_state("orchestrator-dark-factory.service") is None
 
 
 # ---------------------------------------------------------------------------
@@ -1307,8 +1058,8 @@ def _wire_main_all_ports_up(
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
     monkeypatch.setattr(wdog, "_unit_active_state", active_state)
-    monkeypatch.setattr(wdog, "restart_unit", lambda u: restarted.append(u))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     return restarted
 
 
@@ -1381,8 +1132,8 @@ def test_main_does_not_query_active_state_when_the_port_is_down(
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "probe_port", lambda port: port != _DF_PORT)
     monkeypatch.setattr(wdog, "_unit_active_state", spy_active_state)
-    monkeypatch.setattr(wdog, "restart_unit", lambda u: restarted.append(u))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -1401,7 +1152,7 @@ def test_main_log_line_names_the_active_state_signal(monkeypatch: pytest.MonkeyP
     wdog = _load_watchdog()
     logged: list[str] = []
     _wire_main_all_ports_up(wdog, monkeypatch, active_state=lambda _u: "failed")
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -1426,8 +1177,8 @@ def test_main_port_down_log_line_is_unchanged(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(
         wdog, "_unit_active_state", lambda _u: pytest.fail("must not be queried")
     )
-    monkeypatch.setattr(wdog, "restart_unit", lambda _u: None)
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive([]))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -1446,7 +1197,8 @@ def test_main_port_down_log_line_is_unchanged(monkeypatch: pytest.MonkeyPatch) -
 # tests/scripts/test_watchdog_crash_loop.py; these pin its wiring into main().
 # ---------------------------------------------------------------------------
 
-_SHOW_RESTARTS_ARGV_TAIL = "--property=NRestarts,Result"
+# The property a restart-status show requests; fakes dispatch on it.
+_RESTARTS_PROP = "NRestarts"
 
 
 def _restart_rate_state() -> dict:
@@ -1480,33 +1232,12 @@ def test_unit_restart_status_parses_by_key_in_either_order(
     status = wdog._unit_restart_status(_DF_UNIT)
 
     assert status == wdog.UnitRestartStatus(n_restarts=7, result="start-limit-hit")
-    assert calls == [["systemctl", "--user", "show", _DF_UNIT, _SHOW_RESTARTS_ARGV_TAIL]]
-
-
-@pytest.mark.parametrize(
-    ("fake", "expected"),
-    [
-        (_fake_show("Result=success\nNRestarts=3\n", returncode=1)[0], (None, None)),
-        (_fake_show(raises=FileNotFoundError("systemctl"))[0], (None, None)),
-        (
-            _fake_show(raises=subprocess.TimeoutExpired(["systemctl"], 5))[0],
-            (None, None),
-        ),
-        (_fake_show("Result=success\nNRestarts=lots\n")[0], (None, "success")),
-        (_fake_show("Result=\nNRestarts=4\n")[0], (4, None)),
-    ],
-    ids=["nonzero-rc", "no-systemctl", "timeout", "bad-nrestarts", "empty-result"],
-)
-def test_unit_restart_status_fails_soft(
-    monkeypatch: pytest.MonkeyPatch, fake, expected: tuple[int | None, str | None]
-) -> None:
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog.subprocess, "run", fake)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
-
-    status = wdog._unit_restart_status(_DF_UNIT)
-
-    assert (status.n_restarts, status.result) == expected
+    assert calls == [
+        [
+            "systemctl", "--user", "show", _DF_UNIT, "--timestamp=unix",
+            "-p", "NRestarts", "-p", "Result",
+        ]
+    ]
 
 
 def _recording_restart_status_reader():
@@ -1528,7 +1259,7 @@ def test_main_samples_every_unit_inside_the_grace_window(
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 30.0)
     monkeypatch.setattr(wdog, "probe_port", lambda _p: pytest.fail("inside grace"))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=reader)
 
@@ -1543,7 +1274,7 @@ def test_main_samples_a_disabled_unit(monkeypatch: pytest.MonkeyPatch) -> None:
     reads, reader = _recording_restart_status_reader()
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: False)
     monkeypatch.setattr(wdog, "probe_port", lambda _p: pytest.fail("disabled"))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=reader)
 
@@ -1615,10 +1346,10 @@ def _wire_start_limit(
     def fake_run(argv, **_kwargs):
         calls.append(list(argv))
         stdout = ""
-        if _SHOW_RESTARTS_ARGV_TAIL in argv:
+        if _RESTARTS_PROP in argv:
             stdout = f"Result={result}\nNRestarts=10\n"
         elif "ActiveState" in argv:
-            stdout = f"{active_state}\n"
+            stdout = f"ActiveState={active_state}\n"
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
     logged: list[str] = []
@@ -1627,7 +1358,7 @@ def _wire_start_limit(
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
     monkeypatch.setattr(wdog, "probe_port", lambda _p: port_up)
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     return calls, logged, uv
 
 
@@ -1710,7 +1441,7 @@ def test_main_still_revives_a_unit_that_failed_with_any_other_result(
     wdog = _load_watchdog()
     _wire_start_limit(wdog, monkeypatch, tmp_path, result="exit-code", port_up=False)
     restarted: list[str] = []
-    monkeypatch.setattr(wdog, "restart_unit", restarted.append)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
 
     wdog.main()
 
@@ -1753,8 +1484,8 @@ def _wire_revive_cap(
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "probe_port", lambda port: port not in down_ports)
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: active_state)
-    monkeypatch.setattr(wdog, "restart_unit", restarted.append)
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     return restarted, logged, clock
 
 
@@ -1973,82 +1704,6 @@ _LIST_UNITS_SIX = (
 )
 
 
-def test_enumerate_running_units_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_enumerate_running_units returns the first field of each list-units line, in order."""
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, stdout=_LIST_UNITS_SIX, stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog._enumerate_running_units()
-
-    assert result == [
-        "orchestrator-dark-factory.service",
-        "orchestrator-reify.service",
-        "orchestrator-my-solar-challenge.service",
-        "orchestrator-know-live.service",
-        "orchestrator-autopilot-video.service",
-        "orchestrator-solar-challenge-platform.service",
-    ]
-    assert len(calls) == 1, f"Expected exactly one systemctl call, got {calls}"
-    assert calls[0] == [
-        "systemctl",
-        "--user",
-        "list-units",
-        "orchestrator-*.service",
-        "--state=running",
-        "--no-legend",
-        "--plain",
-    ]
-
-
-def test_enumerate_running_units_empty_on_nonzero_rc(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_enumerate_running_units returns [] when systemctl exits non-zero."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 1, stdout=_LIST_UNITS_SIX, stderr="error")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._enumerate_running_units() == []
-
-
-def test_enumerate_running_units_empty_on_missing_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_enumerate_running_units returns [] when systemctl binary is not found."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "systemctl")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._enumerate_running_units() == []
-
-
-def test_enumerate_running_units_empty_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_enumerate_running_units returns [] when the systemctl call times out."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._enumerate_running_units() == []
-
-
-def test_enumerate_running_units_empty_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_enumerate_running_units returns [] when no orchestrator units are running."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._enumerate_running_units() == []
-
-
 def test_enumerate_running_units_excludes_self(monkeypatch: pytest.MonkeyPatch) -> None:
     """_enumerate_running_units must never return the watchdog's own unit.
 
@@ -2084,116 +1739,6 @@ def test_enumerate_running_units_excludes_self(monkeypatch: pytest.MonkeyPatch) 
         "orchestrator-autopilot-video.service",
         "orchestrator-solar-challenge-platform.service",
     ], f"Non-self units must be preserved in order; got {result}"
-
-
-# ---------------------------------------------------------------------------
-# _unit_start_epoch tests
-# ---------------------------------------------------------------------------
-
-
-def _make_start_epoch_result(value: str, rc: int = 0) -> subprocess.CompletedProcess:
-    """Build a fake `systemctl show --timestamp=unix -p ExecMainStartTimestamp` result."""
-    stdout = f"ExecMainStartTimestamp={value}\n"
-    return subprocess.CompletedProcess(["systemctl"], rc, stdout=stdout, stderr="")
-
-
-def test_unit_start_epoch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_epoch parses the '@<epoch>' realtime value to an int."""
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-
-    def fake_run(cmd, **kwargs):
-        calls.append(list(cmd))
-        return _make_start_epoch_result("@1782996274")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    result = wdog._unit_start_epoch("orchestrator-dark-factory.service")
-
-    assert result == 1782996274
-    assert isinstance(result, int)
-    assert len(calls) == 1, f"Expected exactly one systemctl call, got {calls}"
-    argv = calls[0]
-    assert "--timestamp=unix" in argv
-    assert "--property=ExecMainStartTimestamp" in argv or (
-        "-p" in argv and "ExecMainStartTimestamp" in argv
-    ), f"argv must request ExecMainStartTimestamp: {argv}"
-
-
-def test_unit_start_epoch_nonzero_rc_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_epoch returns None when systemctl exits non-zero."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_start_epoch_result("@1782996274", rc=1)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_epoch("some.service") is None
-
-
-def test_unit_start_epoch_empty_value_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_epoch returns None when the property value is empty."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_start_epoch_result("")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_epoch("some.service") is None
-
-
-def test_unit_start_epoch_zero_sentinel_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_epoch returns None for the '@0' sentinel (unit never started)."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_start_epoch_result("@0")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_epoch("some.service") is None
-
-
-def test_unit_start_epoch_unparseable_value_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_epoch returns None when the value is not an int."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return _make_start_epoch_result("@notanint")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_epoch("some.service") is None
-
-
-def test_unit_start_epoch_no_equals_line_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_epoch returns None when stdout has no '=' line."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        return subprocess.CompletedProcess(cmd, 0, stdout="\n", stderr="")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_epoch("some.service") is None
-
-
-def test_unit_start_epoch_missing_binary_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_epoch returns None when systemctl binary is not found."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "systemctl")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_epoch("some.service") is None
-
-
-def test_unit_start_epoch_timeout_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_unit_start_epoch returns None when the systemctl call times out."""
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    assert wdog._unit_start_epoch("some.service") is None
 
 
 # ---------------------------------------------------------------------------
@@ -2304,75 +1849,6 @@ def test_newest_watched_commit_epoch_timeout_returns_none(
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert wdog._newest_watched_commit_epoch() is None
-
-
-# ---------------------------------------------------------------------------
-# _JournalLog.warning() fail-soft swallow tests (follow-up from esc-2032-2)
-#
-# _JournalLog.warning() routes through the module-level log() helper and is
-# itself wrapped in `contextlib.suppress(Exception)` so a journald-write failure
-# can never convert a probe's return-None contract into a raised exception.
-# These tests monkeypatch log() to raise, then force each probe into its
-# broad-except branch (where logger.warning(...) is actually invoked) and
-# assert the probe still returns None with nothing propagating.
-# ---------------------------------------------------------------------------
-
-
-def test_unit_start_epoch_warning_log_failure_is_swallowed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_unit_start_epoch returns None (no raise) when its except-block's
-    logger.warning(...) call hits a log() that itself raises.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise RuntimeError("boom: systemctl subprocess exploded")
-
-    def fake_log(msg):
-        raise FileNotFoundError(2, "No such file or directory", "systemd-cat")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", fake_log)
-
-    assert wdog._unit_start_epoch("some.service") is None
-
-
-def test_newest_watched_commit_epoch_warning_log_failure_is_swallowed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_newest_watched_commit_epoch returns None (no raise) when its
-    except-block's logger.warning(...) call hits a log() that itself raises.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise RuntimeError("boom: git subprocess exploded")
-
-    def fake_log(msg):
-        raise OSError("journald socket unavailable")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", fake_log)
-
-    assert wdog._newest_watched_commit_epoch() is None
-
-
-def test_journal_log_warning_swallows_log_failure_directly(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """_JournalLog().warning(...) itself returns None without raising when
-    the underlying log() helper raises — the fail-soft guarantee in isolation,
-    independent of any calling probe.
-    """
-    wdog = _load_watchdog()
-
-    def fake_log(msg):
-        raise FileNotFoundError(2, "No such file or directory", "systemd-cat")
-
-    monkeypatch.setattr(wdog, "log", fake_log)
-
-    assert wdog._JournalLog().warning("x") is None
 
 
 # ---------------------------------------------------------------------------
@@ -2940,7 +2416,7 @@ def test_staleness_pass_core(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda u: pytest.fail(f"staleness_pass must delegate, not call restart_unit for {u}"),
     )
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.staleness_pass()
 
@@ -2989,7 +2465,7 @@ def test_staleness_pass_isolates_per_unit_exception(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", fake_start_epoch)
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     # Must not raise
     wdog.staleness_pass()
@@ -3048,7 +2524,7 @@ def test_staleness_pass_skips_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -3079,7 +2555,7 @@ def test_staleness_pass_skips_startup_grace(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -3113,7 +2589,7 @@ def test_staleness_pass_none_elapsed_does_not_block_restart(
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -3148,8 +2624,8 @@ def test_staleness_pass_commit_grace(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch - 100)  # stale
-    monkeypatch.setattr(wdog, "restart_unit", lambda u: restarted.append(u))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -3185,7 +2661,7 @@ def test_staleness_pass_delegates_exactly_once_for_multiple_stale_units(
         lambda u: pytest.fail(f"staleness_pass must never call restart_unit directly for {u}"),
     )
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -3215,7 +2691,7 @@ def test_staleness_pass_delegates_zero_times_when_all_fresh(
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_unit_start_epoch", lambda _u: commit_epoch + 100)  # fresh
     monkeypatch.setattr(wdog, "_delegate_fleet_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -3276,7 +2752,7 @@ def test_delegate_fleet_restart_swallows_timeout(monkeypatch: pytest.MonkeyPatch
         raise subprocess.TimeoutExpired(cmd, 10)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     # Must not raise
     wdog._delegate_fleet_restart()
@@ -3293,7 +2769,7 @@ def test_delegate_fleet_restart_swallows_missing_binary(monkeypatch: pytest.Monk
         raise FileNotFoundError(2, "No such file or directory", "systemd-run")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     # Must not raise
     wdog._delegate_fleet_restart()
@@ -3360,7 +2836,7 @@ def test_staleness_pass_skips_when_within_fleet_deploy_min_interval(
         "restart_unit",
         lambda u: pytest.fail("must not restart_unit when the fleet-deploy gate is closed"),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.staleness_pass()
 
@@ -3398,7 +2874,7 @@ def test_staleness_pass_suppresses_skip_log_outside_log_bucket(
         "_newest_watched_commit_epoch",
         lambda: pytest.fail("must not be consulted when the fleet-deploy gate is closed"),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.staleness_pass()
 
@@ -3450,7 +2926,7 @@ def test_staleness_pass_suppresses_head_start_skip_log_outside_log_bucket(
         "_enumerate_running_units",
         lambda: pytest.fail("must not enumerate while the head start is running"),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.staleness_pass()
 
@@ -3493,7 +2969,7 @@ def _count_head_start_skip_lines(
     monkeypatch.setattr(wdog, f"_within_{tier}_deploy_min_interval", lambda: False)
     monkeypatch.setattr(wdog, f"_within_{tier}_staleness_head_start", lambda: True)
     monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     now = {"t": window_start + tick_phase}
     monkeypatch.setattr(wdog.time, "time", lambda: now["t"])
@@ -3516,7 +2992,7 @@ def _head_start_skip_line_emitted_at(
     monkeypatch.setattr(wdog, "_within_fleet_deploy_min_interval", lambda: False)
     monkeypatch.setattr(wdog, "_within_fleet_staleness_head_start", lambda: True)
     monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
     monkeypatch.setattr(wdog.time, "time", lambda: when)
     wdog.staleness_pass()
     return bool(log_messages)
@@ -3667,7 +3143,7 @@ def test_staleness_pass_proceeds_when_fleet_deploy_gate_open(
     monkeypatch.setattr(wdog, "_newest_watched_commit_epoch", lambda: commit_epoch)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "_enumerate_running_units", fake_enumerate)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -3842,8 +3318,8 @@ def test_main_liveness_unaffected_by_fleet_deploy_gate(monkeypatch: pytest.Monke
     # for them (module docstring) — stub 'active' so this test never touches
     # real systemd.
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "restart_unit", lambda u: restarted.append(u))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -3914,7 +3390,7 @@ def _fleet_fake_run(
             rc = 0 if enabled.get(unit, True) else 1
             return subprocess.CompletedProcess(cmd, rc, stdout="", stderr="")
         if cmd[:3] == ["systemctl", "--user", "show"] and (
-            "--property=ExecMainStartTimestampMonotonic" in cmd
+            "ExecMainStartTimestampMonotonic" in cmd
         ):
             unit = cmd[3]
             secs = elapsed_secs.get(unit, 300.0)
@@ -4149,10 +3625,7 @@ def test_staleness_pass_e2e_disabled_unit_not_restarted(monkeypatch: pytest.Monk
         for c in recorded_calls
         if c[:3] == ["systemctl", "--user", "show"]
         and c[3] == unit
-        and (
-            "--property=ExecMainStartTimestampMonotonic" in c
-            or "--timestamp=unix" in c
-        )
+        and {"ExecMainStartTimestampMonotonic", "ExecMainStartTimestamp"} & set(c)
     ]
     assert staleness_show_calls == [], (
         f"is-enabled=False must short-circuit before any staleness-comparison "
@@ -4562,7 +4035,7 @@ def test_report_merge_idle_degrades_to_unknown_when_the_heartbeat_lookup_raises(
     arm_failure(monkeypatch)
 
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda msg: logged.append(msg))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     exit_code = wdog.report()
 
@@ -4688,7 +4161,7 @@ def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
                 f"{u} loaded active running desc\n" for u in (looping, stuck, unreadable)
             )
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-        if cmd[:3] == ["systemctl", "--user", "show"] and _SHOW_RESTARTS_ARGV_TAIL in cmd:
+        if cmd[:3] == ["systemctl", "--user", "show"] and _RESTARTS_PROP in cmd:
             unit = cmd[3]
             if unit not in restart_answers:
                 return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="no such unit")
@@ -4702,10 +4175,16 @@ def test_report_restarts_column_sits_left_of_verdict_and_stays_read_only(
         pytest.fail(f"unexpected subprocess.run call inside report(): {cmd}")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    journal: list[str] = []
+    monkeypatch.setattr(wdog, "log", recording_journal(journal))
 
     exit_code = wdog.report()
 
     assert exit_code == 0, "staleness alone decides the exit code"
+    warnings = [line for line in journal if line.startswith("WARNING: ")]
+    assert len(warnings) == 1 and unreadable in warnings[0] and "no such unit" in warnings[0], (
+        f"the one unreadable NRestarts/Result probe journals one WARNING naming it: {journal}"
+    )
     lines = capsys.readouterr().out.splitlines()
     header = next(line for line in lines if line.startswith("UNIT"))
     assert "RESTARTS" in header
@@ -6085,8 +5564,8 @@ def test_boundary7_liveness_during_window_does_not_stamp_clock(
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "probe_port", lambda port: port != 8102)  # df probe fails (down)
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "restart_unit", lambda u: restarted.append(u))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -6698,7 +6177,7 @@ def test_liveness_verdict_healthy_when_backing_store_degraded(
     monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
     # probe_health()'s no-response branch calls log(), which shells out to
     # `systemd-cat`; no-op it so this test stays hermetic.
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     _install_url_dispatching_urlopen(
         wdog,
         monkeypatch,
@@ -6722,7 +6201,7 @@ def test_liveness_verdict_wedged_when_alive_unanswered(
     """
     wdog = _load_watchdog()
     monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     _install_url_dispatching_urlopen(
         wdog,
         monkeypatch,
@@ -6803,8 +6282,8 @@ def test_liveness_pass_revives_on_port_down(
         "probe_health",
         lambda *a, **k: pytest.fail("probe_health must not run when port is down"),
     )
-    monkeypatch.setattr(wdog, "restart_unit", lambda unit: restarted.append(unit))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
     monkeypatch.setattr(
         wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness_clock.json")
@@ -6845,8 +6324,8 @@ def test_liveness_pass_no_restart_when_healthy(
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
     monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
     monkeypatch.setattr(wdog, "probe_health", fake_probe_health)
-    monkeypatch.setattr(wdog, "restart_unit", lambda unit: restarted.append(unit))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     # A healthy verdict CLEARS the streak file — point it at tmp so this test
     # can never unlink the real data/fused-memory/ state.
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
@@ -6877,8 +6356,8 @@ def test_liveness_pass_restarts_when_wedged(
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
     monkeypatch.setattr(wdog, "probe_port", lambda _port: True)
     monkeypatch.setattr(wdog, "probe_health", lambda *a, **k: False)
-    monkeypatch.setattr(wdog, "restart_unit", lambda unit: restarted.append(unit))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
     monkeypatch.setattr(
         wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness_clock.json")
@@ -6904,8 +6383,8 @@ def test_liveness_pass_skips_disabled_unit(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: False)
     monkeypatch.setattr(wdog, "probe_port", lambda port: probed.append(port) or True)
-    monkeypatch.setattr(wdog, "restart_unit", lambda unit: restarted.append(unit))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_liveness_pass()
 
@@ -6926,8 +6405,8 @@ def test_liveness_pass_skips_probe_in_grace_window(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 30.0)
     monkeypatch.setattr(wdog, "probe_port", lambda port: probed.append(port) or True)
-    monkeypatch.setattr(wdog, "restart_unit", lambda unit: restarted.append(unit))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_liveness_pass()
 
@@ -6952,7 +6431,7 @@ def test_liveness_pass_isolates_exception(monkeypatch: pytest.MonkeyPatch) -> No
         raise RuntimeError("ss exploded")
 
     monkeypatch.setattr(wdog, "probe_port", fake_probe)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     # Must not raise
     wdog.fused_memory_liveness_pass()
@@ -7001,7 +6480,7 @@ def test_report_row_labels_alive_as_the_verdict_source(
         wdog, monkeypatch, {wdog.FUSED_MEMORY_ALIVE_URL: 200}
     )
     monkeypatch.setattr(wdog, "restart_unit", lambda u: pytest.fail(f"must never restart {u}"))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
     monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
     monkeypatch.setattr(wdog, "_read_fm_liveness_streak", lambda: None)
@@ -7063,7 +6542,7 @@ def test_report_row_fetches_alive_and_health_exactly_once_each(
     wdog = _load_watchdog()
     _fake_ss_run(monkeypatch)
     monkeypatch.setattr(wdog, "restart_unit", lambda u: pytest.fail(f"must never restart {u}"))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
     monkeypatch.setattr(wdog, "_read_fm_liveness_streak", lambda: None)
     monkeypatch.setattr(wdog, "_read_last_fm_liveness_restart_epoch", lambda: None)
@@ -7142,7 +6621,7 @@ def test_print_fused_memory_liveness_row(
         # probe_health()'s no-response branch calls log(), which itself
         # shells out to `systemd-cat` via subprocess.run — no-op it so
         # fake_run only ever sees the `ss` probe call it's built to handle.
-        monkeypatch.setattr(wdog, "log", lambda _m: None)
+        monkeypatch.setattr(wdog, "log", recording_journal([]))
         # The enriched row (step 16) also reads the fm deploy clock and the
         # recon-busy verdict; stub both so this liveness-focused test neither
         # hits a real socket for recon-busy nor depends on a real clock file.
@@ -7188,7 +6667,7 @@ def test_print_fused_memory_liveness_row_survives_verdict_exception(
     monkeypatch.setattr(wdog, "_read_last_fm_deploy_epoch", lambda: None)
     monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     # Must not raise.
     wdog._print_fused_memory_liveness()
@@ -7324,13 +6803,13 @@ def test_fused_memory_recon_busy_verdict_unknown_on_fetch_exception(
         raise ConnectionRefusedError("connection refused")
 
     monkeypatch.setattr(wdog.urllib.request, "urlopen", fake_urlopen)
-    warnings: list[str] = []
-    monkeypatch.setattr(
-        wdog.logger, "warning", lambda m, *a, **k: warnings.append(str(m))
-    )
+    lines: list[str] = []
+    monkeypatch.setattr(wdog, "log", recording_journal(lines))
 
     assert wdog._fused_memory_recon_busy_verdict() == "unknown"
+    warnings = [line for line in lines if line.startswith("WARNING: ")]
     assert warnings, "the swallowed fetch exception must be logged"
+    assert any("connection refused" in w for w in warnings), warnings
 
 
 def _isolate_fm_liveness_state(
@@ -7449,7 +6928,7 @@ def test_print_fused_memory_liveness_row_enriched_stays_read_only(
     monkeypatch.setattr(
         wdog, "restart_unit", lambda u: pytest.fail(f"must never restart {u}")
     )
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     monkeypatch.setattr(wdog, "_fused_memory_recon_busy_verdict", lambda: "idle")
 
     _isolate_fm_liveness_state(wdog, monkeypatch, tmp_path)
@@ -7766,7 +7245,7 @@ def test_newest_fm_watched_commit_epoch_broad_error_returns_none_and_warns(
         raise RuntimeError("boom: git subprocess exploded")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     assert wdog._newest_fm_watched_commit_epoch() is None
     assert any("WARNING" in m for m in logged), (
@@ -8272,7 +7751,7 @@ def test_delegate_fm_restart_swallows_timeout(monkeypatch: pytest.MonkeyPatch) -
         raise subprocess.TimeoutExpired(cmd, 10)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     # Must not raise
     wdog._delegate_fm_restart()
@@ -8289,7 +7768,7 @@ def test_delegate_fm_restart_swallows_missing_binary(monkeypatch: pytest.MonkeyP
         raise FileNotFoundError(2, "No such file or directory", "systemd-run")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     # Must not raise
     wdog._delegate_fm_restart()
@@ -8389,7 +7868,7 @@ def test_registration_happy_path_probes_nothing_and_reports_no_failure(
     monkeypatch.setattr(
         subprocess, "run", _registration_run(calls, register_rc=0, register_stderr=banner)
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     getattr(wdog, delegate)()
 
@@ -8416,7 +7895,7 @@ def test_registration_collision_reports_the_redeploy_as_in_flight(
         "run",
         _registration_run(calls, register_rc=1, probe_stdout="active\n", probe_rc=0),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     getattr(wdog, delegate)()
 
@@ -8455,7 +7934,7 @@ def test_registration_failure_reports_the_exit_code_and_the_reason(
             probe_rc=4,
         ),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     getattr(wdog, delegate)()
 
@@ -8497,7 +7976,7 @@ def test_a_failure_with_nothing_captured_still_says_the_capture_was_empty(
             probe_rc=4,
         ),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     getattr(wdog, delegate)()
 
@@ -8528,7 +8007,7 @@ def test_a_successful_registration_with_no_banner_stays_silent(
     monkeypatch.setattr(
         subprocess, "run", _registration_run(calls, register_rc=0, register_stderr="")
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     getattr(wdog, delegate)()
 
@@ -8561,7 +8040,7 @@ def test_the_two_registration_outcomes_are_distinguishable(
                     calls, register_rc=1, probe_stdout=probe_stdout, probe_rc=probe_rc
                 ),
             )
-            mp.setattr(wdog, "log", lambda m: messages.append(m))
+            mp.setattr(wdog, "log", recording_journal(messages))
             getattr(wdog, delegate)()
         return messages, calls
 
@@ -8591,145 +8070,16 @@ def test_the_two_registration_outcomes_are_distinguishable(
     )
 
 
-# Every way the is-active probe can fail, stated ONCE. A future reader has to
-# consciously SHORTEN this list to re-open the hole it closes, which is what
-# makes it a drift pin rather than a restatement of the handler.
-#
-# The first two are the ones the probe originally enumerated — which is exactly
-# why the gap was invisible: the pin matched the handler instead of the
-# contract. The rest are the realistic escapes on a fork/exec under memory
-# pressure (PermissionError, OSError(ENOMEM)) and under `text=True` decoding
-# (UnicodeDecodeError, a ValueError subclass, not an OSError one at all).
-#
-# GOTCHA, measured: OSError's constructor maps errno onto a builtin subclass —
-# OSError(11, ...) actually constructs a BlockingIOError, OSError(1, ...) a
-# PermissionError; only OSError(12, ...) stays a bare OSError. So every param
-# carries an explicit id and every assertion is on BEHAVIOUR (no raise plus a
-# loud line), never on type(exc).__name__, or the subclass mapping could make
-# these tests lie about what they cover.
-_PROBE_ERRORS = [
-    pytest.param(
-        FileNotFoundError(2, "No such file or directory", "systemctl"), id="missing-binary"
-    ),
-    pytest.param(subprocess.TimeoutExpired("systemctl", 5), id="timeout"),
-    pytest.param(PermissionError(1, "Operation not permitted"), id="permission-denied"),
-    pytest.param(OSError(12, "Cannot allocate memory"), id="oserror-enomem"),
-    pytest.param(
-        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), id="decode-error"
-    ),
-]
-
-
-@pytest.mark.parametrize("probe_error", _PROBE_ERRORS)
-def test_the_is_active_probe_never_raises_and_falls_to_not_in_flight(
-    monkeypatch: pytest.MonkeyPatch, probe_error: BaseException
-) -> None:
-    """THE PRIMARY PIN: _unit_is_active owns the fail direction, so it states it.
-
-    Its docstring already promises that "a probe error here returns False,
-    which routes the caller to its LOUD branch" — unqualified, for ANY error.
-    A handler enumerating two exception classes honours that for two and
-    silently violates it for the rest, so this asserts the contract as written
-    rather than as implemented.
-    """
-    wdog = _load_watchdog()
-    log_messages: list[str] = []
-    unit = "orch-fleet-staleness-redeploy.service"
-
-    def fake_run(cmd, **kwargs):
-        raise probe_error
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
-
-    assert wdog._unit_is_active(unit) is False, (
-        "an unanswerable probe must fall to not-in-flight, which is the loud direction"
-    )
-    assert any(unit in m for m in log_messages), (
-        f"the probe must log its own inability, naming the unit: {log_messages}"
-    )
-
-
-# systemd's ActiveState vocabulary, split by whether it means "this unit has
-# not finished yet". Every OTHER probe stub in this suite pairs stdout with the
-# return code systemctl would really have emitted alongside it, which is
-# precisely why neither signal is pinned: with the two always agreeing, `return
-# result.returncode == 0` is observationally identical to the real
-# implementation.
-_ACTIVE_STATE_VOCABULARY = [
-    ("active", True),
-    ("activating", True),
-    ("reloading", True),
-    ("inactive", False),
-    ("deactivating", False),
-    ("failed", False),
-    ("unknown", False),
-    ("", False),
-]
-
-
-@pytest.mark.parametrize(("state", "in_flight"), _ACTIVE_STATE_VOCABULARY)
-@pytest.mark.parametrize("probe_rc", [0, 1, 3, 4])
-def test_the_is_active_probe_branches_on_the_state_not_the_return_code(
-    monkeypatch: pytest.MonkeyPatch, state: str, in_flight: bool, probe_rc: int
-) -> None:
-    """THE DISCRIMINATOR ITSELF, with the return code held independent.
-
-    Sweeping the rc across every state DISSOCIATES the two signals, which is
-    the only way this can distinguish the real implementation from an rc-only
-    one. It kills two regressions the rest of the suite cannot see: rewriting
-    the body as `result.returncode == 0`, and shrinking
-    UNIT_IN_FLIGHT_ACTIVE_STATES to {"active"}. Either would report a
-    transient redeploy unit observed mid-'activating' as "registration failed
-    with exit N" — a false alarm on exactly the journal line task item (5)
-    exists to make trustworthy, since `is-active` exits NON-ZERO while a unit
-    is still activating.
-    """
-    wdog = _load_watchdog()
-    calls: list[list[str]] = []
-    unit = "orch-fleet-staleness-redeploy.service"
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        _registration_run(calls, probe_stdout=f"{state}\n", probe_rc=probe_rc),
-    )
-
-    assert wdog._unit_is_active(unit) is in_flight, (
-        f"ActiveState {state!r} must read as in_flight={in_flight} whatever "
-        f"`is-active` exits with (rc={probe_rc})"
-    )
-    assert len(_probe_calls(calls)) == 1, f"exactly one probe must fire: {calls}"
-    assert unit in _probe_calls(calls)[0], f"the probe must name the unit: {calls}"
-
-
-def test_the_in_flight_states_are_exactly_systemds_unfinished_ones() -> None:
-    """The vocabulary above and the frozenset must not drift apart.
-
-    Without this, a state added to UNIT_IN_FLIGHT_ACTIVE_STATES would be
-    untested rather than failing — the parametrization enumerates what it
-    KNOWS about, and cannot notice what it does not.
-    """
-    wdog = _load_watchdog()
-
-    exercised = frozenset(
-        state for state, in_flight in _ACTIVE_STATE_VOCABULARY if in_flight
-    )
-
-    assert exercised == wdog.UNIT_IN_FLIGHT_ACTIVE_STATES, (
-        "the in-flight states this suite exercises must be the whole of the "
-        f"set the probe branches on: {wdog.UNIT_IN_FLIGHT_ACTIVE_STATES}"
-    )
-
-
 @pytest.mark.parametrize(("delegate", "unit"), _REGISTRATION_DELEGATES)
-@pytest.mark.parametrize("probe_error", _PROBE_ERRORS)
 def test_an_unclassifiable_registration_falls_loud(
-    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str, probe_error: BaseException
+    monkeypatch: pytest.MonkeyPatch, delegate: str, unit: str
 ) -> None:
     """A probe that cannot answer must NOT be excused as a benign collision.
 
     no-silent-fail-soft: an outcome we cannot classify is reported as a
     failure, never downgraded. The probe's own error must also not escape.
+    Every way the probe can fail is swept in tests/scripts/test_systemd_host.py;
+    this pins the watchdog's journal for one of them.
     """
     wdog = _load_watchdog()
     calls: list[list[str]] = []
@@ -8737,9 +8087,11 @@ def test_an_unclassifiable_registration_falls_loud(
     monkeypatch.setattr(
         subprocess,
         "run",
-        _registration_run(calls, register_rc=1, probe_raises=probe_error),
+        _registration_run(
+            calls, register_rc=1, probe_raises=PermissionError(1, "Operation not permitted")
+        ),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     getattr(wdog, delegate)()  # must not raise
 
@@ -8778,7 +8130,7 @@ def test_a_probe_error_reports_systemd_runs_own_reason_not_the_probes(
             probe_raises=PermissionError(1, probe_marker),
         ),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     getattr(wdog, delegate)()  # must not raise
 
@@ -8832,7 +8184,7 @@ def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         wdog, "triage_watchdog_pass", lambda *_a, **_k: reached.append("triage_watchdog_pass")
     )
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     unit = "orchestrator-probe-escape.service"
     commit_epoch = int(time.time()) - wdog.STALENESS_GRACE_SECS - 100
@@ -8894,7 +8246,7 @@ def test_a_registration_that_never_ran_is_logged_and_never_probed(
     monkeypatch.setattr(
         subprocess, "run", _registration_run(calls, register_raises=register_error)
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     getattr(wdog, delegate)()  # must not raise
 
@@ -8928,7 +8280,7 @@ def test_classification_never_rewrites_what_was_registered(
                     probe_rc=probe_rc,
                 ),
             )
-            mp.setattr(wdog, "log", lambda m: None)
+            mp.setattr(wdog, "log", recording_journal([]))
             getattr(wdog, delegate)()
         registrations = [c for c in calls if c[0] == "systemd-run"]
         assert len(registrations) == 1, f"exactly one registration attempt: {calls}"
@@ -8974,7 +8326,7 @@ def test_fused_memory_staleness_pass_core_stale_delegates_once(
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
     monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch - 100)  # stale
     monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9002,7 +8354,7 @@ def test_fused_memory_staleness_pass_fresh_does_not_delegate(
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
     monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch + 100)  # fresh
     monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9029,7 +8381,7 @@ def test_fused_memory_staleness_pass_within_min_interval_logs_inside_bucket(
         "_delegate_fm_restart",
         lambda: pytest.fail("must not delegate when the fm-deploy gate is closed"),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9057,7 +8409,7 @@ def test_fused_memory_staleness_pass_within_min_interval_suppresses_log_outside_
         "_newest_fm_watched_commit_epoch",
         lambda: pytest.fail("must not read commit when the fm-deploy gate is closed"),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9109,7 +8461,7 @@ def test_fm_staleness_pass_suppresses_head_start_skip_log_outside_log_bucket(
         "_delegate_fm_restart",
         lambda: pytest.fail("must not delegate while the fm head start is running"),
     )
-    monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9174,7 +8526,7 @@ def test_fused_memory_staleness_pass_commit_grace_suppresses(
         lambda _u: pytest.fail("must not probe activation inside the commit-grace window"),
     )
     monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9204,7 +8556,7 @@ def test_fused_memory_staleness_pass_noop_when_commit_epoch_none(
         "_delegate_fm_restart",
         lambda: pytest.fail("must not delegate when commit epoch is None"),
     )
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9228,7 +8580,7 @@ def test_fused_memory_staleness_pass_skips_disabled(monkeypatch: pytest.MonkeyPa
         lambda _u: pytest.fail("must not probe activation for a disabled unit"),
     )
     monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9257,7 +8609,7 @@ def test_fused_memory_staleness_pass_skips_startup_grace(
         lambda _u: pytest.fail("must not probe activation inside the startup-grace window"),
     )
     monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9282,7 +8634,7 @@ def test_fused_memory_staleness_pass_active_none_does_not_delegate(
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
     monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: None)  # undeterminable
     monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9306,7 +8658,7 @@ def test_fused_memory_staleness_pass_isolates_probe_exception(
     monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "is_unit_enabled", _boom)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     # Must not raise
     wdog.fused_memory_staleness_pass()
@@ -9330,7 +8682,7 @@ def test_fused_memory_staleness_pass_e2e_converges(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
     monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: active["epoch"])
     monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_staleness_pass()
     assert len(delegated) == 1, f"first pass must delegate once; got {len(delegated)}"
@@ -9404,7 +8756,7 @@ def test_fm_staleness_head_start_anchored_on_fm_min_interval_expiry_real_clock_f
             wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch - 100
         )  # genuinely stale
         monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-        monkeypatch.setattr(wdog, "log", lambda m: log_messages.append(m))
+        monkeypatch.setattr(wdog, "log", recording_journal(log_messages))
 
         wdog.fused_memory_staleness_pass()
         return delegated, log_messages
@@ -9475,7 +8827,7 @@ def test_fm_staleness_pass_head_start_fails_open_on_unreadable_fm_clock(
         wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch - 100
     )  # genuinely stale
     monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.fused_memory_staleness_pass()
 
@@ -9486,154 +8838,47 @@ def test_fm_staleness_pass_head_start_fails_open_on_unreadable_fm_clock(
 
 
 # ---------------------------------------------------------------------------
-# log() bounding tests (task 3392 — follow-up from task 3308 / commit
-# 87ff5d1870, which fixed the identical unbounded-systemd-cat shape in
-# scripts/dashboard-watchdog.py). log() was the one subprocess call in this
-# file with no timeout and no exception handling at all: a systemd-cat
-# blocked on a stuck journald or a full /run would hang the tick forever,
-# and since orchestrator-watchdog.service is Type=oneshot (TimeoutStartSec
-# disabled by default for that type) driven by a timer whose OnUnitActiveSec
-# is measured from this unit's LAST ACTIVATION, that hang would never let the
-# timer fire again — supervision stops with no signal, arriving through the
-# LOGGING path.
+# The module journal is scripts/_systemd.py::JournalLog (S24 β). Its bound,
+# stderr fallback and never-raises contract are pinned in
+# tests/scripts/test_systemd_host.py; these pin the watchdog's wiring to it.
 # ---------------------------------------------------------------------------
 
 
-def test_log_bounds_systemd_cat_with_a_five_second_timeout(
+def test_the_module_journal_is_the_shared_journal_log(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """log() must pass an explicit timeout=5 to its systemd-cat subprocess call.
-
-    Without it, systemd-cat inherits no bound at all and a wedged journald or
-    a full /run hangs the oneshot tick forever.
-    """
     wdog = _load_watchdog()
-    seen_kwargs: list[dict] = []
+    seen: list[tuple[list[str], object]] = []
 
     def fake_run(cmd, **kwargs):
-        seen_kwargs.append(kwargs)
+        seen.append((list(cmd), kwargs.get("input")))
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     wdog.log("hello")
+    wdog.log.warning("x")
 
-    assert len(seen_kwargs) == 1, f"expected exactly one subprocess.run call: {seen_kwargs}"
-    assert seen_kwargs[0].get("timeout") == 5, (
-        f"log() must bound systemd-cat with timeout=5, got {seen_kwargs[0]!r}"
-    )
-
-
-def test_log_falls_through_to_stderr_on_missing_binary(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A missing systemd-cat binary (OSError) must not raise — log() must fall
-    back to printing on stderr, which StandardError=journal routes to the same
-    journal.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError(2, "No such file or directory", "systemd-cat")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    wdog.log("hello")  # must not raise
-
-    captured = capsys.readouterr()
-    assert "hello" in captured.err, f"expected the message on stderr, got: {captured!r}"
+    assert seen == [
+        (["systemd-cat", "-t", "orchestrator-watchdog"], "hello"),
+        (["systemd-cat", "-t", "orchestrator-watchdog"], "WARNING: x"),
+    ]
 
 
-def test_log_falls_through_to_stderr_on_timeout(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A systemd-cat call that exceeds its bound (TimeoutExpired, a
-    subprocess.SubprocessError) must not raise — this is the exact wedge
-    the whole-tick TimeoutStartSec backstop exists to catch, and this handler
-    is the first line of defense: the tick continues instead of hanging here.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise subprocess.TimeoutExpired(cmd, 5)
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-
-    wdog.log("hello")  # must not raise
-
-    captured = capsys.readouterr()
-    assert "hello" in captured.err, f"expected the message on stderr, got: {captured!r}"
-
-
-def test_log_swallows_only_os_and_subprocess_errors(
+def test_the_modules_own_warning_sites_route_through_the_journal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """log() must not widen its except clause into a bare `except Exception`:
-    an unrelated bug (e.g. a TypeError from a bad call site) must still
-    surface rather than being silently swallowed alongside the two
-    tooling-failure cases it is meant to catch.
-    """
     wdog = _load_watchdog()
+    lines: list[str] = []
 
     def fake_run(cmd, **kwargs):
-        raise ValueError("not a systemd-cat failure at all")
+        raise RuntimeError("boom: git subprocess exploded")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(wdog, "log", recording_journal(lines))
 
-    with pytest.raises(ValueError):
-        wdog.log("hello")
-
-
-class _BrokenStderr:
-    """A stderr that is BROKEN: a dead pipe, or a full/failing journal socket.
-
-    Both surface as an OSError out of ``write``.
-    """
-
-    def write(self, _s: str) -> int:
-        raise BrokenPipeError("stderr is gone too")
-
-    def flush(self) -> None:
-        raise BrokenPipeError("stderr is gone too")
-
-
-def _closed_stderr():
-    """A stderr that is CLOSED — a real stream, not a double.
-
-    ``print`` to one raises ``ValueError: I/O operation on closed file``, which
-    is not an OSError. Handing back the genuine article rather than a fake that
-    re-states that message keeps the pin honest: a double can drift from what
-    CPython actually does, and then the test passes while log() would not.
-    """
-    with open(os.devnull, "w") as stream:
-        pass
-    return stream
-
-
-@pytest.mark.parametrize(
-    "make_stderr", [_BrokenStderr, _closed_stderr], ids=["broken", "closed"]
-)
-def test_log_never_raises_when_the_stderr_fallback_is_unusable(
-    monkeypatch: pytest.MonkeyPatch,
-    make_stderr,
-) -> None:
-    """The fallback print is best-effort too: an unusable stderr must not raise
-    out of log(). Stderr is unusable in more than one way, and they do not
-    share an exception type — broken raises OSError, closed raises ValueError —
-    so the fallback guard has to cover the class, not a list.
-
-    main()'s per-unit handler calls log() from inside its ``except Exception``
-    block, so an exception escaping log() there aborts the for-loop and leaves
-    the remaining WATCHED units unprobed for that tick.
-    """
-    wdog = _load_watchdog()
-
-    def fake_run(cmd, **kwargs):
-        raise FileNotFoundError("systemd-cat not found")
-
-    monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(wdog.sys, "stderr", make_stderr())
-
-    wdog.log("hello")  # must not raise — both journal routes are gone
+    assert wdog._newest_fm_watched_commit_epoch() is None
+    assert [line for line in lines if line.startswith("WARNING: ")] == lines
+    assert len(lines) == 1, lines
 
 
 # ---------------------------------------------------------------------------
@@ -10097,7 +9342,7 @@ def test_read_fm_liveness_streak_logs_on_corrupt_body(
     """
     wdog = _load_watchdog()
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     streak_file = tmp_path / "streak.json"
     streak_file.write_text('{"count": 2, "ts": 1783')
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
@@ -10131,7 +9376,7 @@ def test_clear_fm_liveness_streak_absent_file_is_silent_noop(
     """
     wdog = _load_watchdog()
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "absent.json"))
 
     # Must not raise.
@@ -10146,7 +9391,7 @@ def test_clear_fm_liveness_streak_swallows_and_logs_oserror(
     """A non-FileNotFoundError OSError from unlink is logged and swallowed."""
     wdog = _load_watchdog()
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
 
     def boom(_path):
@@ -10286,7 +9531,7 @@ def test_record_fm_liveness_failure_discards_streak_predating_the_instance(
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_MAX_AGE_SECS", 300)
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     restart_ts = 1783000000.0  # the external fm restart
     now = restart_ts + 180.0  # first post-grace tick
     streak_file.write_text(
@@ -10393,7 +9638,7 @@ def test_record_fm_liveness_failure_write_error_fails_safe(
     wdog = _load_watchdog()
     streak_file = tmp_path / "streak.json"
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(streak_file))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     monkeypatch.setattr(wdog.time, "time", lambda: 1783000000.0)
 
     def boom(_src, _dst):
@@ -10674,7 +9919,7 @@ def test_stamp_fm_liveness_restart_clock_reports_whether_the_cap_was_armed(
 ) -> None:
     """The stamp propagates the writer's verdict instead of dropping it."""
     wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     monkeypatch.setattr(
         wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness.json")
     )
@@ -10707,7 +9952,7 @@ def test_liveness_pass_unarmable_cap_is_logged_distinguishably(
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_THRESHOLD", 3)
     logged: list[str] = []
     restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     def boom(_src, _dst):
         raise OSError("no space left on device")
@@ -10818,14 +10063,10 @@ def _wire_liveness_pass(
     """
     restarted: list[str] = []
 
-    def record_clean_restart(unit: str) -> tuple[str, ...]:
-        restarted.append(unit)
-        return ()
-
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "restart_unit", record_clean_restart)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     monkeypatch.setattr(wdog, "FM_LIVENESS_STREAK_PATH", str(tmp_path / "streak.json"))
     monkeypatch.setattr(
         wdog, "FM_LIVENESS_RESTART_CLOCK_PATH", str(tmp_path / "liveness_clock.json")
@@ -11019,8 +10260,8 @@ def test_liveness_pass_streak_survives_across_module_instances(
         monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
         monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
         monkeypatch.setattr(wdog, "_fused_memory_liveness_verdict", lambda: "wedged")
-        monkeypatch.setattr(wdog, "restart_unit", lambda unit: restarted.append(unit))
-        monkeypatch.setattr(wdog, "log", lambda _m: None)
+        monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
+        monkeypatch.setattr(wdog, "log", recording_journal([]))
         wdog.fused_memory_liveness_pass()
 
     _tick()
@@ -11069,7 +10310,7 @@ def test_liveness_pass_cap_suppresses_restart_inside_window(
     monkeypatch.setattr(wdog, "FM_LIVENESS_RESTART_MIN_INTERVAL_SECS", 3600)
     restarted = _wire_liveness_pass(wdog, monkeypatch, tmp_path, ["wedged"] * 3)
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     now = 1783000000.0
     _stamp_clock_file(tmp_path / "liveness_clock.json", now - 600.0)  # 10 min ago
     monkeypatch.setattr(wdog.time, "time", lambda: now)
@@ -11275,7 +10516,7 @@ def test_liveness_pass_raising_restart_still_arms_the_cap(
         raise exc
 
     monkeypatch.setattr(wdog, "restart_unit", raising_restart)
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     now = 1783000000.0
     monkeypatch.setattr(wdog.time, "time", lambda: now)
 
@@ -11341,7 +10582,7 @@ def test_liveness_pass_raising_restart_cannot_flap_every_tick(
         raise OSError(11, "Resource temporarily unavailable")
 
     monkeypatch.setattr(wdog, "restart_unit", raising_restart)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
     now = [1783000000.0]
     monkeypatch.setattr(wdog.time, "time", lambda: now[0])
 
@@ -11693,7 +10934,7 @@ def test_report_row_degrades_single_field_on_streak_read_error(
     """
     wdog = _load_watchdog()
     _wire_report_row(wdog, monkeypatch, tmp_path)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     def boom():
         raise RuntimeError("streak read exploded")
@@ -11823,7 +11064,7 @@ def test_staleness_pass_defers_to_a_live_in_flight_lease(
         Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0, units=(held_unit,)),
     }))
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
         expected = _held_description(Tier.ORCHESTRATOR_FLEET, _BUCKET_BOUNDARY_NOW)
@@ -11852,7 +11093,7 @@ def test_staleness_pass_defers_to_an_overrunning_sweep(
         Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 601.0),
     }))
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
         wdog.staleness_pass()
@@ -11873,7 +11114,7 @@ def test_staleness_pass_delegates_when_the_holder_is_gone(
             started_ts=_BUCKET_BOUNDARY_NOW - 60.0, units=(synthetic_unit("orphaned"),),
         ),
     }))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -11896,7 +11137,7 @@ def test_staleness_pass_delegates_past_an_expired_legacy_lease(
         "started_ts": _BUCKET_BOUNDARY_NOW - 601.0,
         "current_unit": synthetic_unit("sigkilled"),
     })
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -11912,7 +11153,7 @@ def test_staleness_pass_delegates_when_no_lease_file_exists(
     wdog = _load_watchdog()
     _lease_env(monkeypatch, tmp_path)
     delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -11931,7 +11172,7 @@ def test_lease_gate_evaluates_every_tick_while_only_its_skip_line_is_throttled(
         Tier.ORCHESTRATOR_FLEET: _entry(started_ts=mid_bucket - 60.0),
     }))
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
         wdog.staleness_pass()
@@ -11987,7 +11228,7 @@ def test_staleness_pass_rereads_the_clock_immediately_before_delegating(
     monkeypatch.setattr(
         wdog, "_within_fleet_deploy_min_interval", real_min_interval_gate
     )
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -12005,7 +11246,7 @@ def test_staleness_pass_rereads_the_lease_immediately_before_delegating(
     env = _lease_env(monkeypatch, tmp_path)
     delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     with contextlib.ExitStack() as mid_pass:
         def _units_then_a_sweep_starts():
@@ -12029,7 +11270,7 @@ def test_staleness_pass_still_delegates_exactly_once_when_nothing_changes(
     wdog = _load_watchdog()
     _lease_env(monkeypatch, tmp_path)
     delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -12051,7 +11292,7 @@ def test_staleness_pass_survives_an_out_of_range_legacy_lease_pid(
         "started_ts": _BUCKET_BOUNDARY_NOW - 60.0,
         "current_unit": synthetic_unit("huge-pid-holder"),
     })
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.staleness_pass()
 
@@ -12089,7 +11330,7 @@ def test_fm_staleness_pass_defers_to_a_held_fused_memory_lease(
         Tier.FUSED_MEMORY: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0),
     }))
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     with hold_sweep_lock(Tier.FUSED_MEMORY, env):
         expected = _held_description(Tier.FUSED_MEMORY, _BUCKET_BOUNDARY_NOW)
@@ -12111,7 +11352,7 @@ def test_fm_staleness_pass_ignores_the_orchestrator_fleet_lease(
     write_lease_body(env, _keyed_body({
         Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0),
     }))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
         wdog.fused_memory_staleness_pass()
@@ -12125,7 +11366,7 @@ def test_fm_staleness_pass_rereads_the_lease_immediately_before_delegating(
     wdog = _load_watchdog()
     env = _lease_env(monkeypatch, tmp_path)
     delegated = _wire_stale_fm(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     with contextlib.ExitStack() as mid_pass:
         def _enabled_then_a_restart_starts(_unit):
@@ -12170,15 +11411,11 @@ def _wire_liveness_probe(
     restarted: list[str] = []
     down = down_ports | ({down_port} if down_port is not None else set())
 
-    def record_clean_restart(unit: str) -> tuple[str, ...]:
-        restarted.append(unit)
-        return ()
-
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "probe_port", lambda port: port not in down)
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "restart_unit", record_clean_restart)
+    monkeypatch.setattr(wdog, "restart_unit", recording_revive(restarted))
     return restarted
 
 
@@ -12197,7 +11434,7 @@ def test_main_skips_every_unit_in_the_held_leases_current_units(
         Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=(unit_a, unit_b)),
     }))
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
 
     with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
         wdog.main(read_status=_healthy_restart_status)
@@ -12226,7 +11463,7 @@ def test_main_revives_while_the_held_sweep_names_no_unit(
         write_lease_body(env, _keyed_body({
             Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=entry_units),
         }))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
         wdog.main(read_status=_healthy_restart_status)
@@ -12251,7 +11488,7 @@ def test_main_restarts_the_unit_when_the_lease_is_not_live(
         write_lease_body(env, {
             "pid": os.getpid(), "started_ts": time.time() - 601, "current_unit": _DF_UNIT,
         })
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -12267,7 +11504,7 @@ def test_main_liveness_is_byte_identical_when_no_lease_file_exists(
     wdog = _load_watchdog()
     _lease_env(monkeypatch, tmp_path)
     restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -12287,7 +11524,7 @@ def test_main_does_not_read_the_lease_when_every_probe_is_up(
         return fleet_coordination.classify(*args, **kwargs)
 
     monkeypatch.setattr(wdog, "classify", _counting_classify)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     wdog.main(read_status=_healthy_restart_status)
 
@@ -12384,7 +11621,7 @@ def test_report_prints_one_fleet_lease_line_per_tier(
     now = time.time()
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     _wire_report_fleet(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    monkeypatch.setattr(wdog, "log", recording_journal([]))
 
     with contextlib.ExitStack() as stack:
         _report_scene(state, tier, env, now, stack)
@@ -12493,7 +11730,7 @@ def _heartbeat_report_scene(
     logged: list[str] = []
     monkeypatch.setattr(subprocess, "run", _fresh_fleet_run(list(heartbeats), recorded_calls))
     monkeypatch.setattr(wdog.time, "time", lambda: now)
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     monkeypatch.setattr(
         wdog, "restart_unit", lambda u: pytest.fail(f"report() must never restart {u}")
     )

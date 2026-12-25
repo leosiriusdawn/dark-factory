@@ -48,7 +48,6 @@ Invoked by scripts/orchestrator-watchdog.service (launched via
 scripts/orchestrator-watchdog.timer).
 """
 
-import contextlib
 import os
 import shlex
 import subprocess
@@ -56,7 +55,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import ModuleType
 
@@ -64,6 +63,7 @@ import _checkout as _checkout
 
 # Flat siblings in scripts/, found because a directly executed script puts its
 # own directory at sys.path[0]; never run this file via `python -m` or `-I`.
+from _systemd import JournalLog, Registration, ReviveOutcome, Systemd
 from _triage_watchdog import print_triage_status, triage_watchdog_pass
 from _watchdog_crash_loop import (
     CRASH_LOOP_SENTINEL_PREFIX,
@@ -321,10 +321,7 @@ except (KeyError, ValueError):
 
 # Fixed transient unit names for the two detached staleness redeploys — the
 # natural overlap guard (a second tick fails to re-register the same unit name
-# while a redeploy is still running). Named constants rather than literals
-# because each is now used twice per call site: once in the ``--unit=`` flag
-# and once as the name _register_transient_unit classifies the outcome for,
-# which it takes explicitly rather than re-parsing out of the flag.
+# while a redeploy is still running).
 FM_STALENESS_REDEPLOY_UNIT = "fm-staleness-redeploy.service"
 FLEET_STALENESS_REDEPLOY_UNIT = "orch-fleet-staleness-redeploy.service"
 
@@ -457,88 +454,12 @@ ORCH_LIVENESS_RESTART_CLOCK_DIR = os.environ.get(
 )
 
 
-def log(msg: str) -> None:
-    """Write *msg* to the systemd journal tagged as ``orchestrator-watchdog``.
-
-    Falls back to stderr when ``systemd-cat`` is unavailable (e.g. a test
-    environment, or a systemd-less host) or wedged. That is not a silent
-    swallow: the unit sets ``StandardError=journal``, so the message still
-    reaches the same journal by the other route.
-
-    BOUNDED, like every other subprocess in this file (probe/show 5s,
-    reset-failed 10s, restart 45s, the ``systemd-run --no-block`` delegations
-    10s) — this one matters MORE than it looks. ``orchestrator-watchdog.timer``
-    is ``OnUnitActiveSec=60``, measured from this unit's last activation, and
-    systemd disables ``TimeoutStartSec`` for ``Type=oneshot`` by default — so
-    a systemd-cat blocked on a stuck journald or a full /run would hang the
-    tick forever, the timer would never re-trigger, and supervision would stop
-    entirely with no signal. That is precisely the silent degradation this
-    watchdog exists to catch elsewhere, arriving through its own LOGGING path
-    (same defect fixed for scripts/dashboard-watchdog.py in 87ff5d1870).
-    ``TimeoutStartSec`` in the unit file is the belt-and-braces second bound.
-
-    NEVER raises from either journal route. A tooling failure in the logging
-    path must not become a control-flow event at a call site — main()'s
-    per-unit ``except Exception`` handler calls log() from INSIDE the except
-    block, so an exception escaping here would abort the for-loop and leave
-    the remaining WATCHED units unprobed for that tick. (An unrelated
-    non-tooling exception type is still deliberately propagated — see the
-    narrow except clause below.)
-    """
-    try:
-        subprocess.run(
-            ["systemd-cat", "-t", "orchestrator-watchdog"],
-            input=msg,
-            text=True,
-            check=False,
-            timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        # systemd-cat missing/unexecutable (OSError) or wedged past the bound
-        # (TimeoutExpired, a SubprocessError) — still emit, just via stderr.
-        # The fallback print is guarded BROADLY BY DESIGN, like
-        # _JournalLog.warning below: both journal routes are already gone by
-        # the time it runs, so there is nothing left to report WITH, and
-        # dropping the message beats dropping the rest of the tick with it
-        # (see the never-raises contract in the docstring). Enumerating what
-        # a degraded stderr can raise would close instances rather than the
-        # class that contract promises — a broken pipe or a full/failing
-        # journal socket raise OSError, a CLOSED stream raises ValueError,
-        # and the message is formatted INSIDE the guard. Bug-surfacing lives
-        # in the narrow OUTER clause above, which stays narrow and is pinned
-        # by test_log_swallows_only_os_and_subprocess_errors.
-        with contextlib.suppress(Exception):
-            print(
-                f"orchestrator-watchdog: {msg} [systemd-cat unusable: {exc!r}]",
-                file=sys.stderr,
-            )
+log = JournalLog("orchestrator-watchdog")
 
 
-class _JournalLog:
-    """Route ``.warning(...)`` through the systemd-cat ``log()`` helper (single
-    'orchestrator-watchdog' tag).
-
-    Itself fail-soft: a journald-write failure must never convert a probe's
-    return-None contract into a raised exception.
-
-    Intentionally exposes ONLY ``.warning()`` — the minimal attribute-call
-    surface required by the silent-fallthrough gate's WARN_METHODS check
-    (see tests/repo_guards/silent_fallthrough_scan.py::_handler_has_warn_log).
-    This is not a general-purpose logging facade: other call sites in this
-    module (e.g. probe_port's diagnostics) intentionally keep calling the
-    bare ``log()`` helper directly, since those are not silent-fallthrough
-    sig-b handlers and do not need gate exoneration. Do not add ``.info()``/
-    ``.error()``/etc. here without re-checking whether they're actually
-    needed for a gated handler.
-    """
-
-    def warning(self, msg: str) -> None:
-        # Broad by design: logging must never break a fail-soft probe.
-        with contextlib.suppress(Exception):
-            log(f"WARNING: {msg}")
-
-
-logger = _JournalLog()
+def _systemd_reader() -> Systemd:
+    """A Systemd whose failure warnings go to the module's journal as it is at call time."""
+    return Systemd(warn=log.warning)
 
 
 def probe_port(port: int) -> bool:
@@ -694,368 +615,83 @@ def _fused_memory_liveness_verdict() -> str:
     return "wedged"
 
 
-def restart_unit(unit: str) -> tuple[str, ...]:
-    """Revive *unit* via ``systemctl --user reset-failed`` then ``restart --no-block``.
+def restart_unit(unit: str) -> ReviveOutcome:
+    """Revive *unit*: ``reset-failed`` it and its socket, then queue ``restart --no-block``.
 
-    NEVER STOPS THE UNIT. Each service unit gets
-    an ``ExecStopPost`` hook that stops ITS SOCKET whenever the unit has a
-    ``stop`` job — a deliberate operator stop or disable — but leaves the
-    socket bound across a ``restart`` job or a crash awaiting auto-restart.
-    So a watchdog-issued ``stop`` would close the listening socket on every
-    revive, and every open MCP client would see refused connections for the
-    ~50s the restart takes, instead of the queued-but-silent gap socket
-    activation exists to avoid. A prior stop→reset-failed→start sequence
-    (task 4131 era) is retired for exactly this reason.
-
-    - ``reset-failed <unit> <unit-with-.socket-for-.service>`` clears the
-      StartLimit state (StartLimitBurst / start-limit-hit) on BOTH the
-      service and its socket-activation sibling, so a rate-limited unit is
-      not a silent no-op on the restart below. It also runs, and still
-      matters, against a unit that is not currently failed — it resets the
-      start-rate-limit counter regardless of current state. A project whose
-      *unit* has no matching ``.socket`` unit just makes that half of the
-      call exit non-zero (``check=False``), which is fine. main() never
-      reaches this for an orchestrator unit in start-limit-hit: it leaves that
-      unit down for a human (task 8270). fused_memory_liveness_pass still does.
-    - ``restart --no-block`` re-launches *unit* without waiting for it to
-      finish starting. A blocking ``restart`` on a ``Type=notify`` unit can
-      take 45s+ to return, which is most of this oneshot watchdog's own 60s
-      tick; ``--no-block`` returns as soon as the job is QUEUED. Callers must
-      not assume *unit* has finished restarting when this function returns —
-      they only log "restart issued", never "restart complete".
-
-    Each phase is independently bounded (reset-failed 10s, restart 45s) so a
-    wedged systemctl invocation cannot hang the oneshot watchdog.
-    ``subprocess.TimeoutExpired`` is caught and logged, never raised, and the
-    restart phase still runs after a reset-failed timeout.
-
-    Returns the names of the phases whose systemctl invocation exceeded its
-    budget (``()`` when every phase returned in time). A timeout here is the
-    watchdog's own subprocess budget expiring, not evidence about what systemd
-    did, so callers pass the result to ``_log_restart_outcome`` to keep their
-    closing line from reading as an unqualified success.
+    Never stops the unit (scripts/_systemd.py::Systemd.revive). ``reset-failed``
+    clears the start-rate limit on both the service and its socket-activation
+    sibling, so a rate-limited unit is not a silent no-op on the restart. The
+    socket is named only when systemd reports it loaded.
+    ``--no-block`` returns once the job is queued, because a blocking restart
+    of a ``Type=notify`` unit can take most of this oneshot's 60s tick; callers
+    log "restart issued", never "restart complete". main() never reaches this
+    for an orchestrator unit in start-limit-hit: it leaves that unit down for a
+    human (task 8270). fused_memory_liveness_pass still does.
     """
-    socket_unit = unit.replace(".service", ".socket")
-    timed_out: list[str] = []
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "reset-failed", unit, socket_unit],
-            check=False,
-            timeout=10,
-        )
-    except subprocess.TimeoutExpired:
-        timed_out.append("reset-failed")
-        log(f"systemctl reset-failed {unit} {socket_unit} timed out after 10s")
-
-    try:
-        subprocess.run(
-            ["systemctl", "--user", "restart", "--no-block", unit],
-            check=False,
-            timeout=45,
-        )
-    except subprocess.TimeoutExpired:
-        timed_out.append("restart")
-        log(f"systemctl restart --no-block {unit} timed out after 45s")
-    return tuple(timed_out)
-
-
-def _log_restart_outcome(unit: str, timed_out_phases: tuple[str, ...]) -> None:
-    """Close a ``restart_unit`` call with a line that names what was observed.
-
-    Clean run: ``<unit> restart issued``. Any phase timeout: the line says so
-    and that the unit's state is unconfirmed, because a timed-out ``systemctl``
-    says nothing about whether systemd completed the transition.
-    """
-    if not timed_out_phases:
-        log(f"{unit} restart issued")
-        return
-    log(
-        f"{unit} restart issued, but systemctl phase(s) "
-        f"{', '.join(timed_out_phases)} timed out; unit state unconfirmed"
-    )
+    return _systemd_reader().revive(unit, no_block=True, reset_socket=True)
 
 
 def _unit_start_elapsed_secs(unit: str) -> float | None:
-    """Seconds since *unit*'s main process started (monotonic clock), or None.
+    """Seconds since *unit*'s main process started, on CLOCK_MONOTONIC, or None.
 
-    Queries ``ExecMainStartTimestampMonotonic`` (microseconds since boot) via
-    ``systemctl --user show`` and compares it against
-    ``time.clock_gettime(time.CLOCK_MONOTONIC)`` — the same CLOCK_MONOTONIC
-    source systemd uses — so a host suspend no longer skews the elapsed
-    estimate (unlike /proc/uptime which advances during suspend).
-
-    Returns None if the unit has no recorded start time, the value cannot be
-    parsed, or any subprocess/OS error occurs — callers must treat None as
-    "grace window does not apply, proceed with probe".
+    Systemd stamps ``ExecMainStartTimestampMonotonic`` on the same clock, so a
+    host suspend does not skew the estimate. None (never started, or the probe
+    failed) means the startup grace window does not apply.
     """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "show",
-                unit,
-                "--property=ExecMainStartTimestampMonotonic",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if "=" not in line:
-                continue
-            val = line.split("=", 1)[1].strip()
-            try:
-                start_mono_us = int(val)
-            except ValueError:
-                return None
-            if start_mono_us == 0:
-                return None  # unit has never started (or no PID recorded)
-            now_secs = time.clock_gettime(time.CLOCK_MONOTONIC)
-            return max(0.0, now_secs - start_mono_us / 1_000_000)
+    show = _systemd_reader().show(unit, "ExecMainStartTimestampMonotonic")
+    start = None if show is None else show.monotonic_secs("ExecMainStartTimestampMonotonic")
+    if start is None:
         return None
-    except Exception:
-        return None
+    return max(0.0, time.clock_gettime(time.CLOCK_MONOTONIC) - start)
 
 
 def is_unit_enabled(unit: str) -> bool:
-    """Return True iff ``systemctl --user is-enabled <unit>`` exits 0.
+    """True iff ``systemctl --user is-enabled <unit>`` exits 0; False when it cannot run.
 
-    Disabling a unit is explicit operator intent (a staged-but-not-yet-active
-    deployment, or a temporarily-disabled service) — the watchdog must respect
-    it and not auto-revive. ``is-enabled`` exits 0 for ``enabled`` /
-    ``enabled-runtime`` / ``static`` / ``alias``; non-zero for ``disabled`` /
-    ``masked`` / unknown. Subprocess errors fall safe to False (skip).
+    Disabling a unit is explicit operator intent (a staged deployment, or a
+    temporarily disabled service), so the watchdog never revives one.
     """
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-enabled", "--quiet", unit],
-            check=False,
-            timeout=5,
-        )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
-        log(
-            f"is-enabled probe for {unit} could not complete "
-            f"({type(exc).__name__}); skipping unit"
-        )
-        return False
-
-
-# systemd's own ActiveState values meaning "this unit has not finished yet".
-UNIT_IN_FLIGHT_ACTIVE_STATES = frozenset({"active", "activating", "reloading"})
-
-
-def _unit_is_active(unit: str) -> bool:
-    """Return True iff systemd reports *unit* still in flight.
-
-    The probe that separates a benign transient-unit name COLLISION from a
-    genuine registration failure (task 4131), a distinction systemd-run's exit
-    code cannot carry: MEASURED on this host, ``systemd-run --user --collect
-    --no-block --unit=X`` exits 1 for a name collision ("Unit X was already
-    loaded or has a fragment file"), 1 for an unrecognised option, and 1 for a
-    missing executable. Asking systemd directly DOES separate them — measured
-    "active" (rc=0) during a live collision, "inactive" (rc=4) for a
-    never-registered or already-collected unit.
-
-    BRANCHES ON THE STDOUT VALUE, NOT THE RETURN CODE: ``is-active`` exits 0
-    only for "active", so an rc-only test would misread a unit still
-    "activating" as not-in-flight. These are systemd's documented ActiveState
-    enum values, so this is a structured read and not an ad-hoc parse of a
-    human-readable message — matching systemd-run's "was already loaded"
-    stderr instead would be a parser over locale- and version-sensitive prose
-    that breaks silently on an upgrade.
-
-    Shape mirrors is_unit_enabled, this file's established probe idiom, but
-    the FAIL DIRECTION IS THE OPPOSITE ONE and deliberately so: a probe error
-    here returns False, which routes the caller to its LOUD branch, so a
-    registration whose outcome cannot be classified is reported as a failure
-    rather than downgraded to "benign". False means "skip this unit" for
-    is_unit_enabled and "say something" here; each is the conservative
-    direction for its own caller.
-
-    ANY probe error takes that direction — not merely a missing binary or a
-    timeout — so the handler below is blanket, for the same reason
-    _register_transient_unit's is: fork/exec raises PermissionError and
-    OSError(EAGAIN|ENOMEM) under memory pressure, and `text=True` decoding
-    raises UnicodeDecodeError, which is not an OSError at all. An enumerated
-    handler would honour this contract for the classes it names and violate it
-    silently for the rest, letting the exception escape past the caller's own
-    guard: _delegate_fleet_restart is called from staleness_pass's TAIL,
-    outside its per-unit try/except, so an escape here aborts the whole tick
-    and takes the fused-memory staleness backstop behind it.
-    """
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-active", unit],
-            check=False,
-            timeout=5,
-            capture_output=True,
-            text=True,
-        )
-        return (result.stdout or "").strip() in UNIT_IN_FLIGHT_ACTIVE_STATES
-    except Exception as exc:
-        log(
-            f"is-active probe for {unit} could not complete "
-            f"({type(exc).__name__}); treating the registration as failed"
-        )
-        return False
+    return _systemd_reader().is_enabled(unit)
 
 
 def _enumerate_running_units() -> list[str]:
-    """Return the names of all running ``orchestrator-*.service`` units.
+    """The running ``orchestrator-*.service`` units, the watchdog's own excluded.
 
-    Runs the same enumeration as scripts/restart-all-orchestrators.sh
-    (``systemctl --user list-units 'orchestrator-*.service' --state=running
-    --no-legend --plain``) so the staleness pass and ``--report`` cover
-    exactly the units restart-all touches — new projects are covered
-    automatically with no watchdog code change.
-
-    Returns [] on a non-zero exit, a subprocess error (missing binary /
-    timeout), or empty output — a tooling failure yields no units to act on
-    rather than a crash.
-
-    Explicitly excludes WATCHDOG_UNIT_NAME (the watchdog's own unit) even
-    though it should also match `orchestrator-*.service`, so callers never
-    have to rely on oneshot SUB-state timing to keep the watchdog from
-    probing or restarting itself.
+    The same enumeration scripts/restart-all-orchestrators.sh runs, so the
+    staleness pass and ``--report`` cover exactly the units restart-all touches
+    and a new project is covered with no watchdog change. A failed enumeration
+    is no units. WATCHDOG_UNIT_NAME is excluded explicitly, so no caller relies
+    on oneshot SUB-state timing to keep the watchdog from restarting itself.
     """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "list-units",
-                "orchestrator-*.service",
-                "--state=running",
-                "--no-legend",
-                "--plain",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return []
-    if result.returncode != 0:
-        return []
     return [
-        fields[0]
-        for line in result.stdout.splitlines()
-        if (fields := line.split()) and fields[0] != WATCHDOG_UNIT_NAME
+        unit
+        for unit in _systemd_reader().running_units("orchestrator-*.service")
+        if unit != WATCHDOG_UNIT_NAME
     ]
 
 
 def _unit_start_epoch(unit: str) -> int | None:
-    """Return *unit*'s realtime start epoch (Unix seconds since epoch), or None.
+    """*unit*'s ``ExecMainStartTimestamp`` as a Unix epoch, or None.
 
-    Queries ``ExecMainStartTimestamp`` via ``systemctl --user show
-    --timestamp=unix``, which yields a clean, timezone-independent ``@<epoch>``
-    value directly comparable to git's ``%ct`` committer epoch. Deliberately
-    does NOT parse systemd's human-readable timestamp string (locale/TZ
-    fragile) and does NOT derive from the monotonic twin
-    _unit_start_elapsed_secs (a different clock domain, unusable here).
-
-    Returns None if the unit has no recorded start time (the ``@0`` sentinel),
-    the value cannot be parsed, or any subprocess/OS error occurs — callers
-    must treat None as "staleness cannot be determined for this unit".
+    Directly comparable to git's ``%ct`` committer epoch. Not derived from the
+    monotonic twin _unit_start_elapsed_secs, a different clock domain. None
+    (never started, or the probe failed) means staleness cannot be determined.
     """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "show",
-                unit,
-                "--timestamp=unix",
-                "-p",
-                "ExecMainStartTimestamp",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if "=" not in line:
-                continue
-            val = line.split("=", 1)[1].strip()
-            if val.startswith("@"):
-                val = val[1:]
-            try:
-                epoch = int(val)
-            except ValueError:
-                return None
-            if epoch == 0:
-                return None  # unit has never started (or no PID recorded)
-            return epoch
-        return None
-    except Exception as exc:
-        logger.warning(
-            f"_unit_start_epoch({unit!r}): swallowed {exc!r}; "
-            "returning None (staleness undeterminable this tick)"
-        )
-        return None
+    show = _systemd_reader().show(unit, "ExecMainStartTimestamp")
+    return None if show is None else show.epoch("ExecMainStartTimestamp")
 
 
 def _unit_active_enter_epoch(unit: str) -> int | None:
-    """Return *unit*'s realtime ActiveEnterTimestamp epoch (Unix seconds), or None.
+    """*unit*'s ``ActiveEnterTimestamp`` as a Unix epoch, or None.
 
-    fm sibling of _unit_start_epoch, structurally identical but querying
-    ``ActiveEnterTimestamp`` instead of ``ExecMainStartTimestamp``.
-    fused_memory_staleness_pass() (task 2714) uses this field per the task's
-    explicit choice: ActiveEnterTimestamp marks when a Type=notify service
-    signalled readiness (= "when did this version start serving"), which is
-    the semantically-correct staleness anchor for fused-memory and is exactly
-    the field restart-all-orchestrators.sh's own freshness verify reads.
-
-    Queries ``systemctl --user show --timestamp=unix`` which yields a clean,
-    timezone-independent ``@<epoch>`` value directly comparable to git's
-    ``%ct`` committer epoch. Returns None if the unit has never activated (the
-    ``@0`` sentinel), the value cannot be parsed, or any subprocess/OS error
-    occurs — callers must treat None as "staleness cannot be determined for
-    this unit" (skip, don't guess).
+    fused_memory_staleness_pass() (task 2714) anchors on this field rather than
+    ``ExecMainStartTimestamp``: it marks when a Type=notify service signalled
+    readiness, i.e. when this version started serving, and it is the field
+    restart-all-orchestrators.sh's own freshness verify reads. None (never
+    activated, or the probe failed) means staleness cannot be determined.
     """
-    try:
-        result = subprocess.run(
-            [
-                "systemctl",
-                "--user",
-                "show",
-                unit,
-                "--timestamp=unix",
-                "-p",
-                "ActiveEnterTimestamp",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return None
-        for line in result.stdout.splitlines():
-            if "=" not in line:
-                continue
-            val = line.split("=", 1)[1].strip()
-            if val.startswith("@"):
-                val = val[1:]
-            try:
-                epoch = int(val)
-            except ValueError:
-                return None
-            if epoch == 0:
-                return None  # unit has never activated (no readiness signal recorded)
-            return epoch
-        return None
-    except Exception as exc:
-        logger.warning(
-            f"_unit_active_enter_epoch({unit!r}): swallowed {exc!r}; "
-            "returning None (staleness undeterminable this tick)"
-        )
-        return None
+    show = _systemd_reader().show(unit, "ActiveEnterTimestamp")
+    return None if show is None else show.epoch("ActiveEnterTimestamp")
 
 
 def _newest_watched_commit_epoch() -> int | None:
@@ -1102,7 +738,7 @@ def _newest_watched_commit_epoch() -> int | None:
         except ValueError:
             return None
     except Exception as exc:
-        logger.warning(
+        log.warning(
             f"_newest_watched_commit_epoch: swallowed {exc!r}; "
             "returning None (staleness undeterminable this tick)"
         )
@@ -1151,7 +787,7 @@ def _newest_fm_watched_commit_epoch() -> int | None:
         except ValueError:
             return None
     except Exception as exc:
-        logger.warning(
+        log.warning(
             f"_newest_fm_watched_commit_epoch: swallowed {exc!r}; "
             "returning None (fm staleness undeterminable this tick)"
         )
@@ -1250,7 +886,7 @@ def _within_fleet_staleness_head_start() -> bool:
 
 
 class _BucketedWarnings:
-    """A ``logger`` whose warnings reach the journal only in the skip-line emit slot.
+    """A warning sink whose warnings reach the journal only in the skip-line emit slot.
 
     The module-removal probe runs on every tick a fleet clock gate holds, which
     is most ticks of the whole min-interval, so an unthrottled persistent git
@@ -1260,7 +896,7 @@ class _BucketedWarnings:
 
     def warning(self, msg: str) -> None:
         if time.time() % SKIP_LOG_INTERVAL_SECS < 120:
-            logger.warning(msg)
+            log.warning(msg)
 
 
 _bucketed_logger = _BucketedWarnings()
@@ -1668,32 +1304,16 @@ def _record_fm_liveness_failure(
 
 
 def _unit_active_state(unit: str) -> str | None:
-    """Return *unit*'s systemd ActiveState, or None on any probe failure.
+    """*unit*'s systemd ActiveState, or None when the probe fails.
 
-    Queries ``systemctl --user show -p ActiveState --value <unit>`` — the
-    signal main() needs under socket activation (module docstring): each
-    service's escalation port is held by an independent systemd ``.socket``
-    unit, so it can stay LISTEN-ing across a dead service and probe_port()
-    alone can no longer tell a dead-but-enabled unit from a live one merely
-    holding its socket.
-
-    Fails SAFE like probe_port(): a missing systemctl, a timeout, a non-zero
-    exit, or blank output all return None. Every caller must read None as
-    "not dead" — a tooling hiccup here must never manufacture a restart.
+    The signal main() needs under socket activation (module docstring): each
+    unit's escalation port is held by its own ``.socket`` unit, so probe_port()
+    alone cannot tell a dead-but-enabled unit from a live one holding its
+    socket. Every caller reads None as "not dead", so a tooling hiccup never
+    manufactures a restart.
     """
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "show", "-p", "ActiveState", "--value", unit],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    state = result.stdout.strip()
-    return state or None
+    show = _systemd_reader().show(unit, "ActiveState")
+    return None if show is None else show.text("ActiveState")
 
 
 def _unit_restart_status(unit: str) -> UnitRestartStatus:
@@ -1701,37 +1321,18 @@ def _unit_restart_status(unit: str) -> UnitRestartStatus:
 
     NRestarts counts only Restart= restarts and is flushed by any manual start
     (task 5739 constraint 6); _watchdog_crash_loop.py::restart_growth counts
-    through the flush. Parsed by key, because systemd prints Result before
-    NRestarts whatever the --property order.
+    through the flush.
     """
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "show", unit, "--property=NRestarts,Result"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        if result.returncode != 0:
-            return UNKNOWN_RESTART_STATUS
-        fields = dict(
-            line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
-        )
-        try:
-            n_restarts = int(fields.get("NRestarts", "").strip())
-        except ValueError:
-            n_restarts = None
-        return UnitRestartStatus(
-            n_restarts=n_restarts, result=fields.get("Result", "").strip() or None
-        )
-    except Exception as exc:
-        logger.warning(f"could not read NRestarts/Result for {unit}: {exc!r}")
+    show = _systemd_reader().show(unit, "NRestarts", "Result")
+    if show is None:
         return UNKNOWN_RESTART_STATUS
+    return UnitRestartStatus(n_restarts=show.integer("NRestarts"), result=show.text("Result"))
 
 
 # ActiveState values under which an enabled unit counts as dead even while its
 # escalation port still listens (systemd socket activation — module
-# docstring). Deliberately NOT derived from UNIT_IN_FLIGHT_ACTIVE_STATES /
-# _unit_is_active: that pair answers a different question ("is a TRANSIENT
+# docstring). Deliberately NOT derived from _systemd.IN_FLIGHT_ACTIVE_STATES:
+# that set answers a different question ("is a TRANSIENT
 # registration unit still in flight") and its vocabulary reads "deactivating"
 # as NOT in-flight (task 4131's own parametrization pins this negative) — the
 # wrong direction here, since a unit mid-stop (an orchestrator's stop can take
@@ -1876,7 +1477,7 @@ def _revive_if_dead(port: int, unit: str, status: UnitRestartStatus) -> None:
     # sequence revives every case.
     log(f"{unit} {reason}; restarting")
     try:
-        _log_restart_outcome(unit, restart_unit(unit))
+        log(restart_unit(unit).describe())
     finally:
         # Armed on the raising path too, as fused_memory_liveness_pass does.
         if not _stamp_orch_liveness_restart_clock(unit):
@@ -1910,17 +1511,14 @@ def fused_memory_liveness_pass() -> None:
     streak makes a wrong verdict RARE, the cap makes a wrong verdict HARMLESS.
 
     THE BOOKKEEPING RUNS ON THE RAISING PATH TOO (task 4131). The cap is armed
-    and the streak consumed in a ``finally``, so a restart_unit that RAISES —
-    it catches only subprocess.TimeoutExpired, leaving a fork/exec
-    OSError(EAGAIN|ENOMEM), a PermissionError or a mid-tick systemctl swap to
-    propagate — still bounds the next attempt. Otherwise the cap stayed unarmed
-    while the streak stayed at/above threshold, and (since the streak is
+    and the streak consumed in a ``finally``, so an exception escaping the
+    restart attempt still bounds the next attempt. Otherwise the cap stayed
+    unarmed while the streak stayed at/above threshold, and (since the streak is
     recorded BEFORE the cap check) the pass re-attempted the restart on every
-    60s tick, unbounded. Arming after a failed restart is consistent with the
-    already-shipped behaviour rather than a new policy: restart_unit uses
-    ``check=False``, so a non-zero systemctl exit arms the cap today. The
-    exception still propagates to the outer handler below, so the failure stays
-    LOUD instead of being made indistinguishable from a clean revive.
+    60s tick, unbounded. Arming after a failed restart is not a new policy: a
+    revive whose systemctl phases failed or timed out arms the cap too, and its
+    closing line says so. An exception still propagates to the outer handler
+    below, so the failure stays LOUD.
 
     EVIDENCE. The pass previously restarted on a SINGLE non-healthy verdict,
     uncapped. A controlled experiment (2026-08-06 07:14-09:14Z, kill path
@@ -2023,7 +1621,7 @@ def fused_memory_liveness_pass() -> None:
             f"(streak {streak}/{FM_LIVENESS_STREAK_THRESHOLD}); restarting"
         )
         try:
-            _log_restart_outcome(FUSED_MEMORY_UNIT, restart_unit(FUSED_MEMORY_UNIT))
+            log(restart_unit(FUSED_MEMORY_UNIT).describe())
         finally:
             # Arming before the streak clear, and on the raising path too —
             # see THE BOOKKEEPING RUNS ON THE RAISING PATH TOO above.
@@ -2041,63 +1639,25 @@ def fused_memory_liveness_pass() -> None:
         log(f"watchdog error for {FUSED_MEMORY_UNIT} (port {FUSED_MEMORY_PORT}): {exc}")
 
 
-def _register_transient_unit(argv: list[str], unit: str) -> None:
-    """Run *argv* to register transient *unit*, and REPORT what happened to it.
+def _register_transient_unit(
+    unit: str, command: Sequence[str], *, setenv: Mapping[str, str]
+) -> None:
+    """Register *command* as the detached transient *unit*, and journal what happened.
 
-    The shared run-and-classify tail of _delegate_fleet_restart and
-    _delegate_fm_restart (task 4131). Both used to discard systemd-run's
-    CompletedProcess entirely, so the benign overlap their docstrings describe
-    — a second tick while a redeploy is still running fails to re-register the
-    same unit name and no-ops — was indistinguishable in the journal from a
-    genuine registration failure, and a persistently failing registration was
-    invisible.
-
-    THE EXIT CODE ALONE CANNOT CARRY THAT DISTINCTION (measured: systemd-run
-    exits 1 for a name collision, an unrecognised option and a missing
-    executable alike), so a non-zero exit asks _unit_is_active which case it
-    was and emits ONE of two deliberately distinguishable lines. The residual
-    TOCTOU — an in-flight unit that exits between the failed registration and
-    the probe — misclassifies a collision as a failure, i.e. logs LOUDER than
-    necessary, which is the correct direction under no-silent-fail-soft.
-
-    *unit* IS PASSED EXPLICITLY rather than recovered from argv's ``--unit=``
-    element: re-parsing a flag we just built would be exactly the
-    meaningful-string parse to avoid, and every caller already holds the
-    value.
-
-    The happy path still costs exactly ONE subprocess call — the probe runs
-    only after a non-zero exit. Its banner is relayed only when systemd-run
-    actually emitted one, since an empty capture has nothing to report;
-    relaying it at all is what keeps "Running as unit / invocation ID"
-    attributable to the watchdog's own log tag now that stderr is captured
-    rather than inherited.
-
-    Fail-soft: a missing systemd-run binary, a timeout, or any other
-    registration error is logged and swallowed, never raised — a registration
-    hiccup must not crash the Type=oneshot watchdog. Nothing here changes the
-    recovery cadence: the NEXT tick simply tries again (stateless — I6), so
-    this adds signal without adding state.
+    The shared tail of _delegate_fleet_restart and _delegate_fm_restart (task
+    4131). systemd-run's banner is relayed only when it emitted one, which
+    keeps "Running as unit" attributable to the watchdog's tag. A collision
+    with a unit still in flight is the benign overlap of two ticks and says
+    so, without the word "fail". A failure is journalled by Systemd's one
+    WARNING, carrying the unit, the exit code and systemd-run's stderr. Nothing
+    changes the recovery cadence: the next tick simply tries again (stateless,
+    I6).
     """
-    try:
-        result = subprocess.run(
-            argv, check=False, timeout=10, capture_output=True, text=True
-        )
-    except Exception as exc:
-        logger.warning(f"systemd-run registration of {unit} failed: {exc!r}")
-        return
-
-    banner = (result.stderr or "").strip()
-    if result.returncode == 0:
-        if banner:
-            log(f"registered {unit}: {banner}")
-        return
-    if _unit_is_active(unit):
+    outcome = _systemd_reader().register_transient(unit, command, setenv=setenv)
+    if outcome.registration is Registration.REGISTERED and outcome.detail:
+        log(f"registered {unit}: {outcome.detail}")
+    elif outcome.registration is Registration.ALREADY_RUNNING:
         log(f"{unit} is already in flight; this tick's registration is a no-op")
-        return
-    log(
-        f"systemd-run registration of {unit} failed with exit "
-        f"{result.returncode}: {banner or '<no stderr captured>'}"
-    )
 
 
 def _delegate_fleet_restart() -> None:
@@ -2135,16 +1695,9 @@ def _delegate_fleet_restart() -> None:
     the NEXT tick's staleness_pass simply tries again (stateless — I6).
     """
     _register_transient_unit(
-        [
-            "systemd-run",
-            "--user",
-            "--collect",
-            "--no-block",
-            f"--unit={FLEET_STALENESS_REDEPLOY_UNIT}",
-            os.path.join(REPO_DIR, "scripts", "restart-all-orchestrators.sh"),
-            "--drain",
-        ],
         FLEET_STALENESS_REDEPLOY_UNIT,
+        [os.path.join(REPO_DIR, "scripts", "restart-all-orchestrators.sh"), "--drain"],
+        setenv={},
     )
 
 
@@ -2202,23 +1755,14 @@ def _delegate_fm_restart() -> None:
         f"{shlex.quote(os.path.abspath(__file__))} --stamp-fm-deploy-clock"
     )
     _register_transient_unit(
-        [
-            "systemd-run",
-            "--user",
-            "--collect",
-            "--no-block",
-            # Pin the detached stamp to the SAME clock file the reader
-            # consults — systemd-run --user does not propagate this
-            # process's env, so the chained --stamp-fm-deploy-clock would
-            # otherwise default the path (see docstring). No-op at the
-            # default path; load-bearing under a FM_DEPLOY_CLOCK override.
-            f"--setenv=FM_DEPLOY_CLOCK={FM_DEPLOY_CLOCK_PATH}",
-            f"--unit={FM_STALENESS_REDEPLOY_UNIT}",
-            "/bin/bash",
-            "-c",
-            f"{shlex.quote(restart_script)} --drain && {stamp_cmd}",
-        ],
         FM_STALENESS_REDEPLOY_UNIT,
+        ["/bin/bash", "-c", f"{shlex.quote(restart_script)} --drain && {stamp_cmd}"],
+        # Pin the detached stamp to the SAME clock file the reader consults —
+        # systemd-run --user does not propagate this process's env, so the
+        # chained --stamp-fm-deploy-clock would otherwise default the path (see
+        # docstring). No-op at the default path; load-bearing under a
+        # FM_DEPLOY_CLOCK override.
+        setenv={"FM_DEPLOY_CLOCK": FM_DEPLOY_CLOCK_PATH},
     )
 
 
@@ -2662,7 +2206,7 @@ def _classify_unit_heartbeat(unit: str, now: float) -> str:
         drain_check = _import_drain_check()
         return drain_check.classify(_unit_heartbeat(unit), now, DRAIN_FRESH_WINDOW_SECS)
     except Exception as exc:
-        logger.warning(
+        log.warning(
             f"_classify_unit_heartbeat({unit!r}): swallowed {exc!r}; returning 'unknown'"
         )
         return "unknown"
@@ -2722,7 +2266,7 @@ def _unit_code_sha(unit: str) -> str:
     try:
         heartbeat = _unit_heartbeat(unit)
     except Exception as exc:
-        logger.warning(f"_unit_code_sha({unit!r}): swallowed {exc!r}; returning 'unknown'")
+        log.warning(f"_unit_code_sha({unit!r}): swallowed {exc!r}; returning 'unknown'")
         return "unknown"
     return _render_code_sha(None if heartbeat is None else heartbeat.get("deployed_sha"))
 
@@ -2739,13 +2283,13 @@ def _unit_verify_host_benches(unit: str) -> list[dict]:
     try:
         heartbeat = _unit_heartbeat(unit)
     except Exception as exc:
-        logger.warning(f"_unit_verify_host_benches({unit!r}): swallowed {exc!r}; returning []")
+        log.warning(f"_unit_verify_host_benches({unit!r}): swallowed {exc!r}; returning []")
         return []
     benches = None if heartbeat is None else heartbeat.get("verify_host_benches", [])
     if benches is None:
         return []
     if not isinstance(benches, list):
-        logger.warning(
+        log.warning(
             f"_unit_verify_host_benches({unit!r}): heartbeat carries no verify_host_benches "
             f"list ({benches!r}); returning []"
         )
@@ -2933,7 +2477,7 @@ def _fused_memory_recon_busy_verdict() -> str:
             body = resp.read().decode("utf-8", errors="replace")
         return recon_busy_check.classify(recon_busy_check.parse_health(body))
     except Exception as exc:
-        logger.warning(
+        log.warning(
             f"_fused_memory_recon_busy_verdict: swallowed {exc!r}; returning 'unknown'"
         )
         return "unknown"

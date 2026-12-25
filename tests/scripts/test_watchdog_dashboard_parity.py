@@ -22,6 +22,7 @@ from collections.abc import Callable
 
 import _watchdog_dashboard_parity as parity
 import pytest
+from systemd_doubles import recording_journal
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -728,7 +729,7 @@ def test_print_unit_parity_degrades_to_unknown_on_an_unexpected_failure(
     """
     wdog = _load_watchdog()
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", logged.append)
+    monkeypatch.setattr(wdog, "log", recording_journal(logged))
     monkeypatch.setattr(wdog, "report", lambda: 0)
     monkeypatch.setattr(wdog, "_print_fused_memory_liveness", lambda: None)
 

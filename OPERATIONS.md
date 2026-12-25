@@ -5704,8 +5704,9 @@ restart:
   port — a transitional state (`activating`/`deactivating`/`reloading`) is
   never treated as dead, since a unit mid-restart can take up to 90s to
   settle. Reviving no longer calls `systemctl stop`: `restart_unit()` is
-  `reset-failed` (targeting the unit AND its `.socket` sibling) then
-  `restart --no-block`, so a revive never closes a socket-activated unit's
+  `reset-failed` (targeting the unit AND, when systemd reports it loaded,
+  its `.socket` sibling) then `restart --no-block`, so a revive never
+  closes a socket-activated unit's
   listening socket out from under an open MCP connection. A single
   wedged-unit revive is not a fleet deploy. A unit in
   `Result=start-limit-hit` is **not** revived: no `reset-failed`, no restart.
@@ -6049,18 +6050,19 @@ transient unit is currently active, and reports one of two lines:
   `restart-fused-memory.sh --drain` alone can hold up to the 7,200 s drain
   bound ([fused-memory drain restart](#fused-memory-drain-restart---drain)),
   and fleet sweeps of ~81 minutes are on record above. The next tick retries.
-- **`systemd-run registration of <unit> failed with exit <N>: <stderr>`** —
-  the unit is not running and the submission did not take. **Actionable**: the
-  line carries systemd-run's own captured stderr, so it names the actual
-  reason rather than leaving you a bare number.
+- **`WARNING: systemd-run --user --collect --no-block … --unit=<unit> … failed
+  (rc=<N>, failure=None: <stderr>)`** — the unit is not running and the
+  submission did not take. **Actionable**: the line carries systemd-run's full
+  argv and its own captured stderr, so it names the actual reason rather than
+  leaving you a bare number.
 
 A probe that cannot answer (missing `systemctl`, a timeout) is reported as a
 failure, never quietly as a collision — an unclassifiable registration is the
 loud case by design.
 
-Classification lives in
-`scripts/orchestrator-watchdog.py::_register_transient_unit`; the state probe
-is `scripts/orchestrator-watchdog.py::_unit_is_active`.
+Classification lives in `scripts/_systemd.py::Systemd.register_transient`;
+the state probe is `scripts/_systemd.py::Systemd.is_in_flight`. The journal
+lines are written by `scripts/orchestrator-watchdog.py::_register_transient_unit`.
 
 ### Socket activation (MCP ports survive restarts)
 
@@ -6108,7 +6110,11 @@ keeps the socket bound. `Also=` in each service's `[Install]` makes
 The watchdog revives with `reset-failed` + `restart --no-block` (never
 `stop`, which would close the port), and treats an enabled unit whose port
 listens but whose `ActiveState` is `inactive`/`failed` as dead — under socket
-activation a listening port no longer proves the process is alive.
+activation a listening port no longer proves the process is alive. The
+revive's `reset-failed` names the `.socket` only when its `LoadState` is
+`loaded`, because `reset-failed` exits 1 for a socket that is not installed.
+So a host without a unit's socket still revives it cleanly, closing on
+`<unit> restart issued` (`scripts/_systemd.py::Systemd.revive`).
 
 Migrating a host: run `scripts/setup-host.sh`, or install the units by hand
 and `systemctl --user daemon-reload` + `enable` the sockets. The next
