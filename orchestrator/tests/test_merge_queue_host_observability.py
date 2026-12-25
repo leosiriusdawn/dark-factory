@@ -67,6 +67,7 @@ from orchestrator.merge_lane.worker import (
     MergeRequest,
     SpeculativeMergeWorker,
 )
+from orchestrator.verify_host_roster import HostPlan, plan_host_changes
 from orchestrator.verify_runner import HostAllocator, HostLease, RunnerUnavailable
 
 pytestmark = pytest.mark.medium
@@ -169,7 +170,7 @@ def _make_mock_allocator(host_names: list[str]) -> MagicMock:
 _HOST_KEYS = {
     'name', 'is_local', 'slot_state', 'quarantined', 'quarantine_class',
     'unavailable_since', 'unavailable_secs', 'streak', 'reason',
-    'kind', 'sticky', 'identity', 'task_held_by', 'membership', 'draining_since',
+    'kind', 'sticky', 'identity', 'task_held_by', 'membership', 'draining_since', 'task_slots',
 }
 
 
@@ -228,6 +229,7 @@ def _real_worker(
     escalation_queue: _FakeEscalationQueue | EscalationQueue | None = None,
     clock: ClockPort = PRODUCTION_CLOCK,
     before_build: Callable[[SpeculativeMergeWorker], None] | None = None,
+    host_task_slots_reader: Callable[[], dict[str, int]] | None = None,
 ):
     """Bare worker + a REAL HostAllocator sharing its HostQuarantine's set.
 
@@ -236,7 +238,10 @@ def _real_worker(
     worker before its allocator exists.
     """
     q: asyncio.Queue[MergeRequest] = asyncio.Queue()
-    worker = SpeculativeMergeWorker(git_ops, q, escalation_queue=escalation_queue, clock=clock)
+    worker = SpeculativeMergeWorker(
+        git_ops, q, escalation_queue=escalation_queue, clock=clock,
+        host_task_slots_reader=host_task_slots_reader,
+    )
     if before_build is not None:
         before_build(worker)
     runners = [_FakeRemoteRunner(n) for n in (remotes if remotes is not None else ['laptop'])]
@@ -591,6 +596,9 @@ class TestSnapshotHostsBlock:
         # is_quarantined), which answers for names with no slot.
         assert orphan['quarantined'] is True
         assert orphan['quarantine_class'] == 'ru'
+        assert (orphan['membership'], orphan['draining_since'], orphan['task_slots']) == (
+            None, None, None,
+        ), 'an orphan is not a member of the lane'
         # The orphan does NOT inflate the allocator's own count.
         assert snap['occupancy']['hosts_total'] == 2
         assert len(snap['hosts']) == snap['occupancy']['hosts_total'] + 1
@@ -616,6 +624,92 @@ class TestSnapshotHostsBlock:
         worker._host_quarantine.readmit_host('laptop', now=time.time(), evidence=RecoveryEvidence.SSH_HEALTH_PROBE)
         _seed_ru(worker, 'laptop', streak=2, first_unavailable_at=time.time() + 3600.0)
         assert _by_name(worker.snapshot())['laptop']['unavailable_secs'] == 0.0
+
+
+# ── task 11735: the live roster's rows and the worker's delegation ──────────
+
+
+def _roster_entry(name: str, **fields: Any) -> VerifyRunnerConfig:
+    return VerifyRunnerConfig.model_validate({
+        'name': name, 'ssh_host': f'{name}-ssh', 'git_remote': name,
+        'df_checkout_path': f'/srv/{name}/dark-factory', **fields,
+    })
+
+
+def _reload_plan(
+    live: list[VerifyRunnerConfig], fresh: list[VerifyRunnerConfig], worker: SpeculativeMergeWorker,
+) -> HostPlan:
+    return plan_host_changes(
+        live, fresh, gate_available=True, draining=worker.draining_verify_hosts(),
+    )
+
+
+@pytest.mark.asyncio
+class TestLiveRosterRows:
+    """The worker delegates a reload's host plan to its HostQuarantine; rows say membership."""
+
+    async def test_an_admit_plan_shows_the_host_benched_for_admission(self, git_ops: GitOps) -> None:
+        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue(), deployed_sha=TEST_DEPLOYED_SHA)
+        config = OrchestratorConfig(project_root=Path(git_ops.project_root))
+        worker.ensure_host_allocator(config)
+
+        worker.apply_verify_host_plan(_reload_plan([], [_roster_entry('box')], worker), config)
+
+        box = _by_name(worker.snapshot())['box']
+        assert (box['slot_state'], box['quarantined'], box['quarantine_class']) == (
+            'free', True, 'admission',
+        )
+        assert box['membership'] == 'active'
+
+    async def test_a_plan_before_any_allocator_is_built_applies_nothing(self, git_ops: GitOps) -> None:
+        worker = SpeculativeMergeWorker(git_ops, asyncio.Queue(), deployed_sha=TEST_DEPLOYED_SHA)
+        config = OrchestratorConfig(project_root=Path(git_ops.project_root))
+
+        worker.apply_verify_host_plan(_reload_plan([], [_roster_entry('box')], worker), config)
+
+        assert worker.snapshot()['hosts'] == []
+
+    async def test_a_busy_host_retired_is_draining_until_released(self, git_ops: GitOps) -> None:
+        worker, alloc, _ = _real_worker(git_ops)
+        config = OrchestratorConfig(project_root=Path(git_ops.project_root))
+        assert worker.draining_verify_hosts() == frozenset()
+        lease = alloc.acquire_remote(name='laptop')
+        assert lease is not None
+
+        worker.apply_verify_host_plan(
+            _reload_plan([_roster_entry('laptop')], [_roster_entry('laptop', enabled=False)], worker),
+            config,
+        )
+
+        assert worker.draining_verify_hosts() == frozenset({'laptop'})
+        laptop = _by_name(worker.snapshot())['laptop']
+        assert laptop['membership'] == 'draining'
+        assert laptop['draining_since'] is not None
+        await alloc.release(lease)
+        assert worker.draining_verify_hosts() == frozenset()
+        assert 'laptop' not in _by_name(worker.snapshot())
+
+    async def test_every_row_carries_membership_and_the_hosts_task_slots(
+        self, git_ops: GitOps,
+    ) -> None:
+        worker, _alloc, _ = _real_worker(git_ops, host_task_slots_reader=lambda: {'laptop': 2})
+
+        rows = _by_name(worker.snapshot())
+
+        assert {name: row['membership'] for name, row in rows.items()} == {
+            'local': 'active', 'laptop': 'active',
+        }
+        assert {name: row['draining_since'] for name, row in rows.items()} == {
+            'local': None, 'laptop': None,
+        }
+        assert {name: row['task_slots'] for name, row in rows.items()} == {
+            'local': None, 'laptop': 2,
+        }
+
+    async def test_no_task_slots_reader_reads_none(self, git_ops: GitOps) -> None:
+        worker, _alloc, _ = _real_worker(git_ops)
+
+        assert [row['task_slots'] for row in worker.snapshot()['hosts']] == [None, None]
 
 
 # ── 3275/step-5 RED: occupancy must not silently drop a co-located occupant ────
