@@ -21,7 +21,7 @@ import json
 import logging
 import sqlite3
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +53,7 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     MergeRoute,
+    OperatorMergeCancel,
     QueuedBranch,
     WaiterRecord,
 )
@@ -1263,3 +1264,116 @@ async def test_a_row_without_evidence_carries_no_conflict_keys(
     )
 
     assert _CONFLICT_KEYS.isdisjoint(row), row
+
+
+# ---------------------------------------------------------------------------
+# (J) Every non-landed terminal record states its reason (task 10719)
+# ---------------------------------------------------------------------------
+
+
+class RecordingFinalizedSink:
+    """A finalized sink that keeps every payload it is handed."""
+
+    def __init__(self) -> None:
+        self.payloads: list[Mapping[str, Any]] = []
+
+    def notify_merge_finalized(self, payload: Mapping[str, Any]) -> None:
+        self.payloads.append(payload)
+
+
+def the_finalized_row(events: RecordingEvents) -> dict:
+    [row] = events.data_of(EventType.merge_finalized)
+    return row
+
+
+async def abandoned_reason_of(
+    config: OrchestratorConfig, events: RecordingEvents, *cancel_args: object,
+) -> str:
+    req = merge_request(config, request_id='mr-cancelled')
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+    req.result.cancel(*cancel_args)
+    await settle()
+    row = the_finalized_row(events)
+    assert row['state'] == 'abandoned'
+    reason = row['reason']
+    assert isinstance(reason, str)
+    return reason
+
+
+@pytest.mark.asyncio
+async def test_an_operator_cancel_records_it_as_the_cause(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    reason = await abandoned_reason_of(config, events, OperatorMergeCancel('mr-operator'))
+
+    assert 'merge_cancel' in reason
+    assert 'mr-operator' in reason
+
+
+async def detached_row_of(
+    config: OrchestratorConfig, events: RecordingEvents, registry: InFlightMergeRegistry,
+) -> tuple[MergeRequest, dict]:
+    req = merge_request(config, request_id='mr-detached')
+    await register_and_enqueue_merge_request(asyncio.Queue(), req, events, registry)
+    registry.detach(req.branch.bare_id, req.request_id)
+    await settle()
+    return req, the_finalized_row(events)
+
+
+@pytest.mark.asyncio
+async def test_a_request_whose_last_waiter_detached_records_the_detach(
+    config: OrchestratorConfig, events: RecordingEvents, registry: InFlightMergeRegistry,
+) -> None:
+    req, row = await detached_row_of(config, events, registry)
+
+    assert req.result.cancelled()
+    assert row['state'] == 'abandoned'
+    assert req.request_id in row['reason']
+    assert 'detach' in row['reason']
+
+
+@pytest.mark.asyncio
+async def test_a_bare_cancel_records_that_no_cause_was_stated(
+    config: OrchestratorConfig, tmp_path: Path, registry: InFlightMergeRegistry,
+) -> None:
+    bare = await abandoned_reason_of(config, RecordingEvents(tmp_path / 'bare'))
+    operator = await abandoned_reason_of(
+        config, RecordingEvents(tmp_path / 'operator'), OperatorMergeCancel('mr-operator'),
+    )
+    _, detached = await detached_row_of(config, RecordingEvents(tmp_path / 'detach'), registry)
+
+    assert bare
+    assert bare not in (operator, detached['reason'])
+
+
+@pytest.mark.asyncio
+async def test_a_raised_request_records_the_exception_text(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    req = merge_request(config, request_id='mr-raised')
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+
+    req.result.set_exception(RuntimeError('worker exploded'))
+    await settle()
+
+    row = the_finalized_row(events)
+    assert row['state'] == 'error'
+    assert 'RuntimeError' in row['reason']
+    assert 'worker exploded' in row['reason']
+
+
+@pytest.mark.asyncio
+async def test_the_finalized_sink_hears_the_same_cause(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    req = merge_request(config, request_id='mr-sunk')
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events)
+    req.result.cancel()
+    await settle()
+    sink = RecordingFinalizedSink()
+
+    intake.notify_merge_finalized(sink, req, req.result)
+
+    [payload] = sink.payloads
+    assert payload['reason'] == the_finalized_row(events)['reason']
+    assert payload['reason']
