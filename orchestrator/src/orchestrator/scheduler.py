@@ -1192,7 +1192,13 @@ class SchedulerFacade(Protocol):
     async def submit_task(
         self, arguments: dict, *, timeout: float = ...,
     ) -> SubmitOutcome: ...
-    async def get_tasks(self, *, statuses: Iterable[str] | None = ...) -> list[dict]: ...
+    async def get_tasks(
+        self,
+        *,
+        statuses: Iterable[str] | None = ...,
+        ids: Iterable[str] | None = ...,
+        fields: Iterable[str] | None = ...,
+    ) -> list[dict]: ...
     async def get_statuses(
         self, ids: list[str] | None = ...,
     ) -> tuple[dict[str, str], Exception | None]: ...
@@ -2688,6 +2694,8 @@ class Scheduler:
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: Literal[False] = False,
     ) -> list[dict]: ...
     @overload
@@ -2695,12 +2703,16 @@ class Scheduler:
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: Literal[True],
     ) -> list[dict] | None: ...
     async def get_tasks(
         self,
         *,
         statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
         distinguish_failure: bool = False,
     ) -> list[dict] | None:
         """Fetch tasks from fused-memory/taskmaster.
@@ -2711,6 +2723,8 @@ class Scheduler:
                 argument is omitted and the server returns the full task tree —
                 byte-identical to the previous behaviour.  Pass
                 ``ACTIVE_TASK_STATUSES`` on hot paths to shrink the payload.
+            ids: Optional task ids to restrict the read to; omitted when ``None``.
+            fields: Optional field projection (e.g. ``'metadata.prd_path'``); omitted when ``None``.
             distinguish_failure: When True, a read FAILURE (exception or parse
                 error) returns ``None`` instead of the legacy fail-safe ``[]`` —
                 letting the caller distinguish "fm is unreadable" from "the
@@ -2722,6 +2736,10 @@ class Scheduler:
             arguments: dict = {'project_root': self._project_root}
             if statuses is not None:
                 arguments['statuses'] = list(statuses)
+            if ids is not None:
+                arguments['ids'] = list(ids)
+            if fields is not None:
+                arguments['fields'] = list(fields)
             result = await self.dispatch_tool(
                 'get_tasks',
                 arguments,

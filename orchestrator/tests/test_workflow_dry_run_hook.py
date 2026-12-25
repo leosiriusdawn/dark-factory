@@ -86,7 +86,13 @@ class _Scheduler:
     def release(self, tid):
         pass
 
-    async def get_tasks(self, *, statuses: Iterable[str] | None = None) -> list[dict]:
+    async def get_tasks(
+        self,
+        *,
+        statuses: Iterable[str] | None = None,
+        ids: Iterable[str] | None = None,
+        fields: Iterable[str] | None = None,
+    ) -> list[dict]:
         return []
 
     async def get_statuses(
