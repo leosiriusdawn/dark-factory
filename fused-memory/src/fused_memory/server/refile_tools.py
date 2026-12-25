@@ -66,6 +66,8 @@ def register_refile_tools(
           refile created) and draft, the create arguments: the source's title,
           description, details and priority, and metadata holding only
           cross_repo_refile_of;
+        - refile_in_progress: {task_id, status} when an earlier refile_task created the
+          destination but did not cancel the source; re-run refile_task to finish it;
         - dropped_metadata_keys: the source metadata the destination does not carry;
         - dependencies: the source's live dependencies spelled from the destination;
         - repoint: every live dependent's edge, {project_id, task_id, relation, add,

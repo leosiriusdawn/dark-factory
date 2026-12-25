@@ -242,6 +242,7 @@ class RefilePlan:
     open_escalations: tuple[Escalation, ...] = ()
     escalation_url: str | None = None
     warnings: tuple[Notice, ...] = ()
+    destination_status: str | None = None
 
     @property
     def source_ref(self) -> str:
@@ -252,6 +253,13 @@ class RefilePlan:
         """The destination's create arguments: the source's text, and only the link metadata."""
         copied = {name: self.source_task.get(name) for name in _COPIED_FIELDS}
         return {**copied, 'metadata': {CROSS_REPO_REFILE_OF_KEY: self.source_ref}}
+
+    @property
+    def refile_in_progress(self) -> dict[str, Any] | None:
+        """An earlier refile created the destination but has not yet cancelled the source."""
+        if self.destination.task_id is None or self.source_task.get('status') == TaskStatus.CANCELLED:
+            return None
+        return {'task_id': self.destination.task_id, 'status': self.destination_status}
 
     @property
     def dropped_metadata_keys(self) -> list[str]:
@@ -274,6 +282,7 @@ class RefilePlan:
                 'task_id': self.destination.task_id,
                 'draft': self.draft if self.source_task else None,
             },
+            'refile_in_progress': self.refile_in_progress,
             'dropped_metadata_keys': self.dropped_metadata_keys,
             'dependencies': list(self.dependencies),
             'repoint': [row.to_json() for row in self.repoint],
@@ -352,8 +361,9 @@ class TaskRefile:
                 RefileRefusalCode.SOURCE_NOT_FOUND, f'{source.ref()} does not exist',
             ))
             return RefilePlan(source, destination, tuple(refusals))
+        destination_status = None
         if not refusals:
-            destination = await self._found_destination(source, destination)
+            destination, destination_status = await self._found_destination(source, destination)
         refusals.extend(_task_refusals(task, source, destination))
         children = await self._children(source, refusals)
         open_escalations, escalation_url = await asyncio.gather(
@@ -375,6 +385,7 @@ class TaskRefile:
             open_escalations=open_escalations,
             escalation_url=escalation_url,
             warnings=() if escalation_url else (_unknown_endpoint_warning(source),),
+            destination_status=destination_status,
         )
 
     def _project_refusals(self, source: Endpoint, destination: Endpoint) -> list[Notice]:
@@ -401,15 +412,21 @@ class TaskRefile:
         known_root = self._known_projects.get(endpoint.project_id)
         return known_root is not None and _same_root(known_root, endpoint.project_root)
 
-    async def _found_destination(self, source: Endpoint, destination: Endpoint) -> Endpoint:
-        """The destination a previous refile of *source* created, found by its marker."""
+    async def _found_destination(
+        self, source: Endpoint, destination: Endpoint,
+    ) -> tuple[Endpoint, str | None]:
+        """The destination a previous refile of *source* created, found by its marker, and its status."""
         found = await self._store.find_tasks_by_metadata(
             destination.project_root, CROSS_REPO_REFILE_OF_KEY, source.ref(),
         )
-        live = [row['task_id'] for row in found['results'] if row['status'] != TaskStatus.CANCELLED]
+        live = sorted(
+            (row['task_id'], row['status']) for row in found['results']
+            if row['status'] != TaskStatus.CANCELLED
+        )
         if not live:
-            return destination
-        return Endpoint(destination.project_id, destination.project_root, min(live))
+            return destination, None
+        task_id, status = live[0]
+        return destination.at(int(task_id)), str(status)
 
     async def _children(self, source: Endpoint, refusals: list[Notice]) -> tuple[ChildRow, ...]:
         answer = await self._store.get_cancel_children(str(source.task_id), source.project_root)
