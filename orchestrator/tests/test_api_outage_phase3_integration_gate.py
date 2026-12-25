@@ -1,0 +1,161 @@
+"""Phase-3 integration gate: one provider storm across every role, the steward and the watcher.
+
+PRD plans/server-side-api-error-handling-prd.md task π, boundary rows 11-13.
+One run of ``_api_outage_phase3_harness.run_full_storm`` drives a cast through
+the real harness scheduler, the real workflow, the real cap-retry executor and
+the harness's provider-health gate on one simulated clock, while the provider
+is down and after it recovers. The helpers below each judge one row from the
+run's ledger; every message names its row.
+
+Row 12 is asserted only in its surviving arm: park-stop never trips. Its
+auto-resume arm was retired with the scheduler pause (task 4688).
+"""
+
+from __future__ import annotations
+
+from itertools import groupby
+from pathlib import Path
+
+import pytest
+from _api_outage_phase3_harness import StormLedger, run_full_storm
+from escalation.categories import EscalationCategory
+
+from orchestrator.agents.roles import reviewers_for
+from orchestrator.workflow import WorkflowOutcome
+
+pytestmark = pytest.mark.medium
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+async def test_full_storm_rows_11_to_13_hold_in_one_harness_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ledger = await run_full_storm(tmp_path, monkeypatch)
+
+    _assert_premises(ledger)
+    _assert_storm_reports(ledger)
+    _assert_row_11_record(ledger)
+    _assert_row_11_throttle(ledger)
+    _assert_row_12_park_stop_never_trips(ledger)
+    _assert_no_per_task_l1_storm(ledger)
+    _assert_recovery(ledger)
+
+
+def _assert_premises(ledger: StormLedger) -> None:
+    config = ledger.config
+    api_health = config.api_health
+    assert api_health.enabled, 'premise: the breaker is enabled'
+    assert (
+        api_health.window_secs, api_health.min_failures, api_health.min_distinct_tasks,
+        api_health.failure_rate_threshold, api_health.max_open_before_l2_hours,
+    ) == (600, 8, 3, 0.5, 2.0), f'premise: api_health is at package defaults, got {api_health!r}'
+    assert config.park_stop_enabled, 'premise: park-stop is enabled'
+    assert ledger.park_stop_wired, 'premise: the on_park_stop_trip callback is wired'
+    worst = max(d.transient_requeue_count for d in ledger.dispatches)
+    assert worst < config.transient_requeue_cap, (
+        f'premise: no member reaches the transient requeue cap ({config.transient_requeue_cap}); '
+        f'the worst reached {worst}'
+    )
+
+
+def _assert_storm_reports(ledger: StormLedger) -> None:
+    rows = ledger.api_errors
+    assert rows, 'row 11: the storm wrote no api_error rows'
+    statuses = {row.status for row in rows}
+    assert statuses == {529}, f'row 11: every api_error row is a 529, got {sorted(statuses)}'
+    roles = {row.role for row in rows}
+    reviewers = {r.name for r in reviewers_for(ledger.config.review.reviewer_briefing)}
+    missing = ({'implementer'} | reviewers) - roles
+    assert not missing, f'row 11: the storm crossed roles, but {sorted(missing)} never reported a 5xx'
+    first_open = next((i for i, row in enumerate(rows) if row.state_after == 'Open'), None)
+    assert first_open is not None, 'row 11: no api_error row records the trip to Open'
+    before = {row.task_id for row in rows[:first_open + 1]}
+    assert len(before - {None}) >= 3, (
+        f'row 11: the trip needed 3 distinct tasks, but only {sorted(before - {None})} had reported'
+    )
+
+
+def _assert_row_11_record(ledger: StormLedger) -> None:
+    records = ledger.api_degraded
+    assert len(records) == 1, f'row 11: one api_degraded record for the outage, got {len(records)}'
+    [record] = records
+    assert (record.category, record.level) == (EscalationCategory.API_DEGRADED, 1), (
+        f'row 11: the outage record is an api_degraded L1, got {(record.category, record.level)}'
+    )
+    degraded_waves = [w for w in ledger.waves if w.started_degraded]
+    not_pending = [w.started_at for w in degraded_waves if w.api_degraded_pending != (record.id,)]
+    assert not not_pending, f'row 11: the record was not the one pending at degraded waves {not_pending}'
+    assert (record.status, record.resolution_class) == ('resolved', 'benign'), (
+        f'row 11: the close resolves the record benign, got {(record.status, record.resolution_class)}'
+    )
+    level_2 = [esc.id for esc in ledger.escalations if esc.level >= 2]
+    assert not level_2, f'row 11: the outage escalated past L1: {level_2}'
+
+
+def _assert_row_11_throttle(ledger: StormLedger) -> None:
+    waves = ledger.waves
+    assert waves, 'row 11: the run recorded no waves'
+    over_admitted = [
+        (w.started_at, w.admitted) for w in waves if w.started_degraded and len(w.admitted) != 1
+    ]
+    assert not over_admitted, f'row 11: a degraded wave admitted other than one probe: {over_admitted}'
+    assert any(w.started_degraded and len(w.due) >= 2 for w in waves), (
+        'row 11: no degraded wave started with two or more due, so the throttle was never the limit'
+    )
+    short = [
+        (w.started_at, w.due, w.admitted)
+        for w in waves if not w.started_degraded and set(w.admitted) != set(w.due)
+    ]
+    assert not short, f'row 11: a Closed wave did not admit everything due: {short}'
+    assert len(waves[0].admitted) >= 2, f'row 11: the first wave admitted {waves[0].admitted}'
+    runs = [degraded for degraded, _ in groupby(w.started_degraded for w in waves)]
+    assert runs == [False, True, False], (
+        f'row 11: the gate runs Closed, degraded, Closed once; the wave runs were {runs}'
+    )
+    first_after_close = next(
+        w for i, w in enumerate(waves)
+        if i > 0 and not w.started_degraded and waves[i - 1].started_degraded
+    )
+    assert len(first_after_close.admitted) >= 2, (
+        f'row 11: full dispatch resumes after the close, but the first wave admitted '
+        f'{first_after_close.admitted}'
+    )
+    assert ledger.gate_state_at_end == 'Closed', f'row 11: the gate ends {ledger.gate_state_at_end}'
+
+
+def _assert_row_12_park_stop_never_trips(ledger: StormLedger) -> None:
+    paused_at = [w.started_at for w in ledger.waves if w.paused]
+    assert not paused_at, f'row 12: the scheduler was paused at waves {paused_at}'
+    assert not ledger.paused_at_end, 'row 12: the scheduler ends paused'
+    wrongly_blocked = sorted(
+        tid for tid, writes in ledger.status_writes.items()
+        if 'blocked' in writes and tid not in ledger.cast.expected_blocks
+    )
+    assert not wrongly_blocked, f'row 12: a requeued storm member was written blocked: {wrongly_blocked}'
+    park_stop = [esc.id for esc in ledger.escalations if esc.category == 'park_stop_exceeded']
+    assert not park_stop, f'row 12: park-stop tripped: {park_stop}'
+
+
+def _assert_no_per_task_l1_storm(ledger: StormLedger) -> None:
+    per_task = {
+        tid: [esc.id for esc in escs if esc.level >= 1]
+        for tid, escs in ledger.escalations_by_task.items()
+    }
+    storm = {tid: ids for tid, ids in per_task.items() if ids}
+    assert not storm, f'census: cast members filed L1s or higher: {storm}'
+    allowed = {esc.id for esc in ledger.api_degraded}
+    if ledger.seeded_l1_id is not None:
+        allowed.add(ledger.seeded_l1_id)
+    stray = sorted(esc.id for esc in ledger.escalations if esc.level == 1 and esc.id not in allowed)
+    assert not stray, f'census: L1s beyond the api_degraded record and the seeded L1: {stray}'
+
+
+def _assert_recovery(ledger: StormLedger) -> None:
+    unfinished = {tid: s for tid, s in ledger.final_status.items() if s != 'done'}
+    assert not unfinished, f'recovery: members did not finish done: {unfinished}'
+    last_outcomes = {
+        tid: ledger.dispatches_of(tid)[-1].report.outcome for tid in ledger.cast.all_ids
+    }
+    not_done = {tid: o for tid, o in last_outcomes.items() if o is not WorkflowOutcome.DONE}
+    assert not not_done, f'recovery: last dispatches did not end DONE: {not_done}'
