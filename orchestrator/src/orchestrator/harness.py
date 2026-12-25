@@ -1981,6 +1981,9 @@ class Harness:
         #     degraded, so dispatch is held to one in-flight probe; through the
         #     bound method so self._api_health (built below) is resolved at
         #     call time.
+        #   - api_deferring_tasks (task 3327): the tasks waiting out the outage
+        #     in a steward deferral, none of which is the probe; through the
+        #     bound method for the same reason.
         #   - halted_lane_merge_waiter (task 12013): whether a lock holder's merge
         #     request waits in a halted lane, through the bound method so the
         #     merge worker built later in run() is resolved at call time.
@@ -2002,6 +2005,7 @@ class Harness:
                 allowance_reserve_refusal=self._allowance_reserve_refusal,
                 auto_eval_pair_gate=self._auto_eval_pair_dispatch_hold,
                 api_dispatch_throttle=self._api_dispatch_throttled,
+                api_deferring_tasks=self._api_deferring_tasks,
                 halted_lane_merge_waiter=self._halted_lane_merge_waiter,
             ),
             override_store=OverrideStore(config.overrides_db_path),
@@ -15205,6 +15209,10 @@ class Harness:
     def _api_dispatch_throttled(self) -> bool:
         """Whether the provider-health policy holds dispatch to one probe now (task 3327)."""
         return self._api_health.throttles_dispatch()
+
+    def _api_deferring_tasks(self) -> frozenset[str]:
+        """The tasks deferring their steward through the outage, none of them the probe (task 3327)."""
+        return self._api_health.deferring_task_ids()
 
     def _halted_lane_merge_waiter(self, task_id: str) -> HaltedLaneWaiter | None:
         """*task_id*'s undecided merge request waiting in a halted lane, if any (task 12013)."""

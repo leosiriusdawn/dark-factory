@@ -314,9 +314,10 @@ async def test_a_probe_that_defers_its_steward_frees_the_probe_slot(
     mark = asyncio.create_task(workflow._mark_blocked(REASON, api_error_status=529))
     try:
         await poll_responsive(
-            lambda: bool(scene.pending_l0s()) and probe in policy.deferring_task_ids(),
+            lambda: mark.done() or (bool(scene.pending_l0s()) and probe in policy.deferring_task_ids()),
             label='the probe files its L0 and defers its steward',
         )
+        assert not mark.done(), f'the block must wait for the gate: {mark.result()!r}'
         assert scene.steward_cls.instances == [], 'the steward must wait for the gate'
         assert policy.throttles_dispatch() is True
 
