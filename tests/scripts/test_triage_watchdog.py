@@ -464,22 +464,26 @@ def test_cli_runs_the_triage_pass_last_on_the_timer_path(monkeypatch):
         subprocess, "run", lambda argv, *_a, **_k: pytest.fail(f"a pass ran {argv} outside the host")
     )
     monkeypatch.setattr(wdog, "log", recording_journal([]))
-    calls: list[str] = []
-    monkeypatch.setattr(wdog, "unit_parity_pass", lambda *_: calls.append("unit_parity_pass"))
+    host = FakeHost()
+    monkeypatch.setattr(
+        wdog, "unit_parity_pass", lambda *_: host.calls.append(("unit_parity_pass", ()))
+    )
     triage_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
 
     def record(*args: object, **kwargs: object) -> None:
-        calls.append("triage_watchdog_pass")
+        host.calls.append(("triage_watchdog_pass", ()))
         triage_calls.append((args, kwargs))
 
     monkeypatch.setattr(wdog, "triage_watchdog_pass", record)
 
-    host = FakeHost()
-
     assert wdog._cli([], host=host) == 0
 
-    assert calls == ["unit_parity_pass", "triage_watchdog_pass"]
-    assert (FLEET_DEPLOY_CLOCK,) in host.called("read_clock"), "the fleet staleness pass ran first"
+    names = [name for name, _args in host.calls]
+    assert names[-2:] == ["unit_parity_pass", "triage_watchdog_pass"]
+    before_observers = host.calls[: names.index("unit_parity_pass")]
+    assert ("read_clock", (FLEET_DEPLOY_CLOCK,)) in before_observers, (
+        "the fleet staleness pass ran before the observers"
+    )
     assert triage_calls == [((wdog.REPO_DIR, wdog.log), {"uv_bin": wdog.watchdog_uv_bin()})]
 
 
