@@ -4,8 +4,8 @@ Merge-gate cases: no strace and no compiler is spawned here. The trace parser re
 output, captured on the reference host with strace 6.8 and the tracer's own option set
 (``/usr/bin/strace -DD -f --seccomp-bpf -q -y -x -s 4096 -e
 trace=%file,%process,chdir,fchdir,connect,bind,getdents64 -o <file> -- <command>``) in a scratch
-tree at /tmp/13320-cap/repo, trimmed to the lines each case reads. The real tracer runs in
-test_df_child_trace_host.py.
+tree at /tmp/13320-cap/repo, trimmed to the lines each case reads. GIVEN_RUN was captured the same
+way, without -DD, in /tmp/15445-cap/w. The real tracer runs in test_df_child_trace_host.py.
 """
 from __future__ import annotations
 
@@ -27,6 +27,10 @@ from df_child_trace import (
     NO_CANDIDATE,
     STRACE_OPTIONS,
     FinishedTrace,
+    GivenAccess,
+    GivenConnection,
+    GivenSocket,
+    GivenTrace,
     NotTracing,
     ParsedTrace,
     ShimNotBuilt,
@@ -40,6 +44,7 @@ from df_child_trace import (
     finish,
     install,
     parse_trace,
+    read_given,
     resolve,
     wrapped_spawn,
 )
@@ -410,6 +415,158 @@ def test_each_access_of_a_program_appears_once_in_first_seen_order() -> None:
     assert cat.index(PathAccess(REPO / 'data.txt', READ, True)) < cat.index(
         PathAccess(REPO / 'sub/missing.txt', READ, False))
     assert parsed.accesses[0] == (PathAccess(P('/bin/sh'), READ, True), None)
+
+
+W = '/tmp/15445-cap/w'
+
+#: `/bin/sh run.sh` in W, run.sh being: cat sub/../f2; stat nolink/../f2 2>/dev/null; mv f3 f4;
+#: echo x > out.txt; python3 -I -c 'import os; os.chdir("a/../b"); os.access("f", os.F_OK)';
+#: python3 -I -c with pwd.getpwuid(0) (glibc's nscd probe) and a connect to its own loopback listener.
+GIVEN_RUN = rb'''1482662 execve("/bin/sh", ["/bin/sh", "run.sh"], 0x7ffca1855d08 /* 97 vars */) = 0
+1482662 openat(AT_FDCWD</tmp/15445-cap/w>, "run.sh", O_RDONLY) = 3</tmp/15445-cap/w/run.sh>
+1482662 vfork( <unfinished ...>
+1482665 execve("/usr/bin/cat", ["cat", "sub/../f2"], 0x6061fb5a4618 /* 97 vars */ <unfinished ...>
+1482662 <... vfork resumed>)            = 1482665
+1482662 wait4(-1,  <unfinished ...>
+1482665 <... execve resumed>)           = 0
+1482665 openat(AT_FDCWD</tmp/15445-cap/w>, "sub/../f2", O_RDONLY) = 3</tmp/15445-cap/w/f2>
+1482665 exit_group(0)                   = ?
+1482665 +++ exited with 0 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 1482665
+1482662 openat(AT_FDCWD</tmp/15445-cap/w>, "/dev/null", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3</dev/null>
+1482662 vfork( <unfinished ...>
+1482669 execve("/usr/bin/stat", ["stat", "nolink/../f2"], 0x6061fb5a4688 /* 97 vars */) = 0
+1482662 <... vfork resumed>)            = 1482669
+1482662 wait4(-1,  <unfinished ...>
+1482669 statx(AT_FDCWD</tmp/15445-cap/w>, "nolink/../f2", AT_STATX_SYNC_AS_STAT|AT_SYMLINK_NOFOLLOW|AT_NO_AUTOMOUNT, STATX_ALL, 0x7fffb23f6910) = -1 ENOENT (No such file or directory)
+1482669 exit_group(1)                   = ?
+1482669 +++ exited with 1 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 1}], 0, NULL) = 1482669
+1482662 vfork( <unfinished ...>
+1482966 execve("/usr/bin/mv", ["mv", "f3", "f4"], 0x6061fb5a4ab8 /* 97 vars */ <unfinished ...>
+1482662 <... vfork resumed>)            = 1482966
+1482662 wait4(-1,  <unfinished ...>
+1482966 <... execve resumed>)           = 0
+1482966 renameat2(AT_FDCWD</tmp/15445-cap/w>, "f3", AT_FDCWD</tmp/15445-cap/w>, "f4", RENAME_NOREPLACE) = 0
+1482966 exit_group(0)                   = ?
+1482966 +++ exited with 0 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 1482966
+1482662 openat(AT_FDCWD</tmp/15445-cap/w>, "out.txt", O_WRONLY|O_CREAT|O_TRUNC, 0666) = 3</tmp/15445-cap/w/out.txt>
+1482662 vfork( <unfinished ...>
+1483074 execve("/usr/bin/python3", ["python3", "-I", "-c", "import os; os.chdir(\"a/../b\"); os.access(\"f\", os.F_OK)"], 0x6061fb5a7138 /* 97 vars */ <unfinished ...>
+1482662 <... vfork resumed>)            = 1483074
+1483074 <... execve resumed>)           = 0
+1482662 wait4(-1,  <unfinished ...>
+1483074 chdir("a/../b")                 = 0
+1483074 access("f", F_OK)               = 0
+1483074 exit_group(0)                   = ?
+1483074 +++ exited with 0 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 1483074
+1482662 vfork( <unfinished ...>
+1483264 execve("/usr/bin/python3", ["python3", "-I", "-c", "\nimport socket, pwd, threading\npwd.getpwuid(0)\ns = socket.socket(); s.bind((\"127.0.0.1\", 0)); s.listen()\nc = socket.create_connection(s.getsockname()); c.close(); s.close()\n"], 0x6061fb5a7538 /* 97 vars */ <unfinished ...>
+1482662 <... vfork resumed>)            = 1483264
+1482662 wait4(-1,  <unfinished ...>
+1483264 <... execve resumed>)           = 0
+1483264 connect(3<socket:[3641338741]>, {sa_family=AF_UNIX, sun_path="/var/run/nscd/socket"}, 110) = -1 ENOENT (No such file or directory)
+1483264 bind(3<socket:[3641338743]>, {sa_family=AF_INET, sin_port=htons(0), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+1483264 connect(4<socket:[3641338744]>, {sa_family=AF_INET, sin_port=htons(35417), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+1483264 exit_group(0)                   = ?
+1483264 +++ exited with 0 +++
+1482662 <... wait4 resumed>[{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 1483264
+1482662 exit_group(0)                   = ?
+1482662 +++ exited with 0 +++
+'''
+
+
+def _given(data: bytes, *, also: frozenset[str] = frozenset()) -> GivenTrace:
+    return read_given(data, P(W), also=also)
+
+
+class TestGiven:
+    def test_a_relative_open_keeps_the_given_path_and_the_kernels_resolved_one(self) -> None:
+        accesses = _given(GIVEN_RUN).accesses
+
+        assert GivenAccess(given=f'{W}/sub/../f2', kind=READ, found=True, resolved=f'{W}/f2', error=None,
+                           program='/usr/bin/cat') in accesses
+
+    def test_a_failed_probe_keeps_the_given_path_its_error_and_no_resolved_path(self) -> None:
+        accesses = _given(GIVEN_RUN).accesses
+
+        assert GivenAccess(given=f'{W}/nolink/../f2', kind=PROBE, found=False, resolved=None, error='ENOENT',
+                           program='/usr/bin/stat') in accesses
+
+    def test_a_call_without_a_directory_argument_joins_to_the_chdir_text_unnormalized(self) -> None:
+        accesses = _given(GIVEN_RUN).accesses
+
+        assert GivenAccess(given=f'{W}/a/../b', kind=PROBE, found=True, resolved=None, error=None,
+                           program='/usr/bin/python3') in accesses
+        assert GivenAccess(given=f'{W}/a/../b/f', kind=PROBE, found=True, resolved=None, error=None,
+                           program='/usr/bin/python3') in accesses
+
+    def test_a_call_named_in_also_comes_back_whole_with_its_pids_directory_and_program(self) -> None:
+        given = _given(GIVEN_RUN, also=frozenset({'renameat2'}))
+
+        [renamed] = [traced for traced in given.other_calls if traced.call.name == 'renameat2']
+        assert renamed.call.pid == 1482966
+        assert renamed.call.args[1] == '"f3"' and renamed.call.args[3] == '"f4"'
+        assert renamed.call.succeeded
+        assert (renamed.cwd, renamed.program) == (W, '/usr/bin/mv')
+        assert given.unparsed == ()
+
+    def test_a_call_named_nowhere_is_neither_returned_nor_unparsed_even_when_malformed(self) -> None:
+        broken = GIVEN_RUN + b'1482662 renameat2(AT_FDCWD</tmp/15445-cap/w>, "f3"\n'
+
+        plain = _given(broken)
+        asked = _given(broken, also=frozenset({'renameat2'}))
+
+        assert [traced.call.name for traced in plain.other_calls if traced.call.name == 'renameat2'] == []
+        assert plain.unparsed == ()
+        assert asked.unparsed == ('1482662 renameat2(AT_FDCWD</tmp/15445-cap/w>, "f3"',)
+
+    def test_a_writing_open_comes_back_as_another_call_and_never_as_an_access(self) -> None:
+        given = _given(GIVEN_RUN)
+
+        opened = [traced for traced in given.other_calls if traced.call.name == 'openat']
+        assert [traced.call.args[1] for traced in opened] == ['"/dev/null"', '"out.txt"']
+        assert opened[1].call.result_path() == f'{W}/out.txt'
+        assert not any(access.given in ('/dev/null', f'{W}/out.txt') for access in given.accesses)
+
+    def test_a_connection_carries_whether_it_succeeded_and_its_error(self) -> None:
+        connections = _given(GIVEN_RUN).connections
+
+        assert connections == (
+            GivenConnection(peer=GivenSocket('/var/run/nscd/socket'), succeeded=False, error='ENOENT',
+                            program='/usr/bin/python3'),
+            GivenConnection(peer=Connection('127.0.0.1', 35417), succeeded=True, error=None,
+                            program='/usr/bin/python3'),
+        )
+
+    def test_the_ports_pids_and_endings_are_as_parse_trace_reads_them(self) -> None:
+        given = _given(GIVEN_RUN)
+        parsed = parse_trace(GIVEN_RUN, P(W))
+
+        assert (given.bound_ports, given.pids, given.ended, given.unparsed) == (
+            parsed.bound_ports, parsed.pids, parsed.ended, parsed.unparsed,
+        )
+
+    @pytest.mark.parametrize('trace', [SHELL_RUN, SHELL_PROBES, PYTHON_FORK, PYTHON_FCHDIR, GIVEN_RUN],
+                             ids=['shell-run', 'shell-probes', 'python-fork', 'python-fchdir', 'given-run'])
+    def test_parse_trace_is_read_given_with_each_path_normalized(self, trace: bytes) -> None:
+        root = REPO if trace is not GIVEN_RUN else P(W)
+        given = read_given(trace, root)
+        parsed = parse_trace(trace, root)
+
+        projected = dict.fromkeys(
+            (PathAccess(P(os.path.normpath(access.given)), access.kind, access.found), access.program)
+            for access in given.accesses
+        )
+        assert [item for item in parsed.accesses if isinstance(item[0], PathAccess)] == list(projected)
+        assert {item for item in parsed.accesses if not isinstance(item[0], PathAccess)} == {
+            (connection.peer if isinstance(connection.peer, Connection)
+             else UnixSocket(None if connection.peer.given is None else P(os.path.normpath(connection.peer.given))),
+             connection.program)
+            for connection in given.connections
+        }
 
 
 STRACE = Path('/usr/bin/strace')
