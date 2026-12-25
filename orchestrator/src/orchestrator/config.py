@@ -30,6 +30,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic_core import to_jsonable_python
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -4077,6 +4078,15 @@ class VerifyRunnerConfig(BaseModel):
             'measured and the verify command is unchanged.  Restart tier like '
             'the rest of the runner.  Distinct from the roster\'s provision-time '
             'disk_footprint_gib.'
+        ),
+    )
+    task_slots: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            'Task-verify turns this dispatcher may run on this host at once, '
+            'from the roster project\'s task_slots.  None = the global '
+            'verify_admission_task_slots; 0 = merge verifies only, no task turns.'
         ),
     )
 
@@ -8920,9 +8930,9 @@ def _set_leaf(model: 'OrchestratorConfig', path: str, value: Any) -> None:
 
 
 def _redacted_report_entries(entries: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Copy reload-report {old, new} entries with secret-named env values masked."""
+    """Copy reload-report {old, new} entries as plain JSON with secret-named env values masked."""
     return {
-        path: {side: redact_secret_env_values(value) for side, value in old_new.items()}
+        path: {side: redact_secret_env_values(to_jsonable_python(value)) for side, value in old_new.items()}
         for path, old_new in entries.items()
     }
 
