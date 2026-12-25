@@ -3,7 +3,8 @@
 systemd and every child process go through one injected Runner; state, clock
 and lease paths resolve through shared.fleet_coordination against one
 injected environment; every line goes to the injected journal. The TierState
-file's JSON shape (schema 1) is defined here and nowhere else.
+file's JSON shape (schema 1) is defined here and nowhere else, as is the
+pre-engine dashboard watchdog body it also reads.
 """
 from __future__ import annotations
 
@@ -15,7 +16,7 @@ import urllib.request
 from collections.abc import Mapping, Sequence
 
 import _checkout as _checkout
-from _supervision import Page, RemovalProbe, TierSpec, TierState, UnitState
+from _supervision import Page, RemovalProbe, StaticUnits, TierSpec, TierState, UnitState
 from _systemd import JournalLog, Runner, Systemd, default_runner
 from _watchdog_crash_loop import (
     CRASH_LOOP_SUBMIT_TIMEOUT_SECS,
@@ -87,6 +88,28 @@ def _epochs(raw: object, name: str) -> dict[str, float]:
     return epochs
 
 
+def _epoch_list(raw: object, name: str) -> tuple[float, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise StateFormatError(f"{name} is {raw!r}, not a list")
+    epochs: list[float] = []
+    for index, item in enumerate(raw):
+        epoch = _number(item, f"{name}[{index}]")
+        if epoch is None:
+            raise StateFormatError(f"{name}[{index}] is null, not a finite number")
+        epochs.append(epoch)
+    return tuple(epochs)
+
+
+def _flag(raw: object, name: str) -> bool:
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise StateFormatError(f"{name} is {raw!r}, not a bool")
+    return raw
+
+
 def _sample(raw: object, name: str) -> tuple[int, int]:
     if not isinstance(raw, list) or len(raw) != 2:
         raise StateFormatError(f"{name} is {raw!r}, not an [epoch, count] pair")
@@ -140,6 +163,9 @@ def _unit_from_json(unit: str, raw: object) -> UnitState:
         restart_history=_history_from_json(
             raw.get("restart_history"), f"{unit}.restart_history"
         ),
+        revive_epochs=_epoch_list(raw.get("revive_epochs"), f"{unit}.revive_epochs"),
+        escape_open=_flag(raw.get("escape_open"), f"{unit}.escape_open"),
+        last_page=_epochs(raw.get("last_page"), f"{unit}.last_page"),
     )
 
 
@@ -168,12 +194,43 @@ def state_to_json(state: TierState) -> dict[str, object]:
                 "last_revive": entry.last_revive,
                 "quiet_logged": dict(entry.quiet_logged),
                 "restart_history": _history_to_json(entry.restart_history),
+                "revive_epochs": list(entry.revive_epochs),
+                "escape_open": entry.escape_open,
+                "last_page": dict(entry.last_page),
             }
             for unit, entry in state.units.items()
         },
         "last_page": dict(state.last_page),
         "quiet_logged": dict(state.quiet_logged),
     }
+
+
+_PRE_ENGINE_DASHBOARD_KEYS = frozenset({"streak", "restarts", "ceiling_open", "last_escalation_epoch"})
+
+
+def state_from_pre_engine_dashboard_json(body: Mapping[str, object], spec: TierSpec) -> TierState:
+    """Decode the dashboard watchdog's pre-engine body as *spec*'s one unit's storm-escape state, dropping its streak."""
+    unknown = sorted(set(body) - _PRE_ENGINE_DASHBOARD_KEYS)
+    if unknown:
+        raise StateFormatError(f"keys {unknown} are neither schema {STATE_SCHEMA} nor the pre-engine dashboard body")
+    escape = spec.liveness.storm_escape if spec.liveness is not None else None
+    if escape is None or not isinstance(spec.units, StaticUnits) or len(spec.units.units) != 1:
+        raise StateFormatError(
+            "the body has no schema key, and only a row with one static unit and a storm "
+            "escape reads the pre-engine dashboard body"
+        )
+    _count(body.get("streak"), "streak")
+    last_page = _number(body.get("last_escalation_epoch"), "last_escalation_epoch")
+    if last_page is not None and last_page < 0:
+        raise StateFormatError(f"last_escalation_epoch is {last_page!r}, not a non-negative epoch")
+    entry = UnitState(
+        revive_epochs=_epoch_list(body.get("restarts"), "restarts"),
+        escape_open=_flag(body.get("ceiling_open"), "ceiling_open"),
+        last_page={escape.page_sentinel: last_page} if last_page else {},
+    )
+    if entry == UnitState():
+        return TierState.empty()
+    return TierState(units={spec.units.units[0]: entry})
 
 
 class _CollectedWarnings:
@@ -194,11 +251,15 @@ class WatchdogHost:
         log: JournalLog,
         run: Runner = default_runner,
         environ: Mapping[str, str] = os.environ,
+        queue_dir: str | None = None,
+        uv_bin: str | None = None,
     ) -> None:
         self._repo_dir = repo_dir
         self._journal = log
         self._run = run
         self._environ = environ
+        self._queue_dir = queue_dir
+        self._uv_bin = uv_bin
         self.systemd = Systemd(run=run, warn=log.warning)
 
     def log(self, line: str) -> None:
@@ -264,13 +325,15 @@ class WatchdogHost:
         return str(resolve(spec.state_file, self._environ))
 
     def read_state(self, spec: TierSpec) -> TierState:
-        """The tier's state; a missing file is empty silently, an unusable one empty with one WARNING."""
+        """The tier's state; a missing file is empty silently, an unusable one empty with one WARNING. Never writes."""
         path = self._state_path(spec)
         body = read_json_state(path, self._journal.warning)
         if body is None:
             return TierState.empty()
         try:
-            return state_from_json(body)
+            if "schema" in body:
+                return state_from_json(body)
+            return state_from_pre_engine_dashboard_json(body, spec)
         except StateFormatError as exc:
             self._journal.warning(f"ignoring the {spec.name} supervision state at {path}: {exc}")
             return TierState.empty()
@@ -284,7 +347,7 @@ class WatchdogHost:
     def file_page(self, page: Page) -> bool:
         """Run ``escalation submit`` for *page*; True iff it exited 0."""
         argv = [
-            watchdog_uv_bin(),
+            self._uv_bin or watchdog_uv_bin(),
             "run",
             "--no-sync",
             "--project",
@@ -292,7 +355,7 @@ class WatchdogHost:
             "escalation",
             "submit",
             "--queue-dir",
-            crash_loop_queue_dir(self._repo_dir),
+            self._queue_dir or crash_loop_queue_dir(self._repo_dir),
             "--task", page.sentinel,
             "--severity", page.severity,
             "--category", page.category,
