@@ -3583,6 +3583,20 @@ class TestInvestigationPermissionEnvelope:
         assert not missing, f'file-writing tools not denied: {missing}'
 
     @pytest.mark.asyncio
+    async def test_the_refile_preview_is_granted_and_creating_writes_are_denied(self, tmp_path):
+        """Task 3124: a misfiled task's diagnosis previews the refile, read-only.
+        The creating writes are declared denies, so they stay denied even if the
+        allow list widens (reify 5638 filed a task from a declared read-only run)."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+        allowed = set(_flag_values(argv, '--allowed-tools'))
+        denied = set(_flag_values(argv, '--disallowed-tools'))
+
+        assert 'mcp__fused-memory__refile_task_preview' in allowed
+        assert 'mcp__fused-memory__refile_task_preview' not in denied
+        for creating_write in ('mcp__fused-memory__submit_task', 'mcp__fused-memory__refile_task'):
+            assert creating_write in denied, creating_write
+
+    @pytest.mark.asyncio
     async def test_no_git_subcommand_the_envelope_allows_can_mutate(self, tmp_path):
         kwargs = await _capture_investigation_call(tmp_path, _TaskDocScheduler())
 
