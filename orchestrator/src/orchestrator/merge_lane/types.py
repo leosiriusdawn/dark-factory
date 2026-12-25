@@ -32,9 +32,11 @@ from typing import (
     assert_never,
 )
 
+from escalation.merge_status_answer import map_terminal_state
 from shared.branch_names import bare_queued_branch_id, canonical_queued_branch_name
 from shared.merge_evidence import MergeEvidenceViolation, VerdictFacts
 from shared.merge_outcomes import OutcomeKind as OutcomeKind
+from shared.merge_state import MergeState
 
 from orchestrator.branch_stack import PreStackTip
 from orchestrator.config import package_defaults_config
@@ -276,7 +278,7 @@ class TerminalOutcomeRecord:
     generation: int = field(default=1, kw_only=True)
     """Generation of the merge request that produced this record (γ2 provenance)."""
     reason: str | None = field(default=None, kw_only=True)
-    """MergeOutcome.reason for failure outcomes (empty string normalized to None)."""
+    """Why the request settled as it did; ``None`` only on a landed state, never on one merge_status shows as not done."""
     landed_via_chain: int | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) into the row:
     ``1`` when a deep merge-ahead chain walk landed this item, or it was an
@@ -292,6 +294,20 @@ class TerminalOutcomeRecord:
     """Mirrors :attr:`MergeOutcome.conflict_evidence` into the row (task 5733)."""
     route: MergeRoute | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeRequest.route` into the row as ``source`` (task 7925)."""
+
+    def __post_init__(self) -> None:
+        self.reason = self.reason or None
+        if self.reason is not None or map_terminal_state(self.state) is MergeState.done:
+            return
+        if self.superseded_by is not None:
+            self.reason = f'superseded by {self.superseded_by}'
+            return
+        self.reason = f'no reason was stated for this {self.state!r} outcome'
+        logger.warning(
+            'terminal record invariant: a non-landed %r record states no reason '
+            '(request_id=%s task_id=%s)',
+            self.state, self.request_id, self.task_id,
+        )
 
     @classmethod
     def of_outcome(
@@ -316,7 +332,7 @@ class TerminalOutcomeRecord:
             merge_sha=outcome.merge_sha,
             superseded_by=outcome.superseded_by,
             generation=generation,
-            reason=outcome.reason or None,
+            reason=outcome.reason,
             landed_via_chain=outcome.landed_via_chain,
             vouched_by=outcome.vouched_by,
             lane=lane,
