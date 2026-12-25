@@ -259,7 +259,7 @@ def _check_train_throughput_counts(counts: TrainThroughputCounts) -> None:
 def _check_chain_telemetry(telemetry: ChainTelemetry) -> None:
     assert telemetry.deep_verifies == 1
     assert telemetry.items_landed_via_chain == 1
-    assert telemetry.share == ChainShare(eligible_dispatches=1, build_fallbacks=1)
+    assert telemetry.chain_share == ChainShare(eligible_dispatches=1, build_fallbacks=1)
 
 
 def _check_merge_verify_activity(activity: MergeVerifyActivity) -> None:

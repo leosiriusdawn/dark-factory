@@ -228,18 +228,18 @@ class TestChainShare:
             _observation(reserved=2, built=3),
         ])
 
-        assert telemetry.share == ChainShare(
+        assert telemetry.chain_share == ChainShare(
             eligible_dispatches=3, chain_builds=1, build_fallbacks=1, unreadable=4,
-        ), f'{telemetry.share=}'
-        assert telemetry.share.share == pytest.approx(1 / 3), f'{telemetry.share.share=}'
+        ), f'{telemetry.chain_share=}'
+        assert telemetry.chain_share.rate == pytest.approx(1 / 3), f'{telemetry.chain_share.rate=}'
 
     def test_no_eligible_dispatch_means_no_signal_not_zero(self):
         telemetry = summarize_chain_telemetry([], [], merge_observation_data=[
             _observation(reserved=1, built=1, rule_plan=None),
         ])
-        assert telemetry.share.eligible_dispatches == 0, f'{telemetry.share=}'
-        assert telemetry.share.share is None, f'{telemetry.share.share=}'
-        assert ChainShare().share is None, f'{ChainShare().share=}'
+        assert telemetry.chain_share.eligible_dispatches == 0, f'{telemetry.chain_share=}'
+        assert telemetry.chain_share.rate is None, f'{telemetry.chain_share.rate=}'
+        assert ChainShare().rate is None, f'{ChainShare().rate=}'
 
 
 class TestChainLandingSources:
@@ -256,8 +256,8 @@ class TestChainLandingSources:
         ])
 
         sources = telemetry.chain_landing_sources
-        assert dict(sources.by_route) == {'mcp': 2, 'restart-recovery': 1}, f'{sources=}'
-        assert (sources.no_route, sources.unrecorded) == (1, 2), f'{sources=}'
+        assert dict(sources.by_source) == {'mcp': 2, 'restart-recovery': 1}, f'{sources=}'
+        assert (sources.null_source, sources.unrecorded) == (1, 2), f'{sources=}'
 
 
 class TestRedMainAttribution:
@@ -278,9 +278,9 @@ class TestRedMainAttribution:
             ],
         )
 
-        assert telemetry.red_mains == RedMainAttribution(
+        assert telemetry.red_main_attribution == RedMainAttribution(
             red_mains=2, chain_attributed=1, unrecorded_sha_rows=2,
-        ), f'{telemetry.red_mains=}'
+        ), f'{telemetry.red_main_attribution=}'
 
 
 class TestCallersWithoutTheCanaryInputs:
@@ -294,8 +294,10 @@ class TestCallersWithoutTheCanaryInputs:
         assert (telemetry.deep_fail_rate, telemetry.items_landed_per_deep_verify) == (0.5, 1.5), (
             f'{telemetry=}'
         )
-        assert telemetry.share == ChainShare(), f'{telemetry.share=}'
-        assert telemetry.red_mains == RedMainAttribution(), f'{telemetry.red_mains=}'
+        assert telemetry.chain_share == ChainShare(), f'{telemetry.chain_share=}'
+        assert telemetry.red_main_attribution == RedMainAttribution(), (
+            f'{telemetry.red_main_attribution=}'
+        )
         assert telemetry.chain_landing_sources == ChainLandingSources(unrecorded=3), (
             f'rows written before task 7925 carry no source: {telemetry.chain_landing_sources=}'
         )
@@ -303,6 +305,8 @@ class TestCallersWithoutTheCanaryInputs:
     def test_the_no_data_value_has_no_canary_signal(self):
         neutral = ChainTelemetry()
         assert summarize_chain_telemetry([], []) == neutral, f'{neutral=}'
-        assert (neutral.share, neutral.chain_landing_sources, neutral.red_mains) == (
+        assert (
+            neutral.chain_share, neutral.chain_landing_sources, neutral.red_main_attribution,
+        ) == (
             ChainShare(), ChainLandingSources(), RedMainAttribution(),
         ), f'{neutral=}'

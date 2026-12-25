@@ -1422,15 +1422,15 @@ def _render_chain_telemetry_section(telemetry: ChainTelemetry) -> list[str]:
         if fail_rate is not None else '- Deep-fail rate: n/a'
     )
     lines.append(f'- Excluded legacy depth>=2 events: {telemetry.excluded_legacy_depth}')
-    lines.append(_chain_share_line(telemetry.share))
+    lines.append(_chain_share_line(telemetry.chain_share))
     lines.append(_chain_landing_sources_line(telemetry.chain_landing_sources))
-    lines.append(_red_mains_line(telemetry.red_mains))
+    lines.append(_red_main_attribution_line(telemetry.red_main_attribution))
     lines.append('')
     return lines
 
 
 def _chain_share_line(share: ChainShare) -> str:
-    rate = share.share
+    rate = share.rate
     rate_str = (
         f'{rate * 100:.1f}% ({share.chain_builds}/{share.eligible_dispatches})'
         if rate is not None else 'n/a'
@@ -1444,20 +1444,20 @@ def _chain_share_line(share: ChainShare) -> str:
 
 def _chain_landing_sources_line(sources: ChainLandingSources) -> str:
     by_source = ', '.join([
-        f'workflow {sources.no_route}',
-        *(f'{route} {count}' for route, count in sorted(sources.by_route.items())),
+        f'workflow {sources.null_source}',
+        *(f'{source} {count}' for source, count in sorted(sources.by_source.items())),
     ])
     return (
-        f'- MCP singles landed via a chain: {sources.by_route.get(MergeRoute.MCP, 0)} '
+        f'- MCP singles landed via a chain: {sources.by_source.get(MergeRoute.MCP, 0)} '
         f'(chain landings by source: {by_source}; source unrecorded: {sources.unrecorded})'
     )
 
 
-def _red_mains_line(red_mains: RedMainAttribution) -> str:
+def _red_main_attribution_line(attribution: RedMainAttribution) -> str:
     return (
-        f'- Chain-attributed red mains: {red_mains.chain_attributed} of '
-        f'{red_mains.red_mains} red main SHAs '
-        f'(red-main rows with no SHA: {red_mains.unrecorded_sha_rows})'
+        f'- Chain-attributed red mains: {attribution.chain_attributed} of '
+        f'{attribution.red_mains} red main SHAs '
+        f'(red-main rows with no SHA: {attribution.unrecorded_sha_rows})'
     )
 
 

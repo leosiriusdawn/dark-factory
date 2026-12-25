@@ -44,7 +44,7 @@ class ChainShare:
     unreadable: int = 0
 
     @property
-    def share(self) -> float | None:
+    def rate(self) -> float | None:
         return self.chain_builds / self.eligible_dispatches if self.eligible_dispatches else None
 
 
@@ -52,8 +52,8 @@ class ChainShare:
 class ChainLandingSources:
     """Chain landings counted by the source their merge_finalized row recorded."""
 
-    by_route: Mapping[str, int] = field(default_factory=dict)
-    no_route: int = 0
+    by_source: Mapping[str, int] = field(default_factory=dict)
+    null_source: int = 0
     unrecorded: int = 0
 
 
@@ -77,9 +77,9 @@ class ChainTelemetry:
     items_landed_via_chain: int = 0
     items_landed_per_deep_verify: float | None = None
     excluded_legacy_depth: int = 0
-    share: ChainShare = field(default_factory=ChainShare)
+    chain_share: ChainShare = field(default_factory=ChainShare)
     chain_landing_sources: ChainLandingSources = field(default_factory=ChainLandingSources)
-    red_mains: RedMainAttribution = field(default_factory=RedMainAttribution)
+    red_main_attribution: RedMainAttribution = field(default_factory=RedMainAttribution)
 
 
 def _usable_positive_int(value: object) -> int | None:
@@ -150,22 +150,24 @@ def _chain_share(merge_observation_data: Iterable[Mapping[str, Any]]) -> ChainSh
 
 
 def _chain_landing_sources(chain_landings: Sequence[Mapping[str, Any]]) -> ChainLandingSources:
-    by_route: dict[str, int] = {}
-    no_route = unrecorded = 0
+    by_source: dict[str, int] = {}
+    null_source = unrecorded = 0
     for data in chain_landings:
         source = data.get('source')
         if isinstance(source, str):
-            by_route[source] = by_route.get(source, 0) + 1
+            by_source[source] = by_source.get(source, 0) + 1
         elif source is None and 'source' in data:
-            no_route += 1
+            null_source += 1
         else:
             unrecorded += 1
     return ChainLandingSources(
-        by_route=dict(sorted(by_route.items())), no_route=no_route, unrecorded=unrecorded,
+        by_source=dict(sorted(by_source.items())),
+        null_source=null_source,
+        unrecorded=unrecorded,
     )
 
 
-def _red_mains(
+def _red_main_attribution(
     merge_attempt_data: Iterable[Mapping[str, Any]], chain_landings: Sequence[Mapping[str, Any]],
 ) -> RedMainAttribution:
     red_shas: set[str] = set()
@@ -218,7 +220,7 @@ def summarize_chain_telemetry(
       ``reserved`` and ``built`` with ``built <= reserved``.  Among eligible
       rows a chain build has ``built >= 2`` and a fallback has
       ``reserved >= 2`` with ``built == 1``.  With no eligible dispatch the
-      share is None, by the no-signal rule.
+      share's ``rate`` is None, by the no-signal rule.
     - Chain landing sources: a ``merge_finalized`` row with a trusted
       ``landed_via_chain`` counts under its str ``source``.  A null source
       is an ordinary workflow merge phase
@@ -282,7 +284,7 @@ def summarize_chain_telemetry(
             items_landed_via_chain / deep_verifies if deep_verifies else None
         ),
         excluded_legacy_depth=excluded_legacy_depth,
-        share=_chain_share(merge_observation_data),
+        chain_share=_chain_share(merge_observation_data),
         chain_landing_sources=_chain_landing_sources(chain_landings),
-        red_mains=_red_mains(merge_attempt_data, chain_landings),
+        red_main_attribution=_red_main_attribution(merge_attempt_data, chain_landings),
     )

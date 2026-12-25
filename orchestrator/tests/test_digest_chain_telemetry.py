@@ -296,14 +296,14 @@ class TestDeepMergeCanaryLines:
 
         telemetry = _read(db_path)
 
-        assert telemetry.share == ChainShare(
+        assert telemetry.chain_share == ChainShare(
             eligible_dispatches=3, chain_builds=1, build_fallbacks=1,
-        ), f'{telemetry.share=}'
-        assert dict(telemetry.chain_landing_sources.by_route) == {'mcp': 1}, f'{telemetry=}'
-        assert telemetry.chain_landing_sources.no_route == 1, f'{telemetry=}'
-        assert telemetry.red_mains == RedMainAttribution(red_mains=1, chain_attributed=1), (
-            f'{telemetry.red_mains=}'
-        )
+        ), f'{telemetry.chain_share=}'
+        assert dict(telemetry.chain_landing_sources.by_source) == {'mcp': 1}, f'{telemetry=}'
+        assert telemetry.chain_landing_sources.null_source == 1, f'{telemetry=}'
+        assert telemetry.red_main_attribution == RedMainAttribution(
+            red_mains=1, chain_attributed=1,
+        ), f'{telemetry.red_main_attribution=}'
 
     def test_the_section_renders_the_canary_measures(self, tmp_path: Path) -> None:
         db_path = tmp_path / 'events.db'
@@ -327,7 +327,7 @@ class TestDeepMergeCanaryLines:
         ), section
 
     def test_no_eligible_dispatch_renders_the_share_as_not_available(self) -> None:
-        section = _section(_render(ChainTelemetry(share=ChainShare(unreadable=2))))
+        section = _section(_render(ChainTelemetry(chain_share=ChainShare(unreadable=2))))
 
         assert _line(
             section,
@@ -337,7 +337,7 @@ class TestDeepMergeCanaryLines:
 
     def test_no_chain_landing_renders_zero_mcp_singles(self) -> None:
         section = _section(_render(ChainTelemetry(
-            chain_landing_sources=ChainLandingSources(), red_mains=RedMainAttribution(),
+            chain_landing_sources=ChainLandingSources(), red_main_attribution=RedMainAttribution(),
         )))
 
         assert _line(

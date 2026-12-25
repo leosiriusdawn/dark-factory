@@ -361,9 +361,12 @@ def test_chain_telemetry_in_window_reads_the_canary_rows_of_the_same_window(tmp_
     assert telemetry == summarize_chain_telemetry(
         [], finalizeds, merge_observation_data=observations, merge_attempt_data=attempts,
     )
-    assert (telemetry.share.eligible_dispatches, telemetry.share.build_fallbacks) == (2, 1)
-    assert dict(telemetry.chain_landing_sources.by_route) == {"mcp": 1}
-    assert (telemetry.red_mains.red_mains, telemetry.red_mains.chain_attributed) == (1, 1)
+    assert (telemetry.chain_share.eligible_dispatches, telemetry.chain_share.build_fallbacks) == (
+        2, 1,
+    )
+    assert dict(telemetry.chain_landing_sources.by_source) == {"mcp": 1}
+    attribution = telemetry.red_main_attribution
+    assert (attribution.red_mains, attribution.chain_attributed) == (1, 1)
 
 
 @pytest.mark.parametrize("data", [{}, {"outcome": None}, {"outcome": 3}])
