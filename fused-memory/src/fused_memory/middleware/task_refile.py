@@ -13,12 +13,15 @@ task tools see. The link between the two tasks is the pair of metadata keys in
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Final, Protocol
 
+from escalation.models import MOOT_TERMINAL_SUBJECT, Escalation
+from escalation.queue import EscalationQueue
 from pydantic import ValidationError
 from shared.cancel_dispositions import (
     CancelChildrenView,
@@ -28,7 +31,9 @@ from shared.cancel_dispositions import (
     ChildRow,
     qualified_task_ref,
 )
+from shared.escalation_endpoint import ORCHESTRATOR_CONFIG_NAME, escalation_url_for_root
 from shared.external_dep import ExternalDep
+from shared.project_layout import escalation_queue_dir
 from shared.task_refile import CROSS_REPO_REFILE_OF_KEY, REFILED_AS_KEY
 from shared.task_statuses import TERMINAL, TaskStatus
 
@@ -36,7 +41,10 @@ from fused_memory.backends.task_backend_errors import TaskNotFoundError
 from fused_memory.backends.task_backend_types import MetadataLookupResult
 from fused_memory.models.scope import resolve_project_id
 
-__all__ = ['NEW_TASK_PLACEHOLDER', 'REFILEABLE_STATUSES', 'RefilePlan', 'RefileRefusalCode', 'TaskRefile']
+__all__ = [
+    'NEW_TASK_PLACEHOLDER', 'REFILEABLE_STATUSES', 'RefilePlan', 'RefileRefusalCode',
+    'RefileWarningCode', 'TaskRefile',
+]
 
 NEW_TASK_PLACEHOLDER: Final = '<new>'
 """How a plan spells the id of a destination that does not exist yet."""
@@ -61,9 +69,15 @@ class RefileRefusalCode(StrEnum):
     EXTERNAL_DEPENDENTS_UNCHECKED = 'external_dependents_unchecked'
 
 
+class RefileWarningCode(StrEnum):
+    ESCALATION_ENDPOINT_UNKNOWN = 'escalation_endpoint_unknown'
+
+
 @dataclass(frozen=True)
-class Refusal:
-    code: RefileRefusalCode
+class Notice:
+    """A refusal or a warning: a stable code and the sentence a reader acts on."""
+
+    code: RefileRefusalCode | RefileWarningCode
     detail: str
 
     def to_json(self) -> dict[str, str]:
@@ -127,18 +141,42 @@ class Repoint:
         }
 
 
+def _escalation_json(record: Escalation, source: Endpoint, destination: Endpoint) -> dict[str, Any]:
+    """One open source escalation, with the resolve_issue arguments that close it.
+
+    project_root makes resolve_issue refuse the close on any server but the
+    source project's, where an escalation with the same id may name another task.
+    """
+    return {
+        'id': record.id,
+        'level': record.level,
+        'category': str(record.category),
+        'summary': record.summary,
+        'close': {
+            'escalation_id': record.id,
+            'action': 'close_only',
+            'resolution_class': MOOT_TERMINAL_SUBJECT,
+            'project_root': source.project_root,
+            'resolution': f'The task was refiled as {destination.ref()}; its work continues there.',
+        },
+    }
+
+
 @dataclass(frozen=True)
 class RefilePlan:
     """What a refile of *source* into *destination* does, or why it may not."""
 
     source: Endpoint
     destination: Endpoint
-    refusals: tuple[Refusal, ...]
+    refusals: tuple[Notice, ...]
     source_task: Mapping[str, Any] = field(default_factory=dict)
     dependencies: tuple[str, ...] = ()
     repoint: tuple[Repoint, ...] = ()
     kept_children: tuple[ChildRow, ...] = ()
     reason: CancelReason | None = None
+    open_escalations: tuple[Escalation, ...] = ()
+    escalation_url: str | None = None
+    warnings: tuple[Notice, ...] = ()
 
     @property
     def source_ref(self) -> str:
@@ -174,6 +212,12 @@ class RefilePlan:
             'dropped_metadata_keys': self.dropped_metadata_keys,
             'dependencies': list(self.dependencies),
             'repoint': [row.to_json() for row in self.repoint],
+            'open_escalations': [
+                _escalation_json(record, self.source, self.destination)
+                for record in self.open_escalations
+            ],
+            'escalation_server': {'project_root': self.source.project_root, 'url': self.escalation_url},
+            'warnings': [warning.to_json() for warning in self.warnings],
             'kept_children': [
                 {'project_id': row.project_id, 'task_id': row.id, 'title': row.title,
                  'status': row.status.value}
@@ -206,7 +250,7 @@ class TaskRefile:
         refusals = [*self._project_refusals(source, destination)]
         parsed_reason = _parse_reason(reason, refusals)
         if isinstance(source_task_id, bool) or source_task_id <= 0:
-            refusals.append(Refusal(
+            refusals.append(Notice(
                 RefileRefusalCode.SOURCE_ID_INVALID,
                 f'source_task_id must be a positive top-level task id, got {source_task_id!r}',
             ))
@@ -214,7 +258,7 @@ class TaskRefile:
         try:
             task = await self._reader.get_task(str(source_task_id), source_root)
         except TaskNotFoundError:
-            refusals.append(Refusal(
+            refusals.append(Notice(
                 RefileRefusalCode.SOURCE_NOT_FOUND, f'{source.ref()} does not exist',
             ))
             return RefilePlan(source, destination, tuple(refusals))
@@ -222,6 +266,10 @@ class TaskRefile:
             destination = await self._found_destination(source, destination)
         refusals.extend(_task_refusals(task, source, destination))
         children = await self._children(source, refusals)
+        open_escalations, escalation_url = await asyncio.gather(
+            asyncio.to_thread(_pending_escalations, source),
+            asyncio.to_thread(escalation_url_for_root, Path(source.project_root)),
+        )
         return RefilePlan(
             source=source,
             destination=destination,
@@ -234,12 +282,15 @@ class TaskRefile:
             ),
             kept_children=tuple(row for row in children if row.relation == ChildRelation.SPAWNED_FROM),
             reason=parsed_reason,
+            open_escalations=open_escalations,
+            escalation_url=escalation_url,
+            warnings=() if escalation_url else (_unknown_endpoint_warning(source),),
         )
 
-    def _project_refusals(self, source: Endpoint, destination: Endpoint) -> list[Refusal]:
+    def _project_refusals(self, source: Endpoint, destination: Endpoint) -> list[Notice]:
         refusals = []
         if _same_root(source.project_root, destination.project_root):
-            refusals.append(Refusal(
+            refusals.append(Notice(
                 RefileRefusalCode.SAME_PROJECT,
                 f'the destination is the source project {source.project_id!r}',
             ))
@@ -248,7 +299,7 @@ class TaskRefile:
             (destination, RefileRefusalCode.UNKNOWN_DESTINATION_PROJECT),
         ):
             if not self._is_known(endpoint):
-                refusals.append(Refusal(
+                refusals.append(Notice(
                     code,
                     f'{endpoint.project_id!r} ({endpoint.project_root}) is not a project this '
                     f'server knows; known: {sorted(self._known_projects)}',
@@ -270,14 +321,14 @@ class TaskRefile:
             return destination
         return Endpoint(destination.project_id, destination.project_root, min(live))
 
-    async def _children(self, source: Endpoint, refusals: list[Refusal]) -> tuple[ChildRow, ...]:
+    async def _children(self, source: Endpoint, refusals: list[Notice]) -> tuple[ChildRow, ...]:
         answer = await self._reader.get_cancel_children(str(source.task_id), source.project_root)
         if 'error' in answer:
-            refusals.append(Refusal(RefileRefusalCode.CHILDREN_UNREADABLE, str(answer['error'])))
+            refusals.append(Notice(RefileRefusalCode.CHILDREN_UNREADABLE, str(answer['error'])))
             return ()
         view = CancelChildrenView.model_validate(answer)
         if not view.external_dependents_checked:
-            refusals.append(Refusal(
+            refusals.append(Notice(
                 RefileRefusalCode.EXTERNAL_DEPENDENTS_UNCHECKED,
                 'another project could not be read for dependents of the source, so a '
                 'dependent there could be left waiting on a cancelled task',
@@ -308,24 +359,38 @@ class TaskRefile:
         return dep.get('status') not in TERMINAL
 
 
+def _pending_escalations(source: Endpoint) -> tuple[Escalation, ...]:
+    """Read by the source's root, so another project's record for the same id is never seen."""
+    queue = EscalationQueue(escalation_queue_dir(source.project_root))
+    return tuple(queue.get_by_task(str(source.task_id), status='pending'))
+
+
+def _unknown_endpoint_warning(source: Endpoint) -> Notice:
+    return Notice(
+        RefileWarningCode.ESCALATION_ENDPOINT_UNKNOWN,
+        f'{source.project_root}/{ORCHESTRATOR_CONFIG_NAME} names no escalation port, so no '
+        "escalation server URL is known for the source's open escalations",
+    )
+
+
 def _same_root(left: str, right: str) -> bool:
     return Path(left).resolve() == Path(right).resolve()
 
 
-def _parse_reason(reason: str, refusals: list[Refusal]) -> CancelReason | None:
+def _parse_reason(reason: str, refusals: list[Notice]) -> CancelReason | None:
     if not reason.strip():
-        refusals.append(Refusal(RefileRefusalCode.REASON_INVALID, 'reason must not be empty'))
+        refusals.append(Notice(RefileRefusalCode.REASON_INVALID, 'reason must not be empty'))
         return None
     try:
         return CancelReason(kind=CancelReasonKind.REFILED, note=reason)
     except ValidationError as invalid:
-        refusals.append(Refusal(RefileRefusalCode.REASON_INVALID, str(invalid.errors()[0]['msg'])))
+        refusals.append(Notice(RefileRefusalCode.REASON_INVALID, str(invalid.errors()[0]['msg'])))
         return None
 
 
 def _task_refusals(
     task: Mapping[str, Any], source: Endpoint, destination: Endpoint,
-) -> list[Refusal]:
+) -> list[Notice]:
     refusals = []
     status = task.get('status')
     metadata = task.get('metadata') or {}
@@ -335,14 +400,14 @@ def _task_refusals(
         and metadata.get(REFILED_AS_KEY) == destination.ref()
     )
     if status not in REFILEABLE_STATUSES and not resuming:
-        refusals.append(Refusal(
+        refusals.append(Notice(
             RefileRefusalCode.SOURCE_STATUS_NOT_REFILEABLE,
             f'{source.ref()} is {status!r}; refileable statuses are '
             f'{sorted(s.value for s in REFILEABLE_STATUSES)}',
         ))
     task_kind = metadata.get('task_kind', 'normal')
     if task_kind != 'normal':
-        refusals.append(Refusal(
+        refusals.append(Notice(
             RefileRefusalCode.SOURCE_TASK_KIND_NOT_NORMAL,
             f'{source.ref()} has task_kind {task_kind!r}; only a normal task is refiled',
         ))

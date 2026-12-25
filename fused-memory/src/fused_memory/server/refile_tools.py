@@ -66,7 +66,10 @@ def register_refile_tools(mcp: FastMCP, refile: TaskRefile, *, normalize_root: R
         - dependencies: the source's live dependencies spelled from the destination;
         - repoint: every live dependent's edge, {project_id, task_id, relation, add,
           remove}; '<new>' stands for the destination's id;
-        - kept_children: spawned-only children, kept on the cancelled source.
+        - kept_children: spawned-only children, kept on the cancelled source;
+        - open_escalations: the source's pending escalations, each with `close`, the
+          resolve_issue arguments to send to escalation_server.url (the source
+          project's server; warnings names a missing one).
         """
         roots = await _roots(source_project_root, dest_project_root)
         if isinstance(roots, dict):
