@@ -1,7 +1,7 @@
 """Read-only git queries that keep git's own reason when they cannot answer.
 
 ``orchestrator/src/orchestrator/git_ops.py::GitOps`` answers a failed read with
-``None`` or a message-only :class:`~orchestrator.git_ops.GitQueryFailed`.  The
+``None`` or a message-only :class:`~orchestrator.git_run.GitQueryError`.  The
 merge content relation must hand git's stderr to its caller (PRD
 ``plans/one-merge-request-per-task-prd.md``, INV-2), so these reads raise
 :class:`GitReadFailed`, which carries the command and the stderr as attributes.
@@ -12,10 +12,11 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from orchestrator.git_ops import GitOps, GitQueryFailed, _run
+from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_run import GitQueryError
 
 
-class GitReadFailed(GitQueryFailed):
+class GitReadFailed(GitQueryError):
     """A read-only git command exited non-zero; its command and stderr are attributes."""
 
     def __init__(self, command: Sequence[str], stderr: str) -> None:

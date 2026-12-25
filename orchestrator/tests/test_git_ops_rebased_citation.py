@@ -15,7 +15,8 @@ from _git_fault_shim import answer_git, fail_git
 from _git_fixtures import seed_repo
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, GitQueryFailed, _run
+from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_run import GitQueryError
 
 pytestmark = pytest.mark.medium
 
@@ -174,7 +175,7 @@ class TestCommitsNamed:
         plain = tmp_path / 'plain'
         plain.mkdir()
 
-        with pytest.raises(GitQueryFailed):
+        with pytest.raises(GitQueryError):
             await GitOps(_git_config(), plain).commits_named(['abc1234'])
 
     async def test_an_ambiguous_token_is_omitted(
@@ -201,7 +202,7 @@ class TestCommitsNamed:
     ):
         answer_git(monkeypatch, tmp_path / 'bin', 'cat-file*', answer)
 
-        with pytest.raises(GitQueryFailed, match=re.escape(raised)):
+        with pytest.raises(GitQueryError, match=re.escape(raised)):
             await git_ops.commits_named(['abc1234'])
 
 
@@ -220,14 +221,14 @@ class TestFaultsAreNeverReadAsFacts:
         plain = tmp_path / 'plain'
         plain.mkdir()
 
-        with pytest.raises(GitQueryFailed):
+        with pytest.raises(GitQueryError):
             await GitOps(_git_config(), plain).resolve_rebased_citation('a7ceed6597')
 
     async def test_an_unknown_main_branch_raises(self, repo):
         landed = await _land_rebased_branch(repo)
         git_ops = GitOps(_git_config(main_branch='no-such-branch'), repo)
 
-        with pytest.raises(GitQueryFailed):
+        with pytest.raises(GitQueryError):
             await git_ops.resolve_rebased_citation(landed.s1)
 
     @pytest.mark.parametrize(
@@ -258,5 +259,5 @@ class TestFaultsAreNeverReadAsFacts:
         fail_git(monkeypatch, tmp_path / 'bin', argv_glob, after=after, times=1)
         failing_query = re.escape(f'git {argv_glob.rstrip("*")}')
 
-        with pytest.raises(GitQueryFailed, match=f'^{failing_query}.* exited 128: fatal: injected'):
+        with pytest.raises(GitQueryError, match=f'^{failing_query}.* exited 128: fatal: injected'):
             await git_ops.resolve_rebased_citation(cited)

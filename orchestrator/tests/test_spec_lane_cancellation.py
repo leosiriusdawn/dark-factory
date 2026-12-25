@@ -30,7 +30,8 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 
-from orchestrator.git_ops import GitOps, WorktreeMissing, _run
+from orchestrator.git_ops import GitOps, _run
+from orchestrator.git_run import WorktreeMissing
 from orchestrator.warm_lane_pool import LaneState, WarmLanePool
 
 pytestmark = pytest.mark.medium

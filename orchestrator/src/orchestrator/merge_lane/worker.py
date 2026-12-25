@@ -60,9 +60,9 @@ from orchestrator.git_ops import (
     MergeResult,
     MergeVerifyLeaseContended,
     MergeVerifyLeaseHeld,
-    WorktreeMissing,
     _run,
 )
+from orchestrator.git_run import WorktreeMissing
 from orchestrator.guard_state import PersistentSet, guard_path
 from orchestrator.host_disk import volume_free_bytes
 from orchestrator.log_coalesce import ExponentialLogCoalescer

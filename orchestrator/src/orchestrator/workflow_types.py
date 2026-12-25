@@ -339,7 +339,6 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         BranchResetError,
         CitationPatternInvalid,
         EphemeralWorktreeError,
-        GitQueryFailed,
         InteractiveWorktreeLimitError,
         LaneLockSelfOwnedLeak,
         MergeParkContentionError,
@@ -358,8 +357,8 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         WarmLaneSoftPressure,
         WarmLaneStealFailed,
         WorktreeConflictError,
-        WorktreeMissing,
     )
+    from orchestrator.git_run import GitQueryError, WorktreeMissing
     from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere
     from orchestrator.queued_work_launch import QueuedWorkStartAbandoned
     from orchestrator.rebase_recovery import WedgedWorktreeError
@@ -937,8 +936,9 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         # BD-2-completeness-only rows (task 7332), the same category as
         # EphemeralWorktreeError above: raised only by GitOps'
         # find_merge_marker_checked / find_task_citation_commit_checked and
-        # caught at source -- by the fail-safe twins (git_ops.py's
-        # _none_if_query_failed and find_task_citation_commit) and by
+        # caught at source -- by the fail-safe twins
+        # (git_run.py::none_if_query_failed and git_ops.py's
+        # find_task_citation_commit) and by
         # scripts/restamp_degenerate_branch_bases.py, which excludes the task
         # as git_error -- so neither reaches _drive() or classify_failure().
         # The values say what an escape would mean. The checked lookups exist
@@ -946,7 +946,7 @@ def _disposition_table() -> dict[type[BaseException], BlockDisposition]:
         # pass silently: BLOCK + escalate, as EphemeralWorktreeError does. An
         # uncompilable git.commit_citation_pattern is operator configuration
         # that no waiting or requeue repairs, ProbeSpawnError's shape.
-        GitQueryFailed: BlockDisposition(
+        GitQueryError: BlockDisposition(
             category=FailureCategory.NONE,
             escalate_to_human=True,
             requeue_kind=RequeueKind.BLOCK,

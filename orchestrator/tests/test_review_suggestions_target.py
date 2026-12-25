@@ -11,7 +11,8 @@ from _git_fixtures import seed_repo
 from _review_fixtures import review_issue
 
 from orchestrator.config import GitConfig
-from orchestrator.git_ops import GitOps, GitQueryFailed
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import GitQueryError
 from orchestrator.review_suggestions.not_filed import NotFiledReason, UnfiledSuggestion
 from orchestrator.review_suggestions.target import (
     CommitStanding,
@@ -223,7 +224,7 @@ class TestResolveCommitStandings:
             async def is_ancestor_checked(self, ancestor: str, descendant: str) -> bool | None:
                 return None
 
-        with pytest.raises(GitQueryFailed, match='abc1234'):
+        with pytest.raises(GitQueryError, match='abc1234'):
             await resolve_commit_standings(
                 _NoAncestry(), ['abc1234'], branch_tip='tip', main_branch='main',
             )

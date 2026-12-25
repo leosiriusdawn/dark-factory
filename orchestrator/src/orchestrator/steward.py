@@ -85,7 +85,7 @@ from orchestrator.agents.steward_digest import (
 )
 from orchestrator.build_canon import with_canon_path
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
-from orchestrator.git_ops import WorktreeMissing
+from orchestrator.git_run import WorktreeMissing
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
 from orchestrator.invocation_provenance import cap_hit_resume_data, invocation_provenance_data
 from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV

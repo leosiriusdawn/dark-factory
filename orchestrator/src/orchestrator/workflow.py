@@ -263,7 +263,6 @@ from orchestrator.flake_ledger import debt_test_of, resolving_commit
 from orchestrator.git_ops import (
     BranchResetError,
     GitOps,
-    GitQueryFailed,
     TrainMembership,
     WarmLaneRequeue,
     WorktreeConflictError,
@@ -271,6 +270,7 @@ from orchestrator.git_ops import (
     _run,
     is_wip_safety_commit,
 )
+from orchestrator.git_run import GitQueryError
 from orchestrator.grant_edits import (
     ScopeGrants,
     append_grant_steps,
@@ -1701,7 +1701,7 @@ async def _cited_commit_mismatch(
         )
     try:
         resolved = (await git_ops.commits_named([cited])).get(cited)
-    except GitQueryFailed as exc:
+    except GitQueryError as exc:
         return mismatch(
             _CitationRefusal.GIT_ERROR,
             f'git could not resolve the cited commit {cited[:12]}',

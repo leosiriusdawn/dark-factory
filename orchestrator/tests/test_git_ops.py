@@ -62,7 +62,6 @@ from orchestrator.git_ops import (
     PERSISTENT_OFFLINE_DEEP_WORKTREE_NAME,
     CommitEffectProbe,
     GitOps,
-    GitQueryFailed,
     IndexLockStandOff,
     MergeParkContentionError,
     MergeParkError,
@@ -71,11 +70,11 @@ from orchestrator.git_ops import (
     TrainStackResult,
     WorktreeConflictError,
     WorktreeInfo,
-    WorktreeMissing,
     _assert_no_conflict_markers,
     _git_stderr_is_unresolved_ref,
     _run,
 )
+from orchestrator.git_run import GitQueryError, WorktreeMissing
 from orchestrator.index_lock_liveness import GitProcess, GitProcessScan, scan_index_lock_holders
 from orchestrator.lane_branch_holder import BranchCheckedOutElsewhere, BranchHolderAction
 from orchestrator.merge_lane.gates import _map_advance_failure
@@ -9459,7 +9458,7 @@ class TestGetChangedLineRanges:
     async def test_missing_ref_raises_naming_ref_rc_and_stderr(self, git_config, git_repo):
         ops = GitOps(git_config, git_repo)
 
-        with pytest.raises(GitQueryFailed) as excinfo:
+        with pytest.raises(GitQueryError) as excinfo:
             await ops.get_changed_line_ranges('9999')
 
         message = str(excinfo.value)
@@ -14647,10 +14646,9 @@ class TestGitOpsHoldsNoSecondSpawnPrimitive:
     ``create_subprocess_exec`` into git_ops would leave every behavioural test
     in the sibling class green while the two copies silently drift apart.
 
-    AST-based, not a substring scan: ``WorktreeMissing``'s docstring
-    legitimately NAMES ``asyncio.create_subprocess_exec`` when explaining where
-    the generic ``FileNotFoundError`` comes from, and prose should not be
-    collateral damage of a guard aimed at calls.
+    AST-based, not a substring scan: prose may legitimately NAME
+    ``asyncio.create_subprocess_exec``, and it should not be collateral
+    damage of a guard aimed at calls.
     """
 
     def test_git_ops_makes_no_direct_create_subprocess_exec_call(self) -> None:

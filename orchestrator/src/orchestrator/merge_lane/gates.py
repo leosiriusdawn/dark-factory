@@ -2034,7 +2034,7 @@ async def resolve_already_landed_branch(
     failing closed: it would propagate out of the already-failing
     ``_submit_to_merge_queue`` arm and take down the entire merge submission
     for what is a purely advisory recognition step.  And the probes really do
-    raise: ``_run`` raises :class:`WorktreeMissing` when ``cwd`` is gone, and
+    raise: ``_run`` raises ``git_run.py::WorktreeMissing`` when ``cwd`` is gone, and
     every ``git_ops`` probe can surface an unexpected error of its own.
 
     ``asyncio.CancelledError`` is re-raised: cancellation is not a git error

@@ -407,7 +407,7 @@ class TaskGroundTruth:
         # `rc == 0` — so `git merge-base --is-ancestor` against a missing
         # ref exits non-zero ("fatal: not a valid object name") and is
         # folded into False exactly like a real non-ancestor result; it
-        # never raises for that case. `_run` raises `WorktreeMissing` only
+        # never raises for that case. `_run` raises `git_run.py::WorktreeMissing` only
         # when the worktree directory itself (`cwd`) is gone, which is a
         # distinct failure mode from a missing branch ref inside an
         # existing worktree. (Verified by inspection against git_ops.py —

@@ -419,7 +419,7 @@ def _public_exception_types(module):
 
 
 class TestBD2Completeness:
-    """Every exception exported by the four BD-2 modules has an EXPLICIT
+    """Every exception exported by the five BD-2 modules has an EXPLICIT
     ``_DISPOSITION_TABLE`` row — never just the fallback default."""
 
     def test_every_exported_exception_has_an_explicit_row(self):
@@ -427,15 +427,16 @@ class TestBD2Completeness:
         import shared.usage_gate as usage_gate
 
         import orchestrator.git_ops as git_ops
+        import orchestrator.git_run as git_run
         import orchestrator.verify as verify
         from orchestrator.workflow_types import _lookup_disposition
 
         exc_types = [
             t
-            for module in (git_ops, verify, cli_invoke, usage_gate)
+            for module in (git_ops, git_run, verify, cli_invoke, usage_gate)
             for t in _public_exception_types(module)
         ]
-        assert exc_types, 'sanity: the 4 BD-2 modules must export at least one exception'
+        assert exc_types, 'sanity: the 5 BD-2 modules must export at least one exception'
 
         missing = [t for t in exc_types if _lookup_disposition(t) is None]
         assert not missing, (
@@ -631,7 +632,7 @@ class TestBD2Completeness:
         future reader can't mistake the completeness check's success for
         "classify_failure honors this row."
         """
-        from orchestrator.git_ops import WorktreeMissing
+        from orchestrator.git_run import WorktreeMissing
         from orchestrator.workflow_types import _disposition_table, classify_failure
 
         exc = WorktreeMissing('/some/worktree/path')

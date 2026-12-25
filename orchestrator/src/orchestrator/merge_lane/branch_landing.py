@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from orchestrator.git_ops import GitOps, GitQueryFailed
+from orchestrator.git_ops import GitOps
+from orchestrator.git_run import GitQueryError
 
 
 @dataclass(frozen=True)
@@ -19,7 +20,7 @@ async def branch_landing_membership(git_ops: GitOps, sha: str, branch: str) -> B
     """Whether *branch*'s landing merge M brought *sha* into main: *sha* is reachable from M and not from M^1.
 
     The marker on main is the authority, so the answer holds after the branch
-    ref is deleted or moved.  Raises :class:`GitQueryFailed` when git cannot
+    ref is deleted or moved.  Raises :class:`GitQueryError` when git cannot
     answer, never reading that as "not introduced".
     """
     marker = await git_ops.find_merge_marker_checked(branch)
@@ -35,5 +36,5 @@ async def branch_landing_membership(git_ops: GitOps, sha: str, branch: str) -> B
 async def _is_ancestor(git_ops: GitOps, ancestor: str, descendant: str) -> bool:
     answer = await git_ops.is_ancestor_checked(ancestor, descendant)
     if answer is None:
-        raise GitQueryFailed(f'is-ancestor {ancestor} {descendant} could not be answered')
+        raise GitQueryError(f'is-ancestor {ancestor} {descendant} could not be answered')
     return answer

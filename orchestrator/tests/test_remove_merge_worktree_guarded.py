@@ -96,7 +96,7 @@ def _raise_emfile_spawn(*_a, **_k):
     """Simulate the SECOND OSError escape: the git removal that cannot spawn.
 
     ``_run`` raises before the child ever executes in two ways --
-    :class:`~orchestrator.git_ops.WorktreeMissing` (a ``FileNotFoundError``,
+    :class:`~orchestrator.git_run.WorktreeMissing` (a ``FileNotFoundError``,
     hence an ``OSError``) when its ``cwd`` has vanished, and a bare
     ``OSError`` out of ``asyncio.create_subprocess_exec`` under EMFILE/
     ENOMEM. EMFILE is the pointed case: fd exhaustion fails the lane-lock

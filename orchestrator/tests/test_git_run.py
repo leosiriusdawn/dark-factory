@@ -32,6 +32,7 @@ class _SpyRunner:
         return self.result
 
 
+@pytest.mark.asyncio
 class TestRunInWorktreeVanishedWorktree:
     async def test_a_removed_worktree_raises_worktree_missing_before_spawning(
         self, tmp_path: Path,
@@ -84,6 +85,7 @@ class TestRunInWorktreeVanishedWorktree:
         assert not isinstance(exc.value, WorktreeMissing)
 
 
+@pytest.mark.asyncio
 class TestRunInWorktreeIsUnbounded:
     async def test_a_long_running_script_cannot_delay_a_concurrent_git_call(
         self,
@@ -161,6 +163,7 @@ class TestRunInWorktreeIsUnbounded:
                 )
 
 
+@pytest.mark.asyncio
 class TestRunnerPassThrough:
     async def test_run_in_worktree_passes_stdin_unbounded_and_returns_the_result(
         self, tmp_path: Path,
@@ -193,6 +196,7 @@ class TestRunnerPassThrough:
         assert args == (['git', '-C', '/nowhere', 'status'], None)
 
 
+@pytest.mark.asyncio
 class TestNoneIfQueryFailed:
     async def test_a_failed_query_reads_as_no_answer(self) -> None:
         async def _fails() -> str | None:
@@ -214,6 +218,7 @@ class TestNoneIfQueryFailed:
             await none_if_query_failed(_breaks())
 
 
+@pytest.mark.medium
 def test_git_run_is_a_leaf_of_the_orchestrator_package() -> None:
     """Importing git_run pulls in no other orchestrator module (heuristic 13)."""
     probe = (

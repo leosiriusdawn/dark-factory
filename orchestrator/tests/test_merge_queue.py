@@ -68,9 +68,9 @@ from orchestrator.git_ops import (
     AdvanceResult,
     GitOps,
     MergeResult,
-    WorktreeMissing,
     _run,
 )
+from orchestrator.git_run import WorktreeMissing
 from orchestrator.merge_lane.branch_resolution import resolve_queued_branch
 from orchestrator.merge_lane.gates import (
     DropGuardResult,

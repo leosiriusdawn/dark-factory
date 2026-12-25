@@ -3,10 +3,12 @@
 WHY THIS EXISTS. Two independent call sites needed the same carefully-built
 child-process primitive, and only one of them had it:
 
-  - orchestrator ``git_ops._run`` grew it over several incidents (the
+  - the orchestrator's git runner grew it over several incidents (the
     ``LC_ALL=C`` locale pin, optional stdin feeding, the task-2608
-    cancellation kill+reap). It is now a thin adapter over this module,
-    keeping only its own ``WorktreeMissing`` taxonomy on top.
+    cancellation kill+reap).
+    ``orchestrator/src/orchestrator/git_run.py::run_in_worktree`` is now a
+    thin adapter over this module, keeping only its own ``WorktreeMissing``
+    taxonomy on top.
   - the fused-memory live-workflow probes were still calling BLOCKING
     ``subprocess.run`` on the event-loop thread (task 3778), fanned out per
     task across a reconciliation sweep — measured at a 15-43 s event-loop
@@ -33,8 +35,9 @@ what it was built for: SHORT-LIVED git probes issued in a wide fan-out. It
 is a shared queue, so anything that holds a slot for a long time starves
 everything else on that loop. Two kinds of caller must therefore opt out:
 
-  - callers whose child is not a quick git query at all. ``git_ops._run``
-    is the live example — besides git it runs operator-supplied
+  - callers whose child is not a quick git query at all.
+    ``orchestrator/src/orchestrator/git_run.py::run_in_worktree`` is the
+    live example — besides git it runs operator-supplied
     ``delivered_checks`` SCRIPT checks (gathered CONCURRENTLY), the
     ``merge_skew_tripwire`` oracle command, and ``verify-pipeline-guard.sh``.
     Parking those in an 8-slot queue shared with every merge-lane and
@@ -90,7 +93,9 @@ FAIL-OPEN VS RAISE. A non-zero returncode and a timeout are RETURNED as
 data (``GitResult.ok`` is False), never raised: every fused-memory probe
 reads "git said no" as *signal absent* and must not have an exception
 thrown through it. ``FileNotFoundError`` from the spawn itself is the one
-error that PROPAGATES — ``git_ops`` re-classifies it into ``WorktreeMissing``
+error that PROPAGATES —
+``orchestrator/src/orchestrator/git_run.py::run_in_worktree`` re-classifies
+it into ``WorktreeMissing``
 to tell a vanished worktree (a recoverable race) apart from a missing
 binary on ``PATH``, and swallowing it here would destroy that distinction.
 """
@@ -103,6 +108,7 @@ import os
 from collections.abc import MutableMapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 from weakref import WeakKeyDictionary
 
 from shared.proc_group import (
@@ -155,6 +161,21 @@ class GitResult:
     def ok(self) -> bool:
         """True iff the child exited 0 within its timeout."""
         return self.returncode == 0 and not self.timed_out
+
+
+class GitRunner(Protocol):
+    """The shape of :func:`run_git` that an injected runner satisfies."""
+
+    async def __call__(
+        self,
+        cmd: Sequence[str],
+        cwd: Path | str | None = None,
+        *,
+        input_text: str | None = None,
+        timeout: float | None = None,
+        bounded: bool = True,
+        pin_c_locale: bool = True,
+    ) -> GitResult: ...
 
 
 def _semaphore_for_running_loop() -> asyncio.Semaphore:
@@ -212,8 +233,9 @@ async def run_git(
     """Spawn *cmd* asynchronously and return its :class:`GitResult`.
 
     :param cmd: argv, e.g. ``['git', 'worktree', 'list', '--porcelain']``.
-    :param cwd: working directory for the child. Unlike ``git_ops._run``
-        this function does NOT pre-flight it — a missing directory surfaces
+    :param cwd: working directory for the child. Unlike
+        ``orchestrator/src/orchestrator/git_run.py::run_in_worktree`` this
+        function does NOT pre-flight it — a missing directory surfaces
         as ``FileNotFoundError`` and the caller decides what that means.
     :param input_text: when given, the child is spawned with ``stdin=PIPE``
         and this text is written to it (the ``git patch-id`` path). When

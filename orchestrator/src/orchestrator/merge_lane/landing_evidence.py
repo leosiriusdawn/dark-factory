@@ -222,7 +222,8 @@ from shared.storm_counter import StormCounter
 
 from orchestrator.branch_stack import StackRecordState
 from orchestrator.config import RecoveryEmissionConfig
-from orchestrator.git_ops import CitationPatternInvalid, GitQueryFailed, _run, task_citation_pattern
+from orchestrator.git_ops import CitationPatternInvalid, _run, task_citation_pattern
+from orchestrator.git_run import GitQueryError
 from orchestrator.merge_lane.branch_landing import branch_landing_membership
 from orchestrator.merge_lane.git_read import git_read
 
@@ -2570,7 +2571,7 @@ async def _attribute_to_review_parent(
     """
     try:
         membership = await branch_landing_membership(git_ops, reported_sha, review_parent_branch)
-    except GitQueryFailed as err:
+    except GitQueryError as err:
         probe['attribution_basis'] = 'undetermined'
         probe['git_error_stage'] = 'review_parent_landing'
         probe['exception'] = repr(err)
