@@ -13,7 +13,7 @@ from typing import Annotated, Any
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field
 
-from fused_memory.middleware.task_refile import TaskRefile
+from fused_memory.middleware.task_refile import RefileRequest, TaskRefile
 from fused_memory.server.tool_errors import mcp_tool_errors
 
 RootNormaliser = Callable[[str], 'str | dict[str, Any]']
@@ -29,6 +29,9 @@ SourceTaskId = Annotated[int, Field(description='The misfiled top-level task id 
 RefileReason = Annotated[str, Field(
     description="Why the task belongs in the destination; the source's cancel_reason note.",
 )]
+DestTaskId = Annotated[int | None, Field(
+    description='Adopt this existing destination task instead of creating one.',
+)]
 
 
 def register_refile_tools(
@@ -37,13 +40,18 @@ def register_refile_tools(
     """Register the refile tools on *mcp*, resolving each root through *normalize_root* and
     the mutating call's attribution through *resolve_agent*."""
 
-    async def _roots(source: str, dest: str) -> tuple[str, str] | dict[str, Any]:
+    async def _request(
+        source: str, source_task_id: int, dest: str, reason: str, dest_task_id: int | None,
+    ) -> RefileRequest | dict[str, Any]:
         normalised = [await asyncio.to_thread(normalize_root, raw) for raw in (source, dest)]
         for root in normalised:
             if isinstance(root, dict):
                 return root
         source_root, dest_root = normalised
-        return str(source_root), str(dest_root)
+        return RefileRequest(
+            source_root=str(source_root), source_task_id=source_task_id,
+            dest_root=str(dest_root), reason=reason, dest_task_id=dest_task_id,
+        )
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -52,6 +60,7 @@ def register_refile_tools(
         source_task_id: SourceTaskId,
         dest_project_root: DestProjectRoot,
         reason: RefileReason,
+        dest_task_id: DestTaskId = None,
     ) -> dict[str, Any]:
         """Preview moving a misfiled task into another project. Read-only: writes nothing.
 
@@ -60,12 +69,13 @@ def register_refile_tools(
         - refusals: [{code, detail}], e.g. same_project, unknown_destination_project,
           source_not_found, source_status_not_refileable (only pending, blocked and
           deferred move), source_task_kind_not_normal, reason_invalid,
-          external_dependents_unchecked;
+          external_dependents_unchecked, and for dest_task_id dest_task_not_found,
+          dest_task_cancelled, dest_marker_conflict;
         - source: its project, id, "<pid>:<id>" ref and status;
-        - destination: its project, task_id (null until created, or the task an earlier
-          refile created) and draft, the create arguments: the source's title,
-          description, details and priority, and metadata holding only
-          cross_repo_refile_of;
+        - destination: its project, task_id (null until created, the task an earlier
+          refile created, or dest_task_id), adopting, and draft (null when adopting), the
+          create arguments: the source's title, description, details and priority, and
+          metadata holding only cross_repo_refile_of;
         - refile_in_progress: {task_id, status} when an earlier refile_task created the
           destination but did not cancel the source; re-run refile_task to finish it;
         - dropped_metadata_keys: the source metadata the destination does not carry;
@@ -77,14 +87,12 @@ def register_refile_tools(
           resolve_issue arguments to send to escalation_server.url (the source
           project's server; warnings names a missing one).
         """
-        roots = await _roots(source_project_root, dest_project_root)
-        if isinstance(roots, dict):
-            return roots
-        source_root, dest_root = roots
-        return await refile.preview(
-            source_root=source_root, source_task_id=source_task_id,
-            dest_root=dest_root, reason=reason,
+        request = await _request(
+            source_project_root, source_task_id, dest_project_root, reason, dest_task_id,
         )
+        if isinstance(request, dict):
+            return request
+        return await refile.preview(request)
 
     @mcp.tool()
     @mcp_tool_errors()
@@ -93,15 +101,18 @@ def register_refile_tools(
         source_task_id: SourceTaskId,
         dest_project_root: DestProjectRoot,
         reason: RefileReason,
+        dest_task_id: DestTaskId = None,
         agent_id: str | None = None,
         ctx: Context | None = None,
     ) -> dict[str, Any]:
         """Move a misfiled task into another project. Operator-only; run refile_task_preview first.
 
         Creates the destination from the source's text (planning mode, no curator), adds its
-        translated dependencies and releases it, re-points every live dependent (the new
-        edge before the old one goes), stamps the source refiled_as and cancels it with
-        cancel_reason kind 'refiled', keeping spawned-only children.
+        translated dependencies and releases it; or, given dest_task_id, adopts that task,
+        stamping only the marker and leaving its dependencies and status. It then re-points
+        every live dependent (the new edge before the old one goes), stamps the source
+        refiled_as and cancels it with cancel_reason kind 'refiled', keeping spawned-only
+        children.
 
         Re-run it with the same arguments to resume or confirm: each step is judged from the
         stores and skipped once landed, and the destination is found by its
@@ -119,11 +130,9 @@ def register_refile_tools(
         landed one also repointed, repend_required (blocked dependents to re-pend),
         open_escalations and warnings (e.g. possible_scope_mismatch).
         """
-        roots = await _roots(source_project_root, dest_project_root)
-        if isinstance(roots, dict):
-            return roots
-        source_root, dest_root = roots
-        return await refile.refile(
-            source_root=source_root, source_task_id=source_task_id,
-            dest_root=dest_root, reason=reason, agent_id=resolve_agent(agent_id, ctx),
+        request = await _request(
+            source_project_root, source_task_id, dest_project_root, reason, dest_task_id,
         )
+        if isinstance(request, dict):
+            return request
+        return await refile.refile(request, agent_id=resolve_agent(agent_id, ctx))

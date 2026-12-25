@@ -54,7 +54,7 @@ from fused_memory.models.scope import resolve_project_id
 
 __all__ = [
     'NEW_TASK_PLACEHOLDER', 'REFILEABLE_STATUSES', 'RefileOutcome', 'RefilePlan',
-    'RefileRefusalCode', 'RefileStep', 'RefileWarningCode', 'TaskRefile',
+    'RefileRefusalCode', 'RefileRequest', 'RefileStep', 'RefileWarningCode', 'TaskRefile',
 ]
 
 NEW_TASK_PLACEHOLDER: Final = '<new>'
@@ -78,6 +78,9 @@ class RefileRefusalCode(StrEnum):
     REASON_INVALID = 'reason_invalid'
     CHILDREN_UNREADABLE = 'children_unreadable'
     EXTERNAL_DEPENDENTS_UNCHECKED = 'external_dependents_unchecked'
+    DEST_TASK_NOT_FOUND = 'dest_task_not_found'
+    DEST_TASK_CANCELLED = 'dest_task_cancelled'
+    DEST_MARKER_CONFLICT = 'dest_marker_conflict'
 
 
 class RefileWarningCode(StrEnum):
@@ -96,6 +99,7 @@ class RefileStep(StrEnum):
     """The saga's writes, in the order they run."""
 
     CREATE_DESTINATION = 'create_destination'
+    STAMP_DESTINATION = 'stamp_destination'
     ADD_DEPENDENCIES = 'add_dependencies'
     COMMIT_DESTINATION = 'commit_destination'
     VERIFY_DESTINATION = 'verify_destination'
@@ -105,6 +109,17 @@ class RefileStep(StrEnum):
 
 
 _SCOPE_MISMATCH_KEY: Final = 'possible_scope_mismatch'
+
+
+@dataclass(frozen=True)
+class RefileRequest:
+    """One refile's arguments. *dest_task_id* adopts that existing task instead of creating one."""
+
+    source_root: str
+    source_task_id: int
+    dest_root: str
+    reason: str
+    dest_task_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -242,7 +257,8 @@ class RefilePlan:
     open_escalations: tuple[Escalation, ...] = ()
     escalation_url: str | None = None
     warnings: tuple[Notice, ...] = ()
-    destination_status: str | None = None
+    adopting: bool = False
+    marker_row_status: str | None = None
 
     @property
     def source_ref(self) -> str:
@@ -257,9 +273,9 @@ class RefilePlan:
     @property
     def refile_in_progress(self) -> dict[str, Any] | None:
         """An earlier refile created the destination but has not yet cancelled the source."""
-        if self.destination.task_id is None or self.source_task.get('status') == TaskStatus.CANCELLED:
+        if self.marker_row_status is None or self.source_task.get('status') == TaskStatus.CANCELLED:
             return None
-        return {'task_id': self.destination.task_id, 'status': self.destination_status}
+        return {'task_id': self.destination.task_id, 'status': self.marker_row_status}
 
     @property
     def dropped_metadata_keys(self) -> list[str]:
@@ -280,7 +296,8 @@ class RefilePlan:
                 'project_id': self.destination.project_id,
                 'project_root': self.destination.project_root,
                 'task_id': self.destination.task_id,
-                'draft': self.draft if self.source_task else None,
+                'adopting': self.adopting,
+                'draft': self.draft if self.source_task and not self.adopting else None,
             },
             'refile_in_progress': self.refile_in_progress,
             'dropped_metadata_keys': self.dropped_metadata_keys,
@@ -308,22 +325,16 @@ class TaskRefile:
         self._known_projects = known_projects
         self._locks: dict[str, asyncio.Lock] = {}
 
-    async def refile(
-        self, *, source_root: str, source_task_id: int, dest_root: str, reason: str,
-        agent_id: str | None = None,
-    ) -> dict[str, Any]:
+    async def refile(self, request: RefileRequest, *, agent_id: str | None = None) -> dict[str, Any]:
         """Move the source into the destination, or resume and confirm a move already begun.
 
         Refuses, writing nothing, wherever :meth:`preview` would. One source's
         refiles run one at a time, so a concurrent call finds the first one's
         destination rather than creating a second.
         """
-        key = f'{resolve_project_id(source_root)}:{source_task_id}'
+        key = f'{resolve_project_id(request.source_root)}:{request.source_task_id}'
         async with self._locks.setdefault(key, asyncio.Lock()):
-            plan = await self.plan(
-                source_root=source_root, source_task_id=source_task_id,
-                dest_root=dest_root, reason=reason,
-            )
+            plan = await self.plan(request)
             if plan.refusals:
                 return plan.to_reply(RefileOutcome.REFUSED)
             run = _RefileRun(self._store, self._known_projects, plan, agent_id)
@@ -332,22 +343,16 @@ class TaskRefile:
             except _StepFailed as failed:
                 return run.failure_reply(failed)
 
-    async def preview(
-        self, *, source_root: str, source_task_id: int, dest_root: str, reason: str,
-    ) -> dict[str, Any]:
+    async def preview(self, request: RefileRequest) -> dict[str, Any]:
         """What a refile with these arguments would do, and every reason it would refuse; writes nothing."""
-        return (await self.plan(
-            source_root=source_root, source_task_id=source_task_id,
-            dest_root=dest_root, reason=reason,
-        )).to_reply('preview')
+        return (await self.plan(request)).to_reply('preview')
 
-    async def plan(
-        self, *, source_root: str, source_task_id: int, dest_root: str, reason: str,
-    ) -> RefilePlan:
+    async def plan(self, request: RefileRequest) -> RefilePlan:
+        source_root, source_task_id = request.source_root, request.source_task_id
         source = Endpoint(resolve_project_id(source_root), source_root, source_task_id)
-        destination = Endpoint(resolve_project_id(dest_root), dest_root)
+        destination = Endpoint(resolve_project_id(request.dest_root), request.dest_root)
         refusals = [*self._project_refusals(source, destination)]
-        parsed_reason = _parse_reason(reason, refusals)
+        parsed_reason = _parse_reason(request.reason, refusals)
         if isinstance(source_task_id, bool) or source_task_id <= 0:
             refusals.append(Notice(
                 RefileRefusalCode.SOURCE_ID_INVALID,
@@ -361,9 +366,12 @@ class TaskRefile:
                 RefileRefusalCode.SOURCE_NOT_FOUND, f'{source.ref()} does not exist',
             ))
             return RefilePlan(source, destination, tuple(refusals))
-        destination_status = None
+        marker_row_status = None
         if not refusals:
-            destination, destination_status = await self._found_destination(source, destination)
+            destination, marker_row_status = await self._destination(
+                source, destination, request.dest_task_id, refusals,
+            )
+        adopting = request.dest_task_id is not None
         refusals.extend(_task_refusals(task, source, destination))
         children = await self._children(source, refusals)
         open_escalations, escalation_url = await asyncio.gather(
@@ -375,7 +383,9 @@ class TaskRefile:
             destination=destination,
             refusals=tuple(refusals),
             source_task=task,
-            dependencies=await self._translated_dependencies(task, source, destination),
+            dependencies=() if adopting else await self._translated_dependencies(
+                task, source, destination,
+            ),
             repoint=tuple(
                 _repoint(row, source, destination) for row in children
                 if row.relation != ChildRelation.SPAWNED_FROM
@@ -385,7 +395,8 @@ class TaskRefile:
             open_escalations=open_escalations,
             escalation_url=escalation_url,
             warnings=() if escalation_url else (_unknown_endpoint_warning(source),),
-            destination_status=destination_status,
+            adopting=adopting,
+            marker_row_status=marker_row_status,
         )
 
     def _project_refusals(self, source: Endpoint, destination: Endpoint) -> list[Notice]:
@@ -412,21 +423,42 @@ class TaskRefile:
         known_root = self._known_projects.get(endpoint.project_id)
         return known_root is not None and _same_root(known_root, endpoint.project_root)
 
-    async def _found_destination(
-        self, source: Endpoint, destination: Endpoint,
+    async def _destination(
+        self, source: Endpoint, destination: Endpoint, adopt: int | None, refusals: list[Notice],
     ) -> tuple[Endpoint, str | None]:
-        """The destination a previous refile of *source* created, found by its marker, and its status."""
+        """The destination, and the status of the live marker row an earlier refile left.
+
+        Without *adopt* it is that marker row, or the one still to be created. With it, it
+        is the existing task *adopt*, provided it is live and no other row carries the marker.
+        """
         found = await self._store.find_tasks_by_metadata(
             destination.project_root, CROSS_REPO_REFILE_OF_KEY, source.ref(),
         )
         live = sorted(
-            (row['task_id'], row['status']) for row in found['results']
+            (int(row['task_id']), str(row['status'])) for row in found['results']
             if row['status'] != TaskStatus.CANCELLED
         )
-        if not live:
-            return destination, None
-        task_id, status = live[0]
-        return destination.at(int(task_id)), str(status)
+        if adopt is None:
+            return (destination.at(live[0][0]), live[0][1]) if live else (destination, None)
+        adopted = destination.at(adopt)
+        try:
+            task = await self._store.get_task(str(adopt), destination.project_root)
+        except TaskNotFoundError:
+            refusals.append(Notice(RefileRefusalCode.DEST_TASK_NOT_FOUND, f'{adopted.ref()} does not exist'))
+            return adopted, None
+        if task.get('status') == TaskStatus.CANCELLED:
+            refusals.append(Notice(
+                RefileRefusalCode.DEST_TASK_CANCELLED, f'{adopted.ref()} is cancelled; adopt a live task',
+            ))
+        others = [destination.at(task_id).ref() for task_id, _ in live if task_id != adopt]
+        if others:
+            refusals.append(Notice(
+                RefileRefusalCode.DEST_MARKER_CONFLICT,
+                f'{others} already carry {CROSS_REPO_REFILE_OF_KEY}={source.ref()}: an earlier '
+                'refile created its own destination',
+            ))
+        marked = dict(live).get(adopt)
+        return adopted, marked
 
     async def _children(self, source: Endpoint, refusals: list[Notice]) -> tuple[ChildRow, ...]:
         answer = await self._store.get_cancel_children(str(source.task_id), source.project_root)
@@ -560,8 +592,10 @@ class _RefileRun:
         return self._plan.source
 
     async def execute(self) -> dict[str, Any]:
-        destination_task = await self._ensure_destination()
-        destination_task = await self._ensure_committed(destination_task)
+        if self._plan.adopting:
+            destination_task = await self._ensure_adopted()
+        else:
+            destination_task = await self._ensure_committed(await self._ensure_destination())
         self._verify(destination_task)
         repointed, repend_required = await self._repoint_dependents()
         source_task = await self._store.get_task(str(self._source.task_id), self._source.project_root)
@@ -627,6 +661,18 @@ class _RefileRun:
             ))
             self._destination = self._destination.at(int(created['task_id']))
             self._landed.append(RefileStep.CREATE_DESTINATION)
+        return await self._read_destination()
+
+    async def _ensure_adopted(self) -> dict:
+        """An adopted task gains only the marker: its own dependencies and status stay as they are."""
+        task = await self._read_destination()
+        if (task.get('metadata') or {}).get(CROSS_REPO_REFILE_OF_KEY) == self._source.ref():
+            return task
+        await self._write(RefileStep.STAMP_DESTINATION, self._store.update_task(
+            str(self._destination.task_id), self._destination.project_root, agent_id=self._agent_id,
+            metadata={CROSS_REPO_REFILE_OF_KEY: self._source.ref()}, metadata_mode='merge',
+        ))
+        self._landed.append(RefileStep.STAMP_DESTINATION)
         return await self._read_destination()
 
     async def _ensure_committed(self, task: dict) -> dict:
