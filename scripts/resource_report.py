@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
-"""Report the factory hosts' resource use by consumer, from the load recorder's store.
+"""Report the factory hosts' resource use by consumer, project, role and host.
 
-``holds`` is PRD ``plans/per-consumer-resource-recording-prd.md`` leaf 2: for
-each memory hold in the named projects' runs.db files, which consumers grew and
-which paid in the window before it (scripts/resource_report_holds.py, rendered by
-scripts/resource_report_holds_render.py). Leaf 8 adds ``costs``.
+Two subcommands of PRD ``plans/per-consumer-resource-recording-prd.md``:
+
+- ``holds`` (leaf 2): for each memory hold in the named projects' runs.db
+  files, which consumers grew and which paid in the window before it, from the
+  load recorder's store (scripts/resource_report_holds.py, rendered by
+  scripts/resource_report_holds_render.py).
+- ``costs`` (leaf 8): what each project's verify runs and agent attempts cost
+  in CPU and peak memory, by role and host or model, from its runs.db
+  (scripts/resource_report_costs.py, rendered by
+  scripts/resource_report_costs_render.py).
 
 Runs under /usr/bin/python3 with no venv: scripts/_checkout.py binds this
 checkout's workspace members. The project roots are named, never defaulted.
-Exit 0 with a report, 2 for a usage error or an unreadable samples store.
+Exit 0 with a report, 2 for a usage error or, for ``holds``, an unreadable
+samples store.
 """
 from __future__ import annotations
 
@@ -21,8 +28,10 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import _checkout as _checkout
+import resource_report_costs as costs
+import resource_report_costs_render as costs_render
 import resource_report_holds as holds
-import resource_report_holds_render as render
+import resource_report_holds_render as holds_render
 from shared.project_layout import default_project_root
 
 _RELATIVE_SINCE = re.compile(r'(\d+)([smhd])')
@@ -55,20 +64,26 @@ def default_samples_db() -> Path:
     return default_project_root() / 'data' / 'load-samples.db'
 
 
+def _add_roots_and_since(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        '--project-root', dest='project_roots', action='append', required=True, type=Path,
+        metavar='ROOT', help='a project root whose runs.db to read; repeat for each project',
+    )
+    parser.add_argument(
+        '--since', default='7d',
+        help='ISO date, ISO datetime (naive is UTC), or <N>s/m/h/d before now (default 7d)',
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog='resource_report.py', description="Resource use by consumer, from the load recorder's store.")
+    parser = argparse.ArgumentParser(
+        prog='resource_report.py', description='Resource use by consumer, project, role and host.'
+    )
     commands = parser.add_subparsers(dest='command', required=True)
     holds_parser = commands.add_parser(
         'holds', help='which consumers grew and which paid before each memory hold'
     )
-    holds_parser.add_argument(
-        '--project-root', dest='project_roots', action='append', required=True, type=Path,
-        metavar='ROOT', help='a project root whose runs.db to read; repeat for each project',
-    )
-    holds_parser.add_argument(
-        '--since', default='7d',
-        help='ISO date, ISO datetime (naive is UTC), or <N>s/m/h/d before now (default 7d)',
-    )
+    _add_roots_and_since(holds_parser)
     holds_parser.add_argument(
         '--window', type=_positive_seconds, default=120,
         help='seconds before each hold to read (default 120)',
@@ -79,6 +94,13 @@ def build_parser() -> argparse.ArgumentParser:
         '--samples-db', type=Path, default=None,
         help="the load recorder's store (default: the main checkout's data/load-samples.db)",
     )
+    holds_parser.set_defaults(run=_run_holds)
+    costs_parser = commands.add_parser(
+        'costs', help='what verify runs and agent attempts cost, per project, role and host'
+    )
+    _add_roots_and_since(costs_parser)
+    costs_parser.add_argument('--json', action='store_true', help='print one JSON object')
+    costs_parser.set_defaults(run=_run_costs)
     return parser
 
 
@@ -86,13 +108,7 @@ def _distinct(roots: Iterable[Path]) -> tuple[Path, ...]:
     return tuple(dict.fromkeys(root.resolve() for root in roots))
 
 
-def main(argv: Sequence[str] | None = None, *, now: datetime | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    try:
-        since = parse_since(args.since, now or datetime.now(UTC))
-    except ValueError as exc:
-        parser.error(str(exc))
+def _run_holds(args: argparse.Namespace, since: datetime) -> int:
     samples_db = args.samples_db or default_samples_db()
     try:
         report = holds.read_holds_report(
@@ -102,10 +118,29 @@ def main(argv: Sequence[str] | None = None, *, now: datetime | None = None) -> i
         print(f'resource_report.py holds: {exc}', file=sys.stderr)
         return 2
     if args.json:
-        print(json.dumps(render.report_json(report, summary=args.summary), indent=2))
+        print(json.dumps(holds_render.report_json(report, summary=args.summary), indent=2))
     else:
-        print(render.render_text(report, summary=args.summary))
+        print(holds_render.render_text(report, summary=args.summary))
     return 0
+
+
+def _run_costs(args: argparse.Namespace, since: datetime) -> int:
+    report = costs.read_costs_report(_distinct(args.project_roots), since=since)
+    if args.json:
+        print(json.dumps(costs_render.report_json(report), indent=2))
+    else:
+        print(costs_render.render_text(report))
+    return 0
+
+
+def main(argv: Sequence[str] | None = None, *, now: datetime | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        since = parse_since(args.since, now or datetime.now(UTC))
+    except ValueError as exc:
+        parser.error(str(exc))
+    return args.run(args, since)
 
 
 if __name__ == '__main__':

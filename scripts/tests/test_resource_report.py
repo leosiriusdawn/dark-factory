@@ -1,8 +1,8 @@
 """The resource report's command line: scripts/resource_report.py.
 
-PRD ``plans/per-consumer-resource-recording-prd.md`` leaf 2. Every run names a
-fixture samples store with ``--samples-db``, never the live one, and an
-injected ``now``.
+PRD ``plans/per-consumer-resource-recording-prd.md`` leaves 2 and 8. Every run
+takes an injected ``now``. Every ``holds`` run names a fixture samples store
+with ``--samples-db``, never the live one; ``costs`` never opens that store.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pathlib import Path
 import _checkout as _checkout
 import pytest
 import resource_report
-from resource_report_fixtures import memory_hold, project_root, samples_db
+from resource_report_fixtures import costs_argv, holds_argv, memory_hold, project_root, samples_db
 from shared.project_layout import runs_db
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
@@ -33,11 +33,6 @@ def run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str, str]:
     rc = resource_report.main(list(argv), now=NOW)
     captured = capsys.readouterr()
     return rc, captured.out, captured.err
-
-
-def holds_argv(store: Path, *roots: Path, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
-    root_args = tuple(arg for root in roots for arg in ('--project-root', str(root)))
-    return ('holds', *root_args, '--samples-db', str(store), *extra)
 
 
 def not_a_database(path: Path) -> None:
@@ -268,6 +263,96 @@ class TestTheHoldEventsRead:
         _rc, out, _err = run(capsys, *holds_argv(store, root, extra=('--since', '2026-11-14')))
 
         assert '1 hold events skipped, unparseable' in out
+
+
+class TestCostsArguments:
+    def test_costs_without_a_project_root_exits_2_naming_it(self, capsys):
+        with pytest.raises(SystemExit) as exc:
+            resource_report.main(['costs'], now=NOW)
+
+        assert exc.value.code == 2
+        assert '--project-root' in capsys.readouterr().err
+
+    def test_an_unparseable_since_exits_2_naming_it(self, tmp_path, capsys):
+        root = project_root(tmp_path, 'dark-factory')
+
+        with pytest.raises(SystemExit) as exc:
+            resource_report.main(list(costs_argv(root, extra=('--since', 'yesterday'))), now=NOW)
+
+        assert exc.value.code == 2
+        assert 'yesterday' in capsys.readouterr().err
+
+    def test_every_root_is_listed_in_argument_order_before_the_since_line(
+        self, tmp_path, make_runs_db, capsys
+    ):
+        read_root = project_root(tmp_path, 'dark-factory')
+        make_runs_db([], directory=runs_db(read_root).parent)
+        missing_root = project_root(tmp_path, 'reify')
+
+        rc, out, _err = run(capsys, *costs_argv(read_root, missing_root))
+
+        assert rc == 0
+        lines = out.splitlines()
+        header_at = lines.index('roots (2):')
+        read_at = next(
+            i for i, line in enumerate(lines) if f'{read_root}: runs.db {runs_db(read_root)}' in line
+        )
+        missing_at = next(
+            i for i, line in enumerate(lines)
+            if f'{missing_root}: runs.db missing: {runs_db(missing_root)}' in line
+        )
+        since_at = next(
+            i for i, line in enumerate(lines)
+            if line == f'since {(NOW - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")}'
+        )
+        assert header_at < read_at < missing_at < since_at
+
+    def test_an_unreadable_runs_db_is_said_and_the_other_root_is_read(
+        self, tmp_path, make_runs_db, capsys
+    ):
+        unreadable_root = project_root(tmp_path, 'reify')
+        not_a_database(runs_db(unreadable_root))
+        read_root = project_root(tmp_path, 'dark-factory')
+        make_runs_db([], directory=runs_db(read_root).parent)
+
+        text_rc, text, _err = run(capsys, *costs_argv(unreadable_root, read_root))
+        json_rc, out, _err = run(capsys, *costs_argv(unreadable_root, read_root, extra=('--json',)))
+
+        assert (text_rc, json_rc) == (0, 0)
+        assert any(
+            f'runs.db unreadable: {runs_db(unreadable_root)}' in line for line in text.splitlines()
+        )
+        assert any(f'{read_root}: runs.db {runs_db(read_root)}' in line for line in text.splitlines())
+        roots = json.loads(out)['roots']
+        assert [(entry['root'], entry['status']) for entry in roots] == [
+            (str(unreadable_root), 'unreadable'),
+            (str(read_root), 'read'),
+        ]
+        assert roots[0]['detail']
+
+    def test_json_is_one_object_with_the_report_keys(self, tmp_path, make_runs_db, capsys):
+        root = project_root(tmp_path, 'dark-factory')
+        make_runs_db([], directory=runs_db(root).parent)
+        missing = project_root(tmp_path, 'reify')
+
+        rc, out, _err = run(capsys, *costs_argv(root, missing, extra=('--since', '2026-11-14', '--json')))
+
+        assert rc == 0
+        report = json.loads(out)
+        assert {'roots', 'since', 'projects'} <= report.keys()
+        assert report['since'] == '2026-11-14T00:00:00Z'
+        assert report['roots'] == [
+            {'root': str(root), 'runs_db': str(runs_db(root)), 'status': 'read', 'detail': None},
+            {'root': str(missing), 'runs_db': str(runs_db(missing)), 'status': 'missing', 'detail': None},
+        ]
+
+    def test_a_root_named_twice_is_read_once(self, tmp_path, make_runs_db, capsys):
+        root = project_root(tmp_path, 'dark-factory')
+        make_runs_db([], directory=runs_db(root).parent)
+
+        _rc, out, _err = run(capsys, *costs_argv(root, root / 'data' / '..', extra=('--json',)))
+
+        assert [entry['root'] for entry in json.loads(out)['roots']] == [str(root)]
 
 
 class TestParseSince:
