@@ -273,21 +273,28 @@ class TestTheOutagesOwnRecord:
         assert (l1.task_id, l1.category, l1.level) == (
             Sentinel.API_DEGRADED, EscalationCategory.API_DEGRADED, 1,
         )
-        assert h._watcher_has_actionable_l1() is True
-        assert h._watcher_rotation_deferred_by_api_outage(h._watcher_actionable_l1s()) is True
+        rotation_spy, sleep_durations = await _run_one_iteration(h)
+        rotation_spy.assert_not_called()
+        assert sleep_durations == [h.config.watcher_empty_queue_poll_secs]
 
         await _close(h)
 
         assert queue.get_by_task(Sentinel.API_DEGRADED, status='pending') == []
 
     @pytest.mark.asyncio
-    async def test_a_harness_with_no_queue_reports_a_storm(self, tmp_path: Path) -> None:
+    async def test_a_harness_with_no_queue_reports_a_storm_without_warnings(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """No queue means no lifecycle call at all, not a failed one that warns on every report."""
         h, _queue = _make_harness(tmp_path)
         h._escalation_queue = None
 
-        await _trip(h)
+        with caplog.at_level(logging.WARNING):
+            await _trip(h)
 
         assert h.api_health.gate.is_degraded
+        lifecycle_loggers = {'orchestrator.api_degraded', 'orchestrator.api_health_policy'}
+        assert [r.getMessage() for r in caplog.records if r.name in lifecycle_loggers] == []
 
 
 class TestWatcherRotationReportsToTheGate:

@@ -235,7 +235,7 @@ class TestPromotionAtTheEscape:
         [l1] = _records(queue, status='pending')
         seeded = Escalation(
             id=queue.make_id(Sentinel.API_DEGRADED), task_id=Sentinel.API_DEGRADED,
-            agent_role='orchestrator-api-health', severity='urgent',
+            agent_role=API_DEGRADED_ROLE, severity='urgent',
             category=EscalationCategory.API_DEGRADED, summary='an earlier L2',
             level=2, root_cause=Sentinel.API_DEGRADED,
         )
