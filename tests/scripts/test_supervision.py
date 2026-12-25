@@ -96,6 +96,42 @@ def liveness_spec(
     )
 
 
+FLEET = Tier.ORCHESTRATOR_FLEET.value
+FLEET_GLOB = "orchestrator-*.socket"
+FLEET_A, FLEET_B, FLEET_C, FLEET_D = (
+    f"orchestrator-{name}.service" for name in ("alpha", "bravo", "charlie", "delta")
+)
+FLEET_PORTS = {FLEET_A: 8201, FLEET_B: 8202, FLEET_C: 8203, FLEET_D: 8204}
+
+_TIER_FIELDS = frozenset(field.name for field in dataclasses.fields(TierSpec))
+
+
+def fleet_liveness_spec(**overrides: object) -> TierSpec:
+    """An orchestrator-fleet-shaped liveness spec; each override replaces a TierSpec or LivenessPolicy field."""
+    liveness = LivenessPolicy(probe=FM_PROBE, streak=INSTANT, revive=FM_REVIVE)
+    spec = TierSpec(
+        name=FLEET,
+        units=InstalledSockets(FLEET_GLOB),
+        startup_grace_secs=120,
+        state_file=SUPERVISION_STATE[FLEET],
+        lease_tier=Tier.ORCHESTRATOR_FLEET,
+        liveness=liveness,
+        staleness=None,
+    )
+    tier_fields = {key: value for key, value in overrides.items() if key in _TIER_FIELDS}
+    policy_fields = {key: value for key, value in overrides.items() if key not in _TIER_FIELDS}
+    return dataclasses.replace(
+        spec, **tier_fields, liveness=dataclasses.replace(liveness, **policy_fields)
+    )
+
+
+def fleet_host(*units: str, disabled: tuple[str, ...] = ()) -> FakeHost:
+    host = FakeHost()
+    for unit in units:
+        host.install_socket(unit, FLEET_PORTS[unit], enabled=unit not in disabled)
+    return host
+
+
 def running_host(*units: str) -> FakeHost:
     host = FakeHost()
     for unit in units or (FM_UNIT,):
@@ -376,6 +412,50 @@ class TestLivenessGates:
         assert tick(spec, host).kind is UnitOutcome.REVIVED
 
 
+class TestInstalledSocketsRow17:
+    def test_each_installed_sockets_service_is_checked_in_socket_order(self) -> None:
+        spec = fleet_liveness_spec()
+        host = fleet_host(FLEET_A, FLEET_B, FLEET_C, disabled=(FLEET_C,))
+
+        decisions = liveness_pass(spec, host)
+
+        assert [(d.tier, d.unit, d.kind) for d in decisions] == [
+            (FLEET, FLEET_A, UnitOutcome.HEALTHY),
+            (FLEET, FLEET_B, UnitOutcome.HEALTHY),
+            (FLEET, FLEET_C, UnitOutcome.SKIPPED_DISABLED),
+        ]
+        assert host.called("installed_sockets") == [(FLEET_GLOB,)]
+
+    def test_a_socket_installed_between_passes_is_checked_on_the_next_pass(self) -> None:
+        spec = fleet_liveness_spec()
+        host = fleet_host(FLEET_A, FLEET_B, FLEET_C)
+        first = liveness_pass(spec, host)
+
+        host.install_socket(FLEET_D, FLEET_PORTS[FLEET_D])
+        second = liveness_pass(spec, host)
+
+        assert [d.unit for d in first] == [FLEET_A, FLEET_B, FLEET_C]
+        assert [(d.unit, d.kind) for d in second][-1] == (FLEET_D, UnitOutcome.HEALTHY)
+        assert len(host.called("installed_sockets")) == 2
+
+    def test_a_raising_enumeration_is_one_error_at_the_units_gate_and_acts_on_nothing(
+        self,
+    ) -> None:
+        spec = fleet_liveness_spec()
+        host = fleet_host(FLEET_A)
+        host.raising["installed_sockets"] = OSError("systemctl list-unit-files broke")
+
+        decisions = liveness_pass(spec, host)
+
+        assert [(d.unit, d.kind, d.gate) for d in decisions] == [
+            (FLEET_GLOB, UnitOutcome.ERROR, Gate.UNITS)
+        ]
+        assert "list-unit-files broke" in decisions[0].detail
+        assert host.mutating_calls == 0
+        (line,) = host.lines
+        assert FLEET in line and FLEET_GLOB in line
+
+
 class TestIsolationAndRefusal:
     def test_an_exception_in_one_unit_is_an_error_and_the_next_unit_still_runs(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"))
@@ -420,15 +500,17 @@ class TestIsolationAndRefusal:
         assert host.systemd.revives == []
         assert len(host.lines) == 1
 
-    def test_an_installed_sockets_unit_source_is_refused(self) -> None:
-        spec = dataclasses.replace(liveness_spec(), units=InstalledSockets("orchestrator-*.socket"))
-        host = running_host()
+    def test_installed_sockets_with_a_staleness_policy_is_refused(self) -> None:
+        spec = dataclasses.replace(staleness_spec(), units=InstalledSockets(FLEET_GLOB))
+        host = stale_host()
+        host.install_socket(FLEET_A, FLEET_PORTS[FLEET_A])
 
-        decisions = liveness_pass(spec, host)
+        decision = staleness_pass(spec, host)
 
-        assert [d.kind for d in decisions] == [UnitOutcome.ERROR]
-        assert "InstalledSockets" in decisions[0].detail
+        assert decision.kind is StalenessOutcome.ERROR
+        assert "InstalledSockets" in decision.detail
         assert host.mutating_calls == 0
+        assert host.systemd.registrations == []
 
     def test_a_raising_state_read_is_an_error_for_every_unit_and_acts_on_nothing(self) -> None:
         spec = liveness_spec(units=("a.service", "b.service"), streak=INSTANT)

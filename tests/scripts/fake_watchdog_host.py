@@ -177,6 +177,14 @@ class FakeHost:
         if unit not in self.systemd.running:
             self.systemd.running.append(unit)
 
+    def install_socket(
+        self, service: str, port: int, *, enabled: bool = True, ago_secs: float = 3600
+    ) -> None:
+        """Install *service*'s activation socket on *port* and start the service *ago_secs* ago."""
+        socket = service.removesuffix(".service") + ".socket"
+        self.systemd.sockets.append(SocketUnit(socket, service, port))
+        self.start_unit(service, ago_secs=ago_secs, enabled=enabled)
+
     def called(self, name: str) -> list[tuple[object, ...]]:
         return [args for called, args in self.calls if called == name]
 
