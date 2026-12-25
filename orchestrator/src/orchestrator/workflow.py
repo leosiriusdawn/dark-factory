@@ -21733,10 +21733,15 @@ class TaskWorkflow:
         started mid-outage only burns invocations against the degraded
         provider.  The L0 is already filed, so the block stays visible; this
         waits until the gate closes or the escape clock runs out
-        (``ApiHealthPolicy.suppresses_steward``), then the steward starts as
-        before.  A soft cancel propagates as from any other wait.  The
-        workflow stays a live incarnation meanwhile, so the orphan-L0 reaper
-        leaves its L0 alone.
+        (``ApiHealthPolicy.wait_until_steward_allowed``), then the steward
+        starts as before.  A soft cancel propagates as from any other wait.
+        The workflow stays a live incarnation meanwhile, so the orphan-L0
+        reaper leaves its L0 alone.
+
+        A deferring task is not the scheduler's probe, since it makes no
+        invocations.  It keeps its run slot, so the policy never lets
+        deferrals hold the last general run slot (``max_concurrent_tasks``);
+        a block over that bound starts its steward at once.
 
         Only a spawn is deferred: with no steward factory, or a steward
         already running, :meth:`_ensure_steward_started` would start nothing,
@@ -21747,15 +21752,16 @@ class TaskWorkflow:
             return
         if self._steward is not None or not self._steward_factory or not self.worktree:
             return
-        logger.warning(
-            'Task %s: steward spawn deferred: provider degraded (HTTP %s)',
-            self.task_id, api_error_status,
-        )
-        await self._await_cancellable(policy.wait_until_steward_allowed(api_error_status))
-        logger.info(
-            'Task %s: steward spawn deferral ended (provider recovered or escape reached)',
-            self.task_id,
-        )
+        deferred = await self._await_cancellable(policy.wait_until_steward_allowed(
+            api_error_status,
+            task_id=str(self.task_id),
+            general_run_slots=self.config.max_concurrent_tasks,
+        ))
+        if deferred:
+            logger.info(
+                'Task %s: steward spawn deferral ended (provider recovered or escape reached)',
+                self.task_id,
+            )
 
     async def _ensure_steward_started(self) -> None:
         """Start the steward lazily on first call, if factory was provided.
