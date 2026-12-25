@@ -4888,6 +4888,11 @@ def _no_tests_ran_verdict(
 PIPELINE_GUARD_SCRIPT: Final = Path('scripts/verify-pipeline-guard.sh')
 
 
+def pipeline_guard_answer(returncode: int) -> bool | None:
+    """The guard's ``requires-full-gate`` exit-code contract: 0 = full gate, 1 = fast path, anything else unread (None)."""
+    return {0: True, 1: False}.get(returncode)
+
+
 async def _verify_pipeline_guard_requires_full_gate(
     worktree: Path,
     changed_files: list[str],
@@ -4924,7 +4929,7 @@ async def _verify_pipeline_guard_requires_full_gate(
             [str(script), 'requires-full-gate', *changed_files],
             cwd=worktree,
         )
-        return rc != 1
+        return pipeline_guard_answer(rc) is not False
     except Exception:
         logger.warning(
             '_verify_pipeline_guard_requires_full_gate: unexpected error for %s',

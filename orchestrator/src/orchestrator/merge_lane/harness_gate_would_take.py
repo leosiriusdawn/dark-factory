@@ -20,7 +20,8 @@ from orchestrator import narrow_gate_delta
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.shadow import parse_per_test_results, select_failed_run_all_members
 from orchestrator.narrow_gate_class import ChangedPath, shape_miss
-from orchestrator.verify import PIPELINE_GUARD_SCRIPT, VerifyResult
+from orchestrator.verify import PIPELINE_GUARD_SCRIPT, VerifyResult, pipeline_guard_answer
+from orchestrator.verify_categories import FailureCategory
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,7 @@ MANIFEST_PATH: Final = Path('scripts/harness-lane-paths.txt')
 WOULD_TAKE_HARNESS_GATE: Final = 'harness_gate'
 LIST_CAP: Final = 100
 GUARD_TIMEOUT_SECS: Final = 60.0
+_TEST_LEG_CATEGORIES: Final = frozenset({FailureCategory.TEST_FAILURE, FailureCategory.UNKNOWN_TEST_FAILURE})
 
 
 class EventSink(Protocol):
@@ -96,21 +98,30 @@ def full_gate_record(verdict: VerifyResult, *, runner: str, duration_ms: int) ->
         'nextest_failures': nextest_failures[:LIST_CAP],
         'nextest_failure_count': len(nextest_failures),
         'run_all_failures': run_all_failures,
-        'red_class': _red_class(verdict.passed, nextest_failures, run_all_failures).value,
+        'red_class': _red_class(verdict, nextest_failures, run_all_failures).value,
         'runner': runner,
         'duration_ms': duration_ms,
         'archive_log_paths': list(verdict.archive_log_paths),
     }
 
 
-def _red_class(passed: bool, nextest_failures: list[str], run_all_failures: list[str]) -> RedClass:
-    if passed:
+def _red_class(verdict: VerifyResult, nextest_failures: list[str], run_all_failures: list[str]) -> RedClass:
+    if verdict.passed:
         return RedClass.GREEN
     if nextest_failures:
         return RedClass.SKIPPED_CLASS
-    if run_all_failures:
+    if _only_run_all_members_failed(verdict, run_all_failures):
         return RedClass.RUN_CLASS
     return RedClass.UNDETERMINED
+
+
+def _only_run_all_members_failed(verdict: VerifyResult, run_all_failures: list[str]) -> bool:
+    """True when run_all members are named, the gate finished, and every failing leg recorded a test failure.
+
+    Unrecorded leg categories count as not, so a doubtful red stays undetermined.
+    """
+    legs = verdict.failing_leg_categories or ()
+    return bool(run_all_failures) and not verdict.timed_out and bool(legs) and set(legs) <= _TEST_LEG_CATEGORIES
 
 
 @dataclass(frozen=True)
@@ -160,7 +171,13 @@ def _is_harness_change(change: ChangedPath, allowlist: HarnessAllowlist) -> bool
 
 async def _listed_paths(root: Path, timeout: float) -> frozenset[str] | None:
     result = await _run_guard(root, ['--list'], timeout)
-    if result is None or not result.ok:
+    if result is None:
+        return None
+    if not result.ok:
+        logger.warning(
+            'harness-gate would-take: %s --list in %s did not answer cleanly (returncode=%s, timed_out=%s)',
+            PIPELINE_GUARD_SCRIPT, root, result.returncode, result.timed_out,
+        )
         return None
     return frozenset(line.strip() for line in result.stdout.splitlines() if line.strip())
 
@@ -169,20 +186,19 @@ async def _literal_guard_answer(root: Path, paths: Sequence[str], timeout: float
     result = await _run_guard(root, ['requires-full-gate', *paths], timeout)
     if result is None or result.timed_out:
         return None, ''
-    if result.returncode == 0:
-        return True, next(iter(result.stdout.splitlines()), '')
-    if result.returncode == 1:
-        return False, ''
-    return None, ''
+    answer = pipeline_guard_answer(result.returncode)
+    return answer, (next(iter(result.stdout.splitlines()), '') if answer else '')
 
 
 async def _run_guard(root: Path, args: Sequence[str], timeout: float) -> GitResult | None:
     script = root / PIPELINE_GUARD_SCRIPT
     if not script.is_file():
         return None
+    argv = [str(script), *args]
     try:
-        return await run_git([str(script), *args], cwd=root, timeout=timeout, bounded=False, input_text='')
+        return await run_git(argv, cwd=root, timeout=timeout, bounded=False, input_text='')
     except OSError:
+        logger.warning('harness-gate would-take: could not run %s in %s', argv, root, exc_info=True)
         return None
 
 

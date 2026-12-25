@@ -550,6 +550,11 @@ class _PostMergeVerify:
         return self.req.task_id
 
     @property
+    def _own_gate_base(self) -> str | None:
+        """The delta base of a verify whose gate this dispatcher decides; None with no narrow_gate_base or for a history leg."""
+        return self.narrow_gate_base if self.history_leg_command is None else None
+
+    @property
     def archive_root(self) -> Path:
         return verify_logs_dir(self.req.config.project_root)
 
@@ -575,14 +580,11 @@ class _PostMergeVerify:
         """
         if self.decided_gate is not None:
             return self.decided_gate.decision
-        if (
-            self.narrow_gate_base is None
-            or self.history_leg_command is not None
-            or not self.req.config.narrow_merge_gate.enabled
-        ):
+        base_sha = self._own_gate_base
+        if base_sha is None or not self.req.config.narrow_merge_gate.enabled:
             return None
         return await narrow_merge_gate_decision(
-            self.merge_wt, self.req.config, base_sha=self.narrow_gate_base, merge_sha=self.merge_sha,
+            self.merge_wt, self.req.config, base_sha=base_sha, merge_sha=self.merge_sha,
         )
 
     def _under_gate(self, decision: NarrowGateDecision | None) -> _PostMergeVerify:
@@ -679,8 +681,8 @@ class _PostMergeVerify:
                 infrastructure_red=infra_red(verify) is not None, now=datetime.now(UTC),
             )
         self._record_gate_resolution(verify, duration_ms=duration_ms, dispatched=attempts[-1])
-        await self._record_harness_would_take(verify, duration_ms=duration_ms, dispatched=attempts[-1])
         facts = self._verdict_facts(verify, dispatched=attempts[-1], started=started)
+        await self._record_harness_would_take(verify, duration_ms=duration_ms, dispatched=attempts[-1])
         self._deliver_verdict(verify, facts)
         if not verify.passed:
             await self.git_ops.cleanup_merge_worktree(self.merge_wt)
@@ -1059,11 +1061,12 @@ class _PostMergeVerify:
         self, verify: VerifyResult, *, duration_ms: int, dispatched: VerifyResult,
     ) -> None:
         """Record the log-mode harness-gate evidence (task 5417); it never alters the verdict."""
-        if self.narrow_gate_base is None or self.history_leg_command is not None:
+        base_sha = self._own_gate_base
+        if base_sha is None:
             return
         await record_would_take(
             self.event_store, task_id=self.task_id, merge_wt=self.merge_wt,
-            base_sha=self.narrow_gate_base, merge_sha=self.merge_sha, verdict=verify,
+            base_sha=base_sha, merge_sha=self.merge_sha, verdict=verify,
             runner=self._verdict_host(verify, dispatched), duration_ms=duration_ms,
         )
 

@@ -10,7 +10,13 @@ from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
-from _harness_gate_fixtures import commit_files, guard_calls, write_fake_guard, write_manifest
+from _harness_gate_fixtures import (
+    RecordingEventStore,
+    commit_files,
+    guard_calls,
+    write_fake_guard,
+    write_manifest,
+)
 
 from orchestrator.event_store import EventType
 from orchestrator.merge_lane.harness_gate_would_take import (
@@ -129,14 +135,33 @@ class TestFullGateRecord:
         assert record['run_all_failures'] == []
 
     def test_a_run_all_marker_alone_is_run_class(self) -> None:
-        record = _record(_red(test_output='=== FAILED: test_a.sh test_b.sh ===\nFAILED test_a.sh test_b.sh\n'))
+        record = _record(_red(
+            test_output='=== FAILED: test_a.sh test_b.sh ===\nFAILED test_a.sh test_b.sh\n',
+            failing_leg_categories=['test_failure'],
+        ))
         assert record['red_class'] == 'run_class'
         assert record['run_all_failures'] == ['test_a.sh', 'test_b.sh']
 
     def test_the_run_all_channel_wins_over_an_empty_output(self) -> None:
-        record = _record(_red(test_output='', run_all_failed_members=['test_c.sh']))
+        record = _record(_red(
+            test_output='', run_all_failed_members=['test_c.sh'], failing_leg_categories=['unknown_test_failure'],
+        ))
         assert record['red_class'] == 'run_class'
         assert record['run_all_failures'] == ['test_c.sh']
+
+    @pytest.mark.parametrize('overrides', [
+        {'timed_out': True, 'failing_leg_categories': ['test_failure']},
+        {'failing_leg_categories': ['test_failure', 'lint_error'], 'lint_output': 'clippy: error'},
+        {'failing_leg_categories': ['infra_kill']},
+        {'failing_leg_categories': None},
+        {'failing_leg_categories': []},
+    ], ids=['timed_out', 'lint_leg_too', 'infra_leg', 'legs_unrecorded', 'no_failing_leg'])
+    def test_run_all_members_beside_an_unfinished_or_non_test_red_are_undetermined(
+        self, overrides: dict[str, object],
+    ) -> None:
+        record = _record(_red(test_output='FAILED test_a.sh\n', **overrides))
+        assert record['red_class'] == 'undetermined'
+        assert record['run_all_failures'] == ['test_a.sh']
 
     def test_nextest_failures_beside_run_all_members_are_skipped_class(self) -> None:
         output = f"{_nextest_line('FAIL', 'some::test')}\nFAILED test_a.sh\n"
@@ -186,11 +211,16 @@ class TestFullGateRecord:
 
 
 _ALLOWLIST = HarnessAllowlist(include=_HARNESS_GLOBS, exclude=('*.rs',))
+_LOGGER = 'orchestrator.merge_lane.harness_gate_would_take'
 _GUARD_LISTED = ('scripts/verify.sh', 'tests/infra/run_all.sh')
 
 
 def _added(*paths: str) -> tuple[ChangedPath, ...]:
     return tuple(ChangedPath(path, 'A', '000000', '100644') for path in paths)
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING and r.name == _LOGGER]
 
 
 def _on_disk(root: Path, delta: tuple[ChangedPath, ...]) -> tuple[ChangedPath, ...]:
@@ -212,10 +242,11 @@ class TestClassifyHarnessDelta:
         write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log)
         return tmp_path
 
-    async def test_a_harness_only_delta_records_the_literal_5256_answer(self, root: Path) -> None:
+    async def test_a_harness_only_delta_records_the_literal_5256_answer(self, root: Path, log: Path) -> None:
         delta = _on_disk(root, _added('tests/infra/test_new.sh', 'scripts/helper.py', 'hooks/pre-commit'))
         diff = await classify_harness_delta(root, delta, _ALLOWLIST)
         assert isinstance(diff, HarnessOnlyDiff)
+        assert guard_calls(log) == ['--list', 'requires-full-gate hooks/pre-commit scripts/helper.py tests/infra/test_new.sh']
         assert diff.changed_paths == ('hooks/pre-commit', 'scripts/helper.py', 'tests/infra/test_new.sh')
         assert diff.guard_requires_full_gate is True
         assert diff.guard_match == 'tests/infra/test_new.sh'
@@ -265,19 +296,43 @@ class TestClassifyHarnessDelta:
         assert await classify_harness_delta(root, (), _ALLOWLIST) is None
         assert guard_calls(log) == []
 
-    async def test_a_missing_guard_fails_closed(self, tmp_path: Path) -> None:
+    async def test_a_missing_guard_fails_closed_quietly(self, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
         delta = _on_disk(tmp_path, _added('scripts/helper.py'))
-        assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST) is None
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST) is None
+        assert _warnings(caplog) == []
 
-    async def test_a_failing_list_fails_closed(self, tmp_path: Path, log: Path) -> None:
+    async def test_a_failing_list_fails_closed_and_warns(
+        self, tmp_path: Path, log: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
         write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log, list_rc=1)
         delta = _on_disk(tmp_path, _added('scripts/helper.py'))
-        assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST) is None
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST) is None
+        assert guard_calls(log) == ['--list']
+        [warning] = _warnings(caplog)
+        assert 'returncode=1' in warning and 'timed_out=False' in warning and str(tmp_path) in warning
 
-    async def test_a_list_past_its_timeout_fails_closed(self, tmp_path: Path, log: Path) -> None:
+    @pytest.mark.timing(reason='the guard --list timeout fail-closed path')
+    async def test_a_list_past_its_timeout_fails_closed_and_warns(
+        self, tmp_path: Path, log: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
         write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log, list_sleep_secs=5)
         delta = _on_disk(tmp_path, _added('scripts/helper.py'))
-        assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST, guard_timeout_secs=0.5) is None
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST, guard_timeout_secs=0.5) is None
+        [warning] = _warnings(caplog)
+        assert 'timed_out=True' in warning
+
+    async def test_a_guard_that_cannot_be_executed_fails_closed_and_warns(
+        self, tmp_path: Path, log: Path, caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log).chmod(0o644)
+        delta = _on_disk(tmp_path, _added('scripts/helper.py'))
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
+            assert await classify_harness_delta(tmp_path, delta, _ALLOWLIST) is None
+        [warning] = _warnings(caplog)
+        assert '--list' in warning
 
     async def test_an_unreadable_literal_answer_is_recorded_as_none(self, tmp_path: Path, log: Path) -> None:
         write_fake_guard(tmp_path, listed=_GUARD_LISTED, log_path=log, rfg_rc=2)
@@ -286,18 +341,6 @@ class TestClassifyHarnessDelta:
         assert diff is not None
         assert diff.guard_requires_full_gate is None
         assert diff.guard_match == ''
-
-
-class _RecordingEventStore:
-    def __init__(self) -> None:
-        self.events: list[tuple[EventType, str | None, str | None, dict[str, Any]]] = []
-
-    def emit(
-        self, event_type: EventType, *, task_id: str | None = None, role: str | None = None,
-        data: dict[str, Any] | None = None, **_kw: Any,
-    ) -> int | None:
-        self.events.append((event_type, task_id, role, dict(data or {})))
-        return None
 
 
 class _RaisingEventStore:
@@ -345,7 +388,7 @@ class TestRecordWouldTake:
     async def test_a_harness_only_red_records_one_row(self, tmp_path: Path) -> None:
         scene = _Repo(tmp_path)
         merge_sha = scene.change(_HARNESS_CHANGE)
-        store = _RecordingEventStore()
+        store = RecordingEventStore()
         await _record_on(store, scene, merge_sha, _NEXTEST_RED)
         assert len(store.events) == 1
         event_type, task_id, role, raw = store.events[0]
@@ -363,7 +406,7 @@ class TestRecordWouldTake:
     async def test_no_manifest_records_nothing(self, tmp_path: Path) -> None:
         scene = _Repo(tmp_path, manifest=False)
         merge_sha = scene.change(_HARNESS_CHANGE)
-        store = _RecordingEventStore()
+        store = RecordingEventStore()
         await _record_on(store, scene, merge_sha, _NEXTEST_RED)
         assert store.events == []
         assert guard_calls(scene.log) == []
@@ -375,7 +418,7 @@ class TestRecordWouldTake:
     async def test_a_verdict_that_ran_no_suite_records_nothing(self, tmp_path: Path, verdict: VerifyResult) -> None:
         scene = _Repo(tmp_path)
         merge_sha = scene.change(_HARNESS_CHANGE)
-        store = _RecordingEventStore()
+        store = RecordingEventStore()
         await _record_on(store, scene, merge_sha, verdict)
         assert store.events == []
         assert guard_calls(scene.log) == []
@@ -383,7 +426,7 @@ class TestRecordWouldTake:
     async def test_a_worktree_not_at_merge_sha_records_nothing(self, tmp_path: Path) -> None:
         scene = _Repo(tmp_path)
         scene.change(_HARNESS_CHANGE)
-        store = _RecordingEventStore()
+        store = RecordingEventStore()
         await _record_on(store, scene, scene.base_sha, _NEXTEST_RED)
         assert store.events == []
         assert guard_calls(scene.log) == []
@@ -391,7 +434,7 @@ class TestRecordWouldTake:
     async def test_a_source_change_records_nothing(self, tmp_path: Path) -> None:
         scene = _Repo(tmp_path)
         merge_sha = scene.change({**_HARNESS_CHANGE, 'crates/x/src/lib.rs': 'fn main() {}\n'})
-        store = _RecordingEventStore()
+        store = RecordingEventStore()
         await _record_on(store, scene, merge_sha, _NEXTEST_RED)
         assert store.events == []
         assert guard_calls(scene.log) == []
@@ -407,21 +450,21 @@ class TestRecordWouldTake:
     ) -> None:
         scene = _Repo(tmp_path)
         merge_sha = scene.change(_HARNESS_CHANGE)
-        with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane.harness_gate_would_take'):
+        with caplog.at_level(logging.WARNING, logger=_LOGGER):
             await _record_on(_RaisingEventStore(), scene, merge_sha, _NEXTEST_RED)
         assert any(record.levelno == logging.WARNING and record.exc_info for record in caplog.records)
 
     async def test_an_unknown_base_records_nothing(self, tmp_path: Path) -> None:
         scene = _Repo(tmp_path)
         merge_sha = scene.change(_HARNESS_CHANGE)
-        store = _RecordingEventStore()
+        store = RecordingEventStore()
         await _record_on(store, scene, merge_sha, _NEXTEST_RED, base_sha='0' * 40)
         assert store.events == []
 
     async def test_a_passed_verdict_records_green(self, tmp_path: Path) -> None:
         scene = _Repo(tmp_path)
         merge_sha = scene.change(_HARNESS_CHANGE)
-        store = _RecordingEventStore()
+        store = RecordingEventStore()
         await _record_on(store, scene, merge_sha, _GREEN)
         assert len(store.events) == 1
         full_gate = store.events[0][3]['full_gate']

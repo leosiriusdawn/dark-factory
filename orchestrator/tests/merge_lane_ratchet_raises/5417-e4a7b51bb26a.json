@@ -1,0 +1,18 @@
+{
+  "task_id": "5417",
+  "reason": "Review amendment: the would-take observer now warns when a present pipeline guard fails to answer --list (so a broken observer is visible in the 5418 window), and run_class additionally requires a finished gate whose failing legs are all test legs; both add one branch each to harness_gate_would_take.py",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py",
+      "baseline": 37,
+      "current": 38
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7305,
+      "current": 7306
+    }
+  ]
+}

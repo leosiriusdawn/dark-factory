@@ -686,10 +686,11 @@ records evidence in log mode only. Milestone 5418 reads that evidence and
 decides whether to deploy. Nothing here changes a verdict, a gate or a config
 flag: the full gate runs as before, and its verdict is written on the row.
 
-`orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py::classify_harness_delta`
+`orchestrator/src/orchestrator/merge_lane/harness_gate_would_take.py::record_would_take`
 reads the merge's real tree delta, `narrow_gate_base..merge_sha`, the one the
-docs gate classifies. It records a row only when every check holds, cheapest
-first, and stops at the first that fails:
+docs gate classifies, and emits a row only when `classify_harness_delta` finds
+every one of its checks holds. Those checks run cheapest first and stop at the
+first that fails:
 
 1. The delta is not empty.
 2. No path is one `narrow_gate_class.py::shape_miss` rejects (deleted,
@@ -711,12 +712,15 @@ still recorded on every row (`classifier.guard_requires_full_gate`,
 The row is recorded on the dispatcher, beside `merge_gate_resolution`, by
 `merge_lane/post_merge_verify.py::_PostMergeVerify._record_harness_would_take`.
 Remote verdicts therefore count. Only verifies that carry a `narrow_gate_base`
-and no history leg are recorded. Any failure is logged and the row dropped,
+and no history leg are recorded: the set whose gate the docs gate decides, read
+from the one property `_PostMergeVerify._own_gate_base`. Any failure is logged and the row dropped,
 because it must never cost a merge.
 
 `full_gate.red_class` is `green`, `skipped_class` (any nextest or libtest
-failure), `run_class` (only `run_all` members failed) or `undetermined`
-(lint-only, timeout, `(partial)`). The adoption bar is zero skipped-class
-reds, so attribution errs toward `skipped_class` and `undetermined`, never
-toward `run_class`. Read-out: `event_type='merge_gate_would_take' AND
+failure), `run_class` or `undetermined`. `run_class` means `run_all` members
+are named, no nextest or libtest test failed, the gate did not time out, and
+every failing leg recorded a test failure. Any other red is `undetermined`: a
+timeout, a lint or infra leg, unrecorded leg categories, `(partial)`. The
+adoption bar is zero skipped-class reds, so attribution errs toward
+`skipped_class` and `undetermined`, never toward `run_class`. Read-out: `event_type='merge_gate_would_take' AND
 data.would_take='harness_gate'`, deduped by `merge_sha`.

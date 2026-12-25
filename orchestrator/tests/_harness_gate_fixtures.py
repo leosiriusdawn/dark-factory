@@ -1,13 +1,15 @@
-"""Builders shared by the harness-gate would-take tests: a manifest, a fake guard script and committed changes."""
+"""Builders shared by the harness-gate would-take tests: a manifest, a fake guard, committed changes and an event store."""
 from __future__ import annotations
 
 import shlex
 import subprocess
 from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import Any, NamedTuple
 
 from _orch_helpers import git_env_with_ceiling
 
+from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_lane.harness_gate_would_take import MANIFEST_PATH
 from orchestrator.verify import PIPELINE_GUARD_SCRIPT
 
@@ -88,3 +90,37 @@ def commit_files(repo: Path, files: Mapping[str, str]) -> str:
         ['git', 'rev-parse', 'HEAD'], cwd=repo, env=env, check=True, capture_output=True, text=True,
     )
     return head.stdout.strip()
+
+
+class EmittedEvent(NamedTuple):
+    event_type: EventType
+    task_id: str | None
+    role: str | None
+    data: dict[str, Any]
+
+
+class RecordingEventStore(EventStore):
+    """An EventStore that keeps every emit in ``events`` and opens no sqlite file."""
+
+    def __init__(self, run_id: str = 'hgw-run') -> None:
+        object.__init__(self)
+        self.run_id = run_id
+        self.events: list[EmittedEvent] = []
+
+    def emit(
+        self,
+        event_type: EventType,
+        *,
+        task_id: str | None = None,
+        phase: str | None = None,
+        role: str | None = None,
+        data: dict | None = None,
+        cost_usd: float | None = None,
+        duration_ms: int | None = None,
+    ) -> int | None:
+        self.events.append(EmittedEvent(event_type, task_id, role, dict(data or {})))
+        return len(self.events)
+
+    def would_takes(self) -> list[dict[str, Any]]:
+        """The data of every merge_gate_would_take row, oldest first."""
+        return [event.data for event in self.events if event.event_type == EventType.merge_gate_would_take]

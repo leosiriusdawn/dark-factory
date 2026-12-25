@@ -2,21 +2,27 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 from pathlib import Path
 from typing import Any
 
 import pytest
 from _git_fixtures import seed_repo
-from _harness_gate_fixtures import commit_files, write_fake_guard, write_manifest
+from _harness_gate_fixtures import (
+    RecordingEventStore,
+    commit_files,
+    write_fake_guard,
+    write_manifest,
+)
 from _merge_lane_fakes import FakeRemoteRunner, FakeVerifier, VerifyScript, lane_scene_config
 
 from orchestrator.config import GitConfig, NarrowMergeGateConfig
-from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.known_red import MainRedRelease
 from orchestrator.merge_lane.post_merge_verify import run_post_merge_verify
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
+from orchestrator.verify_runner import VerifyRunner
 
 pytestmark = pytest.mark.medium
 
@@ -35,25 +41,11 @@ def _git_config() -> GitConfig:
 def _red(test_output: str) -> VerifyResult:
     return VerifyResult(
         passed=False, test_output=test_output, lint_output='', type_output='',
-        summary='red', category='test_failure',
+        summary='red', category='test_failure', failing_leg_categories=['test_failure'],
     )
 
 
 _GREEN = VerifyResult(passed=True, test_output='', lint_output='', type_output='', summary='ok')
-
-
-class _RecordingEventStore:
-    run_id = 'hgw-run'
-
-    def __init__(self) -> None:
-        self.events: list[tuple[Any, dict[str, Any]]] = []
-
-    def emit(self, event_type: Any, *, data: dict[str, Any] | None = None, **_kw: Any) -> int | None:
-        self.events.append((event_type, dict(data or {})))
-        return None
-
-    def would_takes(self) -> list[dict[str, Any]]:
-        return [data for kind, data in self.events if kind == EventType.merge_gate_would_take]
 
 
 class _ScriptedRemote(FakeRemoteRunner):
@@ -77,16 +69,22 @@ class _Scene:
         self.merge_wt = merge_wt
         self.merge_sha = merge_sha
         self.base_sha = base_sha
-        self.events = _RecordingEventStore()
+        self.events = RecordingEventStore()
 
-    async def verify(self, verifier: FakeVerifier, *, with_base: bool = True, **options: Any) -> MergeOutcome | None:
-        kwargs: dict[str, Any] = {
-            'timeouts': {}, 'enospc_retries': {}, 'max_timeouts': 3, 'max_enospc': 1,
-            'event_store': self.events, 'narrow_gate_base': self.base_sha if with_base else None,
-        }
-        kwargs.update(options)
+    async def verify(
+        self,
+        verifier: FakeVerifier,
+        *,
+        with_base: bool = True,
+        runner: VerifyRunner | None = None,
+        history_leg_command: str | None = None,
+    ) -> MergeOutcome | None:
         out = await run_post_merge_verify(
-            self.git_ops, self.req, self.merge_wt, merge_sha=self.merge_sha, verifier=verifier, **kwargs,
+            self.git_ops, self.req, self.merge_wt,
+            timeouts={}, enospc_retries={}, max_timeouts=3, max_enospc=1,
+            verifier=verifier, event_store=self.events, merge_sha=self.merge_sha, runner=runner,
+            history_leg_command=history_leg_command,
+            narrow_gate_base=self.base_sha if with_base else None,
         )
         assert not isinstance(out, MainRedRelease), out
         return out
@@ -177,6 +175,17 @@ class TestDispatcherRecordsWouldTake:
 
         await scene.verify(FakeVerifier(VerifyScript(result=_red(_NEXTEST_FAIL))), with_base=False)
 
+        assert scene.events.would_takes() == []
+
+    async def test_a_history_leg_reverify_records_nothing(self, tmp_path: Path) -> None:
+        scene = await _merged_scene(tmp_path, _HARNESS_CHANGE)
+        marker = tmp_path / 'history-leg-ran'
+        leg = f"touch {shlex.quote(str(marker))}; printf '%s\\n' {shlex.quote(_NEXTEST_FAIL)}; exit 1"
+
+        outcome = await scene.verify(FakeVerifier(), history_leg_command=leg)
+
+        assert marker.exists()
+        assert outcome is not None and outcome.status == 'blocked'
         assert scene.events.would_takes() == []
 
     async def test_a_source_change_records_nothing(self, tmp_path: Path) -> None:
