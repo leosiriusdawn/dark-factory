@@ -312,7 +312,7 @@ class TestEquivalenceGateRenameAwareness:
             spy = _RunSpy(
                 fail_when=lambda cmd: '--name-status' in cmd and '-M' in cmd,
             )
-            monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+            monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
 
             with caplog.at_level(
                 logging.WARNING, logger='orchestrator.merge_lane',
@@ -474,7 +474,7 @@ class TestEquivalenceSuppressionIsContentVerified:
         )
 
         spy = _RunSpy(fail_when=lambda cmd: 'apply' in cmd)
-        monkeypatch.setattr('orchestrator.merge_lane.gates._run', spy)
+        monkeypatch.setattr('orchestrator.merge_lane.gates.run_in_worktree_triple', spy)
 
         failed = await _check_post_merge_equivalence(
             wt, advanced, git_ops, main_sha, task_id='equiv-probe-error',

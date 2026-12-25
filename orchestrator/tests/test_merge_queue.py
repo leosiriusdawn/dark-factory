@@ -2855,11 +2855,11 @@ class TestSpeculativeMergeWorker:
         worker = SpeculativeMergeWorker(git_ops, queue, verifier=FakeVerifier())
         worker_task = asyncio.create_task(worker.run())
 
-        # Mock _run to fail rev-parse for rp-n worktree only
+        # Mock run_in_worktree_triple to fail rev-parse for rp-n worktree only
         original_run = __import__(
-            'orchestrator.merge_lane.worker', fromlist=['_run']
-        )._run
-        # We patch the module-level _run used inside merge_queue
+            'orchestrator.merge_lane.worker', fromlist=['run_in_worktree_triple']
+        ).run_in_worktree_triple
+        # We patch the module-level run_in_worktree_triple used inside merge_queue
         call_log: list[tuple] = []
 
         async def mock_run(cmd, cwd=None, **kwargs):  # type: ignore[no-untyped-def]
@@ -2868,7 +2868,7 @@ class TestSpeculativeMergeWorker:
                 return (1, '', 'fatal: not a git repository')
             return await original_run(cmd, cwd=cwd, **kwargs)
 
-        with patch('orchestrator.merge_lane.worker._run', new=mock_run), patch('orchestrator.merge_lane.gates._run', new=mock_run):
+        with patch('orchestrator.merge_lane.worker.run_in_worktree_triple', new=mock_run), patch('orchestrator.merge_lane.gates.run_in_worktree_triple', new=mock_run):
             req_n = _make_request('rp-n', 'rp-n', wt_n, config)
             req_ok = _make_request('rp-ok', 'rp-ok', wt_ok, config)
             await queue.put(req_n)
@@ -14338,7 +14338,7 @@ class TestFinalizeAdvancedMerge:
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.gates._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
+            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             outcome = await _finalize_advanced_merge(
@@ -14399,8 +14399,8 @@ class TestFinalizeAdvancedMerge:
             patch('orchestrator.merge_lane.gates.AUTO_CHAIN_GENERATIONS_ENABLED', True),
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.gates._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
+            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             outcome = await _finalize_advanced_merge(
@@ -14461,8 +14461,8 @@ class TestFinalizeAdvancedMerge:
             patch('orchestrator.merge_lane.gates.AUTO_CHAIN_GENERATIONS_ENABLED', True),
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.gates._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
+            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             outcome = await _finalize_advanced_merge(
@@ -14596,8 +14596,8 @@ class TestFinalizeAdvancedMerge:
             patch('orchestrator.merge_lane.gates.AUTO_CHAIN_GENERATIONS_ENABLED', True),
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', AsyncMock(return_value=['f.py'])),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
-            patch('orchestrator.merge_lane.gates._run', AsyncMock(return_value=(0, 'newhead\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
+            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             outcome = await _finalize_advanced_merge(
@@ -14768,7 +14768,7 @@ class TestFinalizeAdvancedMerge:
         with (
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence', equiv_mock),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock(return_value=pyright_clean)),
-            patch('orchestrator.merge_lane.gates._run', AsyncMock(side_effect=_run_side_effect)),
+            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
@@ -14823,7 +14823,7 @@ class TestFinalizeAdvancedMerge:
             patch('orchestrator.merge_lane.gates._check_post_merge_equivalence',
                   AsyncMock(return_value=['f.py'])),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright', AsyncMock()),
-            patch('orchestrator.merge_lane.gates._run', AsyncMock(side_effect=_run_side_effect)),
+            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
@@ -14876,7 +14876,7 @@ class TestFinalizeAdvancedMerge:
                   AsyncMock(return_value=[])),
             patch('orchestrator.merge_lane.gates._check_post_merge_pyright',
                   AsyncMock(return_value=pyright_broken)),
-            patch('orchestrator.merge_lane.gates._run', AsyncMock(side_effect=_run_side_effect)),
+            patch('orchestrator.merge_lane.gates.run_in_worktree_triple', AsyncMock(side_effect=_run_side_effect)),
         ):
             outcome = await _finalize_advanced_merge(
                 git_ops, req, None,
@@ -17822,7 +17822,7 @@ class TestMaybeAutoChainGeneration:
         event_store = MagicMock()
         tip = 'aaabbbccc'
 
-        with patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, tip + '\n', ''))):
+        with patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, tip + '\n', ''))):
             result = await _maybe_auto_chain_generation(
                 req, 'sha-adv', git_ops, event_store,
                 merged_branch_tip=tip,
@@ -17852,7 +17852,7 @@ class TestMaybeAutoChainGeneration:
         counts: dict[str, int] = {}
 
         with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, current_head + '\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, current_head + '\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             result = await _maybe_auto_chain_generation(
@@ -17932,7 +17932,7 @@ class TestMaybeAutoChainGeneration:
         counts: dict[str, int] = {}
 
         with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, current_head + '\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, current_head + '\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.DIVERGENT)),
             patch('orchestrator.merge_lane.worker.resolve_divergent', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
@@ -17962,7 +17962,7 @@ class TestMaybeAutoChainGeneration:
         event_store = MagicMock()
 
         with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'divhead333\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'divhead333\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.DIVERGENT)),
             patch('orchestrator.merge_lane.worker.resolve_divergent', AsyncMock(return_value=TipRelation.SUBSET)),
         ):
@@ -17997,7 +17997,7 @@ class TestMaybeAutoChainGeneration:
         counts: dict[str, int] = {'t-bound': 2}
 
         with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead777\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead777\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             result = await _maybe_auto_chain_generation(
@@ -18032,7 +18032,7 @@ class TestMaybeAutoChainGeneration:
         heads = iter(['head1\n', 'head2\n', 'head3\n'])
 
         with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(side_effect=lambda *a, **kw: (0, next(heads), ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(side_effect=lambda *a, **kw: (0, next(heads), ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             # First advance → chain
@@ -18490,7 +18490,7 @@ class TestBoundaryTableWorkerEntry:
         # ── First advance: gen-1 SUPERSET → superseded, enqueues gen-2 ────
         req1 = _make_mq_req(generation=1)
         with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead1\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead1\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             result1 = await _maybe_auto_chain_generation(
@@ -18515,7 +18515,7 @@ class TestBoundaryTableWorkerEntry:
 
         # ── Second advance: gen-2 SUPERSET → superseded, enqueues gen-3 ──
         with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead2\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead2\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             result2 = await _maybe_auto_chain_generation(
@@ -18534,7 +18534,7 @@ class TestBoundaryTableWorkerEntry:
         # ── Third advance: counts at MAX → escalate, returns blocked ─────
         req3 = queue.get_nowait()
         with (
-            patch('orchestrator.merge_lane.worker._run', AsyncMock(return_value=(0, 'newhead3\n', ''))),
+            patch('orchestrator.merge_lane.worker.run_in_worktree_triple', AsyncMock(return_value=(0, 'newhead3\n', ''))),
             patch('orchestrator.merge_lane.worker.classify_tip_relation', AsyncMock(return_value=TipRelation.SUPERSET)),
         ):
             result3 = await _maybe_auto_chain_generation(
