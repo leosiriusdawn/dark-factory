@@ -111,8 +111,6 @@ def _stale_fm_host(now: float = 2_000_000_000.0) -> FakeHost:
     return host
 
 
-
-
 def _neutralize_fleet_clock_gates(
     wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -160,7 +158,6 @@ def _neutralize_fleet_clock_gates(
     monkeypatch.setattr(wdog, "_due_module_removals", lambda: ())
 
 
-
 # Verbatim `ss -ltn "sport = :<port>"` output from systemd 255 / iproute2-6.1.0.
 # Note: NO leading Netid column in this version — fields are:
 #   State  Recv-Q  Send-Q  Local Address:Port  Peer Address:Port
@@ -168,36 +165,11 @@ def _neutralize_fleet_clock_gates(
 _SS_HEADER = "State  Recv-Q Send-Q Local Address:Port Peer Address:Port\n"
 
 
-
 # Decoy rows that must NOT trigger a false positive for port 8102
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def _both_phases_timed_out(unit: str) -> ReviveOutcome:
     return revive_outcome(unit, timed_out=(Phase.RESET_FAILED, Phase.RESTART))
-
-
-
-
-
-
-
-
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -206,8 +178,6 @@ def _both_phases_timed_out(unit: str) -> ReviveOutcome:
 # tests/scripts/test_systemd_host.py. These drive the watchdog's real code path
 # through a patched subprocess.run.
 # ---------------------------------------------------------------------------
-
-
 
 
 def test_a_timed_out_start_probe_is_journalled_not_swallowed(
@@ -230,12 +200,6 @@ def test_a_timed_out_start_probe_is_journalled_not_swallowed(
     assert f"systemctl --user show {unit}" in lines[0]
     assert "ExecMainStartTimestampMonotonic" in lines[0]
     assert "timeout" in lines[0]
-
-
-
-
-
-
 
 
 def _registered_argv(
@@ -834,50 +798,12 @@ def test_a_socket_no_hand_kept_list_ever_named_is_probed_and_revived() -> None:
     assert host.systemd.revives == [(unit, True, True)]
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ---------------------------------------------------------------------------
 # _unit_restart_status: the --report RESTARTS column's NRestarts/Result read
 # ---------------------------------------------------------------------------
 
 # The property a restart-status show requests; fakes dispatch on it.
 _RESTARTS_PROP = "NRestarts"
-
-
 
 
 def _fake_show(stdout: str = "", returncode: int = 0, raises: BaseException | None = None):
@@ -913,56 +839,6 @@ def test_unit_restart_status_parses_by_key_in_either_order(
             "-p", "NRestarts", "-p", "Result",
         ]
     ]
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -2540,8 +2416,6 @@ def test_staleness_pass_head_start_fails_open_on_unreadable_fleet_clock(
         f"an {clock_state} fleet clock must not silence the staleness backstop — "
         f"expected exactly one delegation, got {delegate_calls}"
     )
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -4686,8 +4560,6 @@ def test_boundary6_absent_and_stale_heartbeat_proceed_after_grace(tmp_path: path
     )
 
 
-
-
 def test_boundary8_coordinator_fire_while_busy_link_seam(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
@@ -5887,7 +5759,6 @@ def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyP
     reached: list[str] = []
     calls: list[list[str]] = []
 
-    monkeypatch.setattr(wdog, "main", lambda: reached.append("main"))
     monkeypatch.setattr(
         wdog, "unit_parity_pass", lambda *_: reached.append("unit_parity_pass")
     )
@@ -5921,7 +5792,8 @@ def test_a_fleet_probe_error_does_not_abort_the_tick(monkeypatch: pytest.MonkeyP
     assert _probe_calls(calls), (
         f"the stale unit must have reached the delegation and its probe: {calls}"
     )
-    assert reached == ["main", "unit_parity_pass", "triage_watchdog_pass"]
+    assert host.called("installed_sockets"), "the fleet liveness pass must run on the tick"
+    assert reached == ["unit_parity_pass", "triage_watchdog_pass"]
     assert host.systemd.registrations, "the fm staleness pass must still run after a fleet probe error"
 
 
@@ -6102,7 +5974,6 @@ def test_service_bounds_the_whole_tick() -> None:
         "the staleness passes), so the whole-tick kill could land on a "
         "legitimate multi-unit restart tick instead of only a genuine wedge"
     )
-
 
 
 # ---------------------------------------------------------------------------
@@ -6631,21 +6502,6 @@ def test_staleness_pass_survives_an_out_of_range_legacy_lease_pid(
     wdog.staleness_pass()
 
     assert len(delegated) == 1, delegated
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ---------------------------------------------------------------------------
