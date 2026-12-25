@@ -18,9 +18,6 @@ from urllib.parse import urlsplit
 import _checkout as _checkout
 from _systemd import Registration, ReviveOutcome, SocketUnit, TransientOutcome, UnitShow
 from _watchdog_crash_loop import (
-    CRASH_LOOP_AGENT_ROLE,
-    CRASH_LOOP_CATEGORY,
-    CRASH_LOOP_SEVERITY,
     RESTART_STATUS_PROPS,
     CrashLoopAlarm,
     UnitRestartHistory,
@@ -120,9 +117,14 @@ class StormEscape:
 
 @dataclass(frozen=True)
 class CrashLoopPolicy:
+    """The crash-loop rule's knobs and the identity its page is filed under."""
+
     count: int
     window_secs: int
     page_sentinel: str
+    agent_role: str
+    severity: str
+    category: str
 
 
 @dataclass(frozen=True)
@@ -620,7 +622,7 @@ class _UnitCheck:
         self.state = replace(self.state, restart_history=observed.history)
         sentinel = f"{policy.page_sentinel}{self.unit}"
         if observed.alarm is not None:
-            self._page(observed.alarm, sentinel)
+            self._page(policy, observed.alarm, sentinel)
         elif observed.held is not None:
             self._journal_held(observed.held, sentinel)
         if not status.start_limit_hit:
@@ -631,14 +633,14 @@ class _UnitCheck:
             f"(crash-loop page {sentinel}); not running reset-failed or restart",
         )
 
-    def _page(self, alarm: CrashLoopAlarm, sentinel: str) -> None:
+    def _page(self, policy: CrashLoopPolicy, alarm: CrashLoopAlarm, sentinel: str) -> None:
         self.page_attempted = True
         filed = self.host.file_page(
             Page(
                 sentinel=sentinel,
-                severity=CRASH_LOOP_SEVERITY,
-                category=CRASH_LOOP_CATEGORY,
-                agent_role=CRASH_LOOP_AGENT_ROLE,
+                severity=policy.severity,
+                category=policy.category,
+                agent_role=policy.agent_role,
                 summary=alarm.summary(),
                 detail=alarm.detail(),
             )

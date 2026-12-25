@@ -46,13 +46,7 @@ from _supervision import (
     staleness_pass,
 )
 from _systemd import Phase, Registration, ReviveOutcome
-from _watchdog_crash_loop import (
-    CRASH_LOOP_AGENT_ROLE,
-    CRASH_LOOP_CATEGORY,
-    CRASH_LOOP_SEVERITY,
-    AlarmKind,
-    CrashLoopAlarm,
-)
+from _watchdog_crash_loop import AlarmKind, CrashLoopAlarm
 from fake_watchdog_host import NO_LEASE, Answers, FakeHost, held_lease
 from shared.fleet_coordination import (
     FM_DEPLOY_CLOCK,
@@ -552,7 +546,14 @@ class TestPortAndActiveStateProbe:
         assert host.mutating_calls == 0
 
 
-CRASH_LOOP = CrashLoopPolicy(5, 1800, "orchestrator-crash-loop-")
+CRASH_LOOP = CrashLoopPolicy(
+    count=5,
+    window_secs=1800,
+    page_sentinel="orchestrator-crash-loop-",
+    agent_role="crash-loop-test-role",
+    severity="crash-loop-test-severity",
+    category="crash-loop-test-category",
+)
 CRASH_SENTINEL_A = f"orchestrator-crash-loop-{FLEET_A}"
 
 
@@ -583,9 +584,9 @@ class TestCrashLoopGateRows20:
         assert host.pages == [
             Page(
                 sentinel=CRASH_SENTINEL_A,
-                severity=CRASH_LOOP_SEVERITY,
-                category=CRASH_LOOP_CATEGORY,
-                agent_role=CRASH_LOOP_AGENT_ROLE,
+                severity=CRASH_LOOP.severity,
+                category=CRASH_LOOP.category,
+                agent_role=CRASH_LOOP.agent_role,
                 summary=alarm.summary(),
                 detail=alarm.detail(),
             )

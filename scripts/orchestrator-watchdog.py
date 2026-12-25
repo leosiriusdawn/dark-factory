@@ -54,7 +54,10 @@ from _supervision import SKIP_LOG_INTERVAL_SECS
 from _systemd import JournalLog, Registration, Systemd
 from _triage_watchdog import print_triage_status, triage_watchdog_pass
 from _watchdog_crash_loop import (
+    CRASH_LOOP_AGENT_ROLE,
+    CRASH_LOOP_CATEGORY,
     CRASH_LOOP_SENTINEL_PREFIX,
+    CRASH_LOOP_SEVERITY,
     RESTART_RATE_ALARM_COUNT,
     RESTART_RATE_ALARM_WINDOW_SECS,
     RESTART_STATUS_PROPS,
@@ -314,7 +317,12 @@ FLEET_TIER = supervision.TierSpec(
         revive=supervision.Revive(no_block=True, reset_socket=True),
         revive_cap=supervision.ReviveCap(ORCH_LIVENESS_RESTART_MIN_INTERVAL_SECS),
         crash_loop=supervision.CrashLoopPolicy(
-            RESTART_RATE_ALARM_COUNT, RESTART_RATE_ALARM_WINDOW_SECS, CRASH_LOOP_SENTINEL_PREFIX
+            count=RESTART_RATE_ALARM_COUNT,
+            window_secs=RESTART_RATE_ALARM_WINDOW_SECS,
+            page_sentinel=CRASH_LOOP_SENTINEL_PREFIX,
+            agent_role=CRASH_LOOP_AGENT_ROLE,
+            severity=CRASH_LOOP_SEVERITY,
+            category=CRASH_LOOP_CATEGORY,
         ),
     ),
     staleness=None,
