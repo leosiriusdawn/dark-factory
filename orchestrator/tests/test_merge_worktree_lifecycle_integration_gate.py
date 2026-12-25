@@ -24,7 +24,7 @@ this batch:
       REJECTed, not coalesced or replaced.
   epsilon (2928) -- retire_cancelled_merge_request (see
       test_merge_cancel_retire.py): a merge_cancel FULLY retires the
-      cancelled entry (registry slot + worktree + sticky retention) before
+      cancelled entry (registry slot + worktree) before
       returning, so an immediate resubmit gets a fresh, uncorrupted slot.
 
 This file is the ONE NEW test file the done-gate adds -- a TEST-ONLY
@@ -51,7 +51,7 @@ Sec.9 boundary rows 1-9:
   8. A newer SHA submitted while the branch's earlier SHA is IN VERIFY is
      structurally REJECTed (`duplicate_in_verify`) -- the live entry is
      left undisturbed.
-  9. A cancelled merge is FULLY retired (slot + worktree + sticky) before
+  9. A cancelled merge is FULLY retired (slot + worktree) before
      an immediate resubmit, which gets a genuinely fresh entry rather than
      coalescing onto the retired corpse.
 
@@ -269,11 +269,10 @@ now. Measured by a full assertion-level diff, not estimated:
   9          | vs upstream: PARTIAL, and the ONE port with genuinely NEW
              |   detection -- the retirement -> IMMEDIATE-resubmit
              |   composition driven through the production entry point
-             |   dedupe_merge_request WITH the retention
-             |   ring is absent upstream, which never composes
-             |   retirement with dedupe_merge_request (it
-             |   exercises retention only via enqueue_merge_request +
-             |   retire_cancelled_merge_request separately, in
+             |   dedupe_merge_request is absent upstream, which
+             |   never composes retirement with
+             |   dedupe_merge_request (it drives
+             |   retire_cancelled_merge_request alone, in
              |   test_merge_cancel_retire.py). Segments A (full
              |   retirement) and C (late stale retirement / identity
              |   guard) mechanically re-sync from that same
@@ -284,7 +283,7 @@ now. Measured by a full assertion-level diff, not estimated:
 Practical upshot for the next production change that turns two files red:
 rows 1,2,4,6,7,8's "FULLY SUBSUMED" halves can be re-synced MECHANICALLY
 from the upstream node id named in the PROVENANCE table above. Row 3's
-capstone-delta and row 9's segment-B retention-composition are ORIGINAL
+capstone-delta and row 9's segment-B resubmit-composition are ORIGINAL
 contracts with no upstream analogue -- re-derive them by hand; do not
 assume re-copying the upstream diff covers them.
 """
@@ -328,8 +327,6 @@ from orchestrator.merge_lane.types import (
     InFlightMergeRegistry,
     MergeRequest,
     QueuedBranch,
-    TerminalOutcomeRecord,
-    TerminalOutcomeRetention,
 )
 from orchestrator.merge_lane.worker import PRODUCTION_CLOCK
 from orchestrator.quarantine_provenance import NOT_RELOCATED
@@ -1535,11 +1532,11 @@ class TestIdentityFaceCancelResubmit:
     """PRD Sec.9 row 9: retire_cancelled_merge_request's full retirement
     (epsilon, task 2928) followed by an immediate resubmit. Ported from
     test_merge_cancel_retire.py::TestRetireCancelledMergeRequest::
-    test_basic_release_worktree_and_forget +
+    test_basic_release_and_worktree_removal +
     test_identity_guard_does_not_drop_fresh_slot.
 
     A cancelled merge is FULLY retired (registry slot + worktree via the C1
-    guarded primitive + sticky retention) before an immediate resubmit,
+    guarded primitive) before an immediate resubmit,
     which gets a genuinely FRESH entry rather than coalescing onto /
     mirroring the retired corpse.
     """
@@ -1548,50 +1545,43 @@ class TestIdentityFaceCancelResubmit:
         self, tmp_path: Path, config: OrchestratorConfig,
     ) -> None:
         registry = InFlightMergeRegistry()
-        retention = TerminalOutcomeRetention()
         fut_old: asyncio.Future = asyncio.get_running_loop().create_future()
         registry.acquire(
             '5326', 'T', fut_old, request_id='mr-old', snapshot_tip='sha-old',
         )
-        retention.record(TerminalOutcomeRecord(
-            request_id='mr-old', branch='5326', task_id='T', state='abandoned',
-        ))
         wt = tmp_path / 'merge-5326'
         wt.mkdir()
         spy = _RetireSpy(wt)
 
         outcome = await retire_cancelled_merge_request(
             request_id='mr-old', branch='5326', task_id='T',
-            registry=registry, retention=retention, git_ops=spy, event_store=None,
+            registry=registry, git_ops=spy, event_store=None,
         )
 
         # FULL retirement: slot released, worktree routed through the C1
-        # guarded primitive, sticky cleared across every retention index.
+        # guarded primitive.
         assert registry.is_inflight('5326') is False
         assert spy.removed == [(wt, 'merge_cancel_retire')]
         assert not wt.exists()
         assert outcome == 'removed'
-        assert retention.get_by_branch('5326') is None
-        assert retention.get_by_task('T') is None
-        assert retention.get('mr-old') is None
 
         # IMMEDIATE resubmit through the PRODUCTION entry point -- a genuinely
         # FRESH DISPATCH, not a coalesce onto / mirror of the retired corpse.
         #
         # Driven via dedupe_merge_request (NOT a bare
-        # registry.acquire) precisely because that is the only call that
-        # consults BOTH sources the failure mode lives in: the registry slot
-        # AND the TerminalOutcomeRetention ring the retirement just cleared. A
-        # direct acquire on a just-released registry cannot observe a resubmit
-        # coalescing onto a surviving sticky record, so it could not detect the
-        # regression this row exists to catch.
+        # registry.acquire) precisely because that is the production call
+        # that decides coalesce-vs-dispatch from the registry slot the
+        # retirement just released. A direct acquire on a just-released
+        # registry cannot observe a resubmit coalescing onto the retired
+        # entry, so it could not detect the regression this row exists to
+        # catch.
         queue: asyncio.Queue = asyncio.Queue()
         req_new = _make_request(
             'T2', '5326', tmp_path, config,
             request_id='mr-new', snapshot_tip='sha-new',
         )
         result = await dedupe_merge_request(
-            queue, req_new, None, registry, git_ops=None, retention=retention,
+            queue, req_new, None, registry, git_ops=None,
         )
 
         assert result.dispatched is True, (
@@ -1606,18 +1596,13 @@ class TestIdentityFaceCancelResubmit:
         entry = registry.entry('5326')
         assert entry is not None and entry.request_id == 'mr-new'
         assert not req_new.result.cancelled()
-        # The retired sticky record stayed forgotten -- a resurrected 'mr-old'
-        # record is exactly what would mirror a terminal outcome onto the
-        # fresh submitter.
-        assert retention.get('mr-old') is None
-        assert retention.get_by_branch('5326') is None
 
         # IDENTITY GUARD: a LATE duplicate retirement for the now-stale
         # 'mr-old' (the shape a retried/duplicated merge_cancel produces) must
         # NOT drop the fresh slot the resubmit above just claimed.
         await retire_cancelled_merge_request(
             request_id='mr-old', branch='5326', task_id='T',
-            registry=registry, retention=retention, git_ops=None, event_store=None,
+            registry=registry, git_ops=None, event_store=None,
         )
         entry_after = registry.entry('5326')
         assert entry_after is not None, (

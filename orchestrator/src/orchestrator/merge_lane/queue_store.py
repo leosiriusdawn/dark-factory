@@ -799,7 +799,6 @@ async def recover_pending_merges(
     *,
     main_branch: str,
     branch_prefix: str,
-    retention: Any = None,
     registry: InFlightMergeRegistry | None = None,
     enqueue_merge_request: Callable[..., Awaitable[object]],
     select_recovery_winner: Callable[..., Awaitable[tuple[int, bool]]],
@@ -959,8 +958,7 @@ async def recover_pending_merges(
             try:
                 req = reconstruct_merge_request(record, config, branch=qb)
                 await enqueue_merge_request(
-                    queue, req, event_store, retention=retention,
-                    pipeline_depth=pipeline_depth,
+                    queue, req, event_store, pipeline_depth=pipeline_depth,
                 )
                 recovered_requests.append(req)
                 recovered += 1
@@ -1014,7 +1012,7 @@ async def recover_pending_merges(
             ):
                 try:
                     await enqueue_merge_request(
-                        queue, winner_req, event_store, retention=retention,
+                        queue, winner_req, event_store,
                         registry=registry, pipeline_depth=pipeline_depth,
                     )
                 except BaseException:
@@ -1024,9 +1022,6 @@ async def recover_pending_merges(
                     raise
                 recovered_requests.append(winner_req)
                 recovered += 1
-                # The enqueued winner IS the in-flight primary; every loser
-                # aliases onto its request_id (below).
-                primary_request_id: str | None = winner_req.request_id
                 logger.info(
                     'merge_queue_store: recovered %s (branch %s)',
                     winner_record.request_id,
@@ -1038,29 +1033,14 @@ async def recover_pending_merges(
                 # hold the slot first.  Attach the recovered winner as a peer so
                 # its future still resolves with the in-flight outcome — never a
                 # second work item — and count it as coalesced.  Here the winner
-                # is NOT the primary: the pre-existing in-flight entry is.
-                existing = registry.entry(bare_id)
-                primary_request_id = (
-                    existing.request_id if existing is not None else None
-                )
+                # is NOT the primary: the pre-existing in-flight entry is, and
+                # the winner appears in its absorbed_request_ids.
                 registry.attach(bare_id, WaiterRecord(
                     request_id=winner_req.request_id,
                     future=winner_req.result,
                     source='recovery',
                     submitted_tip=winner_record.snapshot_tip,
                 ))
-                # The winner itself coalesced onto the pre-existing primary, so
-                # alias IT onto that primary too (mirrors
-                # coalesce_or_enqueue_merge_request) — otherwise a durable poll
-                # on the winner's id would dangle.  Losers below alias onto the
-                # SAME real primary, never onto the non-primary winner.  In
-                # production retention is None on the recovery path (the harness
-                # does not thread it — see the module docstring), so this is
-                # correct-by-construction rather than currently exercised.
-                if retention is not None and primary_request_id:
-                    retention.record_alias(
-                        winner_req.request_id, primary_request_id,
-                    )
                 store.remove(winner_record.request_id)
                 coalesced += 1
                 logger.warning(
@@ -1071,8 +1051,8 @@ async def recover_pending_merges(
                 )
 
             # Attach every loser as a peer waiter so both requesters resolve via
-            # the primary→peer future-mirror; register the durable alias when
-            # retention is supplied, then drop the loser from the journal.
+            # the primary→peer future-mirror, and each loser appears in the
+            # primary's absorbed_request_ids; then drop it from the journal.
             for j, (loser_record, loser_qb) in enumerate(group):
                 if j == winner_idx:
                     continue
@@ -1083,14 +1063,6 @@ async def recover_pending_merges(
                     source='recovery',
                     submitted_tip=loser_record.snapshot_tip,
                 ))
-                # Alias onto the ACTUAL in-flight primary (the enqueued winner
-                # when acquire succeeded, else the pre-existing entry) so a
-                # durable poll on a loser id resolves to the real primary
-                # outcome — matching coalesce_or_enqueue_merge_request.
-                if retention is not None and primary_request_id:
-                    retention.record_alias(
-                        loser_req.request_id, primary_request_id,
-                    )
                 store.remove(loser_record.request_id)
                 coalesced += 1
 

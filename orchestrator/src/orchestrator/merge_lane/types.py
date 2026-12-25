@@ -10,7 +10,6 @@ value handed across a port is never mutated by the other side.
 from __future__ import annotations
 
 import asyncio
-import collections
 import contextlib
 import dataclasses
 import functools
@@ -239,11 +238,10 @@ assert a specific numeric value for ETA."""
 
 @dataclass
 class TerminalOutcomeRecord:
-    """Immutable record of a MergeRequest's terminal outcome.
+    """The terminal record of one settled MergeRequest.
 
-    Stored in the TerminalOutcomeRetention ring for O(1) hot-path lookups.
-    The event store (merge_finalized rows) is the durable tier, so ring
-    eviction is lossless — evicted ids fall through to event-store queries.
+    Serialized by :meth:`merge_finalized_data` as the ``merge_finalized`` row,
+    the durable record ``merge_status`` reads.
     """
 
     request_id: str
@@ -253,7 +251,6 @@ class TerminalOutcomeRecord:
     """Terminal state: MergeOutcome.status value, 'abandoned' (cancelled), or 'error'."""
     snapshot_tip: str | None = None
     merge_sha: str | None = None
-    finished_at: float = field(default_factory=time.time, kw_only=True)
     superseded_by: str | None = field(default=None, kw_only=True)
     """request_id of the gen-(n+1) request that supersedes this one (α1/γ2 provenance)."""
     generation: int = field(default=1, kw_only=True)
@@ -261,23 +258,18 @@ class TerminalOutcomeRecord:
     reason: str | None = field(default=None, kw_only=True)
     """MergeOutcome.reason for failure outcomes (empty string normalized to None)."""
     landed_via_chain: int | None = field(default=None, kw_only=True)
-    """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) — ``1`` when
-    a deep merge-ahead chain walk landed this item, or it was an entry adopted
-    on a green chain tip (tasks 7810, 10995), else None.
-
-    Carried here because this ring and the ``merge_finalized`` row are two
-    tiers of ONE record: the ring is documented as lossless on eviction
-    precisely because an evicted id falls through to the durable row, so a
-    field on one tier and not the other would break that equivalence."""
+    """Mirrors :attr:`MergeOutcome.landed_via_chain` (task 3186 δ) into the row:
+    ``1`` when a deep merge-ahead chain walk landed this item, or it was an
+    entry adopted on a green chain tip (tasks 7810, 10995), else None."""
     vouched_by: VouchingVerdict | None = field(default=None, kw_only=True)
-    """Mirrors :attr:`MergeOutcome.vouched_by`, for the same two-tier reason."""
+    """Mirrors :attr:`MergeOutcome.vouched_by` into the row."""
     lane: MergeLaneName | None = field(default=None, kw_only=True)
     """The lane the request held when it settled (task 10996)."""
     stale_candidate: StaleCandidate | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.stale_candidate` (task 3962), so the durable
     row of a red ruled stale names both tips."""
     conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
-    """Mirrors :attr:`MergeOutcome.conflict_evidence`, for the same two-tier reason (task 5733)."""
+    """Mirrors :attr:`MergeOutcome.conflict_evidence` into the row (task 5733)."""
 
     @classmethod
     def of_outcome(
@@ -335,157 +327,6 @@ class TerminalOutcomeRecord:
             **stale,
             **conflict_event_payload(self.conflict_evidence),
         }
-
-
-class TerminalOutcomeRetention:
-    """Bounded in-memory ring of recent terminal merge outcomes.
-
-    Backed by a ``collections.deque(maxlen=maxlen)`` for eviction and three
-    dict indexes for O(1) lookups:
-
-    * ``_index`` — keyed by ``request_id`` (primary).
-    * ``_by_branch`` — keyed by ``branch`` (secondary, newest-wins).
-    * ``_by_task`` — keyed by ``task_id`` (secondary, newest-wins).
-
-    When the ring is full, the oldest entry is evicted from all three indexes
-    atomically using an identity guard — so evicting an old record never drops
-    a secondary-index entry that is now owned by a newer live record (see
-    ``record()`` docstring).
-
-    A fourth ``_aliases`` ordered dict maps deduplicated/absorbed request_ids to
-    the primary request_id whose terminal record they should resolve to.
-    Aliases resolve lazily through ``_index``; a dangling alias (primary
-    evicted or not-yet-recorded) returns None — matching the ring's existing
-    lossless eviction contract.  ``_aliases`` is capped at ``maxlen * 4``
-    entries; when the cap is exceeded the oldest alias is dropped first
-    (FIFO), as oldest entries are the most likely to be dangling and the
-    least likely to be polled (see ``record_alias()`` docstring).
-
-    The event store is the durable tier so eviction is lossless — α3's
-    merge_status falls through to event-store queries for evicted ids.
-    """
-
-    def __init__(self, maxlen: int = 200) -> None:
-        self._maxlen = maxlen
-        self._ring: collections.deque[TerminalOutcomeRecord] = collections.deque(maxlen=maxlen)
-        self._index: dict[str, TerminalOutcomeRecord] = {}
-        self._by_branch: dict[str, TerminalOutcomeRecord] = {}
-        self._by_task: dict[str, TerminalOutcomeRecord] = {}
-        # OrderedDict so oldest alias can be FIFO-trimmed when the cap is hit.
-        self._aliases: collections.OrderedDict[str, str] = collections.OrderedDict()
-
-    def record(self, rec: TerminalOutcomeRecord) -> None:
-        """Append *rec* to the ring, evicting the oldest entry from all indexes if full.
-
-        Eviction uses an identity guard on each index: ``if index[key] is evicted``
-        before deleting, so a newer record that already claimed the same
-        branch/task_id key is never accidentally removed (Case B in the
-        eviction-discipline tests).  The secondary-index prune runs BEFORE the
-        new record is indexed, so a new record with the same branch/task_id
-        replaces rather than loses its secondary entry.
-        """
-        if len(self._ring) == self._ring.maxlen:
-            # Capture the about-to-be-evicted entry before appending.
-            evicted = self._ring[0]
-            self._ring.append(rec)
-            # Only remove each index entry if it still points to *evicted* — a
-            # newer record that already claimed the same key must be preserved.
-            if self._index.get(evicted.request_id) is evicted:
-                del self._index[evicted.request_id]
-            if self._by_branch.get(evicted.branch) is evicted:
-                del self._by_branch[evicted.branch]
-            if self._by_task.get(evicted.task_id) is evicted:
-                del self._by_task[evicted.task_id]
-        else:
-            self._ring.append(rec)
-        self._index[rec.request_id] = rec
-        self._by_branch[rec.branch] = rec
-        self._by_task[rec.task_id] = rec
-
-    def get(self, request_id: str) -> TerminalOutcomeRecord | None:
-        """Return the record for *request_id*, or None if evicted / not yet recorded.
-
-        When *request_id* is not in ``_index``, falls back to alias resolution:
-        ``_aliases[request_id]`` → ``_index[primary]``.  A direct ``_index`` hit
-        always takes precedence over an alias for the same id.  A dangling alias
-        (primary evicted or not-yet-recorded) returns None — lossless fall-through.
-        """
-        rec = self._index.get(request_id)
-        if rec is not None:
-            return rec
-        primary = self._aliases.get(request_id)
-        if primary is not None:
-            return self._index.get(primary)
-        return None
-
-    def record_alias(self, alias_id: str, primary_request_id: str) -> None:
-        """Register *alias_id* as an alias for *primary_request_id*.
-
-        Aliases resolve lazily through ``_index`` in ``get()``, so the primary
-        record need not be recorded before the alias is registered — useful when
-        a deduplicated request_id is registered at dedupe time before the primary
-        finalises.  Dangling aliases (primary evicted or never recorded) return
-        None, matching the ring's lossless eviction contract.
-
-        ``_aliases`` is capped at ``maxlen * 4`` entries (default 800).  When
-        the cap is exceeded the oldest alias is dropped first (FIFO); oldest
-        aliases are most likely dangling and least likely to be polled.  The
-        cap prevents unbounded growth proportional to total dedupe traffic
-        for long-running orchestrator processes.
-        """
-        self._aliases[alias_id] = primary_request_id
-        _cap = self._maxlen * 4
-        while len(self._aliases) > _cap:
-            self._aliases.popitem(last=False)  # drop oldest alias FIFO
-
-    def get_by_branch(self, branch: str) -> TerminalOutcomeRecord | None:
-        """Return the most-recently recorded record for *branch*, or None if unknown."""
-        return self._by_branch.get(branch)
-
-    def get_by_task(self, task_id: str) -> TerminalOutcomeRecord | None:
-        """Return the most-recently recorded record for *task_id*, or None if unknown."""
-        return self._by_task.get(task_id)
-
-    def forget(self, request_id: str) -> bool:
-        """Remove *request_id* from every lookup; return whether it had a record.
-
-        The "sticky per-task result cleared" retirement primitive (task ε):
-        after a ``merge_cancel`` the retirement path calls this so an immediate
-        resubmit observes a clean ring rather than the cancelled corpse's
-        ``'abandoned'`` record shadowing the branch/task.
-
-        Pops *request_id* from ``_index``; when a record was present, removes
-        it from ``_by_branch`` / ``_by_task`` under the SAME object-identity
-        guard ``record()`` uses for eviction (delete a secondary key only when
-        it still ``is`` that record) so a newer record that already claimed the
-        same branch/task key is never clobbered.  Also drops every alias whose
-        key OR value equals *request_id* (a deduplicated id resolving to it, or an
-        alias registered under it).  The deque slot is left untouched — the
-        lossy-eviction contract tolerates a missing ``_index`` entry, so the
-        stale deque record simply becomes unreachable and ages out normally.
-
-        Returns True when a record was removed from ``_index``; False when
-        *request_id* had no direct record (aliases keyed by / pointing at it
-        are dropped regardless of the return value).
-        """
-        rec = self._index.pop(request_id, None)
-        if rec is not None:
-            # Identity-guarded secondary-index removal (mirrors record()'s
-            # eviction guard): only drop the key while it still points to *rec*.
-            if self._by_branch.get(rec.branch) is rec:
-                del self._by_branch[rec.branch]
-            if self._by_task.get(rec.task_id) is rec:
-                del self._by_task[rec.task_id]
-        # Drop aliases where *request_id* is the alias key or its resolution
-        # target — a stale deduplicated id must not resolve to a forgotten record.
-        if self._aliases:
-            stale = [
-                k for k, v in self._aliases.items()
-                if k == request_id or v == request_id
-            ]
-            for k in stale:
-                del self._aliases[k]
-        return rec is not None
 
 
 class InFlightEntryObserver(Protocol):
@@ -1016,8 +857,8 @@ class WaiterRecord:
     registry slot / find the in-flight worktree) from a request_id alone (task
     ε).  Back-compat optional (the ``_waiters`` dict is keyed by request_id)."""
     task_id: str | None = None
-    """Task id of this waiter's merge, the ``_by_task`` retention-index key that
-    retirement clears (task ε).  Back-compat optional."""
+    """Task id of this waiter's merge, which retirement names on its
+    ``worktree_reaped`` event (task ε).  Back-compat optional."""
 
 
 @dataclass(frozen=True)

@@ -14871,11 +14871,7 @@ class Harness:
         Passes ``registry=self._merge_inflight_registry`` — the SAME shared
         :class:`InFlightMergeRegistry` the live submit path uses — so a
         concurrent live ``merge_request`` during startup coalesces against the
-        recovered entries too.  ``retention`` is deliberately NOT threaded here:
-        the merge worker (owner of ``TerminalOutcomeRetention``) may not be
-        constructed yet at this startup step, so the recovery alias stays
-        best-effort/None and the observable contract is the in-process attach
-        future-mirror rather than a durable cross-restart poll-alias.
+        recovered entries too.
 
         Called once from ``run()`` immediately after ``_rehydrate_merge_halt``
         so a halted queue buffers the re-enqueued items rather than merging

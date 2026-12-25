@@ -575,29 +575,6 @@ def _get_merge_worker(harness: Any | None) -> Any | None:
     return getattr(harness, '_merge_worker', None)
 
 
-def _get_terminal_retention(harness: Any | None) -> Any | None:
-    """Return the harness-mounted TerminalOutcomeRetention ring, or None.
-
-    Centralises the ``getattr(harness, '_terminal_retention', None)`` probe so
-    the private attribute name lives in exactly one place.  No read side
-    remains: merge_status no longer consults the ring.  Its only users are
-    merge_request's writes (dispatch outcomes and coalesce aliases) and
-    merge_cancel's ``retire_cancelled_merge_request``.
-    Returns None — rather than raising — when *harness* is None (standalone
-    mode / unit tests that wire no harness) or the attribute is absent, so a
-    future rename degrades gracefully.
-
-    No production code path currently constructs a TerminalOutcomeRetention
-    and assigns it to ``harness._terminal_retention`` (task 3149 tracks
-    deciding whether to wire it or delete the ring); until then this always
-    resolves to None outside tests, and every call site keeps behaving
-    exactly as it did before this accessor existed.
-    """
-    if harness is None:
-        return None
-    return getattr(harness, '_terminal_retention', None)
-
-
 def _granted_files_blocker(harness: Any | None, task_id: str) -> GrantDelivery | None:
     """Ask *harness* why a scope grant for *task_id* could not land; never raises.
 
@@ -4404,7 +4381,7 @@ def create_server(
             ``merge_status(task_id=inflight_task_id)`` instead (D10).
           * ``'branch'`` — NEITHER handle is known (the disk-scan/worktree
             arm: a foreign or pre-restart merger owns the tree, so there is no
-            in-process entry, no retention alias, and no waiter).  The returned
+            in-process entry, no recorded coalesced id, and no waiter).  The returned
             ``request_id`` was never enqueued and ``merge_status`` on it
             resolves ``'no_record'`` — poll by branch / ``get_merge_queue``, and
             do NOT read a first-tick ``'no_record'`` as a terminal failure.
@@ -4874,13 +4851,6 @@ def create_server(
         # between req.snapshot_tip and the in-flight entry's snapshot_tip.  When
         # git_ops_for_scan is None (standalone / tests without orchestrator) the
         # classifier is also None and the recency check is a no-op (back-compat).
-        # retention: the ring merge_cancel's retire_cancelled_merge_request
-        # clears (merge_status no longer reads it) — populates the
-        # ring via enqueue_merge_request's _on_finalized callback (dispatch
-        # arm) and registers a record_alias entry for coalesced ids.  Always
-        # None today (no production path yet assigns
-        # harness._terminal_retention — see task 3149), so this call keeps
-        # behaving exactly as before until that ring is actually mounted.
         dispatch = await dedupe_merge_request(
             merge_queue,
             merge_req,
@@ -4889,7 +4859,6 @@ def create_server(
             git_ops=git_ops_for_scan,
             live_snapshot=live_snapshot,
             classifier_git_ops=git_ops_for_scan,
-            retention=_get_terminal_retention(harness),
             hold=intake_hold,
             pipeline_depth=pipeline_depth,
         )
@@ -5021,13 +4990,13 @@ def create_server(
             base['inflight_task_id'] = dispatch.inflight_task_id
             # task 3148: disclose WHICH handle this attach can be polled by,
             # rather than leaving the caller to re-derive it from prose.  The
-            # disk-scan (source='worktree') arm registers no retention alias and
+            # disk-scan (source='worktree') arm records no coalesced id and
             # no waiter — the _waiters registration below is AFTER this early
             # return — so on that arm `request_id` is the submitting request's
             # own never-enqueued id and merge_status on it resolves 'no_record'.
             # Derived from the handles actually present rather than from
             # `source`, so this stays correct if a future arm gains or loses
-            # alias registration, and so the legacy registry entry (no
+            # coalesced-id recording, and so the legacy registry entry (no
             # request_id, but a perfectly good task_id) is routed to the handle
             # it does have instead of being written off as unpollable.
             base['source'] = dispatch.source
@@ -5521,7 +5490,6 @@ def create_server(
             branch=verdict.branch,
             task_id=verdict.task_id,
             registry=_registry,
-            retention=_get_terminal_retention(harness),
             git_ops=getattr(harness, 'git_ops', None),
             event_store=event_store,
             reap_worktree=not verdict.lane_disposes_worktree,
@@ -5610,8 +5578,8 @@ def create_server(
              OperatorMergeCancel message (an attached TaskWorkflow reads it to
              file its merge_cancelled_by_operator L1), then FULLY RETIRE the
              entry (release the branch slot, reap the in-flight worktree via
-             the C1 primitive, clear the sticky per-task result) BEFORE
-             returning {cancelled: True, state: 'abandoned', reason: None}.
+             the C1 primitive) BEFORE returning
+             {cancelled: True, state: 'abandoned', reason: None}.
              Any cancel drops the durable journal record
              (orchestrator/src/orchestrator/merge_lane/queue_store.py::survives_restart).
 
@@ -5619,21 +5587,16 @@ def create_server(
         entry is fully retired BEFORE returning via retire_cancelled_merge_request:
           - InFlightMergeRegistry: the branch slot is released synchronously-before-
             return (identity-guarded — only when it still belongs to this request_id,
-            so a concurrent resubmit that reclaimed the slot is not clobbered).
+            so a concurrent resubmit that reclaimed the slot is not clobbered), so an
+            immediate resubmit gets a FRESH entry and never coalesces onto / observes
+            the cancelled corpse.
           - the in-flight worktree is reaped via the C1 primitive
             remove_merge_worktree_guarded(reason='merge_cancel_retire').
-          - the sticky per-task retention result is cleared (yield-then-forget: the
-            cancel's _on_finalized records terminal 'abandoned' first, then forget
-            removes it), so an immediate resubmit gets a FRESH entry and never
-            coalesces onto / observes the cancelled corpse.
         Only the physical drop stays async: the merger drops the queued work item
         when it next dequeues it
         (orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker._request_abandoned),
         but orchestrator/src/orchestrator/merge_lane/worker.py::SpeculativeMergeWorker.snapshot
-        stops listing a decided request at once.  Because retirement yields the
-        loop (the C1 removal is awaited), the merge_request _waiters.pop
-        done-callback fires during the first cancel, so an immediate double-cancel
-        finds rec=None, misses the live tier and answers from the current-run tier.
+        stops listing a decided request at once.
 
         The tool is async so that future mutation runs on the event loop (not a FastMCP
         threadpool worker — PRD Open Q4 off-loop lesson).  The lookup → cancel sequence
@@ -5684,9 +5647,9 @@ def create_server(
             }
 
         # Pending waiter — cancel the future, then FULLY RETIRE the entry (task ε)
-        # BEFORE returning: release the branch slot, reap the in-flight worktree
-        # via the C1 primitive, and clear the sticky retention result, so an
-        # immediate resubmit gets a FRESH entry.  lookup→cancel above stays
+        # BEFORE returning: release the branch slot and reap the in-flight
+        # worktree via the C1 primitive, so an immediate resubmit gets a FRESH
+        # entry.  lookup→cancel above stays
         # await-free (I10; an import is not an await); the only awaits are
         # here, after cancel.  Any cancel drops the durable journal record
         # (queue_store.py::survives_restart).  The cancel carries
@@ -5703,7 +5666,6 @@ def create_server(
             branch=rec.branch,
             task_id=rec.task_id,
             registry=_registry,
-            retention=_get_terminal_retention(harness),
             git_ops=getattr(harness, 'git_ops', None),
             event_store=event_store,
         )

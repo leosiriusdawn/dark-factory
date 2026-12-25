@@ -334,7 +334,6 @@ from orchestrator.merge_lane.types import (
     SpecPermit,
     SpeculativeItem,
     SubmitterLane,
-    TerminalOutcomeRetention,
     TrainCallbackFactory,
     VerifyBaseDivergence,
     VerifyInFlight,
@@ -922,7 +921,6 @@ async def _maybe_auto_chain_generation(
     counts: dict[str, int],
     queue: asyncio.Queue,
     max_auto_generations: int,
-    retention: TerminalOutcomeRetention | None = None,
 ) -> MergeOutcome | None:
     """Check whether a post-merge equivalence failure was caused by a tip advance,
     and if so, enqueue a gen-(n+1) MergeRequest for the delta (γ2).
@@ -945,9 +943,9 @@ async def _maybe_auto_chain_generation(
     is ``True`` (the kill-switch in _finalize_advanced_merge gates the call site).
     The in-flight-registry SLOT HANDOFF for gen-(n+1) (re-acquiring the branch
     slot without tripping the gen-1 done-callback double-release, plus threading
-    InFlightMergeRegistry and TerminalOutcomeRetention from the harness into the
-    workers — harness.py:3238 omits both) belongs to γ3's ATTACH_AND_CHAIN scope
-    and is the second precondition guarded by the kill-switch.
+    InFlightMergeRegistry from the harness into the workers) belongs to γ3's
+    ATTACH_AND_CHAIN scope and is the second precondition guarded by the
+    kill-switch.
 
     KNOWN RACE (accepted until γ3 slot-handoff lands):
     :func:`_inflight_entry_is_stale` has a sub-tick window in this code path.
@@ -1022,8 +1020,8 @@ async def _maybe_auto_chain_generation(
     # gen-(n+2) successor and incremented counts[branch] for it; popping
     # there would reset the MAX_AUTO_CHAINED_GENERATIONS bound to 0 every
     # generation.  This is a SECOND, independent add_done_callback alongside
-    # the retention _on_finalized registered by enqueue_merge_request — both
-    # coexist on gen_next.result.  The callback fires whichever path
+    # the _on_finalized registered by enqueue_merge_request (which emits
+    # merge_finalized) — both coexist on gen_next.result.  The callback fires whichever path
     # finalizes gen_next.
     _branch = req.branch.bare_id  # close over the bare branch name (dict key)
     def _cleanup_chain_counter(fut: asyncio.Future) -> None:
@@ -1051,7 +1049,7 @@ async def _maybe_auto_chain_generation(
             )
 
     gen_next.result.add_done_callback(_cleanup_chain_counter)
-    await enqueue_merge_request(queue, gen_next, event_store, retention=retention)
+    await enqueue_merge_request(queue, gen_next, event_store)
     return MergeOutcome('superseded', superseded_by=gen_next.request_id, merge_sha=advanced_sha)
 
 
@@ -1145,10 +1143,8 @@ async def retire_cancelled_merge_request(
     branch: str | None,
     task_id: str | None,
     registry: InFlightMergeRegistry | None,
-    retention: TerminalOutcomeRetention | None,
     git_ops: _RetireWorktreeP | None,
     event_store: EventStore | None,
-    yields: int = 3,
     reap_worktree: bool = True,
 ) -> str | None:
     """Fully retire a just-cancelled live merge entry before ``merge_cancel`` returns.
@@ -1156,15 +1152,15 @@ async def retire_cancelled_merge_request(
     Called by ``merge_cancel`` immediately AFTER ``rec.future.cancel()`` on the
     pending-waiter path so an immediate resubmit gets a FRESH entry and never
     coalesces onto / observes the cancelled corpse (PRD §4 C3 last row / §5 D3,
-    task ε).  Three consequences the cancel would otherwise run LATER via
+    task ε).  Two consequences the cancel would otherwise run LATER via
     ``call_soon`` done-callbacks are performed here, before returning:
 
     1. **Slot release (identity-guarded).**  ``registry.release(branch,
        detach_waiters=True)`` — but ONLY when the branch slot still belongs to
        *request_id*.  A concurrent/immediate resubmit may have reclaimed the
-       freed slot during the yields (step 3); an unconditional release would
-       drop that fresh entry and cancel its future — the exact double-dispatch
-       the registry exists to prevent.  Mirrors
+       freed slot; an unconditional release would drop that fresh entry and
+       cancel its future — the exact double-dispatch the registry exists to
+       prevent.  Mirrors
        :meth:`InFlightMergeRegistry._release_if_current`'s object-identity guard.
 
     2. **Worktree release (C1).**  The branch's in-flight worktree is routed
@@ -1176,19 +1172,10 @@ async def retire_cancelled_merge_request(
        request whose lane still works in its tree and disposes of it itself
        (``MergeCancelVerdict.lane_disposes_worktree``).
 
-    3. **Sticky result cleared (yield-then-forget).**  The loop is YIELDED
-       (bounded ``await asyncio.sleep(0)`` loop; the worktree await also
-       yields) so the cancel's ``enqueue_merge_request._on_finalized`` records
-       the terminal ``'abandoned'`` outcome into *retention* FIRST, then
-       ``retention.forget(request_id)`` clears it.  A synchronous forget would
-       be clobbered by the async re-record; the future resolves once, so
-       ``_on_finalized`` cannot re-fire after the forget.
-
-    *registry*, *retention*, and *git_ops* are each None-guarded (degrade to a
-    no-op) so the helper is safe to call with a partially-wired harness.  When
-    *branch* is None (a WaiterRecord predating branch/task_id population) the
-    slot-release and worktree steps are skipped, but the yields + forget still
-    run so the sticky-by-request_id record is cleared.
+    *registry* and *git_ops* are each None-guarded (degrade to a no-op) so the
+    helper is safe to call with a partially-wired harness.  When *branch* is
+    None (a WaiterRecord predating branch/task_id population) both steps are
+    skipped and the helper returns None.
 
     Returns the C1 removal outcome (e.g. ``'removed'`` / ``'skipped_lease_held'``)
     when a worktree was found and reaped, else None.
@@ -1209,13 +1196,11 @@ async def retire_cancelled_merge_request(
         # GUARDED: a git/IO failure in the find/remove/emit below must NOT
         # propagate out of merge_cancel.  By this point the future is already
         # cancelled and the slot released (steps above), so an escaping
-        # exception would (a) skip the yield-then-forget in step (3), leaving
-        # the sticky 'abandoned' record to shadow an immediate resubmit, and
-        # (b) hand the MCP caller an exception instead of the documented
-        # {cancelled: True, state: 'abandoned'} contract — even though the
-        # cancel itself succeeded.  Log loudly (loud-over-silent) and fall
-        # through so step (3) always clears the sticky result; the reaper
-        # collects any worktree left behind by the failed reap later (PRD D4).
+        # exception would hand the MCP caller an exception instead of the
+        # documented {cancelled: True, state: 'abandoned'} contract — even
+        # though the cancel itself succeeded.  Log loudly (loud-over-silent)
+        # and fall through; the reaper collects any worktree left behind by
+        # the failed reap later (PRD D4).
         if git_ops is not None and reap_worktree:
             try:
                 wt = await git_ops.find_inflight_merge_worktree(branch)
@@ -1241,32 +1226,11 @@ async def retire_cancelled_merge_request(
                 # propagate.
                 logger.warning(
                     'retire_cancelled_merge_request: worktree reap failed for '
-                    'branch %r (request_id=%r); degrading to sticky-clear only '
+                    'branch %r (request_id=%r); the cancel still stands '
                     '(fail-safe, I3) — the reaper collects any orphan later',
                     branch, request_id,
                     exc_info=True,
                 )
-
-    # (3) Yield-then-forget: let the cancel's _on_finalized record 'abandoned'
-    # FIRST, then clear the sticky per-request_id result permanently.
-    #
-    # ORDERING INVARIANT — this is correct only while
-    # ``enqueue_merge_request._on_finalized`` stays a SYNCHRONOUS done-callback
-    # (it calls ``retention.record`` BEFORE any await).  ``future.cancel()``
-    # schedules that callback via ``call_soon``, so it runs to completion on the
-    # first loop turn — one ``sleep(0)`` already suffices for the record to land.
-    # ``yields`` defaults to 3 (not 1) purely as belt-and-suspenders slack: once
-    # the record has landed each extra ``sleep(0)`` is a harmless no-op turn, and
-    # the margin absorbs a future leading await should ``_on_finalized`` ever
-    # gain one.  If that callback is ever made async such that ``record()`` lands
-    # AFTER an await, ``forget()`` here could win the race and a stale
-    # 'abandoned' record would survive — keep ``record()`` ahead of every await
-    # there, or gate this off the future's done/callback state instead of a fixed
-    # yield count.
-    for _ in range(yields):
-        await asyncio.sleep(0)
-    if retention is not None:
-        retention.forget(request_id)
 
     return outcome
 

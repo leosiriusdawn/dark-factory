@@ -69,7 +69,7 @@
 TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     # orchestrator/tests
     'orchestrator/tests/test_merge_queue_request_liveness.py': 46,
-    'orchestrator/tests/test_merge_queue.py': 25,
+    'orchestrator/tests/test_merge_queue.py': 24,
     'orchestrator/tests/test_steward_outcome.py': 35,
     'orchestrator/tests/test_verify_boundary_harness.py': 30,
     'orchestrator/tests/test_deterministic_runner.py': 29,
@@ -447,7 +447,7 @@ TIMING_DEPENDENCE_DEBT: dict[str, int] = {
     'dashboard/tests/test_task_prose.py': 1,
     'dashboard/tests/test_tasks_read_record.py': 1,
     # escalation/tests
-    'escalation/tests/test_server_chokepoint.py': 31,
+    'escalation/tests/test_server_chokepoint.py': 28,
     'escalation/tests/test_queue.py': 19,
     'escalation/tests/test_watcher.py': 11,
     'escalation/tests/test_server.py': 8,

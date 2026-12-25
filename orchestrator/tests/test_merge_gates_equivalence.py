@@ -567,7 +567,6 @@ async def test_an_enabled_chain_is_handed_the_landing(
         counts=chain.counts,
         queue=chain.queue,
         max_auto_generations=2,
-        retention=None,
     )
 
 

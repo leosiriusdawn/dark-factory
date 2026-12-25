@@ -65,7 +65,6 @@ from orchestrator.merge_lane.types import (
     MergeOutcome,
     MergeRequest,
     OutcomeKind,
-    TerminalOutcomeRetention,
 )
 from orchestrator.narrow_gate_class import MergeGateResolution
 from orchestrator.rebase_drops import DroppedCommit, RebaseDropLedger
@@ -92,8 +91,7 @@ MUST remain False until the sole remaining γ3 precondition lands:
      of falling through to ``_mark_blocked`` with an empty reason.
   2. The gen-(n+1) registry slot handoff via ATTACH_AND_CHAIN (re-acquiring the
      branch slot in InFlightMergeRegistry for the chained request without tripping
-     the gen-1 done-callback double-release, and threading TerminalOutcomeRetention
-     from the harness into the workers — harness.py:3238 omits both today).
+     the gen-1 done-callback double-release).
 
 While False, _finalize_advanced_merge ignores chain_ctx on equivalence failures
 and returns 'blocked' exactly as before γ2, so no 'superseded' outcome can reach
@@ -810,11 +808,6 @@ class _GenerationChainContext:
     counts: dict  # dict[str, int] — per-branch chain counter
     max_auto_generations: int
     maybe_auto_chain_generation: Callable[..., Awaitable[MergeOutcome | None]]
-    retention: TerminalOutcomeRetention | None = None
-    """Retention ring to pass to enqueue_merge_request for the chained gen-(n+1)
-    request so its terminal outcome is recorded (provenance: superseded_by resolves).
-    The in-flight-registry SLOT HANDOFF for gen-(n+1) belongs to γ3's ATTACH_AND_CHAIN
-    scope and is the second precondition guarded by AUTO_CHAIN_GENERATIONS_ENABLED."""
 
 
 async def _resolve_second_parent(git_ops: GitOps, sha: str) -> str | None:
@@ -1028,7 +1021,6 @@ async def _auto_chain_on_equivalence_blocked(ctx: _PostAdvanceContext) -> MergeO
         counts=ctx.chain_ctx.counts,
         queue=ctx.chain_ctx.queue,
         max_auto_generations=ctx.chain_ctx.max_auto_generations,
-        retention=ctx.chain_ctx.retention,
     )
     if chained is None:
         return None

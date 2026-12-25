@@ -1847,19 +1847,12 @@ class TestMergeCancel:
         orch_config = _make_orch_config(tmp_path / 'repo')
         registry = _make_registry()
 
-        # ε: merge_cancel now retires-before-return, which yields the loop so the
-        # _waiters.pop done-callback fires during the FIRST cancel — the second
-        # cancel finds rec=None and must resolve via the durable tier.  Wire a
-        # real EventStore so _on_finalized's merge_finalized emit (fired during
-        # the retire yields) lets _durable_terminal_state Tier-3 report 'abandoned'.
-        from orchestrator.event_store import EventStore  # type: ignore[reportMissingImports]
-        event_store = EventStore(db_path=tmp_path / 'dc-events.db', run_id='dc')
-
+        # No harness, so git_ops is None: retirement never suspends, and the
+        # second cancel takes the waiter-present / future-cancelled path (2).
         server = create_server(
             esc_queue,
             merge_queue=mq,
             orch_config=orch_config,
-            event_store=event_store,
             merge_inflight_registry=registry,
         )
 
@@ -1888,8 +1881,8 @@ class TestMergeCancel:
         assert second.get('state') == 'abandoned', (
             f"Expected state='abandoned' on double-cancel, got: {second}"
         )
-        assert second.get('reason'), (
-            f"Expected non-empty reason on double-cancel, got: {second}"
+        assert second.get('reason') == 'Request was already cancelled.', (
+            f"Expected the waiter-present/cancelled path's reason, got: {second}"
         )
 
         # Clean up the drained-not-consumed entry
@@ -2076,20 +2069,18 @@ class TestMergeCancel:
             f"Expected state='no_record' for a never-submitted id, got: {result_never}"
         )
 
-    async def test_cancel_finalized_popped_id_ignores_the_retention_ring(
+    async def test_cancel_finalized_popped_id_resolves_from_the_event_store(
         self, tmp_path: Path
     ):
-        """A finalized+popped id resolves from the event store, never the retention ring.
+        """A finalized+popped id resolves from the event store.
 
         'mr-finalized' has a 'conflict' merge_finalized row in the server's own
-        run and a disagreeing 'done' ring record; 'mr-never' is in neither.
+        run; 'mr-never' has none.
         """
         from orchestrator.event_store import (
             EventStore,
             EventType,
         )
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
-        from orchestrator.merge_lane.worker import TerminalOutcomeRetention
 
         event_store = EventStore(db_path=tmp_path / 'events-cancel.db', run_id='cancel')
         event_store.emit(
@@ -2098,21 +2089,14 @@ class TestMergeCancel:
             phase='merge',
             data={'request_id': 'mr-finalized', 'branch': 'b-fin', 'state': 'conflict'},
         )
-        ring = TerminalOutcomeRetention()
-        ring.record(TerminalOutcomeRecord(
-            request_id='mr-finalized', task_id='T-fin', branch='b-fin', state='done',
-        ))
-        server, _, _, _, _ = _build_merge_server(
-            tmp_path, retention=ring, event_store=event_store,
-        )
+        server, _, _, _, _ = _build_merge_server(tmp_path, event_store=event_store)
 
         result_finalized = await call_merge_cancel(server, request_id='mr-finalized')
         assert result_finalized.get('cancelled') is False, (
             f"Expected cancelled=False for finalized id, got: {result_finalized}"
         )
         assert result_finalized.get('state') == 'conflict', (
-            f"Expected state='conflict' from the event store, not 'done' from the "
-            f"ring, got: {result_finalized}"
+            f"Expected state='conflict' from the event store, got: {result_finalized}"
         )
         assert result_finalized.get('reason'), (
             f"Expected non-empty reason for finalized id, got: {result_finalized}"
@@ -2138,7 +2122,7 @@ class TestMergeCancelSlotRelease:
     rather than blocking on a stuck/leaked slot.
 
     This is a regression guard over the α1/β1 done-callback wiring only.
-    Worker-drop-without-halt (_request_abandoned) and retention-records-abandoned
+    Worker-drop-without-halt (_request_abandoned) and merge_finalized-records-abandoned
     consequences are covered by test_merge_queue.py:4520 / :4601 and are NOT
     re-tested here.
     """
@@ -2234,11 +2218,9 @@ class _FakeHarness:
     def __init__(
         self,
         worker: _SnapshotSource | None = None,
-        retention: Any = None,
         git_ops: Any = None,
     ) -> None:
         self._merge_worker = worker
-        self._terminal_retention = retention
         self.git_ops = git_ops
 
 
@@ -2247,7 +2229,6 @@ def _build_merge_server(
     *,
     worker: _SnapshotSource | None = None,
     merge_queue: asyncio.Queue | None = None,
-    retention: Any = None,
     event_store: Any = None,
     registry: Any = None,
     git_ops: Any = None,
@@ -2268,7 +2249,7 @@ def _build_merge_server(
     orch_config = _make_orch_config(tmp_path / 'repo')
     reg = registry if registry is not None else InFlightMergeRegistry()
 
-    harness = _FakeHarness(worker=worker, retention=retention, git_ops=git_ops)
+    harness = _FakeHarness(worker=worker, git_ops=git_ops)
 
     server = create_server(
         esc_queue,
@@ -2918,9 +2899,8 @@ class TestBoundaryTableMcpSurface:
         """Superseded surface via event store (Tier 3) — post-restart durability.
 
         Emit a real EventStore merge_finalized event with state='superseded' and
-        superseded_by='mr-train2'.  Build a FRESH server with an EMPTY
-        TerminalOutcomeRetention but the SAME event_store (simulating a restart /
-        ring eviction).
+        superseded_by='mr-train2'.  Build a FRESH server over the SAME
+        event_store (simulating a restart).
 
         Assert merge_status(request_id='mr-absorbed2') returns:
           - state == 'superseded'
@@ -2937,7 +2917,6 @@ class TestBoundaryTableMcpSurface:
         )
         from orchestrator.merge_lane.worker import (
             InFlightMergeRegistry,
-            TerminalOutcomeRetention,
         )
 
         db_path = tmp_path / 'events-sup3.db'
@@ -2962,10 +2941,8 @@ class TestBoundaryTableMcpSurface:
             },
         )
 
-        # Build a FRESH server with empty retention (simulating restart / ring eviction)
-        # but the same event_store
-        fresh_retention = TerminalOutcomeRetention()
-        fresh_harness = _FakeHarness(retention=fresh_retention)
+        # Build a FRESH server (simulating a restart) over the same event_store
+        fresh_harness = _FakeHarness()
         fresh_server = create_server(
             EscalationQueue(tmp_path / 'esc-sup3'),
             merge_queue=asyncio.Queue(),
@@ -3012,7 +2989,6 @@ class TestBoundaryTableMcpSurface:
         )
         from orchestrator.merge_lane.worker import (
             InFlightMergeRegistry,
-            TerminalOutcomeRetention,
         )
 
         db_path = tmp_path / 'events-sup-branch.db'
@@ -3039,9 +3015,8 @@ class TestBoundaryTableMcpSurface:
             },
         )
 
-        # Build a fresh server with empty retention (simulating restart / ring eviction)
-        fresh_retention = TerminalOutcomeRetention()
-        fresh_harness = _FakeHarness(retention=fresh_retention)
+        # Build a fresh server (simulating a restart) over the same event_store
+        fresh_harness = _FakeHarness()
         fresh_server = create_server(
             EscalationQueue(tmp_path / 'esc-sup-branch'),
             merge_queue=asyncio.Queue(),
@@ -3517,149 +3492,6 @@ class TestMergeRequestDuplicateInVerify:
 
 
 # ---------------------------------------------------------------------------
-# TestMergeRequestRetentionParity — task 3021: thread retention= into
-# dedupe_merge_request (Tier-2 TerminalOutcomeRetention parity)
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-class TestMergeRequestRetentionParity:
-    """The merge_request MCP path must populate the TerminalOutcomeRetention ring.
-
-    merge_request's dedupe_merge_request call threads the
-    harness-mounted TerminalOutcomeRetention ring (harness._terminal_retention,
-    read via _get_terminal_retention) through to the dispatch and coalesce
-    arms, so:
-      - enqueue_merge_request's _on_finalized callback records a
-        TerminalOutcomeRecord for an MCP-dispatched merge once it finishes;
-      - the coalesce arm calls retention.record_alias for a coalesced
-        submission.
-
-    Both tests below pin one invariant: there is no partial implementation
-    that satisfies one without the other, since a single retention=... kwarg
-    at the dedupe_merge_request call site is what makes both
-    true simultaneously.  merge_status does not read this ring.
-    """
-
-    async def test_dispatched_merge_records_terminal_outcome_in_ring(
-        self, tmp_path: Path,
-    ) -> None:
-        from orchestrator.merge_lane.worker import (
-            MergeOutcome,
-            TerminalOutcomeRetention,
-        )
-
-        ring = TerminalOutcomeRetention()
-        server, mq, _reg, _, _ = _build_merge_server(tmp_path, retention=ring)
-
-        result = await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id='ret-a',
-                branch='ret-a',
-                worktree=str(tmp_path / 'wt-ret-a'),
-                wait_secs=0,
-            ),
-            timeout=2.0,
-        )
-        assert result.get('status') == 'queued', f'Expected queued dispatch: {result}'
-        rid = result['request_id']
-
-        req = mq.get_nowait()
-        assert req.request_id == rid
-
-        req.result.set_result(MergeOutcome('done', merge_sha='ret-a-sha'))
-        await asyncio.sleep(0)  # let the _on_finalized done-callback run
-
-        rec = ring.get(rid)
-        assert rec is not None, (
-            f'Expected the retention ring to hold a terminal record for '
-            f'{rid!r} — the merge_request tool must thread retention=... '
-            'through to dedupe_merge_request so the '
-            'enqueue_merge_request done-callback records it.'
-        )
-        assert rec.state == 'done', f'Expected state=done, got: {rec.state}'
-        assert rec.merge_sha == 'ret-a-sha', (
-            f'Expected merge_sha=ret-a-sha, got: {rec.merge_sha}'
-        )
-
-    async def test_coalesced_merge_registers_retention_alias(
-        self, tmp_path: Path,
-    ) -> None:
-        from orchestrator.merge_lane.worker import (
-            TerminalOutcomeRetention,
-        )
-
-        class _RecordingRetention(TerminalOutcomeRetention):
-            """Captures record_alias(alias, primary) args for assertion.
-
-            The 'attached' MCP response deliberately returns the PRIMARY
-            entry's request_id (server.py:1632-1634), so the coalesced
-            submission's own request_id is not observable from the tool
-            response — this subclass captures the record_alias args
-            instead of reaching into the ring's private _aliases state.
-            """
-
-            def __init__(self) -> None:
-                super().__init__()
-                self.alias_calls: list[tuple[str, str]] = []
-
-            def record_alias(self, alias_id: str, primary_request_id: str) -> None:
-                self.alias_calls.append((alias_id, primary_request_id))
-                super().record_alias(alias_id, primary_request_id)
-
-        ring = _RecordingRetention()
-        server, mq, _reg, _, _ = _build_merge_server(tmp_path, retention=ring)
-
-        result1 = await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id='ret-b',
-                branch='ret-b',
-                worktree=str(tmp_path / 'wt-ret-b1'),
-                wait_secs=0,
-            ),
-            timeout=2.0,
-        )
-        assert result1.get('status') == 'queued', (
-            f'Expected first submission dispatched: {result1}'
-        )
-        primary_rid = result1['request_id']
-
-        result2 = await asyncio.wait_for(
-            call_merge_request(
-                server,
-                task_id='ret-b',
-                branch='ret-b',
-                worktree=str(tmp_path / 'wt-ret-b2'),
-                wait_secs=0,
-            ),
-            timeout=2.0,
-        )
-        assert result2.get('status') == 'attached', (
-            f'Expected second submission coalesced: {result2}'
-        )
-        # The 'attached' response's request_id IS the primary's id (D8) — the
-        # coalesced submission's own id is only observable via record_alias.
-        assert result2['request_id'] == primary_rid
-
-        assert len(ring.alias_calls) == 1, (
-            f'Expected exactly one record_alias call, got: {ring.alias_calls} — '
-            'the coalesce arm in dedupe_merge_request only calls '
-            'retention.record_alias when retention is not None, which '
-            "requires merge_request's dedupe_merge_request call "
-            'to pass retention=...'
-        )
-        _, alias_primary = ring.alias_calls[0]
-        assert alias_primary == primary_rid, (
-            f'Expected the alias to point at the primary {primary_rid!r}, '
-            f'got: {alias_primary!r}'
-        )
-
-        mq.get_nowait().result.cancel()
-
-
-# ---------------------------------------------------------------------------
 # TestBoundary9CancelRetire — PRD §8 boundary #9 (task ε) step-5 RED / step-6 GREEN
 # ---------------------------------------------------------------------------
 
@@ -3705,10 +3537,9 @@ class TestBoundary9CancelRetire:
     """PRD §8 boundary #9 (task ε): merge_cancel FULLY RETIRES before returning.
 
     A cancel on a live (in-verify) entry must, BEFORE returning, release the
-    branch slot, remove the in-flight worktree via the C1 primitive, and clear
-    the sticky retention result — so an IMMEDIATE resubmit (no intervening
-    awaited yields) gets a FRESH entry and never coalesces onto / observes the
-    cancelled corpse.
+    branch slot and remove the in-flight worktree via the C1 primitive — so an
+    IMMEDIATE resubmit (no intervening awaited yields) gets a FRESH entry and
+    never coalesces onto / observes the cancelled corpse.
 
     RED until step-6: today's merge_cancel returns before the async
     done-callbacks release the slot / record 'abandoned', so the immediate
@@ -3719,8 +3550,6 @@ class TestBoundary9CancelRetire:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         from orchestrator.event_store import EventStore  # type: ignore[reportMissingImports]
-        from orchestrator.merge_lane.types import TerminalOutcomeRecord
-        from orchestrator.merge_lane.worker import TerminalOutcomeRetention
 
         TIP = 'b9b9b9b9deadbeef'
         # Planted AFTER the first dispatch (models the verify worktree the worker
@@ -3728,7 +3557,6 @@ class TestBoundary9CancelRetire:
         wt_inflight = tmp_path / 'merge-b9'
 
         registry = _make_registry()
-        retention = TerminalOutcomeRetention()
         worker = _FakeMergeWorker()
         spy = _B9GitOpsSpy('b9', TIP, wt_inflight)
         event_store = EventStore(db_path=tmp_path / 'b9-events.db', run_id='b9')
@@ -3736,7 +3564,6 @@ class TestBoundary9CancelRetire:
         server, mq, _reg, _es, _harness = _build_merge_server(
             tmp_path,
             worker=worker,
-            retention=retention,
             event_store=event_store,
             registry=registry,
             git_ops=spy,
@@ -3764,17 +3591,13 @@ class TestBoundary9CancelRetire:
         req_a = mq.get_nowait()  # drain: only the registry slot models in-flight now
 
         # (2) Model the D3 in-verify precondition: plant the worktree, mark the
-        # slot verifying, report rid_a verifying in the worker snapshot, and seed
-        # the sticky per-task terminal result the retirement must clear.
+        # slot verifying, and report rid_a verifying in the worker snapshot.
         wt_inflight.mkdir()
         registry.set_verifying('b9')
         worker.set_entries([{
             'branch': 'b9', 'request_id': rid_a, 'state': 'verifying',
             'verify_started_at': 1000.0, 'verify_age_secs': 42.0,
         }])
-        retention.record(TerminalOutcomeRecord(
-            request_id=rid_a, branch='b9', task_id='b9', state='abandoned',
-        ))
 
         # (3) Cancel rid_a — retirement must complete BEFORE the call returns.
         cancel_result = await call_merge_cancel(server, request_id=rid_a)
@@ -3785,9 +3608,6 @@ class TestBoundary9CancelRetire:
         assert entry is None or entry.request_id != rid_a, (
             f'slot must be released before merge_cancel returns: {entry!r}'
         )
-        # (ii) sticky result cleared before return
-        assert retention.get_by_branch('b9') is None, 'sticky by-branch must be cleared'
-        assert retention.get_by_task('b9') is None, 'sticky by-task must be cleared'
         # (iii) worktree reaped via the C1 primitive
         assert (wt_inflight, 'merge_cancel_retire') in spy.removed, (
             f'worktree must be reaped via C1 (reason=merge_cancel_retire): {spy.removed}'

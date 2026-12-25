@@ -1085,9 +1085,10 @@ class TestRecoverPendingMergesRegistryDedup:
         PEER (never a second enqueued work item), its journal record is removed,
         and it is counted as coalesced.
 
-        Also locks suggestion-2 alias correctness: on the acquire-False path
-        BOTH the winner and the loser alias onto the ACTUAL in-flight primary's
-        request_id — not the winner's — matching
+        Also locks suggestion-2 correctness: on the acquire-False path BOTH
+        the winner and the loser are absorbed by the ACTUAL in-flight
+        primary — they appear in its entry's absorbed_request_ids, which its
+        merge_finalized row publishes — not by the winner, matching
         ``dedupe_merge_request`` (a durable poll on any coalesced id
         must resolve to the real primary outcome)."""
         config = _real_config(tmp_path)
@@ -1108,20 +1109,13 @@ class TestRecoverPendingMergesRegistryDedup:
             request_id='mr-preexisting', source='mcp', snapshot_tip='sha-same',
         )
 
-        # Capture retention.record_alias(alias_id, primary_request_id) calls.
-        aliases: list[tuple[str, str]] = []
-
-        class _FakeRetention:
-            def record_alias(self, alias_id: str, primary_request_id: str) -> None:
-                aliases.append((alias_id, primary_request_id))
-
         git_ops = self._make_git_ops(full_branch='task/5326')
         queue: asyncio.Queue[MergeRequest] = asyncio.Queue()
 
         report = await recover_pending_merges(
             store, queue, git_ops, config, event_store=None,
             main_branch='main', branch_prefix='task/',
-            registry=registry, retention=_FakeRetention(),
+            registry=registry,
             enqueue_merge_request=enqueue_merge_request,
             select_recovery_winner=select_recovery_winner,
         )
@@ -1138,6 +1132,14 @@ class TestRecoverPendingMergesRegistryDedup:
         assert len(entry.waiters) == 3, (
             f'Expected primary+2 peers; got {len(entry.waiters)}'
         )
+
+        # Suggestion-2: winner AND loser are absorbed by the ACTUAL primary
+        # ('mr-preexisting'), never by the winner's own request_id.
+        absorbed = entry.absorbed_request_ids()
+        assert set(absorbed) == {req1.request_id, req2.request_id}, (
+            f'both recovered ids must be absorbed by the pre-existing primary; got {absorbed}'
+        )
+        assert 'mr-preexisting' not in absorbed
 
         # Both recovered journal records were removed (winner + loser).
         remaining_ids = {r.request_id for r in store.load()}
@@ -1156,13 +1158,6 @@ class TestRecoverPendingMergesRegistryDedup:
         assert all(f.done() and f.result() is sentinel for f in peer_futures), (
             'both coalesced requesters must resolve with the primary outcome'
         )
-
-        # Suggestion-2: winner AND loser alias onto the ACTUAL primary
-        # ('mr-preexisting'), never onto the winner's own request_id.
-        assert set(aliases) == {
-            (req1.request_id, 'mr-preexisting'),
-            (req2.request_id, 'mr-preexisting'),
-        }, f'both recovered ids must alias onto the pre-existing primary; got {aliases}'
 
 
 # ---------------------------------------------------------------------------

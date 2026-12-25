@@ -55,14 +55,12 @@ from escalation.server import (
 try:
     from orchestrator.config import OrchestratorConfig  # type: ignore[reportMissingImports]
     from orchestrator.event_store import EventStore, EventType  # type: ignore[reportMissingImports]
-    from orchestrator.merge_lane.types import TerminalOutcomeRecord
     from orchestrator.merge_lane.worker import (
         MergeRequest,
         QueuedBranch,
         RealMergeItem,
         SpeculativeItem,
         SpeculativeMergeWorker,
-        TerminalOutcomeRetention,
     )
     _ORCHESTRATOR_AVAILABLE = True
 except ImportError:
@@ -79,8 +77,6 @@ except ImportError:
     RealMergeItem: Any = None
     SpeculativeItem: Any = None
     SpeculativeMergeWorker: Any = None
-    TerminalOutcomeRecord: Any = None
-    TerminalOutcomeRetention: Any = None
 
 if TYPE_CHECKING:
     # Annotation-only: the EventStore stub above is a variable, which pyright
@@ -4017,8 +4013,8 @@ class TestMergeRequestDedup:
 
         The incident's misleading shape: merge_request returned a
         documented-durable `attached` whose `request_id` was the SUBMITTING
-        request's own never-enqueued id, because the disk-scan arm registers no
-        retention alias, and the `_waiters` registration sits AFTER the
+        request's own never-enqueued id, because the disk-scan arm records no
+        coalesced id, and the `_waiters` registration sits AFTER the
         `if dispatch.in_flight: return base` early-return — so no waiter either.
         Every merge_status resolution tier misses and the id resolves 'unknown';
         /unblock and unblock-low-risk submit-then-poll on it and hang.
@@ -4471,7 +4467,7 @@ class TestMergeRequestDedup:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None
+            git_ops=stub_git, _merge_worker=None
         )
         esc_queue = EscalationQueue(tmp_path / 'esc')
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
@@ -4582,7 +4578,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         event_store = EventStore(tmp_path / 'runs.db', f'run-wf-verify-{task_id}')
         server = create_server(
@@ -4728,7 +4724,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
         event_store = EventStore(tmp_path / 'runs.db', 'run-wf-verify-already-merged')
@@ -4800,7 +4796,7 @@ class TestMergeRequestWorkflowVerifyEmission:
             find_inflight_merge_worktree=AsyncMock(return_value=None),
         )
         stub_harness = types.SimpleNamespace(
-            git_ops=stub_git, _merge_worker=None, _terminal_retention=None,
+            git_ops=stub_git, _merge_worker=None,
         )
         orch_config = OrchestratorConfig(project_root=tmp_path / 'repo')
 
@@ -6248,35 +6244,6 @@ class TestMergeStatus:
         assert result.get('state') == 'no_record', f'Expected no_record, got: {result}'
         assert result.get('reason') == MergeReason.never_submitted, f'got: {result}'
         assert result.get('hint') == hint_for(MergeReason.never_submitted), f'got: {result}'
-
-    # ── the retention ring is written by merge_request, never read here ──────
-
-    async def test_retention_ring_record_is_not_read(self, tmp_path: Path) -> None:
-        """A ring record disagreeing with the event store does not answer merge_status."""
-        event_store = EventStore(tmp_path / 'runs.db', 'run-ring-unread')
-        event_store.emit(
-            EventType.merge_finalized,
-            task_id='T-ru',
-            data={'request_id': 'mr-ring-unread', 'branch': 'b-ru', 'state': 'conflict'},
-        )
-        ring = TerminalOutcomeRetention()
-        ring.record(TerminalOutcomeRecord(
-            request_id='mr-ring-unread',
-            task_id='T-ru',
-            branch='b-ru',
-            state='blocked',
-        ))
-
-        esc_queue = EscalationQueue(tmp_path / 'esc')
-        stub_harness = types.SimpleNamespace(_merge_worker=None, _terminal_retention=ring)
-        server = create_server(esc_queue, harness=stub_harness, event_store=event_store)
-
-        result = await call_merge_status(server, request_id='mr-ring-unread')
-
-        assert result.get('state') == 'conflict', (
-            f'Expected the event-store row (conflict), not the ring (blocked), got: {result}'
-        )
-        assert result.get('source') == 'event_store', f'got: {result}'
 
     # ── step-7 (2554): failure reason surfaces through the event-store tier ──
 
