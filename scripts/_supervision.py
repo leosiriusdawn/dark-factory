@@ -993,10 +993,13 @@ def _describe_removed(paths: tuple[str, ...], shown: int = 5) -> str:
 
 @dataclass(frozen=True)
 class _UnitReading:
-    """One walked unit's enabled flag and, when enabled, its start properties."""
+    """One walked unit's start properties.
+
+    *show* is None when the unit is disabled or systemd printed nothing for it:
+    such a unit anchors no removal probe and is never stale.
+    """
 
     unit: str
-    enabled: bool
     show: UnitShow | None
 
 
@@ -1146,7 +1149,7 @@ class _StalenessCheck:
         gate = Gate.ENABLED
         try:
             if not self.host.systemd.is_enabled(unit):
-                return _UnitReading(unit, False, None)
+                return _UnitReading(unit, None)
             gate = Gate.STARTUP_GRACE
             show = self.host.systemd.show(unit, _START_MONOTONIC, self.policy.start_property.value)
         except Exception as exc:
@@ -1161,7 +1164,7 @@ class _StalenessCheck:
                     )
                 )
             return None
-        return _UnitReading(unit, True, show)
+        return _UnitReading(unit, show)
 
     def _stale_units(self, commit: int) -> tuple[tuple[str, int], ...]:
         prop = self.policy.start_property.value
