@@ -23,11 +23,15 @@ option 4).
 A test's class is the MAX over its cost marks and the classes its off-gate
 bucket marks imply:
 
-| Bucket mark | Implied class |
-|---|---|
-| `integration` | host |
-| `smoke` | host |
-| `warm_lane_bash` | large |
+| Bucket mark | Implied class | Runs on |
+|---|---|---|
+| `integration` | host | an `-m integration` run; for fused-memory, the `qdrant-integration` offline-lane entry |
+| `smoke` | host | by hand: `-m smoke` on a live X11/tmux host |
+| `warm_lane_bash` | large | the `warm-lane-bash` offline-lane entry |
+
+A bucket-marked test runs on its bucket's own lane, not on a
+`cost-class-off-gate-<leg>` entry, unless it also carries a `large` or `host`
+mark.
 
 `slow` and `reads_git_history` imply nothing. Neither does `timing(reason)`, the
 timing-dependence lint's marker (`fused-memory/scripts/_timing_dependence.py`).
@@ -158,8 +162,11 @@ Two mechanisms, the second a check on the first:
    pyproject's `addopts`, in the root pyproject's mirror, and in every clause of
    `merge_gate_history_test_command`.
 2. Under `DF_VERIFY_ROLE=task` or `merge`, a collected `large` or `host` test
-   fails at setup, naming its class and the lane it belongs on. This catches any
-   path past the `-m`: a CLI `-m`, blanked `addopts`, a new member without one.
+   fails at setup, naming its class and every lane that selects it. A `large`
+   or `host` mark selects its module's `cost-class-off-gate-<leg>` entry; a
+   bucket mark selects that bucket's own lane (the table above). This catches
+   any path past the `-m`: a CLI `-m`, blanked `addopts`, a new member without
+   one.
 
 They run on `git.offline_lane_commands` instead: one `cost-class-off-gate-<leg>`
 entry per module leg holding marked tests, running `-m 'large or host'`.
@@ -310,6 +317,15 @@ is not growth.
 - Task-role re-selection of touched large files. The taxonomy runs a `large`
   test at task role when the diff touches its file. That needs `verify_plan` to
   add a file-scoped run whose `-m` re-includes `large`, so for now a large test
-  runs only on its module's offline-lane entry.
+  runs only on its module's offline-lane entry. Even once built, re-selecting a
+  large test because the diff touches ITS file does not cover a change to the
+  code under test: a diff to `df_pytest_isolation.py` or
+  `df_pytest_cost_class.py` touches no large test file, so a regression those
+  tests would catch surfaces only on the offline lane. These end-to-end guards
+  are `large` and so run only off the gate:
+  - `tests/scripts/test_fleet_dir_isolation.py::TestTheGuardFailsTheRunEndToEnd`
+  - `tests/scripts/test_basetemp_git_isolation.py::TestArmTestRootIsolation::test_it_arms_every_required_fixture`
+  - `tests/scripts/test_cost_class_pytest_wiring.py::test_a_gate_role_refuses_off_gate_items_under_xdist`
+  - `orchestrator/tests/test_merge_screen_manifest_live.py`
 - The once-per-tree-hash path for `large` at merge, through the verify-result
   cache's per-test tier.

@@ -3,9 +3,11 @@ metadata into PRD provenance and lineage links (PRD dashboard-prd-lanes §4.1–
 
 from __future__ import annotations
 
+from dataclasses import fields
 from datetime import UTC, datetime
 
 import pytest
+from shared import prd_attribution_core as core
 
 from dashboard.data.prd_attribution import (
     LINEAGE_METADATA_KEYS,
@@ -412,3 +414,15 @@ def test_a_missing_target_at_the_depth_limit_exceeds_depth():
 def test_attribution_refuses_an_impossible_value(kwargs, named):
     with pytest.raises(ValueError, match=named):
         Attribution(**kwargs)
+
+
+# ---------------------------------------------------------------------------
+# Parity: each dashboard entry carries exactly the shared kernel's facts
+# ---------------------------------------------------------------------------
+
+
+def test_each_dashboard_entry_carries_the_shared_kernels_facts():
+    facts = {task_id: core.lineage_facts(metadata, ROOT) for task_id, metadata in _FIXTURE.items()}
+    for task_id, entry in _entries(_FIXTURE).items():
+        projected = {field.name: getattr(entry, field.name) for field in fields(core.LineageFacts)}
+        assert core.LineageFacts(**projected) == facts[task_id]

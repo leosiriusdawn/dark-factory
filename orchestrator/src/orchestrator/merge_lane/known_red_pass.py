@@ -13,8 +13,7 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from pathlib import Path
 
-from shared.git_async import run_git
-
+from orchestrator.git_tree_files import present_files
 from orchestrator.known_red_wire import CoveredCheck, WireCover
 from orchestrator.merge_known_red_config import KnownRedMode
 from orchestrator.merge_lane.known_red import Cover
@@ -116,14 +115,6 @@ def _still_failing(check: FileCheck, verdict: KnownRedVerdict) -> bool:
     return any((module, spelled) in verdict.failing for spelled in spellings(check.covered))
 
 
-async def _present_files(repo: Path, sha: str, files: Collection[str]) -> frozenset[str]:
-    """Which of *files* are in *sha*'s tree: one ``git ls-tree``."""
-    result = await run_git(['git', 'ls-tree', '-r', '--name-only', sha, '--', *sorted(files)], cwd=repo)
-    if not result.ok:
-        raise RuntimeError(f'git ls-tree {sha} failed (rc={result.returncode}): {result.stderr.strip()}')
-    return frozenset(result.stdout.splitlines())
-
-
 async def clear_at_landing(
     handles: KnownRedHandles | None,
     verdict: KnownRedVerdict | None,
@@ -149,7 +140,7 @@ async def clear_at_landing(
         if not reported:
             return
         still_failing = frozenset(entry.check for entry in open_entries if _still_failing(entry.check, verdict))
-        absent = reported - await _present_files(repo, moved_sha, reported)
+        absent = reported - await present_files(repo, moved_sha, reported)
         await book.note_moved(moved_sha, reported_files=reported, still_failing=still_failing, absent_files=absent)
     except asyncio.CancelledError:
         raise

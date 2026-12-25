@@ -96,7 +96,6 @@ from fused_memory.middleware.cancelled_premise_blocklist import BlocklistEntry, 
 from fused_memory.middleware.cancelled_premise_blocklist import (
     match_candidate as match_blocklisted_premise,
 )
-from fused_memory.middleware.candidate_key import compute_candidate_key
 from fused_memory.middleware.curation_deferral import (
     CURATION_CAP_WAIT_SANITY_SECS,
     POOL_UNAVAILABLE_ERRORS,
@@ -141,12 +140,6 @@ from fused_memory.middleware.operational_ask_registry import (
 from fused_memory.middleware.operational_ask_registry import (
     match_candidate as match_operational_ask,
 )
-from fused_memory.middleware.recon_claim_verification_guard import (
-    AttributedClaim,
-    extract_attributed_claims,
-    make_source_and_history_probe,
-    verify_attributed_claims,
-)
 from fused_memory.middleware.recon_code_fix_premise_guard import (
     PremiseEntry,
     load_premise_registry,
@@ -156,9 +149,10 @@ from fused_memory.middleware.recon_code_fix_premise_guard import (
     match_candidate as match_refuted_premise,
 )
 from fused_memory.middleware.zero_output_breaker import ZeroOutputBreaker
-from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
-from fused_memory.reconciliation.context_assembler import estimate_tokens
+from fused_memory.recon_state.run_archive import recon_archive_root
 from fused_memory.services.provider_billing import billing_source_of
+from fused_memory.utils.candidate_key import compute_candidate_key
+from fused_memory.utils.token_estimate import estimate_tokens
 
 if TYPE_CHECKING:
     from qdrant_client import AsyncQdrantClient
@@ -1075,7 +1069,7 @@ class TaskCurator:
         without depending on embeddings. See plan R3 — pre-LLM
         short-circuit.
 
-        Delegates to :func:`fused_memory.middleware.candidate_key.compute_candidate_key`
+        Delegates to :func:`fused_memory.utils.candidate_key.compute_candidate_key`
         — the single owner of this key definition (fm-task-dedup W8 task A1) — rather
         than keeping its own hash. Returns ``None`` for a candidate whose title
         normalises to empty (see that function's docstring).
@@ -1262,10 +1256,7 @@ class TaskCurator:
         only 21us the ``read_text``); worst per-match verification 1.2ms
         warm / 6.2ms cold on a 664 KB cited file; thread-dispatch overhead
         ~67us. This resolves an instance of INV-8
-        ``loop-thread-occupancy-bounded`` (docs/legibility/design-invariants.md),
-        mirroring the offload pattern already used by
-        :meth:`_maybe_flag_unverified_claims` and
-        :meth:`_flag_unverified_claims_of`.
+        ``loop-thread-occupancy-bounded`` (docs/legibility/design-invariants.md).
 
         Returns ``None`` (fail-open) when:
         - The registry path is not configured (``None``).
@@ -1314,7 +1305,6 @@ class TaskCurator:
         # the 3-assertion entry is 170 us warm. curate_prepared() reaches this on
         # EVERY task submission while holding the per-project curator write lock
         # (task_interceptor.py _curator_lock, held around curate_prepared()).
-        # Mirrors this file's claim-verification offloads.
         try:
             refuted = await asyncio.to_thread(verify_premise_refuted, entry, self._cwd)
         except Exception as exc:
@@ -1352,120 +1342,6 @@ class TaskCurator:
             entry.name, candidate.title,
         )
         return decision
-
-    @staticmethod
-    def _claim_verification_text(candidate: CandidateTask) -> str:
-        """Concatenated candidate text the claim-verification guard scans.
-
-        Single source of truth for both :meth:`_maybe_flag_unverified_claims`
-        (per-candidate extraction) and :meth:`_flag_unverified_claims_of`'s
-        batch-level "does any candidate carry a claim" pre-check, so the two
-        never drift.
-        """
-        return f'{candidate.title}\n{candidate.description}\n{candidate.details}'
-
-    async def _maybe_flag_unverified_claims(
-        self, candidate: CandidateTask, probe: Callable[[str], bool] | None = None,
-    ) -> list[AttributedClaim]:
-        """Return any of *candidate*'s attributed code-level claims that are unverified.
-
-        Advisory backstop motivated by the task-2433 Stage 2 fabrication incident
-        (see ``recon_claim_verification_guard``'s module docstring), but invoked
-        from :meth:`curate_prepared` through :meth:`_flag_unverified_claims_of`
-        — i.e. it applies to EVERY candidate the curator sees when the config
-        flag is on, not only Stage-2-recon-filed ones (``CandidateTask`` carries no
-        origin/source field that would let this narrow further). Extracts
-        specific code-level tokens *candidate* attributes to a completed
-        task/commit/ACTION (e.g. "task 2372 added
-        metadata.done_provenance_invalidated=true") and verifies each against
-        the live source tree + git history via *probe* (built from
-        ``self._cwd`` via ``make_source_and_history_probe`` when not injected —
-        tests inject a fake probe to stay git-free).
-
-        Claim extraction runs FIRST and is pure/sync/cheap (a regex scan, no
-        I/O): when *candidate* carries no attributed claim at all — the
-        overwhelmingly common case, since a claim requires a code token AND a
-        numbered task/ACTION/commit anchor within the co-occurrence window —
-        this returns ``[]`` before a probe is ever built or a worker thread is
-        ever spawned for it.
-
-        Unlike :meth:`_maybe_premise_refuted_drop`, this hook NEVER drops the
-        candidate or returns/mutates a :class:`CuratorDecision` — it only surfaces
-        unverified claims via a grep-stable ``recon_claim_verification.unverified``
-        WARNING (one per unverified claim, naming the token + attribution +
-        candidate title) for human review, and returns the list of unverified
-        claims so a caller may inspect them further.
-
-        Returns ``[]`` (fail-open) when:
-        - ``self._config.curator.recon_claim_verification_enabled`` is ``False``
-          (the default — every existing caller is unaffected).
-        - ``self._cwd`` is ``None`` — the source root cannot be resolved, so no
-          claim can be verified (one WARNING logged).
-        - *candidate*'s title/description/details carry no attributed claims at all.
-        - Every attributed claim's token verifies present (self-correcting).
-        - Probe construction or verification raises for any reason (one
-          WARNING logged) — this is an advisory backstop and must never fail
-          the task submission it rides along with.
-
-        Never raises.
-        """
-        if not self._config.curator.recon_claim_verification_enabled:
-            return []
-
-        if self._cwd is None:
-            logger.warning(
-                'task_curator: recon_claim_verification_enabled is True but '
-                'TaskCurator was constructed without cwd — cannot resolve a source '
-                'root to verify attributed claims against; guard disabled for '
-                'this call',
-            )
-            return []
-
-        claims = extract_attributed_claims(self._claim_verification_text(candidate))
-        if not claims:
-            return []
-
-        def _build_probe_and_verify(repo_root: Path) -> list[AttributedClaim]:
-            local_probe = make_source_and_history_probe(repo_root)
-            return verify_attributed_claims(claims, local_probe)
-
-        try:
-            if probe is None:
-                # Off the event loop, in a SINGLE thread-pool hop: construction
-                # resolves the git top level via _resolve_git_toplevel — a
-                # blocking `git rev-parse --show-toplevel` subprocess bounded
-                # only by a 10s timeout — and verification (git grep, and on a
-                # miss — always true for a fabricated token, the exact case
-                # this guard targets — a full-history `git log --all -S`
-                # pickaxe too, up to ~10s each) then runs against the
-                # freshly-built probe on that same worker thread. Only
-                # reached when `claims` above is non-empty, so a candidate
-                # with no attributed claim never pays for either. Mirrors
-                # _flag_unverified_claims_of, which likewise only builds a
-                # probe when at least one candidate in the batch carries a
-                # claim.
-                unverified = await asyncio.to_thread(_build_probe_and_verify, self._cwd)
-            else:
-                # probe was injected — _flag_unverified_claims_of builds one
-                # probe per batch and shares it across candidates, or a test
-                # supplies a fake. Still offload: a real probe's git grep,
-                # and on a miss a full-history pickaxe, is blocking
-                # regardless of who built it.
-                unverified = await asyncio.to_thread(verify_attributed_claims, claims, probe)
-        except Exception as exc:
-            # Advisory backstop — must fail open rather than take the whole
-            # task submission down with it (see "Never raises" above).
-            logger.warning(
-                'recon_claim_verification: guard errored, failing open: %s', exc,
-            )
-            return []
-
-        for claim in unverified:
-            logger.warning(
-                'recon_claim_verification.unverified token=%s attribution=%s candidate=%r',
-                claim.token, claim.attribution, candidate.title,
-            )
-        return unverified
 
     async def _maybe_route_deterministic(
         self, candidate: CandidateTask, payload_hash: str,
@@ -1736,7 +1612,7 @@ class TaskCurator:
         project_root: str,
         start: float,
     ) -> list[CuratorDecision]:
-        """Guards 1-5 over the whole batch, then 6-10 per bundle, then one LLM dispatch."""
+        """Guards 1-4 over the whole batch, then 6-10 per bundle, then one LLM dispatch."""
         candidates = [bundle.candidate for bundle in bundles]
         hashes = [candidate.payload_hash() for candidate in candidates]
         decided: dict[int, CuratorDecision] = {}
@@ -1774,9 +1650,6 @@ class TaskCurator:
                 decided[i] = replace(refusals[sibling], batch_target_index=None)
 
         live = [i for i in first_of.values() if i not in refusals]
-
-        # 5. Advisory only: flags unverified claims, decides nothing.
-        await self._flag_unverified_claims_of([candidates[i] for i in live])
 
         # 6-10.
         llm_bound: list[int] = []
@@ -1834,27 +1707,6 @@ class TaskCurator:
                 len(bundles), project_id, reason,
             )
             return _deferred_each(bundles, reason, start, error=exception_summary(exc))
-
-    async def _flag_unverified_claims_of(self, candidates: list[CandidateTask]) -> None:
-        """Run the claim advisory (task 2438) over *candidates*, building the probe at most once.
-
-        The probe is built off the event loop, since construction resolves the
-        git top level with a blocking subprocess, and only when some candidate
-        attributes a code-level claim to prior work; extraction is pure and
-        cheap, so the common claimless batch never pays for git. The checks
-        then fan out concurrently, because a fabricated token always runs the
-        full git-grep-then-pickaxe path (up to ~10s each).
-        """
-        probe: Callable[[str], bool] | None = None
-        enabled = self._config.curator.recon_claim_verification_enabled
-        if enabled and self._cwd is not None and any(
-            extract_attributed_claims(self._claim_verification_text(candidate))
-            for candidate in candidates
-        ):
-            probe = await asyncio.to_thread(make_source_and_history_probe, self._cwd)
-        await asyncio.gather(
-            *(self._maybe_flag_unverified_claims(candidate, probe=probe) for candidate in candidates),
-        )
 
     async def _decide_before_llm(
         self,

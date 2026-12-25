@@ -24,9 +24,7 @@ from orchestrator.merge_test_schedule.git_reads import GitCli
 from orchestrator.merge_test_schedule.model import (
     FileClass,
     Mode,
-    Prices,
     RunReason,
-    ScheduleParams,
 )
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
@@ -83,12 +81,11 @@ from orchestrator.verify_evidence import (
 )
 
 NOW = datetime(2026, 12, 15, 12, 0, tzinfo=UTC)
-PARAMS = ScheduleParams(
-    Prices(leak_full_runs=25, delay_full_runs_per_request=0.05, false_red_full_runs=0.05),
-    bound_main_moves=8,
-    recent_red_days=7,
-    older_red_days=28,
+_SCHEDULE = MergeTestScheduleConfig(
+    leak_price_full_runs=25, delay_price_full_runs_per_request=0.05, false_red_price_full_runs=0.05,
+    bound_main_moves=8, recent_red_days=7, older_red_days=28,
 )
+PARAMS = _SCHEDULE.schedule_params()
 A1, A2 = 'a/tests/test_1.py', 'a/tests/test_2.py'
 B3, B4 = 'b/tests/test_3.py', 'b/tests/test_4.py'
 ENUMERATION = (A1, A2, B3, B4)
@@ -586,7 +583,7 @@ def _left_out_dispatch(repo: SchedRepo, run: dict[str, RunReason | None], tree: 
     )
     return ScheduledDispatch(
         run_key='rk-1', configured=Mode.LOG, mode=Mode.LOG, params=PARAMS, snapshot=snapshot, planned=selection,
-        tree=tree or _tree(repo), store=_store(repo),
+        tree=tree or _tree(repo), store=_store(repo), git=GitCli(repo.root, 'main'), config=_SCHEDULE,
     )
 
 
@@ -611,7 +608,7 @@ class TestRecordVerdictOutcome:
         await record_verdict_outcome(dispatch, _red(_A1_RED), _MODULES, tip_commit=repo.head(),
                                      infrastructure_red=False, now=NOW)
         git = GitCli(repo.root, 'main')
-        covered = {path for path in ENUMERATION if last_green_main_commit(_store(repo), git, path) is not None}
+        covered = {path for path in ENUMERATION if last_green_main_commit(_store(repo), git, path, config=_SCHEDULE) is not None}
         assert covered == {B3}
 
     async def test_a_red_on_left_out_files_writes_would_leaks(self, repo):
@@ -669,7 +666,7 @@ class TestRecordVerdictOutcome:
         await record_verdict_outcome(dispatch, verdict, _MODULES, tip_commit=repo.head(),
                                      infrastructure_red=False, now=NOW)
         git = GitCli(repo.root, 'main')
-        covered = {path for path in ENUMERATION if last_green_main_commit(_store(repo), git, path) is not None}
+        covered = {path for path in ENUMERATION if last_green_main_commit(_store(repo), git, path, config=_SCHEDULE) is not None}
         assert covered == {A1, B3, B4}
 
     async def test_a_passed_verdict_writes_no_would_leak(self, repo):

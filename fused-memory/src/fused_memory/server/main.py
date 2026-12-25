@@ -1054,7 +1054,7 @@ async def run_server():
         ),
         triage_observer=triage_controller.observer if triage_controller else None,
         triage_writer=build_triage_writer(
-            triage_controller, memory_service, config.triage_rollout,
+            triage_controller, memory_service,
         ) if triage_controller else None,
     )
 

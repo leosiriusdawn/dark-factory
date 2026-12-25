@@ -34,6 +34,7 @@ from _stacked_repo import add_worktree, commit_files, make_repo, rev_parse
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import ConflictProbe, GitOps, TrainMembership
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 from orchestrator.workflow_types import StewardResolved
 
@@ -228,17 +229,19 @@ class TestStampClearHelpers:
         assert f.wf.task['metadata']['merge_retry_pending'] == dict(_STAMP)
 
     @pytest.mark.asyncio
-    async def test_clear_leaves_stamp_when_update_task_reports_failure(self, caplog):
-        """update_task reports MCP failures by RETURNING FALSE, not by raising.
+    async def test_clear_leaves_stamp_when_update_task_refuses(self, caplog):
+        """A refused clear keeps the stamp in memory and names the task and reason.
 
-        ``Scheduler.update_task`` logs and returns ``False`` on an isError
-        response or a structured rejection (scheduler.py), so a clear that
-        ignored the boolean would treat a rejected write as a landed one: the
-        in-memory stamp would be dropped, the merge-success retry would be
+        ``Scheduler.update_task`` raises ``MetadataWriteFailed`` on a refusal,
+        so a clear that dropped the in-memory stamp anyway would treat a
+        refused write as a landed one: the merge-success retry would be
         skipped, and nothing in the log would say the obligation survived.
         """
         f = _make(metadata={'merge_retry_pending': dict(_STAMP)})
-        f.update_task.return_value = False
+        refusal = MetadataWriteFailed.refused(
+            f.wf.task_id, {'error': 'store refused the clear', 'error_type': 'X'},
+        )
+        f.update_task.side_effect = refusal
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
             await f.wf._clear_merge_retry_pending()
@@ -246,9 +249,11 @@ class TestStampClearHelpers:
         f.update_task.assert_awaited_once()
         assert f.wf.task['metadata']['merge_retry_pending'] == dict(_STAMP)
         assert any(
-            'could not clear merge_retry_pending' in r.getMessage()
+            r.levelno == logging.WARNING
+            and f.wf.task_id in r.getMessage()
+            and 'store refused the clear' in r.getMessage()
             for r in caplog.records
-        ), f'a rejected write must be logged as a failure; records={caplog.records}'
+        ), f'a refused write must be logged as a failure; records={caplog.records}'
 
     # -- task 3024 step-11: 'replace' makes a STALE payload destructive --
 

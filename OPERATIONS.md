@@ -3362,6 +3362,13 @@ payload):
 - `early_start_returned`: a dependency it was built on dropped out, so it went
   back to `pending` with its branch and record.
 - `early_start_paused`: the self-pause below.
+- `early_start_main_conflict`: a `replay_conflicts` refusal was confirmed on
+  main alone (`commit` is the first own commit that conflicts, `paths` its
+  conflicted paths, `retry_at` the epoch second it lapses); see "Replay
+  conflicts on main" below. `recorded: false` means its ref could not be
+  written, so this restriction will not survive a restart.
+- `early_start_main_conflict_lifted`: that restriction ended; `reason` is
+  `resolved`, `branch_gone` or `window_elapsed`.
 
 **Reading the live state.**
 
@@ -3463,6 +3470,31 @@ times in a row is offered only ordinary starts until it next starts, and one
 the task's next start, when its requeue history is cleared, when it is done or
 cancelled, and at a restart. Logic:
 `orchestrator/src/orchestrator/queued_work_claim.py::StormEscapes`.
+
+**Replay conflicts on main** (PRD §5.4 and §5.5, task 14698). When a start
+is abandoned as `replay_conflicts`, the task's own commits are replayed onto
+main alone, in the object store. If they conflict there, no other set of
+holders can help, so the task is offered only ordinary starts: one
+`early_start_main_conflict` row, and the scheduler logs "Task <id> not
+started on queued work: main_replay_conflict" when it refuses one. Holder
+changes do not end this, and it survives a restart unless its row says
+`recorded: false`. At start-up the refs are read at the first pass with a
+sealed task; if that read fails, a WARNING "Could not load the main replay
+conflict ledger" is logged and it is retried at the next such pass. It is lifted, with an
+`early_start_main_conflict_lifted` row, when the conflict is gone (the
+branch, its stack-base record or main at the conflicted paths changed and the
+replay is now clean), when the branch is deleted, or
+`early_start.main_conflict_retry_secs` after the refusal that confirmed it
+(its default and tier: `uv run --project orchestrator orchestrator
+describe-config-key early_start.main_conflict_retry_secs`). The re-check runs
+at most once per `early_start.settle_poll_secs`, in a pass that has a sealed
+task. A probe that cannot answer, or a conflict only with the work the start
+was built on, changes nothing. The record is a ref,
+`refs/dark-factory/main-replay-conflict/task/<id>`, which
+`git for-each-ref refs/dark-factory/main-replay-conflict/` lists. To lift it
+by hand, delete that ref with `git update-ref -d` and restart the
+orchestrator, since the running scheduler also keeps it in memory. Logic:
+`orchestrator/src/orchestrator/queued_work_main_conflicts.py::MainConflicts`.
 
 **The wait report.** `scripts/start_wait_report.py` prints the wait from ready
 to first start, by priority and by declared-file class, plus the tasks still
@@ -5637,8 +5669,11 @@ workflows. On this host the watchdog's staleness tier is also 72h, through
 the drop-in `orchestrator-watchdog.service.d/72h-restart-cadence.conf`
 (the committed unit still says 24h). When landed code must go live sooner,
 file an explicit deploy task (`task_kind='deterministic'`, `before_done`
-`scripts/restart-all-orchestrators.sh --drain`, as tasks 2776/5049/7175 do)
-rather than waiting for the window. Where the text below gives the
+`scripts/restart-all-orchestrators.sh --drain --lease-wait 14400`, as tasks
+2776/5049/7175 do without the wait) rather than waiting for the window.
+`--lease-wait` makes a deliberate deploy wait for a sweep that is already
+running instead of failing with 75; it is capped at the tier's lease max-age,
+`python3 -m shared.fleet_coordination lease max-age --tier orchestrator-fleet`. Where the text below gives the
 orchestrator fleet's window as 8h, read 72h; fused-memory's own window is
 still 8h.
 
@@ -5646,7 +5681,8 @@ When landed code or a setting needs only one orchestrator live, for example
 a setting switched on in one project's config, the deploy task passes
 `--drain --only orchestrator-<project>.service` instead (tasks 13006–13009
 do). That unit gets the same merge drain and fresh-start verification, and
-the run takes the fleet lease, but it does NOT stamp the fleet-deploy clock,
+the run takes the orchestrator-fleet sweep lock (pass `--lease-wait SECS` here
+too), but it does NOT stamp the fleet-deploy clock,
 so the other orchestrators still redeploy on the 72h cadence. A UNIT that is
 not a running orchestrator unit exits 2 and restarts nothing.
 
@@ -5688,11 +5724,13 @@ restart:
   the correction below for why that cap does not currently hold,
   delegating the actual restart to
   `scripts/restart-all-orchestrators.sh --drain` — a two-stage drain (task
-  5371, see [Reading a drain](#reading-a-drain)) that, unit by unit as the
-  sweep reaches it, halts that unit's merge admission and holds its restart
-  while one of its merge verifies is in flight on any host, until it ends or
-  passes its own deadline (a per-unit cap and a sweep-wide ceiling bound the
-  wait). Units still on pre-5371 code, and units that refuse the request, keep
+  5371, see [Reading a drain](#reading-a-drain)) that, for every unit but
+  dark-factory at once from sweep start (task 7314), halts that unit's merge
+  admission and holds its restart while one of its merge verifies is in
+  flight on any host, until it ends or passes its own deadline (a per-unit
+  cap and a sweep-wide ceiling bound the wait); restarts run at most
+  `ORCH_RESTART_CONCURRENCY` (default 2) at a time, and dark-factory is gated
+  and restarted last. Units still on pre-5371 code, and units that refuse the request, keep
   the legacy merge-idle gate: defer while busy, then force-restart after
   `ORCH_RESTART_FORCE_FIRE_AFTER_SECS` (10 minutes, the settled default of
   that legacy gate; it was 75 minutes until 2026-08-26, and the script's
@@ -5760,7 +5798,10 @@ are read with a fallback, so a typo'd value cannot crash the oneshot watchdog:
 
 **Module-removal fast path (task 7198).** A watched commit that deletes or
 renames a `.py` module under `orchestrator/src`, `escalation/src` or
-`shared/src` arms a `ModuleNotFoundError` in every running orchestrator that
+`shared/src` (the src trees of
+`shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET]`,
+the same row the orchestrator staleness pass diffs, which since S24 zeta also
+carries `shared/src/` and the root `uv.lock`) arms a `ModuleNotFoundError` in every running orchestrator that
 started before it and imports it lazily (the 2026-10-17 `merge_disposition`
 incident, task 7098). Once `ORCH_MODULE_REMOVAL_GRACE_SECS` (default 600s) has
 passed since the first such commit landed on main after the oldest running,
@@ -5802,7 +5843,9 @@ any reader extracts; `iso` is the same instant rendered for a human. The two
 provenance fields are for triage:
 
 - `source` — which writer stamped it, `restart-all-orchestrators.sh` or
-  `orchestrator-watchdog.py`.
+  `orchestrator-watchdog.py`, or `orchestrator.service_restart:fused-memory`
+  for the fused-memory on-merge clock, which the coordinator stamps on each
+  fire (see [fused-memory on-merge restart](#fused-memory-on-merge-restart)).
 - `pytest_session` — empty for every genuine deploy. It is non-empty ONLY
   when a pytest session was an ancestor of the write, i.e. a test suite
   falsified a real clock. A non-empty value in a clock file on this machine
@@ -5839,46 +5882,62 @@ inside one 8-hour window.** Two corrections measured 2026-08-24/25:
   expires, so the backstop no longer wins the boundary race purely on poll
   cadence.
 - Task **4755** landed the other half — an **in-flight lease**, the state the
-  clock structurally cannot carry. `scripts/restart-all-orchestrators.sh`
-  writes `data/orchestrator/fleet_redeploy_lease.json` at sweep start,
-  advances its `current_unit` as it works, and removes it on every catchable
-  exit path (success, verify failure, no-units, a trapped SIGTERM/SIGINT).
-  Three readers honor it: the staleness backstop and the merge-landed
-  coordinator both stand down while it is held, and the liveness probe skips
-  its restart for `current_unit` **only** — so a genuinely wedged *other* unit
-  is still revived immediately. A lease counts as held only while its recorded
-  pid is alive **and** it is younger than
-  `orchestrator_restart_lease_max_age_secs` (14400s since task 5371), so a SIGKILLed sweep —
-  the one exit no trap can catch — costs at most one delayed window rather
-  than wedging the fleet.
+  clock structurally cannot carry — and S24 gamma (task 9754) put it under a
+  kernel lock. The lease is one file keyed by tier,
+  `data/orchestrator/fleet_redeploy_lease.json` (`ORCH_FLEET_LEASE`). Each
+  restart script — `restart-all-orchestrators.sh` for `orchestrator-fleet`,
+  `restart-fused-memory.sh` for `fused-memory` — holds an exclusive flock on
+  its tier's sweep lock (`python3 -m shared.fleet_coordination path sweep-lock
+  --tier T`) for its whole life, and the kernel frees it on any exit, SIGKILL
+  included. A second sweep of the same tier exits **75** (`EX_TEMPFAIL`) before
+  any drain request, naming the holder's pid, units and age; the other tier is
+  never refused. A broken lease CLI exits **70** (`EX_SOFTWARE`) having
+  written nothing. Readers judge "in flight" by the same lock: the staleness
+  backstops and the merge-landed coordinators of each tier stand down while
+  their tier's lock is held, and the liveness probe skips only the units in
+  the holder's `current_units`, so a genuinely wedged *other* unit is still
+  revived immediately. Past the tier's max-age
+  (`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`: 14400 s
+  orchestrator-fleet, 7800 s fused-memory, which covers the 7200 s drain
+  bound plus the 60 s escalation submit, the 90 s stop and the 30 s health
+  wait) a held sweep reads `overrun` and stays in flight; the hourly page for it arrives with the S24 engine tasks.
+  A `--drain` sweep is kept inside the max-age by the sweep-wide verify-wait
+  ceiling, `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
+  So "one deploy per 8h" is now the normal case rather than merely the intent,
+  but read the clock file's timestamp and the two `FLEET-LEASE:` lines (one per
+  tier, from `--report`) rather than assuming it.
 
-  **Still not guaranteed.** The lease max-age is fixed, and a `--drain` sweep
-  is kept inside it by the sweep-wide verify-wait ceiling, whose default is
-  derived to fit under it in one place:
-  `scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`.
-  One residual remains: a unit that never acknowledges its drain request while
-  merge-busy (pre-5371 code, a refused request, or an unwritable request)
-  waits out its busy grace after the ceiling, and enough of them overrun the
-  lease. A sweep that overruns it loses its lease mid-sweep and degrades to
-  exactly the pre-4755 collision. And the
-  **fused-memory tier has no lease at all** — `fused_memory_staleness_pass`
-  can still collide with its own in-flight `restart-fused-memory.sh`, because
-  fm's clock is likewise stamped only on completion. So "one deploy per 8h" is
-  now the normal case rather than merely the intent, but read the clock file's
-  timestamp and the `FLEET-LEASE:` line rather than assuming it.
+  **Transition (one deploy cycle, decision 3).** A sweep started on pre-gamma
+  code writes the legacy single-tier body; post-gamma readers honour it by pid
+  and age, and a post-gamma `lease acquire` refuses it with 75. Conversely,
+  DF's long-running coordinator on pre-gamma code reads the keyed body as no
+  lease and can fire into a live sweep: the new script then refuses with 75,
+  and the coordinator's on-failure escalation files one "fire-time failure"
+  page. The residual lasts at most one 72 h window.
 
 ### Reading a drain
 
-`--drain` (task 5371) runs in two stages, both per unit, when the sweep
-reaches that unit (task 7297; until then every unit was halted up front, and
-on 2026-10-20 dark-factory, restarted last, sat with its lane halted for
-2 h 13 m while the sweep awaited reify). **Stage A**: the script writes
+`--drain` (task 5371) runs in two stages per unit. Since task 7314 both
+stages run concurrently, from sweep start, for every unit but dark-factory
+(`SELF_UNIT`), each in its own background gate job; a unit is restarted as
+soon as its own gate clears and a restart slot is free. At most
+`ORCH_RESTART_CONCURRENCY` restarts (default 2; every sweep, plain or
+`--drain`) run at once, because each restart runs crash recovery, warm-lane
+prewarm and a first scheduler tick; a value that is not a whole number from 1
+to 999 refuses the sweep with exit 2. dark-factory is gated and restarted
+only after every other unit has completed, so its lane keeps admitting merges
+while another unit is awaited (task 7297: on 2026-10-20 dark-factory sat with
+its lane halted for 2 h 13 m while the sweep awaited reify). **Stage A**: the
+script writes
 `data/fleet/<unit>.drain.json`. The unit's 15 s merge-heartbeat service
 honours the request only for its own systemd `INVOCATION_ID`, a live sweep
-pid, and an age within `orchestrator_restart_lease_max_age_secs`; it then
+pid, and an age within the orchestrator-fleet lease max-age
+(`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`, printed by
+`python3 -m shared.fleet_coordination lease max-age --tier orchestrator-fleet`,
+overridden by `ORCH_FLEET_LEASE_MAX_AGE_SECS`); it then
 halts merge *admission* (no new merges or verify dispatches) without aborting
-in-flight verifies. Every unit later in the order keeps admitting merges
-meanwhile. **Stage B**: the script classifies the heartbeat
+in-flight verifies. dark-factory keeps admitting merges until every other
+unit is done. **Stage B**: the script classifies the heartbeat
 (`scripts/drain_check.py::classify`) as one of
 
 - `idle` — acknowledged, halted, nothing in flight: restart.
@@ -5886,14 +5945,13 @@ meanwhile. **Stage B**: the script classifies the heartbeat
   grace, until it finishes, goes `overdue`, or the per-unit cap
   `ORCH_DRAIN_VERIFY_MAX_WAIT_SECS` (counted from this unit's own request)
   expires, or the sweep-wide ceiling `ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS`
-  (counted from sweep start) is spent. At the defaults the ceiling binds first:
-  it is the smaller of the two and starts earlier, so the per-unit cap matters
-  only when set lower. The ceiling trips once per sweep, with the line
-  `sweep-wide drain verify-wait ceiling of …s spent after …s, at <unit>; this
-  and later units are force-restarted at their first acknowledged poll`. From
-  then on every unit still gets its drain request, so its lane halts while the
-  sweep is on it, and is restarted as soon as it acknowledges: at once if
-  `verifying`, instead of awaited.
+  (counted from sweep start) is spent, whichever comes first. Each unit whose
+  gate finds the ceiling spent prints its own line,
+  `sweep-wide drain verify-wait ceiling of …s spent after …s, at <unit>;
+  <unit> is restarted at its first acknowledged poll`. A unit whose gate opens
+  after that (dark-factory, typically) still gets its drain request, so its
+  lane halts until its restart, and is restarted as soon as it acknowledges:
+  at once if `verifying`, instead of awaited.
 - `overdue` — every in-flight verify is past its own command timeout: restart
   at once.
 - `busy` / `refused` — not acknowledged yet, or the unit declined the request:
@@ -5904,6 +5962,21 @@ meanwhile. **Stage B**: the script classifies the heartbeat
   this gate.
 - `stale` / `absent` — the unchanged unknown-grace handling.
 
+When `ORCH_DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS` is unset, the sweep derives the
+ceiling at sweep start from the number of units it is restarting and the
+orchestrator-fleet lease max-age, and prints `sweep-wide drain verify-wait
+ceiling: <C>s, derived for <N> unit(s) restarted at most <K> at a time under
+the <L>s orchestrator-fleet lease`. Adding an orchestrator unit can therefore
+lower the ceiling, and a higher `ORCH_RESTART_CONCURRENCY` raises it. A set value
+above the derived one still governs, but prints a `WARNING:` line naming the
+knob, its value and the derived value, because that sweep can outlast its
+lease. The arithmetic lives at the knob's assignment in
+`scripts/restart-all-orchestrators.sh`. Under `--drain`, any numeric drain knob
+(the script's `DRAIN_WHOLE_SECONDS_KNOBS` names them) that is set but is not a
+whole number of seconds refuses the sweep. The sweep
+exits 2 with an `ERROR:` line naming the knob, before anything is locked or
+written. Leading zeros, signs and fractions are refused too.
+
 The **first** sweep after this lands still runs against old-code units, so the
 first drained restart where the new behaviour applies is the second one.
 
@@ -5913,7 +5986,11 @@ verifies. No unit's restart waits on another unit's verify on a shared host
 (the laptop), before task 7297 or since. In a unit's journal, `Merge
 admission halted: fleet restart drain requested_ts=…` comes shortly before its
 own `Stopping` line, and its `fleet_drain` event's `waited_secs` covers only
-its own wait.
+its own wait, which no longer grows with the unit's position in the sweep.
+While gates run, `--report`'s `FLEET-LEASE:` line lists every unit in flight
+(from its gate entry to the end of its restart), not one unit. If the sweep
+itself is SIGKILLed, each gate job notices at its next poll, removes its own
+request and stops; it never restarts anything.
 
 **Where to read it:**
 
@@ -5937,7 +6014,7 @@ its own wait.
 **A stranded halt is bounded, not impossible.** The request is re-evaluated
 on every heartbeat pass and honoured only while the `sweep_pid` recorded IN
 the request file is alive and the request is younger than
-`orchestrator_restart_lease_max_age_secs` (4 h). Once the sweep dies, the next
+orchestrator-fleet lease max-age (4 h; see above). Once the sweep dies, the next
 pass lifts the halt within about 15 s — unless the dead sweep's pid has been
 reused by another process, which reads as alive and keeps the halt until the
 age bound. If `restart_drain.admission_halted` stays true (equally,
@@ -5968,10 +6045,10 @@ transient unit is currently active, and reports one of two lines:
 - **`<unit> is already in flight; this tick's registration is a no-op`** — the
   previous redeploy is still running and the fixed unit name did its job as an
   overlap guard. **No action.** This is expected rather than exceptional: a
-  redeploy routinely outlives the 60s tick — `restart-fused-memory.sh`'s
-  default defer-if-busy path alone can hold up to `RECON_GATE_TIMEOUT` (2100s
-  / 35 min), and fleet sweeps of ~81 minutes are on record above. The next
-  tick retries.
+  redeploy routinely outlives the 60s tick — the fm staleness redeploy's
+  `restart-fused-memory.sh --drain` alone can hold up to the 7,200 s drain
+  bound ([fused-memory drain restart](#fused-memory-drain-restart---drain)),
+  and fleet sweeps of ~81 minutes are on record above. The next tick retries.
 - **`systemd-run registration of <unit> failed with exit <N>: <stderr>`** —
   the unit is not running and the submission did not take. **Actionable**: the
   line carries systemd-run's own captured stderr, so it names the actual
@@ -6047,15 +6124,15 @@ listener, so the socket cannot rebind until the process exits, and a combined
 (its stop hook stops the socket too), then
 `systemctl --user start <x>.socket <service>` — what `scripts/setup-host.sh`
 section 4 does for fused-memory. The port is closed for that stop, so
-connected sessions may drop once. Before restarting fused-memory by hand,
-check `systemctl --user is-active fm-staleness-redeploy.service`: the
-fused-memory tier has no restart lease, so a staleness redeploy in flight
-restarts it again underneath you (seen 2026-09-29).
+connected sessions may drop once. Every fused-memory restart through
+`scripts/restart-fused-memory.sh` holds the fused-memory sweep lock, so a
+second one, by hand or the staleness redeploy, exits 75 unless it passes
+`--lease-wait SECS`.
 
 For fused-memory, `scripts/restart-fused-memory.sh --rebind-socket` is the
 procedure: it installs the committed `scripts/fused-memory.socket.template`
-and runs that stop then start. It refuses with exit 3 while
-`fm-staleness-redeploy.service` is active, exits 1 if `/health` never
+and runs that stop then start. It exits 75 during any fused-memory sweep,
+before the gate, the socket install or any restart, exits 1 if `/health` never
 answers, and otherwise exits with `scripts/check_network_exposure.py`'s
 status. The script's header gives the exact sequence and how the mode
 composes with `--now` and `--drain`.
@@ -6246,6 +6323,116 @@ Two gates run *before* any of this and return early without reading or
 writing streak state: `is_unit_enabled` (operator intent) and the 120s
 `STARTUP_GRACE_SECS` window after the unit starts (a not-yet-bound port is
 neither failure evidence nor recovery).
+
+### fused-memory on-merge restart
+
+dark-factory's orchestrator restarts fused-memory after a merge lands code
+that fused-memory loads. The coordinator is built by
+`orchestrator/src/orchestrator/harness.py::Harness._build_service_restart_coordinator`.
+
+- **Trigger.** Any landed merge touching
+  `shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.FUSED_MEMORY]`:
+  the `src/` of fused-memory, shared, escalation and orchestrator, the root
+  `uv.lock`, and those members' `pyproject.toml`. The row is fused-memory's
+  import closure, pinned by `tests/scripts/test_watched_paths_import_closure.py`.
+- **Interval.** At most one restart per `fused_memory_restart_min_interval_secs`,
+  default `shared/src/shared/fleet_coordination.py::FM_ON_MERGE_MIN_INTERVAL_SECS`
+  (3,600 s, 1 h). The field is restart-only. Force-fire never bypasses it.
+- **Clock.** `data/fused-memory/last_on_merge_restart_fused_memory.json`
+  (env `FM_ON_MERGE_CLOCK`), stamped on each fire and read fail-open. It is
+  separate from the watchdog's 8 h fm staleness clock, which stays the backstop.
+- **Mode.** `scripts/restart-fused-memory.sh --drain` (what it waits for, and
+  what a timeout does: [fused-memory drain restart](#fused-memory-drain-restart---drain)),
+  run as a transient user unit `fm-on-merge-restart-<n>.service`. The unit escapes the orchestrator's
+  cgroup, so an orchestrator stop during a drain cannot kill the script after
+  it has sent SIGUSR1. A non-zero exit files one born-at-L2 escalation, task
+  `fused-memory-on-merge-restart`. The coordinator still defers while the
+  fused-memory sweep lock is held.
+- **Exit 75 in that escalation.** The coordinator checks the sweep lock
+  before it registers the unit, and the script then waits `--on-active=5`
+  plus its default 5 s `--lease-wait`. If the watchdog's fm staleness
+  restart or a hand-run `restart-fused-memory.sh` takes the lock in that
+  window, the script exits 75 and the escalation is filed. fused-memory was
+  still restarted, by the lock holder, onto the same merged code, so this
+  escalation needs no action beyond checking that holder's journal. The
+  executor does not pass a longer `--lease-wait` on purpose: waiting out the
+  holder would drain-restart fused-memory a second time for no new code.
+- **Reading it.** `journalctl --user -u orchestrator-dark-factory` has the
+  registration and `restart pending` lines. `journalctl --user -u
+  'fm-on-merge-restart-*'`, or `-u <unit>` for one fire, has the script's own
+  output.
+- **Scope.** Only dark-factory runs it. `fused_memory_restart_on_merge_enabled`
+  defaults to false, and `dark-factory-orchestrator.yaml` sets it true (S24
+  decision 16).
+
+### fused-memory drain restart (`--drain`)
+
+`scripts/restart-fused-memory.sh --drain` restarts fused-memory without
+cutting a reconciliation run short, unless one outlasts the bound.
+
+- **Who runs it.** Both automated fused-memory redeploy paths drain, and a
+  deterministic deploy drains when its author follows the rule below (the
+  liveness revive is not a redeploy and does not drain):
+  - the on-merge coordinator, as `fm-on-merge-restart-<n>.service`
+    ([fused-memory on-merge restart](#fused-memory-on-merge-restart));
+  - the watchdog's 8 h staleness backstop, as `fm-staleness-redeploy.service`
+    running `restart-fused-memory.sh --drain && orchestrator-watchdog.py
+    --stamp-fm-deploy-clock` (`scripts/orchestrator-watchdog.py::_delegate_fm_restart`,
+    task 9951);
+  - a deterministic deploy task's `before_done`, under the rule in
+    `docs/task-authoring.md` beside `metadata.before_done`.
+
+  Not callers: the liveness revive restarts a wedged fused-memory directly
+  ([fused-memory liveness revive](#fused-memory-liveness-revive)), and
+  `scripts/deploy-w5-recon-reliability.sh` is the W5 batch's one-time
+  plain-restart capstone, which no live task runs.
+- **What it waits for.** The script sends SIGUSR1
+  (`fused-memory/src/fused_memory/server/main.py::_register_drain_signal_handler`),
+  which calls
+  `fused-memory/src/fused_memory/reconciliation/harness.py::ReconciliationHarness.drain`:
+  no new reconciliation cycle starts, for any project, and each running run
+  finishes. The script polls `journalctl --user -u fused-memory` for the
+  `Harness fully drained` line and restarts as soon as it appears. The drain
+  is one-way: a drained fused-memory starts no cycle until it restarts.
+- **The bound.** `shared/src/shared/fleet_coordination.py::FM_DRAIN_MAX_WAIT_SECS`,
+  7,200 s (2 h). Every measured reconciliation run finishes inside it. The
+  script reads it with `python3 -m shared.fleet_coordination drain max-wait`
+  after it takes the sweep lock, and names it on its `Draining ...` line.
+  `DRAIN_TIMEOUT=<secs>` overrides it. A broken CLI exits **70** before
+  SIGUSR1 is sent, so nothing is drained.
+- **A timed-out drain.** The script reads `/health` once through
+  `scripts/recon_busy_check.py`, logs `WARNING: Drain timed out after <n>s
+  (bound <b>s)` with the runs the restart will cut, and files one born-at-L2
+  escalation: task `fused-memory-drain-timeout`, severity `urgent`, category
+  `infra_issue`, role `harness-fused-memory-restart`. Its detail names the
+  bound and where it came from, the elapsed time and the cut runs
+  (`recon_busy_cycle ... run_id=...` lines). The submit runs under `timeout 60`
+  (`DRAIN_ESCALATION_SUBMIT_TIMEOUT`). A submit that fails, hangs or finds no
+  uv is logged as `not filed` with its status (a hung one as `exited 124 (cut
+  at the 60s bound)`), and the restart goes ahead either way.
+- **Acting on that escalation.** `journalctl --user -u fused-memory` around the
+  timeout names the cut runs and what they were doing. The next fused-memory
+  instance recovers a run left at `running`
+  (`fused-memory/src/fused_memory/reconciliation/harness.py::ReconciliationHarness._recover_stale_runs`),
+  so no manual cleanup is needed. A run that keeps outlasting the bound is a
+  reconciliation defect to file, not a reason to raise the bound.
+- **A drain is never abandoned.** Once SIGUSR1 is sent, any exit before the
+  restart step (TERM, INT, HUP, a broken pipe or a script error) first issues
+  `systemctl --user restart --no-block fused-memory`, then logs `drain
+  abandoned: exiting <rc> ...`, with the script's exit status unchanged
+  (`scripts/restart-fused-memory.sh::on_exit`). A stderr that cannot be
+  written (a dropped SSH session, a dead `| tee`) therefore does not skip the
+  restart. Only SIGKILL skips it. A run refused with 75, or failing with 70
+  on a bound or lock read (`path sweep-lock`, `lease max-age`, `lease
+  acquire`, `drain max-wait`), exits before the signal and restarts nothing.
+  A 70 from `lease set-units` comes after the signal, so it still restarts.
+- **A signal that cannot be sent.** If `systemctl --user kill` fails
+  (fused-memory inactive, or the user bus unreachable), nothing is draining,
+  so the script logs `failed to signal fused-memory`, skips the wait and
+  files no drain-timeout escalation, and restarts at once.
+- **Unchanged, and for hand runs.** The default path's recon gate
+  (`RECON_GATE_TIMEOUT`, 2,100 s) and `--now` are for hand runs; no automated
+  caller uses them, and neither reads the drain bound.
 
 ### fused-memory manifest re-sync sweep
 
@@ -8148,7 +8335,8 @@ instead of a one-line unit edit and a re-run of the installer.
 
 Slots are staggered deliberately: these jobs share one machine and, in two
 cases, the same backing stores. **Check this table before adding a job** —
-04:00 is already double-booked.
+three recurrence chains, for two jobs, start at 04:00 and drift later each
+night, as described below the table.
 
 **A row here is a claim about the host, not about `scripts/`.** An installer
 committed to main installs nothing; only running it does. So a timer job is
@@ -8186,8 +8374,6 @@ declared registry and its `LoadState`-aware detector).
 | 03:15 | Scheduled memory evals (produce, judge, file `eval_regression`); runs for hours because of e6, see its section | `fused-memory-memory-eval.timer` |
 | 03:30 | fused-memory flag-marker drain | `fused-memory-flag-marker-sweep.timer` |
 | 03:45 | Quality-metrics snapshot of main, one instance per Python project (no LLM, never commits) | `quality-snapshot@.timer` |
-| 04:00 | Orphaned-worktree reclaim | `reclaim-orphaned-worktrees.timer` |
-| 04:00 | Legibility transcript check | `legibility-transcript-check@.timer` |
 | 04:30 | Legibility trickle health probe | `legibility-trickle-health@.timer` |
 | 05:00 | Canonical/topic coverage census + retro-stamp rehearsal | `memory-metadata-coverage-census.timer` |
 | 05:30 | Cross-project return brief (Fable prepare + render) | `return-brief.timer` |
@@ -8198,6 +8384,21 @@ All ladder timers carry `Persistent=true` (a night missed to a sleeping laptop i
 caught up on next boot/login rather than silently skipped) and
 `RandomizedDelaySec=300`.
 
+The orphaned-worktree reclaim and the legibility transcript check have run as
+three recurrence chains since task 4681, with no timer: each run is a
+deterministic predicate task in dark_factory's task store. Their first links
+fire at 04:00, but no chain holds that slot. Each link's `at` is its
+predecessor's terminal time plus 86400 s
+(`fused-memory/src/fused_memory/middleware/recurrence_mint.py::_build_successor`),
+so every night starts later, by that run's dispatch latency plus its
+duration, and a link held on a failure moves its chain by however long it was
+held. Over weeks a chain can reach the 04:30 and 05:00 slots. A chain's
+current `at` is in the `chains` section of `/api/v2/dashboard/invariants`;
+read it before placing a job near them. See
+[Orphaned-worktree reclaim (04:00)](#orphaned-worktree-reclaim-0400),
+[Nightly legibility transcript check (04:00)](#nightly-legibility-transcript-check-0400)
+and [Retiring a user timer for a recurrence chain](#retiring-a-user-timer-for-a-recurrence-chain).
+
 Per-job docs: [Transcript retention sweep (01:15)](#transcript-retention-sweep-0115)
 for the 01:15 job; [Timeout headroom self-check (01:30)](#timeout-headroom-self-check-0130)
 for the 01:30 job; [§9a Cross-repo lock-charter reconciliation](#9a-cross-repo-lock-charter-reconciliation)
@@ -8205,7 +8406,7 @@ for the 01:45 job; [docs/shared-repo-git-maintenance.md](docs/shared-repo-git-ma
 for the 02:00 job; [docs/flag-marker-sweep-recurring.md](docs/flag-marker-sweep-recurring.md)
 for the 03:30 job; [Nightly link-heal sweep (02:15)](#nightly-link-heal-sweep-0215) for the
 02:15 one; [Nightly overtaken-claim adjudicator (02:45)](#nightly-overtaken-claim-adjudicator-0245)
-for the 02:45 one; the sections below for the 02:30, 03:00, 03:15, 03:45, 04:00 and 05:00 ones,
+for the 02:45 one; the sections below for the 02:30, 03:00, 03:15, 03:45 and 05:00 ones,
 [Cross-project return brief (05:30)](#cross-project-return-brief-0530) for the 05:30 one, and
 [The owner sweep timer (06:00) and its age](#the-owner-sweep-timer-0600-and-its-age) in §12a
 for the 06:00 one, and
@@ -9376,7 +9577,8 @@ is tracked separately from landing it. The adjacent precedent:
 `legibility-transcript-check@.{service,timer}` and its installer shipped under
 task 2901 ("wire the transcript-persistence detector to run periodically"),
 and that task went `done` while the timer stayed uninstalled on this host
-until deterministic deploy tasks 5855/5856 installed it on 2026-09-24.
+until deterministic deploy tasks 5855/5856 installed it on 2026-09-24. Task
+4681 later replaced that timer with recurrence chains.
 Once the timer below is installed for a project, the "nothing runs the
 probes" claim becomes historical **for that project only** — a second project
 without the timer is back to the pre-4514 state.
@@ -9819,29 +10021,189 @@ mining, verify and synthesis. Two levers:
 Do not edit `legibility.yaml` uncommitted in the main checkout to pause it:
 that trips the same dirty-tree guard.
 
+### Orphaned-worktree reclaim (04:00)
+
+The job reclaims the worktrees the orchestrator parked under
+`<root>/.worktrees-orphaned/`
+(`orchestrator/src/orchestrator/git_ops.py::GitOps.quarantine_worktree`), in
+every project root fused-memory knows. Each parking keeps its work on its own
+`task/<branch>-<ts>` branch, so removing the tree loses nothing. It runs as the
+`orphaned-worktree-reclaim` recurrence chain, one deterministic predicate link
+a day, since task 4681 retired its timer.
+
+| File | Role |
+|---|---|
+| `scripts/reclaim-orphaned-worktrees-predicate.sh` | The chain's predicate: execs the wrapper with `--predicate`. Its path is a contract with the seed link |
+| `scripts/reclaim-orphaned-worktrees.sh` | The wrapper: reads the fleet's roots, then execs the script under plain `python3` |
+| `scripts/reclaim_orphaned_worktrees.py` | The sweep: stdlib only, no `uv`, no `.env` |
+
+- **Which roots.** The wrapper reads `DASHBOARD_KNOWN_PROJECT_ROOTS` from the
+  installed `fused-memory.service` through `scripts/lib/known_project_roots.sh`.
+  The script sweeps each of those roots in order
+  (`shared/src/shared/project_layout.py::known_project_roots`). Adding a
+  project to `fused-memory.service` needs nothing on this chain. Nothing else
+  should set the variable for it: the unit's value replaces an inherited one,
+  and a WARNING names the difference. When nothing is read, the run sweeps the
+  main checkout only, and the script logs one WARNING naming the variable.
+  `--repo R` narrows a hand run to one root, as in
+  `scripts/reclaim-orphaned-worktrees.sh --repo R --check`, and
+  `--parking-root` is accepted only with it.
+- **What it does per root.** A parking older than the 48 h floor is
+  park-committed if dirty, and removed only once its branch resolves. The age
+  model and the zero-content-loss guard are in the module docstring of
+  `scripts/reclaim_orphaned_worktrees.py`. A root that is not a verified git
+  toplevel reports `refused_target: true`. Nothing in that root is touched,
+  and the other roots still run. The final `git worktree prune` acts on the
+  whole repository. So it is skipped, with a WARNING naming the paths, when
+  any registration git marks `prunable` lies outside the root's parking dir.
+  That is task 2099's wipe: a prune run while the warm-lane mount was down
+  dropped every lane registration. `pruned` says whether the prune ran.
+- **Reading the output.** Stdout is one JSON object per line per root, in
+  root order, each printed as its root finishes. Each carries `repo` (the
+  root), `root` (its parking dir), `failed`, `skipped`, `refused_target` and
+  `pruned`. Without `--predicate`, a skip, a failure or a refusal still exits
+  0. If a root's sweep raises, that root's line carries only `repo`, `root`
+  and `error`, and a WARNING with its traceback names the root. The remaining
+  roots are still swept, and then the script exits 1. That is a defect in the
+  script.
+- **The gate.** With `--predicate`, a summary line follows the per-root lines,
+  as the LAST stdout line: `clean`, `roots`, `failed_roots`, `refused_roots`,
+  `error_roots`, `reclaimed`, `skipped`
+  (`scripts/reclaim_orphaned_worktrees.py::RunVerdict`). The run exits 1 when
+  any root has `failed > 0`, `refused_target` or an `error` line, 0 otherwise,
+  and 2 on a usage error. `skipped` is counted, not gated. It also counts
+  every eligible parking of a refused root, because that root's sweep was
+  declined (`scripts/reclaim_orphaned_worktrees.py::build_report`), so a
+  rise in `skipped` beside a `refused_roots` entry is the refusal, not the
+  guard. A skip is the data-loss guard doing its job (a detached branch, or a dirty parking that
+  cannot be park-committed), and failing on it would hold the chain at L2
+  every night until someone hand-cleans a parking the sweep deliberately
+  refuses to touch. The summary comes last because the runner keeps only the
+  output's last 2,000 characters and stamps a trailing JSON object as the
+  link's verdict note.
+- **The predicate acts.** It reclaims as it checks, rather than running a
+  read-only `--check`, which would report `failed` 0 by construction and gate
+  nothing. Resolving a failed link re-runs the whole sweep, and that is safe:
+  the sweep is idempotent, reclaims only what is still eligible, never deletes
+  a branch, and a parking already removed is simply absent.
+- **Hand run.** `scripts/reclaim-orphaned-worktrees-predicate.sh --check` runs
+  the gate as a dry run: nothing is removed, but a refusal or an error still
+  fails it. A change to the scripts needs no deploy once merged, because each
+  link runs the main checkout's copy.
+- **Out of scope.** A project whose `worktree_base` is relocated parks at
+  `<worktree_base>-orphaned` (`GitOps.quarantine_base`), outside its root.
+  This sweep does not cover it.
+
+**Reading a failed link.** A link that exits non-zero files a born-at-L2
+`milestone_check_failed`. Its detail carries the output tail, whose last line
+is the summary naming the roots:
+
+- `refused_roots`: that root is not a verified git toplevel, because it moved,
+  was deleted, or is a stale `fused-memory.service` entry. Fix the roster or
+  the checkout.
+- `failed_roots`: a `git worktree remove` failed. The
+  `reclaim_orphaned_worktrees:` lines above the summary name the parking, and
+  `scripts/reclaim-orphaned-worktrees.sh --repo <root> --check` lists it
+  again. Fix the cause.
+- `error_roots`: the sweep raised in that root, a defect in the script. The
+  WARNING with its traceback names it.
+- No JSON last line: the run stopped before any summary. Exit 1 with a
+  traceback means no roots were listed and the main checkout could not be
+  resolved (`CheckoutRootError`), so nothing was swept. Exit 127, or another
+  code with an `ERROR:` line, means the launcher, the wrapper or
+  `scripts/lib/known_project_roots.sh` could not start. Fix the checkout or
+  the scripts.
+
+Then resolve the escalation. That re-runs the predicate, and the chain moves
+on only when it passes. Until then the link is held and no successor is
+minted, so no root, healthy or not, is swept on the nights in between. Do not
+leave a failed link waiting on one bad root.
+
+**The seed link** is filed by task 4681's seeding follow-up, which records its
+id here. It could only be filed once the predicate was on main, because
+`deterministic_task_guard` rejects a `before_done.script` that does not exist
+yet. It depends on the timer-retirement task
+([Retiring a user timer for a recurrence chain](#retiring-a-user-timer-for-a-recurrence-chain)),
+so the chain never runs beside the timer it replaces. Every link carries the
+recurrence key `orphaned-worktree-reclaim`, and the `chains` section of
+`/api/v2/dashboard/invariants` names the current link and its state. The
+hourly re-mint sweep repairs a broken chain, so file a new seed only for a
+chain that has ended (its current link `cancelled`). The link's metadata:
+
+```
+task_kind:   deterministic
+milestone:   {mode: dated, at: <the first 04:00 Europe/London, ISO-8601 with its offset>}
+before_done: {kind: predicate, script: scripts/reclaim-orphaned-worktrees-predicate.sh, timeout_secs: 900}
+recurrence:  {key: orphaned-worktree-reclaim, interval_secs: 86400}
+```
+
+The interval runs from each link's terminal time (`docs/task-authoring.md`
+§6.1), so the slot drifts later each night, by the run's dispatch latency
+plus its duration ([The nightly ladder](#the-nightly-ladder)). The timer's last runs
+took seconds. 900 s leaves room for a night with many parkings, each removal a
+`git worktree remove`.
+
 ### Nightly legibility transcript check (04:00)
 
 **What it does.** Runs `check_transcript_persistence.py`, task 2893's
 registry-to-transcript reconciliation detector, once a day per project. It
-alarms on "a session ran but left no transcript". Exit 0 means clean. Exit 1
-means a lost-transcript finding; the detector also best-effort POSTs an
-`escalate_info`, but the non-zero exit is the authoritative signal, since a
-down escalation server is swallowed. So a night with a finding leaves the
-unit `failed`. That is the alarm, not a broken unit, and the liveness probe
-below tells the two apart. A record the session reaper marked orphaned
-(exit_code 200, `orchestrator/src/orchestrator/session_reaper.py::ORPHAN_EXIT_CODE`)
-that no session hook ever bound (no `claude_session_id` or
-`claude_launch_session_id`) is not checked, because nothing shows its
-session started. The unit's output line counts such records ("N unbound
-orphan record(s) not checked") without changing the exit code. A sudden rise
-in that count means hooks stopped binding session ids, which would also hide
-lost transcripts from sibling-mode spawns.
+alarms on "a session ran but left no transcript". On a finding the detector
+posts an `escalate_info`, its own alarm pipeline. A record the session reaper
+marked orphaned (exit_code 200,
+`shared/src/shared/session/reaper.py::ORPHAN_EXIT_CODE`) that no session
+hook ever bound (no `claude_session_id` or `claude_launch_session_id`)
+is not checked, because nothing shows its session started. The output line
+counts such records ("N unbound orphan record(s) not checked") without
+changing the exit code. A sudden rise in that count means hooks stopped
+binding session ids, which would also hide lost transcripts from sibling-mode
+spawns.
 
-**Why no `--check-preventer`.** With the flag, the detector also exits 1 when `skills/spawn/spawn-claude.sh` stops
-exporting `CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1`. Task 5859 decided to
-leave it off. The reason task 2901 gave (DD2: the guard regex missed the
-script's mid-line export, so the timer would exit 1 every night) has been
-false since task 2923 fixed the regex on 2026-07-23, and
+It runs as two recurrence chains in dark_factory's task store since task 4681
+retired the timers: `legibility-transcript-check-dark-factory` and
+`legibility-transcript-check-reify`. Reify's chain lives here because the
+detector's code and the timer instance it replaces both ran from this
+checkout (`--project-id reify`), so a dark_factory link running the same
+command is exactly equivalent.
+
+| File | Role |
+|---|---|
+| `scripts/legibility/transcript-check-predicate.sh` | The chains' predicate, `<project_id>`: runs the detector with `--predicate` under `uv run --no-sync --project shared`. Its path is a contract with the seed links |
+| `scripts/legibility/check_transcript_persistence.py` | The detector |
+
+**The gate.** `--predicate` exits 0 when the detector reached a verdict and
+every lost-transcript finding reached its own `escalate_info`
+(`scripts/legibility/check_transcript_persistence.py::predicate_exit_code`).
+It exits 1 on a finding the alarm could not post, and a crash or usage error
+exits non-zero anyway. A finding alone does not fail the link. It names a
+session that already ran, and the detector re-finds it for the whole 48 h
+lookback, so a failed link resolved by a re-run would re-post a duplicate info
+and fail again until the session aged out. Findings keep their own pipeline,
+so nothing is filed twice. The case the timer lost silently, a finding while
+the escalation server was down, now lands as a durable born-at-L2 carrying
+the output tail. The last stdout line is
+`{missing, escalated, skipped_unbound_orphans}`: counts, never session ids,
+because the verdict note is ingested into memory.
+
+**Reading a failed link.** If the last line reads `escalated: false` with
+`missing` of 1 or more, the escalation server was unreachable: check it is
+up, then resolve the escalation. That re-runs the check, which re-posts the
+finding and passes. If there is no JSON last line, the run never reached a
+verdict. A traceback in the tail is a detector crash. Exit 127 with an
+`ERROR:` line means the launcher could not load `scripts/lib/resolve_uv.sh`
+or resolve `uv`.
+
+**Liveness.** The chain gauge (`scheduled`, `overdue`, `paused` in the
+`chains` section of `/api/v2/dashboard/invariants`) is the "does it run?"
+signal. It replaces `check_transcript_check_liveness.sh`, deleted with the
+timers. That probe's only bindings, the one-shot predicates of tasks 5857 and
+5858, were `done`, and a done predicate never runs again.
+
+**Why no `--check-preventer`.** With the flag, the detector also fails when
+`skills/spawn/spawn-claude.sh` stops exporting
+`CLAUDE_CODE_FORCE_SESSION_PERSISTENCE=1`. Task 5859 decided to leave it off,
+and the chains inherit that decision. The reason task 2901 gave (DD2: the
+guard regex missed the script's mid-line export, so the check would fail every
+night) has been false since task 2923 fixed the regex on 2026-07-23, and
 `scripts/tests/test_legibility_transcript_persistence.py::test_main_check_preventer_passes_on_committed_spawn_script`
 now pins that the guard recognises the committed script. The current
 reasons:
@@ -9853,48 +10215,79 @@ reasons:
   to `1`, so a change that drops the export cannot land. The nightly guard
   would only re-check a tracked file after the fact, by regex.
 - **A preventer-only failure files nothing.** `run_check` POSTs only when
-  there is a lost-transcript finding, and the liveness probe reads exit 1 as
-  ALIVE, so no reader is bound to that exit.
-- **It would give exit 1 a second meaning**, where this section and the
-  probe read it as a lost-transcript finding.
+  there is a lost-transcript finding, so the link's born-at-L2 would be the
+  only record of a fact the merge gate already pins.
+- **It would give a failed link a second meaning**, where this section reads
+  it as an unposted finding.
 - **It is not per-project.** The guard reads the dark-factory checkout's
-  spawn script whatever `%i` names, so the `dark_factory` and `reify`
-  instances would both report the same fact.
+  spawn script whatever `--project-id` names, so both chains would report the
+  same fact.
 
-The r6 chain carrier (task 4681, below) runs the same command without the
-flag and inherits this decision.
+**The seed links** are filed by task 4681's seeding follow-up, which records
+their ids here, under the same rules as the reclaim's seed above: each
+depends on the timer-retirement task, and a new seed is filed only for a
+chain that has ended. The two differ only in `args` and the key:
 
-| File | Role |
-|---|---|
-| `scripts/legibility/check_transcript_persistence.py` | The detector |
-| `scripts/legibility-transcript-check@.service` | `Type=oneshot`, `%i` = project_id |
-| `scripts/legibility-transcript-check@.timer` | `OnCalendar=*-*-* 04:00:00` |
-| `scripts/legibility/install-transcript-check-timer.sh` | Idempotent, self-verifying installer |
-| `scripts/legibility/check_transcript_check_liveness.sh` | The "did the unit run?" probe |
+```
+task_kind:   deterministic
+milestone:   {mode: dated, at: <the first 04:00 Europe/London, ISO-8601 with its offset>}
+before_done: {kind: predicate, script: scripts/legibility/transcript-check-predicate.sh, args: [dark_factory], timeout_secs: 300}
+recurrence:  {key: legibility-transcript-check-dark-factory, interval_secs: 86400}
 
-**Deploy.** `scripts/legibility/install-transcript-check-timer.sh
-<project_id>`, run from `/home/leo/src/dark-factory` once per project
-(`dark_factory`, `reify`). It runs as a deterministic `before_done` task,
-because the sandbox cannot write `~/.config/systemd/user/`: task 5855
-(dark_factory) and task 5856 (reify).
+task_kind:   deterministic
+milestone:   {mode: dated, at: <the first 04:00 Europe/London, ISO-8601 with its offset>}
+before_done: {kind: predicate, script: scripts/legibility/transcript-check-predicate.sh, args: [reify], timeout_secs: 300}
+recurrence:  {key: legibility-transcript-check-reify, interval_secs: 86400}
+```
 
-**Liveness.** Tasks 5857 (dark_factory) and 5858 (reify) are delayed-milestone
-predicates. Each runs `check_transcript_check_liveness.sh <project_id> 72`
-seven days after its project's deploy lands. Both a clean run
-(`Result=success`, `ExecMainStatus=0`) and a firing run (`Result=exit-code`,
-`ExecMainStatus=1`) count as ALIVE, because for this detector exit 1 is the
-normal alarm. Never-ran, staleness, an abnormal `Result`, or `ExecMainStatus`
-empty or ≥2 all FAIL. That is the opposite of `check_trickle_liveness.sh`,
-where exit 1 means the pipeline broke. These milestones are one-shot: a `done`
-predicate never runs again.
+The timer runs these replace took 1 to 5 s. Their history: task 2901 shipped
+the units, and deploys 5855/5856 (task 4557) installed them on 2026-09-24.
 
-**Superseded by a recurring chain.** This timer is the interim runner. The
-recurring-deterministic-tasks PRD
-([docs/prds/recurring-deterministic-tasks.md](docs/prds/recurring-deterministic-tasks.md),
-r6 = task 4681) makes transcript-check a chain of predicate tasks. When that
-chain is seeded, retire this timer and `check_transcript_check_liveness.sh` in
-the same change, or every finding is filed twice. Do not add a second
-recurring probe here.
+### Retiring a user timer for a recurrence chain
+
+When a recurrence chain takes over a timer's job, the timer must go, or the
+job has two runners. For the reclaim, two sweeps at 04:00 would race on the
+same parkings, and the loser of each `git worktree remove` counts a spurious
+`failed` that blocks the chain. For the transcript check, every finding would
+be filed twice. The repo half lands with the chain's predicate: the committed
+units, installers and `scripts/expected_user_timers.py::EXPECTED_TIMERS`
+entries are deleted, because setup-host arms every entry and a committed
+timer is a re-arm vector. The host half cannot land that way, because
+`~/.config/systemd/user` is outside every agent lane's write-set
+(`orchestrator/src/orchestrator/agents/write_set.py`). It runs as a
+deterministic deploy task, R, through `scripts/retire-user-timers.sh`:
+
+- **What it does.** It runs `disable --now` on each `--timer`, tolerating a
+  failure. It removes each `--unit-file`, a bare name in the user unit dir,
+  then reloads the daemon. It exits 0 only when
+  `systemctl --user list-timers --all` lists none of the timers and none of
+  the files exist. Success is the end state, so re-running R is safe and a
+  second run is a no-op. A `--unit-file` containing `/` is a usage error
+  (exit 2) before anything runs.
+- **Order.** Every seed carrier depends on R (`add_dependency`, under
+  planning mode). So a failed retirement holds the chains back with R's own
+  born-at-L2, and the timer stays the only runner. Minted successors copy no
+  dependencies, so only link-1 waits.
+- **The gap is safe.** Deleting the committed units before R runs costs
+  nothing: the installed copies are full copies, and their `ExecStart`
+  targets survive, so the timers keep running unchanged until R retires
+  them.
+- **Before seeding**, check that no live link already carries the chain's
+  key: the `chains` section of `/api/v2/dashboard/invariants` names it.
+
+Task 4681's R:
+
+```
+task_kind:   deterministic
+before_done: {kind: deploy, script: scripts/retire-user-timers.sh, timeout_secs: 120,
+              args: [--timer, reclaim-orphaned-worktrees.timer,
+                     --timer, legibility-transcript-check@dark_factory.timer,
+                     --timer, legibility-transcript-check@reify.timer,
+                     --unit-file, reclaim-orphaned-worktrees.service,
+                     --unit-file, reclaim-orphaned-worktrees.timer,
+                     --unit-file, legibility-transcript-check@.service,
+                     --unit-file, legibility-transcript-check@.timer]}
+```
 
 ### Nightly canonical/topic coverage census (05:00)
 

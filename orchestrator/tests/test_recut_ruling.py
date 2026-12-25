@@ -35,6 +35,7 @@ from orchestrator.recut_ruling import (
     ruling_to_enforce,
     with_ruling,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 RULING_ID = 'esc-2896-3/D11-A'
 RULED_AT = '2026-08-30T00:00:00Z'
@@ -239,14 +240,20 @@ class _RecordingOps:
         return self.evidence
 
 
+def _refusal() -> MetadataWriteFailed:
+    """The raise ``Scheduler.update_task`` makes when the task store refuses the write."""
+    return MetadataWriteFailed.refused(
+        '5516', {'error': 'refused', 'error_type': 'LockCharterViolation'},
+    )
+
+
 def _persist(
-    calls: list[tuple[Any, ...]], *, result: bool = True, error: Exception | None = None,
+    calls: list[tuple[Any, ...]], *, error: Exception | None = None,
 ) -> AsyncMock:
-    async def _record(patch: dict[str, Any]) -> bool:
+    async def _record(patch: dict[str, Any]) -> None:
         calls.append(('persist', patch))
         if error is not None:
             raise error
-        return result
 
     return AsyncMock(side_effect=_record)
 
@@ -338,17 +345,15 @@ class TestEnforceRecutRuling:
             assert item in result.reason
         assert [call[0] for call in calls] == ['park', 'evidence']
 
-    @pytest.mark.parametrize(('result', 'error'), [
-        pytest.param(False, None, id='returns-false'),
-        pytest.param(True, RuntimeError('store down'), id='raises'),
+    @pytest.mark.parametrize('error', [
+        pytest.param(_refusal(), id='refused'),
+        pytest.param(RuntimeError('store down'), id='raises'),
     ])
-    async def test_persist_failure_refuses_naming_the_parked_ref(
-        self, result: bool, error: Exception | None,
-    ):
+    async def test_persist_failure_refuses_naming_the_parked_ref(self, error: Exception):
         calls: list[tuple[Any, ...]] = []
         gate = await enforce_recut_ruling(
             _task(_ruled()), ops=_RecordingOps(calls),
-            persist=_persist(calls, result=result, error=error), now=EXECUTED_AT,
+            persist=_persist(calls, error=error), now=EXECUTED_AT,
         )
         assert gate.verdict is GateVerdict.REFUSED
         assert PARKED.parked_branch is not None
@@ -398,13 +403,14 @@ class TestRulingPatch:
 @pytest.mark.asyncio
 class TestIssueRuling:
     async def test_durable_write_returns_none(self):
-        persist = AsyncMock(return_value=True)
+        persist = AsyncMock(return_value=None)
         assert await issue_ruling(ISSUED, persist=persist) is None
         persist.assert_awaited_once_with(ruling_patch(ISSUED))
 
-    async def test_store_reporting_failure_returns_a_reason(self):
-        failure = await issue_ruling(ISSUED, persist=AsyncMock(return_value=False))
-        assert isinstance(failure, str) and failure
+    async def test_store_refusing_returns_a_reason_naming_the_refusal(self):
+        failure = await issue_ruling(ISSUED, persist=AsyncMock(side_effect=_refusal()))
+        assert isinstance(failure, str)
+        assert 'LockCharterViolation' in failure
 
     async def test_store_raising_returns_a_reason_naming_the_exception(self):
         failure = await issue_ruling(
@@ -460,13 +466,13 @@ class TestIssuedRulingWasDropped:
 @pytest.mark.asyncio
 class TestReassertRuling:
     async def test_a_carried_ruling_is_not_rewritten(self):
-        persist = AsyncMock(return_value=True)
+        persist = AsyncMock(return_value=None)
         task = {'id': '5516', 'metadata': ruling_patch(ISSUED)}
         assert await reassert_ruling(task, ISSUED, persist=persist) is None
         persist.assert_not_awaited()
 
     async def test_an_older_ruling_restored_in_its_place_is_overwritten(self):
-        persist = AsyncMock(return_value=True)
+        persist = AsyncMock(return_value=None)
         metadata = {
             **ruling_patch(OLDER),
             RECUT_EXECUTED_KEY: execution_record(OLDER, PARKED, EXECUTED_AT),
@@ -476,10 +482,11 @@ class TestReassertRuling:
         persist.assert_awaited_once_with(ruling_patch(ISSUED))
 
     async def test_a_failed_re_issue_returns_the_reason(self):
-        persist = AsyncMock(return_value=False)
+        persist = AsyncMock(side_effect=_refusal())
         task = {'id': '5516', 'metadata': {}}
         failure = await reassert_ruling(task, ISSUED, persist=persist)
-        assert isinstance(failure, str) and failure
+        assert isinstance(failure, str)
+        assert 'LockCharterViolation' in failure
 
 
 class TestRecutSupersession:
@@ -578,12 +585,11 @@ class _AppliedStore:
         self.patches: list[dict[str, Any]] = []
         self._refuse = refuse
 
-    async def __call__(self, patch: dict[str, Any]) -> bool:
+    async def __call__(self, patch: dict[str, Any]) -> None:
         self.patches.append(patch)
         if self._refuse(patch):
-            return False
+            raise _refusal()
         self.metadata.update(patch)
-        return True
 
 
 def _refuses_the_mark(patch: dict[str, Any]) -> bool:

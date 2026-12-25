@@ -232,7 +232,7 @@ unlimited_holder_locks:
 # ``_build_fallback_config``, which ``run_scoped_verification``
 # (orchestrator/verify.py) reaches only past its ``if module_configs:``
 # check — i.e. only when NO module config is discovered at all.
-# ``_discover_module_configs`` DOES register a ``scripts`` module config,
+# ``discover_module_configs`` DOES register a ``scripts`` module config,
 # and ``derive_modules`` -> ``OrchestratorConfig.for_module``'s
 # longest-prefix walk resolves every scripts/** path
 # (scripts/legibility/digest.py, scripts/census_trigger.py,
@@ -327,7 +327,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # change meaning later.
 #
 # WHY THE ROOT COMMAND IS THE ONLY LEVER FOR THE TWO ROOT FILES.
-# _discover_module_configs SKIPS a root-level config (prefix == '.'), so
+# discover_module_configs SKIPS a root-level config (prefix == '.'), so
 # conftest.py and df_pytest_isolation.py can never belong to a module config,
 # no matter what orchestrator.yaml is added where. Widening this head is
 # therefore mandatory for them; once made, it covers `skills` through the same
@@ -382,7 +382,7 @@ test_command: "cd shared && uv run pytest tests/ --timeout=300 && cd ../escalati
 # was load-bearing in the original rationale.
 #
 # RESIDUAL GAP, stated plainly rather than left invisible: because
-# _discover_module_configs skips prefix == '.', NO lever available today lints
+# discover_module_configs skips prefix == '.', NO lever available today lints
 # conftest.py / df_pytest_isolation.py on the diffs that change them. Filed as
 # follow-up ticket tkt_0RS0K2EAS12A8A3G0JXMAVYD0P (a curator ticket from task
 # 3485, not yet a task id). The widening is KEPT regardless: drift detection on
@@ -423,7 +423,7 @@ lint_command: "uv run ruff check shared escalation fused-memory orchestrator das
 # cannot tell the premise moved.
 #
 # STILL TRUE FROM 3485, restated because the decision depends on it.
-# _discover_module_configs registers a module iff the directory DIRECTLY
+# discover_module_configs registers a module iff the directory DIRECTLY
 # contains an `orchestrator.yaml` carrying at least one overridable field, and
 # it SKIPS prefix == '.'. A skills/orchestrator.yaml (prefix `skills`, depth 1)
 # is inside lock_depth at EVERY layer the config can resolve — the pydantic
@@ -1617,21 +1617,22 @@ review_blocker_severity_check: true
 # orchestrator restart — these knobs are not in the config hot-reload
 # allowlist. Activation is a separate deterministic capstone task.
 #
-# WATCH-PREFIX CONVENTION: every entry below must be a full, existing path
-# (directory or file) relative to the repo root — enforced by
-# tests/scripts/test_orchestrator_restart_config_drift.py. This is stricter
-# than the runtime matcher (service_restart.diff_touches_watched_paths does
-# plain boundary-safe string-prefix matching against changed file paths with
-# no filesystem check), chosen deliberately so a typo'd prefix fails CI
-# instead of silently never matching a changed file at fire time.
+# WATCH-PREFIX CONVENTION: the watched set is the code default,
+# shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
+# the orchestrator's import closure that the watchdog's staleness pass also
+# reads. This file deliberately does not set orchestrator_restart_watch_prefixes
+# (S24 W2), so the coordinator and the watchdog cannot drift apart;
+# tests/scripts/test_orchestrator_restart_config_drift.py pins that.
 orchestrator_restart_on_merge_enabled: true
 orchestrator_restart_script: "scripts/restart-all-orchestrators.sh"
-orchestrator_restart_watch_prefixes:
-  - "orchestrator/src/"
-  - "escalation/src/"
-  - "orchestrator/pyproject.toml"
-  - "orchestrator/uv.lock"
-  - "escalation/pyproject.toml"
+
+# fused-memory on-merge restart: drain-restarts fused-memory after any merge
+# into its import closure (WATCH_CLOSURE[Tier.FUSED_MEMORY]), at most once per
+# fused_memory_restart_min_interval_secs (4h default). Off by default; only
+# dark-factory's merges change fused-memory, so only this orchestrator runs
+# the coordinator (S24 decision 16). Restart-only: inert until the next
+# orchestrator restart.
+fused_memory_restart_on_merge_enabled: true
 
 # Merge-landed redeploy cadence: at most one coordinator-fired fleet restart
 # per 72h, not the 8h it was (Leo, 2026-10-19). Measured at 8h: DF's own
@@ -1642,7 +1643,7 @@ orchestrator_restart_watch_prefixes:
 #
 # To put landed code live sooner, file an explicit deploy task:
 # task_kind='deterministic' with before_done
-# scripts/restart-all-orchestrators.sh --drain (the pattern of tasks
+# scripts/restart-all-orchestrators.sh --drain --lease-wait 14400 (the pattern of tasks
 # 2776/5049; task 7175 is the first under this ruling).
 #
 # Red tier like its siblings: inert until the next orchestrator restart.
@@ -1708,9 +1709,9 @@ recovery_emission:
 # (RELOADABLE_FIELDS, orchestrator/src/orchestrator/config.py) — so this edit
 # is inert in the running daemon until the next orchestrator restart. Unlike
 # most restart-only edits, this one is NOT auto-covered by the U2 coordinator
-# either: orchestrator/config.yaml itself is not listed in
-# orchestrator_restart_watch_prefixes above (config.yaml:122-127), so a merge
-# of this file alone does not auto-fire a fleet restart. Activation is the
+# either: this file is not in the watched set,
+# shared/src/shared/fleet_coordination.py::WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET],
+# so a merge of this file alone does not auto-fire a fleet restart. Activation is the
 # separate τ deterministic-deploy capstone task.
 merge_verify_breadth: "full"
 # Rotating merge test schedule (plans/rotating-merge-test-schedule-prd.md, leaf A6):
@@ -2017,6 +2018,7 @@ git:
       cwd: "."
       fix_task_priority: "high"
       confirm_appends_ids: true
+    # names_tests: false keeps a command naming no failing test out of the flake ledger (config.py::LaneCommand.names_tests; task 14537, Leo's ruling of 2026-12-18, option A).
     # Stage 1's observed pass (plans/verify-result-cache-prd-a7-per-test.md A7.2, A7.21,
     # task 13326): every module's test suite run with the observer on. The command itself
     # starts a pass at most once every 24 hours and otherwise exits at once. It reports to
@@ -2026,6 +2028,7 @@ git:
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache observe-run --every-hours 24 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "high"
+      names_tests: false
     # Stage 1's report (plans/verify-result-cache-prd-a7-per-test.md A7.4, A7.21, task 13335):
     # the defect tables, key figures and observing cost read from the observation store,
     # run after the observed pass so a lane pass that observed also reports on it. It runs
@@ -2036,6 +2039,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache report --config dark-factory-orchestrator.yaml --file-every-hours 24'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
     # Per-test recordings (plans/verify-result-cache-prd.md A3, task 5656): its own
     # command, writing each green module's recordings to the main checkout's registry.
     # SWITCHED OFF 2026-12-07 by Leo's ruling (task 13119): the recorder records one
@@ -2047,6 +2051,7 @@ git:
       command: 'DF_VERIFY_CACHE=off PROJECT_ROOT="$PWD" uv run --project orchestrator orchestrator verify-cache record-run --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
       enabled: false
     # The test-environment census (plans/verify-result-cache-prd-a7-per-test.md A7.7):
     # which tests fail only with both test-environment switches on. It exits 0 unless it
@@ -2058,6 +2063,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/verify_cache_env_census.py --every-hours 24 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "medium"
+      names_tests: false
     # The weekly cost-class cadence (task 13851; Leo's ruling of 2026-12-13 on gate 8399:
     # report only, no landing refused). It measures at most once a week (--every-days 7)
     # and otherwise exits at once, unless growth from an earlier run is not yet settled,
@@ -2071,6 +2077,7 @@ git:
       command: 'PROJECT_ROOT="$PWD" uv run --project orchestrator python scripts/cost_class_cadence.py --every-days 7 --config dark-factory-orchestrator.yaml'
       cwd: "."
       fix_task_priority: "low"
+      names_tests: false
 
 # Variable-depth speculative verify placement (task 2359) — ACTIVATE the deep
 # probe (operator decision, 2026-07-19). probe_fraction=0.5: half of second-slot

@@ -1718,6 +1718,20 @@ environment variable names, matching `[A-Za-z_][A-Za-z0-9_]*`. A deploy
 and does not run the script. The mechanism is
 `orchestrator/src/orchestrator/proc_supervision.py::RestartPlan`.
 
+A deploy whose `before_done.script` is `scripts/restart-fused-memory.sh`
+passes `--drain` in `args` and sets `timeout_secs` to at least the
+fused-memory lease max-age,
+`shared/src/shared/fleet_coordination.py::LEASE_MAX_AGE_SECS`
+(`Tier.FUSED_MEMORY`, 7,800 s). On overrun the runner SIGKILLs the
+script's process group
+(`orchestrator/src/orchestrator/before_done_script.py::terminate_process_tree`).
+SIGKILL skips the script's exit-trap restart, so a deploy cut mid-drain
+leaves fused-memory drained and not restarted: no reconciliation cycle
+starts for any project until something else restarts it, and nothing
+escalates. Recover by hand with `scripts/restart-fused-memory.sh --now`. A default-path
+deploy cuts it at the 2,100 s recon-gate cap (OPERATIONS.md §"fused-memory
+drain restart (`--drain`)").
+
 **`metadata.always_escalates`** (`bool`, default `false`) — file a
 born-at-L2 escalation after the action completes (or immediately if no
 action); task goes `blocked` until resolved.
@@ -2078,17 +2092,23 @@ verbatim in the escalation detail (an escalation is read by a human, never
 memory-ingested). `scripts/scan_provenance_note_log_leaks.py` is the
 read-only recurrence guard.
 
-A predicate is **read-only**, so resolving the escalation (`resume`)
-safely **re-runs** the check rather than trusting the resolution blindly —
+A predicate must be **safe to re-run**. It is either read-only, or an
+idempotent action whose re-run can do no harm: the orphaned-worktree reclaim
+removes worktrees as it checks, but it reclaims only what is still eligible
+and never deletes a branch (OPERATIONS.md §"Orphaned-worktree reclaim
+(04:00)", "The predicate acts", has the worked argument). An action that a
+second run could repeat, compound or undo does not belong in a predicate.
+That rule is why resolving the escalation (`resume`) safely **re-runs** the
+check rather than trusting the resolution blindly —
 it drives to `done`, re-files `milestone_check_failed`, or, for a gate
 declaring `recheck_secs`, re-arms (§6's `75` rows) from whatever the check
 reports this time. `kind='predicate'` **forbids**
 `before_done.target_unit` (no unit to verify — no systemd inspect /
-PID-verify on a read-only check) and forbids top-level
+PID-verify on a predicate) and forbids top-level
 `always_escalates=True` (predicate escalation is already conditional on a
 non-zero exit); the `submit_task` guard enforces both. A predicate never
-stamps `before_done_ran_at` / `before_done_verified_at` — re-running a
-read-only check on crash-resume is harmless.
+stamps `before_done_ran_at` / `before_done_verified_at` — by the rule above,
+re-running it on crash-resume is harmless.
 
 **Frozen-once delayed-anchor semantics:** for `mode='delayed'`, the
 scheduler stamps `milestone_deps_satisfied_at` in a per-tick sweep the
@@ -2254,18 +2274,21 @@ of scope"): a recurring chain of act-then-done deploys has no agreed
 semantics for what re-running the action means. A future ruling can lift the
 restriction; until one exists, the rejection *is* the contract.
 
-**Exemplar** — a daily staleness check, seed link (note: no `minted_from`):
+**Exemplar** — the daily orphaned-worktree reclaim, seed link (note: no
+`minted_from`). Its predicate acts as it checks, which §6's safe-to-re-run
+rule allows because the sweep is idempotent. Its chain is documented in
+OPERATIONS.md §"Orphaned-worktree reclaim (04:00)":
 
 ```
 {
   "task_kind": "deterministic",
-  "milestone": {"mode": "dated", "at": "2026-09-01T00:00:00+00:00"},
+  "milestone": {"mode": "dated", "at": "2027-01-01T04:00:00+00:00"},
   "before_done": {
     "kind": "predicate",
-    "script": "scripts/check_reify_closure_staleness.sh",
-    "timeout_secs": 120
+    "script": "scripts/reclaim-orphaned-worktrees-predicate.sh",
+    "timeout_secs": 900
   },
-  "recurrence": {"key": "reify-closure-staleness", "interval_secs": 86400}
+  "recurrence": {"key": "orphaned-worktree-reclaim", "interval_secs": 86400}
 }
 ```
 

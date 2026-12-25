@@ -13,12 +13,15 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from _orch_helpers import HermeticMcpSession
 from _paging_statuses_session import PagingStatusesSession, numbered_statuses
+from _queued_work_rig import build_rig, dispatch, pending, running
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from _tool_reply_fixtures import json_text_result, structured_result
 from escalation.models import ParkStopTripFacts
 from shared.locking import directory_locks
-from shared.mcp_envelope import resolver_failed
+from shared.mcp_envelope import EnvelopeShape, resolver_failed
+from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY
 from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import HoldRecord
 from shared.status_paging import STATUSES_SAFE_PAGE_SIZE, StatusPagingError
@@ -53,6 +56,7 @@ from orchestrator.scheduler import (
 )
 from orchestrator.streaks import StreakCounter
 from orchestrator.task_status import ACTIVE_TASK_STATUSES
+from orchestrator.task_write import MetadataWriteFailed
 
 
 @pytest.fixture
@@ -1603,7 +1607,9 @@ class TestLockKeysFollowDeclaredFiles:
         clock = [1000.0]
         scheduler = self._scheduler_on_clock(schedulers, clock)
         row = self._row('936', ['crates/a/src/lib.rs'])
-        scheduler.update_task = AsyncMock(return_value=False)
+        scheduler.update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
+        )
         await self._requeue_onto_a_held_file(scheduler, row, clock)
         assert row['metadata'] == {'files': ['crates/a/src/lib.rs']}
 
@@ -1636,7 +1642,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1660,7 +1666,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1683,7 +1689,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1707,7 +1713,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1729,7 +1735,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1751,7 +1757,7 @@ class TestUpdateTaskMetadataSerialization:
 
         async def mock_mcp_call(url, method, payload, **kwargs):
             captured_args.append(payload)
-            return {}
+            return _wire({'id': '1', 'updated': True})
 
         monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
 
@@ -1765,157 +1771,138 @@ class TestUpdateTaskMetadataSerialization:
         assert 'append' not in arguments
 
 
-class TestUpdateTaskStructuredRejection:
-    """update_task must return False when the wire response carries a structured rejection.
+class _UpdateTaskSession:
+    """An MCP session whose ``call_tool`` answers *reply*, or raises *error*."""
 
-    The production HTTP/mcp_call path returns
-      ``{'result': {'structuredContent': {'error_type': ..., 'error': ...}, 'content': [...]}}``.
-    The old hand-rolled check read ``error_type`` off ``content`` (= ``result['result']``),
-    but the field lives one level deeper under ``structuredContent``, so it was always
-    ``None`` and a LockCharterViolation rejection was silently reported as success.
-    The fix delegates to ``parse_rejection(result)`` which correctly
-    unwraps both the ``structuredContent`` and the text-block fallback.
+    def __init__(self, reply: dict | None = None, error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self._reply = reply
+        self._error = error
+
+    async def call_tool(self, name: str, arguments: dict, *, timeout: float = 15.0) -> dict:
+        self.calls.append((name, arguments))
+        if self._error is not None:
+            raise self._error
+        assert self._reply is not None
+        return self._reply
+
+
+def _wire(payload: dict, *, structured: bool = True) -> dict:
+    result = structured_result(payload) if structured else json_text_result(payload)
+    return {'jsonrpc': '2.0', 'id': 1, 'result': result}
+
+
+class TestUpdateTaskRaisesOnAFailedWrite:
+    """Scheduler.update_task returns None when the write landed and raises MetadataWriteFailed otherwise.
+
+    A refusal arrives as a structured reply (in ``structuredContent`` or only in
+    a text block), an ``isError`` envelope, or a transport raise; each one is a
+    raise carrying its cause, so no caller can read a refused write as landed.
     """
 
-    @pytest.fixture
-    def scheduler(self) -> Scheduler:
-        config = OrchestratorConfig(max_per_module=1)
-        scheduler = Scheduler(config)
+    @staticmethod
+    def _scheduler(session: _UpdateTaskSession) -> Scheduler:
+        scheduler = Scheduler(OrchestratorConfig(max_per_module=1), mcp_session=session)
         scheduler.finish_startup()
         return scheduler
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_false_on_structured_rejection_wire_envelope(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """LockCharterViolation in structuredContent must cause update_task to return False.
-
-        Exercises the exact wire shape returned by the production HTTP path:
-        ``dispatch_tool`` returns ``{'result': {'structuredContent': {...}, 'content': [...]}}``.
-        The old ``content.get('error_type')`` was always ``None`` here (nesting bug);
-        the fix passes the full ``result`` envelope to ``parse_rejection``.
-        """
-        import json
-
-        rejection_payload = {
+    @pytest.mark.parametrize(('payload', 'structured'), [
+        ({
             'error': "metadata.files contains directory-shaped entries: ['orchestrator/']",
             'error_type': 'LockCharterViolation',
             'directory_paths': ['orchestrator/'],
-        }
-        wire_envelope = {
-            'result': {
-                'structuredContent': rejection_payload,
-                'content': [{'type': 'text', 'text': json.dumps(rejection_payload)}],
-            }
-        }
+        }, True),
+        ({'error': 'invalid metadata', 'error_type': 'ValidationError'}, False),
+        ({
+            'error': 'done_provenance_via_update_task',
+            'error_type': 'DoneProvenanceWriteAuthorityError',
+        }, True),
+    ], ids=['lock-charter-structured', 'text-block-only', 'done-provenance'])
+    async def test_a_structured_rejection_raises_carrying_the_reply(self, payload, structured):
+        scheduler = self._scheduler(_UpdateTaskSession(_wire(payload, structured=structured)))
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['orchestrator/']}, metadata_mode='merge')
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        ok = await scheduler.update_task('1', {'files': ['orchestrator/']}, metadata_mode='merge')
-        assert ok is False, (
-            'update_task must return False on a LockCharterViolation structured rejection'
-        )
-
-    @pytest.mark.asyncio
-    async def test_update_task_returns_false_on_text_block_only_rejection(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """Rejection in a text content block (no structuredContent) must return False.
-
-        Exercises the ``parse_rejection`` text-block fallback — the helper
-        parses the JSON text block when ``structuredContent`` is absent.
-        """
-        import json
-
-        rejection_payload = {'error': 'invalid metadata', 'error_type': 'ValidationError'}
-        wire_envelope = {
-            'result': {
-                'content': [{'type': 'text', 'text': json.dumps(rejection_payload)}],
-            }
-        }
-
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
-
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        ok = await scheduler.update_task('1', {'files': ['backend/']}, metadata_mode='merge')
-        assert ok is False, (
-            'update_task must return False on a text-block-only rejection envelope'
-        )
+        assert raised.value.task_id == '1'
+        assert raised.value.error_type == payload['error_type']
+        assert raised.value.rejection == payload
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_true_on_success_wire_envelope(
-        self, scheduler: Scheduler, monkeypatch
-    ):
-        """Success envelope must not be mis-classified as a rejection (regression guard).
+    async def test_an_is_error_envelope_raises_as_unreadable(self):
+        body = {
+            'jsonrpc': '2.0', 'id': 1,
+            'result': {'isError': True, 'content': [{'type': 'text', 'text': 'Error: backend refused'}]},
+        }
+        scheduler = self._scheduler(_UpdateTaskSession(body))
 
-        Uses the *actual* ``update_task`` success structuredContent shape produced by
-        ``sqlite_task_backend.update_task`` — ``{'id', 'message', 'updated', 'updated_task'}``.
-        This is more than a proxy: it pins that no field in the real production envelope
-        (``updated``, ``updated_task``, etc.) is accidentally treated as a rejection signal
-        by ``parse_rejection``.
-        """
-        import json
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['x.py']}, metadata_mode='merge')
 
-        # Real structuredContent shape from sqlite_task_backend.update_task (line ~928):
-        # {'id': task_id, 'message': 'Task <id> updated', 'updated': True, 'updated_task': ...}
-        # No 'error' / 'error_type' keys — parse_rejection must return None.
-        success_payload = {
+        assert raised.value.envelope is not None
+        assert raised.value.envelope.shape is EnvelopeShape.IS_ERROR
+        assert 'backend refused' in raised.value.reason
+
+    @pytest.mark.asyncio
+    async def test_a_transport_raise_is_a_transport_failure(self):
+        down = ConnectionError('fused-memory is down')
+        scheduler = self._scheduler(_UpdateTaskSession(error=down))
+
+        with pytest.raises(MetadataWriteFailed) as raised:
+            await scheduler.update_task('1', {'files': ['x.py']}, metadata_mode='merge')
+
+        assert raised.value.transport is down
+
+    @pytest.mark.asyncio
+    async def test_a_landed_write_returns_none(self):
+        success = {
             'id': '1',
             'message': 'Task 1 updated',
             'updated': True,
             'updated_task': {
-                'id': '1',
-                'title': 'test task',
-                'status': 'in-progress',
-                'dependencies': [],
-                'metadata': {'files': ['backend/src/main.py']},
+                'id': '1', 'title': 'test task', 'status': 'in-progress',
+                'dependencies': [], 'metadata': {'files': ['backend/src/main.py']},
             },
         }
-        wire_envelope = {
-            'result': {
-                'structuredContent': success_payload,
-                'content': [{'type': 'text', 'text': json.dumps(success_payload)}],
-            }
-        }
+        session = _UpdateTaskSession(_wire(success))
+        scheduler = self._scheduler(session)
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        result = await scheduler.update_task(
+            '1', {'files': ['backend/src/main.py']}, metadata_mode='merge',
+        )
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
+        assert result is None
+        [(name, _arguments)] = session.calls
+        assert name == 'update_task'
 
-        ok = await scheduler.update_task('1', {'files': ['backend/src/main.py']}, metadata_mode='merge')
-        assert ok is True, 'update_task must return True on a success envelope'
+
+class TestLandingScopedResetSurvivesARefusal:
+    """mark_done's landing-scoped metadata reset is best-effort: a refusal is logged, never raised."""
 
     @pytest.mark.asyncio
-    async def test_update_task_returns_false_and_logs_on_is_error_envelope(
-        self, scheduler: Scheduler, monkeypatch, caplog
-    ):
-        """A tool that reports its own failure through isError must not read as success."""
-        wire_envelope = {
-            'result': {
-                'isError': True,
-                'content': [{'type': 'text', 'text': 'Error: backend refused'}],
-            }
-        }
+    async def test_a_refused_reset_warns_naming_the_task_and_keys(self, caplog, monkeypatch):
+        scheduler = Scheduler(OrchestratorConfig())
+        scheduler.finish_startup()
+        monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock())
+        monkeypatch.setattr(scheduler, 'get_task', AsyncMock(
+            return_value={'id': '42', 'metadata': {MERGE_CARRIER_HOLD_KEY: True}},
+        ))
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
+            side_effect=MetadataWriteFailed.refused('42', {'error': 'no', 'error_type': 'X'}),
+        ))
 
-        async def mock_mcp_call(url, method, payload, **kwargs):
-            return wire_envelope
+        with caplog.at_level(logging.WARNING, logger='orchestrator.scheduler'):
+            await scheduler.mark_done('42', kind='merged', sha='abc123')
 
-        monkeypatch.setattr('orchestrator.scheduler.mcp_call', mock_mcp_call)
-
-        with caplog.at_level(logging.ERROR, logger='orchestrator.scheduler'):
-            ok = await scheduler.update_task('1', {'files': ['x.py']}, metadata_mode='merge')
-
-        assert ok is False
-        assert any(
-            r.levelno == logging.ERROR and 'backend refused' in r.getMessage()
-            for r in caplog.records
-        )
+        [warned] = [
+            r for r in caplog.records
+            if r.levelno == logging.WARNING
+            and '42' in r.getMessage()
+            and MERGE_CARRIER_HOLD_KEY in r.getMessage()
+        ]
+        assert 'X: no' in warned.getMessage()
+        assert warned.exc_info is None, 'a refusal is routine, not a crash: no traceback'
 
 
 class TestRequeueCooldown:
@@ -4547,8 +4534,8 @@ class TestBlastRadiusRefinement:
         }, f'set_to_plan event payload mismatch; got {ev[1]["data"]}'
 
     @pytest.mark.asyncio
-    async def test_persist_failure_marks_event_not_persisted(self, scheduler: Scheduler):
-        """When update_task returns False, handle_blast_radius_expansion must still
+    async def test_persist_failure_marks_event_not_persisted(self, scheduler: Scheduler, monkeypatch):
+        """When update_task refuses the write, handle_blast_radius_expansion must still
         return True (in-memory narrowing applied) and emit set_to_plan with persisted=False.
         """
         lt = scheduler.lock_table
@@ -4556,7 +4543,9 @@ class TestBlastRadiusRefinement:
         scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
             return_value={'id': '936', 'metadata': {}}
         )
-        scheduler.update_task = AsyncMock(return_value=False)  # type: ignore[method-assign]
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(
+            side_effect=MetadataWriteFailed.refused('936', {'error': 'no', 'error_type': 'X'}),
+        ))
 
         ok = await scheduler.handle_blast_radius_expansion(
             '936',
@@ -4577,7 +4566,7 @@ class TestBlastRadiusRefinement:
         ]
         assert len(set_to_plan_events) == 1
         assert set_to_plan_events[0][1]['data']['persisted'] is False, (
-            'persisted must be False when update_task returns False'
+            'persisted must be False when update_task refuses the write'
         )
 
     @pytest.mark.asyncio
@@ -4728,13 +4717,26 @@ class TestBlastRadiusRequeueEmitsRelease:
     docstring.  These tests pin its observable consequences.
     """
 
-    @pytest.fixture
-    def scheduler(self) -> Scheduler:
-        config = OrchestratorConfig(max_per_module=1, lock_depth=4)
+    @staticmethod
+    def _build_scheduler(*, lock_depth: int = 4) -> Scheduler:
+        config = OrchestratorConfig(max_per_module=1, lock_depth=lock_depth)
         event_store = _RecordingEventStore()
         sched = Scheduler(config, event_store=event_store)  # type: ignore[arg-type]
         sched.finish_startup()
         return sched
+
+    @pytest.fixture
+    def scheduler(self) -> Scheduler:
+        return self._build_scheduler()
+
+    @staticmethod
+    def _stub_task_store(scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The store reads and writes the requeue makes, mocked for hermeticity (no network I/O)."""
+        monkeypatch.setattr(
+            scheduler, 'get_task', AsyncMock(return_value={'id': '936', 'metadata': {}})
+        )
+        monkeypatch.setattr(scheduler, 'update_task', AsyncMock(return_value=True))
+        monkeypatch.setattr(scheduler, 'set_task_status', AsyncMock(return_value=None))
 
     # Task '936' holds lib.rs while 'other' holds the conformance.rs it needs,
     # so try_acquire_additional must fail and drive the requeue branch.
@@ -4743,7 +4745,7 @@ class TestBlastRadiusRequeueEmitsRelease:
     NEEDED = 'crates/reify-compiler/src/conformance.rs'
 
     @staticmethod
-    def _arrange_contention(scheduler: Scheduler) -> None:
+    def _arrange_contention(scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch) -> None:
         lt = scheduler.lock_table
         assert lt.try_acquire(
             '936', [TestBlastRadiusRequeueEmitsRelease.HELD]
@@ -4751,33 +4753,58 @@ class TestBlastRadiusRequeueEmitsRelease:
         assert lt.try_acquire(
             'other', [TestBlastRadiusRequeueEmitsRelease.NEEDED]
         )
-        # Mocked for hermeticity (no network I/O), as the sibling class does.
-        scheduler.get_task = AsyncMock(  # type: ignore[method-assign]
-            return_value={'id': '936', 'metadata': {}}
-        )
-        scheduler.update_task = AsyncMock(return_value=True)  # type: ignore[method-assign]
-        scheduler.set_task_status = AsyncMock(return_value=None)  # type: ignore[method-assign]
+        TestBlastRadiusRequeueEmitsRelease._stub_task_store(scheduler, monkeypatch)
 
     @staticmethod
-    async def _requeue(scheduler: Scheduler) -> BlastRadiusResult:
+    async def _dispatch_into_contention(
+        scheduler: Scheduler, schedulers: Schedulers, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """'936' starts through ``acquire_next`` holding HELD, then the contention is arranged.
+
+        The tick is why the scheduler is owned: a ticked Scheduler must be
+        closed (``_scheduler_owner.py``).
+        """
+        schedulers.own(scheduler)
+        row = {
+            'id': '936',
+            'title': 'blast-radius requeue',
+            'status': 'pending',
+            'dependencies': [],
+            'metadata': {'files': [TestBlastRadiusRequeueEmitsRelease.HELD]},
+        }
+        monkeypatch.setattr(scheduler, 'get_tasks', AsyncMock(return_value=[row]))
+        assignment = await scheduler.acquire_next()
+        assert assignment is not None and assignment.task_id == '936', assignment
+        TestBlastRadiusRequeueEmitsRelease._arrange_contention(scheduler, monkeypatch)
+
+    @staticmethod
+    async def _requeue(
+        scheduler: Scheduler, *, needed: list[str] | None = None
+    ) -> BlastRadiusResult:
         return await scheduler.handle_blast_radius_expansion(
             '936',
             current=[TestBlastRadiusRequeueEmitsRelease.HELD],
-            needed=[TestBlastRadiusRequeueEmitsRelease.NEEDED],
+            needed=(
+                [TestBlastRadiusRequeueEmitsRelease.NEEDED]
+                if needed is None else needed
+            ),
         )
 
     @staticmethod
-    def _lock_released_events(scheduler: Scheduler) -> list[tuple[str, dict]]:
+    def _events(
+        scheduler: Scheduler, event_type: EventType, *, task_id: str | None = None
+    ) -> list[tuple[str, dict]]:
         event_store = scheduler.event_store
         assert event_store is not None
         return [
             e for e in event_store.events  # type: ignore[attr-defined]
-            if e[0] == str(EventType.lock_released)
+            if e[0] == str(event_type)
+            and (task_id is None or e[1]['task_id'] == task_id)
         ]
 
     @pytest.mark.asyncio
     async def test_lock_released_payload_carries_held_modules(
-        self, scheduler: Scheduler
+        self, scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch
     ):
         """The requeue emits exactly one lock_released, naming the modules the
         task actually held.
@@ -4785,7 +4812,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         An empty/missing `modules` list is the stuck-lock artifact: a consumer
         pairing lock_acquired with lock_released can never close the hold.
         """
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         depth = scheduler.config.lock_depth
         expected = [normalize_lock(self.HELD, depth)]
 
@@ -4795,7 +4822,7 @@ class TestBlastRadiusRequeueEmitsRelease:
             'a healthy conflict requeue re-pends the row, so it carries no '
             f're-pend error; got {result!r}'
         )
-        released = self._lock_released_events(scheduler)
+        released = self._events(scheduler, EventType.lock_released)
         assert len(released) == 1, (
             'the blast-radius requeue must emit exactly one lock_released '
             f'(routing through Scheduler.release); got {released}'
@@ -4807,32 +4834,49 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        'status_write_error',
+        [None, RuntimeError('backend unreachable')],
+        ids=['healthy', 'dead_write'],
+    )
     async def test_teardown_release_after_requeue_still_emits_exactly_once(
-        self, scheduler: Scheduler
+        self,
+        scheduler: Scheduler,
+        status_write_error: RuntimeError | None,
+        monkeypatch: pytest.MonkeyPatch,
     ):
-        """Exactly one lock_released per acquire across requeue AND teardown.
+        """Exactly one lock_released per acquire across requeue AND teardown, on both arms.
 
-        The requeue returns False, and the workflow then runs its ordinary
-        slot-exit ``scheduler.release(task_id)``.  That second call must find
-        nothing held and stay silent, so a consumer pairing lock_acquired with
+        The requeue returns a not-applied ``BlastRadiusResult``, and the
+        harness then runs its unconditional slot-exit
+        ``scheduler.release(task_id)``.  That second call must find nothing
+        held and stay silent, so a consumer pairing lock_acquired with
         lock_released sees exactly one close — not two, and (the bypass's
         actual failure mode, where the emptied _held made *both* releases
         silent) not zero.
         """
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
+        if status_write_error is not None:
+            monkeypatch.setattr(
+                scheduler,
+                'set_task_status',
+                AsyncMock(side_effect=status_write_error),
+            )
         depth = scheduler.config.lock_depth
         expected = [normalize_lock(self.HELD, depth)]
 
         ok = await self._requeue(scheduler)
         assert ok.applied is False
 
-        # The teardown release the workflow runs when the slot exits.
+        released = self._events(scheduler, EventType.lock_released, task_id='936')
+        assert len(released) == 1, (
+            f'the requeue itself must close the hold exactly once; got {released}'
+        )
+
+        # The teardown release the harness runs when the slot exits.
         scheduler.release('936')
 
-        released = [
-            e for e in self._lock_released_events(scheduler)
-            if e[1]['task_id'] == '936'
-        ]
+        released = self._events(scheduler, EventType.lock_released, task_id='936')
         assert len(released) == 1, (
             'requeue + teardown must close the hold exactly once; got '
             f'{released}'
@@ -4843,61 +4887,231 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
-    async def test_status_write_failure_keeps_locks_held_and_silent(
-        self, scheduler: Scheduler
+    async def test_status_write_failure_still_releases_through_the_single_writer(
+        self,
+        scheduler: Scheduler,
+        schedulers: Schedulers,
+        monkeypatch: pytest.MonkeyPatch,
     ):
-        """The complementary half of INV-6: a failed status write must NOT
-        release.
+        """A dead pending write still releases, through ``Scheduler.release``, after the write was attempted.
 
-        When ``set_task_status`` exhausts its retries the branch early-returns
-        with the locks deliberately still held, so the modules stay reserved
-        for a task that is still nominally in-progress and the next reconcile
-        can revert it.  Since the reroute this is the *only* path that leaves
-        the task dispatched-and-locked, so a refactor that hoisted the release
-        above the try/except — or added one inside the handler — would
-        silently free locks under a running task.
+        The slot is about to end and would release anyway
+        (``slot_lease.py::SlotLease.release``); why the scheduler releases now
+        rather than keeping the locks is docs/task-escalation-state-spec.md §8 E6.
         """
-        self._arrange_contention(scheduler)
+        await self._dispatch_into_contention(scheduler, schedulers, monkeypatch)
+        # Non-vacuity: the dispatch made '936' a live claimant, so the
+        # not-held assertions below are the requeue's doing.
+        assert scheduler.is_actively_held('936'), 'the dispatch must hold 936'
+        assert '936' in scheduler.held_task_ids(), 'the dispatch must hold 936'
+        depth = scheduler.config.lock_depth
         dead = RuntimeError('backend unreachable')
-        scheduler.set_task_status = AsyncMock(  # type: ignore[method-assign]
-            side_effect=dead
-        )
-        scheduler._dispatched.add('936')
-        scheduler._dispatched_priority['936'] = 'medium'
+        order: list[str] = []
+
+        def _note_status_then_die(*_args, **_kwargs) -> None:
+            order.append('status')
+            raise dead
+
+        status_write = AsyncMock(side_effect=_note_status_then_die)
+        monkeypatch.setattr(scheduler, 'set_task_status', status_write)
+        event_store = scheduler.event_store
+        assert event_store is not None
+        real_emit = event_store.emit
+
+        def _spy_emit(event_type, **kwargs) -> int | None:
+            if str(event_type) == str(EventType.lock_released):
+                order.append('release')
+            return real_emit(event_type, **kwargs)
+
+        monkeypatch.setattr(event_store, 'emit', _spy_emit)
 
         result = await self._requeue(scheduler)
 
-        assert result.applied is False
+        assert result == BlastRadiusResult(applied=False, repend_error=dead), (
+            f'a dead pending write is a not-applied result carrying it; got {result!r}'
+        )
         assert result.repend_error is dead, (
             'the dead pending write must come back as the exact error, so the '
             'workflow can report it to its run()-exit write-failure ledger; '
             f'got {result!r}'
         )
         # Non-vacuity: the branch under test is only reached if the status
-        # write was actually attempted (and raised) — without this the
-        # still-held / still-dispatched assertions below would also pass if
-        # the requeue had bailed out earlier for an unrelated reason.
-        assert scheduler.set_task_status.await_count == 1, (  # type: ignore[attr-defined]
+        # write was actually attempted (and raised).
+        assert status_write.await_count == 1, (
             'the status write must have been attempted and raised; got '
-            f'{scheduler.set_task_status.await_count} awaits'  # type: ignore[attr-defined]
+            f'{status_write.await_count} awaits'
         )
-        assert scheduler.lock_table.is_held('936'), (
-            'locks must stay held when the status write fails, else another '
-            'task claims the modules of a still-in-progress task'
+        assert scheduler.is_actively_held('936') is False, (
+            'kept locks or a kept dispatch guard read as a live claimant to '
+            'TaskGroundTruth._resolve_live_claimant, so the stranded sweep '
+            'would leave the row until restart'
         )
-        assert self._lock_released_events(scheduler) == [], (
-            'no lock_released may be emitted on the status-write-failed path'
+        assert '936' not in scheduler.held_task_ids(), (
+            'held_task_ids feeds the claimant lease; a kept hold would keep '
+            'stamping the row as owned by this process'
         )
-        assert '936' in scheduler._dispatched, (
-            'the task stays dispatched for reconcile to recover'
+        released = self._events(scheduler, EventType.lock_released, task_id='936')
+        assert len(released) == 1, (
+            'the dead-write arm must close the hold exactly once, through '
+            f'Scheduler.release; got {released}'
         )
-        assert '936' not in scheduler._requeue_until, (
-            'no requeue happened, so no cooldown may be armed'
+        assert released[0][1]['data'].get('modules') == [
+            normalize_lock(self.HELD, depth)
+        ], f'lock_released must carry the held modules; got {released[0][1]["data"]}'
+        assert order.index('status') < order.index('release'), (
+            'the pending write must be attempted before the release (INV-6); '
+            f'got {order}'
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ('status_write_error', 'repended', 'rendered_error'),
+        [
+            (None, True, None),
+            (
+                RuntimeError('backend unreachable'),
+                False,
+                'RuntimeError: backend unreachable',
+            ),
+        ],
+        ids=['healthy', 'dead_write'],
+    )
+    @pytest.mark.parametrize(
+        ('needed', 'requested'),
+        [([NEEDED], [NEEDED]), ([HELD, NEEDED], [NEEDED])],
+        ids=['shift', 'widen'],
+    )
+    async def test_conflict_requeue_event_tells_the_arms_apart(
+        self,
+        scheduler: Scheduler,
+        needed: list[str],
+        requested: list[str],
+        status_write_error: RuntimeError | None,
+        repended: bool,
+        rendered_error: str | None,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """Every acquire-failure requeue leaves one blast_radius_requeue row, whose ``repended`` names the arm.
+
+        On the widen the task already holds part of what it needs, so
+        ``modules`` (the whole needed set) and ``requested`` (what the
+        refused acquire asked for) differ.
+        """
+        self._arrange_contention(scheduler, monkeypatch)
+        if status_write_error is not None:
+            monkeypatch.setattr(
+                scheduler,
+                'set_task_status',
+                AsyncMock(side_effect=status_write_error),
+            )
+        depth = scheduler.config.lock_depth
+
+        await self._requeue(scheduler, needed=needed)
+
+        rows = self._events(scheduler, EventType.blast_radius_requeue, task_id='936')
+        assert len(rows) == 1, (
+            f'one blast_radius_requeue row per conflict requeue; got {rows}'
+        )
+        assert rows[0][1]['data'] == {
+            'modules': sorted(normalize_lock(m, depth) for m in needed),
+            'requested': [normalize_lock(m, depth) for m in requested],
+            'persisted': True,
+            'repended': repended,
+            'repend_error': rendered_error,
+            'contested': {self.NEEDED: 'other'},
+        }
+
+    @pytest.mark.asyncio
+    async def test_conflict_requeue_event_records_a_files_persist_that_did_not_land(
+        self, scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch
+    ):
+        """``persisted`` is False when the metadata.files write is refused; the requeue still re-pends and releases."""
+        self._arrange_contention(scheduler, monkeypatch)
+        monkeypatch.setattr(
+            scheduler,
+            'update_task',
+            AsyncMock(
+                side_effect=MetadataWriteFailed.refused(
+                    '936', {'error': 'no', 'error_type': 'X'}
+                )
+            ),
+        )
+        depth = scheduler.config.lock_depth
+
+        result = await self._requeue(scheduler)
+
+        assert result == BlastRadiusResult(applied=False), result
+        rows = self._events(scheduler, EventType.blast_radius_requeue, task_id='936')
+        assert [row[1]['data'] for row in rows] == [{
+            'modules': [normalize_lock(self.NEEDED, depth)],
+            'requested': [normalize_lock(self.NEEDED, depth)],
+            'persisted': False,
+            'repended': True,
+            'repend_error': None,
+            'contested': {self.NEEDED: 'other'},
+        }]
+
+    @pytest.mark.asyncio
+    async def test_conflict_requeue_event_is_recorded_on_the_sealed_only_arm(
+        self, schedulers: Schedulers, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A widening only sealed attempts refuse requeues uncounted, and still leaves its blast_radius_requeue row."""
+        rig = build_rig(schedulers, tmp_path, monkeypatch)
+        rig.sealed('S', 'g.py')
+        await dispatch(rig, pending('N', 'a.py'), running('S', 'g.py'))
+        monkeypatch.setattr(
+            rig.scheduler, 'get_task', AsyncMock(return_value=running('N', 'a.py'))
+        )
+        monkeypatch.setattr(rig.scheduler, 'update_task', AsyncMock(return_value=None))
+
+        result = await rig.scheduler.handle_blast_radius_expansion(
+            'N', ['a.py'], ['a.py', 'g.py'], persist_files=['a.py', 'g.py'],
+        )
+
+        assert result == BlastRadiusResult(
+            applied=False, counts_against_requeue_cap=False
+        ), result
+        rows = [
+            event['data']
+            for event in rig.store.fetch_events_by_type(EventType.blast_radius_requeue)
+            if event['task_id'] == 'N'
+        ]
+        assert rows == [{
+            'modules': ['a.py', 'g.py'],
+            'requested': ['g.py'],
+            'persisted': True,
+            'repended': True,
+            'repend_error': None,
+            'contested': {'g.py': 'S'},
+        }]
+
+    @pytest.mark.asyncio
+    async def test_a_coarse_key_conflict_names_each_requested_file_under_it(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """``contested`` is keyed by the persisted FILE paths, not by the lock key that refused them."""
+        scheduler = self._build_scheduler(lock_depth=2)
+        assert scheduler.lock_table.try_acquire('936', ['pkg/a/y.py'])
+        assert scheduler.lock_table.try_acquire('other', ['pkg/b/x.py'])
+        self._stub_task_store(scheduler, monkeypatch)
+        files = ['pkg/a/y.py', 'pkg/b/x.py', 'pkg/b/z.py']
+
+        result = await scheduler.handle_blast_radius_expansion(
+            '936', current=['pkg/a/y.py'], needed=files, persist_files=list(files),
+        )
+
+        assert result == BlastRadiusResult(applied=False), result
+        rows = self._events(scheduler, EventType.blast_radius_requeue, task_id='936')
+        assert len(rows) == 1, rows
+        assert rows[0][1]['data']['requested'] == ['pkg/b']
+        assert rows[0][1]['data']['contested'] == {
+            'pkg/b/x.py': 'other',
+            'pkg/b/z.py': 'other',
+        }
+
+    @pytest.mark.asyncio
     async def test_status_write_precedes_lock_release(
-        self, scheduler: Scheduler
+        self, scheduler: Scheduler, monkeypatch: pytest.MonkeyPatch
     ):
         """INV-6: the status write stays AHEAD of the release.
 
@@ -4906,7 +5120,7 @@ class TestBlastRadiusRequeueEmitsRelease:
         above the status write fails here instead of silently letting an
         observer see a freed lock on a still-in-progress task.
         """
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         order: list[str] = []
 
         def _note_status(*_args, **_kwargs) -> None:
@@ -4940,7 +5154,9 @@ class TestBlastRadiusRequeueEmitsRelease:
         )
 
     @pytest.mark.asyncio
-    async def test_requeue_clears_dispatch_guard_and_arms_cooldown(self):
+    async def test_requeue_clears_dispatch_guard_and_arms_cooldown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
         """The reroute also restores the dispatch-guard clear and arms the
         existing anti-hot-loop requeue cooldown.
 
@@ -4955,7 +5171,7 @@ class TestBlastRadiusRequeueEmitsRelease:
             time_source=lambda: clock[0],
         )
         scheduler.finish_startup()
-        self._arrange_contention(scheduler)
+        self._arrange_contention(scheduler, monkeypatch)
         # Model a live dispatch that the requeue must retract.
         scheduler._dispatched.add('936')
         scheduler._dispatched_priority['936'] = 'medium'
@@ -5211,7 +5427,7 @@ class TestSchedulerMcpSessionDI:
 
     @pytest.mark.asyncio
     async def test_update_task_routes_through_stub(self):
-        """update_task returns True (non-error envelope) via the stub without calling mcp_call."""
+        """update_task returns None (a landed write) via the stub without calling mcp_call."""
         stub = _StubMcpSession()
         cfg = OrchestratorConfig()
         sched = Scheduler(cfg, mcp_session=stub)
@@ -5219,9 +5435,9 @@ class TestSchedulerMcpSessionDI:
         no_http = AsyncMock(side_effect=AssertionError('HTTP path must not be used when mcp_session is injected'))
 
         with patch('orchestrator.scheduler.mcp_call', new=no_http):
-            ok = await sched.update_task('77', {'modules': ['foo']}, metadata_mode='merge')
+            result = await sched.update_task('77', {'modules': ['foo']}, metadata_mode='merge')
 
-        assert ok is True
+        assert result is None
         no_http.assert_not_called()
 
     @pytest.mark.asyncio
@@ -6294,345 +6510,6 @@ class TestOverrideEventEmission:
         )
         ev3 = override_events_after_tick3[0]
         assert ev3[1]['task_id'] == 'A'
-
-    @pytest.mark.asyncio
-    async def test_pin_unpin_and_reorder_events(self, schedulers: Schedulers, tmp_path):
-        """Diff-detect fires task_pinned, task_unpinned, and pin_queue_reordered events.
-
-        Tick 1: pin A → task_pinned for A (pin_order=1).
-        Tick 2: pin B → task_pinned for B (pin_order=2).
-        Tick 3: reorder [B, A] → pin_queue_reordered with new_order=['B','A'].
-        Tick 4: unpin A → task_unpinned for A.
-        """
-        from shared.scheduler_overrides import OverrideStore
-
-        from orchestrator.event_store import EventType
-
-        config = OrchestratorConfig(max_per_module=1)
-        event_store = _RecordingEventStore()
-        store = OverrideStore(tmp_path / 'o.db')
-
-        scheduler = schedulers.own(Scheduler(
-            config, override_store=store, event_store=event_store,
-            mcp_session=HermeticMcpSession(),
-        ))
-        scheduler.finish_startup()
-        scheduler._project_root = '/proj'
-
-        # Pre-hold all modules so no task can dispatch (focus is purely on events).
-        scheduler.lock_table._held['seed'] = {'a/src', 'b/src'}
-        scheduler._dispatched.add('seed')
-
-        task_a = {
-            'id': 'A', 'title': 'Task A', 'status': 'pending',
-            'dependencies': [], 'metadata': {'files': ['a/src']}, 'priority': 'medium',
-        }
-        task_b = {
-            'id': 'B', 'title': 'Task B', 'status': 'pending',
-            'dependencies': [], 'metadata': {'files': ['b/src']}, 'priority': 'medium',
-        }
-
-        def events_of_type(et):
-            return [e for e in event_store.events if e[0] == et.value]
-
-        # Seed tick: initialise the override snapshot so that the subsequent
-        # ticks can diff-detect changes.  On the very first tick the scheduler
-        # skips diff-emit (Suggestion 3 — restart semantics) and seeds the
-        # snapshot as empty.  All real assertions start from tick 1 onwards.
-        scheduler.get_tasks = AsyncMock(return_value=[task_a, task_b])
-        await scheduler.acquire_next()
-        assert events_of_type(EventType.task_pinned) == [], 'Seed tick must emit no events'
-
-        # Tick 1: pin A (auto pin_order=1)
-        store.set_override('/proj', 'A', pinned=True)
-        scheduler.get_tasks = AsyncMock(return_value=[task_a])
-        await scheduler.acquire_next()
-
-        pinned_after_t1 = events_of_type(EventType.task_pinned)
-        assert len(pinned_after_t1) == 1, f'Expected 1 task_pinned after tick 1, got {pinned_after_t1}'
-        assert pinned_after_t1[0][1]['task_id'] == 'A'
-        assert pinned_after_t1[0][1]['data'].get('pin_order') == 1
-
-        # Tick 2: pin B (auto pin_order=2)
-        store.set_override('/proj', 'B', pinned=True)
-        scheduler.get_tasks = AsyncMock(return_value=[task_a, task_b])
-        await scheduler.acquire_next()
-
-        pinned_after_t2 = events_of_type(EventType.task_pinned)
-        assert len(pinned_after_t2) == 2, f'Expected 2 task_pinned events after tick 2, got {pinned_after_t2}'
-        b_pinned = [e for e in pinned_after_t2 if e[1]['task_id'] == 'B']
-        assert len(b_pinned) == 1
-        assert b_pinned[0][1]['data'].get('pin_order') == 2
-
-        # Tick 3: reorder to [B, A]
-        store.reorder_pin_queue('/proj', ['B', 'A'])
-        await scheduler.acquire_next()
-
-        reorder_events = events_of_type(EventType.pin_queue_reordered)
-        assert len(reorder_events) == 1, f'Expected 1 pin_queue_reordered event, got {reorder_events}'
-        assert reorder_events[0][1]['data'].get('new_order') == ['B', 'A']
-
-        # Tick 4: unpin A
-        store.clear_override('/proj', 'A', field='pinned')
-        await scheduler.acquire_next()
-
-        unpinned_events = events_of_type(EventType.task_unpinned)
-        assert len(unpinned_events) == 1, f'Expected 1 task_unpinned event, got {unpinned_events}'
-        assert unpinned_events[0][1]['task_id'] == 'A'
-
-    @pytest.mark.asyncio
-    async def test_adding_pin_does_not_emit_pin_queue_reordered(self, schedulers: Schedulers, tmp_path):
-        """Adding a new pin fires task_pinned but NOT pin_queue_reordered.
-
-        pin_queue_reordered is reserved for pure reorder operations (where
-        existing pinned tasks shift position).  Pinning a new task is already
-        fully described by task_pinned; emitting pin_queue_reordered on top
-        would be redundant noise for downstream consumers.
-        """
-        from shared.scheduler_overrides import OverrideStore
-
-        from orchestrator.event_store import EventType
-
-        config = OrchestratorConfig(max_per_module=1)
-        event_store = _RecordingEventStore()
-        store = OverrideStore(tmp_path / 'o.db')
-
-        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
-
-        schedulers.own(scheduler)
-        scheduler.finish_startup()
-        scheduler._project_root = '/proj'
-        scheduler.lock_table._held['seed'] = {'a/src', 'b/src'}
-        scheduler._dispatched.add('seed')
-
-        task_a = _pending_task('A', priority='medium', files=['a/src'])
-        task_b = _pending_task('B', priority='medium', files=['b/src'])
-
-        # Seed tick: initialise snapshot (no overrides yet).
-        scheduler.get_tasks = AsyncMock(return_value=[task_a, task_b])
-        await scheduler.acquire_next()
-
-        # Pin A (first pin) — must emit task_pinned but NOT pin_queue_reordered.
-        store.set_override('/proj', 'A', pinned=True)
-        await scheduler.acquire_next()
-
-        reorder_after_add = [
-            e for e in event_store.events
-            if e[0] == EventType.pin_queue_reordered.value
-        ]
-        assert reorder_after_add == [], (
-            'Adding a new pin must not emit pin_queue_reordered; '
-            f'got: {reorder_after_add}'
-        )
-        pinned_events = [
-            e for e in event_store.events if e[0] == EventType.task_pinned.value
-        ]
-        assert len(pinned_events) == 1
-        assert pinned_events[0][1]['task_id'] == 'A'
-
-        # Pin B (second pin) — again must emit task_pinned but NOT pin_queue_reordered.
-        store.set_override('/proj', 'B', pinned=True)
-        scheduler.get_tasks = AsyncMock(return_value=[task_a, task_b])
-        await scheduler.acquire_next()
-
-        reorder_after_second_add = [
-            e for e in event_store.events
-            if e[0] == EventType.pin_queue_reordered.value
-        ]
-        assert reorder_after_second_add == [], (
-            'Adding a second pin must not emit pin_queue_reordered'
-        )
-
-    @pytest.mark.asyncio
-    async def test_unpinning_does_not_emit_pin_queue_reordered(self, tmp_path):
-        """Removing a pin fires task_unpinned but NOT pin_queue_reordered.
-
-        The pin removal changes the effective queue order (remaining tasks may
-        implicitly shift), but the change is already described by task_unpinned.
-        Consumers that need the updated order can re-query get_pin_queue.
-        """
-        from shared.scheduler_overrides import OverrideStore
-
-        from orchestrator.event_store import EventType
-
-        config = OrchestratorConfig(max_per_module=1)
-        event_store = _RecordingEventStore()
-        store = OverrideStore(tmp_path / 'o.db')
-
-        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
-        scheduler.finish_startup()
-        scheduler._project_root = '/proj'
-        scheduler.lock_table._held['seed'] = {'a/src', 'b/src'}
-        scheduler._dispatched.add('seed')
-
-        task_a = _pending_task('A', priority='medium', files=['a/src'])
-        task_b = _pending_task('B', priority='medium', files=['b/src'])
-
-        # Set up A and B as pinned, then seed the snapshot so both appear as
-        # pre-existing (no spurious events on the seed tick).
-        store.set_override('/proj', 'A', pinned=True, pin_order=1)
-        store.set_override('/proj', 'B', pinned=True, pin_order=2)
-        scheduler.get_tasks = AsyncMock(return_value=[task_a, task_b])
-        await scheduler.acquire_next()  # seed tick — no events expected
-
-        # Unpin A → must emit task_unpinned but NOT pin_queue_reordered.
-        store.clear_override('/proj', 'A', field='pinned')
-        await scheduler.acquire_next()
-
-        reorder_after_unpin = [
-            e for e in event_store.events
-            if e[0] == EventType.pin_queue_reordered.value
-        ]
-        assert reorder_after_unpin == [], (
-            'Unpinning must not emit pin_queue_reordered; '
-            f'got: {reorder_after_unpin}'
-        )
-        unpinned_events = [
-            e for e in event_store.events if e[0] == EventType.task_unpinned.value
-        ]
-        assert len(unpinned_events) == 1
-        assert unpinned_events[0][1]['task_id'] == 'A'
-
-    @pytest.mark.asyncio
-    async def test_pin_order_recomposition_contract(self, schedulers: Schedulers, tmp_path):
-        """Executable contract: event-only recomposition equals OverrideStore.get_pin_queue.
-
-        Drives a mixed sequence through acquire_next():
-          seed → pin A → pin B → reorder [B,A] → unpin A → pin C
-
-        Asserts three invariants of the decided Path-A contract (task 1290):
-
-        (a) NO pin_queue_reordered event is emitted on add ticks (pin A, pin B,
-            pin C) or the remove tick (unpin A) — the change is already fully
-            described by task_pinned / task_unpinned.
-        (b) EXACTLY ONE pin_queue_reordered event is emitted across the whole
-            sequence — on the pure-reorder tick (reorder [B,A]) — and its
-            data['new_order'] carries the complete post-reorder ordering ['B','A'].
-        (c) Recomposing pin order solely from the three event types —
-            task_pinned (append), task_unpinned (remove), pin_queue_reordered
-            (replace with new_order) — applied in emission order produces the
-            same ordering as OverrideStore.get_pin_queue('/proj').  This is the
-            executable proof that the documented consumer strategy is correct.
-
-        This test asserts on emitted events and snapshot output only (pure
-        runtime behavior).  It never inspects docstrings or comment text.
-        Net-new coverage: existing tests assert pin events individually but
-        never the recomposition-equals-snapshot invariant.
-        """
-        from shared.scheduler_overrides import OverrideStore
-
-        from orchestrator.event_store import EventType
-
-        config = OrchestratorConfig(max_per_module=1)
-        event_store = _RecordingEventStore()
-        store = OverrideStore(tmp_path / 'o.db')
-
-        scheduler = Scheduler(config, override_store=store, event_store=event_store)  # type: ignore[arg-type]
-
-        schedulers.own(scheduler)
-        scheduler.finish_startup()
-        scheduler._project_root = '/proj'
-
-        # Pre-hold all module files so nothing dispatches — focus is on events.
-        scheduler.lock_table._held['seed'] = {'a/src', 'b/src', 'c/src'}
-        scheduler._dispatched.add('seed')
-
-        task_a = _pending_task('A', priority='medium', files=['a/src'])
-        task_b = _pending_task('B', priority='medium', files=['b/src'])
-        task_c = _pending_task('C', priority='medium', files=['c/src'])
-
-        scheduler.get_tasks = AsyncMock(return_value=[task_a, task_b, task_c])
-
-        def count_events(et: EventType) -> int:
-            return sum(1 for e in event_store.events if e[0] == et.value)
-
-        # Seed tick: initialise the override snapshot; no overrides exist yet
-        # so no events should fire.  Subsequent ticks diff-detect from this
-        # baseline.
-        await scheduler.acquire_next()
-        assert count_events(EventType.pin_queue_reordered) == 0, \
-            'Seed tick must not emit pin_queue_reordered'
-
-        # --- Tick 1: pin A (add) ---
-        store.set_override('/proj', 'A', pinned=True)
-        await scheduler.acquire_next()
-        # (a) No pin_queue_reordered on add
-        assert count_events(EventType.pin_queue_reordered) == 0, \
-            'Pinning A must not emit pin_queue_reordered'
-        assert count_events(EventType.task_pinned) == 1, \
-            'Pinning A must emit exactly 1 task_pinned'
-
-        # --- Tick 2: pin B (add) ---
-        store.set_override('/proj', 'B', pinned=True)
-        await scheduler.acquire_next()
-        # (a) Still no pin_queue_reordered after second add
-        assert count_events(EventType.pin_queue_reordered) == 0, \
-            'Pinning B must not emit pin_queue_reordered'
-        assert count_events(EventType.task_pinned) == 2, \
-            'Pinning B must bring total task_pinned count to 2'
-
-        # --- Tick 3: reorder [B, A] (pure reorder — both already pinned) ---
-        store.reorder_pin_queue('/proj', ['B', 'A'])
-        await scheduler.acquire_next()
-        # (b) Exactly one pin_queue_reordered with full new_order
-        reorder_events = [
-            e for e in event_store.events
-            if e[0] == EventType.pin_queue_reordered.value
-        ]
-        assert len(reorder_events) == 1, (
-            f'Expected exactly 1 pin_queue_reordered on the reorder tick; '
-            f'got {len(reorder_events)}: {reorder_events}'
-        )
-        assert reorder_events[0][1]['data']['new_order'] == ['B', 'A'], (
-            f"new_order must be ['B','A']; "
-            f"got {reorder_events[0][1]['data']['new_order']!r}"
-        )
-
-        # --- Tick 4: unpin A (remove) ---
-        store.clear_override('/proj', 'A', field='pinned')
-        await scheduler.acquire_next()
-        # (a) No additional pin_queue_reordered on remove
-        assert count_events(EventType.pin_queue_reordered) == 1, \
-            'Unpinning A must not emit additional pin_queue_reordered'
-        assert count_events(EventType.task_unpinned) == 1, \
-            'Unpinning A must emit exactly 1 task_unpinned'
-
-        # --- Tick 5: pin C (add) ---
-        store.set_override('/proj', 'C', pinned=True)
-        await scheduler.acquire_next()
-        # (a) No additional pin_queue_reordered on add
-        assert count_events(EventType.pin_queue_reordered) == 1, \
-            'Pinning C must not emit additional pin_queue_reordered'
-        assert count_events(EventType.task_pinned) == 3, \
-            'Pinning C must bring total task_pinned count to 3'
-
-        # --- (c) Recompose pin order from events, compare to authoritative snapshot ---
-        # Apply events in emission order using the documented consumer strategy:
-        #   task_pinned        → append task_id to the ordered list
-        #   task_unpinned      → remove task_id from the ordered list
-        #   pin_queue_reordered → replace list with data['new_order']
-        recomposed: list[str] = []
-        for etype, payload in event_store.events:
-            if etype == EventType.task_pinned.value:
-                recomposed.append(payload['task_id'])
-            elif etype == EventType.task_unpinned.value:
-                tid = payload['task_id']
-                if tid in recomposed:
-                    recomposed.remove(tid)
-            elif etype == EventType.pin_queue_reordered.value:
-                recomposed = list(payload['data']['new_order'])
-
-        authoritative = [tid for tid, _ in store.get_pin_queue('/proj')]
-
-        assert recomposed == authoritative, (
-            f'Event-only recomposition {recomposed!r} must equal '
-            f'OverrideStore.get_pin_queue {authoritative!r}'
-        )
-        # Sanity-check the expected final state: B and C pinned (A was removed).
-        assert authoritative == ['B', 'C'], (
-            f"Expected final authoritative pin order ['B','C']; "
-            f'got {authoritative!r}'
-        )
 
 
 class TestRequeueCooldownGc:

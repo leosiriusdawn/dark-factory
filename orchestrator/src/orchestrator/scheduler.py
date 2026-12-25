@@ -50,16 +50,15 @@ from shared.locking import (
 from shared.mcp_envelope import (
     EnvelopeParseError,
     parse_tool_result,
-    tool_error_text,
 )
 from shared.mcp_idempotency import maybe_inject_client_op_id
 from shared.merge_carrier_hold import MERGE_CARRIER_HOLD_KEY, carrier_held
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY, MergeRejoinRecord, RejoinStamp
+from shared.pin_vocab import OverrideSource, PinActor
 from shared.project_layout import scheduler_state_json
 from shared.psi import PsiSample, read_psi_sample
 from shared.scheduler_overrides import (
     OverrideRow,
-    OverrideSource,
     OverrideStore,
     ParkEvictionRequestStore,
 )
@@ -157,14 +156,20 @@ from orchestrator.lock_table import (
     one_holder_per_key,
 )
 from orchestrator.main_health_fix_owner import is_main_health_fix
+from orchestrator.main_replay_conflict import MainReplayConflict
 from orchestrator.mcp_lifecycle import ORCHESTRATOR_MCP_IDENTITY, mcp_call
 from orchestrator.merge_rejoin import RejoinStampUnwritten, RejoinWrite
-from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
+from orchestrator.module_charter import (
+    contested_paths,
+    derive_modules,
+    sanitize_files_for_persist,
+)
 from orchestrator.park_refusal import ParkRefusalEpisodes, is_park_refusal
 from orchestrator.passed_over import PassedOverCounter
 from orchestrator.pause_holds import ActiveHolds, PauseHold
 from orchestrator.pause_policy import PauseClass, PausePolicy, policy_for
 from orchestrator.pending_age import AnchorReading, read_pending_age
+from orchestrator.pin_journal import PinJournalProjector
 from orchestrator.pin_reservation import (
     Blocker,
     BlockerKind,
@@ -192,6 +197,7 @@ from orchestrator.queued_work_claim import (
     plan_built_on,
 )
 from orchestrator.queued_work_later_start import LaterStartVerdict, UnknownStreaks
+from orchestrator.queued_work_main_conflicts import LedgerLoad, MainConflicts
 from orchestrator.recovery_emission import (
     LeaveReason,
     RecoverySite,
@@ -249,6 +255,7 @@ from orchestrator.streaks import StreakCounter, StreakRegistry
 from orchestrator.strict_event_reads import task_ids_with_event
 from orchestrator.task_priority import TaskPriority
 from orchestrator.task_status import ACTIVE_TASK_STATUSES, TERMINAL_STATUSES
+from orchestrator.task_write import MetadataWriteFailed, metadata_write_failure
 from orchestrator.time_sources import resolve_monotonic_time_source, resolve_wall_time_source
 from orchestrator.timed_gates import timed_gates
 from orchestrator.tip_checks import TipChecks
@@ -1156,7 +1163,7 @@ class SchedulerFacade(Protocol):
     async def get_task(self, task_id: str, /) -> dict | None: ...
     async def update_task(
         self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> bool: ...
+    ) -> None: ...
     async def amend_task_text(
         self,
         task_id: str,
@@ -1213,9 +1220,10 @@ class BlastRadiusResult:
 
     - ``applied``: the locks now cover the refined scope;
     - not ``applied``, no ``repend_error``: metadata.files persisted, the row
-      re-pended, and the locks released;
-    - not ``applied``, with ``repend_error``: the pending write died, and the
-      locks are deliberately still held.
+      re-pended, and every lock released;
+    - not ``applied``, with ``repend_error``: metadata.files persisted and
+      every lock released, but the pending write died, so the row stays
+      in-progress.
 
     ``counts_against_requeue_cap`` is False for a requeue only sealed
     attempts refused (plans/start-on-queued-work-prd.md 5.4, row 33): the
@@ -1701,6 +1709,7 @@ class Scheduler:
         # compare correctly after a process restart. Injectable so tests can
         # drive deterministic dated/delayed milestone scenarios.
         self._wall_now: Callable[[], datetime] = resolve_wall_time_source(wall_time_source)
+        self._pin_journal = PinJournalProjector(self._wall_now)
         # Jitter draw for the transient-requeue backoff (task 3317 / PRD C3).
         # NOT a clock: a ``(lo, hi) -> float`` uniform draw, the same seam
         # ``fm_retry_backoffs``'s ``rng`` parameter exposes, so deterministic
@@ -1741,14 +1750,26 @@ class Scheduler:
         self._unfinished_deps = UnfinishedDependencyGraph.empty()
         # Starts on queued work (plans/start-on-queued-work-prd.md 5.4, 5.5):
         # refused starts kept until an attempt changes, the storm escape with
-        # its escalation, and the last reason each task was refused.  All
-        # dropped at a restart.  The storm escape's lambdas read the late
-        # attribute-injected escalation_queue at call time, as the
-        # work-product probe's do.
+        # its escalation, and the last reason each task was refused, all
+        # dropped at a restart; and the tasks whose own commits conflict with
+        # main alone, restored from their git-ref ledger (task 14698).  The
+        # storm escape's lambdas read the late attribute-injected
+        # escalation_queue at call time, as the work-product probe's do, and
+        # the main conflicts' emit reads event_store the same way.
         self._remembered_refusals = RememberedRefusals()
         self._storm_escapes = StormEscapes(
             escalate=lambda l1: file_sentinel_l1(self.escalation_queue, l1),
             resolve=lambda sentinel, resolution: resolve_sentinel_l1(self.escalation_queue, sentinel, resolution),
+        )
+        self._main_conflicts = MainConflicts(
+            repo_root=config.project_root,
+            branch_prefix=config.git.branch_prefix,
+            main_ref=config.git.main_branch,
+            emit=lambda event_type, task_id, data: (
+                self.event_store.emit(event_type, task_id=task_id, data=data)
+                if self.event_store is not None else None
+            ),
+            on_lift=self._remembered_refusals.forget,
         )
         # Later starts that answered unknown in a row (task 12591): the bound
         # the storm escape cannot give, as each start ends that escape.
@@ -2008,12 +2029,13 @@ class Scheduler:
         # Public alias for shutdown-path callers (harness checkpoint) — read-only.
         self.override_store: OverrideStore | None = override_store
         # Snapshot from the previous tick, used to diff-detect override changes
-        # and emit the priority_override_* / task_pinned / pin_queue_reordered events.
+        # and emit the priority_override_* / reserve_now_armed events. Pin
+        # events come from orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector.
         self._prev_overrides_snapshot: dict[str, OverrideRow] = {}
         # Whether the snapshot has been seeded from the store on the first tick.
         # On scheduler restart, pre-existing overrides must NOT fire spurious
-        # priority_override_set / task_pinned events — they represent state that
-        # was already known, not fresh user actions.  The first tick seeds the
+        # priority_override_set / reserve_now_armed events — they represent state
+        # that was already known, not fresh user actions.  The first tick seeds the
         # snapshot without emitting events; subsequent ticks diff-emit normally.
         self._overrides_initialized: bool = False
         # --- Park-eviction store (task 1871) ---
@@ -2964,13 +2986,11 @@ class Scheduler:
         if record is None:
             return RejoinWrite.BOUND_REACHED
         try:
-            written = await self.update_task(
+            await self.update_task(
                 task_id, {MERGE_REJOIN_METADATA_KEY: record.to_metadata()}, metadata_mode='merge',
             )
         except Exception as exc:
             raise RejoinStampUnwritten(task_id, f'update_task raised {exc!r:.300}') from exc
-        if not written:
-            raise RejoinStampUnwritten(task_id, 'update_task failed or was refused')
         await self.clear_claim_then_set_status(task_id, TaskStatus.PENDING)
         return RejoinWrite.PENDED
 
@@ -3017,17 +3037,16 @@ class Scheduler:
             reset = _landing_scoped_reset((task or {}).get('metadata') or {})
             if not reset:
                 return
-            written = await self.update_task(task_id, reset, metadata_mode='merge')
-        except Exception:
-            logger.warning(
-                'Task %s is done, but resetting its landing-scoped metadata %s raised',
-                task_id, sorted(reset) or '(row unread)', exc_info=True,
-            )
-            return
-        if not written:
+            await self.update_task(task_id, reset, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
             logger.warning(
                 'Task %s is done, but resetting its landing-scoped metadata %s did not '
-                'reach the store', task_id, sorted(reset),
+                'land: %s', task_id, sorted(reset), exc,
+            )
+        except Exception:
+            logger.warning(
+                'Task %s is done, but resetting its landing-scoped metadata %s did not '
+                'reach the store', task_id, sorted(reset) or '(row unread)', exc_info=True,
             )
 
     async def get_status(self, task_id: str) -> str | None:
@@ -4348,6 +4367,21 @@ class Scheduler:
             source=OverrideSource.STARVATION_WATCHDOG,
         )
 
+    async def _settle_dispatch_pin(self, task_id: str) -> None:
+        """Record *task_id*'s dispatch cohort and release its watchdog pin; never raises."""
+        store = self._override_store
+        if store is None:
+            return
+        try:
+            await asyncio.to_thread(
+                store.settle_dispatch, self._project_root, task_id,
+                dispatched_at=self._wall_now(), actor=PinActor.ORCHESTRATOR,
+            )
+        except Exception:
+            logger.warning(
+                'Settling the dispatch pin of %s raised', task_id, exc_info=True,
+            )
+
     def _release_watchdog_pin(self, task_id: str) -> bool:
         """Delete *task_id*'s watchdog-owned pin, if any; never an operator row, never raises.
 
@@ -4573,6 +4607,15 @@ class Scheduler:
         for tid in in_a_row & finished.keys():
             self._later_start_unknowns.forget(tid)
 
+    async def _project_pin_journal(self) -> None:
+        """Project a batch of the pin journal into runs.db; never raises."""
+        if self._override_store is None or self.event_store is None:
+            return
+        await self._pin_journal.tick(
+            self._override_store.journal, self.event_store,
+            self._project_root, self.escalation_queue,
+        )
+
     async def _settle_starvation_on_dispatch(self, task_id: str) -> None:
         """Close *task_id*'s watchdog state now that it is dispatching.
 
@@ -4580,12 +4623,13 @@ class Scheduler:
         eligibility anchor and every watchdog fact: a later return to ``pending``
         starts a fresh eligibility age.  Releases its watchdog pin whether or
         not this process escalated it, so a pin a previous process left is
-        released too.  Called at BOTH dispatch sites, each
+        released too, and records the pin the task held as its dispatch cohort
+        (``OverrideStore.settle_dispatch``).  Called at BOTH dispatch sites, each
         of which wraps it so a failure can NEVER abort a dispatch (PROPERTY 1).
         """
         self._eligibility.forget([task_id])
         self._watchdog_state.forget([task_id])
-        self._release_watchdog_pin(task_id)
+        await self._settle_dispatch_pin(task_id)
         in_escalated = self._streak_starvation.is_escalated(task_id)
         if in_escalated and self._callbacks.on_starvation_resolve is not None:
             await self._callbacks.on_starvation_resolve(task_id)
@@ -4764,8 +4808,12 @@ class Scheduler:
         metadata: str | dict,
         *,
         metadata_mode: MetadataMode,
-    ) -> bool:
-        """Update task metadata via fused-memory. Returns True on success.
+    ) -> None:
+        """Write task metadata via fused-memory; returning None means the backend acknowledged it.
+
+        Raises ``MetadataWriteFailed`` on every tool error, structured
+        rejection, ``isError`` reply and transport exception, so the caller's
+        handler owns the policy for a write that did not land.
 
         *metadata* is a dict or a pre-serialised JSON string. *metadata_mode*
         is forwarded verbatim; its semantics are defined at
@@ -4782,7 +4830,12 @@ class Scheduler:
             'project_root': self._project_root,
             'metadata_mode': metadata_mode,
         }
-        return await self._dispatch_update_task(task_id, arguments)
+        try:
+            result = await self.dispatch_tool('update_task', arguments, timeout=15)
+        except Exception as exc:
+            raise MetadataWriteFailed.unreachable(task_id, exc) from exc
+        if (failure := metadata_write_failure(task_id, result)) is not None:
+            raise failure
 
     async def amend_task_text(
         self,
@@ -4799,7 +4852,7 @@ class Scheduler:
         A compare-and-swap: fused-memory's ``update_task`` refuses the write
         when the stored description and details no longer fingerprint to
         *expected_text_fp* (task 4650). Returns False on that refusal, any
-        other rejection, or a transport failure.
+        other rejection, or a transport failure, logging one WARNING.
         """
         arguments: dict = {
             'id': task_id,
@@ -4811,38 +4864,16 @@ class Scheduler:
         }
         if title is not None:
             arguments['title'] = title
-        return await self._dispatch_update_task(task_id, arguments)
-
-    async def _dispatch_update_task(self, task_id: str, arguments: dict) -> bool:
-        """Send fused-memory ``update_task``; True only when it neither errored nor rejected."""
         try:
-            result = await self.dispatch_tool(
-                'update_task',
-                arguments,
-                timeout=15,
-            )
-            # MCP tool errors return in the response body, not as exceptions
-            content = result.get('result', result) if isinstance(result, dict) else result
-            if isinstance(content, dict) and (text := tool_error_text(content)) is not None:
-                logger.error(f'Failed to update task {task_id}: {text}')
-                return False
-            # Structured rejections (e.g. LockCharterViolation, ValidationError)
-            # come back with rejection fields nested under result['structuredContent']
-            # (or, as a fallback, in a JSON text content block).  On the production
-            # HTTP/mcp_call wire path, content = result['result'] is the CallToolResult
-            # dict, so content.get('error_type') is always None — the fields are one
-            # level deeper.  Delegate to parse_rejection(result) which
-            # correctly unwraps both shapes (mirrors set_task_status).
-            if (rej := parse_rejection(result)) is not None:
-                logger.error('Failed to update task %s: rejected %r', task_id, dict(rej.payload))
-                return False
-            return True
-        except Exception as e:
-            logger.exception(
-                'Failed to update task %s: %s: %s',
-                task_id, type(e).__name__, e,
-            )
+            result = await self.dispatch_tool('update_task', arguments, timeout=15)
+        except Exception as exc:
+            failure: MetadataWriteFailed | None = MetadataWriteFailed.unreachable(task_id, exc)
+        else:
+            failure = metadata_write_failure(task_id, result)
+        if failure is not None:
+            logger.warning('Task text amendment not written: %s', failure)
             return False
+        return True
 
     def _deps_satisfied(
         self,
@@ -5425,8 +5456,19 @@ class Scheduler:
         return dependency_start_refusal(
             task, sealed_dependencies, tip_checks,
             deterministic=self.is_deterministic(task),
-            escaped=self._storm_escapes.escaped(tid),
+            ordinary_only=self._ordinary_only(tid),
         )
+
+    def _ordinary_only(self, task_id: str) -> QueuedWorkRefusal | None:
+        """Why *task_id* is offered only ordinary starts, if it is (PRD 5.4): the storm escape first, then a conflict with main alone."""
+        if self._storm_escapes.escaped(task_id):
+            return QueuedWorkRefusal.STORM_ESCAPE
+        suppressing = self._main_conflicts.suppressing(
+            task_id,
+            wall_now=self._wall_now().timestamp(),
+            retry_secs=self.config.early_start.main_conflict_retry_secs,
+        )
+        return None if suppressing is None else QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
 
     def _bump_skip(
         self,
@@ -5804,56 +5846,22 @@ class Scheduler:
         prev: dict[str, OverrideRow],
         cur: dict[str, OverrideRow],
     ) -> None:
-        """Diff prev vs cur override snapshots and emit override change events.
+        """Diff prev vs cur override snapshots and emit boost and reserve-now events.
 
         Called once per tick after all in-memory override mutations are complete.
-        Each change in ``boost_tier`` emits exactly one event per task per tick.
-        Pin-state diffs emit ``task_pinned`` / ``task_unpinned`` per task, and a
-        SINGLE ``pin_queue_reordered`` event per tick when any ``pin_order`` shifts.
-
-        **Pin-order observation contract** (decided in task 1290)
-
-        These pin/override events are **observability-only** and may lag
-        OverrideStore / MCP writes by one tick (they are emitted at the end of
-        the first ``acquire_next()`` call that follows an override mutation).
-
-        ``pin_queue_reordered`` is emitted **only** when a pure reorder occurs
-        — that is, when one or more tasks that were already pinned shift to a
-        different ``pin_order`` via ``reorder_pin_queue()``.  It carries the
-        complete post-change ordering in ``data['new_order']`` (a list of
-        task-ids, ascending by new pin_order).
-
-        ``pin_queue_reordered`` is intentionally **NOT** emitted on pin add
-        (``task_pinned``) or pin remove (``task_unpinned``): the add/remove is
-        already fully described by those events, and emitting a reorder event
-        on top would be redundant noise with no additional information.
-
-        Consumer strategies for determining current pin order:
-
-        (i)  **Event recomposition** — replay events in emission order:
-             ``task_pinned`` → append ``task_id`` to the ordered list;
-             ``task_unpinned`` → remove ``task_id`` from the list;
-             ``pin_queue_reordered`` → replace the list with ``new_order``.
-             This strategy is eventually consistent (lags by at most one tick).
-
-        (ii) **Authoritative snapshot** (preferred for "always-current" needs)
-             — call ``OverrideStore.get_pin_queue(project_root)`` or read
-             ``snapshot.pin_queue`` from the scheduler's public API directly.
-             No event recomposition needed; used by consumers such as MCP
-             ``get_pin_queue`` tools and dashboard scheduler pages.
-
-        See also: ``EventType`` pin-events comment block in ``event_store.py``
-        for the same contract at the taxonomy definition.
+        Each change in ``boost_tier`` emits exactly one event per task per tick,
+        and a ``reserve_now`` arming emits ``reserve_now_armed``.  Pin
+        transitions are not diffed here: they are journaled by
+        shared/src/shared/scheduler_overrides.py in the write that makes them,
+        and projected once by
+        orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector.
         """
         if not self.event_store:
             return
-        all_ids = set(prev) | set(cur)
-        pin_queue_changed = False
-        for tid in all_ids:
+        for tid in set(prev) | set(cur):
             prev_row = prev.get(tid)
             cur_row = cur.get(tid)
 
-            # --- boost_tier diffs ---
             prev_boost = prev_row.boost_tier if prev_row else None
             cur_boost = cur_row.boost_tier if cur_row else None
             if prev_boost != cur_boost:
@@ -5870,42 +5878,8 @@ class Scheduler:
                         data={'previous_boost_tier': prev_boost},
                     )
 
-            # --- pin state diffs ---
-            prev_pinned = prev_row.pinned if prev_row else False
-            cur_pinned = cur_row.pinned if cur_row else False
-            if prev_pinned != cur_pinned:
-                # A task was pinned or unpinned.  Emit task_pinned / task_unpinned
-                # for the individual task but do NOT set pin_queue_changed.
-                # pin_queue_reordered is deliberately withheld on add/remove —
-                # see the "Pin-order observation contract" in the method docstring
-                # for the full rationale and consumer guidance (task 1290).
-                if cur_pinned:
-                    self.event_store.emit(
-                        EventType.task_pinned,
-                        task_id=tid,
-                        data={'pin_order': cur_row.pin_order if cur_row else None},
-                    )
-                else:
-                    self.event_store.emit(
-                        EventType.task_unpinned,
-                        task_id=tid,
-                        data={
-                            'previous_pin_order': (
-                                prev_row.pin_order if prev_row else None
-                            )
-                        },
-                    )
-            elif prev_pinned and cur_pinned:
-                # Both pinned — detect pin_order shift (signals a pure reorder).
-                # Only fires for tasks that were already in the queue and moved
-                # to a different position (via reorder_pin_queue).
-                prev_order = prev_row.pin_order if prev_row else None
-                cur_order = cur_row.pin_order if cur_row else None
-                if prev_order != cur_order:
-                    pin_queue_changed = True
-
-            # --- reserve_now diffs (False→True only; True→False is handled by
-            # --- reserve_now_consumed / reserve_now_refused at the short-circuit)
+            # False→True only; True→False is reported as reserve_now_consumed /
+            # reserve_now_refused at the short-circuit.
             prev_rn = prev_row.reserve_now if prev_row else False
             cur_rn = cur_row.reserve_now if cur_row else False
             if not prev_rn and cur_rn:
@@ -5914,22 +5888,6 @@ class Scheduler:
                     task_id=tid,
                     data={},
                 )
-
-        # One ``pin_queue_reordered`` event per tick for any pin_order change.
-        # Derive the new order from the in-memory ``cur`` snapshot (no second
-        # SQLite round-trip — the post-GC snapshot is already authoritative).
-        if pin_queue_changed:
-            new_order = [
-                tid
-                for tid, _ in sorted(
-                    ((t, r) for t, r in cur.items() if r.pinned),
-                    key=lambda x: (x[1].pin_order if x[1].pin_order is not None else 0),
-                )
-            ]
-            self.event_store.emit(
-                EventType.pin_queue_reordered,
-                data={'new_order': new_order},
-            )
 
     def _drain_park_eviction_requests(self, ctx: TickContext) -> None:
         """Drain queued park-eviction requests and apply force_clear for dead owners.
@@ -7316,8 +7274,21 @@ class Scheduler:
         return _CONTINUE
 
     async def _read_queued_work(self, ctx: TickContext) -> None:
-        """Fill ``ctx.sealed_tasks`` and ``ctx.tip_checks``, then record each waiting dependent's refusal."""
+        """Fill ``ctx.sealed_tasks``; while any task is sealed, refresh the tasks that conflict with main alone; fill ``ctx.tip_checks``, then record each waiting dependent's refusal.
+
+        With nothing sealed no start can be built on queued work, so the
+        refresh, which reads git, waits for a pass that has a sealed task.
+        """
         ctx.sealed_tasks = frozenset(task_id for task_id in ctx.tasks_by_id if self._is_sealed(task_id))
+        if ctx.sealed_tasks:
+            early_start = self.config.early_start
+            await self._main_conflicts.refresh(
+                [str(task.get('id')) for task in ctx.tasks if task.get('status') == TaskStatus.PENDING],
+                now=self._time_source(),
+                wall_now=self._wall_now().timestamp(),
+                poll_secs=early_start.settle_poll_secs,
+                retry_secs=early_start.main_conflict_retry_secs,
+            )
         waiting = self._waiting_on_sealed(ctx.tasks, ctx.sealed_tasks)
         for dependency in sorted(frozenset().union(*waiting.values())):
             ctx.tip_checks[dependency] = await self._tip_verdict(ctx.tasks_by_id[dependency])
@@ -7392,8 +7363,28 @@ class Scheduler:
         rest of the tick sees post-GC state. Always continues.
         """
         read = self._read_overrides(ctx.status_map, ctx.tasks_by_id)
-        ctx.overrides = self._apply_override_gc(read, ctx.status_map)
+        ctx.overrides = self._apply_override_gc(
+            read, ctx.status_map, await self._terminal_statuses(read, ctx.status_map),
+        )
         return _CONTINUE
+
+    async def _terminal_statuses(
+        self, read: OverrideRead, status_map: Mapping[str, str],
+    ) -> dict[str, str | None]:
+        """Each terminal-or-missing id's status, which its pin journal row carries.
+
+        A pinned task that just finished is absent from the active task read,
+        so its status is fetched; an id still unknown after that maps to None.
+        """
+        statuses: dict[str, str | None] = {
+            tid: status_map.get(tid) for tid in read.terminal_or_missing
+        }
+        missing = sorted(tid for tid, status in statuses.items() if status is None)
+        if missing:
+            fetched, error = await self.get_statuses(missing)
+            if error is None:
+                statuses.update({tid: fetched.get(tid) for tid in missing})
+        return statuses
 
     def _read_overrides(
         self, status_map: Mapping[str, str], tasks_by_id: Mapping[str, dict],
@@ -7412,7 +7403,10 @@ class Scheduler:
         )
 
     def _apply_override_gc(
-        self, read: OverrideRead, status_map: Mapping[str, str],
+        self,
+        read: OverrideRead,
+        status_map: Mapping[str, str],
+        terminal_statuses: Mapping[str, str | None],
     ) -> dict[str, OverrideRow]:
         """The write part: ``clear_terminal`` on the read's terminal-or-missing ids, then the
         store-side watchdog release, the record of each lapsed watchdog pin
@@ -7426,7 +7420,7 @@ class Scheduler:
         if store is None or not current:
             return current
         if read.terminal_or_missing:
-            for tid in store.clear_terminal(self._project_root, set(read.terminal_or_missing)):
+            for tid in store.clear_terminal(self._project_root, terminal_statuses):
                 current.pop(tid, None)
         for tid in self._release_unpending_watchdog_pins(current, status_map):
             current.pop(tid)
@@ -7523,7 +7517,10 @@ class Scheduler:
                     exc_info=True,
                 )
                 try:
-                    store.set_override(self._project_root, rid, reserve_now=True)
+                    store.set_override(
+                        self._project_root, rid, reserve_now=True,
+                        actor=PinActor.ORCHESTRATOR,
+                    )
                 except Exception:
                     # Restore failed — the store still holds the consumed
                     # flag, and so does ctx.overrides, so the diff-layer
@@ -7544,13 +7541,16 @@ class Scheduler:
         The in-memory mirror keeps this tick's diff-detection from re-emitting
         for the consumed flag.
         """
-        store.clear_override(self._project_root, rid, field='reserve_now')
+        store.clear_override(
+            self._project_root, rid, field='reserve_now', actor=PinActor.ORCHESTRATOR,
+        )
         ctx.overrides[rid] = replace(ctx.overrides[rid], reserve_now=False)
 
     async def _phase_override_diff(self, ctx: TickContext) -> object:
-        """Diff-detect override changes and emit events.
+        """Diff-detect boost and reserve-now override changes and emit events.
 
-        Reads: ``ctx.overrides_for_diff``, ``ctx.overrides``. Writes: none
+        Pin transitions are projected from the journal instead
+        (:meth:`_project_pin_journal`).  Reads: ``ctx.overrides_for_diff``, ``ctx.overrides``. Writes: none
         on ctx (mutates ``self._prev_overrides_snapshot`` /
         ``self._overrides_initialized``). Uses the pre-short-circuit
         override snapshot (``ctx.overrides_for_diff``) so reserve_now
@@ -8626,7 +8626,7 @@ class Scheduler:
             dependencies=dependencies,
             holds_keys=self.lock_table.is_held(task_id),
             train_member=train_id_of(task) is not None,
-            escaped=self._storm_escapes.escaped(task_id),
+            ordinary_only=self._ordinary_only(task_id),
             requester_sealed=self.lock_table.counts_as_sealed(task_id),
             switch_on=self.config.early_start.enabled,
             paused=self._queued_work_pause.paused,
@@ -8684,6 +8684,26 @@ class Scheduler:
         section 9, "T9. Operator views and the wait report").
         """
         return self._queued_work_refusals.get(task_id)
+
+    async def note_replay_conflict(self, task_id: str) -> None:
+        """*task_id*'s start on queued work was refused as replay_conflicts: offer it only ordinary starts if its own commits conflict with main alone (PRD 5.4).
+
+        The LaunchScheduler port T5's abandon calls
+        (orchestrator/src/orchestrator/queued_work_launch.py).  Never raises.
+        """
+        await self._main_conflicts.note_replay_conflict(
+            task_id,
+            wall_now=self._wall_now().timestamp(),
+            retry_secs=self.config.early_start.main_conflict_retry_secs,
+        )
+
+    def queued_work_main_conflict(self, task_id: str) -> MainReplayConflict | None:
+        """The verdict that *task_id*'s own commits conflict with main alone, if one is held. A READ."""
+        return self._main_conflicts.verdict(task_id)
+
+    def queued_work_main_conflict_ledger(self) -> LedgerLoad:
+        """How this start restored the conflicts with main alone from their ledger. A READ."""
+        return self._main_conflicts.ledger_load
 
     def remember_start_refusal(
         self,
@@ -8950,7 +8970,10 @@ class Scheduler:
         Returns ``None`` immediately when the scheduler is paused.
         The only work while paused is the priority lookup's pin re-read, at
         most once a minute, into a map of its own (not the tick's override
-        snapshot); everything else resumes on the first unpaused tick.
+        snapshot); everything else resumes on the first unpaused tick.  An
+        unpaused tick first projects the pin journal into runs.db
+        (:meth:`_project_pin_journal`), before the task read, so an fm read
+        failure or an empty project still projects.
         """
         assert self._started, (
             'acquire_next() called before finish_startup() — startup '
@@ -8978,6 +9001,8 @@ class Scheduler:
                 'acquire_next() short-circuit: warm-lane base hard-down latch engaged'
             )
             return None
+
+        await self._project_pin_journal()
 
         # Tick clock starts HERE, not at the phase loop: the get_tasks preamble
         # below is a real per-tick cost (an ~11.6MB MCP payload on this repo)
@@ -9165,7 +9190,9 @@ class Scheduler:
         if self._override_store:
             try:
                 for tid, row in self._override_store.get_pin_queue(self._project_root):
-                    pin_queue.append(PinQueueEntry(task_id=tid, order=row.pin_order))
+                    pin_queue.append(
+                        PinQueueEntry(task_id=tid, order=row.pin_order, source=row.source),
+                    )
             except Exception:
                 if not self._override_store_warned:
                     self._override_store_warned = True
@@ -9185,6 +9212,8 @@ class Scheduler:
                         pinned=row.pinned,
                         reserve_now=row.reserve_now,
                         ttl_until=row.ttl_until.isoformat() if row.ttl_until else None,
+                        source=row.source,
+                        pin_order=row.pin_order,
                     )
             except Exception:
                 if not self._override_store_warned:
@@ -9460,8 +9489,8 @@ class Scheduler:
         yield no derived modules, and fall back to ``task-<id>`` (under-locking).
 
         Returns the file set now on record (``_declared_file_set`` of the
-        written list) when ``update_task`` reports success, ``None``
-        otherwise.  Logs a warning on failure but never raises — callers that
+        written list) when the write lands, ``None`` when ``update_task``
+        raises ``MetadataWriteFailed``.  Logs a warning on failure but never raises — callers that
         have already applied the in-memory narrowing should continue even when
         the durable write fails (reconcile/next-plan will retry).
         """
@@ -9481,14 +9510,16 @@ class Scheduler:
                 dropped,
             )
         merged = {**fresh_md, 'files': honest}
-        if await self.update_task(task_id, merged, metadata_mode='merge'):
-            return _declared_file_set(honest)
-        logger.warning(
-            'Task %s: metadata.files persist failed (non-critical — '
-            'in-memory state already applied; reconcile/next-plan will retry).',
-            task_id,
-        )
-        return None
+        try:
+            await self.update_task(task_id, merged, metadata_mode='merge')
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s: metadata.files persist failed (non-critical — '
+                'in-memory state already applied; reconcile/next-plan will retry): %s',
+                task_id, exc,
+            )
+            return None
+        return _declared_file_set(honest)
 
     async def acquire_uncontested(
         self, task_id: str, modules: list[str], *, reason: str,
@@ -9660,8 +9691,9 @@ class Scheduler:
            tasks can acquire modules the refined plan no longer touches
         3. On acquire failure: update task with new modules, reset to pending,
            release current locks.  Returns ``BlastRadiusResult(applied=False)``,
-           carrying ``repend_error`` when the pending write died (locks then
-           stay held); steps 1-2 and the no-op return ``applied=True``.
+           carrying ``repend_error`` when the pending write died (locks are
+           released either way); steps 1-2 and the no-op return
+           ``applied=True``.
 
         ``persist_files`` — optional list of raw file-level paths to store in
         ``metadata.files`` when the persist branch fires.  If supplied, these
@@ -9698,7 +9730,8 @@ class Scheduler:
         files_to_persist = persist_files if persist_files is not None else needed
 
         released: list[str] = []
-        if not additional or self.lock_table.try_acquire_additional(task_id, additional):
+        widen = self.lock_table.acquire_additional(task_id, additional)
+        if widen.granted:
             if additional:
                 # A WIDEN/SHIFT really does take new module locks here, so it
                 # emits a lock_acquired for them like any other acquire.  Without
@@ -9733,7 +9766,7 @@ class Scheduler:
             # Persist metadata.files on EVERY successful refinement (widen,
             # narrow, or shift) — hoisted OUT of `if stale:` so a pure widen
             # persists too (task 2868).  A pure widen advances the lock table
-            # (try_acquire_additional above), plan.files (caller side), and
+            # (acquire_additional above), plan.files (caller side), and
             # _module_cache (below) to the widened set; without this persist it
             # would leave metadata.files a durable strict-subset, and on restart
             # the scheduler would re-derive self.modules from the under-declared
@@ -9780,9 +9813,35 @@ class Scheduler:
             logger.info(f'Task {task_id} expanded to modules: {needed}')
             return BlastRadiusResult(applied=True)
 
-        # Can't acquire — reset task.  Read what refused it now, before any
-        # await lets the lock table move.
-        sealed_only = self._refused_only_by_sealed(task_id, additional)
+        return await self._requeue_after_refused_acquire(
+            task_id,
+            needed=needed,
+            needed_modules=sorted(needed_set),
+            additional=additional,
+            files_to_persist=files_to_persist,
+            blockers=widen.blockers,
+        )
+
+    async def _requeue_after_refused_acquire(
+        self,
+        task_id: str,
+        *,
+        needed: list[str],
+        needed_modules: list[str],
+        additional: list[str],
+        files_to_persist: list[str],
+        blockers: tuple[Blocker, ...],
+    ) -> BlastRadiusResult:
+        """Step 3 of :meth:`handle_blast_radius_expansion`: the lock table refused *additional*, so requeue *task_id*.
+
+        Persists metadata.files and the module cache, attempts the pending
+        write, releases every lock, records one ``blast_radius_requeue`` row
+        naming each persisted file the refusal contests, with its holder, and
+        says how the requeue counts.
+        """
+        # *blockers* come from the refusing call itself, so no later read of
+        # the lock table can disagree with the decision they explain.
+        sealed_only = self._refused_only_by_sealed(blockers)
         logger.warning(
             f'Task {task_id} needs modules {needed} but locks unavailable. Requeuing.'
         )
@@ -9795,39 +9854,57 @@ class Scheduler:
         # Merge policy: {**fresh_md, 'files': honest} — Stage-2 sibling keys survive.
         recorded = await self._persist_files_metadata(task_id, files_to_persist)
         # Cache expanded modules in memory so _get_modules uses them on retry
-        self._write_module_cache(task_id, sorted(needed_set), source_files=recorded)
+        self._write_module_cache(task_id, needed_modules, source_files=recorded)
+        repend_error: RuntimeError | None = None
         try:
             await self.set_task_status(task_id, TaskStatus.PENDING)
         except RuntimeError as e:
-            # Transient retries exhausted — keep locks held so the worktree
-            # stays reserved for this task; the next reconcile cycle (mid-run
-            # sweep or startup) will revert the in-progress status when the
-            # backend recovers.  Releasing locks here would let another task
-            # claim the modules while this one is still nominally in-progress.
-            # The error is returned so the workflow's run()-exit contract
-            # records the exit as store-unavailable
-            # (orchestrator/src/orchestrator/exit_contract.py).
+            # Transient retries exhausted.  Both not-applied arms release: the
+            # row stays in-progress, a crash shape the run()-exit contract
+            # records as store-unavailable and the stranded sweep recovers
+            # (docs/task-escalation-state-spec.md §8 E6).
+            repend_error = e
             logger.warning(
                 'Task %s: set_task_status(pending) failed during '
-                'blast-radius requeue (%s) — keeping locks held for '
-                'reconcile to recover.', task_id, e,
+                'blast-radius requeue (%s) — row left in-progress for the '
+                'stranded sweep; exit is store-unavailable.', task_id, e,
             )
-            return BlastRadiusResult(applied=False, repend_error=e)
-        # Route through Scheduler.release (requeued=True — status was just set
-        # to 'pending'): the single writer that emits lock_released, clears the
-        # dispatch guard and arms the anti-hot-loop cooldown.  Stays AFTER that
-        # status write (INV-6).  Why a bare lock_table.release here was a
-        # stuck-lock hazard: contract C5 / task 3818, written up in
+        # Route through Scheduler.release (requeued=True): the single writer
+        # that emits lock_released, clears the dispatch guard and arms the
+        # anti-hot-loop cooldown.  Stays AFTER the attempted status write
+        # (INV-6).  Why a bare lock_table.release here was a stuck-lock
+        # hazard: contract C5 / task 3818, written up in
         # orchestrator/tests/test_lock_release_single_writer_guard.py.
         self.release(task_id, requeued=True)
+        if self.event_store:
+            self.event_store.emit(
+                EventType.blast_radius_requeue,
+                task_id=task_id,
+                data={
+                    'modules': needed_modules,
+                    'requested': additional,
+                    'persisted': recorded is not None,
+                    'repended': repend_error is None,
+                    'repend_error': (
+                        None if repend_error is None
+                        else f'{type(repend_error).__name__}: {repend_error}'
+                    ),
+                    'contested': dict(contested_paths(
+                        files_to_persist, blockers, self.config.lock_depth,
+                        task_id=task_id,
+                    )),
+                },
+            )
+        if repend_error is not None:
+            return BlastRadiusResult(applied=False, repend_error=repend_error)
         if sealed_only:
             self.note_uncounted_requeue(task_id)
             return BlastRadiusResult(applied=False, counts_against_requeue_cap=False)
         return BlastRadiusResult(applied=False)
 
-    def _refused_only_by_sealed(self, task_id: str, modules: list[str]) -> bool:
-        """Whether every blocker of *task_id* on *modules* is a sealed attempt, and there is one."""
-        blockers = self.lock_table.blockers(task_id, modules)
+    @staticmethod
+    def _refused_only_by_sealed(blockers: tuple[Blocker, ...]) -> bool:
+        """Whether every one of *blockers* is a sealed attempt, and there is one."""
         return bool(blockers) and all(blocker.kind is BlockerKind.SEALED for blocker in blockers)
 
     def note_uncounted_requeue(self, task_id: str) -> None:

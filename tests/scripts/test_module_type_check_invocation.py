@@ -11,7 +11,7 @@ Because ``verify.run_full_verification`` asyncio-gathers over ALL
 every merge, review checkpoint and main-tip sweep — on branches with no
 defect. Task 3842 fixed ``tests/scripts/``, task 4358 fixed ``scripts/`` (the
 last holdout), and this task (4369) promotes the invariant to all nine
-configs ``orchestrator.config._discover_module_configs`` returns, so a TENTH
+configs ``orchestrator.config.discover_module_configs`` returns, so a TENTH
 module landing later is covered automatically with no edit here.
 
 GENERALISED FROM, not imported from:
@@ -45,7 +45,7 @@ THE ROOT-CONFIG CARVE-OUT. ``dark-factory-orchestrator.yaml``'s own
 pins it in exactly that shape, because the pyright version pin lives in the
 root ``package.json`` rather than at the invocation (``npx pyright@1.1.408``
 would break the bare-clause invariant that guard depends on).
-``_discover_module_configs`` returns nine entries with no root or
+``config.discover_module_configs`` returns nine entries with no root or
 ``__fallback__`` key, so the loop below never sees that command — but that is
 easy to get WRONG by "helpfully" widening this guard to the root config too,
 which would put two correct guards into head-on collision. Don't.
@@ -344,7 +344,7 @@ def test_the_field_scan_covers_every_guarded_command_field() -> None:
 
 # The floor set: the nine module config prefixes MEASURED on this tree at
 # planning time by running the real production loader
-# (config._discover_module_configs). `tests/scripts` carries a slash — it is
+# (config.discover_module_configs). `tests/scripts` carries a slash — it is
 # not a depth-1 name, which is exactly why the guards below delegate to the
 # production walk rather than globbing depth-1 directories.
 #
@@ -381,13 +381,13 @@ KNOWN_MODULE_CONFIG_PREFIXES = frozenset(
 def test_no_discovered_module_config_shells_a_guarded_command_through_npx(
     discover_module_configs: Callable[[], dict[str, ModuleConfig]],
 ) -> None:
-    """No module config `_discover_module_configs` returns may shell a guarded command through npx.
+    """No module config `config.discover_module_configs` returns may shell a guarded command through npx.
 
     THE FIRST REPO-WIDE GUARD. The invariant it asserts is already GREEN on
     all nine configs (measured at planning time), so this is regression
     prevention: task 3842 fixed ``tests/scripts/``, task 4358 fixed
     ``scripts/`` (the last holdout), and nothing since has reintroduced an
-    npx-fronted command anywhere `_discover_module_configs` looks.
+    npx-fronted command anywhere `config.discover_module_configs` looks.
 
     Takes the `discover_module_configs` fixture as a CALLABLE and calls it
     inside the test body (never hoisted to setup) — see that fixture's own
@@ -397,7 +397,7 @@ def test_no_discovered_module_config_shells_a_guarded_command_through_npx(
     which is deliberately npx-fronted (see this module's docstring, "THE
     ROOT-CONFIG CARVE-OUT") and is pinned in that exact shape by
     ``test_pyright_version_pin.py::test_the_fleet_chain_stays_bare_npx_pyright``.
-    `_discover_module_configs` never returns that config, so this loop cannot
+    `config.discover_module_configs` never returns that config, so this loop cannot
     see it.
     """
     discovered = discover_module_configs()
@@ -411,7 +411,7 @@ def test_no_discovered_module_config_shells_a_guarded_command_through_npx(
     # here.
     missing = KNOWN_MODULE_CONFIG_PREFIXES - set(discovered)
     assert not missing, (
-        f'the production walk (config._discover_module_configs) failed to '
+        f'the production walk (config.discover_module_configs) failed to '
         f'resolve known module config(s) {sorted(missing)} — discovery has '
         f'regressed, and the npx-ban loop below would pass vacuously on the '
         f'shrunken set. Discovered: {sorted(discovered)}'
@@ -654,7 +654,7 @@ def test_every_discovered_pyright_type_gate_resolves_through_uv_run(
     # why this is asserted rather than merely assumed.
     missing = KNOWN_MODULE_CONFIG_PREFIXES - set(discovered)
     assert not missing, (
-        f'the production walk (config._discover_module_configs) failed to '
+        f'the production walk (config.discover_module_configs) failed to '
         f'resolve known module config(s) {sorted(missing)} — discovery has '
         f'regressed, and the uv-run loop below would pass vacuously on the '
         f'shrunken set. Discovered: {sorted(discovered)}'

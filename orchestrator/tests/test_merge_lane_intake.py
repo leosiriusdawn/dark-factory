@@ -38,6 +38,7 @@ from orchestrator.merge_lane.intake import (
     dedupe_merge_request,
     register_and_enqueue_merge_request,
 )
+from orchestrator.merge_lane.outcome_facts import ConflictEvidence
 from orchestrator.merge_lane.queue_store import (
     JournaledMergeQueue,
     MergeQueueStore,
@@ -1019,3 +1020,199 @@ async def test_the_mcp_door_forwards_the_provider_on_dispatch(
     assert result.dispatched is True
     [queued] = queued_rows(stored)
     assert queued['queue_depth'] == 12
+
+
+# ---------------------------------------------------------------------------
+# (H) A request enqueued beside a live holder is recorded as a twin
+# (task 10116)
+# ---------------------------------------------------------------------------
+
+OLD_TIP = 'a' * 40
+NEW_TIP = 'b' * 40
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_enqueue_beside_a_live_holder_is_recorded_as_one_twin(
+    config: OrchestratorConfig,
+    stored: EventStore,
+    registry: InFlightMergeRegistry,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    holder = merge_request(config, request_id='mr-holder')
+    registry.acquire(
+        '900', holder.task_id, holder.result,
+        request_id='mr-holder', source='recovery', snapshot_tip=OLD_TIP,
+    )
+    twin = merge_request(config, request_id='mr-twin', snapshot_tip=NEW_TIP)
+    queue: asyncio.Queue = asyncio.Queue()
+
+    with caplog.at_level(logging.WARNING, logger='orchestrator.merge_lane'):
+        acquired = await register_and_enqueue_merge_request(queue, twin, stored, registry)
+
+    assert acquired is False
+    assert queue.get_nowait() is twin
+    entry = registry.entry('900')
+    assert entry is not None and entry.request_id == 'mr-holder', 'the decision is unchanged'
+    [row] = stored.fetch_events_after([EventType.merge_twin_enqueued], 0, 10)
+    assert row['task_id'] == twin.task_id
+    assert row['phase'] == 'merge'
+    assert row['data'] == {
+        'branch': '900',
+        'request_id': 'mr-twin',
+        'snapshot_tip': NEW_TIP,
+        'holder_request_id': 'mr-holder',
+        'holder_task_id': holder.task_id,
+        'holder_source': 'recovery',
+        'holder_snapshot_tip': OLD_TIP,
+    }
+    warnings = [
+        r for r in caplog.records
+        if r.levelno == logging.WARNING
+        and 'mr-twin' in r.getMessage() and 'mr-holder' in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    holder.result.cancel()
+
+
+class HolderLandsDuringPut(asyncio.Queue):
+    """A queue whose put lets the slot's holder land, and release, before accepting."""
+
+    def __init__(self, holder: MergeRequest) -> None:
+        super().__init__()
+        self.holder = holder
+
+    async def put(self, item: Any) -> None:
+        self.holder.result.set_result(MergeOutcome('done', merge_sha='abc123'))
+        await asyncio.sleep(0)
+        await super().put(item)
+
+
+@pytest.mark.asyncio
+async def test_a_holder_that_releases_during_the_enqueue_is_still_named_as_the_twin(
+    config: OrchestratorConfig, stored: EventStore, registry: InFlightMergeRegistry,
+) -> None:
+    holder = merge_request(config, request_id='mr-holder')
+    registry.acquire('900', holder.task_id, holder.result, request_id='mr-holder')
+    twin = merge_request(config, request_id='mr-twin')
+
+    await register_and_enqueue_merge_request(HolderLandsDuringPut(holder), twin, stored, registry)
+
+    assert registry.entry('900') is None, 'the holder released while the enqueue awaited'
+    [row] = stored.fetch_events_after([EventType.merge_twin_enqueued], 0, 10)
+    assert row['data']['request_id'] == 'mr-twin'
+    assert row['data']['holder_request_id'] == 'mr-holder'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['free-slot', 'no-registry', 'same-request'])
+async def test_no_twin_is_recorded_unless_another_request_holds_the_slot(
+    config: OrchestratorConfig,
+    events: RecordingEvents,
+    registry: InFlightMergeRegistry,
+    case: str,
+) -> None:
+    req = merge_request(config, request_id='mr-self')
+    other = asyncio.get_running_loop().create_future()
+    if case == 'same-request':
+        registry.acquire('900', req.task_id, other, request_id='mr-self')
+    queue: asyncio.Queue = asyncio.Queue()
+
+    await register_and_enqueue_merge_request(
+        queue, req, events, None if case == 'no-registry' else registry,
+    )
+
+    assert queue.qsize() == 1
+    assert events.data_of(EventType.merge_twin_enqueued) == []
+    other.cancel()
+
+
+@pytest.mark.asyncio
+async def test_a_twin_whose_enqueue_fails_is_not_recorded(
+    config: OrchestratorConfig, events: RecordingEvents, registry: InFlightMergeRegistry,
+) -> None:
+    holder = merge_request(config, request_id='mr-holder')
+    registry.acquire('900', holder.task_id, holder.result, request_id='mr-holder')
+    twin = merge_request(config, request_id='mr-twin')
+
+    with pytest.raises(RuntimeError, match='queue closed'):
+        await register_and_enqueue_merge_request(ClosedQueue(), twin, events, registry)
+
+    assert events.data_of(EventType.merge_twin_enqueued) == []
+    entry = registry.entry('900')
+    assert entry is not None and entry.request_id == 'mr-holder'
+    holder.result.cancel()
+
+
+# ---------------------------------------------------------------------------
+# (I) A conflicted request's merge_finalized row names its paths (task 5733)
+# ---------------------------------------------------------------------------
+
+_CONFLICT_KEYS = {'conflicted_paths', 'conflicted_paths_total', 'counterpart_task_ids'}
+
+
+async def finalized_row(
+    config: OrchestratorConfig,
+    events: RecordingEvents,
+    retention: TerminalOutcomeRetention,
+    outcome: MergeOutcome,
+    request_id: str,
+) -> dict:
+    req = merge_request(config, request_id=request_id)
+    await intake.enqueue_merge_request(asyncio.Queue(), req, events, retention=retention)
+    req.result.set_result(outcome)
+    await settle()
+    [row] = [
+        data for data in events.data_of(EventType.merge_finalized)
+        if data['request_id'] == request_id
+    ]
+    return row
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_row_names_its_conflicted_paths(
+    config: OrchestratorConfig, events: RecordingEvents,
+    retention: TerminalOutcomeRetention,
+) -> None:
+    evidence = ConflictEvidence(conflicted_paths=('a.py', 'b.py'))
+
+    row = await finalized_row(
+        config, events, retention,
+        MergeOutcome('conflict', conflict_evidence=evidence), 'mr-conflict',
+    )
+
+    assert row['conflicted_paths'] == ['a.py', 'b.py']
+    assert row['conflicted_paths_total'] == 2
+    assert 'counterpart_task_ids' not in row
+    record = retention.get('mr-conflict')
+    assert record is not None
+    assert record.conflict_evidence == evidence
+
+
+@pytest.mark.asyncio
+async def test_a_needs_rebase_bounce_names_its_paths_and_counterparts(
+    config: OrchestratorConfig, events: RecordingEvents,
+    retention: TerminalOutcomeRetention,
+) -> None:
+    evidence = ConflictEvidence(('c.py',), counterpart_task_ids=('41',))
+
+    row = await finalized_row(
+        config, events, retention,
+        MergeOutcome('blocked', reason='needs rebase', conflict_evidence=evidence),
+        'mr-bounce',
+    )
+
+    assert row['conflicted_paths'] == ['c.py']
+    assert row['counterpart_task_ids'] == ['41']
+
+
+@pytest.mark.asyncio
+async def test_a_row_without_evidence_carries_no_conflict_keys(
+    config: OrchestratorConfig, events: RecordingEvents,
+    retention: TerminalOutcomeRetention,
+) -> None:
+    row = await finalized_row(
+        config, events, retention,
+        MergeOutcome('done', merge_sha='abc123'), 'mr-landed-clean',
+    )
+
+    assert _CONFLICT_KEYS.isdisjoint(row), row

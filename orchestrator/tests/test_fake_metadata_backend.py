@@ -38,7 +38,7 @@ class TestEachModesBlobSemantics:
     async def test_merge_overwrites_supplied_keys_wholesale_and_keeps_omitted_ones(self):
         backend = _seeded()
 
-        assert await backend.update_task(
+        await backend.update_task(
             '1', {'memory_hints': {'entities': ['stub']}}, metadata_mode='merge',
         )
 
@@ -50,14 +50,14 @@ class TestEachModesBlobSemantics:
     async def test_replace_replaces_the_whole_blob(self):
         backend = _seeded()
 
-        assert await backend.update_task('1', {'files': ['src/b.py']}, metadata_mode='replace')
+        await backend.update_task('1', {'files': ['src/b.py']}, metadata_mode='replace')
 
         assert backend.blob == {'files': ['src/b.py']}
 
     async def test_additive_unions_nested_lists_and_keeps_the_untouched_nested_key(self):
         backend = _seeded()
 
-        assert await backend.update_task(
+        await backend.update_task(
             '1', {'memory_hints': {'entities': ['ModuleLockTable']}}, metadata_mode='additive',
         )
 

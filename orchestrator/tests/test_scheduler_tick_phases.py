@@ -17,8 +17,9 @@ import pytest
 from _recording_event_store import _RecordingEventStore
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
+from shared.pin_vocab import OverrideSource
 from shared.psi import PsiSample
-from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
+from shared.scheduler_overrides import OverrideRow, OverrideStore
 
 from orchestrator.attempt_register import AttemptOrigin
 from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig, apply_reload

@@ -8,6 +8,9 @@ only the per-pass deadline test waits on a real (short) deadline.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import sqlite3
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -24,8 +27,11 @@ from _triage_controller_fixtures import (
 from _triage_observer_fixtures import (
     CHILD_TEXT,
     PARENT_TEXT,
+    POLICY,
     CandidateTransport,
+    GatedTransport,
     journal_write_op,
+    live_request,
     throttled,
 )
 
@@ -35,10 +41,15 @@ from fused_memory.maintenance.triage_rollout_status import (
     PRODUCER_JOURNAL_ADDS,
     PRODUCER_RUNNING,
 )
+from fused_memory.server.triage_candidate import CandidateDecision
+from fused_memory.server.triage_candidate_lane import CandidateLane
 from fused_memory.server.triage_worker import StoreLossWatch, TickReport, WorkerPasses
 from fused_memory.services.triage_controls import ControlFault, require_text_free
 from fused_memory.services.triage_evidence import (
+    ArmRequest,
     GapReason,
+    Phase,
+    TransitionCause,
     TriageLimits,
     WatermarkSource,
     WorkState,
@@ -55,9 +66,14 @@ pytestmark = pytest.mark.medium
 CONFIG = TriageRolloutConfig()
 
 
-def _passes(rig: WorkerRig, transport: Any, **kwargs: Any) -> WorkerPasses:
+def _lane(rig: WorkerRig, transport: Any, config: TriageRolloutConfig = CONFIG) -> CandidateLane:
+    return CandidateLane(transport, config=config, clock=rig.clock)
+
+
+def _passes(rig: WorkerRig, transport: Any, *, lane: CandidateLane | None = None, **kwargs: Any) -> WorkerPasses:
     kwargs.setdefault('config', CONFIG)
-    return WorkerPasses(rig.store, rig.observer, transport, **kwargs)
+    shared = _lane(rig, transport, kwargs['config']) if lane is None else lane
+    return WorkerPasses(rig.store, rig.observer, shared, **kwargs)
 
 
 async def _verdict(store: TriageStore, write_op_id: str) -> ShadowVerdict | None:
@@ -195,6 +211,107 @@ class TestCandidateBackoff:
             assert ControlFault.AUTH_LOST in report.faults
 
 
+class TestSharedLane:
+    """Live decisions on the controller's lane shed, and latch through, the background worker."""
+
+    @pytest.mark.asyncio
+    async def test_a_live_throttle_sheds_the_next_tick(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            await rig.linked('w-1')
+            transport = CandidateTransport({'live-1': throttled(90)})
+            lane = _lane(rig, transport)
+            passes = _passes(rig, transport, lane=lane)
+
+            live = await lane.decide_live(live_request('live-1'), budget_seconds=15.0)
+            report = await passes.run_tick(rig.clock())
+
+            assert isinstance(live, CandidateDecision)
+            assert report.shed is True
+            assert transport.trials_sent(['trial-w-1']) == set()
+
+    @pytest.mark.asyncio
+    async def test_five_failed_live_probes_latch_probe_failures(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            transport = CandidateTransport({'live-': throttled(5)})
+            lane = _lane(rig, transport)
+            passes = _passes(rig, transport, lane=lane)
+            for attempt in range(5):
+                assert isinstance(
+                    await lane.decide_live(live_request(f'live-{attempt}'), budget_seconds=15.0),
+                    CandidateDecision,
+                )
+                rig.clock.advance(timedelta(seconds=CONFIG.throttle_floor_seconds))
+
+            report = await passes.run_tick(rig.clock())
+
+            assert ControlFault.PROBE_FAILURES in report.faults
+
+    @pytest.mark.asyncio
+    async def test_a_live_authentication_fault_is_auth_lost_at_the_next_tick(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            transport = CandidateTransport({'live-k': refused()})
+            lane = _lane(rig, transport)
+            passes = _passes(rig, transport, lane=lane)
+
+            await lane.decide_live(live_request('live-k'), budget_seconds=15.0)
+            report = await passes.run_tick(rig.clock())
+
+            assert ControlFault.AUTH_LOST in report.faults
+
+    @pytest.mark.asyncio
+    async def test_a_rearmed_epoch_starts_clear_of_the_stopped_ones_auth_loss(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            transport = CandidateTransport({'live-k': refused()})
+            lane = _lane(rig, transport)
+            passes = _passes(rig, transport, lane=lane)
+            await passes.run_tick(rig.clock())
+            await lane.decide_live(live_request('live-k'), budget_seconds=15.0)
+            assert ControlFault.AUTH_LOST in (await passes.run_tick(rig.clock())).faults
+            epoch_id = rig.epoch.epoch_id
+            assert (await rig.store.stop(epoch_id, cause=TransitionCause.OPERATOR_STOP, at=rig.clock())).applied
+            armed = await rig.store.arm_epoch(ArmRequest(
+                release_id='rel-rearmed', policy_digest=POLICY, expected_prior_epoch=epoch_id, at=rig.clock(),
+            ))
+            assert armed.applied, armed.refusal
+
+            report = await passes.run_tick(rig.clock())
+
+            assert ControlFault.AUTH_LOST not in report.faults
+
+    @pytest.mark.asyncio
+    async def test_a_pass_whose_trials_are_all_preempted_keeps_them_pending_and_folds_no_failure(
+        self, tmp_path: Path,
+    ):
+        async with worker_rig(tmp_path) as rig:
+            ops = await rig.linked('lane-p1', 'lane-p2')
+            transport = GatedTransport()
+            lane = _lane(rig, transport)
+            passes = _passes(rig, transport, lane=lane)
+            tick = asyncio.create_task(passes.run_tick(rig.clock()))
+            await transport.entered('lane-p1')
+            await transport.entered('lane-p2')
+
+            live = [
+                asyncio.create_task(lane.decide_live(live_request(f'lane-l{n}'), budget_seconds=15.0))
+                for n in (1, 2)
+            ]
+            transport.release('lane-l1', 'lane-l2')
+            for decision in live:
+                assert isinstance(await decision, CandidateDecision)
+            report = await tick
+
+            assert report.beat_detail['preempted'] == 2
+            assert report.beat_detail['scored'] == {}
+            assert transport.cancelled == {'lane-p1', 'lane-p2'}
+            for name, op in ops.items():
+                assert await _pending(rig.store, op), name
+                assert await _verdict(rig.store, op) is None, name
+            assert report.faults == frozenset()
+            assert report.beat_detail['candidate'] == {'mode': 'score', 'failures': 0, 'reopen_at': None}
+            transport.release('lane-p1', 'lane-p2')
+            assert (await passes.run_tick(rig.clock())).shed is False
+
+
 #: A pending queue of two, handed to the store and the worker alike.
 TIGHT = TriageLimits(pending_capacity=2)
 
@@ -283,6 +400,47 @@ class TestStoreLoss:
 
             assert answered.beat_detail['pass_errors'] == {}
             assert not any(ControlFault.STORE_LOST in report.faults for report in [*reports, answered])
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:15174:esc-15174-1-deferred-suggestions')
+    async def test_a_refused_finish_of_a_treated_trial_is_store_lost_and_backs_nothing_off(self, tmp_path: Path):
+        async with worker_rig(tmp_path, phase=Phase.FULL) as rig:
+            ops = await rig.linked('l-1')
+            with contextlib.closing(sqlite3.connect(rig.store.db_path, isolation_level=None)) as raw:
+                raw.execute(
+                    "CREATE TRIGGER refuse_finish BEFORE UPDATE OF work ON trials "
+                    "WHEN OLD.work = 'pending' AND NEW.work = 'done' "
+                    "BEGIN SELECT RAISE(ABORT, 'refused'); END"
+                )
+            transport = CandidateTransport()
+
+            report = await _passes(rig, transport).run_tick(rig.clock())
+
+            await self._store_lost_with_nothing_backed_off(rig, report, transport, ops['l-1'])
+
+    @pytest.mark.asyncio
+    @pytest.mark.defect('followup:15174:esc-15174-1-deferred-suggestions')
+    async def test_an_unreadable_epoch_history_is_store_lost_and_backs_nothing_off(self, tmp_path: Path):
+        async with worker_rig(tmp_path) as rig:
+            ops = await rig.linked('r-1')
+            with contextlib.closing(sqlite3.connect(rig.store.db_path, isolation_level=None)) as raw:
+                # Only store.transitions(), the treated-trial predicate's read, uses this table.
+                raw.execute('ALTER TABLE transitions RENAME TO transitions_aside')
+            transport = CandidateTransport()
+
+            report = await _passes(rig, transport).run_tick(rig.clock())
+
+            await self._store_lost_with_nothing_backed_off(rig, report, transport, ops['r-1'])
+
+    @staticmethod
+    async def _store_lost_with_nothing_backed_off(
+        rig: WorkerRig, report: TickReport, transport: CandidateTransport, write_op_id: str,
+    ) -> None:
+        assert ControlFault.STORE_LOST in report.faults
+        assert report.beat_detail['pass_errors']['score'] == UnavailableReason.STORAGE.value
+        assert report.beat_detail['candidate'] == {'mode': 'score', 'failures': 0, 'reopen_at': None}
+        assert transport.sent == []
+        assert await _pending(rig.store, write_op_id)
 
 
 class TestStoreLossWatch:

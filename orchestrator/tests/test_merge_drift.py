@@ -36,6 +36,7 @@ from _merge_lane_fakes import (
     FakeClock,
     FakeVerifier,
     VerifyScript,
+    branch_merge_request,
     delegates_to,
     hangs_until,
     lane_scene_config,
@@ -52,6 +53,8 @@ from _seed_script_stubs import (
     warm_pool_git_config,
 )
 from _verify_artifact_fixtures import registry_config
+from escalation.categories import EscalationCategory
+from escalation.queue import EscalationQueue
 from shared.project_layout import verify_logs_dir, verify_outcomes_db
 from shared.testing_virtual_clock import virtual_clock_test
 
@@ -89,7 +92,8 @@ from orchestrator.verify_runner import (
     RunnerUnavailable,
     result_to_json,
 )
-from orchestrator.warm_base_promote import MERGE_VERIFY_BUILT_AT_REF
+from orchestrator.warm_base_pin_alarm import WARM_BASE_PIN_FAILED_SENTINEL, WarmBasePinAlarm
+from orchestrator.warm_base_promote import MERGE_VERIFY_BUILT_AT_REF, PromoteDecision, PromoteReason
 
 pytestmark = pytest.mark.medium
 
@@ -344,6 +348,7 @@ class _DriftScene:
     benched: list[str] = dataclasses.field(default_factory=list)
     slot_when_benched: list[str] = dataclasses.field(default_factory=list)
     window: _ManualWindow = dataclasses.field(default_factory=_ManualWindow)
+    promote_decisions: list[tuple[PromoteDecision | None, str]] = dataclasses.field(default_factory=list)
 
     @classmethod
     def build(
@@ -396,8 +401,12 @@ class _DriftScene:
             escalation_queue=lambda: self.escalations,
             on_unavailable=lambda name, _exc: self._bench(name),
             halted=lambda: self.halt,
+            on_promote_decision=self._record_promote,
             sleep=self.window,
         ))
+
+    async def _record_promote(self, decision: PromoteDecision | None, built: str) -> None:
+        self.promote_decisions.append((decision, built))
 
     def add_remote(self, name: str, verify: AsyncMock) -> MagicMock:
         """A second remote *name* beside the laptop; build checks after adding it."""
@@ -1037,6 +1046,17 @@ class TestAPassingLocalLegPromotesTheWarmBase:
         assert _outcomes(scene) == [EventType.drift_check_diverged]
         assert _refresh_calls(lane) == []
         assert _built_at(git_ops.project_root) is None
+        assert scene.promote_decisions == []
+
+    async def test_a_passing_leg_hands_its_promote_decision_to_the_lane(self, tmp_path: Path) -> None:
+        lane = tmp_path / '_merge-verify'
+        git_ops = _persistent_lane_git_ops(lane)
+        git_ops.promote_warm_base_if_due = AsyncMock(return_value=PromoteDecision(PromoteReason.PIN_FAILED, None))
+        scene = _DriftScene.build(tmp_path, git_ops=git_ops)
+
+        await _finished(await scene.land(scene.check(FakeVerifier()), _laptop_verdict()))
+
+        assert scene.promote_decisions == [(PromoteDecision(PromoteReason.PIN_FAILED, None), 'drift-sha')]
 
     async def test_the_promote_runs_off_the_landing_path_after_the_record_under_the_held_slot(
         self, tmp_path: Path,
@@ -1088,6 +1108,7 @@ class TestAPassingLocalLegPromotesTheWarmBase:
         scene.remote.run_merge_verify.assert_awaited_once()
         git_ops.promote_warm_base_if_due.assert_not_awaited()
         git_ops.reset_persistent_merge_worktree.assert_not_awaited()
+        assert scene.promote_decisions == []
 
 
 # ---------------------------------------------------------------------------
@@ -2228,13 +2249,16 @@ class _LaneScene:
     owed: DriftCheckState
     events: _RecordingEventStore
     laptop: MagicMock
+    git_ops: GitOps
 
     def local_slot(self) -> str:
         return next(h['slot_state'] for h in self.lane.snapshot()['hosts'] if h['name'] == 'local')
 
 
 @contextlib.asynccontextmanager
-async def _running_drift_lane(tmp_path: Path, verifier: FakeVerifier) -> AsyncIterator[_LaneScene]:
+async def _running_drift_lane(
+    tmp_path: Path, verifier: FakeVerifier, *, escalation_queue: EscalationQueue | None = None,
+) -> AsyncIterator[_LaneScene]:
     repo = seed_repo(tmp_path)
     config = lane_scene_config(
         repo, _LANE_GIT,
@@ -2259,16 +2283,32 @@ async def _running_drift_lane(tmp_path: Path, verifier: FakeVerifier) -> AsyncIt
     laptop = _laptop_double()
     lane = MergeLane(
         git_ops, queue, verifier=verifier, event_store=events,
-        remote_runners=[laptop], clock=FakeClock(),
+        remote_runners=[laptop], clock=FakeClock(), escalation_queue=escalation_queue,
     )
     running = asyncio.ensure_future(lane.run())
     try:
-        yield _LaneScene(lane, queue, config, store, owed, events, laptop)
+        yield _LaneScene(lane, queue, config, store, owed, events, laptop, git_ops)
     finally:
         with contextlib.suppress(Exception):
             await asyncio.wait_for(lane.stop(), timeout=_WAIT_SECS)
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+async def _land_without_a_drift_sample(scene: _LaneScene, task_id: str) -> None:
+    """Land *task_id* through the running lane on a config whose zero cadence samples no drift check."""
+    config = scene.config.model_copy(update={'verify_drift_check_every_n_lands': 0})
+    request = await branch_merge_request(scene.git_ops, config, task_id, filename=f'{task_id}.txt')
+    await intake.enqueue_merge_request(scene.queue, request, scene.events)
+    outcome = await wait_responsive(request.result, label=f'{task_id}: MergeOutcome')
+    assert outcome.status == 'done', outcome
+
+
+def _pin_alarms(esc_queue: EscalationQueue) -> list:
+    return esc_queue.get_by_task(WARM_BASE_PIN_FAILED_SENTINEL, status='pending', level=1)
+
+
+_PIN_FAILED = PromoteDecision(PromoteReason.PIN_FAILED, None)
 
 
 def _hosts_busy_without_a_lease(snapshot: dict) -> list[str]:
@@ -2427,6 +2467,55 @@ class TestTheLaneOwnsTheDriftCheck:
             assert verifier.entered_count == 1
             assert scene.store.load() == DriftCheckState(land_count=1)
         assert scene.events.types().count(EventType.verdict_parity_ok) == 1
+
+    async def test_resumed_legs_whose_pin_keeps_failing_file_one_l1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        esc_queue = EscalationQueue(tmp_path / 'data' / 'escalations')
+        async with _running_drift_lane(tmp_path, FakeVerifier(), escalation_queue=esc_queue) as scene:
+            promote = AsyncMock(return_value=_PIN_FAILED)
+            monkeypatch.setattr(scene.git_ops, 'promote_warm_base_if_due', promote)
+            for _ in range(WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE):
+                scene.store.save(scene.owed)
+                await _finished(scene.lane.resume_drift_check(scene.config))
+
+        assert promote.await_count == WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE
+        [alarm] = _pin_alarms(esc_queue)
+        assert alarm.category == EscalationCategory.WARM_BASE_PIN_FAILED
+
+    async def test_a_failing_landing_and_a_failing_leg_count_toward_one_l1(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The landing and the drift leg feed one pin streak: neither reaches the threshold alone."""
+        assert WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE == 2
+        esc_queue = EscalationQueue(tmp_path / 'data' / 'escalations')
+        async with _running_drift_lane(tmp_path, FakeVerifier(), escalation_queue=esc_queue) as scene:
+            promote = AsyncMock(return_value=_PIN_FAILED)
+            monkeypatch.setattr(scene.git_ops, 'promote_warm_base_if_due', promote)
+            await _land_without_a_drift_sample(scene, 'task-landed')
+            assert _pin_alarms(esc_queue) == []
+            await _finished(scene.lane.resume_drift_check(scene.config))
+
+        assert promote.await_count == 2
+        [alarm] = _pin_alarms(esc_queue)
+        assert alarm.category == EscalationCategory.WARM_BASE_PIN_FAILED
+
+    async def test_a_leg_that_pins_resets_the_landings_pin_streak(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        assert WarmBasePinAlarm.CONSECUTIVE_FAILURES_TO_ESCALATE == 2
+        esc_queue = EscalationQueue(tmp_path / 'data' / 'escalations')
+        async with _running_drift_lane(tmp_path, FakeVerifier(), escalation_queue=esc_queue) as scene:
+            promote = AsyncMock(side_effect=[
+                _PIN_FAILED, PromoteDecision(PromoteReason.WITHIN_LAG, None), _PIN_FAILED,
+            ])
+            monkeypatch.setattr(scene.git_ops, 'promote_warm_base_if_due', promote)
+            await _land_without_a_drift_sample(scene, 'task-first')
+            await _finished(scene.lane.resume_drift_check(scene.config))
+            await _land_without_a_drift_sample(scene, 'task-second')
+
+        assert promote.await_count == 3
+        assert _pin_alarms(esc_queue) == []
 
 
 # ---------------------------------------------------------------------------

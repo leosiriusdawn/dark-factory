@@ -23,6 +23,7 @@ from enum import StrEnum, unique
 class EscalationCategory(StrEnum):
     ADJUDICATOR_CONFIG_DEFECT = 'adjudicator_config_defect'
     ALREADY_LANDED = 'already_landed'
+    BACKGROUND_SERVICE_FAILING = 'background_service_failing'
     BRANCH_RESET = 'branch_reset'
     BYPASS_DONE = 'bypass_done'
     CANDIDATE_KEY_RESIDUAL_DUPLICATES = 'candidate_key_residual_duplicates'
@@ -153,6 +154,7 @@ class EscalationCategory(StrEnum):
     VERIFY_HOST_SKEW = 'verify_host_skew'
     VERIFY_HOST_UNREACHABLE = 'verify_host_unreachable'
     VERIFY_WORKTREE_CONTENTION = 'verify_worktree_contention'
+    WARM_BASE_PIN_FAILED = 'warm_base_pin_failed'
     WIP_CONFLICT = 'wip_conflict'
     WORKFLOW_EXIT_CONTRACT = 'workflow_exit_contract'
     WORKFLOW_PROGRESS_STALLED = 'workflow_progress_stalled'

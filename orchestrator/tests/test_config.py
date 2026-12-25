@@ -44,11 +44,11 @@ from orchestrator.config import (
     TurnsConfig,
     VerifyRunnerConfig,
     _deep_merge,
-    _discover_module_configs,
     apply_reload,
     coerce_tier,
     default_price_table,
     diff_config,
+    discover_module_configs,
     load_config,
     project_review_config,
 )
@@ -95,7 +95,7 @@ def _load_config_with_nested_module(
     monkeypatch.delenv('ORCH_LOCK_DEPTH', raising=False)
     monkeypatch.setenv('ORCH_CONFIG_PATH', str(config_path))
     # Create the nested module config; 'test_command' is an overridable field so
-    # _discover_module_configs registers the prefix (non-overridable fields are silently
+    # discover_module_configs registers the prefix (non-overridable fields are silently
     # ignored and would leave the prefix unregistered — the step-1 helper test guards this).
     nested = tmp_path / Path(prefix)
     nested.mkdir(parents=True, exist_ok=True)
@@ -343,7 +343,6 @@ class TestDefaults:
         config = OrchestratorConfig()
         assert config.orchestrator_restart_on_merge_enabled is False
         assert config.orchestrator_restart_debounce_secs == 300.0
-        assert config.orchestrator_restart_watch_prefixes == ['orchestrator/src/']
         assert config.orchestrator_restart_script == 'scripts/restart-orchestrator.sh'
         assert config.orchestrator_restart_on_active_secs == 10
         assert config.orchestrator_restart_force_fire_after_secs == 4500.0
@@ -364,23 +363,6 @@ class TestDefaults:
         ), (
             'orchestrator_restart_merge_phase_grace_secs requires a process '
             'restart to take effect (matches its siblings '
-            'orchestrator_restart_force_fire_after_secs / '
-            'orchestrator_restart_min_interval_secs) and must NOT be in '
-            'RELOADABLE_FIELDS'
-        )
-        # task 4755: how old the in-flight fleet-redeploy lease may get before
-        # its readers stop believing it. Fixed (a --drain sweep is fitted under
-        # it at scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS), and deliberately far
-        # below the 8h min-interval so a lease leaked by a SIGKILLed sweep
-        # delays at most one window. Red-tier / restart-only like its
-        # siblings — captured at coordinator construction.
-        assert config.orchestrator_restart_lease_max_age_secs == 14400.0
-        assert (
-            'orchestrator_restart_lease_max_age_secs' not in RELOADABLE_FIELDS
-        ), (
-            'orchestrator_restart_lease_max_age_secs requires a process '
-            'restart to take effect (matches its siblings '
-            'orchestrator_restart_merge_phase_grace_secs / '
             'orchestrator_restart_force_fire_after_secs / '
             'orchestrator_restart_min_interval_secs) and must NOT be in '
             'RELOADABLE_FIELDS'
@@ -640,7 +622,7 @@ class TestModuleConfigDiscovery:
             'lint_command': 'ruff check dashboard/',
             'lock_depth': 3,
         }))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert 'dashboard' in configs
         mc = configs['dashboard']
         assert mc.prefix == 'dashboard'
@@ -658,7 +640,7 @@ class TestModuleConfigDiscovery:
             'budgets': {'architect': 1.0},
             'project_root': '/nope',
         }))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         mc = configs['mymod']
         assert mc.test_command == 'pytest'
         assert not hasattr(mc, 'models')
@@ -666,7 +648,7 @@ class TestModuleConfigDiscovery:
         assert not hasattr(mc, 'project_root')
 
     def test_discover_empty_dir(self, tmp_path: Path):
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert configs == {}
 
     def test_for_module_matches_first_component(self):
@@ -687,13 +669,13 @@ class TestModuleConfigDiscovery:
         assert config.for_module('orchestrator/src/config.py') is None
 
     def test_discover_loads_verify_cold_command_timeout_secs(self, tmp_path: Path):
-        """_discover_module_configs propagates verify_cold_command_timeout_secs from orchestrator.yaml."""
+        """discover_module_configs propagates verify_cold_command_timeout_secs from orchestrator.yaml."""
         sub = tmp_path / 'backend'
         sub.mkdir()
         (sub / 'orchestrator.yaml').write_text(yaml.dump({
             'verify_cold_command_timeout_secs': 7200,
         }))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert 'backend' in configs
         mc = configs['backend']
         assert mc.verify_cold_command_timeout_secs == 7200.0
@@ -742,7 +724,7 @@ class TestModuleConfigDiscovery:
         bad_yaml = self._beside_a_valid_module(tmp_path)
         bad_yaml.write_bytes(content)
         with pytest.raises(ConfigYamlLoadError) as excinfo:
-            _discover_module_configs(tmp_path)
+            discover_module_configs(tmp_path)
         assert excinfo.value.path == bad_yaml
         assert str(bad_yaml) in str(excinfo.value)
         assert isinstance(excinfo.value.__cause__, yaml.YAMLError)
@@ -759,7 +741,7 @@ class TestModuleConfigDiscovery:
         bad_yaml = self._beside_a_valid_module(tmp_path)
         bad_yaml.write_text(content)
         with pytest.raises(ConfigYamlLoadError) as excinfo:
-            _discover_module_configs(tmp_path)
+            discover_module_configs(tmp_path)
         assert excinfo.value.path == bad_yaml
         assert str(bad_yaml) in str(excinfo.value)
         assert type_name in excinfo.value.reason
@@ -768,7 +750,7 @@ class TestModuleConfigDiscovery:
         bad_yaml = self._beside_a_valid_module(tmp_path)
         os.symlink(tmp_path / 'missing-target.yaml', bad_yaml)
         with pytest.raises(ConfigYamlLoadError) as excinfo:
-            _discover_module_configs(tmp_path)
+            discover_module_configs(tmp_path)
         assert excinfo.value.path == bad_yaml
         assert isinstance(excinfo.value.__cause__, OSError)
 
@@ -801,7 +783,7 @@ class TestModuleConfigDiscovery:
         mod.mkdir()
         (mod / 'orchestrator.yaml').write_text(content)
         with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
-            configs = _discover_module_configs(tmp_path)
+            configs = discover_module_configs(tmp_path)
         assert 'mod' not in configs
         yaml_path = str(mod / 'orchestrator.yaml')
         warnings_for_file = [
@@ -813,20 +795,20 @@ class TestModuleConfigDiscovery:
             assert any(key in msg for msg in warnings_for_file), f'{key!r} not named in {warnings_for_file}'
 
     def test_discover_finds_nested_orchestrator_yaml_at_depth_2(self, tmp_path: Path):
-        """_discover_module_configs finds orchestrator.yaml at depth >= 2."""
+        """discover_module_configs finds orchestrator.yaml at depth >= 2."""
         nested = tmp_path / 'foo' / 'bar'
         nested.mkdir(parents=True)
         (nested / 'orchestrator.yaml').write_text(yaml.dump({
             'test_command': 'pytest foo/bar/',
         }))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert 'foo/bar' in configs
         mc = configs['foo/bar']
         assert mc.prefix == 'foo/bar'
         assert mc.test_command == 'pytest foo/bar/'
 
     def test_discover_orders_results_by_depth_then_lex(self, tmp_path: Path):
-        """_discover_module_configs returns keys ordered by (depth, lex): depth-1 first, lex within depth."""
+        """discover_module_configs returns keys ordered by (depth, lex): depth-1 first, lex within depth."""
         # Create four orchestrator.yaml files at varying depths
         for parts in [
             ('c',),
@@ -837,11 +819,11 @@ class TestModuleConfigDiscovery:
             d = tmp_path.joinpath(*parts)
             d.mkdir(parents=True, exist_ok=True)
             (d / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest'}))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert list(configs.keys()) == ['a', 'c', 'a/b', 'd/e/f']
 
     def test_discover_excludes_standard_dirs(self, tmp_path: Path):
-        """_discover_module_configs does not descend into standard build/VCS directories."""
+        """discover_module_configs does not descend into standard build/VCS directories."""
         excluded_dirs = [
             '.git', '.venv', 'venv', '.worktrees', 'node_modules',
             '__pycache__', 'build', 'target', '.gradle',
@@ -855,7 +837,7 @@ class TestModuleConfigDiscovery:
         legit = tmp_path / 'legit'
         legit.mkdir()
         (legit / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest legit/'}))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert 'legit' in configs
         for excluded in excluded_dirs:
             for key in configs:
@@ -880,7 +862,7 @@ class TestModuleConfigDiscovery:
         legit = tmp_path / 'legit'
         legit.mkdir()
         (legit / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest legit/'}))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert 'legit' in configs
         assert not any(
             k.startswith(('.worktrees.old', 'target.old', '.claude'))
@@ -908,13 +890,13 @@ class TestModuleConfigDiscovery:
         legit = tmp_path / 'legit'
         legit.mkdir()
         (legit / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest legit/'}))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert 'legit' in configs
         assert 'some_stray_worktree' not in configs
         assert 'vendored_clone' not in configs
 
     def test_discover_handles_self_referencing_symlink_loop(self, tmp_path: Path):
-        """_discover_module_configs completes without infinite recursion when a symlink loop exists.
+        """discover_module_configs completes without infinite recursion when a symlink loop exists.
 
         Regression guard: pins the followlinks=False behavior so a future refactor
         that flips it is caught immediately.
@@ -929,7 +911,7 @@ class TestModuleConfigDiscovery:
         except OSError:
             pytest.skip('Cannot create symlinks on this platform')
         # With followlinks=False this must finish quickly and return exactly {'sub': ...}
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert list(configs.keys()) == ['sub']
         assert configs['sub'].test_command == 'pytest sub/'
 
@@ -938,7 +920,7 @@ class TestModuleConfigDiscovery:
 
         This is the regression test the reviewer requires: it retrieves a nested config
         through for_module() (the workflow/scheduler consumption boundary), not just
-        through _discover_module_configs directly.
+        through discover_module_configs directly.
         """
         config = OrchestratorConfig()
         config._module_configs = {
@@ -968,7 +950,7 @@ class TestModuleConfigDiscovery:
         """A root-level orchestrator.yaml is NOT returned as a module config.
 
         Regression guard for the explicit ``if prefix == '.': continue`` guard in
-        _discover_module_configs.  The old glob('*/orchestrator.yaml') excluded the
+        discover_module_configs.  The old glob('*/orchestrator.yaml') excluded the
         root by construction; the new os.walk relies on an explicit check.
         """
         # Root-level config — should be skipped
@@ -981,7 +963,7 @@ class TestModuleConfigDiscovery:
         (sub / 'orchestrator.yaml').write_text(yaml.dump({
             'test_command': 'pytest sub/',
         }))
-        configs = _discover_module_configs(tmp_path)
+        configs = discover_module_configs(tmp_path)
         assert 'sub' in configs, "sub-level config should be discovered"
         assert '.' not in configs, "root-level (prefix '.') must not appear in results"
         # Confirm no key for the root-level file leaked in any form
@@ -991,7 +973,7 @@ class TestModuleConfigDiscovery:
     def test_pruned_dir_containing_orchestrator_yaml_is_logged(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture, excluded_name: str
     ):
-        """_discover_module_configs emits a WARNING when a pruned reserved-name directory
+        """discover_module_configs emits a WARNING when a pruned reserved-name directory
         directly contains an orchestrator.yaml (the 'shadow' case).
 
         Acceptance criteria:
@@ -1003,7 +985,7 @@ class TestModuleConfigDiscovery:
         (shadow_dir / 'orchestrator.yaml').write_text(yaml.dump({'test_command': 'pytest'}))
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
-            configs = _discover_module_configs(tmp_path)
+            configs = discover_module_configs(tmp_path)
 
         # (a) Excluded directory must not appear in returned configs
         assert excluded_name not in configs, (
@@ -1026,7 +1008,7 @@ class TestModuleConfigDiscovery:
     def test_pruned_dir_without_orchestrator_yaml_emits_no_warning(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture
     ):
-        """_discover_module_configs does NOT emit a warning for a pruned directory that
+        """discover_module_configs does NOT emit a warning for a pruned directory that
         has no direct orchestrator.yaml (false-positive guard)."""
         # build/ exists but only contains a subdirectory — no immediate orchestrator.yaml
         build_sub = tmp_path / 'build' / 'some_sub'
@@ -1034,7 +1016,7 @@ class TestModuleConfigDiscovery:
         (build_sub / 'file.py').write_text('# placeholder')
 
         with caplog.at_level(logging.WARNING, logger='orchestrator.config'):
-            _discover_module_configs(tmp_path)
+            discover_module_configs(tmp_path)
 
         pruned_warnings = [
             r for r in caplog.records
@@ -1054,7 +1036,7 @@ class TestModuleConfigDiscovery:
         config = _load_config_with_nested_module(tmp_path, monkeypatch, prefix='foo/bar')
         assert config._module_configs is not None
         assert 'foo/bar' in config._module_configs, (
-            "Helper must register 'foo/bar' via _discover_module_configs; "
+            "Helper must register 'foo/bar' via discover_module_configs; "
             "if this fails the boundary tests silently pass even when discovery is broken"
         )
 
@@ -3739,6 +3721,37 @@ class TestLaneCommandConfirmAppendsIds:
 
         (command,) = config.git.offline_lane_commands
         assert command.confirm_appends_ids is True
+
+
+class TestLaneCommandNamesTests:
+    """``LaneCommand.names_tests`` declares whether a red run names its failing tests (task 14537)."""
+
+    def test_a_command_names_its_tests_by_default(self):
+        assert LaneCommand(name='x', command='true').names_tests is True
+
+    def test_the_declaration_survives_a_yaml_shaped_load(self):
+        config = OrchestratorConfig.model_validate({
+            'git': {'offline_lane_commands': [{
+                'name': 'verify-cache-report',
+                'command': 'report --config c.yaml',
+                'names_tests': False,
+            }]},
+        })
+
+        (command,) = config.git.offline_lane_commands
+        assert command.names_tests is False
+
+    def test_naming_no_test_contradicts_a_confirm_that_appends_ids(self):
+        with pytest.raises(ValidationError) as excinfo:
+            LaneCommand(
+                name='verify-cache-audit', command='audit-run', names_tests=False, confirm_appends_ids=True,
+            )
+
+        (error,) = excinfo.value.errors()
+        message = error['msg']
+        assert "'verify-cache-audit'" in message
+        assert 'names_tests=False' in message
+        assert 'confirm_appends_ids=True' in message
 
 
 class TestLaneCommandValidation:

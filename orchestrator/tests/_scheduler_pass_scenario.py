@@ -39,6 +39,8 @@ WRITE_TOOLS = frozenset({'set_task_status', 'update_task', 'set_task_claimant'})
 _UNRECORDED_WRITE_ARGS = frozenset({'client_op_id', 'project_root', 'agent_id'})
 _TIMING_EVENT_TYPES = frozenset({EventType.scheduler_tick.value})
 _TIMING_DATA_SUFFIXES = ('_at', '_ms')
+# The rig's project root is a fresh directory per run; event data names it by this placeholder.
+PROJECT_ROOT_PLACEHOLDER = '<project_root>'
 _SEED_COMMIT_DATE = '2026-10-12T00:00:00+00:00'
 # The golden was recorded on this dump; a newer one would change the population.
 RECORDED_DUMP = '2026-10-12.json'
@@ -231,7 +233,7 @@ def build_scenario(root: Path, *, delivered_checks_enabled: bool = True) -> Scen
     config.delivered_checks.grace_cycles = 2
     project_root = str(config.project_root)
 
-    override_store = OverrideStore(root / 'scheduler_overrides.db')
+    override_store = OverrideStore(root / 'scheduler_overrides.db', clock=lambda: now)
     _seed_overrides(override_store, project_root, now)
     session = TaskStoreMcpSession(
         fixture_as_tasks(fixture) + _synthetic_tasks(),
@@ -270,8 +272,11 @@ def all_events(store: EventStore) -> list[dict]:
     return sorted(rows, key=lambda row: row['id'])
 
 
-def _event_decision(row: dict) -> dict:
-    data = {k: v for k, v in (row['data'] or {}).items() if not k.endswith(_TIMING_DATA_SUFFIXES)}
+def _event_decision(row: dict, project_root: str) -> dict:
+    data = {
+        k: v.replace(project_root, PROJECT_ROOT_PLACEHOLDER) if isinstance(v, str) else v
+        for k, v in (row['data'] or {}).items() if not k.endswith(_TIMING_DATA_SUFFIXES)
+    }
     return {'type': row['event_type'], 'task_id': row['task_id'], 'data': data}
 
 
@@ -322,7 +327,10 @@ async def record_passes(scenario: Scenario, passes: int = PASSES) -> PassRecord:
             'assignment': _assignment_decision(assignment),
             'writes': [_write_decision(n, a) for n, a in session.calls[calls_before:] if n in WRITE_TOOLS],
             'callbacks': scenario.callback_calls[callbacks_before:],
-            'events': [_event_decision(row) for row in new_events if row['event_type'] not in _TIMING_EVENT_TYPES],
+            'events': [
+                _event_decision(row, scenario.project_root)
+                for row in new_events if row['event_type'] not in _TIMING_EVENT_TYPES
+            ],
         })
         calls_before, callbacks_before = len(session.calls), len(scenario.callback_calls)
         get_task_calls.append(session.count('get_task') - get_tasks_before)

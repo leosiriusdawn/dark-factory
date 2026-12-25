@@ -36,8 +36,8 @@ from _graph_mutations_fixtures import build_graph_mutations, graph_double
 from shared.project_layout import escalation_queue_dir
 
 from fused_memory.backends.edge_detail import EdgeEndpoint
-from fused_memory.middleware import entity_mint_storm_escalator as emse_mod
-from fused_memory.middleware.entity_mint_storm_escalator import (
+from fused_memory.escalators import entity_mint_storm_escalator as emse_mod
+from fused_memory.escalators.entity_mint_storm_escalator import (
     emit_entity_mint_storm_escalation,
 )
 from fused_memory.services.write_journal import WriteJournal

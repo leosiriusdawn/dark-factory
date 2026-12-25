@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS main_known_red (
     cleared_reason  TEXT,               -- a ClearReason value
     cleared_by      TEXT,
     cleared_note    TEXT,
-    replacements    INTEGER NOT NULL DEFAULT 0
+    replacements    INTEGER NOT NULL DEFAULT 0,
+    cause_hint      TEXT                -- the causing landing's sha, once the search names one
 );
 CREATE UNIQUE INDEX IF NOT EXISTS main_known_red_one_open
     ON main_known_red (file, test_id) WHERE cleared_at IS NULL;
@@ -65,12 +66,16 @@ CREATE TABLE IF NOT EXISTS main_known_red_release (
 UPDATABLE_COLUMNS = frozenset({
     'collects', 'episode_id', 'first_red_sha', 'last_green_sha', 'fix_task_id', 'passed_over', 'expired_at',
     'search_done_at', 'brief_note', 'replacements', 'cleared_at', 'cleared_reason', 'cleared_by', 'cleared_note',
+    'cause_hint',
 })
+
+#: Columns a table made by an earlier schema lacks, added on the provisioning connection.
+_ADDED_COLUMNS = (('cause_hint', 'TEXT'),)
 
 _COLUMNS = (
     'entry_id', 'file', 'test_id', 'collects', 'episode_id', 'first_red_sha', 'last_green_sha', 'armed_by',
     'armed_at', 'fix_task_id', 'passed_over', 'expired_at', 'search_done_at', 'brief_note', 'cleared_at',
-    'cleared_reason', 'cleared_by', 'cleared_note', 'replacements',
+    'cleared_reason', 'cleared_by', 'cleared_note', 'replacements', 'cause_hint',
 )
 _SELECT = f'SELECT {", ".join(_COLUMNS)} FROM main_known_red'
 
@@ -126,6 +131,7 @@ def _decode(row: sqlite3.Row) -> BookRow:
         cleared_reason=None if reason is None else ClearReason(reason),
         cleared_by=row['cleared_by'],
         cleared_note=row['cleared_note'],
+        cause_hint=row['cause_hint'],
     )
 
 
@@ -137,6 +143,14 @@ def _decode_all(rows: list[sqlite3.Row]) -> tuple[BookRow, ...]:
         except (ValueError, TypeError, KeyError) as exc:
             raise KnownRedLoadError(f'main_known_red row {row["entry_id"]} is not a known-red entry: {exc}') from exc
     return tuple(decoded)
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Additive only: give a main_known_red made by an earlier schema the columns it lacks, keeping its rows."""
+    present = {row[1] for row in conn.execute('PRAGMA table_info(main_known_red)')}
+    for name, kind in _ADDED_COLUMNS:
+        if name not in present:
+            conn.execute(f'ALTER TABLE main_known_red ADD COLUMN {name} {kind}')
 
 
 class KnownRedStore:
@@ -152,6 +166,7 @@ class KnownRedStore:
             apply_full_durability_pragmas_sync(conn, busy_timeout_ms=5000)
             conn.row_factory = sqlite3.Row
             conn.executescript(_SCHEMA)
+            _migrate(conn)
             with conn:
                 yield conn
         finally:
@@ -204,6 +219,7 @@ class KnownRedStore:
         search_done_at: datetime | None = None,
         brief_note: str | None = None,
         replacements: int = 0,
+        cause_hint: str | None = None,
     ) -> BookRow | None:
         """A new open row for *entry*; None when its check already has an open row."""
         values = {
@@ -221,6 +237,7 @@ class KnownRedStore:
             'search_done_at': search_done_at,
             'brief_note': brief_note,
             'replacements': replacements,
+            'cause_hint': cause_hint,
         }
         names = ', '.join(values)
         marks = ', '.join('?' for _ in values)
@@ -235,7 +252,7 @@ class KnownRedStore:
         assert entry_id is not None  # an INSERT that did not raise has a rowid
         return BookRow(
             entry_id=entry_id, entry=entry, search_done_at=search_done_at, brief_note=brief_note,
-            replacements=replacements,
+            replacements=replacements, cause_hint=cause_hint,
         )
 
     def update_open(self, entry_id: int, changes: Mapping[str, Any]) -> bool:

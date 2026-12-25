@@ -153,7 +153,7 @@ FOURTH DEFENCE — a test run can never reach the LIVE fleet directory.
 
 Task 3799.  ``ORCH_FLEET_DIR`` was unset for the whole suite, so
 ``scripts/restart-all-orchestrators.sh``'s ``FLEET_DIR`` default and
-``drain_check.resolve_fleet_dir()``
+``drain_check``'s ``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``
 both fell through to their machine-global default,
 ``/home/leo/src/dark-factory/data/fleet``.  That is a CROSS-PROJECT rendezvous
 directory — measured 2026-08-07 and re-measured 2026-08-09 holding live
@@ -222,8 +222,8 @@ rediscovered.  "The rootdirs that spawn the drain script" is the right criterion
 for ``_df_no_leaked_drain_processes``, whose hazard is a forked poll loop, but it
 covers only the READ direction of the fleet dir.  ``orchestrator/tests/`` is the
 rootdir of the fleet heartbeat's PRODUCER — ``Harness._write_merge_heartbeat``
-calls ``fleet_heartbeat.resolve_fleet_dir()``, which reads bare ``os.environ`` —
-so an orchestrator test that drives the run loop without setting
+calls ``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``, which reads bare
+``os.environ`` — so an orchestrator test that drives the run loop without setting
 ``ORCH_FLEET_DIR`` writes a heartbeat straight into the machine-global
 cross-project directory, and with a REAL unit name that
 ``_df_no_synthetic_heartbeats_in_live_fleet`` is deliberately blind to.
@@ -249,8 +249,8 @@ deliberately blind to both.  Task 3951 wired the two fixtures into
 ``orchestrator/tests/conftest.py`` rather than patching any one test, because
 the defect class is "a spawner that forgets" and the producer's rootdir is where
 the next forgetful one will be written.  Its own proofs — including the
-producer-side one, that ``resolve_fleet_dir()`` read against the ambient env
-lands in this run's basetemp — live in
+producer-side one, that ``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``
+read against the ambient env lands in this run's basetemp — live in
 ``orchestrator/tests/test_fleet_dir_isolation.py``.
 
 FIFTH DEFENCE — a leaked ``GIT_DIR`` can never redirect a test's git.
@@ -2601,7 +2601,7 @@ def fleet_dir_redirect_violation_reason(
     by (``scripts/restart-all-orchestrators.sh``'s ``${VAR:-…}`` default and
     ``drain_check``, which then decide the real fleet's drain state from other
     projects' live heartbeats) AND the rule a WRITER's fails by
-    (``orchestrator.fleet_heartbeat.resolve_fleet_dir``, called from
+    (``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``, called from
     ``Harness._write_merge_heartbeat``, reads the same bare ``os.environ`` and
     falls back to the same default — so an orchestrator test driving the run
     loop OVERWRITES a live heartbeat).  The messages name both, because the
@@ -2613,8 +2613,8 @@ def fleet_dir_redirect_violation_reason(
     if not value:
         return (
             f'{_FLEET_DIR_ENV} is {value!r}. Unset AND empty both fall through '
-            "the script's ${VAR:-…} default — and fleet_heartbeat."
-            'resolve_fleet_dir\'s — to the machine-global '
+            "the script's ${VAR:-…} default — and shared.fleet_coordination."
+            'resolve(HEARTBEAT_DIR)\'s — to the machine-global '
             f'{LIVE_FLEET_DIR}, so a test-spawned drain gate reads other '
             "projects' LIVE production heartbeats, and a test that drives the "
             'harness run loop OVERWRITES one. '
@@ -2680,7 +2680,7 @@ def _df_fleet_dir_redirect(tmp_path_factory: pytest.TempPathFactory):
     """Point ``ORCH_FLEET_DIR`` at a tmp dir for this whole session (task 3799).
 
     ``scripts/restart-all-orchestrators.sh``'s ``FLEET_DIR`` default and
-    ``drain_check.resolve_fleet_dir()``
+    ``drain_check``'s ``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``
     both resolve their fleet dir from ``${ORCH_FLEET_DIR:-…}``, defaulting to
     :data:`LIVE_FLEET_DIR`.  With the var unset — its state in this environment
     before this fixture — a test-spawned drain gate READS five other projects'
@@ -2835,7 +2835,7 @@ def leaked_fleet_heartbeat_reason(names: list[str]) -> str | None:
         'test fixtures — no production orchestrator can produce one.\n'
         'Mechanism: a spawner let ORCH_FLEET_DIR fall through to the '
         "machine-global default in restart-all-orchestrators.sh's FLEET_DIR / "
-        "drain_check.resolve_fleet_dir() (C1's HEARTBEAT_DIR), so its heartbeat "
+        'shared.fleet_coordination.resolve(HEARTBEAT_DIR), so its heartbeat '
         'write (or the drain '
         'gate it drove) landed in the CROSS-PROJECT rendezvous directory that '
         'seven projects\' '

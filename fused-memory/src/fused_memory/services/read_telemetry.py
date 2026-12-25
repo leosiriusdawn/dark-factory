@@ -73,7 +73,7 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from fused_memory.middleware.recall_annotation import Reading
+    from fused_memory.utils.relation_reading import Reading
 
 SEARCH_TELEMETRY_SCHEMA_VERSION = 1
 TASK_SEARCH_TELEMETRY_SCHEMA_VERSION = 1

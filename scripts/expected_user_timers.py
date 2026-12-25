@@ -81,14 +81,6 @@ EXPECTED_TIMERS: tuple[ExpectedTimer, ...] = (
         'scripts/quality-snapshot@.timer', 'scripts/install-quality-snapshot-timer.sh', InstallerArg.PROJECT_ROOT,
     ),
     ExpectedTimer(
-        'scripts/reclaim-orphaned-worktrees.timer', 'scripts/install-reclaim-orphaned-worktrees-timer.sh',
-    ),
-    ExpectedTimer(
-        'scripts/legibility-transcript-check@.timer',
-        'scripts/legibility/install-transcript-check-timer.sh',
-        InstallerArg.PROJECT_ID,
-    ),
-    ExpectedTimer(
         'scripts/legibility-trickle-health@.timer',
         'scripts/legibility/install-trickle-health-timer.sh',
         InstallerArg.PROJECT_ID,

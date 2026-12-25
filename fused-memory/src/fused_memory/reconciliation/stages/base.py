@@ -24,6 +24,7 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
+from fused_memory.recon_state.run_archive import recon_archive_root
 from fused_memory.reconciliation.citation_verifier import (
     STAGE_STAT_PREFIX,
     make_memory_resolver,
@@ -32,7 +33,6 @@ from fused_memory.reconciliation.citation_verifier import (
 )
 from fused_memory.reconciliation.cli_stage_runner import (
     STAGE_REPORT_SCHEMA,
-    recon_archive_root,
     recon_config_base_dir,
     recon_transcript_archive_key,
     run_stage_via_cli,

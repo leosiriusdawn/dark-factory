@@ -30,7 +30,7 @@ from shared.merge_evidence import VerdictFacts
 
 from orchestrator.event_store import EventStore
 from orchestrator.git_ops import GitOps, MergeVerifyLeaseContended, MergeVerifyLeaseHeld, _run
-from orchestrator.merge_lane.batch_state import MemberTip
+from orchestrator.merge_lane.batch_state import EntryVerdict, MemberTip
 from orchestrator.merge_lane.dispatch_ports import (
     ChainPlanning,
     DispatchCustody,
@@ -51,7 +51,6 @@ from orchestrator.merge_lane.liveness import (
 from orchestrator.merge_lane.no_progress_abort import NoProgressAbort, emit_no_progress_abort
 from orchestrator.merge_lane.observation import ChainBuild, VerdictCapture, write_merge_observation
 from orchestrator.merge_lane.ports import ClockPort
-from orchestrator.merge_lane.scan_lane import EntryVerdict
 from orchestrator.merge_lane.shadow import (
     _alarm_warm_shadow_unparseable,
     build_warm_shadow_results,
@@ -691,8 +690,8 @@ class InflightVerifyRun:
         await self._dispose_verify_worktree()
 
     async def _abort_abandoned(self) -> InflightVerifyResult:
-        """Trigger 1: the sole waiter gave up, so DROP the request, retiring it
-        at this site (task 3082) since nothing re-enters for its id."""
+        """Trigger 1: the sole waiter gave up, so DROP the request, retiring it here
+        (task 3082); a later teardown skips the vacated entry (worker.py::_settled_by_own_verify)."""
         lane, task_id = self._lane, self._req.task_id
         await self._tear_down(VerifyCancelCause.ABANDONED)
         lane.counters.forget_dead_verify(task_id)

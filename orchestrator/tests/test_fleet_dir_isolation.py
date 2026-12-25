@@ -13,8 +13,8 @@ cover it.  Task 3799 wired ``_df_fleet_dir_redirect`` /
 and ``scripts/tests/conftest.py`` — the two rootdirs that SPAWN the drain
 script, i.e. the two that READ the fleet dir.  ``orchestrator/tests/`` is the
 rootdir of the WRITER: ``Harness._write_merge_heartbeat`` calls
-``fleet_heartbeat.resolve_fleet_dir()``, which reads bare ``os.environ`` and
-falls back to the machine-global, CROSS-PROJECT
+``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``, which reads bare
+``os.environ`` and falls back to the machine-global, CROSS-PROJECT
 ``/home/leo/src/dark-factory/data/fleet``, then hands the result to
 ``write_heartbeat``.  About twenty modules here drive ``harness.run()`` for
 real, so every one of them wrote a heartbeat straight into that live directory.
@@ -35,8 +35,9 @@ this suite must wire the defence itself.  Same framing, and the same reason, as
 NOTHING here writes a heartbeat.  The obvious end-to-end shape — drive a write
 with the ambient env and assert where the file landed — is RED precisely BY
 writing into the live cross-project directory, so it would BE the defect under
-guard on every red run.  ``resolve_fleet_dir()`` is the same production function
-the harness calls, reading the same bare ``os.environ``, so it proves
+guard on every red run.  ``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``
+is the same production call the harness makes, reading the same bare
+``os.environ``, so it proves
 containment at the identical seam with zero filesystem effect.
 """
 
@@ -48,8 +49,6 @@ from pathlib import Path
 import pytest
 from df_pytest_isolation import fleet_dir_redirect_violation_reason
 from shared.fleet_coordination import HEARTBEAT_DIR, resolve
-
-from orchestrator.fleet_heartbeat import resolve_fleet_dir
 
 # NOT `from df_pytest_isolation import _df_...`. Importing a FIXTURE into a test
 # module binds it as a module-scoped fixture that SHADOWS the conftest's — which
@@ -65,26 +64,28 @@ _FLEET_DIR_ENV = 'ORCH_FLEET_DIR'
 def test_the_production_resolver_lands_in_tmp_space_for_this_run(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> None:
-    """``resolve_fleet_dir()`` — called as PRODUCTION calls it — is contained.
+    """``shared.fleet_coordination.resolve(HEARTBEAT_DIR)`` — called as
+    PRODUCTION calls it — is contained.
 
     This root's distinctive proof, and the reason a copy of the other two roots'
     env-var check alone would not be enough here.  Those roots are READERS: they
     check ``ORCH_FLEET_DIR`` as the bash script's ``${VAR:-…}`` default and
     ``drain_check`` see it.  This root is the WRITER's, so the assertion is made
     against the writer's own resolution seam —
-    ``orchestrator.fleet_heartbeat.resolve_fleet_dir``, called with NO argument
-    so it reads the ambient session ``os.environ`` exactly as
+    ``shared.fleet_coordination.resolve(HEARTBEAT_DIR)``, called with NO environ
+    argument so it reads the ambient session ``os.environ`` exactly as
     ``Harness._write_merge_heartbeat`` does at its single production call site.
 
     A pure resolver READ, deliberately: it creates nothing, so the RED phase of
     this test cannot itself leak into the live directory.
     """
-    resolved = resolve_fleet_dir()
+    resolved = resolve(HEARTBEAT_DIR)
     basetemp = tmp_path_factory.getbasetemp().resolve()
     live_fleet_dir = resolve(HEARTBEAT_DIR, {})
 
     assert resolved.resolve() != live_fleet_dir.resolve(), (
-        f'resolve_fleet_dir() returned the DEFAULT fleet dir {live_fleet_dir}. '
+        'shared.fleet_coordination.resolve(HEARTBEAT_DIR) returned the DEFAULT '
+        f'fleet dir {live_fleet_dir}. '
         'That is a MACHINE-GLOBAL, CROSS-PROJECT rendezvous directory holding '
         "seven projects' live orchestrator heartbeats, and ~20 modules in this "
         'suite drive harness.run() for real — each one writing into it. '
@@ -93,7 +94,8 @@ def test_the_production_resolver_lands_in_tmp_space_for_this_run(
         'collects fixtures a plugin or conftest registers).'
     )
     assert resolved.resolve().is_relative_to(basetemp), (
-        f'resolve_fleet_dir() returned {resolved}, which is outside this run\'s '
+        f'shared.fleet_coordination.resolve(HEARTBEAT_DIR) returned {resolved}, '
+        f'which is outside this run\'s '
         f'basetemp {basetemp}. The production writer must resolve into pytest '
         'tmp space, or this suite is writing heartbeats somewhere that outlives '
         'it. Fix: df_pytest_isolation._df_fleet_dir_redirect.'

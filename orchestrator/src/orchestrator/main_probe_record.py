@@ -214,6 +214,18 @@ class ProbeDecision:
     cold_fill: ColdFill | None = None
     flake_gate_secs: float | None = None
     cache_entry_age_secs: float | None = None
+    #: Test ids, as pytest prints them, that make main's failure inherited; only an inherited decision carries
+    #: any. On the signature path these are every id main's probe run printed failing, the probed failure's
+    #: or not; on the id-diff path, the probed failure's own ids, each found in main's baseline. Not part of
+    #: the event row.
+    failing_on_main: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.failing_on_main and not self.inherited:
+            raise ValueError(
+                'a probe decision carries ids main was seen failing only when inherited: '
+                f'verdict={self.verdict.value}, failing_on_main={sorted(self.failing_on_main)!r}',
+            )
 
     @property
     def inherited(self) -> bool:

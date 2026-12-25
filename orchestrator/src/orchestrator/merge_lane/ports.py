@@ -291,15 +291,29 @@ class ContainmentPredicate(Protocol):
     async def __call__(self, head: str, upstream: str, git_ops: GitOps, /) -> bool: ...
 
 
+class FreeSpaceProbe(Protocol):
+    """Bytes free to a non-root writer on the volume holding *path*.
+
+    ``OSError`` when the volume cannot be read, which makes the pre-verify disk
+    guard fail open. Production implementation:
+    ``orchestrator/src/orchestrator/host_disk.py::volume_free_bytes``.
+    """
+
+    def __call__(self, path: Path, /) -> int: ...
+
+
 @dataclasses.dataclass(frozen=True)
 class ProductionVerifier:
     """``VerifyPort`` as the running orchestrator wires it.
 
     Every method resolves its function and forwards the call exactly as
     received -- positional arguments positionally, keywords by keyword -- so
-    the function sees the same call it saw before the port existed. The one
-    addition is ``cold_shadow``'s ``verifier=self``: the cold leg verifies
+    the function sees the same call it saw before the port existed. There are
+    two additions. ``cold_shadow`` adds ``verifier=self``: the cold leg verifies
     through the port it was asked through, whichever instance that is.
+    ``ensure_disk_space`` adds ``free_space_probe=self.free_space_probe``: the
+    guard reads the host's free space through this port's probe. The probe is
+    held directly rather than resolved, because nothing patches it by name.
     ``verify_cache`` is held for the callers that opt into it and is never
     injected into a forwarded call.
     """
@@ -311,6 +325,7 @@ class ProductionVerifier:
     disk_guard: Resolver[Callable[..., Awaitable[str | None]]]
     cold_shadow_verify: Resolver[Callable[..., Awaitable[dict[str, str]]]]
     dry_run: Resolver[Callable[..., Coroutine[Any, Any, None]]]
+    free_space_probe: FreeSpaceProbe
     verify_cache: CacheAccess | None = None
 
     def joined_to(self, access: CacheAccess | None) -> ProductionVerifier:
@@ -329,7 +344,9 @@ class ProductionVerifier:
         return await self.post_merge_equivalence()(*args, **options)
 
     async def ensure_disk_space(self, *args: Any, **options: Any) -> DiskGuardOutcome:
-        return DiskGuardOutcome(reason=await self.disk_guard()(*args, **options))
+        return DiskGuardOutcome(reason=await self.disk_guard()(
+            *args, free_space_probe=self.free_space_probe, **options,
+        ))
 
     async def cold_shadow(self, *args: Any, **options: Any) -> dict[str, str]:
         return await self.cold_shadow_verify()(*args, verifier=self, **options)

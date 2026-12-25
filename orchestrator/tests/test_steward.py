@@ -11,7 +11,12 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
-from _dispatch_argv import assert_uncalled_builtins_denied, flag_values, invoke_agent_argv
+from _dispatch_argv import (
+    assert_uncalled_builtins_denied,
+    flag_values,
+    invoke_agent_argv,
+    invoke_agent_env,
+)
 from _orch_helpers import make_mock_gate as _make_gate  # centralized factory (task 1458)
 from _orch_helpers import wait_responsive
 from _steward_helpers import _make_escalation, _make_result, _sole_invocation_end_data
@@ -25,6 +30,7 @@ from shared.usage_gate import AccountLease, InvokeSlot
 
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.steward_digest import EarlierAttempts
+from orchestrator.build_canon_config import BuildCanonConfig
 from orchestrator.event_store import EventType
 from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV, McpLifecycle
 from orchestrator.steward import (
@@ -328,7 +334,7 @@ class TestStewardResumeDeliversContinuationPrompt:
 class TestStewardInvokeWithCapRetryWiring:
     """_invoke_with_session must delegate the main session to the shared
     ``invoke_with_cap_retry`` loop (task W4-eta), passing the ``build_prompt``
-    and ``max_cap_retries`` hooks and doing ONLY session-id bookkeeping itself.
+    hook and doing ONLY session-id bookkeeping itself.
 
     These tests patch ``invoke_with_cap_retry`` directly so the wiring contract
     is asserted independent of the retry loop's own behavior (that behavior —
@@ -345,7 +351,6 @@ class TestStewardInvokeWithCapRetryWiring:
     ):
         """No prior session: resume_session_id must be absent from the call."""
         from orchestrator.agents.roles import STEWARD
-        from orchestrator.steward import _MAX_CAP_RETRIES
 
         esc = _make_escalation()
         mcp_config = mock_mcp.mcp_config_json()
@@ -375,7 +380,10 @@ class TestStewardInvokeWithCapRetryWiring:
         # to invoke_agent.  The forwarding + per-attempt tick are covered by
         # TestStewardCapHitBackoff against the real cap-retry loop.
         assert kwargs['invoke_fn'] == steward._invoke_agent_counted
-        assert kwargs['max_cap_retries'] == _MAX_CAP_RETRIES
+        # The steward takes the shared default cap patience (task 14772): a
+        # cap is waited out, never cut short by a steward-local bound.
+        assert 'max_cap_retries' not in kwargs
+        assert 'cap_wait_sanity_secs' not in kwargs
         assert kwargs['backend'] == mock_config.backends.steward
         assert kwargs['config_dir'] == steward._config_dir
         assert callable(kwargs['build_prompt'])
@@ -806,6 +814,35 @@ class TestStewardCapHitBackoff:
             f'signal is a separate counter, not a redefinition; '
             f'got {steward.metrics.invocations}'
         )
+
+    async def test_a_cap_storm_past_sixteen_hits_is_waited_out(
+        self, steward, mock_briefing,
+    ):
+        """A cap storm of 17 hits ends in the real answer, not an exception.
+
+        Leo's 2026-12-20 rule (task 14766): a capped pool is waited out, never
+        recorded as a failure.  An AllAccountsCappedException escaping here
+        would land in ``_run_loop``'s generic error path, where three in a row
+        stop the steward.
+        """
+        esc = _make_escalation()
+        steward.escalation_queue.get.return_value = esc
+        steward.usage_gate = _make_invoke_slot_gate(
+            cap_effects=[True] * 17 + [False],
+        )
+
+        with (
+            patch('orchestrator.steward.invoke_agent', new_callable=AsyncMock) as mock_invoke,
+            patch('asyncio.sleep', new_callable=AsyncMock),
+        ):
+            mock_invoke.side_effect = [
+                *(_make_capped_result() for _ in range(17)),
+                _make_result(session_id='sess-new'),
+            ]
+            await steward._handle_escalation(esc)
+
+        assert mock_invoke.call_count == 18
+        assert steward.metrics.invocations == 1
 
     async def test_preserves_session_on_cap_hit(self, steward, mock_briefing):
         """Cap hit with session_id → session preserved, resume on next account."""
@@ -3676,6 +3713,42 @@ async def test_steward_session_env_names_its_escalation_identity(make_steward):
     assert mock_iwcr.call_args.kwargs['env_overrides'] == {
         ESCALATION_IDENTITY_ENV: f'claude-task-{steward.task_id}-steward',
     }
+
+
+@pytest.mark.asyncio
+async def test_steward_session_cargo_resolves_to_the_build_canon_shim(
+    make_steward, tmp_path, monkeypatch,
+):
+    """A steward session's ``command -v cargo`` finds the build_canon shim, as every workflow role's does (PRD C8)."""
+    shim = tmp_path / 'canon-shim'
+    shim.mkdir()
+    (shim / 'cargo').write_text('#!/bin/sh\nexit 0\n')
+    (shim / 'cargo').chmod(0o755)
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    steward = make_steward(config_overrides={'build_canon': BuildCanonConfig(shim_dir=str(shim))})
+    with patch(
+        'orchestrator.steward.invoke_with_cap_retry', new_callable=AsyncMock,
+        return_value=_make_result(session_id='sess-x'),
+    ) as mock_iwcr:
+        await steward._invoke_with_session(
+            prompt='p',
+            cwd=steward.worktree,
+            mcp_config={'mcpServers': {}},
+            per_invocation_budget=3.0,
+            escalation=_make_escalation(),
+        )
+
+    env = await invoke_agent_env(mock_iwcr.call_args.kwargs)
+    proc = await asyncio.create_subprocess_exec(
+        '/bin/sh', '-c', 'command -v cargo', env=env,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    assert proc.returncode == 0, err.decode()
+    assert out.decode().strip() == str(shim / 'cargo')
+    assert env[ESCALATION_IDENTITY_ENV] == f'claude-task-{steward.task_id}-steward'
 
 
 @pytest.mark.asyncio

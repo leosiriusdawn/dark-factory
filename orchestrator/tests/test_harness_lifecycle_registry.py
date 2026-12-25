@@ -22,6 +22,7 @@ do not yet exist.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import threading
@@ -46,8 +47,9 @@ from shared.task_submit import SubmitOutcome, SubmittedTask
 from shared.testing_mcp_stub import StubMcpServer
 
 from orchestrator import flake_debt_drain
+from orchestrator.agent_cgroups_config import AgentCgroupsConfig
 from orchestrator.artifacts import TaskArtifacts, TaskRootArtifacts
-from orchestrator.background_service import BackgroundService, ManagedService
+from orchestrator.background_service import BackgroundService, LifecycleService, ManagedService
 from orchestrator.config import OrchestratorConfig
 from orchestrator.deferred_suggestion_recovery import RECOVERY_INTERVAL_SECS
 from orchestrator.event_store import EventStore, EventType
@@ -67,13 +69,22 @@ from orchestrator.flake_ledger import (
     record_failed_due_attempt,
 )
 from orchestrator.harness import Harness
-from orchestrator.merge_lane.known_red import ArmSource, ClearReason
+from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
+from orchestrator.merge_lane.known_red import ArmSource, ClearReason, KnownRedBook
+from orchestrator.merge_lane.known_red_audit_hook import KnownRedAuditHook
 from orchestrator.merge_test_schedule.model import Mode, ModelFit
-from orchestrator.merge_test_schedule.state import ScheduleStore, read_model_fit, schedule_db_path
+from orchestrator.merge_test_schedule.state import (
+    ScheduleStore,
+    read_leaks,
+    read_model_fit,
+    schedule_db_path,
+)
 from orchestrator.merge_test_schedule_config import MergeTestScheduleConfig
+from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.review_suggestions.deferral import DeferredSuggestion
 from orchestrator.task_meta_gc import TASK_META_GC_SENTINEL
 from orchestrator.verify_admission_gate import AdmissionPlan, AdmissionPolicy, gate_for
+from orchestrator.verify_cache.audit_hook import VerifyCacheAuditHook
 
 pytestmark = pytest.mark.medium
 
@@ -127,6 +138,8 @@ _CANONICAL_ORDER = [
     'idle-workflow-reaper',
     'merge-test-schedule-fit',
     'known-red-tick',
+    'known-red-search',
+    'agent-cgroup-sweep',
     'shadow-settle',
 ]
 
@@ -240,6 +253,22 @@ class TestLifecycleRegistrationOrder:
         assert harness._lifecycle is not None
         names = [s.name for s in harness._lifecycle.services]
         assert names == [n for n in _CANONICAL_ORDER if n != 'task-meta-gc']
+
+    @pytest.mark.asyncio
+    async def test_the_agent_cgroup_sweep_runs_at_its_interval_and_is_a_no_op_unsplit(
+        self, tmp_path: Path,
+    ) -> None:
+        config = OrchestratorConfig(project_root=tmp_path, agent_cgroups=AgentCgroupsConfig(sweep_interval_secs=123.0))
+        harness = Harness(config)
+        [sweep] = [s for s in harness.lifecycle_services() if s.name == 'agent-cgroup-sweep']
+        assert isinstance(sweep, BackgroundService)
+        assert sweep.interval_secs == 123.0
+
+        with patch.object(harness.agent_cgroups, 'sweep', wraps=harness.agent_cgroups.sweep) as swept:
+            await sweep.pass_fn()
+
+        swept.assert_called_once_with()
+        assert harness.agent_cgroups.sweep() is None
 
     @pytest.mark.asyncio
     async def test_a_scheduled_deploy_settle_pass_without_a_queue_warns(
@@ -1111,16 +1140,35 @@ class TestMergeWorkerLaunchedAfterStartup:
 # ---------------------------------------------------------------------------
 
 
+def _registered(harness: Harness, name: str) -> LifecycleService:
+    """The service *name* in the harness's freshly built lifecycle registry."""
+    harness._build_lifecycle_registry()
+    assert harness._lifecycle is not None
+    [service] = [s for s in harness._lifecycle.services if s.name == name]
+    return service
+
+
+def _sweep(harness: Harness, name: str) -> BackgroundService:
+    service = _registered(harness, name)
+    assert isinstance(service, BackgroundService)
+    return service
+
+
+async def _built_book(harness: Harness) -> KnownRedBook:
+    """The book the harness builds beside its merge worker, installed with its leak tracker where its services
+    read them."""
+    await harness._install_known_red_book()
+    book = harness._known_red_book
+    assert book is not None
+    return book
+
+
 @pytest.mark.asyncio
 @pytest.mark.usefixtures('code_default_config')
 class TestKnownRedTick:
     @staticmethod
     def _tick(harness: Harness) -> BackgroundService:
-        harness._build_lifecycle_registry()
-        assert harness._lifecycle is not None
-        [service] = [s for s in harness._lifecycle.services if s.name == 'known-red-tick']
-        assert isinstance(service, BackgroundService)
-        return service
+        return _sweep(harness, 'known-red-tick')
 
     async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
         harness = Harness(OrchestratorConfig(project_root=tmp_path))
@@ -1140,3 +1188,95 @@ class TestKnownRedTick:
         await self._tick(harness).pass_fn()
 
         assert scene.book.open() == ()
+
+
+# ---------------------------------------------------------------------------
+# The known-red search for the causing landing, and the book's other call sites (task 12440)
+# ---------------------------------------------------------------------------
+
+
+def _tool_result(payload: dict) -> dict:
+    """*payload* as an MCP tool call's result carries it."""
+    return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
+
+
+async def _fix_task_store_tool(name: str, arguments: dict, **_kwargs) -> dict:
+    """The task store as the fix filer reads it: no open owner, and every task it files pending."""
+    if name == 'find_tasks_by_metadata':
+        return _tool_result({'results': [], 'pagination': {'has_more': False}})
+    if name == 'get_task':
+        return _tool_result({'data': {'id': arguments['id'], 'status': 'pending', 'metadata': {}}})
+    return _tool_result({'success': True})
+
+
+def _filing_harness(tmp_path: Path) -> tuple[Harness, AsyncMock]:
+    """A harness in mode on with search off, whose book files through a scheduler recording each submission."""
+    harness = Harness(OrchestratorConfig(
+        project_root=tmp_path, merge_known_red=MergeKnownRedConfig(mode=KnownRedMode.ON, search=False),
+    ))
+    submit_task = AsyncMock(return_value=SubmittedTask('5001', 'deferred'))
+    harness.scheduler = MagicMock(
+        submit_task=submit_task,
+        dispatch_tool=AsyncMock(side_effect=_fix_task_store_tool),
+        grant_main_health_fix_precedence=AsyncMock(return_value=None),
+    )
+    return harness, submit_task
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures('code_default_config')
+class TestKnownRedSearch:
+    async def test_a_pass_with_no_book_built_is_a_no_op(self, tmp_path: Path) -> None:
+        harness = Harness(OrchestratorConfig(project_root=tmp_path))
+
+        await _sweep(harness, 'known-red-search').pass_fn()
+
+        assert not schedule_db_path(tmp_path).exists()
+
+    async def test_the_built_book_files_its_fix_task_with_the_composed_brief(self, tmp_path: Path) -> None:
+        harness, submit_task = _filing_harness(tmp_path)
+        book = await _built_book(harness)
+        check = file_check('t')
+
+        await book.arm([check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]))
+        await _sweep(harness, 'known-red-tick').pass_fn()
+
+        submit_task.assert_awaited_once()
+        assert submit_task.await_args is not None
+        assert 'Marking this task done clears nothing' in submit_task.await_args.args[0]['details']
+
+    async def test_the_built_book_tells_its_clears_to_the_search_pass(self, tmp_path: Path) -> None:
+        harness, _ = _filing_harness(tmp_path)
+        book = await _built_book(harness)
+        check = file_check('t')
+        await book.arm([check], first_red_sha='r' * 40, source=ArmSource.PROBE, evidence=evidence([check]))
+        search = _sweep(harness, 'known-red-search')
+        await search.pass_fn()
+
+        await book.note_moved('m' * 40, reported_files={check.file}, still_failing=())
+        await search.pass_fn()
+
+        leaks = await read_leaks(ScheduleStore(schedule_db_path(tmp_path)))
+        assert isinstance(leaks, tuple)
+        assert [(leak.file, leak.is_open) for leak in leaks] == [(check.file, False)]
+
+    @pytest.mark.parametrize('built', [True, False], ids=['book-built', 'no-book'])
+    async def test_the_offline_lane_is_handed_the_audit_hook_of_the_built_book(self, tmp_path: Path, built: bool) -> None:
+        config = OrchestratorConfig(project_root=tmp_path)
+        config.git.offline_lane_enabled = True
+        config.git.persistent_offline_deep_worktree = True
+        harness = Harness(config)
+        if built:
+            await _built_book(harness)
+        lane = _registered(harness, 'offline-lane')
+        assert isinstance(lane, ManagedService)
+
+        await lane.start()
+        try:
+            worker = harness._offline_lane_worker
+            assert isinstance(worker, OfflineLaneWorker)
+            hooks = [type(hook) for hook in worker.pass_outcome_hooks]
+        finally:
+            await lane.stop()
+
+        assert hooks == ([VerifyCacheAuditHook, KnownRedAuditHook] if built else [VerifyCacheAuditHook])

@@ -11,6 +11,7 @@ import asyncio
 import collections
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from fused_memory.server import triage_prompts
 from fused_memory.server.triage_candidate import (
     CANDIDATE_POLICY,
     CallerControl,
+    CandidateRequest,
     Check,
     TargetRecord,
 )
@@ -135,6 +137,16 @@ class ParentReader:
 
 def parent_record(memory_id: str, text: str = PARENT_TEXT, parent_id: str | None = None) -> TargetRecord:
     return TargetRecord(memory_id=memory_id, text=text, parent_id=parent_id)
+
+
+def live_request(marker: str) -> CandidateRequest:
+    """An ordinary amendment of a re-read live parent, whose child text carries *marker* for a transport."""
+    parent = f'mem-parent-{marker}'
+    return CandidateRequest(
+        decision=attach_decision(parent),
+        child_text=f'{CHILD_TEXT} {marker}',
+        target=parent_record(parent, text=f'{PARENT_TEXT} {marker}'),
+    )
 
 
 def stored_decision() -> BandDecision:
@@ -333,6 +345,49 @@ class CandidateTransport:
 
     def trials_sent(self, markers: list[str]) -> set[str]:
         return {marker for marker in markers if any(marker in sent for sent in self.sent)}
+
+
+_LANE_MARKER = re.compile(r'lane-[a-z0-9]+')
+
+
+class GatedTransport:
+    """Each trial's calls wait on that trial's own gate; answers pass unless *scripts* says otherwise."""
+
+    def __init__(self, scripts: dict[str, BaseException] | None = None) -> None:
+        self._answers = CandidateTransport(scripts, yields=0)
+        self._gates: dict[str, asyncio.Event] = collections.defaultdict(asyncio.Event)
+        self._arrivals: dict[str, asyncio.Event] = collections.defaultdict(asyncio.Event)
+        self._active: collections.Counter[str] = collections.Counter()
+        self.peak = 0
+        self.arrived: list[str] = []
+        self.cancelled: set[str] = set()
+
+    def script(self, marker: str, answer: BaseException) -> None:
+        self._answers.scripts[marker] = answer
+
+    def release(self, *markers: str) -> None:
+        for marker in markers:
+            self._gates[marker].set()
+
+    async def entered(self, marker: str) -> None:
+        await self._arrivals[marker].wait()
+
+    async def __call__(self, **request: Any) -> ResponsesReply:
+        found = _LANE_MARKER.search(request['user_content'])
+        assert found is not None, 'every lane test request carries a lane- marker'
+        marker = found.group(0)
+        self.arrived.append(marker)
+        self._arrivals[marker].set()
+        self._active[marker] += 1
+        self.peak = max(self.peak, len(+self._active))
+        try:
+            await self._gates[marker].wait()
+        except asyncio.CancelledError:
+            self.cancelled.add(marker)
+            raise
+        finally:
+            self._active[marker] -= 1
+        return await self._answers(**request)
 
 
 # ---------------------------------------------------------------------------

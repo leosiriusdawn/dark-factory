@@ -1035,11 +1035,13 @@ class Sentinel(StrEnum):
     TRANSCRIPT_ARCHIVAL_STORM = '__transcript_archival_storm__'
     VERIFY_CROSS_CHECK = '__verify_cross_check__'
     WARM_BASE_HARD_DOWN = '__warm_base_hard_down__'
+    WARM_BASE_PIN_FAILED = '__warm_base_pin_failed__'
     WARM_COLD_SHADOW = '__warm_cold_shadow__'
     WARM_COLD_SHADOW_UNPARSEABLE = '__warm_cold_shadow_unparseable__'
     WARM_LANE_STRUCTURAL_EXHAUSTION = '__warm_lane_structural_exhaustion__'
     WATCHER_SUPERVISOR = '__watcher_supervisor__'
     # Dunder prefixes: the id is the value followed by a qualifier.
+    BACKGROUND_SERVICE_FAILING = '__background_service_failing__'
     BUILD_CACHE_DEGRADED = '__build_cache_degraded__'
     COLD_BUILD_FALLBACK = '__cold_build_fallback__'
     GATE_REAPER_STALE = '__gate_reaper_stale__'
@@ -1068,6 +1070,8 @@ class Sentinel(StrEnum):
     DURABLE_WRITE_DEAD_LETTER = 'durable-write-dead-letter'
     ENTITY_MINT_STORM = 'entity-mint-storm'
     FOLLOWUP_PROMOTION_FAILURE = 'followup-promotion-failure'
+    FUSED_MEMORY_DRAIN_TIMEOUT = 'fused-memory-drain-timeout'
+    FUSED_MEMORY_ON_MERGE_RESTART = 'fused-memory-on-merge-restart'
     HOST_HALF_SUCCESSOR_FAILURE = 'host-half-successor-failure'
     INV12_OWNER_SWEEP = 'inv12-owner-sweep'
     L2_AMENDMENT_TRUNCATION = 'l2-amendment-truncation'
@@ -1136,6 +1140,7 @@ class Sentinel(StrEnum):
 
 #: The Sentinel members that are prefixes rather than whole ids.
 PREFIX_SENTINELS: frozenset[Sentinel] = frozenset({
+    Sentinel.BACKGROUND_SERVICE_FAILING,
     Sentinel.BUILD_CACHE_DEGRADED,
     Sentinel.COLD_BUILD_FALLBACK,
     Sentinel.GATE_REAPER_STALE,
@@ -1263,7 +1268,7 @@ class Escalation:
     # Why a human gate filed milestone_gate rather than review_due (the
     # orchestrator/src/orchestrator/review_due.py::ReviewDueWithheld reason);
     # None on every other record.  Written only by orchestrator/src/orchestrator/
-    # deterministic_runner.py::build_gate_escalation; zero migration via the from_dict filter.
+    # deterministic_runner.py::build_gate_escalation_draft; zero migration via the from_dict filter.
     review_due_withheld: str | None = None
     # C1 action chosen at resolve_issue time: a ResolveAction value, parsed to
     # its member at construction.

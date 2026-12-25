@@ -19,7 +19,6 @@ from fused_memory.memory_metadata import BLESSED_METADATA_KEYS
 from fused_memory.middleware import (
     gitignored_deliverable_guard,
     operational_suggestion_guard,
-    recon_claim_verification_guard,
     routing_intent_guard,
 )
 from fused_memory.middleware.cancelled_premise_blocklist import load_blocklist
@@ -117,15 +116,6 @@ OPERATIONAL_SUGGESTION_WEAK_MARKERS = governed_exceptions(
     'names a code-level artifact.',
     sorted(operational_suggestion_guard._WEAK_MARKER_LABELS),
     default=Policy('inv12-operational-suggestion-weak-markers'),
-    default_covers=3,
-)
-
-CLAIM_VERIFICATION_EXCLUDED_PATHSPECS = governed_exceptions(
-    'fused_memory.middleware.recon_claim_verification_guard._EXCLUDED_PATHSPECS',
-    'A pathspec excluded from the recon claim-verification presence probe, so an example '
-    'token there never verifies a fabricated claim.',
-    sorted(recon_claim_verification_guard._EXCLUDED_PATHSPECS),
-    default=Policy('inv12-claim-verification-excluded-pathspecs'),
     default_covers=3,
 )
 

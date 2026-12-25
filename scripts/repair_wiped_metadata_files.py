@@ -322,13 +322,14 @@ _ITEMISED_DISPOSITIONS: tuple[str, ...] = (
 def classify_live_task(live_task: object, candidate: WipeCandidate) -> str:
     """Decide what to do with *candidate* given its LIVE ``get_task`` re-read.
 
-    Called immediately before each write, never resolved in advance. Task
-    3113's correction addendum documents ``_stamp_optimistic_path``
-    (orchestrator/src/orchestrator/workflow.py:4550 — located by NAME; it moved
-    from 4413 while this plan was open) writing a task's stale dispatch-time
-    ``metadata`` snapshot back as a whole blob, which is the DF 3260 clobber
-    class. Repairing underneath a live workflow is therefore not merely racy,
-    it is guaranteed to be undone — hence :data:`SKIP_NOT_TERMINAL`.
+    Called immediately before each write, never resolved in advance. A live
+    workflow keeps writing its task's metadata: its scope reconcile persists
+    ``files``, and read-modify-write counters and stamps, and replace-mode
+    clears built from a re-read across an ``await`` (for example
+    ``orchestrator/src/orchestrator/workflow.py::TaskWorkflow._clear_merge_retry_pending``),
+    land throughout its run. A repair applied underneath a live workflow
+    therefore races those writes and can be undone, which is why
+    :data:`SKIP_NOT_TERMINAL` defers it until the task is terminal.
     Membership in ``shared.task_statuses.TERMINAL`` is an allowlist, so a
     status the system grows later fails closed as :data:`SKIP_NOT_TERMINAL`.
 

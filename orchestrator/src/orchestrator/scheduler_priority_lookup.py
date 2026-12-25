@@ -12,7 +12,8 @@ import logging
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
-from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
+from shared.pin_vocab import OverrideSource
+from shared.scheduler_overrides import OverrideRow, OverrideStore
 from shared.scheduler_state import MalformedSnapshotError, SchedulerStateSnapshot
 
 from orchestrator.pinned_tier import PinReach

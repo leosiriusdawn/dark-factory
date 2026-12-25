@@ -16,6 +16,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -30,13 +31,15 @@ from fake_uv import argv_flag, recorded_argvs, write_fake_uv
 from shared.fleet_coordination import (
     FLEET_DEPLOY_CLOCK,
     FM_DEPLOY_CLOCK,
-    HEARTBEAT_DIR,
-    LEASE_MAX_AGE_SECS,
+    FM_DRAIN_MAX_WAIT_SECS,
     REDEPLOY_LEASE,
+    WATCH_CLOSURE,
     FleetFile,
     Tier,
     resolve,
 )
+from shared.project_layout import CheckoutRootError
+from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 from shared.testing_script_virtual_clock import install_virtual_clock
 
 # Importable by name only because tests/scripts/conftest.py puts this
@@ -55,7 +58,6 @@ from df_pytest_isolation import (
     load_scaled_grace,
     read_drain_poll_trace,
     read_leaked_pid,
-    read_proc_state,
     run_in_new_session,
     run_in_new_session_until,
     synthetic_unit,
@@ -109,7 +111,7 @@ def _healthy_restart_status(_unit: str) -> crash_loop.UnitRestartStatus:
 def _neutralize_fleet_clock_gates(
     wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Stub ALL FOUR of staleness_pass's fleet coordination gates to "not blocking".
+    """Stub staleness_pass's fleet clock gates and module-removal waiver to "not blocking".
 
     For the many staleness_pass tests that are about something else entirely
     (enumeration, per-unit probes, delegation, exception isolation) and just
@@ -124,12 +126,14 @@ def _neutralize_fleet_clock_gates(
     is a hollow pass or a machine-state-dependent flake rather than a hard
     error) nothing flags it. Each gate added to the pass has so far meant
     another sweep across every such test — task 2396 added the min-interval
-    stub, task 4754 the head-start stub, task 4755 the in-flight lease stub,
-    task 7198 the module-removal waiver stub — so the list lives in ONE place
-    and the next gate is a one-line edit here.
+    stub, task 4754 the head-start stub, task 7198 the module-removal waiver
+    stub — so the list lives in ONE place and the next gate is a one-line edit
+    here. The in-flight lease gate is not stubbed: it reads
+    shared.fleet_coordination at call time through ORCH_FLEET_LEASE, which the
+    session points at a tmp file that no test locks, and the lease tests point
+    it at their own.
 
-    Scoped to staleness_pass's OWN gate prefix, which is what "all four" means
-    here: _count_head_start_skip_lines and _head_start_skip_line_emitted_at
+    Scoped to staleness_pass's OWN gate prefix: _count_head_start_skip_lines and _head_start_skip_line_emitted_at
     hold the head-start gate OPEN, so the pass returns before ever reaching the
     lease read and neither needs this helper's third line (they stub the
     waiver themselves, since a held gate is exactly when it is probed).
@@ -142,18 +146,9 @@ def _neutralize_fleet_clock_gates(
     FLEET_DEPLOY_CLOCK_PATH at a tmp file instead and monkeypatch neither
     gate. Nor by tests that hold a gate OPEN (lambda: True) on purpose.
 
-    The task-4755 lease acceptance tests are the one hybrid: _wire_stale_unit
-    calls this helper and then RE-ARMS _live_fleet_lease, so the two gates it
-    is not testing stay stubbed while the one it is testing reads a real tmp
-    file. See the comment there for why re-arming beats opting out.
     """
     monkeypatch.setattr(wdog, "_within_fleet_deploy_min_interval", lambda: False)
     monkeypatch.setattr(wdog, "_within_fleet_staleness_head_start", lambda: False)
-    # task 4755 added the in-flight lease gate. Same hazard as the two above,
-    # with one extra edge: the lease is read TWICE per pass (once at the top,
-    # once again immediately before delegating, to close the read-then-act
-    # window), so an unstubbed test reads live machine state twice.
-    monkeypatch.setattr(wdog, "_live_fleet_lease", lambda: None)
     # task 7198: the module-removal waiver probes live systemd unit start times
     # and runs git against the hardcoded REPO_DIR, on any tick where a clock
     # gate holds.
@@ -171,10 +166,8 @@ def _neutralize_fm_clock_gates(
     parameterized by tier so no test can neutralize the wrong tier's gates,
     mirroring the two separate zero-arg gates in the watchdog itself.
 
-    Still exactly TWO gates after task 4755: the in-flight lease is written by
-    restart-all-orchestrators.sh only, so fused_memory_staleness_pass has no
-    lease to neutralize. Stubbing the fleet's here would be the cross-fleet
-    coupling the two-independent-clocks design forbids.
+    The fused-memory lease gate is left live for the same reason as the
+    fleet's (see _neutralize_fleet_clock_gates): it reads ORCH_FLEET_LEASE.
 
     Deliberately NOT used by the fm acceptance tests that must exercise the
     real file reads (test_fm_staleness_head_start_anchored_on_fm_min_interval_
@@ -505,7 +498,7 @@ def _drive_main_restart_of_df(
     wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> list[str]:
     _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "absent-lease.json"))
+    monkeypatch.setenv("ORCH_FLEET_LEASE", str(tmp_path / "absent-lease.json"))
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", logged.append)
     return logged
@@ -1755,7 +1748,7 @@ def _wire_revive_cap(
     clock = {"now": _CAP_T}
     monkeypatch.setattr(wdog, "WATCHED", watched or [(_DF_PORT, _DF_UNIT)])
     monkeypatch.setattr(wdog.time, "time", lambda: clock["now"])
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "no-lease.json"))
+    monkeypatch.setenv("ORCH_FLEET_LEASE", str(tmp_path / "no-lease.json"))
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
     monkeypatch.setattr(wdog, "probe_port", lambda port: port not in down_ports)
@@ -1957,7 +1950,7 @@ def test_liveness_revive_clock_dir_is_its_own_family(
     assert revive_clocks.isdisjoint(
         {
             wdog.FLEET_DEPLOY_CLOCK_PATH,
-            wdog.FLEET_LEASE_PATH,
+            str(resolve(REDEPLOY_LEASE)),
             wdog.FM_DEPLOY_CLOCK_PATH,
             wdog.FM_LIVENESS_RESTART_CLOCK_PATH,
             wdog.FM_LIVENESS_STREAK_PATH,
@@ -2208,17 +2201,15 @@ def test_unit_start_epoch_timeout_returns_none(monkeypatch: pytest.MonkeyPatch) 
 # ---------------------------------------------------------------------------
 
 _EXPECTED_REPO_DIR = "/home/leo/src/dark-factory"
-_EXPECTED_WATCHED_PATHS = [
-    "orchestrator/src/",
-    "escalation/src/",
-    "orchestrator/pyproject.toml",
-    "orchestrator/uv.lock",
-    "escalation/pyproject.toml",
-]
 
 
 def test_newest_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_newest_watched_commit_epoch parses git's %ct output to an int."""
+    """_newest_watched_commit_epoch parses git's %ct output to an int.
+
+    Also pins that the pathspec is exactly the orchestrator tier's
+    WATCH_CLOSURE row, which carries shared/src/ and the root uv.lock, so
+    --report's newest-watched-commit column moves on a shared/src/-only commit.
+    """
     wdog = _load_watchdog()
     calls: list[list[str]] = []
 
@@ -2239,8 +2230,7 @@ def test_newest_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPatch)
     assert argv[3:7] == ["log", "-1", "--format=%ct", "HEAD"]
     assert "--" in argv, f"argv must separate revision from pathspec with '--': {argv}"
     watched_args = argv[argv.index("--") + 1 :]
-    for path in _EXPECTED_WATCHED_PATHS:
-        assert path in watched_args, f"Expected watched path {path!r} in argv {argv}"
+    assert watched_args == list(WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET]), argv
 
 
 def test_newest_watched_commit_epoch_empty_stdout_returns_none(
@@ -2488,46 +2478,33 @@ def test_orch_restart_min_interval_secs_env_override(monkeypatch: pytest.MonkeyP
     assert wdog.ORCH_RESTART_MIN_INTERVAL_SECS == 60
 
 
-_FLEET_PATH_ENV_VARS = (
-    "ORCH_FLEET_DEPLOY_CLOCK",
-    "ORCH_FLEET_LEASE",
-    "FM_DEPLOY_CLOCK",
-    "ORCH_FLEET_LEASE_MAX_AGE_SECS",
-)
+_FLEET_PATH_ENV_VARS = ("ORCH_FLEET_DEPLOY_CLOCK", "FM_DEPLOY_CLOCK")
 
 
-def test_watchdog_fleet_paths_and_lease_age_come_from_fleet_coordination(
+def test_watchdog_fleet_clock_paths_come_from_fleet_coordination(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path,
 ) -> None:
-    """The watchdog's fleet paths and lease bound are C1's, resolved with no override.
+    """The watchdog's deploy-clock paths are C1's, resolved with no override.
 
     Contract: plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md C1.
-    C1's home and lease bound are moved to values no other source could
-    produce: on this host the live fleet_home() equals the watchdog's REPO_DIR
-    and the old int-env parse also gives 14400, so comparing against the live
-    C1 answers would pass a watchdog that never adopted C1.
+    C1's home is moved to a value no other source could produce: on this host
+    the live fleet_home() equals the watchdog's REPO_DIR, so comparing against
+    the live C1 answer would pass a watchdog that never adopted C1. The lease
+    is read through C2 at call time and has no watchdog global.
     """
     for var in _FLEET_PATH_ENV_VARS:
         monkeypatch.delenv(var, raising=False)
     home = tmp_path / "fleet-home"
     monkeypatch.setattr(fleet_coordination, "fleet_home", lambda: home)
-    monkeypatch.setattr(
-        fleet_coordination,
-        "LEASE_MAX_AGE_SECS",
-        types.MappingProxyType({Tier.ORCHESTRATOR_FLEET: 12345, Tier.FUSED_MEMORY: 678}),
-    )
     wdog = _load_watchdog()
     assert str(home / FLEET_DEPLOY_CLOCK.relpath) == wdog.FLEET_DEPLOY_CLOCK_PATH
-    assert str(home / REDEPLOY_LEASE.relpath) == wdog.FLEET_LEASE_PATH
     assert str(home / FM_DEPLOY_CLOCK.relpath) == wdog.FM_DEPLOY_CLOCK_PATH
-    assert wdog.FLEET_LEASE_MAX_AGE_SECS == 12345
 
 
 @pytest.mark.parametrize(
     ("attribute", "fleet_file"),
     [
         ("FLEET_DEPLOY_CLOCK_PATH", FLEET_DEPLOY_CLOCK),
-        ("FLEET_LEASE_PATH", REDEPLOY_LEASE),
         ("FM_DEPLOY_CLOCK_PATH", FM_DEPLOY_CLOCK),
     ],
 )
@@ -2538,49 +2515,6 @@ def test_an_empty_fleet_path_override_falls_through_to_the_default(
     monkeypatch.setenv(fleet_file.env_var, "")
     wdog = _load_watchdog()
     assert str(resolve(fleet_file, {})) == getattr(wdog, attribute)
-
-
-@pytest.mark.parametrize("raw", ["0", "-1", "abc"])
-def test_a_non_positive_lease_max_age_override_is_ignored(
-    monkeypatch: pytest.MonkeyPatch, raw: str
-) -> None:
-    """A lease bound of zero or less would make every live lease read as stale."""
-    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", raw)
-    wdog = _load_watchdog()
-    assert wdog.FLEET_LEASE_MAX_AGE_SECS == 14400
-
-
-def test_interim_copies_match_fleet_coordination() -> None:
-    """The copies S24 gamma has not yet replaced still name C1's files and bound.
-
-    orchestrator.service_restart's two relpaths and lease max-age default, and
-    restart-all-orchestrators.sh's CLOCK_FILE, LEASE_FILE and FLEET_DIR
-    defaults, are pinned here to shared/src/shared/fleet_coordination.py.
-    S24 gamma deletes this test together with the copies it pins. The bash
-    defaults are compared by relpath and env-var name, so the pin holds on a
-    `git clone --local` gate where fleet_home() is the clone.
-    """
-    from orchestrator import service_restart
-
-    assert FLEET_DEPLOY_CLOCK.relpath == service_restart.FLEET_DEPLOY_CLOCK_RELPATH
-    assert REDEPLOY_LEASE.relpath == service_restart.FLEET_LEASE_RELPATH
-    assert (
-        LEASE_MAX_AGE_SECS[Tier.ORCHESTRATOR_FLEET]
-        == service_restart.DEFAULT_FLEET_LEASE_MAX_AGE_SECS
-    )
-
-    script_src = (REPO_ROOT / "scripts" / "restart-all-orchestrators.sh").read_text()
-    for name, fleet_file in (("CLOCK_FILE", FLEET_DEPLOY_CLOCK), ("LEASE_FILE", REDEPLOY_LEASE)):
-        match = re.search(rf'^{name}="\$\{{(\w+):-\$REPO_DIR/([^}}]+)\}}"', script_src, re.M)
-        assert match is not None, f"restart-all-orchestrators.sh {name} default pattern not found"
-        assert match.groups() == (fleet_file.env_var, fleet_file.relpath)
-
-    match = re.search(r'^FLEET_DIR="\$\{(\w+):-([^}]+)\}"', script_src, re.M)
-    assert match is not None, "restart-all-orchestrators.sh FLEET_DIR default pattern not found"
-    env_var, default = match.groups()
-    assert env_var == HEARTBEAT_DIR.env_var
-    relpath_parts = pathlib.PurePosixPath(HEARTBEAT_DIR.relpath).parts
-    assert pathlib.PurePosixPath(default).parts[-len(relpath_parts):] == relpath_parts
 
 
 def test_restart_orchestrator_unit_default_matches_across_tiers() -> None:
@@ -3919,53 +3853,6 @@ def test_main_liveness_unaffected_by_fleet_deploy_gate(monkeypatch: pytest.Monke
     )
 
 
-def test_main_liveness_unaffected_by_fleet_redeploy_lease_for_other_units(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """I5 twin for task 4755's lease: it is the ONE gate main() may honour, and
-    only for the single unit the sweep names.
-
-    Every other gate is pinned "unaffected" outright by the sibling above.  The
-    lease cannot be, because suppressing the liveness restart of the unit a
-    sweep is currently restarting is the whole point of F4 — so the I5 pin here
-    is the complementary half: the suppression is keyed on EXACT equality with
-    current_unit, so it can never widen into the blanket liveness disable I5
-    forbids.
-
-    The case chosen is the one the producer actually writes and the obvious
-    wrong implementations all fail: lease_acquire stamps ``"current_unit": ""``
-    and only the per-unit loop fills it in, so between acquisition and the first
-    unit there is a real window in which the lease names nothing.  Under a
-    truthiness, substring or startswith test that empty string matches EVERY
-    unit, disabling liveness fleet-wide for as long as the window lasts.
-
-    Complements test_main_still_restarts_a_different_unit_while_a_sweep_holds_
-    the_lease in the task-4755 section below, which pins the same scoping for a
-    lease naming a DIFFERENT real unit.
-    """
-    wdog = _load_watchdog()
-    restarted: list[str] = []
-
-    lease_file = tmp_path / "just-acquired.json"
-    lease_file.write_text(
-        json.dumps({"pid": os.getpid(), "started_ts": time.time(), "current_unit": ""})
-    )
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(lease_file))
-    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
-    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: port != 8102)  # df probe fails
-    monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
-    monkeypatch.setattr(wdog, "restart_unit", lambda u: restarted.append(u))
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
-
-    wdog.main(read_status=_healthy_restart_status)
-
-    assert restarted == ["orchestrator-dark-factory.service"], (
-        f"a live lease that names no unit yet must suppress liveness for NO "
-        f"unit; got {restarted}"
-    )
-
-
 # ---------------------------------------------------------------------------
 # staleness_pass END-TO-END tests (δ task 2027, scenarios 1-4)
 #
@@ -4602,18 +4489,47 @@ def test_report_includes_merge_idle_and_would_defer_columns(
         )
 
 
-def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
+def _fleet_dir_unresolvable(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _no_checkout() -> pathlib.Path:
+        raise CheckoutRootError("simulated: no main checkout to resolve the fleet dir under")
+
+    monkeypatch.delenv(fleet_coordination.HEARTBEAT_DIR.env_var, raising=False)
+    monkeypatch.setattr(fleet_coordination, "fleet_home", _no_checkout)
+
+
+def _drain_check_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    import drain_check
+
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("simulated: drain_check.heartbeat_path failed")
+
+    monkeypatch.setattr(drain_check, "heartbeat_path", _boom)
+
+
+@pytest.mark.parametrize(
+    "arm_failure",
+    [_fleet_dir_unresolvable, _drain_check_raises],
+    ids=["fleet-dir-unresolvable", "drain-check-raises"],
+)
+def test_report_merge_idle_degrades_to_unknown_when_the_heartbeat_lookup_raises(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
+    arm_failure: Callable[[pytest.MonkeyPatch], None],
 ) -> None:
     """_classify_unit_heartbeat's fail-soft branch (scripts/orchestrator-
-    watchdog.py): when the lazy drain_check reuse path raises for any reason
-    (here, drain_check.resolve_fleet_dir() itself blowing up), report() must
-    still complete rather than crash, render MERGE-IDLE='unknown' with
-    WOULD-DEFER='no' for the affected row (never silently drop the row,
-    never guess a verdict), and log a WARNING naming the swallowed
-    exception -- honoring the loud-over-silent-degradation norm.
+    watchdog.py): when locating or reading the unit's heartbeat raises for any
+    reason, report() must still complete rather than crash, render
+    MERGE-IDLE='unknown' with WOULD-DEFER='no' for the affected row (never
+    silently drop the row, never guess a verdict), and log a WARNING naming
+    the swallowed exception -- honoring the loud-over-silent-degradation norm.
+
+    Two failure points, one per case. fleet-dir-unresolvable is the real way
+    resolving C1's HEARTBEAT_DIR fails: no ORCH_FLEET_DIR and no main checkout
+    for shared.fleet_coordination.fleet_home to find. It would go red if a
+    refactor moved that resolution out of the try, e.g. to resolve once per
+    report() run. drain-check-raises fails inside the lazily imported
+    drain_check instead.
 
     Regression lock for the except-block in _classify_unit_heartbeat, which
     the four real-heartbeat-file cases above (idle/busy/stale/absent) never
@@ -4621,7 +4537,6 @@ def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
     that dropped the WARNING, would otherwise pass CI.
     """
     wdog = _load_watchdog()
-    import drain_check
 
     commit_epoch = 1_800_000_000
     now = 2_000_000_000.0
@@ -4644,11 +4559,7 @@ def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
     monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setattr(wdog.time, "time", lambda: now)
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(tmp_path / "absent_clock.json"))
-
-    def _boom():
-        raise OSError("simulated: fleet dir unreadable")
-
-    monkeypatch.setattr(drain_check, "resolve_fleet_dir", _boom)
+    arm_failure(monkeypatch)
 
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", lambda msg: logged.append(msg))
@@ -4661,7 +4572,7 @@ def test_report_merge_idle_degrades_to_unknown_when_drain_check_raises(
     tokens = line.split()
     _verdict_tok, _deploy_age_tok, merge_tok, defer_tok = tokens[-4:]
     assert merge_tok == "unknown", (
-        f"expected MERGE-IDLE='unknown' when drain_check raises, got {merge_tok!r} "
+        f"expected MERGE-IDLE='unknown' when the heartbeat lookup raises, got {merge_tok!r} "
         f"in line {line!r}"
     )
     assert defer_tok == "no", (
@@ -5117,18 +5028,38 @@ RESTART_ALL_SCRIPT = REPO_ROOT / "scripts" / "restart-all-orchestrators.sh"
 # scripts/tests/test_restart_all_orchestrators.py's FAKE_SYSTEMCTL_SRC.
 _BOUNDARY_FAKE_SYSTEMCTL_SRC = '''#!/usr/bin/env python3
 """Fake multi-unit `systemctl` for ε's --drain boundary scenarios."""
+import contextlib
+import fcntl
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
 
 STATE_PATH = os.environ["FAKE_SYSTEMCTL_STATE"]
+BARRIER_POLL_SECS = 0.05
 
 
 def _load():
     with open(STATE_PATH) as f:
         return json.load(f)
+
+
+@contextlib.contextmanager
+def _state_lock():
+    with open(f"{STATE_PATH}.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+@contextlib.contextmanager
+def _locked_state():
+    """The state, loaded under the lock and saved before it is dropped."""
+    with _state_lock():
+        state = _load()
+        yield state
+        _save(state)
 
 
 def _save(state):
@@ -5145,6 +5076,20 @@ def _save(state):
         raise
 
 
+def _sweep_lock_held(lease_path):
+    """Whether the orchestrator-fleet sweep lock is held right now.
+
+    `flock -n` opens the lock file afresh, so it conflicts with the sweep's own
+    fd 9 even though this fake inherited that descriptor: exit 1 means held.
+    """
+    if not lease_path:
+        return None
+    lock = f"{lease_path}.orchestrator-fleet.sweep.lock"
+    if not os.path.exists(lock):
+        return False
+    return subprocess.run(["flock", "-n", lock, "true"]).returncode == 1
+
+
 def _observe_lease(args):
     """Snapshot the in-flight fleet-redeploy lease as of THIS call (task 4755).
 
@@ -5158,12 +5103,23 @@ def _observe_lease(args):
     test because the pid is only guaranteed to still be running while the
     sweep that recorded it is mid-flight.
     """
-    obs = {"args": args, "observed_at": time.time(), "lease": None, "pid_cmdline": None}
+    lease_path = os.environ.get("ORCH_FLEET_LEASE", "")
+    obs = {
+        "args": args,
+        "observed_at": time.time(),
+        "lease": None,
+        "lease_body": None,
+        "pid_cmdline": None,
+        "sweep_lock_held": _sweep_lock_held(lease_path),
+    }
     try:
-        with open(os.environ.get("ORCH_FLEET_LEASE", "")) as f:
-            obs["lease"] = json.load(f)
+        with open(lease_path) as f:
+            obs["lease_body"] = json.load(f)
     except (OSError, ValueError):
         return obs
+    body = obs["lease_body"]
+    tiers = body.get("tiers") if isinstance(body, dict) else None
+    obs["lease"] = tiers.get("orchestrator-fleet") if isinstance(tiers, dict) else None
     pid = obs["lease"].get("pid") if isinstance(obs["lease"], dict) else None
     if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
         try:
@@ -5199,29 +5155,55 @@ def _observe_drain_requests():
     return seen
 
 
-def main(argv):
-    args = [a for a in argv[1:] if a != "--user"]
-    if not args:
-        return 1
-    verb, rest = args[0], args[1:]
-
-    state = _load()
+def _record_call(state, argv, args):
     state.setdefault("calls", []).append(argv[1:])
     state.setdefault("lease_observations", []).append(_observe_lease(args))
     state.setdefault("drain_request_observations", []).append(
         {"args": args, "requests": _observe_drain_requests()}
     )
 
-    if verb == "list-units":
-        for unit in state.get("running_units", []):
-            print(f"{unit} loaded active running Orchestrator")
-        _save(state)
-        return 0
 
-    if verb == "restart":
-        unit = rest[0] if rest else ""
-        units = state.setdefault("units", {})
-        ustate = units.setdefault(unit, {})
+def _restart_event(state, event, unit, delta):
+    state["restarts_in_flight"] = state.get("restarts_in_flight", 0) + delta
+    state.setdefault("restart_events", []).append(
+        {"event": event, "unit": unit, "in_flight": state["restarts_in_flight"]}
+    )
+
+
+def _await_restart_barrier(barrier, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        with _state_lock():
+            if _load().get("restarts_in_flight", 0) >= barrier:
+                return
+        time.sleep(BARRIER_POLL_SECS)
+
+
+def _await_line(path, line, timeout_secs):
+    deadline = time.monotonic() + timeout_secs
+    while time.monotonic() < deadline:
+        with contextlib.suppress(OSError), open(path) as f:
+            if line in f.read().splitlines():
+                return
+        time.sleep(BARRIER_POLL_SECS)
+
+
+def _restart(argv, args, unit):
+    with _locked_state() as state:
+        _record_call(state, argv, args)
+        ustate = state.setdefault("units", {}).setdefault(unit, {})
+        barrier = ustate.get("restart_barrier")
+        barrier_timeout_secs = ustate.get("restart_barrier_timeout_secs", 20)
+        hold_until_line = ustate.get("restart_hold_until_line")
+        hold_secs = ustate.get("restart_hold_secs", 0)
+        _restart_event(state, "begin", unit, +1)
+    if barrier:
+        _await_restart_barrier(barrier, barrier_timeout_secs)
+    if hold_until_line:
+        _await_line(*hold_until_line, barrier_timeout_secs)
+    time.sleep(hold_secs)
+    with _locked_state() as state:
+        ustate = state.setdefault("units", {}).setdefault(unit, {})
         scenario = ustate.get("scenario", "stale")
         if scenario == "fresh":
             ustate["MainPID"] = ustate.get("MainPID", 1000) + 1
@@ -5233,7 +5215,28 @@ def main(argv):
         elif scenario == "delayed-fresh":
             ustate["restarted"] = True
             ustate["post_restart_shows"] = 0
-        _save(state)
+        _restart_event(state, "end", unit, -1)
+    return 0
+
+
+def main(argv):
+    args = [a for a in argv[1:] if a != "--user"]
+    if not args:
+        return 1
+    verb, rest = args[0], args[1:]
+
+    if verb == "restart":
+        return _restart(argv, args, rest[0] if rest else "")
+
+    with _locked_state() as state:
+        _record_call(state, argv, args)
+        return _answer(state, verb, rest)
+
+
+def _answer(state, verb, rest):
+    if verb == "list-units":
+        for unit in state.get("running_units", []):
+            print(f"{unit} loaded active running Orchestrator")
         return 0
 
     if verb == "show":
@@ -5277,7 +5280,6 @@ def main(argv):
         keys = fields.split(",") if fields else list(current.keys())
         for k in keys:
             print(current.get(k, "") if value_only else f"{k}={current.get(k, '')}")
-        _save(state)
         return 0
 
     return 1
@@ -5870,9 +5872,9 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
     """Scenario 4 (I3) -- drain-defer: a unit R with a fresh
     merge_idle:false heartbeat is withheld from restart while its force-fire
     grace is in effect, mirroring scripts/tests/test_restart_all_orchestrators.py::
-    test_defer_withholds_restart_while_busy. R is ordered AFTER a plain idle
-    unit, so the idle unit's restart being recorded while R defers shows
-    other units proceed.
+    test_defer_withholds_restart_while_busy. Beside it a plain idle unit is
+    gated concurrently (task 7314), so the idle unit's restart being recorded
+    while R defers shows other units proceed.
 
     The run is stopped on the gate's own poll ledger, not by a wall-clock
     kill. Once R has polled busy twice -- the opening read that produced the
@@ -5901,7 +5903,8 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
 
     def r_polled_busy_enough() -> bool:
         polls_so_far = read_drain_poll_trace(trace_path, complete_only=True)
-        return polls_so_far.count(("busy", unit_r)) >= busy_polls_needed
+        idle_restarted = ["--user", "restart", unit_idle] in _boundary_load_state(state_path)["calls"]
+        return idle_restarted and polls_so_far.count(("busy", unit_r)) >= busy_polls_needed
 
     try:
         outcome = _boundary_run_drain_script_until(
@@ -5931,16 +5934,16 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
         f"{busy_polls_needed} times, i.e. it stopped deferring (force-fired or "
         f"restarted {unit_r}) instead of still polling; {context}"
     )
-    assert polls[:1] == [("idle", unit_idle)], (
-        f"the gate's first poll must read {unit_idle} idle: it is ordered "
-        f"first and passes the gate transparently, before {unit_r}'s; {context}"
+    assert polls.count(("idle", unit_idle)) == 1, (
+        f"{unit_idle}'s gate must poll once and pass transparently; {context}"
     )
-    assert len(polls[1:]) >= busy_polls_needed, (
-        f"expected at least {busy_polls_needed} polls of {unit_r} after "
-        f"{unit_idle}'s; a short ledger means the run was stopped early; {context}"
+    r_polls = [poll for poll in polls if poll != ("idle", unit_idle)]
+    assert len(r_polls) >= busy_polls_needed, (
+        f"expected at least {busy_polls_needed} polls of {unit_r}; a short "
+        f"ledger means the run was stopped early; {context}"
     )
-    assert all(poll == ("busy", unit_r) for poll in polls[1:]), (
-        f"every poll after {unit_idle}'s must read {unit_r} busy; a different "
+    assert all(poll == ("busy", unit_r) for poll in r_polls), (
+        f"every poll but {unit_idle}'s must read {unit_r} busy; a different "
         f"record means drain_check_verdict wrote the wrong thing; {context}"
     )
     assert f"deferring restart of {unit_r}: mid-merge" in stdout, context
@@ -5950,7 +5953,7 @@ def test_boundary4_defers_busy_unit_while_others_proceed(tmp_path: pathlib.Path)
         f"{unit_r}'s restart must NOT have been recorded; got calls={state['calls']!r}"
     )
     assert ["--user", "restart", unit_idle] in state["calls"], (
-        f"the idle unit ordered before {unit_r} must already be restarted "
+        f"the idle unit gated beside {unit_r} must already be restarted "
         f"while {unit_r} defers; got calls={state['calls']!r}"
     )
 
@@ -7229,8 +7232,8 @@ def test_cli_report_includes_fused_memory_row(
 # Enriched --report fused-memory row: DEPLOY-AGE + recon-busy (steps 15/16)
 #
 # _fused_memory_recon_busy_verdict() lazily reuses scripts/recon_busy_check.py
-# — the SAME busy/idle/unreachable gate restart-fused-memory.sh's defer-if-busy
-# path consumes — so this column predicts the restart gate exactly; it degrades
+# — the busy/idle/unreachable classifier restart-fused-memory.sh reads for its
+# hand-run default gate and for the runs a timed-out drain names; it degrades
 # to 'unknown' on any fetch/import failure. _print_fused_memory_liveness() is
 # enriched with a DEPLOY-AGE field (fm-clock age in hours) and a recon-busy
 # field, staying strictly read-only (no mutation, no clock write).
@@ -7473,24 +7476,10 @@ def test_print_fused_memory_liveness_row_enriched_stays_read_only(
 #
 # fm-staleness siblings of the orchestrator staleness constants. These pin the
 # new FM_* constants that fused_memory_staleness_pass() and its clock/delegate
-# helpers consume: the watched-paths list, fm's OWN deploy-clock file + env
+# helpers consume: fm's OWN deploy-clock file + env
 # override, the min-interval knob (env-with-fallback like
 # ORCH_RESTART_MIN_INTERVAL_SECS), and the fixed transient redeploy unit name.
 # ---------------------------------------------------------------------------
-
-
-def test_fm_watched_paths_are_distinct_existing_paths() -> None:
-    """Every FM_WATCHED_PATHS entry is distinct and names a path in this checkout.
-
-    Membership is decided in one place:
-    tests/scripts/test_fm_watched_paths_import_closure.py. Its set comparison
-    cannot see a duplicate entry, or a non-src/ entry that names nothing,
-    which `git log -- <pathspec>` would silently match no commits for.
-    """
-    watched = _load_watchdog().FM_WATCHED_PATHS
-    assert len(watched) == len(set(watched)), f"duplicate entries in {watched}"
-    missing = [path for path in watched if not (REPO_ROOT / path).exists()]
-    assert not missing, f"FM_WATCHED_PATHS entries naming no path in the checkout: {missing}"
 
 
 def test_fm_deploy_clock_path_default(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -7684,15 +7673,15 @@ def test_unit_active_enter_epoch_timeout_returns_none(monkeypatch: pytest.Monkey
 # Part C: _newest_fm_watched_commit_epoch() (step 5)
 #
 # fm sibling of _newest_watched_commit_epoch: identical body but diffs
-# FM_WATCHED_PATHS rather than WATCHED_PATHS.
+# WATCH_CLOSURE[Tier.FUSED_MEMORY] rather than the orchestrator tier's row.
 # ---------------------------------------------------------------------------
 
 
 def test_newest_fm_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPatch) -> None:
     """_newest_fm_watched_commit_epoch parses git's %ct output to an int.
 
-    Also pins that the argv diffs FM_WATCHED_PATHS rather than the orchestrator
-    WATCHED_PATHS.
+    Also pins that the argv diffs the fused-memory tier's WATCH_CLOSURE row
+    rather than the orchestrator tier's.
     """
     wdog = _load_watchdog()
     calls: list[list[str]] = []
@@ -7714,8 +7703,8 @@ def test_newest_fm_watched_commit_epoch_happy_path(monkeypatch: pytest.MonkeyPat
     assert argv[3:7] == ["log", "-1", "--format=%ct", "HEAD"]
     assert "--" in argv, f"argv must separate revision from pathspec with '--': {argv}"
     watched_args = argv[argv.index("--") + 1 :]
-    assert watched_args == list(wdog.FM_WATCHED_PATHS), (
-        f"Expected the pathspec to be exactly FM_WATCHED_PATHS {wdog.FM_WATCHED_PATHS}, "
+    assert watched_args == list(WATCH_CLOSURE[Tier.FUSED_MEMORY]), (
+        f"Expected the pathspec to be exactly WATCH_CLOSURE[Tier.FUSED_MEMORY], "
         f"got {watched_args} (argv {argv})"
     )
 
@@ -8074,19 +8063,17 @@ def test_cli_stamp_fm_deploy_clock_subcommand(monkeypatch: pytest.MonkeyPatch) -
 # Part C: _delegate_fm_restart() (step 9)
 #
 # fm sibling of _delegate_fleet_restart: detached systemd-run with a fixed
-# transient unit name (overlap guard) + fail-soft registration. Diverges from
-# the orchestrator path in TWO ways: (1) it invokes restart-fused-memory.sh in
-# its DEFAULT defer-if-busy mode (no --now/--drain), and (2) it chains
-# `&& <self> --stamp-fm-deploy-clock` so the fm clock is stamped only on the
-# restart script's verified exit-0 (restart-fused-memory.sh, unlike
+# transient unit name (overlap guard) + fail-soft registration. It runs
+# restart-fused-memory.sh --drain, as the on-merge coordinator does (task 9951),
+# and chains `&& <self> --stamp-fm-deploy-clock` so the fm clock is stamped only
+# on the restart script's verified exit-0 (restart-fused-memory.sh, unlike
 # restart-all-orchestrators.sh, does not self-stamp).
 # ---------------------------------------------------------------------------
 
 
 def test_delegate_fm_restart_argv_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     """_delegate_fm_restart fires a detached, named systemd-run that runs
-    restart-fused-memory.sh (default defer-if-busy mode) and chains the stamp
-    on its verified exit-0."""
+    restart-fused-memory.sh --drain and chains the stamp on its verified exit-0."""
     wdog = _load_watchdog()
     calls: list[list[str]] = []
 
@@ -8114,27 +8101,127 @@ def test_delegate_fm_restart_argv_shape(monkeypatch: pytest.MonkeyPatch) -> None
         f"--setenv so the detached stamp writes the same file the reader reads: {argv}"
     )
 
-    # The bash -c payload chains restart-fused-memory.sh && <self> --stamp.
+    # The bash -c payload drains, then chains the stamp on the drain's exit-0.
     payload = next(
         (a for a in argv if "restart-fused-memory.sh" in a), None
     )
     assert payload is not None, f"argv must carry a restart-fused-memory.sh payload: {argv}"
-    assert "&&" in payload, (
-        f"payload must chain the stamp with `&&` so it runs only on exit-0: {payload!r}"
-    )
-    assert "--stamp-fm-deploy-clock" in payload, (
-        f"payload must chain the fm-clock stamp subcommand: {payload!r}"
-    )
-    assert "--now" not in payload, (
-        f"payload must NOT pass --now (uses the default defer-if-busy path): {payload!r}"
-    )
-    assert "--drain" not in payload, (
-        f"payload must NOT pass --drain (that is the orchestrator path): {payload!r}"
-    )
+    wdog_file = wdog.__file__
+    assert wdog_file is not None, "the watchdog module must be loaded from a file"
+    assert shlex.split(payload) == [
+        os.path.join(os.path.dirname(os.path.abspath(wdog_file)), "restart-fused-memory.sh"),
+        "--drain",
+        "&&",
+        sys.executable,
+        os.path.abspath(wdog_file),
+        "--stamp-fm-deploy-clock",
+    ], f"payload must be `restart-fused-memory.sh --drain && <self> --stamp-fm-deploy-clock`: {payload!r}"
 
     # The referenced restart script must actually exist on disk.
     assert (REPO_ROOT / "scripts" / "restart-fused-memory.sh").exists(), (
         "scripts/restart-fused-memory.sh must exist on disk (task 2703 δ dependency)"
+    )
+
+
+_FM_DRAIN_FAKE_SYSTEMCTL = """#!/usr/bin/env bash
+polls=$(cat "$FAKE_STATE_DIR/journal_polls" 2>/dev/null || echo 0)
+echo "$* polls=$polls" >> "$FAKE_STATE_DIR/systemctl.log"
+"""
+
+# The running run finishes on the third poll: only then does the drained marker appear.
+_FM_DRAIN_FAKE_JOURNALCTL = """#!/usr/bin/env bash
+polls=$(( $(cat "$FAKE_STATE_DIR/journal_polls" 2>/dev/null || echo 0) + 1 ))
+echo "$polls" > "$FAKE_STATE_DIR/journal_polls"
+if [[ $polls -ge 3 ]]; then
+    echo "Harness fully drained — safe to restart"
+fi
+"""
+
+_FM_DRAIN_FAKE_CURL = "#!/usr/bin/env bash\nexit 0\n"
+
+
+def test_fm_staleness_redeploy_payload_drains_until_the_running_run_finishes_then_stamps(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The registered `bash -c` payload, run for real against fake systemctl,
+    journalctl and curl, drains under the shared bound and stamps the fm clock.
+
+    The payload resolves the restart script beside the watchdog module, so it
+    runs this tree's copy, not the live checkout's.
+    """
+    clock_path = tmp_path / "fm_clock.json"
+    monkeypatch.setenv("FM_DEPLOY_CLOCK", str(clock_path))
+    wdog = _load_watchdog()
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", fake_run)
+        wdog._delegate_fm_restart()
+    assert len(calls) == 1, f"Expected exactly one subprocess.run call, got {calls}"
+    argv = calls[0]
+    cmd = argv[argv.index("/bin/bash"):]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    for name, body in (
+        ("systemctl", _FM_DRAIN_FAKE_SYSTEMCTL),
+        ("journalctl", _FM_DRAIN_FAKE_JOURNALCTL),
+        ("curl", _FM_DRAIN_FAKE_CURL),
+    ):
+        fake = bin_dir / name
+        fake.write_text(body)
+        fake.chmod(0o755)
+
+    env = dict(os.environ)
+    env["PATH"] = f"{bin_dir}{os.pathsep}{env.get('PATH', '')}"
+    env["FAKE_STATE_DIR"] = str(state_dir)
+    env["ORCH_FLEET_LEASE"] = str(tmp_path / "lease.json")
+    env["FM_DEPLOY_CLOCK"] = str(clock_path)
+    env["DRAIN_POLL_INTERVAL"] = "0"
+    env["HEALTH_TIMEOUT"] = "5"
+    env.pop("DRAIN_TIMEOUT", None)
+
+    result = run_in_new_session(cmd, env=env, timeout=_boundary_drain_run_budget())
+
+    assert result.returncode == 0, (
+        f"payload must exit 0: rc={result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    )
+    systemctl_log = (state_dir / "systemctl.log").read_text().splitlines()
+    signal_idx = next(
+        (i for i, line in enumerate(systemctl_log)
+         if line.startswith("--user kill --kill-who=main --signal=SIGUSR1 fused-memory ")),
+        None,
+    )
+    restart_idx = next(
+        (i for i, line in enumerate(systemctl_log)
+         if line.startswith("--user restart fused-memory ")),
+        None,
+    )
+    assert signal_idx is not None and restart_idx is not None and signal_idx < restart_idx, (
+        f"the payload must send SIGUSR1 before it restarts fused-memory: {systemctl_log}"
+    )
+    restart_polls = int(systemctl_log[restart_idx].rsplit("polls=", 1)[1])
+    assert restart_polls >= 3, (
+        "the restart must wait for the drained marker (the running run finishing on "
+        f"the third journal poll): {systemctl_log}"
+    )
+    draining = [line for line in result.stdout.splitlines() if line.startswith("Draining")]
+    assert draining and f"{FM_DRAIN_MAX_WAIT_SECS}s" in draining[0], (
+        f"the drain must announce the shared bound FM_DRAIN_MAX_WAIT_SECS: {result.stdout}"
+    )
+    assert "recon_gate:" not in result.stdout, (
+        f"the backstop must not take the default recon gate: {result.stdout}"
+    )
+    assert "Drain timed out" not in result.stderr, result.stderr
+    stamped = json.loads(clock_path.read_text())
+    assert isinstance(stamped.get("ts"), int), (
+        f"the chained stamp must write the fm clock after the verified restart: {stamped}"
     )
 
 
@@ -11643,246 +11730,49 @@ def test_cli_report_exit_code_unchanged_by_the_new_fields(
 
 
 # ---------------------------------------------------------------------------
-# The in-flight fleet-redeploy LEASE (task 4755)
+# The redeploy lease, read through shared.fleet_coordination (S24 C2)
 #
-# A lease is LIVE iff the recorded pid is alive AND the lease is younger than
-# FLEET_LEASE_MAX_AGE_SECS. BOTH tests are required and they fail in opposite
-# directions: age alone lets a SIGKILLed sweep's leftover lease suppress every
-# redeploy for the full bound, and pid alone is defeated by pid reuse, where an
-# unrelated process inherits the number and the lease becomes immortal.
-# Requiring both means a crashed sweep costs at most ONE delayed window.
-#
-# The pid predicate must reject a non-positive pid BEFORE reaching os.kill:
-# os.kill(0, 0) signals the CALLER'S ENTIRE process group and os.kill(-N, 0) a
-# foreign group, so a corrupt pid is a live hazard, not a defensiveness
-# question. Mirrors orchestrator/src/orchestrator/session_registry.py::_pid_alive.
+# "In flight" is a held sweep lock (C2 L2), so every gate below is driven by a
+# REAL lock taken in-process with shared.testing_fleet_lease.hold_sweep_lock;
+# C2 reads ORCH_FLEET_LEASE at call time, so a per-test lease file is the seam.
+# The classify matrix itself (pid, age, unusable and legacy bodies) lives in
+# shared/tests/test_fleet_coordination.py.
 # ---------------------------------------------------------------------------
 
 
-#: 2100-01-01T00:00:00Z. A started_ts no sweep could honestly have written,
-#: used wherever a FUTURE-dated lease must be shown not to be immortal. An
-#: absolute literal rather than time.time() + delta so the fixture states the
-#: shape it defends against and cannot drift with the suite's clock.
-_YEAR_2100_EPOCH = 4102444800
-
-def _reliably_dead_pid() -> int:
-    """A pid that has exited AND been reaped, so it names no live process."""
-    proc = subprocess.Popen([sys.executable, "-c", ""])
-    proc.wait()
-    state = read_proc_state(proc.pid)
-    assert state is None, (
-        f"pid {proc.pid} still has a /proc entry {state} after proc.wait() reaped it; "
-        "os.kill(pid, 0), which the lease liveness check uses, would read it as alive"
-    )
-    return proc.pid
+def _lease_env(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> dict[str, str]:
+    """Point C2 at tmp_path/'lease.json' for this test; return that environment."""
+    env = {"ORCH_FLEET_LEASE": str(tmp_path / "lease.json")}
+    monkeypatch.setenv("ORCH_FLEET_LEASE", env["ORCH_FLEET_LEASE"])
+    return env
 
 
-def _write_lease(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    body,
-) -> pathlib.Path:
-    """Point FLEET_LEASE_PATH at a tmp file holding *body* (dict -> JSON, str verbatim)."""
-    lease_file = tmp_path / "lease.json"
-    lease_file.write_text(body if isinstance(body, str) else json.dumps(body))
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(lease_file))
-    return lease_file
+def _keyed_body(entries: dict[Tier, dict]) -> dict:
+    return {"schema": 1, "tiers": {tier.value: entry for tier, entry in entries.items()}}
 
 
-def _poison_os_kill(wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail the test if os.kill is reached at all — the pid-0 hazard guard."""
-
-    def _never(*args, **kwargs):
-        raise AssertionError(
-            f"os.kill must never be called for an unusable pid; got {args!r}"
-        )
-
-    monkeypatch.setattr(wdog.os, "kill", _never)
+def _entry(*, started_ts: float, units: tuple[str, ...] = (), pid: int | None = None) -> dict:
+    return {
+        "pid": os.getpid() if pid is None else pid,
+        "started_ts": started_ts,
+        "current_units": list(units),
+    }
 
 
-def test_live_fleet_lease_returns_payload_when_pid_alive_and_fresh(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A lease held by THIS process, stamped now, is live and returned intact."""
-    wdog = _load_watchdog()
-    unit = synthetic_unit("lease-holder")
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {"pid": os.getpid(), "started_ts": time.time(), "current_unit": unit},
-    )
-
-    lease = wdog._live_fleet_lease()
-
-    assert lease is not None, "a live lease must be reported, not swallowed"
-    assert lease["pid"] == os.getpid()
-    assert lease["current_unit"] == unit
-    assert isinstance(lease["started_ts"], (int, float))
-
-
-def test_live_fleet_lease_is_none_when_pid_is_dead_despite_fresh_age(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """A SIGKILLed sweep's leftover lease must not suppress the backstop.
-
-    The age test alone would hold this lease live for the whole max-age bound.
-    """
-    wdog = _load_watchdog()
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": _reliably_dead_pid(),
-            "started_ts": time.time(),
-            "current_unit": synthetic_unit("gone"),
-        },
-    )
-
-    assert wdog._live_fleet_lease() is None
-
-
-def test_live_fleet_lease_is_none_past_the_max_age_bound_despite_live_pid(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """Pid reuse must not make a lease immortal — the age test is independent.
-
-    os.getpid() is trivially alive, so only the bound can reject this one.
-    """
-    wdog = _load_watchdog()
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": os.getpid(),
-            "started_ts": time.time() - (wdog.FLEET_LEASE_MAX_AGE_SECS + 1),
-            "current_unit": synthetic_unit("ancient"),
-        },
-    )
-
-    assert wdog._live_fleet_lease() is None
-
-
-def test_live_fleet_lease_is_none_when_the_file_is_absent(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """No lease file is the normal "no sweep running" case, and must be silent."""
-    wdog = _load_watchdog()
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "absent.json"))
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
-
-    assert wdog._live_fleet_lease() is None
-    assert logged == [], (
-        f"a missing lease is read on every 60s tick; logging it would spam the "
-        f"journal: {logged}"
-    )
-
-
-@pytest.mark.parametrize(
-    "body",
-    ["not json at all", '{"pid": 1, ', "[1, 2]", '"hello"', "null"],
-    ids=["garbage", "truncated", "list", "string", "null"],
-)
-def test_live_fleet_lease_fails_open_on_an_unusable_body(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, body: str
-) -> None:
-    """A corrupt lease must never raise, and must never wedge the fleet."""
-    wdog = _load_watchdog()
-    _write_lease(wdog, monkeypatch, tmp_path, body)
-    logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
-
-    assert wdog._live_fleet_lease() is None
-    assert logged, "a degraded read is a genuine degradation and must be logged"
-
-
-@pytest.mark.parametrize(
-    "pid",
-    [None, 0, -1, -12345, "4321", 12.0, True, False],
-    ids=["missing", "zero", "neg-one", "neg-group", "string", "float", "true", "false"],
-)
-def test_live_fleet_lease_rejects_an_unusable_pid_without_calling_os_kill(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, pid
-) -> None:
-    """An unusable pid is rejected BEFORE the syscall, not by catching it.
-
-    os.kill(0, 0) signals the caller's entire process group and os.kill(-N, 0)
-    a foreign group, so reaching the syscall at all is the defect.
-    """
-    wdog = _load_watchdog()
-    body = {"started_ts": time.time(), "current_unit": synthetic_unit("bad-pid")}
-    if pid is not None:
-        body["pid"] = pid
-    _write_lease(wdog, monkeypatch, tmp_path, body)
-    _poison_os_kill(wdog, monkeypatch)
-
-    assert wdog._live_fleet_lease() is None
-
-
-@pytest.mark.parametrize(
-    "started_ts",
-    [
-        None,
-        "recently",
-        [],
-        {},
-        "NaN-ish",
-        float("nan"),
-        float("inf"),
-        float("-inf"),
-        _YEAR_2100_EPOCH,
-    ],
-    ids=[
-        "missing",
-        "string",
-        "list",
-        "dict",
-        "unparseable",
-        "nan",
-        "infinity",
-        "neg-infinity",
-        "future-dated",
-    ],
-)
-def test_live_fleet_lease_is_none_when_started_ts_is_unusable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, started_ts
-) -> None:
-    """Without a usable timestamp the bound cannot be applied, so the lease is not live.
-
-    TWO classes of unusable, and only the first was covered before task 4755's
-    review. The first five values float() itself rejects, so the arithmetic was
-    never reached at all. The last four PARSE -- json.loads accepts bare NaN /
-    Infinity / -Infinity, and json.dumps writes them back in exactly that
-    spelling -- and then defeat the bound instead of failing it: every
-    comparison against NaN is False, -inf >= bound is False, and a future date
-    gives a negative age, so each falls through to the pid test and reports
-    LIVE for as long as any process holds that pid. That is the max-age bound
-    -- the only thing standing between a stranded lease and a wedged fleet --
-    silently not applying.
-    """
-    wdog = _load_watchdog()
-    body = {"pid": os.getpid(), "current_unit": synthetic_unit("no-ts")}
-    if started_ts is not None:
-        body["started_ts"] = started_ts
-    _write_lease(wdog, monkeypatch, tmp_path, body)
-
-    assert wdog._live_fleet_lease() is None
+def _held_description(tier: Tier, now: float) -> str:
+    """describe() of *tier*'s lease as C2 reads it right now."""
+    return fleet_coordination.describe(fleet_coordination.classify(tier, now=now).lease, now=now)
 
 
 # ---------------------------------------------------------------------------
-# The backstop honours the lease (task 4755)
+# The backstop honours the lease (task 4755, S24 C2)
 #
-# The backstop's existing gates order it against the OTHER tier at each
-# window boundary; none of them can see the backstop's OWN in-flight sweep,
-# because restart-all-orchestrators.sh stamps the clock only on its
-# verified-fresh exit-0 path (I2). The lease is that missing state — and it
-# must gate in BOTH directions: a live lease suppresses, and anything short of
-# live (dead pid, past the bound, no file) must still let the backstop act,
-# or a leftover file becomes a permanent fleet-wide off switch.
+# The backstop's clock gates order it against the OTHER tier at each window
+# boundary; none of them can see the backstop's OWN in-flight sweep, because
+# the restart script stamps the clock only on its verified-fresh exit-0 path
+# (I2). The held sweep lock is that missing state, and it gates in both
+# directions: any held state suppresses (OVERRUN included), and a free lock
+# lets the backstop act whatever entry is left on disk.
 # ---------------------------------------------------------------------------
 
 #: A wall clock pinned to a SKIP_LOG_INTERVAL_SECS bucket boundary, where a
@@ -11898,22 +11788,12 @@ def _wire_stale_unit(
 ) -> list[None]:
     """Drive staleness_pass to the delegation point with one genuinely stale unit.
 
-    Leaves the LEASE gate alone — it is what these tests are about — and
-    returns the recorder every caller asserts on.
+    Leaves the lease gate reading whatever ORCH_FLEET_LEASE names, and returns
+    the recorder every caller asserts on.
     """
     delegated: list[None] = []
     commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
-
-    # _neutralize_fleet_clock_gates stubs ALL THREE fleet gates, the lease
-    # included, so the gate under test here is re-armed immediately after.
-    # Re-arming beats hand-rolling the other two stubs: the helper stays the
-    # single place the gate list lives (its own docstring's rule), so a FOURTH
-    # gate added to the pass is still a one-line edit there and is correctly
-    # neutralized for these tests too, instead of silently reading live
-    # machine state off the hardcoded REPO_DIR.
-    real_lease_gate = wdog._live_fleet_lease
     _neutralize_fleet_clock_gates(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "_live_fleet_lease", real_lease_gate)
     monkeypatch.setattr(
         wdog, "_enumerate_running_units", lambda: [synthetic_unit("stale")]
     )
@@ -11936,102 +11816,102 @@ def test_staleness_pass_defers_to_a_live_in_flight_lease(
     read is stamped only when that sweep FINISHES.
     """
     wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
     delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
     held_unit = synthetic_unit("being-restarted")
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": os.getpid(),
-            "started_ts": _BUCKET_BOUNDARY_NOW - 60.0,
-            "current_unit": held_unit,
-        },
-    )
+    write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0, units=(held_unit,)),
+    }))
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
 
-    wdog.staleness_pass()
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
+        expected = _held_description(Tier.ORCHESTRATOR_FLEET, _BUCKET_BOUNDARY_NOW)
+        wdog.staleness_pass()
 
     assert delegated == [], (
-        f"a live lease must suppress the backstop's own second sweep; got {delegated}"
+        f"a held sweep lock must suppress the backstop's own second sweep; got {delegated}"
     )
     skip_lines = [m for m in logged if "lease" in m]
     assert skip_lines, f"the skip must be journalled, not silent: {logged}"
-    assert str(os.getpid()) in skip_lines[0], skip_lines
-    assert held_unit in skip_lines[0], (
-        f"an operator must be able to tell a held lease from a stale one: {skip_lines}"
+    assert expected in skip_lines[0], (
+        f"an operator must be able to see who holds the lease: {skip_lines}"
     )
+    assert "live" in skip_lines[0], skip_lines
 
 
-def test_staleness_pass_delegates_when_the_lease_pid_is_dead(
+def test_staleness_pass_defers_to_an_overrunning_sweep(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """A crashed sweep's leftover lease must not become a fleet-wide off switch."""
+    """Past the max-age a held sweep reads OVERRUN and is still in flight."""
     wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "600")
     delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    dead_pid = _reliably_dead_pid()
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": dead_pid,
-            "started_ts": _BUCKET_BOUNDARY_NOW - 60.0,
-            "current_unit": synthetic_unit("orphaned"),
-        },
-    )
+    write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 601.0),
+    }))
+    logged: list[str] = []
+    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
+        wdog.staleness_pass()
+
+    assert delegated == [], f"an overrunning sweep is still in flight; got {delegated}"
+    assert [m for m in logged if "lease" in m and "overrun" in m], logged
+
+
+def test_staleness_pass_delegates_when_the_holder_is_gone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A keyed entry left behind with the lock free (HOLDER_GONE) holds nothing."""
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
+    write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(
+            started_ts=_BUCKET_BOUNDARY_NOW - 60.0, units=(synthetic_unit("orphaned"),),
+        ),
+    }))
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
     wdog.staleness_pass()
 
     assert len(delegated) == 1, (
-        f"a lease whose holder is gone must not suppress the backstop; got {delegated}"
+        f"an entry whose sweep lock is free must not suppress the backstop; got {delegated}"
     )
 
 
-def test_staleness_pass_delegates_once_the_lease_is_past_its_max_age(
+def test_staleness_pass_delegates_past_an_expired_legacy_lease(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """CRASH SAFETY: a SIGKILLed sweep's lease expires, and the fleet recovers.
-
-    Deliberately its own test rather than folded into the dead-pid case: SIGKILL
-    is uncatchable by construction, so the lease survives with a pid that may
-    well have been REUSED by then. The bound is the only thing that can release
-    it, and it must be able to on its own.
-    """
+    """A pre-gamma single-tier body past the max-age (EXPIRED) holds nothing,
+    even though its pid is alive: the bound is what releases a reused pid."""
     wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "600")
     delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": os.getpid(),  # trivially alive; only the bound can reject it
-            "started_ts": _BUCKET_BOUNDARY_NOW - wdog.FLEET_LEASE_MAX_AGE_SECS - 1,
-            "current_unit": synthetic_unit("sigkilled"),
-        },
-    )
+    write_lease_body(env, {
+        "pid": os.getpid(),
+        "started_ts": _BUCKET_BOUNDARY_NOW - 601.0,
+        "current_unit": synthetic_unit("sigkilled"),
+    })
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
     wdog.staleness_pass()
 
     assert len(delegated) == 1, (
-        f"a lease past FLEET_LEASE_MAX_AGE_SECS must not hold the fleet; got {delegated}"
+        f"a legacy lease past its max-age must not hold the fleet; got {delegated}"
     )
 
 
 def test_staleness_pass_delegates_when_no_lease_file_exists(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """REGRESSION: the lease must never become a REQUIRED file.
-
-    No sweep has ever run on a fresh checkout, so there is no lease — and the
-    backstop must behave exactly as it did before task 4755.
-    """
+    """REGRESSION: the lease must never become a REQUIRED file."""
     wdog = _load_watchdog()
+    _lease_env(monkeypatch, tmp_path)
     delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "absent.json"))
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
     wdog.staleness_pass()
@@ -12042,29 +11922,19 @@ def test_staleness_pass_delegates_when_no_lease_file_exists(
 def test_lease_gate_evaluates_every_tick_while_only_its_skip_line_is_throttled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """Mid-bucket the skip line is silent — but the GATE still suppresses.
-
-    The same contract the min-interval and head-start skip lines carry: the
-    rate limit is on the journal, never on the decision. A gate that only
-    applied when it logged would suppress one tick in thirty.
-    """
+    """Mid-bucket the skip line is silent, but the GATE still suppresses."""
     wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
     mid_bucket = _BUCKET_BOUNDARY_NOW + wdog.SKIP_LOG_INTERVAL_SECS / 2
     delegated = _wire_stale_unit(wdog, monkeypatch, now=mid_bucket)
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": os.getpid(),
-            "started_ts": mid_bucket - 60.0,
-            "current_unit": synthetic_unit("quiet"),
-        },
-    )
+    write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=mid_bucket - 60.0),
+    }))
     logged: list[str] = []
     monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
 
-    wdog.staleness_pass()
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
+        wdog.staleness_pass()
 
     assert delegated == [], (
         f"the gate must apply on every tick, not only on logged ones; got {delegated}"
@@ -12077,17 +11947,12 @@ def test_lease_gate_evaluates_every_tick_while_only_its_skip_line_is_throttled(
 # ---------------------------------------------------------------------------
 # Read-then-act: the gates are re-evaluated at the DELEGATE call site (4755)
 #
-# Between the top-of-pass gates and the delegation there is a `git log`
-# (_newest_watched_commit_epoch) plus is_unit_enabled and TWO `systemctl show`
-# calls PER UNIT — a multi-second window, entered once every 60s. A sweep
-# started, or a clock stamped, by another tier inside that window would
-# otherwise be raced by a decision taken before it existed.
-#
-# The re-check must live in staleness_pass AT THE CALL SITE, not inside
-# _delegate_fleet_restart: every gate test in this file stubs that function as
-# a recorder, so a check buried inside it would be invisible to precisely the
-# tests that must prove it exists. These tests keep the recorder stub in place
-# and assert a call count of zero — which only holds if the check is outside.
+# Between the top-of-pass gates and the delegation there is a `git log` plus
+# is_unit_enabled and TWO `systemctl show` calls PER UNIT, a multi-second
+# window. A sweep started, or a clock stamped, by another tier inside that
+# window would otherwise be raced by a decision taken before it existed. The
+# re-check lives AT THE CALL SITE: every gate test stubs the delegate as a
+# recorder, so a check buried inside it would be invisible here.
 # ---------------------------------------------------------------------------
 
 
@@ -12108,11 +11973,11 @@ def test_staleness_pass_rereads_the_clock_immediately_before_delegating(
     wdog = _load_watchdog()
     now = _BUCKET_BOUNDARY_NOW
     real_min_interval_gate = wdog._within_fleet_deploy_min_interval
+    _lease_env(monkeypatch, tmp_path)
     delegated = _wire_stale_unit(wdog, monkeypatch, now=now)
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "absent.json"))
-    # Put the REAL min-interval gate back — _wire_stale_unit neutralizes it for
+    # Put the REAL min-interval gate back -- _wire_stale_unit neutralizes it for
     # the many tests that are about something else, and here it IS the subject
-    # — then feed its reader a clock that goes from "long ago" to "just now"
+    # -- then feed its reader a clock that goes from "long ago" to "just now"
     # between the two reads, as another tier stamping mid-pass would.
     monkeypatch.setattr(
         wdog,
@@ -12133,45 +11998,37 @@ def test_staleness_pass_rereads_the_clock_immediately_before_delegating(
 
 
 def test_staleness_pass_rereads_the_lease_immediately_before_delegating(
-    monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """A sweep that STARTS mid-pass must cancel this delegation.
-
-    The window is wide enough to matter: a `git log` plus two `systemctl show`
-    calls per unit sit inside it, and the coordinator can fire at any moment.
-    """
+    """A sweep that takes its lock mid-pass must cancel this delegation."""
     wdog = _load_watchdog()
-    now = _BUCKET_BOUNDARY_NOW
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=now)
-    started_mid_pass = {
-        "pid": os.getpid(),
-        "started_ts": now - 1.0,
-        "current_unit": synthetic_unit("just-started"),
-    }
-    monkeypatch.setattr(
-        wdog, "_live_fleet_lease", _returning_in_sequence(None, started_mid_pass)
-    )
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
+    env = _lease_env(monkeypatch, tmp_path)
+    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
+    logged: list[str] = []
+    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
 
-    wdog.staleness_pass()
+    with contextlib.ExitStack() as mid_pass:
+        def _units_then_a_sweep_starts():
+            mid_pass.enter_context(hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env))
+            return [synthetic_unit("stale")]
+
+        monkeypatch.setattr(wdog, "_enumerate_running_units", _units_then_a_sweep_starts)
+        wdog.staleness_pass()
 
     assert delegated == [], (
-        "a lease taken between the top-of-pass gate and the delegate call must "
-        f"cancel the delegation; got {delegated}"
+        "a sweep lock taken between the top-of-pass gate and the delegate call "
+        f"must cancel the delegation; got {delegated}"
     )
+    assert [m for m in logged if "lease" in m], logged
 
 
 def test_staleness_pass_still_delegates_exactly_once_when_nothing_changes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """REGRESSION: the second read must not cost the ordinary path its restart.
-
-    A re-check that fired on the unchanged case would silently disable the
-    backstop outright — strictly worse than the race it closes.
-    """
+    """REGRESSION: the second read must not cost the ordinary path its restart."""
     wdog = _load_watchdog()
+    _lease_env(monkeypatch, tmp_path)
     delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "absent.json"))
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
     wdog.staleness_pass()
@@ -12181,28 +12038,119 @@ def test_staleness_pass_still_delegates_exactly_once_when_nothing_changes(
     )
 
 
+def test_staleness_pass_survives_an_out_of_range_legacy_lease_pid(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """A legacy body whose pid no C pid_t can hold neither aborts the tick nor
+    holds the fleet: the pass completes and delegates."""
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
+    write_lease_body(env, {
+        "pid": 2**70,
+        "started_ts": _BUCKET_BOUNDARY_NOW - 60.0,
+        "current_unit": synthetic_unit("huge-pid-holder"),
+    })
+    monkeypatch.setattr(wdog, "log", lambda _m: None)
+
+    wdog.staleness_pass()
+
+    assert len(delegated) == 1, delegated
+
+
 # ---------------------------------------------------------------------------
-# Liveness is suppressed for the ONE unit a live sweep is restarting (4755, F4)
-#
-# A unit mid-restart is indistinguishable from a wedged one to a port probe —
-# precisely BECAUSE the sweep is restarting it. Measured at 15:37:40:
-# "orchestrator-dark-factory.service escalation port 8102 not listening;
-# restarting", producing "Job for orchestrator-dark-factory.service canceled",
-# and the same on orchestrator-reify.service four times, twice escalating to
-# code=killed status=9/KILL.
-#
-# The suppression is scoped to the lease's current_unit and NOTHING else. I5 —
-# liveness stays not deploy-clock-gated and non-stamping, because brokenness
-# is not a scheduled deploy — must survive for every other unit. A blanket
-# liveness disable during a sweep is explicitly forbidden.
-#
-# The lease read is LAZY: it happens only after a probe has already come back
-# DOWN, so the healthy path (every port up, overwhelmingly the common case)
-# costs zero extra I/O per 60s tick, and the read is maximally fresh at the
-# decision point.
+# The fused-memory backstop honours the fused-memory lease, and only it (C2 L3)
 # ---------------------------------------------------------------------------
 
-#: The (port, unit) pair main() probes first — the one the measured incident hit.
+
+def _wire_stale_fm(
+    wdog: types.ModuleType, monkeypatch: pytest.MonkeyPatch, *, now: float
+) -> list[None]:
+    """Drive fused_memory_staleness_pass to its delegation with a stale fm."""
+    delegated: list[None] = []
+    commit_epoch = int(now) - wdog.STALENESS_GRACE_SECS - 100
+    _neutralize_fm_clock_gates(wdog, monkeypatch)
+    monkeypatch.setattr(wdog, "_newest_fm_watched_commit_epoch", lambda: commit_epoch)
+    monkeypatch.setattr(wdog.time, "time", lambda: now)
+    monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
+    monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: 300.0)
+    monkeypatch.setattr(wdog, "_unit_active_enter_epoch", lambda _u: commit_epoch - 100)
+    monkeypatch.setattr(wdog, "_delegate_fm_restart", lambda: delegated.append(None))
+    return delegated
+
+
+def test_fm_staleness_pass_defers_to_a_held_fused_memory_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    delegated = _wire_stale_fm(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
+    write_lease_body(env, _keyed_body({
+        Tier.FUSED_MEMORY: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0),
+    }))
+    logged: list[str] = []
+    monkeypatch.setattr(wdog, "log", logged.append)
+
+    with hold_sweep_lock(Tier.FUSED_MEMORY, env):
+        expected = _held_description(Tier.FUSED_MEMORY, _BUCKET_BOUNDARY_NOW)
+        wdog.fused_memory_staleness_pass()
+
+    assert delegated == [], f"a held fused-memory lock must suppress the fm backstop; got {delegated}"
+    skip_lines = [m for m in logged if "lease" in m]
+    assert len(skip_lines) == 1, logged
+    assert expected in skip_lines[0], skip_lines
+
+
+def test_fm_staleness_pass_ignores_the_orchestrator_fleet_lease(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """L3: the tiers are independent; an orchestrator sweep never holds fm."""
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    delegated = _wire_stale_fm(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
+    write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=_BUCKET_BOUNDARY_NOW - 60.0),
+    }))
+    monkeypatch.setattr(wdog, "log", lambda _m: None)
+
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
+        wdog.fused_memory_staleness_pass()
+
+    assert len(delegated) == 1, delegated
+
+
+def test_fm_staleness_pass_rereads_the_lease_immediately_before_delegating(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    delegated = _wire_stale_fm(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
+    monkeypatch.setattr(wdog, "log", lambda _m: None)
+
+    with contextlib.ExitStack() as mid_pass:
+        def _enabled_then_a_restart_starts(_unit):
+            mid_pass.enter_context(hold_sweep_lock(Tier.FUSED_MEMORY, env))
+            return True
+
+        monkeypatch.setattr(wdog, "is_unit_enabled", _enabled_then_a_restart_starts)
+        wdog.fused_memory_staleness_pass()
+
+    assert delegated == [], (
+        f"a fused-memory lock taken mid-pass must cancel the delegation; got {delegated}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Liveness is suppressed only for the units a held sweep is restarting (F4)
+#
+# A unit mid-restart is indistinguishable from a wedged one to a port probe,
+# precisely BECAUSE the sweep is restarting it. The suppression is scoped to
+# the held lease's current_units and NOTHING else: I5 (liveness is not
+# deploy-clock-gated) must survive for every other unit. The lease read is
+# LAZY: it happens only after a probe has already come back down.
+# ---------------------------------------------------------------------------
+
+#: The (port, unit) pair main() probes first -- the one the measured incident hit.
 _DF_PORT, _DF_UNIT = 8102, "orchestrator-dark-factory.service"
 
 
@@ -12210,17 +12158,17 @@ def _wire_liveness_probe(
     wdog: types.ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     *,
-    down_port: int | None,
+    down_port: int | None = None,
+    down_ports: frozenset[int] = frozenset(),
 ) -> list[str]:
-    """Drive main() with *down_port* failing its probe; record restart_unit calls.
+    """Drive main() with *down_port* (or every port in *down_ports*) failing its
+    probe; record restart_unit calls.
 
-    Every unit whose port is NOT *down_port* reads as up, so main() also
-    consults _unit_active_state() for it (module docstring) — stubbed
-    'active' here so this suite's assertions depend only on the port
-    signal, never on real systemd state (see the "no live systemd runtime
-    is needed" module docstring above).
+    Every other unit reads as up, so main() also consults _unit_active_state()
+    for it, stubbed 'active' so the assertions depend only on the port signal.
     """
     restarted: list[str] = []
+    down = down_ports | ({down_port} if down_port is not None else set())
 
     def record_clean_restart(unit: str) -> tuple[str, ...]:
         restarted.append(unit)
@@ -12228,92 +12176,87 @@ def _wire_liveness_probe(
 
     monkeypatch.setattr(wdog, "_unit_start_elapsed_secs", lambda _u: None)
     monkeypatch.setattr(wdog, "is_unit_enabled", lambda _u: True)
-    monkeypatch.setattr(wdog, "probe_port", lambda port: port != down_port)
+    monkeypatch.setattr(wdog, "probe_port", lambda port: port not in down)
     monkeypatch.setattr(wdog, "_unit_active_state", lambda _u: "active")
     monkeypatch.setattr(wdog, "restart_unit", record_clean_restart)
     return restarted
 
 
-def test_main_skips_the_liveness_restart_of_the_unit_the_sweep_is_restarting(
+def test_main_skips_every_unit_in_the_held_leases_current_units(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
-    """The probe must not cancel the sweep's own restart job for that unit."""
+    """Row 18: dead A and dead B, both named by the held sweep, are left to it;
+    dead C, which it does not name, is still revived."""
     wdog = _load_watchdog()
-    restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {"pid": os.getpid(), "started_ts": time.time(), "current_unit": _DF_UNIT},
+    env = _lease_env(monkeypatch, tmp_path)
+    (port_a, unit_a), (port_b, unit_b), (port_c, unit_c) = wdog.WATCHED[:3]
+    restarted = _wire_liveness_probe(
+        wdog, monkeypatch, down_ports=frozenset({port_a, port_b, port_c}),
     )
+    write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=(unit_a, unit_b)),
+    }))
     logged: list[str] = []
-    monkeypatch.setattr(wdog, "log", lambda m: logged.append(m))
+    monkeypatch.setattr(wdog, "log", logged.append)
 
-    wdog.main(read_status=_healthy_restart_status)
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
+        wdog.main(read_status=_healthy_restart_status)
 
-    assert restarted == [], (
-        f"a unit the in-flight sweep is restarting must not also be restarted "
-        f"by the liveness probe; got {restarted}"
+    assert restarted == [unit_c], (
+        f"only the unit the held sweep does not name may be revived; got {restarted}"
     )
-    explained = [m for m in logged if _DF_UNIT in m and "lease" in m]
-    assert explained, (
-        f"the suppression must be journalled or it is indistinguishable from "
-        f"the probe silently not running: {logged}"
-    )
+    for unit in (unit_a, unit_b):
+        assert [m for m in logged if unit in m and "lease" in m], (
+            f"the suppression of {unit} must be journalled: {logged}"
+        )
 
 
-def test_main_still_restarts_a_different_unit_while_a_sweep_holds_the_lease(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+@pytest.mark.parametrize(
+    "entry_units", [None, ()], ids=["no-entry-yet", "entry-names-no-unit"],
+)
+def test_main_revives_while_the_held_sweep_names_no_unit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, entry_units
 ) -> None:
-    """I5: the suppression is scoped to current_unit, never fleet-wide.
-
-    A blanket liveness disable for the duration of a sweep would leave a
-    genuinely wedged unit unattended for over an hour.
-    """
+    """I5: a held lock whose entry is not written yet, or names no unit yet,
+    suppresses liveness for NO unit -- never fleet-wide."""
     wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
     restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": os.getpid(),
-            "started_ts": time.time(),
-            "current_unit": "orchestrator-reify.service",  # a DIFFERENT unit
-        },
-    )
+    if entry_units is not None:
+        write_lease_body(env, _keyed_body({
+            Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=entry_units),
+        }))
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
-    wdog.main(read_status=_healthy_restart_status)
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
+        wdog.main(read_status=_healthy_restart_status)
 
-    assert restarted == [_DF_UNIT], (
-        f"liveness must stay intact for every unit the sweep is not touching; "
-        f"got {restarted}"
-    )
+    assert restarted == [_DF_UNIT], restarted
 
 
-@pytest.mark.parametrize("why", ["dead-pid", "past-the-bound"])
+@pytest.mark.parametrize("body", ["keyed-holder-gone", "legacy-expired"])
 def test_main_restarts_the_unit_when_the_lease_is_not_live(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, why: str
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, body: str
 ) -> None:
-    """A dead sweep must not shield a genuinely wedged unit from liveness."""
+    """An entry naming the unit, with its sweep lock free, does not shield it."""
     wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
     restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    if why == "dead-pid":
-        body = {"pid": _reliably_dead_pid(), "started_ts": time.time()}
+    if body == "keyed-holder-gone":
+        write_lease_body(env, _keyed_body({
+            Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=(_DF_UNIT,)),
+        }))
     else:
-        body = {
-            "pid": os.getpid(),
-            "started_ts": time.time() - wdog.FLEET_LEASE_MAX_AGE_SECS - 1,
-        }
-    body["current_unit"] = _DF_UNIT
-    _write_lease(wdog, monkeypatch, tmp_path, body)
+        monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "600")
+        write_lease_body(env, {
+            "pid": os.getpid(), "started_ts": time.time() - 601, "current_unit": _DF_UNIT,
+        })
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
     wdog.main(read_status=_healthy_restart_status)
 
     assert restarted == [_DF_UNIT], (
-        f"a {why} lease must not suppress a liveness restart; got {restarted}"
+        f"a {body} lease must not suppress a liveness restart; got {restarted}"
     )
 
 
@@ -12322,8 +12265,8 @@ def test_main_liveness_is_byte_identical_when_no_lease_file_exists(
 ) -> None:
     """REGRESSION: with no lease, every unit behaves exactly as before 4755."""
     wdog = _load_watchdog()
+    _lease_env(monkeypatch, tmp_path)
     restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=_DF_PORT)
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "absent.json"))
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
     wdog.main(read_status=_healthy_restart_status)
@@ -12334,21 +12277,16 @@ def test_main_liveness_is_byte_identical_when_no_lease_file_exists(
 def test_main_does_not_read_the_lease_when_every_probe_is_up(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """LAZY: the healthy path must cost zero extra I/O per 60s tick.
-
-    Reading the lease once per unit per tick regardless would add seven file
-    reads a minute, forever, to buy nothing on the path that is almost always
-    taken.
-    """
+    """LAZY: the healthy path must cost zero extra I/O per 60s tick."""
     wdog = _load_watchdog()
     restarted = _wire_liveness_probe(wdog, monkeypatch, down_port=None)
     reads: list[None] = []
 
-    def _counting_read():
+    def _counting_classify(*args, **kwargs):
         reads.append(None)
-        return None
+        return fleet_coordination.classify(*args, **kwargs)
 
-    monkeypatch.setattr(wdog, "_live_fleet_lease", _counting_read)
+    monkeypatch.setattr(wdog, "classify", _counting_classify)
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
     wdog.main(read_status=_healthy_restart_status)
@@ -12361,23 +12299,12 @@ def test_main_does_not_read_the_lease_when_every_probe_is_up(
 
 
 # ---------------------------------------------------------------------------
-# --report surfaces the in-flight lease, and still mutates nothing (4755)
+# --report surfaces both tiers' leases, and still mutates nothing (4755, C2)
 #
-# Hidden state that changes whether a fleet redeploy happens, with no
-# doctor-mode way to inspect it, is exactly the silent degradation the
-# project's norms forbid. The four states must be DISTINGUISHABLE: "pid dead"
-# and "past the bound" must not both render as a bare "stale", because an
-# operator has to know WHICH liveness test failed to decide whether a sweep
-# died or merely overran.
-#
-# One LINE, not a column: the table is already seven columns wide and the
-# lease is one fleet-wide fact, so a column would repeat it on every row for
-# no gain. DEPLOY-AGE already pays that cost and is the reason not to add a
-# second.
-#
-# The read-only contract (I7/I8) must explicitly cover NOT DELETING the lease:
-# the producer's lease_release is an `rm -f`, so a copy-paste of it into the
-# read-only path is the realistic regression.
+# One FLEET-LEASE: line per tier, orchestrator-fleet then fused-memory, above
+# the per-unit table, each rendered by fleet_coordination.report_line so the
+# format has one home. The read-only contract (I7/I8) covers the lock and
+# body-lock files too: --report creates none of them.
 # ---------------------------------------------------------------------------
 
 
@@ -12417,385 +12344,88 @@ def _wire_report_fleet(
     return recorded_calls
 
 
-def _fleet_lease_line(captured_out: str) -> str:
-    """The single FLEET-LEASE: line, asserted to exist exactly once and above the table."""
-    lines = [ln for ln in captured_out.splitlines() if ln.startswith("FLEET-LEASE:")]
-    assert len(lines) == 1, (
-        f"expected exactly one fleet-wide FLEET-LEASE line, got {lines}"
+def _fleet_lease_lines(captured_out: str) -> list[str]:
+    """Every FLEET-LEASE: line, asserted to sit above the per-unit table."""
+    out_lines = captured_out.splitlines()
+    lines = [ln for ln in out_lines if ln.startswith("FLEET-LEASE:")]
+    header_index = next(i for i, ln in enumerate(out_lines) if ln.startswith("UNIT"))
+    assert all(out_lines.index(ln) < header_index for ln in lines), (
+        f"the FLEET-LEASE lines belong above the per-unit table: {captured_out}"
     )
-    header_index = next(
-        i for i, ln in enumerate(captured_out.splitlines()) if ln.startswith("UNIT")
-    )
-    assert captured_out.splitlines().index(lines[0]) < header_index, (
-        "the FLEET-LEASE line belongs above the per-unit table, not inside it"
-    )
-    return lines[0]
+    return lines
 
 
-def test_report_renders_a_live_lease_with_pid_unit_and_age(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+def _report_scene(state: str, tier: Tier, env: dict[str, str], now: float, stack) -> None:
+    if state == "live":
+        write_lease_body(env, _keyed_body({
+            tier: _entry(started_ts=now - 600, units=(synthetic_unit("mid-restart"),)),
+        }))
+        stack.enter_context(hold_sweep_lock(tier, env))
+    elif state == "overrun":
+        write_lease_body(env, _keyed_body({tier: _entry(started_ts=now - 7200)}))
+        stack.enter_context(hold_sweep_lock(tier, env))
+    elif state == "unreadable":
+        write_lease_body(env, "{not json")
+
+
+@pytest.mark.parametrize("tier", list(Tier), ids=lambda t: t.value)
+@pytest.mark.parametrize("state", ["none", "live", "overrun", "unreadable"])
+def test_report_prints_one_fleet_lease_line_per_tier(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+    capsys: pytest.CaptureFixture[str],
+    state: str,
+    tier: Tier,
 ) -> None:
-    """An operator must be able to see WHO holds the lease and for how long."""
     wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", "3600")
+    monkeypatch.setenv("FM_LEASE_MAX_AGE_SECS", "3600")
+    now = time.time()
+    monkeypatch.setattr(wdog.time, "time", lambda: now)
     _wire_report_fleet(wdog, monkeypatch)
-    held = synthetic_unit("mid-restart")
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {"pid": os.getpid(), "started_ts": time.time() - 600, "current_unit": held},
-    )
-
-    wdog.report()
-
-    line = _fleet_lease_line(capsys.readouterr().out)
-    assert "live" in line, line
-    assert str(os.getpid()) in line, line
-    assert held in line, line
-
-
-def test_report_renders_an_absent_lease_as_none(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """No sweep running is the normal state and must still be stated explicitly."""
-    wdog = _load_watchdog()
-    _wire_report_fleet(wdog, monkeypatch)
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "absent.json"))
-
-    wdog.report()
-
-    assert "none" in _fleet_lease_line(capsys.readouterr().out)
-
-
-def test_report_distinguishes_a_dead_holder_from_an_overrun_sweep(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The two not-live states must NOT both render as a bare "stale".
-
-    They call for different operator actions: a dead holder means a sweep
-    crashed and its work is unfinished; an overrun one means the sweep is
-    probably still running and merely past the bound.
-    """
-    wdog = _load_watchdog()
-
-    _wire_report_fleet(wdog, monkeypatch)
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": _reliably_dead_pid(),
-            "started_ts": time.time() - 60,
-            "current_unit": synthetic_unit("crashed"),
-        },
-    )
-    wdog.report()
-    dead_line = _fleet_lease_line(capsys.readouterr().out)
-
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": os.getpid(),
-            "started_ts": time.time() - wdog.FLEET_LEASE_MAX_AGE_SECS - 60,
-            "current_unit": synthetic_unit("overran"),
-        },
-    )
-    wdog.report()
-    expired_line = _fleet_lease_line(capsys.readouterr().out)
-
-    assert "live" not in dead_line and "live" not in expired_line
-    assert dead_line != expired_line, (
-        f"a dead holder and an overrun sweep must be distinguishable without "
-        f"opening the file; both rendered as {dead_line!r}"
-    )
-
-
-def test_report_renders_a_corrupt_lease_as_unreadable(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A corrupt lease must be reported as such, never silently as "none"."""
-    wdog = _load_watchdog()
-    _wire_report_fleet(wdog, monkeypatch)
-    _write_lease(wdog, monkeypatch, tmp_path, "{not json")
     monkeypatch.setattr(wdog, "log", lambda _m: None)
 
-    wdog.report()
+    with contextlib.ExitStack() as stack:
+        _report_scene(state, tier, env, now, stack)
+        wdog.report()
+        expected = [
+            fleet_coordination.report_line(t, now=now, log=lambda _m: None)
+            for t in (Tier.ORCHESTRATOR_FLEET, Tier.FUSED_MEMORY)
+        ]
 
-    assert "unreadable" in _fleet_lease_line(capsys.readouterr().out)
+    lines = _fleet_lease_lines(capsys.readouterr().out)
+    assert lines == expected, lines
+    line = lines[list(Tier).index(tier)]
+    assert line.startswith(f"FLEET-LEASE: {tier.value} {state}"), line
+    if state == "live":
+        assert f"pid {os.getpid()}" in line, line
+        assert synthetic_unit("mid-restart") in line, line
+        assert "age 600s" in line, line
 
 
 def test_report_never_creates_or_removes_the_lease(
     monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """I7/I8 extended to the lease: read-only means never `rm -f` it either.
-
-    lease_release is an `rm -f` on the producer side, so a copy-paste of it
-    into doctor mode would silently release a genuine in-flight sweep's lease
-    every time an operator ran --report.
-    """
+    """I7/I8 extended to the lease: read-only means it never removes or
+    rewrites the body, and creates no sweep-lock or body-lock file."""
     wdog = _load_watchdog()
+    env = _lease_env(monkeypatch, tmp_path)
     recorded_calls = _wire_report_fleet(wdog, monkeypatch)
-    lease_file = _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": os.getpid(),
-            "started_ts": time.time(),
-            "current_unit": synthetic_unit("untouched"),
-        },
-    )
+    lease_file = write_lease_body(env, _keyed_body({
+        Tier.ORCHESTRATOR_FLEET: _entry(started_ts=time.time(), units=(synthetic_unit("untouched"),)),
+    }))
     before = lease_file.read_bytes()
-    absent = tmp_path / "never-created.json"
 
     wdog.report()
 
-    assert lease_file.exists(), "--report must never remove a live lease"
-    assert lease_file.read_bytes() == before, "--report must never rewrite the lease"
-    assert not absent.exists()
+    assert lease_file.read_bytes() == before, "--report must never rewrite or remove the lease"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["lease.json"], (
+        f"--report must create no lock file: {sorted(tmp_path.iterdir())}"
+    )
     assert recorded_calls, "report() must have driven its real helpers"
     _assert_zero_mutating_calls(recorded_calls)
     capsys.readouterr()
-
-
-def test_fleet_lease_max_age_matches_config_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The max-age bound's default must not drift across its two statements.
-
-    Modelled on test_orch_restart_min_interval_secs_matches_config_default
-    above. The bound is what makes a SIGKILLed sweep cost at most one delayed
-    window, and a --drain sweep is fitted under its 14400s value (at
-    scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS) —
-    so a tier drifting off it is a silent correctness change, not a cosmetic
-    one.
-
-    Two statements, because there are exactly two tiers that READ the value:
-    the coordinator via OrchestratorConfig and the watchdog via
-    shared.fleet_coordination.lease_max_age_secs, whose env knob is
-    ORCH_FLEET_LEASE_MAX_AGE_SECS. restart-all-orchestrators.sh documents the default in its header
-    env-knob block but never reads it — it holds its lease for as long as the
-    sweep takes — so that block is documentation about someone else's knob and
-    is deliberately left unpinned. If a future change moves the real default,
-    fix that number there by hand.
-    """
-    from orchestrator.config import OrchestratorConfig
-
-    monkeypatch.delenv("ORCH_FLEET_LEASE_MAX_AGE_SECS", raising=False)
-    monkeypatch.setenv("ORCH_CONFIG_PATH", str(REPO_ROOT / "dark-factory-orchestrator.yaml"))
-    wdog = _load_watchdog()
-
-    assert pytest.approx(
-        OrchestratorConfig().orchestrator_restart_lease_max_age_secs
-    ) == wdog.FLEET_LEASE_MAX_AGE_SECS
-
-
-# ---------------------------------------------------------------------------
-# An out-of-range lease pid must not take down its readers (4755 review fix)
-#
-# A positive int too large for the platform's C pid_t passes every type guard
-# _pid_alive applies -- isinstance(pid, int), not a bool, > 0 -- reaches
-# os.kill and raises OverflowError, which is NOT an OSError and so escapes the
-# predicate. In this script it escapes into _live_fleet_lease, and from there
-# into staleness_pass (which calls it ungated at the top of the lease gate) and
-# into _format_fleet_lease, so --report crashes too.
-#
-# The discriminator against the unusable-pid cases above: those must never
-# REACH the syscall, because os.kill(0, 0) signals the caller's whole process
-# group. There is no such hazard for a too-large pid -- the platform refuses
-# it, and a refusal is an answer -- so these tests pin the opposite contract,
-# syscall reached and survived, and deliberately do not fold into that
-# parametrize list, whose poisoned os.kill would fire on them.
-# ---------------------------------------------------------------------------
-
-#: A pid no C pid_t can hold. Sibling of _reliably_dead_pid() and a different
-#: class of input: that one exercises ProcessLookupError, this one the
-#: OverflowError no branch of the predicate currently sees.
-_UNREPRESENTABLE_PID = 2**70
-
-
-def test_pid_alive_reports_dead_for_a_pid_too_large_for_the_platform() -> None:
-    """The predicate answers False instead of raising OverflowError.
-
-    "Cannot name a live process" is the judgment its ``other OSError ->
-    treated as dead`` branch already makes for every value the syscall
-    refuses; a pid the C type cannot hold is that same case arriving by a
-    different exception type.
-    """
-    wdog = _load_watchdog()
-
-    assert wdog._pid_alive(_UNREPRESENTABLE_PID) is False
-
-
-def test_live_fleet_lease_is_none_for_a_pid_too_large_for_the_platform(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """The lease reader's fail-open contract must survive a syscall refusal.
-
-    Everything else about this lease is impeccable -- fresh started_ts, a
-    plausible current_unit -- so the pid is the only thing that can reject it,
-    and rejecting must mean None rather than an exception escaping the gate.
-    """
-    wdog = _load_watchdog()
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": _UNREPRESENTABLE_PID,
-            "started_ts": time.time(),
-            "current_unit": synthetic_unit("huge-pid"),
-        },
-    )
-
-    assert wdog._live_fleet_lease() is None
-
-
-def test_staleness_pass_survives_an_out_of_range_lease_pid(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
-) -> None:
-    """The backstop completes its tick, and treats the lease as not held.
-
-    staleness_pass calls _live_fleet_lease ungated at the top of the lease
-    gate, so an OverflowError there aborts the whole 60s tick -- every unit's
-    staleness check, not just the lease's -- and the systemd oneshot exits
-    non-zero. Fail-open means the pass proceeds instead.
-    """
-    wdog = _load_watchdog()
-    delegated = _wire_stale_unit(wdog, monkeypatch, now=_BUCKET_BOUNDARY_NOW)
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": _UNREPRESENTABLE_PID,
-            "started_ts": _BUCKET_BOUNDARY_NOW - 60.0,
-            "current_unit": synthetic_unit("huge-pid-holder"),
-        },
-    )
-    monkeypatch.setattr(wdog, "log", lambda _m: None)
-
-    wdog.staleness_pass()
-
-    assert len(delegated) == 1, (
-        f"a lease whose pid cannot name any process must not suppress the "
-        f"backstop, nor abort the tick; got {delegated}"
-    )
-
-
-def test_report_renders_an_out_of_range_lease_pid_without_raising(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """--report renders a state for it instead of crashing doctor mode.
-
-    _format_fleet_lease runs the same predicate, so the crash reaches the one
-    command an operator runs precisely BECAUSE something looks wrong. It must
-    also agree with _live_fleet_lease that this lease is not live.
-    """
-    wdog = _load_watchdog()
-    _wire_report_fleet(wdog, monkeypatch)
-    _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        {
-            "pid": _UNREPRESENTABLE_PID,
-            "started_ts": time.time() - 60,
-            "current_unit": synthetic_unit("huge-pid-reported"),
-        },
-    )
-
-    wdog.report()
-
-    line = _fleet_lease_line(capsys.readouterr().out)
-    assert "live" not in line, (
-        f"--report must not claim a lease is live when _live_fleet_lease says "
-        f"it is not: {line!r}"
-    )
-
-
-# ---------------------------------------------------------------------------
-# --report must AGREE with _live_fleet_lease about liveness (4755 review fix)
-#
-# Distinguishing WHY a lease is not live is _format_fleet_lease's entire
-# stated purpose, so agreeing with the predicate about WHETHER it is live is
-# its contract, not a nicety. A lease the gate treats as expired but --report
-# calls "live" sends an operator looking for a sweep that is not running.
-# ---------------------------------------------------------------------------
-
-
-def _write_raw_lease(
-    wdog: types.ModuleType,
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: pathlib.Path,
-    started_ts_literal: str,
-    unit: str,
-) -> pathlib.Path:
-    """Write a lease whose started_ts is the LITERAL on-disk JSON text given.
-
-    Deliberately not json.dumps(float('nan')): the defect is about what
-    json.loads ACCEPTS off disk, so the fixture states the bytes a torn mv or
-    a hand-edit would leave rather than trusting a serializer to spell them
-    that way.
-    """
-    return _write_lease(
-        wdog,
-        monkeypatch,
-        tmp_path,
-        f'{{"pid": {os.getpid()}, "started_ts": {started_ts_literal}, '
-        f'"current_unit": "{unit}"}}',
-    )
-
-
-def test_report_does_not_call_a_non_finite_lease_live(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A NaN age must not render as ``live (... age nanm)``.
-
-    Every comparison against NaN is False, so the bound never rejects it and
-    the renderer falls through to its live arm -- printing a literal "nan"
-    where an age belongs, which is the visible half of a lease the gate would
-    hold forever.
-    """
-    wdog = _load_watchdog()
-    _wire_report_fleet(wdog, monkeypatch)
-    _write_raw_lease(wdog, monkeypatch, tmp_path, "NaN", synthetic_unit("not-a-number"))
-
-    wdog.report()
-
-    line = _fleet_lease_line(capsys.readouterr().out)
-    assert "live" not in line, line
-    assert "nan" not in line.lower(), (
-        f"a NaN age must be reported as unusable, not printed as an age: {line!r}"
-    )
-
-
-def test_report_distinguishes_a_future_dated_lease_from_a_live_one(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """A lease stamped in the future is not live, and must not read as live.
-
-    Same shape as the dead-holder / overrun pair above: the two states call
-    for different operator actions -- a future-dated lease means a clock
-    stepped, not that a sweep is running -- so they must be distinguishable
-    without opening the file.
-    """
-    wdog = _load_watchdog()
-    _wire_report_fleet(wdog, monkeypatch)
-    _write_raw_lease(
-        wdog, monkeypatch, tmp_path, str(_YEAR_2100_EPOCH), synthetic_unit("time-traveller")
-    )
-    wdog.report()
-    future_line = _fleet_lease_line(capsys.readouterr().out)
-
-    _write_raw_lease(
-        wdog, monkeypatch, tmp_path, str(int(time.time()) - 600), synthetic_unit("genuine")
-    )
-    wdog.report()
-    live_line = _fleet_lease_line(capsys.readouterr().out)
-
-    assert "live" in live_line, f"sanity: a genuine lease still renders live: {live_line!r}"
-    assert "live" not in future_line, future_line
 
 
 def test_report_code_sha_column_shows_each_units_deployed_sha_and_flags(

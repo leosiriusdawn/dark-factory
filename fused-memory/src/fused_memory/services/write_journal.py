@@ -37,7 +37,7 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
-from fused_memory.memory_metadata import PARENT_ID_KEY
+from fused_memory.memory_metadata import PARENT_ID_KEY, related_note_reference
 from fused_memory.services import related_note_index
 from fused_memory.services.read_rollup import (
     COUNT_READ_SQL,
@@ -545,6 +545,8 @@ class JournaledIntent:
     status: Mem0IntentStatus
     memory_ids: tuple[str, ...] | None
     parent_id: str | None
+    #: The earlier record the intent's related-note reference names; ``None`` when it carries none or a malformed one.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -619,7 +621,9 @@ class Mem0IntentNotDurable(Mem0IntentNotCommitted):
 def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledIntent:
     try:
         raw_ids = row['memory_ids']
-        parent = decode_mem0_intent_metadata(row).get(PARENT_ID_KEY)
+        metadata = decode_mem0_intent_metadata(row)
+        parent = metadata.get(PARENT_ID_KEY)
+        reference = related_note_reference(metadata)
         ids = None if raw_ids is None else json.loads(raw_ids)
         if ids is not None and (
             not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
@@ -629,6 +633,7 @@ def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledInte
             status=Mem0IntentStatus(row['status']),
             memory_ids=None if ids is None else tuple(ids),
             parent_id=parent if isinstance(parent, str) else None,
+            related_earlier_id=None if reference is None else reference.earlier_id,
         )
     except (ValueError, TypeError, AttributeError) as exc:
         raise UndecodableJournalRow(write_op_id, type(exc).__name__) from exc

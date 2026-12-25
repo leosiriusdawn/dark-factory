@@ -36,6 +36,7 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 from shared.billing_mode import BillingMode, bills_api_key
+from shared.fleet_coordination import FM_ON_MERGE_MIN_INTERVAL_SECS, WATCH_CLOSURE, Tier
 from shared.project_id import project_id_for_root
 from shared.project_layout import (
     ESCALATION_QUEUE_RELPATH,
@@ -56,6 +57,7 @@ from shared.task_priorities import DEFAULT_TIER, PINNED, PRIORITY_RANK, tier_tab
 from shared.watchdog_bounds import require_startup_extension_covers_grace
 from shared.yaml_memo import load_yaml_file
 
+from orchestrator.agent_cgroups_config import AgentCgroupsConfig
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.review_briefing import ReviewBriefing
 from orchestrator.build_canon_config import BuildCanonConfig
@@ -1570,7 +1572,8 @@ class EarlyStartConfig(BaseModel):
         gt=0,
         description=(
             'Seconds after which a transient base refusal is retried and the settle asks '
-            'again (plans/start-on-queued-work-prd.md sections 5.5 and 5.6).'
+            'again, and how often the inputs of a task confirmed to conflict with main alone '
+            'are re-checked (plans/start-on-queued-work-prd.md sections 5.4, 5.5 and 5.6).'
         ),
     )
     refusal_streak_pause: int = Field(
@@ -1579,6 +1582,16 @@ class EarlyStartConfig(BaseModel):
         description=(
             'Starts on queued work in a row, across tasks, abandoned for a fault, after '
             'which the feature pauses itself with one escalation '
+            '(plans/start-on-queued-work-prd.md section 5.4).'
+        ),
+    )
+    main_conflict_retry_secs: float = Field(
+        default=86400,
+        gt=0,
+        description=(
+            'Seconds a task confirmed to conflict with main alone is offered only ordinary '
+            'starts after the refusal that confirmed it, unless its branch, its stack-base '
+            'record or main at the conflicted paths changes and the conflict is gone '
             '(plans/start-on-queued-work-prd.md section 5.4).'
         ),
     )
@@ -2536,6 +2549,39 @@ class LaneCommand(BaseModel):
             '``reload_config``.'
         ),
     )
+    names_tests: bool = Field(
+        default=True,
+        description=(
+            'False declares that a red run of this command never names a '
+            'failing test to the lane: its exit status reports the command\'s '
+            'own health, whether or not it runs tests inside (a report, a '
+            'census, an observer pass). Such a red is still held and filed as '
+            "a lane fix task under the command's pseudo-test "
+            '(``offline_lane_episode_state.py::unconfirmable_node``), but its '
+            'passes write no flake-ledger row and offer no flake debt, so they '
+            'never count toward the gate-blind rate '
+            '(``flake_report.py::compute_gate_blind``). A detection that names '
+            'failing tests anyway is confirmed and tracked per test as usual, '
+            'still writes no row, and is logged as a contradiction '
+            '(``offline_lane_episodes.py::_warn_of_named_tests``). Declared, never '
+            'inferred from ``command``; it contradicts '
+            '``confirm_appends_ids: true``, checked at load. Read through '
+            '``offline_lane_episode_state.py::PassObservation.names_tests``. '
+            'Green tier: part of the ``git.offline_lane_commands`` leaf, '
+            'hot-reloaded by ``reload_config``.'
+        ),
+    )
+
+    @model_validator(mode='after')
+    def _naming_no_test_appends_no_ids(self) -> 'LaneCommand':
+        if not self.names_tests and self.confirm_appends_ids:
+            raise ValueError(
+                f'LaneCommand {self.name!r} sets names_tests={self.names_tests} '
+                f'and confirm_appends_ids={self.confirm_appends_ids}: a command '
+                'that names no test has no failing test ids for its confirm to '
+                'append'
+            )
+        return self
 
     @field_validator('name', mode='after')
     @classmethod
@@ -2863,7 +2909,10 @@ class GitConfig(BaseModel):
             '``DF_VERIFY_ROLE=offline``, off the merge hot path, always from '
             'head — that reuses the existing red path (confirm → per-test '
             'episodes → fix task filed on persistence); a declared '
-            '``outage_probe`` can turn a red into an escalated outage. Generic commands run IN ADDITION to whichever '
+            '``outage_probe`` can turn a red into an escalated outage, and an '
+            "entry's ``names_tests: false`` keeps a command that names no test "
+            '(a report or census) out of the flake ledger (see '
+            '``LaneCommand.names_tests``). Generic commands run IN ADDITION to whichever '
             'legacy seams (numeric / infra) are enabled. Entry names must be '
             'unique, disabled entries included: each keys its own episodes, '
             'run records and escalations; checked at load. Defaults to [] '
@@ -4217,7 +4266,7 @@ def _read_yaml_mapping(path: Path) -> dict[Any, Any]:
     return raw
 
 
-def _discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
+def discover_module_configs(project_root: Path) -> dict[str, ModuleConfig]:
     """Walk *project_root* recursively for ``orchestrator.yaml`` files and load overridable fields.
 
     Contract:
@@ -5691,16 +5740,34 @@ class OrchestratorConfig(BaseSettings):
     # reap the provably-empty ones, then prune stale git admin entries.
     worktree_orphan_reaper_enabled: bool = Field(default=True)
 
-    # Post-merge staleness hook — restarts fused-memory.service exactly once
-    # (debounced) after a merge whose landed diff touches fused-memory/src/.
-    # Prefers the orchestrator's idle quiet-window (no dispatched agents), but
-    # additionally force-fires after a bounded owed-age window under chronic
-    # saturation — see fused_memory_restart_force_fire_after_secs below.
-    # See orchestrator/src/orchestrator/service_restart.py for policy details.
-    fused_memory_restart_on_merge_enabled: bool = Field(default=True)
+    # Post-merge staleness hook — drain-restarts fused-memory.service
+    # (debounced) after a merge whose landed diff touches fused-memory's
+    # import closure, shared/src/shared/fleet_coordination.py::WATCH_CLOSURE
+    # [Tier.FUSED_MEMORY]. At most one restart per
+    # fused_memory_restart_min_interval_secs, persisted to FM_ON_MERGE_CLOCK.
+    # The restart runs `restart-fused-memory.sh --drain` in its own transient
+    # unit (Harness._build_service_restart_coordinator). Prefers the
+    # orchestrator's idle quiet-window, but force-fires after a bounded
+    # owed-age window under chronic saturation — see
+    # fused_memory_restart_force_fire_after_secs below. Off by default: only
+    # dark-factory's merges change fused-memory, so only its yaml enables it
+    # (S24 decision 16). See orchestrator/src/orchestrator/service_restart.py
+    # for policy details.
+    fused_memory_restart_on_merge_enabled: bool = Field(default=False)
     fused_memory_restart_debounce_secs: float = Field(default=120.0)
     fused_memory_restart_watch_prefixes: list[str] = Field(
-        default_factory=lambda: ['fused-memory/src/']
+        default_factory=lambda: list(WATCH_CLOSURE[Tier.FUSED_MEMORY])
+    )
+    # Restart-only (not in RELOADABLE_FIELDS), like
+    # orchestrator_restart_min_interval_secs: the coordinator captures it at
+    # construction.
+    fused_memory_restart_min_interval_secs: float = Field(
+        default=float(FM_ON_MERGE_MIN_INTERVAL_SECS),
+        description=(
+            'Minimum wall-clock seconds between fused-memory on-merge '
+            'restarts, persisted to FM_ON_MERGE_CLOCK so it survives an '
+            'orchestrator restart; force-fire never bypasses it. 0 disables.'
+        ),
     )
     fused_memory_restart_script: str = Field(
         default='scripts/restart-fused-memory.sh'
@@ -5710,9 +5777,9 @@ class OrchestratorConfig(BaseSettings):
     # indefinitely (esc-2814-1). Once a restart has been owed this long,
     # maybe_restart bypasses agents_idle and the debounce; the
     # stale-service-restart service evaluates it whatever the dispatch loop
-    # is doing (task 5344). 0 disables. No
-    # min_interval cap throttles it. Restart-only (not in RELOADABLE_FIELDS),
-    # like orchestrator_restart_force_fire_after_secs.
+    # is doing (task 5344). 0 disables. Force-fire never bypasses
+    # fused_memory_restart_min_interval_secs. Restart-only (not in
+    # RELOADABLE_FIELDS), like orchestrator_restart_force_fire_after_secs.
     fused_memory_restart_force_fire_after_secs: float = Field(
         default=900.0,
         description=(
@@ -5738,8 +5805,10 @@ class OrchestratorConfig(BaseSettings):
     )
 
     # Post-merge staleness hook — restarts orchestrator-dark-factory.service
-    # after a merge whose landed diff touches orchestrator/src/. Unlike the
-    # fused-memory/dashboard restarts (plain subprocess spawn), this restart
+    # after a merge whose landed diff touches the orchestrator's import
+    # closure, shared/src/shared/fleet_coordination.py::WATCH_CLOSURE
+    # [Tier.ORCHESTRATOR_FLEET], the watched set the watchdog's staleness pass
+    # also reads. Unlike the dashboard restart (plain subprocess spawn), this restart
     # MUST cgroup-escape via `systemd-run --user` (see
     # service_restart.schedule_detached_systemd_restart): under
     # orchestrator-dark-factory.service's KillMode=control-group, a
@@ -5763,7 +5832,7 @@ class OrchestratorConfig(BaseSettings):
     orchestrator_restart_on_merge_enabled: bool = Field(default=False)
     orchestrator_restart_debounce_secs: float = Field(default=300.0)
     orchestrator_restart_watch_prefixes: list[str] = Field(
-        default_factory=lambda: ['orchestrator/src/']
+        default_factory=lambda: list(WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET])
     )
     orchestrator_restart_script: str = Field(
         default='scripts/restart-orchestrator.sh'
@@ -5834,32 +5903,6 @@ class OrchestratorConfig(BaseSettings):
             'is deferred to let a pre-enqueue MERGE-phase workflow reach the '
             'durable merge journal; bounds the force-fire hold to '
             'force_fire_after_secs + this. 0 disables. 10-min default.'
-        ),
-    )
-    # Max age of the in-flight fleet-redeploy lease (task 4755) before the
-    # orchestrator's own coordinator stops believing it. While
-    # scripts/restart-all-orchestrators.sh is mid-sweep it holds that lease and
-    # the coordinator stands down; the bound is what keeps a lease stranded by
-    # a SIGKILLed sweep (whose EXIT trap cannot run, by construction) from
-    # wedging the fleet. FIXED: a --drain sweep is fitted under it at
-    # scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS.
-    # Far below the 72h orchestrator_restart_min_interval_secs, so a leaked
-    # lease delays at most ONE redeploy window. Deliberately NOT
-    # in RELOADABLE_FIELDS:
-    # red-tier / restart-only, matching its siblings
-    # orchestrator_restart_merge_phase_grace_secs /
-    # orchestrator_restart_force_fire_after_secs /
-    # orchestrator_restart_min_interval_secs (captured at coordinator
-    # construction).
-    orchestrator_restart_lease_max_age_secs: float = Field(
-        default=14400.0,
-        description=(
-            'Max age of the in-flight fleet-redeploy lease before the '
-            'orchestrator coordinator stops honouring it and redeploys anyway. '
-            'Fixed; a --drain sweep is fitted under it at '
-            'scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS. '
-            'Kept far below the 72h min-interval, so a lease stranded by a '
-            'SIGKILLed sweep delays at most one window. 4h default.'
         ),
     )
 
@@ -6870,6 +6913,9 @@ class OrchestratorConfig(BaseSettings):
     # The known-red book (plans/rotating-merge-test-schedule-prd.md §6.11). Off by default.
     merge_known_red: MergeKnownRedConfig = Field(default_factory=MergeKnownRedConfig)
 
+    # Per-attempt agent cgroups (plans/per-consumer-resource-recording-prd.md D10). On by default.
+    agent_cgroups: AgentCgroupsConfig = Field(default_factory=AgentCgroupsConfig)
+
     # Agent-transcript archival (task 2742, plans/agent-transcript-archival-prd.md
     # alpha). An absent stanza yields the enabled-by-default instance; the
     # producer hook lives in TaskWorkflow._invoke's finally and resolves its
@@ -7171,7 +7217,7 @@ class OrchestratorConfig(BaseSettings):
     # Project
     project_root: Path = Field(default=Path('.'))
 
-    # Per-module overrides (populated by load_config via _discover_module_configs).
+    # Per-module overrides (populated by load_config via discover_module_configs).
     # None means "discovery never ran" (default); any dict (including {}) means
     # "discovery ran" — the empty-dict case is treated as a valid discovered-empty
     # result, not as uninitialized.  See run_full_verification for the reuse guard.
@@ -8190,7 +8236,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     # idempotent w.r.t. effective_verify_env (it re-merges the same keys with
     # verify_env winning), and is a no-op when sccache is disabled.
     config.verify_env = config.effective_verify_env
-    config._module_configs = _discover_module_configs(config.project_root)
+    config._module_configs = discover_module_configs(config.project_root)
     derive_registry_lane_timing(config)
     # Warn when a discovered config prefix is deeper than lock_depth: its test/lint
     # commands will run in full verification, but scheduler and workflow consumers
@@ -8214,7 +8260,7 @@ def load_config(config_path: Path | str | None = None) -> OrchestratorConfig:
     #
     # SCOPE (intentional): the census walks the TOP-LEVEL project config only.
     # The per-module orchestrator.yaml files discovered just above by
-    # _discover_module_configs are deliberately NOT censused, so a typo'd key in
+    # discover_module_configs are deliberately NOT censused, so a typo'd key in
     # a per-package orchestrator.yaml is still silently dropped by pydantic
     # extra='ignore'.  This mirrors design decision 1 (project-config-only walk):
     # the incident key lived in the top-level project YAML.  Extending the census
@@ -8475,6 +8521,8 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('leaf_owner_path', LeafOwnerPathConfig),
     # Build canon: read at each leg launch and agent launch, so a reload applies to the next one.
     _submodel_leaf_paths('build_canon', BuildCanonConfig),
+    # Read per spawn, so a reload applies from the next spawn; the sweep interval is restart-tier.
+    frozenset({'agent_cgroups.enabled'}),
     {
         # Steward grace
         'steward_completion_timeout',

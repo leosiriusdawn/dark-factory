@@ -34,7 +34,7 @@ from typing import Literal
 
 import pytest
 
-from orchestrator.config import OrchestratorConfig, _discover_module_configs
+from orchestrator.config import OrchestratorConfig, discover_module_configs
 from orchestrator.verify import _resolve_verify_env
 
 pytestmark = [pytest.mark.medium, pytest.mark.security_invariant]
@@ -125,7 +125,7 @@ class TestSandboxTestsArmedInCommittedConfig:
         today includes every package that reads the variable: ``shared``,
         ``orchestrator`` and ``fused-memory``).
         """
-        modules = _discover_module_configs(REPO_ROOT)
+        modules = discover_module_configs(REPO_ROOT)
         assert modules, (
             f'No module configs discovered under {REPO_ROOT} — this guard '
             f'would pass vacuously.'

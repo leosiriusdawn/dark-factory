@@ -99,7 +99,7 @@ from orchestrator.config import (
     LOCAL_VERIFY_HOST_NAME,
     ModuleConfig,
     OrchestratorConfig,
-    _discover_module_configs,
+    discover_module_configs,
 )
 from orchestrator.event_store import EventType
 
@@ -10353,7 +10353,7 @@ async def run_full_verification(
     meaning discovery ran and found no subprojects) and *project_root* resolves
     to the same absolute path as ``config.project_root``, the pre-discovered
     dict is reused directly and no additional filesystem walk is performed.  A
-    fresh walk via ``_discover_module_configs`` is retained as a fallback for
+    fresh walk via ``discover_module_configs`` is retained as a fallback for
     two cases: (1) *project_root* differs from ``config.project_root``; or (2)
     the config was constructed without going through ``load_config`` (e.g.
     direct instantiation in tests) so ``_module_configs`` is still ``None``.
@@ -10376,7 +10376,7 @@ async def run_full_verification(
     if not force_rediscover and config._module_configs is not None and resolved == config.project_root:
         module_configs = config._module_configs
     else:
-        module_configs = _discover_module_configs(project_root)
+        module_configs = discover_module_configs(project_root)
     admission_plan = begin_plan(role, task_id=None)
 
     async def verify_all() -> VerifyResult:
@@ -12315,6 +12315,9 @@ async def main_probe_verdict(
         ``PREEXISTING`` with *main_sha* iff the same (category, normalised cause_hint) signature
         reproduces on main — the break is preexisting.  The caller can reuse
         *main_sha* for fingerprint composition without a second ``get_main_sha`` call.
+        Its ``failing_on_main`` (task 15254) is the ids main's own signature probe printed
+        failing, the red's printed ids when the id diff found every one in main's baseline,
+        and empty on a signature cache hit or a lint/type unit probe.
 
         ``DROPPED`` when the probe cannot answer, for any of:
           - ``git_ops.get_main_sha()`` fails or returns empty.
@@ -12424,7 +12427,9 @@ def _verdict_of(outcome: '_GuardOutcome') -> MainProbeVerdict:
     decision = outcome.decision
     if decision.inherited:
         if outcome.main_sha:
-            return MainProbeVerdict(MainProbeAnswer.PREEXISTING, outcome.main_sha)
+            return MainProbeVerdict(
+                MainProbeAnswer.PREEXISTING, outcome.main_sha, failing_on_main=decision.failing_on_main,
+            )
         return MainProbeVerdict(MainProbeAnswer.DROPPED)
     if decision.verdict is ProbeVerdict.FAILSAFE and not decision.path.is_skip:
         return MainProbeVerdict(MainProbeAnswer.DROPPED)
@@ -12733,7 +12738,11 @@ async def _id_diff_decision(
             failing_result, branch_ids, config, module_configs,
             git_ops, main_sha, flake_sink, role=role,
         )
-        return replace(gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs)
+        seen_failing = frozenset(failing_ids_not_passed_over(failing_result)) if gated.inherited else frozenset()
+        return replace(
+            gated, path=path, cold_fill=found.cold_fill, cache_entry_age_secs=found.cache_entry_age_secs,
+            failing_on_main=seen_failing,
+        )
     # Task 3226: a SKIP is not a PASS.  An attributable id (main
     # ran it green) blames the branch; a diff made up entirely of
     # ids main skipped proves nothing and defers to the signature
@@ -12861,6 +12870,10 @@ async def _signature_probe_verdict(
             )
         body_end = time.monotonic()
     times = StageTimes(ready - started, probed - ready, time.monotonic() - body_end)
+    seen_failing = (
+        frozenset(failing_ids_not_passed_over(main_result))
+        if verdict is ProbeVerdict.INHERITED and main_result is not None else frozenset()
+    )
     return ProbeDecision(
         ProbePath.LEGACY_PROBE, verdict, reason,
         probe=_probe_run(
@@ -12868,6 +12881,7 @@ async def _signature_probe_verdict(
             _signature_probe_modules(config, module_configs, only_modules, role=role),
         ),
         flake_gate_secs=flake_gate_secs,
+        failing_on_main=seen_failing,
     )
 
 
@@ -14519,7 +14533,7 @@ async def _sweep_failure_reproduces_in_isolation(
 
         # Discover module configs on the SWEEP worktree (never config's
         # snapshot — that is for a different worktree/SHA).
-        module_configs = _discover_module_configs(worktree)
+        module_configs = discover_module_configs(worktree)
 
         groups = _group_node_ids_by_subproject(
             worktree, module_configs, node_ids,
@@ -14689,7 +14703,7 @@ async def confirm_main_tip_failure_is_real(
             return True
 
         try:
-            module_configs = _discover_module_configs(tmp_path)
+            module_configs = discover_module_configs(tmp_path)
         except Exception:
             logger.debug(
                 'confirm_main_tip_failure_is_real: module discovery raised',
@@ -15903,7 +15917,7 @@ async def _main_probe_failure_is_isolated_flake(
     ``verify_failure_is_preexisting_on_main``'s own caller — reused as-is
     rather than re-discovered on *probe_worktree*, unlike
     ``confirm_main_tip_failure_is_real`` (which re-runs
-    ``_discover_module_configs`` against its own fresh probe tree). This is
+    ``discover_module_configs`` against its own fresh probe tree). This is
     consistent with, not a new departure from,
     ``verify_failure_is_preexisting_on_main``'s own PRE-EXISTING behaviour:
     it already runs ``run_scoped_verification(tmp_path, config,

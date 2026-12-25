@@ -19,7 +19,7 @@ from shared.usage_gate import UsageGate
 
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.middleware.task_curator import CandidateTask, TaskCurator
-from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
+from fused_memory.recon_state.run_archive import recon_archive_root
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_TEST_TIMEOUT)]
 

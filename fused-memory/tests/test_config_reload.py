@@ -1483,7 +1483,7 @@ def test_transcript_archive_reload_reaches_the_live_resolver(leaf, new, expected
     restart-only kill switch is no kill switch (task 3972). The harness and
     every stage resolve through the live reconciliation submodel, so the
     reload must land on that same object."""
-    from fused_memory.reconciliation.cli_stage_runner import recon_archive_root
+    from fused_memory.recon_state.run_archive import recon_archive_root
 
     live = FusedMemoryConfig()
     reconciliation = live.reconciliation

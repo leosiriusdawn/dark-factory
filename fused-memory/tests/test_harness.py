@@ -69,10 +69,8 @@ from fused_memory.models.scope import (
     Scope,
 )
 from fused_memory.recon_state.event_buffer import EventBuffer
-from fused_memory.reconciliation.cli_stage_runner import (
-    recon_archive_root,
-    recon_config_base_dir,
-)
+from fused_memory.recon_state.run_archive import recon_archive_root
+from fused_memory.reconciliation.cli_stage_runner import recon_config_base_dir
 from fused_memory.reconciliation.harness import BacklogIterator
 from fused_memory.reconciliation.known_projects_section import render_known_projects_section
 from fused_memory.reconciliation.run_context import PayloadResult, RunRequest, TreeSnapshot
@@ -19998,7 +19996,7 @@ class TestPerRunConfigDirGC:
         if harness.judge is not None:
             harness.judge.initialize = AsyncMock()
         released = _witness(harness.buffer, 'release_stale_claims')
-        logger_name = 'fused_memory.reconciliation.cli_stage_runner'
+        logger_name = 'fused_memory.recon_state.run_archive'
 
         with caplog.at_level(logging.INFO, logger=logger_name):
             await _drive_run_loop_until(harness, released)

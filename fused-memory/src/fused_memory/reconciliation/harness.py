@@ -53,13 +53,12 @@ from fused_memory.models.scope import (
 from fused_memory.recon_state.backlog_policy import BacklogPolicy
 from fused_memory.recon_state.event_buffer import EventBuffer
 from fused_memory.recon_state.journal import ReconciliationJournal
+from fused_memory.recon_state.run_archive import announce_recon_archive_root, recon_archive_root
 from fused_memory.reconciliation import context_assembler
 from fused_memory.reconciliation.active_runs import ActiveRunRegistry, RunActivity
 from fused_memory.reconciliation.cli_stage_runner import (
-    announce_recon_archive_root,
     gc_run_config_dir,
     newest_transcript_write,
-    recon_archive_root,
 )
 from fused_memory.reconciliation.cycle_progress_alarm import (
     CycleProgressAlarm,

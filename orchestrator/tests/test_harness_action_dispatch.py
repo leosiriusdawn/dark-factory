@@ -46,6 +46,7 @@ from shared.testing_virtual_clock import virtual_clock_test
 
 from orchestrator.harness import Harness
 from orchestrator.scheduler import CancelChildrenRejection, SetTaskStatusRejected
+from orchestrator.task_write import MetadataWriteFailed
 
 pytestmark = pytest.mark.medium
 
@@ -1465,7 +1466,7 @@ class TestRestartClearsMergeRetryPending:
     async def test_rejected_clearing_write_is_not_logged_as_success(
         self, harness: Harness, caplog,
     ):
-        """update_task returns False on MCP failure — it does not raise.
+        """A refused clearing write is warned about, never reported as cleared.
 
         Emitting the 'cleared merge_retry_pending stamp' line regardless would
         actively mislead an operator debugging a restart that failed to break the
@@ -1475,16 +1476,19 @@ class TestRestartClearsMergeRetryPending:
         harness.scheduler.get_task = AsyncMock(
             return_value={'id': 'task-1', 'metadata': dict(_MRP_METADATA)},
         )
-        harness.scheduler.update_task = AsyncMock(return_value=False)
+        harness.scheduler.update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.refused('task-1', {'error': 'refused', 'error_type': 'X'}),
+        )
         harness.is_workflow_active = MagicMock(return_value=False)
 
         with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
             await harness._action_teardown_and_set_status('task-1', 'pending', 'restart', escalation_id='esc-task-1-1')
 
-        messages = [r.getMessage() for r in caplog.records]
-        assert any('was rejected (update_task returned False)' in m for m in messages), (
-            f'a rejected clearing write must be logged as a failure; got {messages}'
+        warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any('task-1' in m and 'merge_retry_pending' in m for m in warnings), (
+            f'a refused clearing write must be logged as a failure; got {warnings}'
         )
+        messages = [r.getMessage() for r in caplog.records]
         assert not any('cleared merge_retry_pending stamp' in m for m in messages), (
             f'must not claim the stamp was cleared when the write never landed; {messages}'
         )
@@ -1492,6 +1496,35 @@ class TestRestartClearsMergeRetryPending:
         harness.scheduler.set_task_status.assert_awaited_once_with(  # type: ignore[attr-defined]
             'task-1', 'pending',
         )
+
+    async def test_a_refused_gate_stamp_clear_never_blocks_the_teardown(
+        self, harness: Harness, caplog,
+    ):
+        """A deterministic task's gate-stamp clear refused: warned, and the kill sequence still runs."""
+        killed: list[str] = []
+        harness.scheduler.get_status = AsyncMock(return_value='blocked')
+        harness.scheduler.get_task = AsyncMock(return_value={
+            'id': 'task-1', 'status': 'blocked',
+            'metadata': {'task_kind': 'deterministic', 'gate_escalated_at': 'then'},
+        })
+        harness.scheduler.update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.refused('task-1', {'error': 'refused', 'error_type': 'X'}),
+        )
+        harness.cancel_workflow = MagicMock(side_effect=lambda tid: killed.append(tid) or True)
+        harness.hard_cancel_workflow = MagicMock(return_value=True)
+        harness.is_workflow_active = MagicMock(side_effect=lambda tid: not killed)
+        harness.config.terminal_status_hard_cancel_polls = 3
+
+        with caplog.at_level(logging.INFO, logger='orchestrator.harness'):
+            await harness._action_teardown_and_set_status('task-1', 'pending', 'restart', escalation_id='esc-task-1-1')
+
+        assert killed == ['task-1']
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            r.levelno == logging.WARNING and 'task-1' in r.getMessage() and 'gate stamps' in r.getMessage()
+            for r in caplog.records
+        ), messages
+        assert not any('cleared deterministic gate stamps' in m for m in messages), messages
 
     async def test_clear_failure_does_not_block_the_restart(self, harness: Harness):
         """A metadata write failure must not swallow the restart itself.
@@ -1505,7 +1538,9 @@ class TestRestartClearsMergeRetryPending:
         harness.scheduler.get_task = AsyncMock(
             return_value={'id': 'task-1', 'metadata': dict(_MRP_METADATA)},
         )
-        harness.scheduler.update_task = AsyncMock(side_effect=RuntimeError('mcp down'))
+        harness.scheduler.update_task = AsyncMock(
+            side_effect=MetadataWriteFailed.unreachable('task-1', ConnectionError('mcp down')),
+        )
         harness.is_workflow_active = MagicMock(return_value=False)
 
         await harness._action_teardown_and_set_status('task-1', 'pending', 'restart', escalation_id='esc-task-1-1')

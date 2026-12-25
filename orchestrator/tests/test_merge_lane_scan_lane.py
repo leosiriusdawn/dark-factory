@@ -19,7 +19,8 @@ import pytest
 import pytest_asyncio
 from _culprit_scan_repo import init_scan_repo, probe_id, scan_worktrees, write_project_config
 from _merge_lane_fakes import FakeClock, RecordingEscalations, TreeAnswer, TreeScanRunner
-from _orch_helpers import make_placeholder_future, wait_responsive
+from _orch_helpers import wait_responsive
+from _scan_scene import batch_verdict, member_tip, own_tree
 from shared.merge_evidence import (
     Check,
     CheckKind,
@@ -31,12 +32,17 @@ from shared.merge_evidence import (
     VerdictFacts,
 )
 
-from orchestrator.config import GitConfig, OrchestratorConfig, load_config
+from orchestrator.config import load_config
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.merge_evidence_config import MergeEvidenceConfig, ScanMode
 from orchestrator.merge_lane.batch_rule import Kind, Rates
-from orchestrator.merge_lane.batch_state import Alone, AloneReason, BatchState, MemberTip
+from orchestrator.merge_lane.batch_state import (
+    Alone,
+    AloneReason,
+    BatchState,
+    EntryVerdict,
+)
 from orchestrator.merge_lane.culprit_scan import (
     CheckStatus,
     MemberVerdict,
@@ -52,7 +58,6 @@ from orchestrator.merge_lane.scan_lane import (
     UNSETTLED_STREAK,
     AbandonReason,
     CulpritScanRunner,
-    EntryVerdict,
     ScanEnd,
     ScanProbe,
     ScanQueue,
@@ -60,7 +65,6 @@ from orchestrator.merge_lane.scan_lane import (
     read_merge_scan,
 )
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember
-from orchestrator.merge_lane.types import MergeRequest, QueuedBranch
 from orchestrator.verify import VerifyResult
 from orchestrator.verify_categories import FailureCategory
 
@@ -77,32 +81,11 @@ _RED_RESULT = VerifyResult(
 )
 
 
-def _tip(rid: str) -> str:
-    return f't{rid}'
-
-
 def _red(*checks: Check, complete: bool = True, blocker: ScanBlocker | None = None) -> VerdictFacts:
     return VerdictFacts(
         evidence=Evidence.RED, no_evidence=None,
         failing=FailingChecks(checks=checks or (T,), complete=complete, blocker=blocker),
         duration_secs=60.0, host='local',
-    )
-
-
-def _tree(own: tuple[str, ...], *, stacked: bool = False, root: str | None = 'root') -> TestedTree:
-    built_on = (TreeMember('X', 'X', 'mX', 'tX', False),) if stacked else ()
-    members = tuple(TreeMember(rid, rid, f'm{rid}', _tip(rid), True) for rid in own)
-    return TestedTree(base_commit='mX' if stacked else 'root', root_commit=root, members=(*built_on, *members))
-
-
-def _owner() -> MergeRequest:
-    config = OrchestratorConfig(
-        project_root=Path('/nonexistent'), max_concurrent_tasks=1,
-        git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
-    )
-    return MergeRequest(
-        task_id='S', branch=QueuedBranch.parse('task/S', 'task/'), worktree=Path('/nonexistent/wt'), pre_rebased=False,
-        task_files=None, module_configs=[], config=config, result=make_placeholder_future(), lane='normal',
     )
 
 
@@ -114,15 +97,9 @@ def entry_verdict(
     facts: VerdictFacts | None = None,
     tree: TestedTree | None = None,
 ) -> EntryVerdict:
-    return EntryVerdict(
-        members=tuple(MemberTip(rid, _tip(rid)) for rid in own),
-        passed=passed,
-        facts=_red() if facts is None and not passed else facts,
-        observation_id=observation_id,
-        tree=_tree(own) if tree is None else tree,
-        result=None if passed else _RED_RESULT,
-        owner=_owner(),
-        origin_is_local=False,
+    return batch_verdict(
+        own, passed=passed, facts=_red() if facts is None and not passed else facts,
+        observation_id=observation_id, tree=tree, result=None if passed else _RED_RESULT,
     )
 
 
@@ -209,7 +186,7 @@ class Scene:
         alone = self.state.alone_reason(rid)
         if alone is not None:
             return f'alone:{alone.reason.value}'
-        if self.state.kind(rid, _tip(rid)) is Kind.CLEARED:
+        if self.state.kind(rid, member_tip(rid)) is Kind.CLEARED:
             return 'cleared'
         return 'in_scan' if self.state.in_scan(rid) else 'new'
 
@@ -382,7 +359,7 @@ class TestWhatIsScanned:
             host='local',
         )), id='no_evidence'),
         pytest.param(lambda: entry_verdict(facts=_red(blocker=ScanBlocker.UNSCOPED_GATE)), id='blocker'),
-        pytest.param(lambda: entry_verdict(tree=_tree(_OWN, root=None)), id='no_root'),
+        pytest.param(lambda: entry_verdict(tree=own_tree(_OWN, root=None)), id='no_root'),
     ])
     async def test_what_cannot_be_scanned_begins_nothing(
         self, make_scene: Callable[..., Scene], verdict: Callable[[], EntryVerdict],
@@ -398,7 +375,7 @@ class TestWhatIsScanned:
 
 
 def _stacked(**kw: Any) -> EntryVerdict:
-    return entry_verdict(tree=_tree(_OWN, stacked=True), **kw)
+    return entry_verdict(tree=own_tree(_OWN, stacked=True), **kw)
 
 
 # Rows 5 to 19 and 24: (scene answers, the verdict, where each of S, B1, B2, B3 ends).
@@ -453,6 +430,34 @@ _ROWS: dict[str, tuple[Mapping[str, Any], Callable[[], EntryVerdict], tuple[str,
         entry_verdict, ('cleared', 'new', 'convicted', 'cleared'),
     ),
 }
+
+
+class TestWouldScan:
+    """``would_scan`` answers what ``note_verdict`` then does: the known-red arm's 'will be scanned' (task 12442)."""
+
+    @pytest.mark.parametrize(('own', 'passed', 'facts', 'tree', 'settings', 'expected'), [
+        pytest.param(_OWN, False, _red(), own_tree(_OWN), {}, True, id='red_batch_of_four'),
+        pytest.param(('S',), False, _red(), own_tree(('S',)), {}, False, id='single'),
+        pytest.param(_OWN, False, _red(blocker=ScanBlocker.UNSCOPED_GATE), own_tree(_OWN), {}, False, id='blocker'),
+        pytest.param(_OWN, False, _red(), own_tree(_OWN, root=None), {}, False, id='no_root'),
+        pytest.param(_OWN, False, _red(), own_tree(_OWN), {'scan': 'off'}, False, id='scan_off'),
+        pytest.param(_OWN, True, VerdictFacts(
+            evidence=Evidence.PASS, no_evidence=None, failing=None, duration_secs=60.0, host='local',
+        ), own_tree(_OWN), {}, False, id='passed'),
+        pytest.param(_OWN, False, _red(), own_tree(_OWN), {'scan_queue_max': 0}, False, id='queue_busy'),
+    ])
+    async def test_would_scan_is_note_verdict_s_own_rule(
+        self, make_scene: Callable[..., Scene], own: tuple[str, ...], passed: bool, facts: VerdictFacts,
+        tree: TestedTree, settings: dict[str, Any], expected: bool,
+    ) -> None:
+        scene = make_scene(**settings)
+
+        answer = scene.queue.would_scan(len(own), facts, tree, _RED_RESULT)
+        began = scene.queue.note_verdict(
+            entry_verdict(own, observation_id=f'obs-{len(own)}-{passed}', passed=passed, facts=facts, tree=tree),
+        )
+
+        assert answer is began is expected
 
 
 class TestApplyingAVerdict:
@@ -522,7 +527,7 @@ class TestApplyingAVerdict:
     ) -> None:
         built_on = TreeMember('X', 'X', 'mX', 'tX', False)
         owner_with_no_tip = TreeMember('S', 'S', 'mS', None, True)
-        others = tuple(TreeMember(rid, rid, f'm{rid}', _tip(rid), True) for rid in _OWN[1:])
+        others = tuple(TreeMember(rid, rid, f'm{rid}', member_tip(rid), True) for rid in _OWN[1:])
         stacked = TestedTree(base_commit='mX', root_commit='root', members=(built_on, owner_with_no_tip, *others))
         answer = ByTree({'tip': {T: FAIL}, 'B2': {T: FAIL}})
         scene = make_scene(answer)

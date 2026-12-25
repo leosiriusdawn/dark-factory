@@ -361,7 +361,7 @@ class TestWaitingSetAtThePick:
         assert by_task['wb'] == {
             'request_id': left.request_id, 'task_id': 'wb', 'lane': 'normal',
             'tier': 'medium', 'pinned': False, 'first_enqueued_at': _FIRST_SUBMITTED,
-            'reserved': False, 'in_graph': True, 'rank': _RANK['medium'],
+            'reserved': False, 'in_scan': False, 'in_graph': True, 'rank': _RANK['medium'],
         }
         rounding = 0.001
         assert pick_not_before - _FIRST_SUBMITTED - rounding <= waited <= pick_not_after - _FIRST_SUBMITTED + rounding

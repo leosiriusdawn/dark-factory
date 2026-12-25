@@ -65,9 +65,10 @@ livelock for every task whose verify runs against a red main."""
 
 AutoHeal = Callable[[MergeOutcome, MergeRequest], Awaitable[str | None]]
 
-#: Told ``(main_sha, fix_task_id)`` of a confirmed, still-fresh break once the auto-heal returned;
-#: *fix_task_id* is the task the auto-heal ensured, None when none was (task 12439).
-ConfirmedBreak = Callable[[str, str | None], Awaitable[None]]
+#: Told ``(verdict, fix_task_id)`` of a confirmed, still-fresh break once the auto-heal returned: the
+#: PREEXISTING verdict, with what main was seen failing, and the task the auto-heal ensured, None when
+#: none was (tasks 12439, 15254).
+ConfirmedBreak = Callable[[MainProbeVerdict, str | None], Awaitable[None]]
 """The lane's response to a confirmed, still-fresh pre-existing break."""
 
 
@@ -452,16 +453,16 @@ async def _run_deferred_main_health_probe(
             escalation_queue, req, outcome,
             suggested_action=MainHealthNextAction.NO_FIX_OWNER,
         )
-    await _tell_confirmed(on_confirmed, req, verdict.main_sha, fix_task_id)
+    await _tell_confirmed(on_confirmed, req, verdict, fix_task_id)
 
 
 async def _tell_confirmed(
-    on_confirmed: ConfirmedBreak | None, req: MergeRequest, main_sha: str, fix_task_id: str | None,
+    on_confirmed: ConfirmedBreak | None, req: MergeRequest, verdict: MainProbeVerdict, fix_task_id: str | None,
 ) -> None:
     if on_confirmed is None:
         return
     try:
-        await on_confirmed(main_sha, fix_task_id)
+        await on_confirmed(verdict, fix_task_id)
     except Exception:
         logger.warning('Task %s: the confirmed main-break hook raised', req.task_id, exc_info=True)
 

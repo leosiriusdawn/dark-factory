@@ -21,9 +21,9 @@ from _queued_write_fixtures import envelope, episode_write
 from shared.project_layout import escalation_queue_dir
 from shared.testing_timeout_headroom import UNDER_LOAD_HEADROOM_FACTOR
 
-from fused_memory.middleware.dead_letter_escalator import HAS_ESCALATION
 from fused_memory.models.enums import SourceStore
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.services.dead_letter_escalator import HAS_ESCALATION
 from fused_memory.services.planned_episode_registry import PlannedEpisodeRegistry
 from fused_memory.services.write_journal import WriteJournal
 

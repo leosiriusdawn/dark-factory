@@ -33,7 +33,6 @@ from fused_memory.memory_metadata import (
     stamp_declaration,
     stamp_related_note,
 )
-from fused_memory.middleware import dead_letter_escalator
 from fused_memory.models.enums import (
     CATEGORY_SOURCE_METADATA_KEY,
     MEM0_PRIMARY,
@@ -66,6 +65,7 @@ from fused_memory.reconciliation.flag_record_contract import (
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.routing.router import ReadRouter
 from fused_memory.services import (
+    dead_letter_escalator,
     mem0_retry_backlog_alarm,
     mem0_write_retry,
     overreach_guard,

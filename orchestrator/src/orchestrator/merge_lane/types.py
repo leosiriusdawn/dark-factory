@@ -48,6 +48,7 @@ from orchestrator.merge_lane.outcome_facts import (
     ConflictEvidence,
     MergeBlockCategory,
     StaleCandidate,
+    conflict_event_payload,
 )
 from orchestrator.merge_lane.reverify_gate_decision import GateClearance, ReverifyDispatch
 from orchestrator.merge_lane.tested_tree import TestedTree, TestedTreeViolation
@@ -169,6 +170,8 @@ class _InFlightEntry:
     """Stable identity of the dispatched MergeRequest (e.g. 'mr-a1b2c3d4').
     Set at acquire time from the MergeRequest.request_id; None for legacy
     callers that don't pass a request_id (back-compat)."""
+    source: str = 'mcp'
+    """The dispatcher's origin as acquire() recorded it, kept after the dispatcher detaches."""
     # ── γ1 multi-waiter substrate ─────────────────────────────────────────
     branch: str | None = None
     """Branch name (e.g. '591'), set at acquire time."""
@@ -273,6 +276,8 @@ class TerminalOutcomeRecord:
     stale_candidate: StaleCandidate | None = field(default=None, kw_only=True)
     """Mirrors :attr:`MergeOutcome.stale_candidate` (task 3962), so the durable
     row of a red ruled stale names both tips."""
+    conflict_evidence: ConflictEvidence | None = field(default=None, kw_only=True)
+    """Mirrors :attr:`MergeOutcome.conflict_evidence`, for the same two-tier reason (task 5733)."""
 
     @classmethod
     def of_outcome(
@@ -301,6 +306,7 @@ class TerminalOutcomeRecord:
             vouched_by=outcome.vouched_by,
             lane=lane,
             stale_candidate=outcome.stale_candidate,
+            conflict_evidence=outcome.conflict_evidence,
         )
 
     def merge_finalized_data(
@@ -327,6 +333,7 @@ class TerminalOutcomeRecord:
             'queue_to_land_secs': queue_to_land_secs,
             **finalized_fields(self.vouched_by),
             **stale,
+            **conflict_event_payload(self.conflict_evidence),
         }
 
 
@@ -572,6 +579,7 @@ class InFlightMergeRegistry:
             task_id=task_id,
             enqueued_monotonic=time.monotonic(),
             request_id=request_id,
+            source=source,
             branch=branch,
             snapshot_tip=snapshot_tip,
             generation=1,

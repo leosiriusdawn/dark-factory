@@ -442,6 +442,37 @@ class TestProjectSliceWeightIsOptIn:
 
 
 @pytest.mark.asyncio
+class TestAgentCgroupSplitIsOptIn:
+    """Step 1c1j splits agent cgroups only on the daemon's own opt-in (docs/cgroup-slice-topology.md §Agent cgroups)."""
+
+    _REAL_STEP = frozenset({'_prepare_agent_cgroups'})
+
+    async def test_a_default_run_never_splits_the_service(self, make_startup_harness) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+
+        with patch.object(h.agent_cgroups, 'prepare') as prepare:
+            await h.run(prd_path=None, dry_run=True)
+
+        prepare.assert_not_called()
+
+    async def test_the_opt_in_splits_the_daemons_own_service(self, make_startup_harness) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+
+        with patch.object(h.agent_cgroups, 'prepare') as prepare:
+            await h.run(prd_path=None, dry_run=True, split_agent_cgroups=True)
+
+        prepare.assert_called_once_with('test', resolve_own_cgroup(None).path)
+
+    async def test_the_slice_weight_opt_in_alone_never_splits_the_service(self, make_startup_harness) -> None:
+        h = make_startup_harness(real_attrs=self._REAL_STEP).harness
+
+        with patch.object(h.agent_cgroups, 'prepare') as prepare:
+            await h.run(prd_path=None, dry_run=True, apply_project_slice_weight=True)
+
+        prepare.assert_not_called()
+
+
+@pytest.mark.asyncio
 class TestTranscriptArchiveRootAtStartup:
     """Startup creates the archive root the nightly secret sweep requires
     (scripts/transcript_secret_sweep.py::swept_trees)."""

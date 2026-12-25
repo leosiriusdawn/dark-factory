@@ -500,6 +500,54 @@ async def _enqueue_holding_slot(
             registry.release(branch)
         raise
 
+
+@dataclasses.dataclass(frozen=True)
+class _SlotHolder:
+    """The request holding a branch's in-flight slot, frozen at the acquire that lost to it."""
+
+    request_id: str | None
+    task_id: str
+    source: str
+    snapshot_tip: str | None
+
+
+def _other_holder(registry: InFlightMergeRegistry | None, req: MergeRequest) -> _SlotHolder | None:
+    """The request other than *req* holding *req*'s branch slot, or None."""
+    entry = registry.entry(req.branch.bare_id) if registry is not None else None
+    if entry is None or entry.request_id == req.request_id:
+        return None
+    return _SlotHolder(entry.request_id, entry.task_id, entry.source, entry.snapshot_tip)
+
+
+def _report_twin_enqueued(
+    event_store: EventStore | None, req: MergeRequest, holder: _SlotHolder,
+) -> None:
+    """Log and emit merge_twin_enqueued: *req* is now queued beside *holder*.  None-safe."""
+    branch = req.branch.bare_id
+    logger.warning(
+        'Task %s: merge request %s for branch %s enqueued beside live request %s '
+        '(task %s, source %s); tips new=%r holder=%r',
+        req.task_id, req.request_id, branch, holder.request_id,
+        holder.task_id, holder.source, req.snapshot_tip, holder.snapshot_tip,
+    )
+    if event_store is None:
+        return
+    event_store.emit(
+        EventType.merge_twin_enqueued,
+        task_id=req.task_id,
+        phase='merge',
+        data={
+            'branch': branch,
+            'request_id': req.request_id,
+            'snapshot_tip': req.snapshot_tip,
+            'holder_request_id': holder.request_id,
+            'holder_task_id': holder.task_id,
+            'holder_source': holder.source,
+            'holder_snapshot_tip': holder.snapshot_tip,
+        },
+    )
+
+
 async def register_and_enqueue_merge_request(
     queue: asyncio.Queue,
     req: MergeRequest,
@@ -536,16 +584,24 @@ async def register_and_enqueue_merge_request(
     Returns True if the registry slot was newly acquired (caller's branch was
     free); False if the slot was already held by another task or *registry* is
     None.  The return value is informational — the request is always enqueued.
+
+    A request enqueued while a different request holds its branch's slot is a
+    twin: once its enqueue succeeds it is logged at WARNING and recorded as a
+    ``merge_twin_enqueued`` event naming both requests (task 10116).
     """
     acquired = (
         registry.acquire(req.branch.bare_id, req.task_id, req.result, request_id=req.request_id)
         if registry is not None
         else False
     )
+    # Frozen before any await: the holder may release while the enqueue awaits.
+    holder = None if acquired else _other_holder(registry, req)
     await _enqueue_holding_slot(
         queue, req, event_store, registry, retention, task_priority,
         pipeline_depth=pipeline_depth,
     )
+    if holder is not None:
+        _report_twin_enqueued(event_store, req, holder)
     return acquired
 
 

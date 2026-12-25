@@ -24,7 +24,8 @@ from shared.task_metadata_wire import MetadataMode
 
 from orchestrator.deterministic_runner import DETERMINISTIC_AGENT_ROLE, DeterministicRunner
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.scheduler import TaskAssignment
+from orchestrator.scheduler import SetTaskStatusRejected, TaskAssignment, TerminalExitRejection
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 TASK_ID = '880'
@@ -59,11 +60,13 @@ class _SchedulerDouble:
 
     async def update_task(
         self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         self.writes.append(('update_task', {'metadata': dict(metadata), 'mode': metadata_mode}))
-        if self.update_ok:
-            self.task['metadata'].update(metadata)
-        return self.update_ok
+        if not self.update_ok:
+            raise MetadataWriteFailed.refused(
+                task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+            )
+        self.task['metadata'].update(metadata)
 
     async def set_task_status(self, task_id: str, status: str, **kwargs: Any) -> None:
         self.writes.append(('set_task_status', {'status': status, **kwargs}))
@@ -406,6 +409,65 @@ class TestRearmWriteFailures:
         assert scheduler.task['metadata']['milestone']['at'] == (
             FIXED_NOW + timedelta(seconds=86400)
         ).isoformat()
+
+    @pytest.mark.parametrize(('status_error', 'named'), [
+        (SetTaskStatusRejected(TASK_ID, 'invalid_transition', '{}', target_status='pending'),
+         'invalid_transition'),
+        (RuntimeError('connection severed'), 'RuntimeError'),
+    ])
+    async def test_a_lost_status_write_is_warned_once_then_its_consequence_is_logged(
+        self, queue, event_store, caplog, status_error, named,
+    ):
+        scheduler = _scheduler(_declared_task(), event_store, status_error=status_error)
+
+        with caplog.at_level(logging.INFO):
+            outcome = await _run(
+                scheduler, queue, _ScriptRunner(75, NOT_YET), **_rearm_kwargs(_Clock()),
+            )
+
+        assert outcome == WorkflowOutcome.REQUEUED
+        assert scheduler.task['metadata']['milestone']['at'] == (
+            FIXED_NOW + timedelta(seconds=86400)
+        ).isoformat()
+        messages = [(r.levelno, r.getMessage()) for r in caplog.records]
+        warned = [
+            i for i, (level, m) in enumerate(messages)
+            if level == logging.WARNING and TASK_ID in m and 'pending' in m
+        ]
+        assert len(warned) == 1, messages
+        warning = messages[warned[0]][1]
+        for fragment in (named, 'DeterministicRunner._rearm_predicate'):
+            assert fragment in warning
+        consequence = [
+            i for i, (_, m) in enumerate(messages) if 'milestone.at is already advanced' in m
+        ]
+        assert len(consequence) == 1 and consequence[0] > warned[0], messages
+
+    async def test_a_status_write_refused_for_a_terminal_row_is_not_warned(
+        self, queue, event_store, caplog,
+    ):
+        lost_race = TerminalExitRejection(
+            TASK_ID, old_status='cancelled', target_status='pending', raw='{}',
+        )
+        scheduler = _scheduler(_declared_task(), event_store, status_error=lost_race)
+
+        with caplog.at_level(logging.INFO):
+            outcome = await _run(
+                scheduler, queue, _ScriptRunner(75, NOT_YET), **_rearm_kwargs(_Clock()),
+            )
+
+        assert outcome == WorkflowOutcome.REQUEUED
+        messages = [(r.levelno, r.getMessage()) for r in caplog.records]
+        assert not [
+            m for level, m in messages
+            if level == logging.WARNING and TASK_ID in m and 'pending' in m
+        ], messages
+        refused = [
+            m for level, m in messages
+            if level == logging.INFO and 'terminal_exit_rejected' in m
+            and 'DeterministicRunner._rearm_predicate' in m
+        ]
+        assert len(refused) == 1, messages
 
     async def test_a_refused_metadata_write_escalates_instead_of_re_dispatching(
         self, queue, event_store,

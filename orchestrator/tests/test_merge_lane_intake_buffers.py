@@ -82,6 +82,7 @@ class Scene:
     config: OrchestratorConfig
     admission: list[bool]
     reserved: set[str]
+    in_scan: set[str]
 
 
 def any_writer(structure: str) -> None:
@@ -113,6 +114,7 @@ def build_scene(
     git_ops = GitOps(_GIT, root)
     admission = [False]
     reserved: set[str] = set()
+    in_scan: set[str] = set()
     intake = MergeIntake(
         queue=queue,
         lanes=MERGE_LANES,
@@ -127,12 +129,13 @@ def build_scene(
         frozen_prefix_tip=lambda sha: sha,
         retire_item=lifecycle.retire,
         assert_merger_owns=assert_merger_owns,
-        is_reserved=lambda request_id: request_id in reserved,
+        is_chain_reserved=lambda request_id: request_id in reserved,
+        is_in_scan=lambda request_id: request_id in in_scan,
         **pool,
     )
     return Scene(
         intake, queue, lifecycle, halt, events,
-        OrchestratorConfig(project_root=root), admission, reserved,
+        OrchestratorConfig(project_root=root), admission, reserved, in_scan,
     )
 
 
@@ -885,6 +888,50 @@ async def test_take_buffered_takes_the_twin_the_chain_reserved_wherever_it_sorts
 
     assert [entry.request for entry in scene.intake.pool_order()] == [older_twin]
     assert taken == ('normal', 1, chained_twin)
+
+
+async def test_a_request_in_a_culprit_scan_is_hidden_from_the_pick(tmp_path: Path) -> None:
+    scene = pool_scene(tmp_path, PriorityTable({}), MergePoolConfig())
+    scanned, chained, free = aged(scene, '101', 100.0), aged(scene, '102', 200.0), aged(scene, '103', 300.0)
+    buffer_all(scene, scanned, chained, free)
+    scene.in_scan.add(scanned.request_id)
+    scene.reserved.add(chained.request_id)
+
+    assert pick(scene) is free
+    assert scene.intake.pop_next_pickable() is None
+    assert scene.intake.is_hidden(scanned.request_id)
+    assert scene.intake.is_hidden(chained.request_id)
+    assert not scene.intake.is_hidden(free.request_id)
+
+
+async def test_the_pick_record_tells_a_scan_member_from_a_chain_link(tmp_path: Path) -> None:
+    scene = pool_scene(tmp_path, PriorityTable({}), MergePoolConfig())
+    scanned, chained, free = aged(scene, '101', 100.0), aged(scene, '102', 200.0), aged(scene, '103', 300.0)
+    buffer_all(scene, scanned, chained, free)
+    scene.in_scan.add(scanned.request_id)
+    scene.reserved.add(chained.request_id)
+
+    picked = pick(scene)
+
+    waiting = scene.intake.take_pick_record(picked.request_id)['waiting']
+    assert isinstance(waiting, list)
+    assert [(w['request_id'], w['reserved'], w['in_scan']) for w in waiting] == [
+        (scanned.request_id, False, True), (chained.request_id, True, False),
+    ]
+
+
+async def test_take_buffered_takes_the_chained_twin_over_an_older_twin_in_scan(tmp_path: Path) -> None:
+    scene = pool_scene(tmp_path, PriorityTable({'102': LOW}), MergePoolConfig(order='priority'))
+    scanned_twin = aged(scene, '102', 200.0)
+    chained_twin = aged(scene, '102', 300.0)
+    buffer_all(scene, scanned_twin, chained_twin)
+    scene.in_scan.add(scanned_twin.request_id)
+    scene.reserved.add(chained_twin.request_id)
+
+    taken = scene.intake.take_buffered('102')
+
+    assert taken == ('normal', 1, chained_twin)
+    assert [entry.request for entry in scene.intake.pool_order()] == [scanned_twin]
 
 
 async def test_note_pick_hears_each_picked_requests_priority(tmp_path: Path) -> None:

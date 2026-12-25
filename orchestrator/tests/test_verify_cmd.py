@@ -50,7 +50,7 @@ from _verify_config_corpus import (
 )
 
 from orchestrator import verify
-from orchestrator.config import _discover_module_configs
+from orchestrator.config import discover_module_configs
 from orchestrator.verify_cmd import (
     _CHAIN_OPERATOR_TOKENS,
     _EMITTED_VALUE_FLAGS,
@@ -4009,7 +4009,7 @@ class TestLiveModuleTestCommandTargetsExistOnDisk:
     def _swept() -> list[tuple[str, str, VerifyCmd]]:
         """``[(prefix, test_command, parsed)]`` for every module config with one."""
         swept = []
-        for prefix, module_config in _discover_module_configs(REPO_ROOT).items():
+        for prefix, module_config in discover_module_configs(REPO_ROOT).items():
             command = module_config.test_command
             if not command:
                 continue

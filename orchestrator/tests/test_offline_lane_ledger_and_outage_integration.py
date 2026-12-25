@@ -26,6 +26,7 @@ from _lane_episode_fakes import PYTEST_TIMEOUT_LINE, QUIET_WINDOW, STARVED_WINDO
 from _nextest_detect_output import DETECT_LINES, STARVED_CLEARED_IDS
 from _offline_lane_red_path_fixtures import (
     COMMIT_SPAWNS,
+    LANE_COMMAND,
     NINE,
     NUMERIC_IDS,
     PROBED_COMMAND,
@@ -143,8 +144,25 @@ async def test_scenario_25_scenario_8s_unconfirmable_passes_write_unknown_test_r
     assert [(row.test_id, row.verdict, row.merge_sha) for row in rows] == [
         (UNKNOWN_TEST_ID, 'unconfirmable', first.head), (UNKNOWN_TEST_ID, 'unconfirmable', second.head),
     ]
-    assert [detail_of(row) for row in rows] == [{'unconfirmable_reason': 'confirm_exited_nonzero_naming_no_test'}] * 2
+    assert [detail_of(row) for row in rows] == [
+        {'unconfirmable_reason': 'confirm_exited_nonzero_naming_no_test', 'command': 'lane-fixture'},
+    ] * 2
     assert lane.rows(unconfirmable_node('lane-fixture')) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(lane_test_timeout(drives=2))
+async def test_a_command_naming_no_test_writes_no_row_and_still_files_its_fix_task(tmp_path, monkeypatch):
+    lane = await RedPathLane.open(tmp_path, monkeypatch, command=LANE_COMMAND.model_copy(update={'names_tests': False}))
+    confirm = Run(exit=2, complete=False, junit=False)
+
+    first = await lane.advance(RED_A, confirm)
+    second = await lane.advance(RED_A, confirm)
+
+    assert lane.rows() == []
+    (task,) = lane.store.lane_tasks()
+    assert effect_of(first)['tasks_filed'] == []
+    assert effect_of(second)['tasks_filed'] == [task['id']]
 
 
 @pytest.mark.asyncio

@@ -54,7 +54,8 @@ class TestSchema:
 
 class TestSetGet:
     def test_set_boost_then_get_overrides_returns_row(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideRow, OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'task-A', boost_tier='high')
@@ -418,7 +419,7 @@ class TestSweeps:
         store.set_override('proj', 'B', boost_tier='medium')
         store.set_override('proj', 'C', boost_tier='low')
 
-        cleared = store.clear_terminal('proj', {'A', 'C'})
+        cleared = store.clear_terminal('proj', {'A': 'done', 'C': 'done'})
         assert sorted(cleared) == ['A', 'C']
 
         remaining = store.get_overrides('proj')
@@ -547,7 +548,8 @@ class TestSeparateDB:
         SQLite file from taskmaster state.  If someone ever consolidates the
         storage, this test will fail and force a conscious decision.
         """
-        from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideRow, OverrideStore
 
         db_path = tmp_path / 'scheduler_overrides.db'
         store = OverrideStore(db_path)
@@ -615,7 +617,8 @@ def _write_legacy_overrides_db(db_path: Path) -> None:
 
 class TestOverrideSource:
     def test_operator_pin_reads_back_operator_owned(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'A', pinned=True)
@@ -626,7 +629,8 @@ class TestOverrideSource:
         assert row.source is OverrideSource.OPERATOR
 
     def test_legacy_db_migrates_to_operator_source(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         db_path = tmp_path / 'scheduler_overrides.db'
         _write_legacy_overrides_db(db_path)
@@ -643,7 +647,7 @@ class TestOverrideSource:
     def test_source_vocabulary_is_closed(self) -> None:
         from enum import StrEnum
 
-        from shared.scheduler_overrides import OverrideSource
+        from shared.pin_vocab import OverrideSource
 
         assert issubclass(OverrideSource, StrEnum)
         assert {s.value for s in OverrideSource} == {
@@ -664,7 +668,8 @@ def _raw_row(db_path: Path, task_id: str) -> tuple[object, ...] | None:
 
 class TestWatchdogPin:
     def test_create_appends_after_operator_pins(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'O1', pinned=True)
@@ -721,7 +726,8 @@ class TestWatchdogPin:
     def test_operator_write_takes_ownership_of_a_watchdog_pin(
         self, tmp_path: Path
     ) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.create_watchdog_pin(
@@ -734,7 +740,8 @@ class TestWatchdogPin:
         assert store.get_overrides('proj')['W'].pinned is True
 
     def test_count_pins_counts_pinned_rows_of_one_source(self, tmp_path: Path) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         ttl = datetime(2026, 10, 29, tzinfo=UTC)
@@ -770,7 +777,8 @@ class TestMainHealthFixPin:
     def test_empty_queue_pins_the_fix_first_with_reserve_now(
         self, tmp_path: Path
     ) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
 
@@ -786,7 +794,8 @@ class TestMainHealthFixPin:
     def test_fix_goes_ahead_of_operator_pins_which_keep_their_settings(
         self, tmp_path: Path
     ) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         ttl = datetime(2026, 12, 1, tzinfo=UTC)
@@ -924,7 +933,8 @@ class TestMainHealthFixPin:
     def test_watchdog_row_is_taken_over_at_the_head_without_ttl(
         self, tmp_path: Path
     ) -> None:
-        from shared.scheduler_overrides import OverrideSource, OverrideStore
+        from shared.pin_vocab import OverrideSource
+        from shared.scheduler_overrides import OverrideStore
 
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.set_override('proj', 'O1', pinned=True)
@@ -975,7 +985,7 @@ class TestMainHealthFixPin:
         store = OverrideStore(tmp_path / 'scheduler_overrides.db')
         store.pin_main_health_fix('proj', 'H')
 
-        assert store.clear_terminal('proj', {'H'}) == ['H']
+        assert store.clear_terminal('proj', {'H': 'done'}) == ['H']
 
         assert 'H' not in store.get_overrides('proj')
 
@@ -1243,3 +1253,252 @@ class TestIfExists:
         assert set(overrides) == {'pinned', 'boosted', 'reserved'}
         assert overrides['boosted'].pinned is False
         assert overrides['reserved'].reserve_now is True
+
+
+# ---------------------------------------------------------------------------
+# The pin journal: every writer journals its transition in its own transaction
+# ---------------------------------------------------------------------------
+
+_JOURNAL_AT = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+
+
+def _journal_store(tmp_path: Path) -> OverrideStore:
+    from shared.scheduler_overrides import OverrideStore
+
+    return OverrideStore(tmp_path / 'scheduler_overrides.db', clock=lambda: _JOURNAL_AT)
+
+
+def _journal(store: OverrideStore, project_root: str = 'proj') -> list:
+    return [e.transition for e in store.journal.pending(project_root, after_seq=0, limit=1000).entries]
+
+
+def _kinds(store: OverrideStore, project_root: str = 'proj') -> list[tuple[str, str, str]]:
+    return [(t.task_id, t.kind.value, t.reason.value) for t in _journal(store, project_root)]
+
+
+class TestJournalSchema:
+    def test_the_four_journal_tables_exist_beside_overrides(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        conn = sqlite3.connect(str(store.db_path))
+        try:
+            names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        finally:
+            conn.close()
+        assert {
+            'overrides', 'pin_queue_meta', 'pin_transitions',
+            'dispatch_pin_cohorts', 'pin_command_results',
+        } <= names
+
+
+class TestWritersJournal:
+    def test_set_override_pin_journals_pinned_with_actor(self, tmp_path: Path) -> None:
+        from shared.pin_vocab import OverrideSource, PinActor
+
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True, actor=PinActor.FUSED_MEMORY)
+        (row,) = _journal(store)
+        assert (row.task_id, row.kind.value, row.reason.value, row.actor.value) == (
+            'A', 'pinned', 'operator_set', 'fused-memory',
+        )
+        assert (row.after_source, row.after_order) == (OverrideSource.OPERATOR, 1)
+        assert row.effective_at == _JOURNAL_AT
+        assert row.project_root == 'proj'
+
+    def test_default_actor_is_unattributed(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True)
+        (row,) = _journal(store)
+        assert row.actor.value == 'unattributed'
+
+    def test_reorder_journals_one_row_per_moved_task(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        for tid in ('A', 'B', 'C'):
+            store.set_override('proj', tid, pinned=True)
+        store.reorder_pin_queue('proj', ['B', 'A', 'C'])
+        moved = [r for r in _journal(store) if r.kind.value == 'reordered']
+        assert [(r.task_id, r.before_order, r.after_order, r.reason.value) for r in moved] == [
+            ('A', 1, 2, 'operator_reorder'), ('B', 2, 1, 'operator_reorder'),
+        ]
+
+    def test_clear_pinned_on_operator_row_journals_unpinned(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True, boost_tier='high')
+        store.clear_override('proj', 'A', field='pinned')
+        assert _kinds(store)[-1] == ('A', 'unpinned', 'operator_clear')
+
+    def test_watchdog_pin_and_release(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.create_watchdog_pin('proj', 'W', ttl_until=_JOURNAL_AT + timedelta(hours=1))
+        store.release_watchdog_pin('proj', 'W')
+        rows = _journal(store)
+        assert [(r.kind.value, r.reason.value, r.actor.value) for r in rows] == [
+            ('pinned', 'watchdog_pin', 'orchestrator'),
+            ('unpinned', 'watchdog_release', 'orchestrator'),
+        ]
+
+    def test_main_health_fix_grant_journals_pin_and_shifts(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True)
+        store.set_override('proj', 'B', pinned=True)
+        store.pin_main_health_fix('proj', 'H')
+        assert _kinds(store)[2:] == [
+            ('A', 'reordered', 'main_health_fix_grant'),
+            ('B', 'reordered', 'main_health_fix_grant'),
+            ('H', 'pinned', 'main_health_fix_grant'),
+        ]
+
+    def test_main_health_fix_takeover_of_a_watchdog_row_is_owner_changed(
+        self, tmp_path: Path,
+    ) -> None:
+        store = _journal_store(tmp_path)
+        store.create_watchdog_pin('proj', 'W', ttl_until=_JOURNAL_AT + timedelta(hours=1))
+        store.pin_main_health_fix('proj', 'W')
+        assert _kinds(store)[-1] == ('W', 'owner_changed', 'main_health_fix_grant')
+
+    def test_clear_expired_journals_ttl_expired(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True, ttl_until=_JOURNAL_AT + timedelta(minutes=1))
+        store.clear_expired('proj', now=_JOURNAL_AT + timedelta(hours=1))
+        assert _kinds(store)[-1] == ('A', 'unpinned', 'ttl_expired')
+        assert _journal(store)[-1].actor.value == 'orchestrator'
+
+    def test_clear_terminal_stamps_terminal_status(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        for tid in ('C', 'D', 'G'):
+            store.set_override('proj', tid, pinned=True)
+        store.pin_main_health_fix('proj', 'T')
+        store.clear_override('proj', 'T', field='pinned')
+        deleted = store.clear_terminal(
+            'proj', {'D': 'done', 'C': 'cancelled', 'G': None, 'T': 'done'},
+        )
+        assert deleted == ['C', 'D', 'G', 'T']
+        gc = [r for r in _journal(store) if r.reason.value == 'terminal_gc']
+        assert [(r.task_id, r.kind.value, r.terminal_status) for r in gc] == [
+            ('C', 'terminal_gc', 'cancelled'),
+            ('D', 'terminal_gc', 'done'),
+            ('G', 'terminal_gc', None),
+            ('T', 'tombstone_cleared', 'done'),
+        ]
+
+
+class TestTombstoneJournal:
+    def test_operator_clear_of_a_fix_pin_leaves_and_journals_a_tombstone(
+        self, tmp_path: Path,
+    ) -> None:
+        from shared.pin_vocab import OverrideSource
+
+        store = _journal_store(tmp_path)
+        store.pin_main_health_fix('proj', 'H')
+        store.clear_override('proj', 'H', field='pinned')
+        row = store.get_overrides('proj')['H']
+        assert (row.pinned, row.source) == (False, OverrideSource.MAIN_HEALTH_FIX)
+        last = _journal(store)[-1]
+        assert last.kind.value == 'unpinned'
+        assert (last.after_source, last.after_order) == (OverrideSource.MAIN_HEALTH_FIX, None)
+        revisions = store.revisions('proj')
+        journal_len = len(_journal(store))
+
+        assert store.pin_main_health_fix('proj', 'H') is None
+        assert len(_journal(store)) == journal_len
+        assert store.revisions('proj') == revisions
+
+
+class TestRevisions:
+    def test_fresh_project_is_zero(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        assert (store.revisions('proj').pin_revision, store.revisions('proj').override_revision) == (0, 0)
+
+    def test_pin_change_bumps_pin_revision_only(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True)
+        revisions = store.revisions('proj')
+        assert (revisions.pin_revision, revisions.override_revision) == (1, 0)
+
+    def test_boost_and_reserve_bump_override_revision_only(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', boost_tier='high')
+        store.set_override('proj', 'A', reserve_now=True)
+        store.clear_override('proj', 'A', field='reserve_now')
+        revisions = store.revisions('proj')
+        assert (revisions.pin_revision, revisions.override_revision) == (0, 3)
+        assert _journal(store) == []
+
+    def test_no_op_writes_bump_nothing_and_journal_nothing(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'O', boost_tier='high')
+        before = store.revisions('proj')
+        assert store.create_watchdog_pin('proj', 'O', ttl_until=_JOURNAL_AT + timedelta(hours=1)) is None
+        assert store.pin_main_health_fix('proj', 'O') is None
+        assert store.revisions('proj') == before
+        assert _journal(store) == []
+
+
+def _install_journal_down_trigger(db_path: Path) -> None:
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "CREATE TRIGGER journal_down BEFORE INSERT ON pin_transitions "
+            "BEGIN SELECT RAISE(ABORT, 'journal down'); END"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class TestJournalAtomicity:
+    def test_a_failed_journal_insert_rolls_back_the_pin(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        _install_journal_down_trigger(store.db_path)
+        with pytest.raises(sqlite3.IntegrityError, match='journal down'):
+            store.set_override('proj', 'A', pinned=True)
+        assert store.get_overrides('proj') == {}
+
+    def test_a_failed_journal_insert_rolls_back_a_reorder(self, tmp_path: Path) -> None:
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True)
+        store.set_override('proj', 'B', pinned=True)
+        _install_journal_down_trigger(store.db_path)
+        with pytest.raises(sqlite3.IntegrityError, match='journal down'):
+            store.reorder_pin_queue('proj', ['B', 'A'])
+        assert _queue(store, 'proj') == [('A', 1), ('B', 2)]
+
+
+class TestSettleDispatch:
+    def test_watchdog_pin_records_cohort_and_is_released(self, tmp_path: Path) -> None:
+        from shared.pin_vocab import DispatchCohort, OverrideSource, PinActor
+
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True)
+        store.create_watchdog_pin('proj', 'W', ttl_until=_JOURNAL_AT + timedelta(hours=1))
+        at = _JOURNAL_AT + timedelta(minutes=5)
+        assert store.settle_dispatch('proj', 'W', dispatched_at=at, actor=PinActor.ORCHESTRATOR) is True
+        assert 'W' not in store.get_overrides('proj')
+        assert _kinds(store)[-1] == ('W', 'unpinned', 'dispatch_release')
+        cohorts = store.journal.pending('proj', after_seq=0, limit=10).cohorts
+        assert cohorts == (DispatchCohort('proj', 'W', at, OverrideSource.STARVATION_WATCHDOG, 2),)
+
+    def test_operator_pin_records_cohort_and_stays(self, tmp_path: Path) -> None:
+        from shared.pin_vocab import DispatchCohort, OverrideSource, PinActor
+
+        store = _journal_store(tmp_path)
+        store.set_override('proj', 'A', pinned=True)
+        journal_len = len(_journal(store))
+        assert store.settle_dispatch(
+            'proj', 'A', dispatched_at=_JOURNAL_AT, actor=PinActor.ORCHESTRATOR,
+        ) is False
+        assert store.get_overrides('proj')['A'].pinned is True
+        assert len(_journal(store)) == journal_len
+        cohorts = store.journal.pending('proj', after_seq=0, limit=10).cohorts
+        assert cohorts == (DispatchCohort('proj', 'A', _JOURNAL_AT, OverrideSource.OPERATOR, 1),)
+
+    @pytest.mark.parametrize('pinned', [False, None])
+    def test_unpinned_or_absent_records_nothing(self, tmp_path: Path, pinned: bool | None) -> None:
+        from shared.pin_vocab import PinActor
+
+        store = _journal_store(tmp_path)
+        if pinned is not None:
+            store.set_override('proj', 'A', boost_tier='high')
+        assert store.settle_dispatch(
+            'proj', 'A', dispatched_at=_JOURNAL_AT, actor=PinActor.ORCHESTRATOR,
+        ) is False
+        assert store.journal.pending('proj', after_seq=0, limit=10).cohorts == ()

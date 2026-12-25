@@ -20,6 +20,7 @@ from shared.cli_invoke import (
     invoke_with_cap_retry,
 )
 
+from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.roles import (
@@ -206,11 +207,14 @@ class ReviewCheckpoint:
         usage_gate: UsageGate | None,
         *,
         clock: Callable[[], float] = time.monotonic,
+        agent_cgroups: AgentCgroups | None = None,
     ):
         self.config = config
         self.mcp = mcp
         self.usage_gate = usage_gate
         self._clock = clock
+        # Places the deep reviewer's spawn in its own cgroup; an unprepared one places none.
+        self.agent_cgroups = AgentCgroups(config) if agent_cgroups is None else agent_cgroups
         self.cost_store: CostStore | None = None
         self.escalation_queue: EscalationQueue | None = None
         self.run_id: str = ''
@@ -382,6 +386,7 @@ class ReviewCheckpoint:
         )
         backend = getattr(self.config.backends, 'deep_reviewer', 'claude')
         isolation = invocation_scope(self.config, DEEP_REVIEWER)
+        placement = self.agent_cgroups.placement_for(task_id='', role='deep_reviewer')
         try:
             result = await invoke_with_cap_retry(
                 usage_gate=self.usage_gate,
@@ -406,6 +411,7 @@ class ReviewCheckpoint:
                     kind=WorkKind.ESSENTIAL, project_id=self.config.fused_memory.project_id,
                     role='deep_reviewer',
                 ),
+                **placement_kwargs(placement),
             )
         except AllAccountsCappedException as e:
             # BD-1: the reason text is single-sourced from the SAME
@@ -471,6 +477,7 @@ class ReviewCheckpoint:
                     sysprompt_sha=result.sysprompt_sha,
                     started_at=started_at,
                     completed_at=completed_at,
+                    resources=result.cgroup_resources,
                 )
             except Exception:
                 logger.warning('Failed to save review invocation cost', exc_info=True)

@@ -67,6 +67,7 @@ from shared.project_layout import escalation_queue_dir
 from fused_memory.config.checkout_anchor import resolve_data_dir
 from fused_memory.config.schema import FusedMemoryConfig
 from fused_memory.config.triage_rollout import TriageRolloutConfig
+from fused_memory.escalators import folded_escalation
 from fused_memory.llm.openai_responses import ResponsesCall, ResponsesReply
 from fused_memory.maintenance.triage_audit_ledger import AuditLedgerUnavailable, ledger_path
 from fused_memory.maintenance.triage_cohort import Arm, RolloutInputs
@@ -78,7 +79,6 @@ from fused_memory.maintenance.triage_rollout_status import (
     WatchFinding,
     watch_findings,
 )
-from fused_memory.middleware import _folded_escalation
 from fused_memory.server.add_memory_replay import AddMemoryReplay
 from fused_memory.server.background_loops import collect_checkpoint_targets
 from fused_memory.server.main import start_triage_controller
@@ -1057,7 +1057,7 @@ class TestServingWiring:
 # ---------------------------------------------------------------------------
 
 _needs_escalation = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
+    not folded_escalation.HAS_ESCALATION, reason='escalation package unavailable (minimal env)',
 )
 
 #: Each store the controller opens, the file it opens under a data dir, and the class its refusal raises.

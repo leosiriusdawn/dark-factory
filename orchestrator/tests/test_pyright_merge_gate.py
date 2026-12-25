@@ -4,9 +4,9 @@ The merge gate's scoped verification (orchestrator/src/orchestrator/verify_plan.
 derive_verify_plan, executed via verify.py:_executed_module_configs_from_plan — task κ,
 verify-scope-inversion-prd.md) builds the pyright command from
 ModuleConfig.type_check_command, loaded from each subproject's orchestrator.yaml via the
-_OVERRIDABLE_FIELDS loader (orchestrator/src/orchestrator/config.py:_discover_module_configs).
+_OVERRIDABLE_FIELDS loader (orchestrator/src/orchestrator/config.py:discover_module_configs).
 
-This test drives the REAL loader (_discover_module_configs) and the REAL gate mechanism
+This test drives the REAL loader (discover_module_configs) and the REAL gate mechanism
 (derive_verify_plan + _executed_module_configs_from_plan) to assert the resolved/scoped
 type_check_command actually routes to pyright for each subproject.  It catches:
 
@@ -33,7 +33,7 @@ from pathlib import Path
 import pytest
 
 from orchestrator import verify, verify_plan
-from orchestrator.config import ModuleConfig, _discover_module_configs
+from orchestrator.config import ModuleConfig, discover_module_configs
 
 pytestmark = pytest.mark.medium
 
@@ -55,7 +55,7 @@ def test_pyright_wired_via_real_loader_and_gate(prefix: str) -> None:
 
     Two regression sites are exercised:
 
-    (1) LOADER: _discover_module_configs(repo_root) — the exact function
+    (1) LOADER: discover_module_configs(repo_root) — the exact function
         load_config calls at config.py:1126 to populate the merge gate's
         _module_configs — must yield a ModuleConfig for *prefix* whose
         type_check_command is set, invokes pyright, and covers tests/.
@@ -80,10 +80,10 @@ def test_pyright_wired_via_real_loader_and_gate(prefix: str) -> None:
     # -------------------------------------------------------------------
     # (1) LOADER assertion
     # -------------------------------------------------------------------
-    configs: dict[str, ModuleConfig] = _discover_module_configs(_REPO_ROOT)
+    configs: dict[str, ModuleConfig] = discover_module_configs(_REPO_ROOT)
 
     assert prefix in configs, (
-        f"[task 1477] {prefix} has no ModuleConfig after _discover_module_configs(repo_root). "
+        f"[task 1477] {prefix} has no ModuleConfig after discover_module_configs(repo_root). "
         f"Either {prefix}/orchestrator.yaml is missing, or all its fields are non-overridable. "
         "Without a ModuleConfig the merge gate falls back to the global config and "
         "pyright may not run on this subproject's changed files."
@@ -94,7 +94,7 @@ def test_pyright_wired_via_real_loader_and_gate(prefix: str) -> None:
 
     assert cmd is not None, (
         f"[task 1477] configs['{prefix}'].type_check_command is None after loading via "
-        "_discover_module_configs. This means either (a) {prefix}/orchestrator.yaml is "
+        "discover_module_configs. This means either (a) {prefix}/orchestrator.yaml is "
         "missing its type_check_command key, or (b) 'type_check_command' was dropped from "
         "_OVERRIDABLE_FIELDS in config.py. Either way, pyright will SILENTLY stop running "
         "on {prefix}'s changed files during the merge gate. Add the key or restore the field."

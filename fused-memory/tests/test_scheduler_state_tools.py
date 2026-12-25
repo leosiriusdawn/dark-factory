@@ -226,7 +226,14 @@ class TestGetSchedulerStateTool:
         age = result.pop('snapshot_age_s')
         assert isinstance(age, float)
         assert age > 0
-        expected = {**_COLD_START, **synthetic}
+        expected = {
+            **_COLD_START,
+            **synthetic,
+            'pin_queue': [{'task_id': 'T3', 'order': 1, 'source': None}],
+            'overrides': {'T1': {'boost_tier': 'high', 'pinned': False,
+                                 'reserve_now': False, 'ttl_until': None,
+                                 'source': None, 'pin_order': None}},
+        }
         del expected['snapshot_age_s']
         assert result == expected
 

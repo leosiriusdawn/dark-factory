@@ -29,6 +29,7 @@ from escalation.authority import watcher_connection_headers
 from escalation.categories import EscalationCategory
 from escalation.disposition import ExitKind
 from escalation.file_or_refresh import RefreshableAlarm, file_or_refresh
+from escalation.filing import EscalationFiler, FilingPolicy, TaskSubject, expect_written
 from escalation.grant_delivery import (
     GRANT_NOT_DELIVERED_MARKER,
     GrantDelivery,
@@ -57,6 +58,14 @@ from shared.config_dir import CONFIG_DIR_PREFIX, TaskConfigDir
 from shared.cost_store import CostStore
 from shared.early_start_mark import has_early_start_mark
 from shared.eval_lane import eval_lane_provenance
+from shared.fleet_coordination import (
+    FLEET_DEPLOY_CLOCK,
+    FM_ON_MERGE_CLOCK,
+    HEARTBEAT_DIR,
+    Tier,
+    lease_max_age_secs,
+    resolve,
+)
 from shared.loop_stall import LoopStallMonitor
 from shared.mcp_envelope import resolver_failed
 from shared.merge_rejoin_record import MERGE_REJOIN_METADATA_KEY
@@ -103,6 +112,7 @@ from orchestrator import (
 )
 from orchestrator import digest as digest_mod
 from orchestrator import verify as verify_mod
+from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agent_session_reaper import (
     ReapTally,
     ReapVerdict,
@@ -147,6 +157,7 @@ from orchestrator.background_service import (
     LifecycleService,
     ManagedService,
 )
+from orchestrator.background_service_alarm import BackgroundServiceAlarm
 from orchestrator.born_at_l2 import BornAtL2Alarm, file_deduped_born_at_l2
 from orchestrator.build_cache_observer import (
     BuildCacheObserver,
@@ -174,7 +185,7 @@ from orchestrator.deployed_sha import DeployedSha
 from orchestrator.deterministic_runner import (
     DETERMINISTIC_AGENT_ROLE,
     DeterministicRunner,
-    build_gate_escalation,
+    build_gate_escalation_draft,
     read_human_gate_facts,
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
@@ -200,7 +211,6 @@ from orchestrator.fleet_drain import DrainIdentity, DrainParticipant, FleetDrain
 from orchestrator.fleet_heartbeat import (
     build_heartbeat_payload,
     is_bare_unit_name,
-    resolve_fleet_dir,
     verify_host_benches,
     write_heartbeat,
 )
@@ -232,6 +242,9 @@ from orchestrator.merge_lane import enqueue_merge_request
 from orchestrator.merge_lane.halt import OPERATOR_TOOL_HOLDER
 from orchestrator.merge_lane.known_red import KnownRedBook, task_owner_status
 from orchestrator.merge_lane.known_red_ancestry import GitAncestry
+from orchestrator.merge_lane.known_red_audit_hook import audit_book_owners
+from orchestrator.merge_lane.known_red_brief import compose_brief
+from orchestrator.merge_lane.known_red_leaks import KnownRedLeakTracker, bind_search, git_candidates
 from orchestrator.merge_lane.known_red_store import KnownRedStore
 from orchestrator.merge_lane.landed_outbox import MergeProvenance
 from orchestrator.merge_lane.landing_evidence import (
@@ -281,6 +294,12 @@ from orchestrator.merge_phase_strand import MergePhaseStrandSweep, StrandRecover
 from orchestrator.merge_rejoin import pending_stamps
 from orchestrator.merge_test_schedule import record as schedule_record
 from orchestrator.merge_test_schedule.fit_service import model_fit_background_service
+from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.state import (
+    ScheduleStore,
+    last_green_main_commit,
+    schedule_db_path,
+)
 from orchestrator.module_charter import derive_modules, sanitize_files_for_persist
 from orchestrator.offline_lane import OfflineLaneWorker
 from orchestrator.offline_lane_pass import lane_pass_outcome_hooks
@@ -361,8 +380,6 @@ from orchestrator.scheduler import (
 )
 from orchestrator.sentinel_l1 import file_sentinel_l1, resolve_sentinel_l1
 from orchestrator.service_restart import (
-    FLEET_DEPLOY_CLOCK_RELPATH,
-    FLEET_LEASE_RELPATH,
     StaleServiceRestartCoordinator,
     schedule_detached_systemd_restart,
 )
@@ -438,6 +455,7 @@ from orchestrator.task_status import (
 )
 from orchestrator.task_verify_dispatch import TaskVerifyDispatcher, policy_from_config
 from orchestrator.task_verify_lane_alarm import DegradedLaneAlarm
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.trip_escalation import (
     TripEscalationGate,
@@ -521,6 +539,10 @@ except ImportError:
     HAS_STEWARD = False
 
 logger = logging.getLogger(__name__)
+
+# RestartPlan's own --on-active floor. The fused-memory on-merge restart does
+# not stop this process, so it needs no longer settle window.
+FM_ON_MERGE_RESTART_ON_ACTIVE_SECS = 5
 
 # Bounded claimant lease reconciles that outlived their bound, kept referenced until they unwind.
 _UNDRAINED_CLAIMANT_RECONCILES: set[asyncio.Task] = set()
@@ -761,10 +783,6 @@ def _last_stated_outage_cause(esc: Escalation) -> WatcherOutageCause | None:
     return None
 
 
-# Cap-retry bound for one rotation; past it the supervisor's fresh relaunch and
-# crashloop guard own recovery (mirrors steward.py::_MAX_CAP_RETRIES).
-_WATCHER_MAX_CAP_RETRIES: int = 16
-
 # Fixed quiescent gap after a failed background-loop pass (seconds). Shared by
 # the main-tip sweep and no-landings breaker loops. Guarantees neither loop can
 # tight-spin on a pass that fails immediately, even if the configured interval
@@ -791,6 +809,8 @@ _BG_LOOP_FAILURE_BACKOFF_SECS: float = DEFAULT_BACKOFF_SECS
 _LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS: float = 10.0
 #: How often the known-red book ticks: expiry, owner liveness, due filings, operator clears (task 12435).
 _KNOWN_RED_TICK_SECS: float = 60.0
+#: How often the known-red search pass runs: leak rows, then at most one causing-landing search (task 12440).
+_KNOWN_RED_SEARCH_SECS: float = 30.0
 _LIFECYCLE_SERVICE_STOP_TIMEOUT_SECS: float = 15.0
 
 _T3_STARTUP_SWEEP_BUDGET_SECS: float = 10.0
@@ -804,7 +824,8 @@ worker thread, unawaited."""
 # property — see background_service.py).  Three of the seven sweeps
 # (orphan-l0-reaper, terminal-status-watcher, stranded-reconcile) previously
 # logged via unbounded logger.exception on every failure; this is the new,
-# uniform cap all seven share.
+# uniform cap all seven share.  It is also the failure-streak report
+# threshold: the last logged failure files the service's L1 (task 15100).
 _BG_LOOP_MAX_FAILURE_LOGS: int = 5
 
 # agent_role values eligible for Source-B re-validation (deterministic-recon-sweep,
@@ -828,7 +849,7 @@ _MAIN_TIP_SWEEP_SELFHEAL_ROLE: str = 'harness-main-tip-sweep-selfheal'
 
 # Bound on the thread-off load_config() call inside reload_config() (PRD
 # plans/config-hot-reload-prd.md Open Q3). load_config() runs
-# _discover_module_configs, a filesystem walk that can wedge; this keeps a
+# discover_module_configs, a filesystem walk that can wedge; this keeps a
 # hot-reload request from hanging indefinitely. The abandoned worker thread
 # cannot be force-cancelled and is left to finish; its result is discarded.
 _RELOAD_LOAD_TIMEOUT_SECS: float = 30.0
@@ -1466,21 +1487,19 @@ def build_train_callback_factory(
                 branch_head=branch_head.strip(), base_sha=base_sha,
                 recorded_at=datetime.now(UTC),
             )
-            landed = await scheduler.update_task(
+            await scheduler.update_task(
                 mid, metadata={MERGE_RETRY_PENDING_KEY: stamp}, metadata_mode='merge',
+            )
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'train %s: member %s — merge_retry_pending stamp did not land (%s); '
+                'the re-dispatch runs the full pipeline', train_id, mid, exc,
             )
         except Exception:
             logger.warning(
                 'train %s: member %s — merge_retry_pending stamp failed; the '
                 're-dispatch runs the full pipeline', train_id, mid,
                 exc_info=True,
-            )
-            return
-        if landed is False:
-            logger.warning(
-                'train %s: member %s — merge_retry_pending stamp not persisted '
-                '(update_task returned False); the re-dispatch runs the full '
-                'pipeline', train_id, mid,
             )
 
     def factory(train_id: str) -> TrainCallbacks:
@@ -1736,8 +1755,6 @@ def task_report_from_run(
     terminal_report: TerminalReport,
     metrics: WorkflowMetrics,
     review_cycles: int,
-    steward_cost: float,
-    steward_invocations: int,
     *,
     block_reason: str,
     completed_at: str,
@@ -1753,8 +1770,8 @@ def task_report_from_run(
         execute_iterations=metrics.execute_iterations,
         verify_attempts=metrics.verify_attempts,
         review_cycles=review_cycles,
-        steward_cost_usd=steward_cost,
-        steward_invocations=steward_invocations,
+        steward_cost_usd=metrics.steward_cost_usd,
+        steward_invocations=metrics.steward_invocations,
         completed_at=completed_at,
         block_reason=block_reason,
         block_detail=terminal_report.detail,
@@ -2186,9 +2203,13 @@ class Harness:
             UsageGate(config.usage_cap) if config.usage_cap.enabled else None
         )
 
+        # Places each agent spawn in its own cgroup once startup step 1c1j has
+        # split the service; until then, and off the daemon, it places nothing.
+        self.agent_cgroups = AgentCgroups(config)
+
         # Review checkpoints
         self.review_checkpoint: ReviewCheckpoint | None = (
-            ReviewCheckpoint(config, self.mcp, self.usage_gate)
+            ReviewCheckpoint(config, self.mcp, self.usage_gate, agent_cgroups=self.agent_cgroups)
             if config.review.enabled else None
         )
         # Starts the review checkpoint a merge landing makes due, one at a time.
@@ -2459,6 +2480,8 @@ class Harness:
         self._merge_worker_task: asyncio.Task | None = None
         # The one known-red book (task 12435), built beside the merge worker and ticked by 'known-red-tick'.
         self._known_red_book: KnownRedBook | None = None
+        # The book's observer and the 'known-red-search' pass (task 12440), built with the book.
+        self._known_red_leaks: KnownRedLeakTracker | None = None
         # The book's ancestry, also the worker's prefetch of it (task 12439).
         self._known_red_ancestry = GitAncestry(lambda ancestor, descendant: self.git_ops.is_ancestor_checked(ancestor, descendant))
         # Built at startup step 1c0a; the rejoin-wait pass reads the holds, and
@@ -2493,10 +2516,10 @@ class Harness:
         # worker's admission from the heartbeat pass, reports at stop.
         self._drain_participant = DrainParticipant(
             lane=lambda: self._merge_worker,
-            fleet_dir=resolve_fleet_dir,
+            fleet_dir=lambda: resolve(HEARTBEAT_DIR),
             identity=lambda: DrainIdentity.from_environ(
                 os.environ,
-                max_age_secs=self.config.orchestrator_restart_lease_max_age_secs,
+                max_age_secs=lease_max_age_secs(Tier.ORCHESTRATOR_FLEET),
             ),
             emit=self._emit_fleet_drain,
         )
@@ -2750,7 +2773,8 @@ class Harness:
         task-meta-gc, stale-service-restart, merge-heartbeat,
         verify-admission-watch, flake-debt-drain, flake-debt-resolution,
         flake-ledger-health, progress-age, idle-workflow-reaper,
-        merge-test-schedule-fit, shadow-settle.
+        merge-test-schedule-fit, known-red-tick, known-red-search,
+        agent-cgroup-sweep, shadow-settle.
         loop-stall-monitor starts first so it watches every other service's
         whole life, and stops last (task 7366). escalation-server and
         merge-worker start next: the recovery block (which runs immediately
@@ -2772,12 +2796,14 @@ class Harness:
         sweep, task 3792, whose kill switch is read per tick; the progress-age
         detector, task 3171, and the idle-workflow reaper, task 5153, whose
         kill switches are read per pass). merge-test-schedule-fit is always
-        registered and reads its mode per pass (task 12429).
+        registered and reads its mode per pass (task 12429). agent-cgroup-sweep
+        always runs and is a no-op unless startup split the service (task 10462).
         """
         if self._lifecycle is not None:
             return
         registry = LifecycleRegistry()
         sweep_backoff = BackoffPolicy(_BG_LOOP_FAILURE_BACKOFF_SECS)
+        streak_port = self._background_service_alarm()
 
         monitor = LoopStallMonitor()
         registry.register(ManagedService(
@@ -2819,6 +2845,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         if self.config.stale_l0_surface_enabled:
             registry.register(BackgroundService(
@@ -2828,6 +2855,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         if self.config.terminal_status_watcher_enabled:
             registry.register(BackgroundService(
@@ -2837,6 +2865,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         registry.register(ManagedService(
             name='watcher-supervisor',
@@ -2852,6 +2881,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         registry.register(BackgroundService(
             name='rejoin-wait',
@@ -2860,6 +2890,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         if self.config.main_tip_sweep_enabled:
             registry.register(BackgroundService(
@@ -2869,6 +2900,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         if self.config.no_landings_breaker_enabled:
             registry.register(BackgroundService(
@@ -2878,6 +2910,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         if self._deterministic_recon_sweep_runs():
             registry.register(BackgroundService(
@@ -2887,6 +2920,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
             registry.register(BackgroundService(
                 name='scheduled-deploy-settle',
@@ -2895,6 +2929,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         if self.config.warm_lane_gc_enabled:
             registry.register(BackgroundService(
@@ -2904,6 +2939,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         if self.config.ptodo_liveness_sweep_enabled:
             registry.register(BackgroundService(
@@ -2913,6 +2949,7 @@ class Harness:
                 backoff=sweep_backoff,
                 stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
                 max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+                streak_port=streak_port,
             ))
         registry.register(BackgroundService(
             name='deferred-suggestion-recovery',
@@ -2921,6 +2958,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         if self.config.task_meta_gc.enabled:
             registry.register(self._task_meta_gc_service(sweep_backoff))
@@ -2931,6 +2969,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         registry.register(BackgroundService(
             name='merge-heartbeat',
@@ -2939,6 +2978,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         registry.register(BackgroundService(
             name='verify-admission-watch',
@@ -2947,6 +2987,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         ledger_client = SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root)
         registry.register(BackgroundService(
@@ -2956,6 +2997,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         registry.register(BackgroundService(
             name='flake-debt-resolution',
@@ -2966,6 +3008,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         registry.register(BackgroundService(
             name='flake-ledger-health',
@@ -2976,12 +3019,14 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         registry.register(self._progress_age_service(sweep_backoff))
         registry.register(self._idle_workflow_reaper_service(sweep_backoff))
         registry.register(model_fit_background_service(
             lambda: self.config, lambda: self.event_store, backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS, max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         registry.register(BackgroundService(
             name='known-red-tick',
@@ -2990,6 +3035,25 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
+        ))
+        registry.register(BackgroundService(
+            name='known-red-search',
+            pass_fn=self._run_known_red_search_pass,
+            interval_secs=_KNOWN_RED_SEARCH_SECS,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
+        ))
+        registry.register(BackgroundService(
+            name='agent-cgroup-sweep',
+            pass_fn=self.agent_cgroups.sweep_pass,
+            interval_secs=self.config.agent_cgroups.sweep_interval_secs,
+            backoff=sweep_backoff,
+            stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
+            max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         registry.register(BackgroundService(
             name='shadow-settle',
@@ -2998,6 +3062,7 @@ class Harness:
             backoff=sweep_backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=streak_port,
         ))
         self._lifecycle = registry
 
@@ -3022,6 +3087,7 @@ class Harness:
             backoff=backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=self._background_service_alarm(),
         )
 
     async def _run_deferred_suggestion_recovery_pass(self) -> None:
@@ -3094,6 +3160,7 @@ class Harness:
             backoff=backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=self._background_service_alarm(),
         )
 
     def _idle_workflow_reaper_service(
@@ -3122,6 +3189,7 @@ class Harness:
             backoff=backoff,
             stop_timeout_secs=_LIFECYCLE_SWEEP_STOP_TIMEOUT_SECS,
             max_failure_logs=_BG_LOOP_MAX_FAILURE_LOGS,
+            streak_port=self._background_service_alarm(),
         )
 
     async def _run_flake_debt_drain_pass(
@@ -3386,6 +3454,7 @@ class Harness:
         force_dirty_start: bool = False,
         until_idle: bool = False,
         apply_project_slice_weight: bool = False,
+        split_agent_cgroups: bool = False,
     ) -> HarnessReport:
         """Execute the full orchestration pipeline.
 
@@ -3399,6 +3468,9 @@ class Harness:
         project slice's and its service's CPUWeights (``project_slice``
         config); only ``cli.py::run``, the units' ExecStart,
         passes it (docs/cgroup-slice-topology.md §Slice weight).
+        If *split_agent_cgroups* is True, startup step 1c1j splits the
+        service into daemon/ and per-attempt agent children; only
+        ``cli.py::run`` passes it (docs/cgroup-slice-topology.md §Agent cgroups).
         """
         self._until_idle = until_idle
         self.report.started_at = datetime.now(UTC).isoformat()
@@ -3561,6 +3633,10 @@ class Harness:
                     functools.partial(
                         self._ensure_project_slice_weight, apply_project_slice_weight,
                     ),
+                ),
+                StartupStep(
+                    '1c1j-agent-cgroups',
+                    functools.partial(self._prepare_agent_cgroups, split_agent_cgroups),
                 ),
             )
             task_tree_steps = (
@@ -4009,7 +4085,11 @@ class Harness:
                 continue  # already tagged
             if new_ids and tid not in new_ids:
                 continue  # existed before parse_prd
-            await self.scheduler.update_task(tid, {'prd': resolved_prd}, metadata_mode='merge')
+            try:
+                await self.scheduler.update_task(tid, {'prd': resolved_prd}, metadata_mode='merge')
+            except MetadataWriteFailed as exc:
+                logger.warning('Task %s not tagged with PRD %s: %s', tid, resolved_prd, exc)
+                continue
             tagged += 1
 
         if tagged:
@@ -10054,6 +10134,16 @@ class Harness:
             service_cpu_weight=self.config.project_slice.service_cpu_weight,
         )
 
+    async def _prepare_agent_cgroups(self, requested: bool) -> None:
+        """Split this service for per-attempt agent cgroups, only on the daemon's
+        opt-in; prepare() never raises and logs its own outcome."""
+        if not requested:
+            return
+        await asyncio.to_thread(
+            self.agent_cgroups.prepare,
+            self.config.fused_memory.project_id, resolve_own_cgroup(None).path,
+        )
+
     async def _block_and_escalate_cross_repo(
         self,
         task_id: str,
@@ -11425,6 +11515,7 @@ class Harness:
                         event_store=self.event_store,
                         cost_store=self.cost_store,
                         shadow=self._shadow_coordinator,
+                        agent_cgroups=self.agent_cgroups,
                     )
                 steward_factory = _make_steward
 
@@ -11535,6 +11626,7 @@ class Harness:
                     assignment, scheduler=self.scheduler, git_ops=self.git_ops,
                     event_store=self.event_store, config=self.config,
                 ),
+                agent_cgroups=self.agent_cgroups,
             )
             self._slot_workflow_registry()[assignment.task_id] = workflow
 
@@ -11550,17 +11642,10 @@ class Harness:
             # Held in `terminal_report` (NOT `report`) so the `finally`
             # block's `report is not None` guard stays a reliable "did we
             # build a real TaskReport" check — `report` must stay None if an
-            # exception fires in the narrow window below (steward-cost
-            # computation) before the TaskReport is actually constructed.
+            # exception fires in the narrow window below (cancel-reason
+            # read) before the TaskReport is actually constructed.
             terminal_report: TerminalReport = await workflow.run()
             outcome = terminal_report.outcome
-
-            steward_cost = 0.0
-            steward_invocations = 0
-            steward = workflow._steward
-            if steward and hasattr(steward, 'metrics'):
-                steward_cost = steward.metrics.total_cost_usd
-                steward_invocations = steward.metrics.invocations
 
             block_reason = (
                 self._consume_cancel_reason(assignment.task_id, lease)
@@ -11576,8 +11661,6 @@ class Harness:
                     if workflow.artifacts is not None
                     else 0
                 ),
-                steward_cost,
-                steward_invocations,
                 block_reason=block_reason,
                 completed_at=datetime.now(UTC).isoformat(),
             )
@@ -13155,10 +13238,17 @@ class Harness:
             await self._shadow_coordinator.settle_observed()
             await self._shadow_coordinator.expire(datetime.now(UTC))
 
-    async def _build_known_red_book(self) -> KnownRedBook:
+    async def _install_known_red_book(self) -> None:
+        """Build the leak tracker and the known-red book it observes, and set both where the merge worker and the
+        'known-red-search' and 'known-red-tick' passes read them."""
+        self._known_red_leaks = tracker = self._build_known_red_leaks()
+        self._known_red_book = await self._build_known_red_book(tracker)
+
+    async def _build_known_red_book(self, observer: KnownRedLeakTracker) -> KnownRedBook:
         """The project's known-red book over runs.db (plans/rotating-merge-test-schedule-prd.md §6.7).
 
-        A book whose tables cannot be read starts empty and files its own L1 (K9).
+        A book whose tables cannot be read starts empty and files its own L1 (K9). *observer* hears its arms and
+        clears, and its fix tasks carry compose_brief's text.
         """
         db = runs_db(self.config.project_root) if self.event_store is None else self.event_store.db_path
         scheduler = self.scheduler
@@ -13174,7 +13264,40 @@ class Harness:
             ),
             project_root=str(self.config.project_root),
             is_ancestor=self._known_red_ancestry,
+            observer=observer,
+            composer=compose_brief,
         )
+
+    def _build_known_red_leaks(self) -> KnownRedLeakTracker:
+        """The book's leak rows in merge_test_schedule.db, and each episode's search over main's git and the root control."""
+        project_root = Path(self.config.project_root)
+        git = self.config.git
+        store = ScheduleStore(schedule_db_path(project_root))
+        main = GitCli(project_root, git.main_branch)
+
+        async def last_green(file: str) -> str | None:
+            return await asyncio.to_thread(
+                last_green_main_commit, store, main, file, config=self.config.merge_test_schedule,
+            )
+
+        return KnownRedLeakTracker(
+            book=lambda: self._known_red_book,
+            settings=lambda: self.config.merge_known_red,
+            store=store,
+            event_store=self.event_store,
+            candidates=git_candidates(project_root, branch_prefix=git.branch_prefix, main_branch=git.main_branch),
+            search=bind_search(self.git_ops, self.config, self.config.module_configs_or_empty),
+            last_green=last_green,
+        )
+
+    async def _run_known_red_search_pass(self) -> None:
+        """One 'known-red-search' pass: the book's leak rows, then at most one search; no-op before the book is built.
+
+        A stop cancels a search mid-tree; the next start searches that episode again, as the book still lists it.
+        """
+        tracker = self._known_red_leaks
+        if tracker is not None:
+            await tracker.run_pass()
 
     async def _run_known_red_tick_pass(self) -> None:
         """One 'known-red-tick' pass: the book's expiry, owners, filings and operator clears; no-op before it is built."""
@@ -13279,7 +13402,7 @@ class Harness:
             recovery_emission=self.config.recovery_emission,
         )
 
-        self._known_red_book = await self._build_known_red_book()
+        await self._install_known_red_book()
         self._merge_worker = SpeculativeMergeWorker(
             self.git_ops,
             self._merge_queue,
@@ -13653,7 +13776,10 @@ class Harness:
             lock_path=lock_path,
             task_client=SchedulerChronicFlakeTaskClient(self.scheduler, self.config.project_root),
             escalation_queue=self._escalation_queue,
-            pass_outcome_hooks=lane_pass_outcome_hooks(self.config, self._escalation_queue),
+            pass_outcome_hooks=lane_pass_outcome_hooks(
+                self.config, self._escalation_queue, book=self._known_red_book,
+            ),
+            book_owners=audit_book_owners(self._known_red_book),
             stopping=lambda: self.draining,
         )
         if not worker.acquire_lock():
@@ -13774,20 +13900,43 @@ class Harness:
             )
             return False
 
-    def _build_service_restart_coordinator(self) -> StaleServiceRestartCoordinator:
-        """Construct a StaleServiceRestartCoordinator from the current config.
+    def _build_service_restart_coordinator(
+        self,
+        *,
+        systemd_run: Callable[..., Awaitable[Any]] | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] = time.time,
+    ) -> StaleServiceRestartCoordinator:
+        """Construct the fused-memory on-merge restart coordinator from the current config.
 
         Called once from _start_merge_worker (where git_ops, event_store, and
         config are all live); the stale-service-restart service polls it.
 
-        require_idle stays at its True default: a fused-memory ``--drain``
-        restart disrupts in-flight reconciliation, so a quiet window with no
-        live agents is preferred.  ``force_fire_after_secs`` is the
-        anti-starvation backstop (task 2817): under chronic fleet saturation
-        there may be no such window, so once owed past the bound the restart
-        fires anyway (bypassing agents_idle + the debounce).  No min_interval
-        cap (state_path=None) throttles it.  See
+        It arms on any landed merge into fused-memory's import closure
+        (``config.fused_memory_restart_watch_prefixes``, which defaults to
+        ``WATCH_CLOSURE[Tier.FUSED_MEMORY]``) and fires at most once per
+        ``config.fused_memory_restart_min_interval_secs``, on its own persisted
+        clock ``resolve(FM_ON_MERGE_CLOCK)``, stamped on each fire and read
+        fail-open. Force-fire never bypasses that interval.
+
+        The fire runs ``restart-fused-memory.sh --drain`` as a cgroup-escaping
+        ``fm-on-merge-restart-<n>.service`` transient unit, so an orchestrator
+        stop mid-drain cannot kill the script after it has drained
+        fused-memory and strand it. A non-zero exit files a born-at-L2
+        escalation about ``Sentinel.FUSED_MEMORY_ON_MERGE_RESTART``.
+
+        require_idle stays at its True default: a drain restart disrupts
+        in-flight reconciliation, so a quiet window with no live agents is
+        preferred. ``force_fire_after_secs`` is the anti-starvation backstop
+        (task 2817): under chronic fleet saturation there may be no such
+        window, so once owed past the bound the restart fires anyway
+        (bypassing agents_idle + the debounce). ``lease_tier`` defers it while
+        a fused-memory restart holds that tier's sweep lock (the staleness
+        redeploy or a hand-run restart-fused-memory.sh). See
         ``StaleServiceRestartCoordinator.maybe_restart``.
+
+        ``systemd_run``, ``clock`` and ``wall_clock`` are test seams;
+        production passes none of them.
         """
         return StaleServiceRestartCoordinator(
             git_ops=self.git_ops,
@@ -13798,7 +13947,84 @@ class Harness:
             script_path=self.config.fused_memory_restart_script,
             project_root=self.config.project_root,
             force_fire_after_secs=self.config.fused_memory_restart_force_fire_after_secs,
+            lease_tier=Tier.FUSED_MEMORY,
+            min_interval_secs=self.config.fused_memory_restart_min_interval_secs,
+            state_path=resolve(FM_ON_MERGE_CLOCK),
+            stamp_clock_on_fire=True,
+            clock=clock,
+            wall_clock=wall_clock,
+            restart_executor=self._transient_unit_restart_executor(
+                unit_stem='fm-on-merge-restart-',
+                script=self.config.fused_memory_restart_script,
+                script_args=['--drain'],
+                on_active_secs=lambda: FM_ON_MERGE_RESTART_ON_ACTIVE_SECS,
+                failure_sentinel=Sentinel.FUSED_MEMORY_ON_MERGE_RESTART,
+                failure_summary='fused-memory on-merge restart fire-time failure',
+                systemd_run=systemd_run,
+            ),
         )
+
+    def _transient_unit_restart_executor(
+        self,
+        *,
+        unit_stem: str,
+        script: str,
+        script_args: list[str],
+        on_active_secs: Callable[[], int],
+        failure_sentinel: Sentinel,
+        failure_summary: str,
+        systemd_run: Callable[..., Awaitable[Any]] | None = None,
+    ) -> Callable[[], Awaitable[None]]:
+        """A restart executor that registers ``<unit_stem><n>.service`` via systemd-run.
+
+        The transient unit escapes the orchestrator's cgroup, so the script
+        survives this process being stopped. Each fire takes the next ``n``
+        from the executor's own counter, so no two fires in one process share
+        a unit name. When the escalation queue is wired at fire time, a
+        non-zero exit of the deferred script files an escalation about
+        *failure_sentinel* (RP-4). *systemd_run* is
+        ``schedule_detached_systemd_restart``'s runner seam.
+
+        Inputs are read at two times. *unit_stem*, *script*, *script_args*,
+        *failure_sentinel* and *failure_summary* are fixed when the
+        coordinator is built. ``self.config.project_root``,
+        ``self._escalation_queue`` and the *on_active_secs* thunk are read on
+        each fire. The thunk is fire-time only so that harness tests whose
+        MagicMock config leaves ``orchestrator_restart_on_active_secs`` unset
+        can still build every coordinator; both delay values are
+        restart-only, so production sees no difference.
+        """
+        counter = itertools.count()
+
+        async def _systemd_run_restart_executor() -> None:
+            # next(counter) advances once per fire: the unit name is reused for
+            # the escalation detail and the registration below.
+            transient_unit = f'{unit_stem}{next(counter)}.service'
+            on_failure_escalation = (
+                EscalationSpec(
+                    queue_dir=str(self._escalation_queue.queue_dir),
+                    task_id=failure_sentinel.value,
+                    summary=failure_summary,
+                    detail=(
+                        f'systemd-run transient unit {transient_unit} exited '
+                        'non-zero at fire time (after registration already '
+                        f'returned). See: journalctl --user -u {transient_unit}'
+                    ),
+                )
+                if self._escalation_queue is not None
+                else None
+            )
+            await schedule_detached_systemd_restart(
+                script=script,
+                script_args=script_args,
+                project_root=self.config.project_root,
+                transient_unit=transient_unit,
+                on_active_secs=on_active_secs(),
+                on_failure_escalation=on_failure_escalation,
+                runner=systemd_run,
+            )
+
+        return _systemd_run_restart_executor
 
     def _build_dashboard_restart_coordinator(self) -> StaleServiceRestartCoordinator:
         """Construct a StaleServiceRestartCoordinator for the dashboard (leaf service).
@@ -13878,26 +14104,20 @@ class Harness:
           bounds rather than indefinitely vetoes. The check fails toward
           proceeding (no grace) on any internal error, so it can never itself
           introduce a new indefinite veto.
-        - ``lease_path`` / ``lease_max_age_secs`` (task 4755): the in-flight
-          fleet-redeploy lease, and THE ONLY gate on this coordinator that
-          reads disk at gate time. That is not an optimisation choice — it is
-          forced. ``_load_last_fire_wall`` runs once, inside
-          ``StaleServiceRestartCoordinator.__init__``, and is never re-read,
-          so nothing ``restart-all-orchestrators.sh`` writes during this
-          process's lifetime is otherwise observable here. The clock records
-          when a sweep FINISHED; only the lease says one is running NOW, which
-          is why a long sweep previously let this coordinator force-fire on
-          top of it (measured 2026-08-24/25: "pending restart owed 17300s").
-          Gates the polite and force-fire paths alike, defers without clearing
-          pending, and is fail-OPEN — a missing, corrupt or over-age lease
-          redeploys anyway, so a stranded file can never wedge the fleet.
-          The fused-memory and dashboard builders pass neither, leaving their
-          gate disabled and their behaviour byte-identical.
+        - ``lease_tier=Tier.ORCHESTRATOR_FLEET`` (task 4755, S24 C2): while
+          a restart sweep holds the orchestrator-fleet sweep lock, maybe_restart
+          stands down on the polite and force-fire paths alike, without
+          clearing pending. It is read at gate time because
+          ``_load_last_fire_wall`` runs only once, and the clock records only
+          when a sweep FINISHED (measured 2026-08-24/25: "pending restart owed
+          17300s" force-fired on top of a running sweep).
 
         ``require_idle=True`` mirrors the fused-memory coordinator (idle-only).
-        ``script_args`` is the one local ``['--drain']`` both the coordinator
-        and its executor are given, so the two cannot drift. Called once from
-        _start_merge_worker alongside the other two builders.
+        ``['--drain']`` is given to the executor only: the coordinator reads
+        its own script_args solely in its default executor, which the injected
+        one replaces, so the executor's args are the one statement of this
+        restart's mode. Called once from _start_merge_worker alongside the
+        other two builders.
 
         ``on_active_secs`` is clamped to a minimum of 5 (mirroring
         ``DeterministicRunner``'s ``max(int(...), 5)`` clamp on the
@@ -13906,50 +14126,20 @@ class Harness:
         can't remove the settle window entirely or produce an invalid
         ``--on-active=`` argument at registration.
         """
-        counter = itertools.count()
-        script_args = ['--drain']
+        restart_executor = self._transient_unit_restart_executor(
+            unit_stem='orch-selfrestart-on-merge-',
+            script=self.config.orchestrator_restart_script,
+            script_args=['--drain'],
+            on_active_secs=lambda: max(self.config.orchestrator_restart_on_active_secs, 5),
+            failure_sentinel=Sentinel.ORCHESTRATOR_SELF_REDEPLOY,
+            failure_summary='Orchestrator self-restart fire-time failure',
+        )
 
-        async def _systemd_run_restart_executor() -> None:
-            # transient_unit is computed once and reused below (both for the
-            # escalation detail text and the schedule_ call) — next(counter)
-            # must only advance once per fire, or the collision-avoidance unit
-            # numbering (see class docstring) would skip a number every fire.
-            transient_unit = f'orch-selfrestart-on-merge-{next(counter)}.service'
-            on_failure_escalation = (
-                EscalationSpec(
-                    queue_dir=str(self._escalation_queue.queue_dir),
-                    task_id=Sentinel.ORCHESTRATOR_SELF_REDEPLOY.value,
-                    summary='Orchestrator self-restart fire-time failure',
-                    detail=(
-                        f'systemd-run transient unit {transient_unit} exited '
-                        'non-zero at fire time (after registration already '
-                        f'returned). See: journalctl --user -u {transient_unit}'
-                    ),
-                )
-                if self._escalation_queue is not None
-                else None
-            )
-            await schedule_detached_systemd_restart(
-                script=self.config.orchestrator_restart_script,
-                script_args=script_args,
-                project_root=self.config.project_root,
-                transient_unit=transient_unit,
-                on_active_secs=max(self.config.orchestrator_restart_on_active_secs, 5),
-                on_failure_escalation=on_failure_escalation,
-            )
-
-        # Restart-safe rate cap on the self-redeploy (task 2371). The last-fire
-        # timestamp is persisted next to the merge-queue journal
-        # (data/orchestrator/*.json); its parent dir is created lazily by the
-        # coordinator's atomic writer (mirroring MergeQueueStore._save_raw), so
-        # no eager mkdir is needed here. Only the orchestrator's OWN coordinator
-        # gets a non-zero cap — the fused-memory/dashboard builders keep the
-        # 0.0 default (no gating), so their behaviour is unchanged.
-        redeploy_state_path = Path(self.config.project_root) / FLEET_DEPLOY_CLOCK_RELPATH
-        # In-flight fleet-redeploy lease (task 4755). The clock above says when
-        # a sweep last FINISHED; this says one is running RIGHT NOW, which the
-        # clock structurally cannot -- see the builder docstring's lease bullet.
-        redeploy_lease_path = Path(self.config.project_root) / FLEET_LEASE_RELPATH
+        # Restart-safe rate cap on the self-redeploy (task 2371), read from the
+        # machine-global fleet-deploy clock (S24 decision 5); the coordinator's
+        # atomic writer creates its parent lazily. Only the orchestrator's OWN
+        # coordinator gets a non-zero cap.
+        redeploy_state_path = resolve(FLEET_DEPLOY_CLOCK)
 
         return StaleServiceRestartCoordinator(
             git_ops=self.git_ops,
@@ -13961,9 +14151,8 @@ class Harness:
             project_root=self.config.project_root,
             service_name='orchestrator',
             require_idle=True,
-            script_args=script_args,
             restart_precondition=self._merge_pipeline_idle,
-            restart_executor=_systemd_run_restart_executor,
+            restart_executor=restart_executor,
             min_interval_secs=self.config.orchestrator_restart_min_interval_secs,
             force_fire_after_secs=self.config.orchestrator_restart_force_fire_after_secs,
             # Bounded pre-enqueue MERGE-phase hold (task 2753). merge_phase_hold
@@ -13976,14 +14165,7 @@ class Harness:
             # hold, byte-identical).
             merge_phase_hold=self._merge_phase_grace_active,
             merge_phase_grace_secs=self.config.orchestrator_restart_merge_phase_grace_secs,
-            # In-flight fleet-redeploy lease (task 4755). While
-            # restart-all-orchestrators.sh holds it, maybe_restart stands down
-            # on BOTH the polite and the force-fire path, so this coordinator
-            # cannot redeploy the fleet on top of a sweep still restarting it.
-            # The fused-memory/dashboard builders omit both (defaults None /
-            # the class max-age -> no gate, byte-identical).
-            lease_path=redeploy_lease_path,
-            lease_max_age_secs=self.config.orchestrator_restart_lease_max_age_secs,
+            lease_tier=Tier.ORCHESTRATOR_FLEET,
             state_path=redeploy_state_path,
             # restart-all-orchestrators.sh is the SOLE on-disk clock writer,
             # stamping only on its verified-fresh exit-0 path — the watchdog
@@ -14055,7 +14237,7 @@ class Harness:
                 ),
                 verify_host_benches=self._benched_verify_hosts(),
             )
-            await asyncio.to_thread(write_heartbeat, resolve_fleet_dir(), unit, payload)
+            await asyncio.to_thread(write_heartbeat, resolve(HEARTBEAT_DIR), unit, payload)
         except Exception:
             if is_bare_unit_name(unit):
                 logger.warning(
@@ -16131,6 +16313,18 @@ class Harness:
         workflow = self._slot_workflow_registry().get(task_id)
         return workflow.state if workflow is not None else None
 
+    def _background_service_alarm(self) -> BackgroundServiceAlarm:
+        """The one alarm every harness BackgroundService reports its failure streak to, lazily created when absent.
+
+        Its queue is read when it reports, because ``_start_escalation_server``
+        creates the queue after the lifecycle registry is built.
+        """
+        alarm = getattr(self, '_background_service_alarm_instance', None)
+        if alarm is None:
+            alarm = BackgroundServiceAlarm(queue_provider=lambda: getattr(self, '_escalation_queue', None))
+            self._background_service_alarm_instance = alarm
+        return alarm
+
     def _claimant_lease(self) -> ClaimantLease:
         """This process's claimant lease, lazily created when absent (``_cancel_causes``'s idiom)."""
         lease = getattr(self, '_claimant_lease_instance', None)
@@ -16650,7 +16844,8 @@ class Harness:
         (orchestrator/src/orchestrator/watcher_rotation_exit.py).  The supervisor-side timeout is rotation_hours*3600 +
         _WATCHER_TIMEOUT_GRACE_SECS so that a wedged agent that ignores its
         own rotation instructions is force-killed (classified as unclean, feeds
-        the crashloop guard).  An exhausted cap-retry bound raises
+        the crashloop guard).  A cap is waited out inside the call under the
+        shared default cap patience; only a spent patience raises
         AllAccountsCappedException, which the supervisor treats as an unclean
         exit.  The rotation's session lives in a durable config dir under the
         orchestrator data dir, so its transcript stays addressable by the
@@ -16760,6 +16955,7 @@ class Harness:
             bash_max_timeout_ms,
             timeout_secs,
         )
+        placement = self.agent_cgroups.placement_for(task_id='', role='escalation-watcher-auto')
 
         return await invoke_with_cap_retry(
             self.usage_gate,
@@ -16777,7 +16973,6 @@ class Harness:
             # A stateless triage loop over a queue it re-reads every cycle, so a
             # capped rotation retries fresh.
             resume_on_cap_hit=False,
-            max_cap_retries=_WATCHER_MAX_CAP_RETRIES,
             prompt=user_prompt,
             system_prompt=system_prompt,
             cwd=cfg.project_root,
@@ -16805,6 +17000,7 @@ class Harness:
                 'escalation-watcher-auto', base_dir=orchestrator_data_dir(cfg.project_root),
             ),
             session_id=str(uuid.uuid4()),
+            **placement_kwargs(placement),
         )
 
     def _watcher_has_actionable_l1(
@@ -17973,7 +18169,7 @@ class Harness:
         or a queue_dir storage/scoping divergence (the failure mode named in
         ``EscalationQueue.submit``'s docstring).  RE-FILES the born-at-L2 gate
         through the runner's own ``read_human_gate_facts`` and
-        ``build_gate_escalation``, fired at the stamp, so it matches the
+        ``build_gate_escalation_draft``, fired at the stamp, so it matches the
         runner's filing except for its id and ``launched_from``.  The runner's
         section-1 resume machinery, which scopes its scans on
         ``DETERMINISTIC_AGENT_ROLE``, then integrates cleanly: a human
@@ -17996,20 +18192,22 @@ class Harness:
         stamp = metadata.get('gate_escalated_at')
         fired_at = stamp if isinstance(stamp, str) and stamp else datetime.now(UTC).isoformat()
         human_gate = await read_human_gate_facts(getattr(self, 'scheduler', None), task, metadata)
-        esc_id = self._escalation_queue.make_id(tid)
-        esc = build_gate_escalation(
+        filer = EscalationFiler(self._escalation_queue)
+        draft = build_gate_escalation_draft(
             task, metadata, human_gate,
-            task_id=tid, escalation_id=esc_id, fired_at=fired_at,
+            task_id=tid, reserved_id=await filer.reserve_id(TaskSubject(tid)), fired_at=fired_at,
             filing_claimant_run_id=self._filing_claimant_run_id,
         )
-        self._escalation_queue.submit(esc)
+        esc_id = expect_written(
+            await filer.file(draft, FilingPolicy.none()), 'gate strand re-file under FilingPolicy.none()',
+        )
         if self.event_store:
             self.event_store.emit(
                 EventType.escalation_created,
                 task_id=tid,
                 data={
-                    'escalation_id': esc.id,
-                    'category': esc.category,
+                    'escalation_id': esc_id,
+                    'category': draft.category,
                     'severity': 'critical',
                     'level': 2,
                     'reason': 'deterministic-recon-sweep-gate-strand-recovery',
@@ -18019,7 +18217,7 @@ class Harness:
             'Deterministic-recon-sweep: task %s pure-gate strand '
             '(gate_escalated_at stamped, no escalation record) — re-filed L2 '
             '%s %s (agent_role=%s, no status change)',
-            tid, esc.category, esc.id, DETERMINISTIC_AGENT_ROLE,
+            tid, draft.category, esc_id, DETERMINISTIC_AGENT_ROLE,
         )
 
     async def _revalidate_open_deterministic_escalation(
@@ -18990,16 +19188,25 @@ class Harness:
             if restarting:
                 task = await self.scheduler.get_task(task_id)
                 if task is not None and Scheduler.is_deterministic(task):
-                    await self.scheduler.update_task(
-                        task_id,
-                        {'gate_escalated_at': None, 'before_done_ran_at': None},
-                        metadata_mode='merge',
-                    )
-                    logger.info(
-                        'action-teardown restart: cleared deterministic gate stamps '
-                        'for task %s so re-dispatch re-fires the gate',
-                        task_id,
-                    )
+                    try:
+                        await self.scheduler.update_task(
+                            task_id,
+                            {'gate_escalated_at': None, 'before_done_ran_at': None},
+                            metadata_mode='merge',
+                        )
+                    except MetadataWriteFailed as exc:
+                        logger.warning(
+                            'action-teardown restart: deterministic gate stamps for '
+                            'task %s survive (clearing write refused) — the '
+                            're-dispatched runner may not re-fire the gate: %s',
+                            task_id, exc,
+                        )
+                    else:
+                        logger.info(
+                            'action-teardown restart: cleared deterministic gate stamps '
+                            'for task %s so re-dispatch re-fires the gate',
+                            task_id,
+                        )
 
             # Kill sequence for a live workflow (C3.1, D9).
             # Status write is already done above — kill strictly follows.
@@ -19120,7 +19327,7 @@ class Harness:
             if not isinstance(metadata, dict) or MERGE_RETRY_PENDING_KEY not in metadata:
                 return
             cleaned = {k: v for k, v in metadata.items() if k != MERGE_RETRY_PENDING_KEY}
-            ok = await self.scheduler.update_task(
+            await self.scheduler.update_task(
                 task_id, metadata=cleaned, metadata_mode='replace',
             )
         except Exception as exc:  # best-effort: never block the restart
@@ -19129,19 +19336,6 @@ class Harness:
                 'task %s (%s) — proceeding with the restart; the re-dispatch may '
                 'still fast-path to merge',
                 task_id, exc,
-            )
-            return
-        if not ok:
-            # update_task reports MCP-level failures by returning False, not by
-            # raising.  Emitting the success line below regardless would actively
-            # mislead an operator debugging a restart that failed to break the
-            # fast-path: they would read 'cleared' and rule out the real cause.
-            logger.warning(
-                'action-teardown restart: the merge_retry_pending clearing write for '
-                'task %s was rejected (update_task returned False) — proceeding with '
-                'the restart; the stamp survives, so the re-dispatch may still '
-                'fast-path to merge',
-                task_id,
             )
             return
         logger.info(
@@ -19293,7 +19487,7 @@ class Harness:
             4th is withheld; this matches the "4th flip withheld" contract).
           - Otherwise: increment/reset, persist via update_task(metadata_mode='merge')
             BEFORE the flip (crash-safe: over-count never under-count — C5),
-            then return True.
+            then return True. A refused persist withholds the flip (False).
         """
         new_sig = self._reblock_signature(escalation)
 
@@ -19345,13 +19539,50 @@ class Harness:
         # metadata keys (files, memory_hints, …) are preserved.  'additive' would
         # use scalar OLD-wins under #1827's _merge_values, freezing the counter
         # across incarnations when the guard key already exists.
-        await self.scheduler.update_task(
-            task_id,
-            {'reblock_guard': {'count': new_count, 'signature': new_sig}},
-            metadata_mode='merge',
-        )
+        try:
+            await self.scheduler.update_task(
+                task_id,
+                {'reblock_guard': {'count': new_count, 'signature': new_sig}},
+                metadata_mode='merge',
+            )
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'Task %s: reblock guard count %d not persisted — withholding the '
+                'flip: %s', task_id, new_count, exc,
+            )
+            self._file_reblock_guard_unpersisted_l2(task_id, new_count, exc)
+            return False
 
         return True
+
+    def _file_reblock_guard_unpersisted_l2(
+        self, task_id: str, new_count: int, failure: MetadataWriteFailed,
+    ) -> None:
+        """File a born-at-L2 escalation when a withheld flip's counter did not land.
+
+        The escalation that triggered the cascade unblock is already resolved,
+        so without this record the task would stay blocked with nothing in its
+        escalation history saying why.  One pending L2 per task; the no-op,
+        dedup and fail-open rules are :meth:`_file_deduped_born_at_l2`'s.
+        """
+        self._file_deduped_born_at_l2(
+            BornAtL2Alarm(
+                root_cause=f'reblock-guard-unpersisted:{task_id}',
+                task_id=task_id,
+                role='harness-reblock-guard',
+                category=EscalationCategory.INFRA_ISSUE,
+                suggested_action='repend_after_reblock_guard_write',
+                created_reason='reblock-guard-persist-not-landed',
+            ),
+            summary=f'blocked→pending flip withheld: reblock guard count {new_count} did not land',
+            detail=(
+                f'Task {task_id} was due to flip blocked→pending after its escalation '
+                f'resolved, but the reblock_guard counter write (count {new_count}) '
+                f'did not land: {failure}\n\n'
+                f'The flip is withheld because the guard persists before it proceeds. '
+                f'Once the task store accepts writes, re-pend the task by hand.'
+            ),
+        )
 
     def _file_reblock_guard_l2(self, task_id: str, prev_count: int, sig: str) -> None:
         """File a born-at-L2 human escalation when the re-block guard threshold is hit.

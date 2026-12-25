@@ -27,8 +27,8 @@ from fused_memory.curator_retain import (
     CuratorRetainedError,
     is_curator_retained,
 )
+from fused_memory.escalators.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.memory_metadata import SERVER_OWNED_KEYS, ParentHasChildrenError
-from fused_memory.middleware.mem0_update_storm_escalator import Mem0UpdateStormEscalator
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.reconciliation import (
     EventSource,

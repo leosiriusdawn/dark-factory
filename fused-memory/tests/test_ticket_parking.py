@@ -32,7 +32,6 @@ from shared.cli_invoke import AgentResult, AllAccountsCappedException
 from shared.usage_gate import PoolFrozen
 
 from fused_memory.config.schema import FusedMemoryConfig
-from fused_memory.middleware.candidate_key import normalize_title
 from fused_memory.middleware.curation_deferral import DEDUPE_SKIPPED_KEY, DeferReason
 from fused_memory.middleware.curator_types import (
     CandidateTask,
@@ -45,6 +44,7 @@ from fused_memory.middleware.task_curator import TaskCurator
 from fused_memory.middleware.task_interceptor import TaskInterceptor
 from fused_memory.middleware.ticket_store import FailOpenMode, TicketStatus, TicketStore
 from fused_memory.recon_state.event_buffer import EventBuffer
+from fused_memory.utils.candidate_key import normalize_title
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 

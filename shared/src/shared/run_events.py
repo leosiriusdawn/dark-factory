@@ -7,7 +7,11 @@ orchestrator/src/orchestrator/event_store.py::EventStore.emit.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 
 class EventType(StrEnum):
@@ -125,6 +129,19 @@ class EventType(StrEnum):
     # by evidencing the DURABLE write; persisted=False means the in-memory
     # narrowing applied but the metadata write failed (non-critical).
     set_to_plan = 'set_to_plan'
+    # One row per acquire-failure requeue in
+    # orchestrator/src/orchestrator/scheduler.py::Scheduler.handle_blast_radius_expansion,
+    # on both arms.  data: {modules: the needed lock set, requested: the
+    # additional modules the refused acquire asked for, persisted: whether the
+    # metadata.files write landed, repended: whether the pending write landed,
+    # repend_error: 'Type: message' or null, contested: {path: holder} for each
+    # persisted file whose lock key the refusal named (a holder, a sealed
+    # attempt or a parked owner), spelled by
+    # orchestrator/src/orchestrator/module_charter.py::contested_paths, as on
+    # scope_drift (task 5733)}.  repended=false is the
+    # store-unavailable arm: the locks are released and the row is left
+    # in-progress for the stranded sweep (docs/task-escalation-state-spec.md §8 E6).
+    blast_radius_requeue = 'blast_radius_requeue'
     # A writer's scope moving past its declared files, one row per boundary
     # that had something to apply; the row's phase is the workflow phase the
     # boundary ran in.  Payload: {reason, boundary, role, iteration,
@@ -437,6 +454,15 @@ class EventType(StrEnum):
     # 'duplicate_submission' / 'live_original_redrain'
     # (merge_lane/intake_buffers.py).
     merge_deduplicated = 'merge_deduplicated'
+    # A request enqueued while a DIFFERENT request holds its branch's in-flight
+    # slot, so two live requests now exist for one branch (task 10116).
+    # Emitted by orchestrator/src/orchestrator/merge_lane/intake.py::register_and_enqueue_merge_request.
+    # data: {branch, request_id, snapshot_tip, holder_request_id, holder_task_id,
+    # holder_source, holder_snapshot_tip}; a tip is null when unknown.
+    # holder_source is the registry's acquire label: 'recovery' for a
+    # journal-recovered slot, 'mcp' for both MCP-door and workflow-dispatched
+    # slots; tell same-task holders apart via holder_task_id.
+    merge_twin_enqueued = 'merge_twin_enqueued'
     # Periodic queue-depth heartbeat: emitted while items wait in the pipeline.
     # Queue-scoped (task_id=None). Payload: {depth, oldest_age_secs, head_of_line,
     # verify_in_progress}.  Closes the journalctl blind spot during long queue waits.
@@ -473,6 +499,10 @@ class EventType(StrEnum):
     # readers filter state='done'.  The three vouching_* keys (task 7810) name
     # the verify a request landed on -- its request, verified commit and host
     # -- and are null unless that verify was another request's, not its own.
+    # conflicted_paths, conflicted_paths_total and, when attributed,
+    # counterpart_task_ids are present only when the outcome carries task
+    # 7302's ConflictEvidence, in its spelling: a 'conflict', a train whose tip
+    # merge conflicted, or a needs-rebase bounce (task 5733).
     # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
     # A merge worker stop writes merge_suspended instead (task 6310); rows
     # written before that task record a restart as state 'blocked' with reason
@@ -592,6 +622,13 @@ class EventType(StrEnum):
     # known_red_arm.py's control cap writes no row and is counted in the known_red block's
     # controls.skipped_at_cap.
     control_run = 'control_run'
+    # Task 12440 (plans/rotating-merge-test-schedule-prd.md §6.3, §6.11): one row per leak-row transition
+    # (opened, classified, closed) of one known-red episode's file, written by
+    # orchestrator/src/orchestrator/merge_lane/known_red_leaks.py; data built by
+    # orchestrator/src/orchestrator/merge_test_schedule/leaks.py::leak_event_data ({transition, episode_id,
+    # file, leak_class, cause_sha, cause_task_id, detected_by, members_exposed, last_green_sha,
+    # first_red_sha}); task_id is null.
+    merge_schedule_leak = 'merge_schedule_leak'
     # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
     # difference between today's base rules and the lineage judge, at a closed site (base_choice,
     # launch, detector, death, cascade), plus not_judged and failed findings. Produced by
@@ -1002,31 +1039,45 @@ class EventType(StrEnum):
 
     # Scheduler priority overrides
     #
-    # Pin-order observation contract (decided in task 1290):
+    # Pin-event contract (task 1290, rewritten by task 14553):
     #
-    # These events are observability-only and may lag OverrideStore / MCP
-    # writes by one scheduler tick.  ``pin_queue_reordered`` fires ONLY on a
-    # pure reorder (tasks already pinned shifting position via
-    # reorder_pin_queue) and carries the complete new ordering in
-    # ``data['new_order']``.  It is intentionally NOT emitted on pin add
-    # (task_pinned) or remove (task_unpinned), since those events already
-    # fully describe the change.
+    # Every pin transition is journaled once, in the same transaction as the
+    # override write, in scheduler_overrides.db::pin_transitions, and projected
+    # exactly once into runs.db by
+    # orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector,
+    # dedup-keyed by data.mutation_id (the partial UNIQUE index
+    # idx_events_pin_mutation_id).  Each projected row's timestamp is the
+    # transition's effective_at, not the projection time.  The six projected
+    # types are IDEMPOTENT_EVENT_TYPES below; their payloads (schema_version 2)
+    # are built and decoded only by shared/src/shared/pin_vocab.py.  The
+    # authoritative current queue is still OverrideStore.get_pin_queue.
     #
-    # Consumer strategies for current pin order:
-    #   (i)  Event recomposition — task_pinned → append task_id;
-    #        task_unpinned → remove task_id;
-    #        pin_queue_reordered → replace list with new_order.
-    #   (ii) Authoritative snapshot (preferred) — call
-    #        OverrideStore.get_pin_queue(project_root) or read
-    #        snapshot.pin_queue from the scheduler's public API directly.
-    #
-    # See also: _emit_override_diff_events docstring in scheduler.py
-    # (producer side) for full rationale and example consumer code.
+    # priority_override_set / priority_override_cleared: boost and
+    #   reserve-now changes, still diffed per tick by
+    #   scheduler.py::Scheduler._emit_override_diff_events.
+    # task_pinned: a transition of kind pinned.
+    # task_unpinned: kinds unpinned and terminal_gc (terminal_gc carries
+    #   terminal_status).
+    # pin_queue_reordered: kind reordered, one row per moved task.
     priority_override_set = 'priority_override_set'
     priority_override_cleared = 'priority_override_cleared'
     task_pinned = 'task_pinned'
     task_unpinned = 'task_unpinned'
     pin_queue_reordered = 'pin_queue_reordered'
+    # pin_owner_changed: kinds owner_changed (a pin changed source) and
+    #   tombstone_cleared (an automatic source's unpinned row was deleted).
+    #   Producer: PinJournalProjector; payload: pin_vocab.JournalEntry.to_event.
+    pin_owner_changed = 'pin_owner_changed'
+    # pin_journal_checkpoint: the project's whole pin membership as of a
+    #   synced journal seq, written on the projector's first sync per process
+    #   and after a journal gap.  Scheduler-scoped (task_id=None).  Producer:
+    #   PinJournalProjector; payload: pin_vocab.PinCheckpoint.to_event.
+    pin_journal_checkpoint = 'pin_journal_checkpoint'
+    # pin_dispatch_cohort: a task dispatched while holding a pin, with that
+    #   pin's source and order at the dispatch instant.  Producer:
+    #   PinJournalProjector from scheduler_overrides.db::dispatch_pin_cohorts;
+    #   payload: pin_vocab.DispatchCohort.to_event.
+    pin_dispatch_cohort = 'pin_dispatch_cohort'
 
     # Scheduler park-and-stop pause (AFK hardening, task 1322).
     # scheduler_paused: emitted when Harness.pause_scheduler() is called
@@ -1560,3 +1611,61 @@ class EventType(StrEnum):
     # the task returns to pending with its branch and record (an uncounted
     # requeue).  Payload: {dependency: task_id, tip: sha}.
     early_start_returned = 'early_start_returned'
+    # A task whose own commits conflict when replayed onto main alone is
+    # offered only ordinary starts (plans/start-on-queued-work-prd.md 5.4),
+    # written by orchestrator/src/orchestrator/queued_work_main_conflicts.py.
+    # early_start_main_conflict — a replay_conflicts refusal was confirmed on
+    # main alone.  Payload: {tip: sha, record_base: sha | None, upstream: sha,
+    # main: sha, commit: sha, paths: [str], retry_at: float, recorded: bool};
+    # commit is the first own commit that conflicts, retry_at the epoch second
+    # the suppression lapses, and recorded whether its git-ref ledger record
+    # was written: one that was not is kept in memory only and lost at a
+    # restart.
+    early_start_main_conflict = 'early_start_main_conflict'
+    # early_start_main_conflict_lifted — that suppression ended.  Payload:
+    # {reason: 'resolved' | 'branch_gone' | 'window_elapsed', tip: sha,
+    # main: sha}, the tip and main of the verdict lifted.
+    early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'
+
+
+IDEMPOTENT_EVENT_TYPES: frozenset[EventType] = frozenset({
+    EventType.task_pinned,
+    EventType.task_unpinned,
+    EventType.pin_queue_reordered,
+    EventType.pin_owner_changed,
+    EventType.pin_journal_checkpoint,
+    EventType.pin_dispatch_cohort,
+})
+"""The event types written only through EventStore.emit_idempotent, deduplicated by data.mutation_id."""
+
+
+@dataclass(frozen=True)
+class IdempotentEvent:
+    """One row for orchestrator/src/orchestrator/event_store.py::EventStore.emit_idempotent.
+
+    The timestamp is the instant the event describes, stamped on the row as
+    written; data must carry a non-blank ``mutation_id``, the dedup key.
+    """
+
+    event_type: EventType
+    timestamp: datetime
+    task_id: str | None
+    data: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if self.event_type not in IDEMPOTENT_EVENT_TYPES:
+            raise ValueError(
+                f'IdempotentEvent: event type {self.event_type!r} is not one of '
+                f'IDEMPOTENT_EVENT_TYPES'
+            )
+        mutation_id = self.data.get('mutation_id')
+        if not isinstance(mutation_id, str) or not mutation_id.strip():
+            raise ValueError(
+                f'IdempotentEvent: data.mutation_id must be a non-blank string; '
+                f'got {mutation_id!r}'
+            )
+        if self.timestamp.tzinfo is None:
+            raise ValueError(
+                f'IdempotentEvent: timestamp must be timezone-aware; got naive '
+                f'{self.timestamp.isoformat()}'
+            )

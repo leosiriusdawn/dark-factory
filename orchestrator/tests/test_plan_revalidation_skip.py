@@ -43,6 +43,7 @@ from orchestrator.quarantine_provenance import stamp_quarantined_from
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.review_lineage import retire_quarantined_lineages
 from orchestrator.scheduler import BlastRadiusResult, files_to_modules
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
 
 pytestmark = pytest.mark.medium
@@ -950,8 +951,14 @@ async def test_architect_is_told_of_drift_when_skip_is_disabled(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    'mirror_failure', [False, RuntimeError('fused-memory down')],
-    ids=['refused', 'raises'],
+    'mirror_failure',
+    [
+        MetadataWriteFailed.refused(
+            '1', {'error': 'refused', 'error_type': 'LockCharterViolation'},
+        ),
+        MetadataWriteFailed.unreachable('1', ConnectionError('fused-memory down')),
+    ],
+    ids=['refused', 'unreachable'],
 )
 @pytest.mark.asyncio
 async def test_mirror_failure_never_fails_the_plan(
@@ -964,10 +971,7 @@ async def test_mirror_failure_never_fails_the_plan(
 
     async def _update_task(_task_id, payload, **_kwargs):
         if isinstance(payload, dict) and 'plan_text_fp' in payload:
-            if isinstance(mirror_failure, Exception):
-                raise mirror_failure
-            return mirror_failure
-        return True
+            raise mirror_failure
 
     f.update_task.side_effect = _update_task
     _confirm_plan_architect(f, monkeypatch)

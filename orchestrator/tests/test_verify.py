@@ -9152,7 +9152,7 @@ class TestRunCmdStreaming:
 class TestRunFullVerificationReuse:
     """Tests for run_full_verification reusing config._module_configs.
 
-    Guards the optimization that skips _discover_module_configs when
+    Guards the optimization that skips discover_module_configs when
     config._module_configs is already populated and project_root matches
     config.project_root.
     """
@@ -9170,9 +9170,9 @@ class TestRunFullVerificationReuse:
     async def test_reuses_populated_config_module_configs_when_root_matches(
         self, tmp_path: Path, monkeypatch
     ):
-        """run_full_verification skips _discover_module_configs when config._module_configs
+        """run_full_verification skips discover_module_configs when config._module_configs
         is already populated and the resolved project_root arg matches config.project_root."""
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         config = OrchestratorConfig(project_root=tmp_path)
         config._module_configs = {
@@ -9186,7 +9186,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9194,7 +9194,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(tmp_path, config)
 
         assert call_count == 0, (
-            f'Expected _discover_module_configs not to be called when reusing '
+            f'Expected discover_module_configs not to be called when reusing '
             f'config._module_configs; called {call_count} time(s)'
         )
         # Confirm semantic equivalence: the reused dict was actually consumed —
@@ -9214,13 +9214,13 @@ class TestRunFullVerificationReuse:
     async def test_falls_back_to_discovery_when_module_configs_empty(
         self, tmp_path: Path, monkeypatch
     ):
-        """run_full_verification calls _discover_module_configs when config._module_configs is None.
+        """run_full_verification calls discover_module_configs when config._module_configs is None.
 
         None is the sentinel meaning "discovery never ran" (the PrivateAttr default).
         With no orchestrator.yaml files under tmp_path, discovery returns {} and
         the global-fallback branch fires (run_verification once with no module_config).
         """
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         config = OrchestratorConfig(project_root=tmp_path)
         # config._module_configs left as default None (never-discovered sentinel)
@@ -9232,7 +9232,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         # No orchestrator.yaml in tmp_path → discovery returns {} → global fallback fires
         passing = self._make_passing_result()
@@ -9240,7 +9240,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(tmp_path, config)
 
         assert call_count >= 1, (
-            f'Expected _discover_module_configs to be called when config._module_configs is None '
+            f'Expected discover_module_configs to be called when config._module_configs is None '
             f'(never-discovered sentinel); called {call_count} time(s)'
         )
 
@@ -9248,9 +9248,9 @@ class TestRunFullVerificationReuse:
     async def test_falls_back_to_discovery_when_root_arg_differs(
         self, tmp_path: Path, monkeypatch
     ):
-        """run_full_verification falls back to _discover_module_configs when the project_root
+        """run_full_verification falls back to discover_module_configs when the project_root
         arg resolves to a different path than config.project_root."""
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         # Config is rooted at one directory
         config_root = tmp_path / 'config_root'
@@ -9267,7 +9267,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         # Pass a different root → resolved paths differ → must re-discover
         other_root = tmp_path / 'other_root'
@@ -9277,7 +9277,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(other_root, config)
 
         assert call_count >= 1, (
-            f'Expected _discover_module_configs to be called when project_root differs '
+            f'Expected discover_module_configs to be called when project_root differs '
             f'from config.project_root; called {call_count} time(s)'
         )
 
@@ -9295,10 +9295,10 @@ class TestRunFullVerificationReuse:
 
         RED until the sentinel is implemented (step-2 changes the guard from
         `if config._module_configs` to `if config._module_configs is not None`).
-        With the current falsy guard, {} triggers the else-branch and _discover_module_configs
+        With the current falsy guard, {} triggers the else-branch and discover_module_configs
         IS called — so call_count will be >= 1 and this assertion fails.
         """
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         config = OrchestratorConfig(project_root=tmp_path)
         # Simulate a load_config that ran discovery and found zero subprojects.
@@ -9311,7 +9311,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9319,7 +9319,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(tmp_path, config)
 
         assert call_count == 0, (
-            f'Expected _discover_module_configs NOT to be called when config._module_configs '
+            f'Expected discover_module_configs NOT to be called when config._module_configs '
             f'is {{}} (discovered-empty); called {call_count} time(s). '
             f'The reuse guard must use `is not None` to distinguish '
             f'"never discovered" (None) from "discovered, found nothing" ({{}}).'
@@ -9341,7 +9341,7 @@ class TestRunFullVerificationReuse:
         """force_rediscover=True bypasses the cached snapshot and re-walks the filesystem.
 
         Even when config._module_configs is populated (snapshot present) and the root
-        matches, passing force_rediscover=True must trigger a fresh _discover_module_configs
+        matches, passing force_rediscover=True must trigger a fresh discover_module_configs
         call — so a subproject orchestrator.yaml written after the snapshot is picked up.
 
         RED until step-4 adds the force_rediscover parameter to run_full_verification.
@@ -9349,7 +9349,7 @@ class TestRunFullVerificationReuse:
         """
         import yaml
 
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         # Populate the snapshot with only 'dashboard'
         config = OrchestratorConfig(project_root=tmp_path)
@@ -9371,7 +9371,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9379,7 +9379,7 @@ class TestRunFullVerificationReuse:
             await run_full_verification(tmp_path, config, force_rediscover=True)
 
         assert call_count >= 1, (
-            f'Expected _discover_module_configs to be called when force_rediscover=True '
+            f'Expected discover_module_configs to be called when force_rediscover=True '
             f'despite snapshot being present; called {call_count} time(s)'
         )
         # The freshly-discovered 'newmod' prefix must appear among the call args
@@ -9420,7 +9420,7 @@ class TestRunFullVerificationReuse:
         # reintroduced) — a distinct failure mode from "newmod silently snuck in".
         import yaml
 
-        from orchestrator.config import _discover_module_configs as real_discover
+        from orchestrator.config import discover_module_configs as real_discover
 
         # Populate the snapshot with only 'dashboard' — BEFORE writing the second yaml
         config = OrchestratorConfig(project_root=tmp_path)
@@ -9442,7 +9442,7 @@ class TestRunFullVerificationReuse:
             call_count += 1
             return real_discover(root)
 
-        monkeypatch.setattr('orchestrator.verify._discover_module_configs', counting_discover)
+        monkeypatch.setattr('orchestrator.verify.discover_module_configs', counting_discover)
 
         passing = self._make_passing_result()
         mock_run_verification = AsyncMock(return_value=passing)
@@ -9452,7 +9452,7 @@ class TestRunFullVerificationReuse:
 
         # Snapshot reused → no walk
         assert call_count == 0, (
-            f'Expected _discover_module_configs NOT to be called (snapshot reused); '
+            f'Expected discover_module_configs NOT to be called (snapshot reused); '
             f'called {call_count} time(s). The intentional default is snapshot-reuse; '
             f'a caller that needs fresh discovery must pass force_rediscover=True.'
         )

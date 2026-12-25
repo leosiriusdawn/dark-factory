@@ -287,7 +287,7 @@ async def build_launch_rig(
     harness._escalation_queue = queue
     harness._run_id = 'run-1'
     monkeypatch.setattr('orchestrator.harness.HAS_STEWARD', False)
-    for build in ('build_architect_prompt', 'build_implementer_prompt', 'build_debugger_prompt'):
+    for build in ('build_architect_prompt', 'build_implementer_prompt', 'build_debugger_prompt', 'build_merger_prompt'):
         setattr(harness.briefing, build, AsyncMock(return_value='Do the task.'))
     launch_rig = LaunchRig(
         harness=harness,

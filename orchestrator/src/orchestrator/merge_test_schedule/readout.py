@@ -17,6 +17,7 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
+from orchestrator.merge_test_schedule.leaks import LeakRow
 from orchestrator.merge_test_schedule.model import PRICED_CLASSES, Mode, ModelFit, RunReason
 from orchestrator.merge_test_schedule.negative_value import LIST_CAP, NegativeValueEntry
 from orchestrator.merge_test_schedule.plan import ScheduleUnavailable, is_bound_due, uncovered_moves
@@ -26,7 +27,7 @@ from orchestrator.merge_test_schedule.readout_sources import (
     ScheduleBlock,
 )
 from orchestrator.merge_test_schedule.replay import ReplayRecord
-from orchestrator.merge_test_schedule.state import LeakRow, MainMove, WouldLeakRow
+from orchestrator.merge_test_schedule.state import MainMove, WouldLeakRow
 
 __all__ = [
     'PASS_MARKS',

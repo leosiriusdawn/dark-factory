@@ -351,17 +351,16 @@ class LiveScheduler(FakeScheduler):
 
     async def update_task(
         self, task_id: str, metadata: str | dict, *, metadata_mode: MetadataMode,
-    ) -> bool:
+    ) -> None:
         await super().update_task(task_id, metadata, metadata_mode=metadata_mode)
         fields = json.loads(metadata) if isinstance(metadata, str) else metadata
         record = self.task_data.setdefault(task_id, {'id': task_id, 'metadata': {}})
         if metadata_mode == 'replace':
             record['metadata'] = dict(fields)
-            return True
+            return
         current = record.setdefault('metadata', {})
         seeding = metadata_mode == 'additive'
         current.update({k: v for k, v in fields.items() if not (seeding and k in current)})
-        return True
 
     async def get_task(self, task_id: str) -> dict | None:
         return copy.deepcopy(self.task_data.get(task_id))
@@ -620,8 +619,6 @@ def report_of(workflow: TaskWorkflow, terminal: TerminalReport) -> TaskReport:
         terminal,
         workflow.metrics,
         workflow.artifacts.get_review_cycles_total(),
-        0.0,
-        0,
         block_reason=terminal.reason,
         completed_at=COMPLETED_AT,
     )

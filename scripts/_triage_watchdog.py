@@ -15,9 +15,11 @@ controller (PRD write-triage-shadow η)".
 
 Inputs are injected: *repo_dir* is the checkout whose launcher runs and under
 which this tier's clock and last outcome live, and *log* is the caller's
-journal sink. Stdlib only, like its importer. It imports two flat siblings
-downward: _watchdog_state (the clocks) and drain_check (the fleet directory
-and the heartbeat filename, so neither has a second copy here).
+journal sink. Stdlib plus the stdlib shared leaves, like its importer, bound
+through scripts/_checkout.py. The fleet directory is C1's HEARTBEAT_DIR
+(shared/src/shared/fleet_coordination.py). It imports two flat siblings
+downward: _watchdog_state (the clocks) and drain_check (the heartbeat
+filename, so it has no second copy here).
 
 Import-resolution contract, the same as scripts/_watchdog_dashboard_parity.py's:
 this stays a flat sibling in scripts/, which a directly executed script finds
@@ -37,6 +39,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import _checkout as _checkout
 from _watchdog_state import (
     LogSink,
     atomic_write_json,
@@ -45,7 +48,8 @@ from _watchdog_state import (
     stamp_clock,
     within_min_interval,
 )
-from drain_check import heartbeat_path, resolve_fleet_dir
+from drain_check import heartbeat_path
+from shared.fleet_coordination import HEARTBEAT_DIR, resolve
 
 TRIAGE_LAUNCHER_RELPATH = os.path.join("scripts", "fused-memory-triage.sh")
 
@@ -226,7 +230,7 @@ def _watch(repo_dir: str, log: LogSink, uv_bin: str) -> dict[str, Any] | None:
     if not os.access(launcher, os.X_OK):
         log(f"write-triage watch: launcher {TRIAGE_LAUNCHER_RELPATH} is missing or not executable under {repo_dir}")
         return None
-    witnesses = fleet_renderer_witnesses(resolve_fleet_dir(), time.time(), log)
+    witnesses = fleet_renderer_witnesses(resolve(HEARTBEAT_DIR), time.time(), log)
     argv = [launcher, "watch"]
     for unit, witness in sorted((witnesses or {}).items()):
         argv += ["--renderer", f"{unit}={witness if isinstance(witness, int) else witness.value}"]

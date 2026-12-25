@@ -63,8 +63,9 @@ async def _seed(store: ScheduleStore, repo: SchedRepo, tip: str) -> ModelFit:
         store, model_fit(fit_id=0, full_run_seconds=700.0, seconds={SLOW: 700.0}), source_counts={'file_runs': 0},
     )
     await record_verdict(
-        store, None, {'A': frozenset({SLOW, FAST, EDITED}), 'tests/repo_guards': frozenset({GUARD})},
-        tip_commit=repo.head(), run_key='r0', mode=Mode.LOG, now=datetime(2026, 12, 7, tzinfo=UTC),
+        store, GitCli(repo.root, 'main'), None,
+        {'A': frozenset({SLOW, FAST, EDITED}), 'tests/repo_guards': frozenset({GUARD})},
+        tip_commit=repo.head(), run_key='r0', mode=Mode.LOG, now=datetime(2026, 12, 7, tzinfo=UTC), config=CONFIG,
     )
     await cache_guard_flags(store, GitCli(repo.root, 'main'), tip)
     for _ in range(3):

@@ -10,7 +10,9 @@ filer counts every fix task filed.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 import pytest_asyncio
 from _known_red_fakes import BookScene, ByCheckRunner, file_check, make_book
+from _main_probe_doubles import MainProbeHarness, script_bare_main
 from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import make_placeholder_future
 from shared.merge_evidence import Check, CheckKind, Evidence, FailingChecks, VerdictFacts
@@ -29,7 +32,12 @@ from orchestrator.main_probe_answer import MainProbeAnswer, MainProbeVerdict
 from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
 from orchestrator.merge_lane.culprit_scan import TreeProblem
 from orchestrator.merge_lane.known_red import ArmSource, MainRedRelease
-from orchestrator.merge_lane.known_red_arm import KnownRedHandles, LogControls
+from orchestrator.merge_lane.known_red_arm import (
+    KnownRedHandles,
+    LogControls,
+    arm_confirmed,
+    arm_from_probe,
+)
 from orchestrator.merge_lane.main_health_probe import MainHealthProbeHandles
 from orchestrator.merge_lane.root_control import FileCheck
 from orchestrator.merge_lane.types import MergeOutcome, MergeRequest, QueuedBranch
@@ -47,6 +55,7 @@ MODULE = 'pkg'
 ROOT = 'c' * 40
 MAIN = 'm' * 40
 FIX_TASK = '1001'
+LAST_GREEN = 'g' * 40
 T = file_check('t')
 NON_COLLECTING = FileCheck(Check(CheckKind.TEST, None, 'tests/test_f.py'), 'pkg/tests/test_f.py')
 
@@ -73,12 +82,13 @@ def _facts(*checks: FileCheck) -> VerdictFacts:
 class _Scene:
     """A request whose reds take the deferred probe, a book in *mode*, and an auto-heal over the book's filer."""
 
-    def __init__(self, tmp_path: Path, book: BookScene, mode: KnownRedMode) -> None:
+    def __init__(self, tmp_path: Path, book: BookScene, mode: KnownRedMode, **config_fields: Any) -> None:
         config = OrchestratorConfig(
             project_root=tmp_path, max_concurrent_tasks=1, escalate_preexisting_main_break=True,
             git=GitConfig(main_branch='main', branch_prefix='task/', remote='origin', worktree_dir='.worktrees'),
-            merge_known_red=MergeKnownRedConfig(mode=mode),
+            merge_known_red=MergeKnownRedConfig(mode=mode), **config_fields,
         )
+        self.tmp_path = tmp_path
         worktree = tmp_path / 'task-wt'
         worktree.mkdir(exist_ok=True)
         self.req = MergeRequest(
@@ -116,16 +126,41 @@ class _Scene:
     async def red(
         self, *checks: FileCheck, answer: MainProbeAnswer = MainProbeAnswer.PREEXISTING, **overrides: Any,
     ) -> MergeOutcome | MainRedRelease:
-        """One red, and every probe and control it spawned run to the end with main answering *answer*."""
-        verdict = MainProbeVerdict(answer, MAIN if answer is MainProbeAnswer.PREEXISTING else '')
+        """One red, and every probe and control it spawned run to the end with main answering *answer*.
+
+        A PREEXISTING answer says main was seen failing every one of *checks*.
+        """
+        preexisting = answer is MainProbeAnswer.PREEXISTING
+        verdict = MainProbeVerdict(
+            answer, MAIN if preexisting else '',
+            failing_on_main=frozenset().union(*(c.covered.node_ids for c in checks)) if preexisting else frozenset(),
+        )
         with patch(
             'orchestrator.merge_lane.main_health_probe.main_probe_verdict', new=AsyncMock(return_value=verdict),
         ):
             outcome = await red_verify_outcome(_red(*checks), self.context(*checks, **overrides))
             await asyncio.gather(*self.probes.background_tasks, *self.controls)
+        self._cancel_dry_runs()
+        return outcome
+
+    async def red_probed_by_main(
+        self, verify: VerifyResult, *checks: FileCheck, main: VerifyResult | None = None,
+    ) -> MergeOutcome | MainRedRelease:
+        """One red whose deferred probe is the real ``verify.main_probe_verdict``, bare main answering *main*.
+
+        With *main* None, main's answer comes from whatever the probe cache already holds.
+        """
+        harness = MainProbeHarness(self.req.config, MAIN, self.tmp_path / 'probe')
+        harness.scoped_result = main
+        with harness.patched():
+            outcome = await red_verify_outcome(verify, self.context(*checks, git_ops=harness.git_ops))
+            await asyncio.gather(*self.probes.background_tasks, *self.controls)
+        self._cancel_dry_runs()
+        return outcome
+
+    def _cancel_dry_runs(self) -> None:
         for dry_run in self.dry_runs.background_tasks:
             dry_run.cancel()
-        return outcome
 
     def entries(self) -> dict[FileCheck, Any]:
         return {entry.check: entry for entry in self.book_scene.book.open()}
@@ -135,10 +170,10 @@ class _Scene:
 async def scenes(tmp_path: Path) -> AsyncIterator[Any]:
     built: list[_Scene] = []
 
-    async def build(mode: KnownRedMode = KnownRedMode.ON) -> _Scene:
+    async def build(mode: KnownRedMode = KnownRedMode.ON, **config_fields: Any) -> _Scene:
         root = tmp_path / f'scene-{len(built)}'
         root.mkdir()
-        scene = _Scene(root, await make_book(root / 'book', mode=mode.value), mode)
+        scene = _Scene(root, await make_book(root / 'book', mode=mode.value), mode, **config_fields)
         built.append(scene)
         return scene
 
@@ -211,6 +246,65 @@ class TestAConfirmingProbeArms:
         assert (entries[NON_COLLECTING].armed_by, entries[NON_COLLECTING].collects) == (ArmSource.PROBE, False)
 
 
+V1 = file_check('v1')
+V2 = file_check('v2')
+PRINTED_V1 = 'FAILED pkg/tests/test_probe.py::test_v1 - AssertionError'
+PRINTED_V2 = 'FAILED pkg/tests/test_probe.py::test_v2 - AssertionError'
+PROBE_ARM_DEFECT = 'followup:15225:ec36ee048080aa07'
+HOOK_RAISED = 'the confirmed main-break hook raised'
+
+
+def _signature_red() -> VerifyResult:
+    """A merge red failing V1 then V2 with no junit ids, so the merge-role probe compares signatures."""
+    return replace(
+        _red(V1, V2), test_output=f'{PRINTED_V1}\n{PRINTED_V2}\n2 failed in 1.00s\n', cause_hint=PRINTED_V1,
+        failing_test_ids=None, failing_test_ids_by_module=None,
+    )
+
+
+MAIN_FAILING_V1 = VerifyResult(
+    passed=False, test_output=f'{PRINTED_V1}\n1 failed in 1.00s\n', lint_output='', type_output='',
+    summary='Failures: main', cause_hint=PRINTED_V1, category='test_failure',
+)
+
+
+@pytest.mark.medium
+class TestAProbeArmsOnlyWhatMainFailed:
+    """A red whose first failure is main's and whose second is its own arms only main's (K1, PRD §6.13).
+
+    Medium: the real probe's record sink reads main's commit time with ``git show``.
+    """
+
+    @pytest.mark.defect(PROBE_ARM_DEFECT)
+    async def test_a_fresh_signature_probe_arms_only_the_check_main_printed_failing(self, scenes) -> None:
+        scene = await scenes(verify_admission_enabled=False)
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+
+        outcome = await scene.red_probed_by_main(_signature_red(), V1, V2, main=MAIN_FAILING_V1)
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        entries = scene.entries()
+        assert V2 not in entries
+        assert (entries[V1].armed_by, entries[V1].first_red_sha, entries[V1].fix_task_id) == (
+            ArmSource.PROBE, MAIN, FIX_TASK,
+        )
+
+    @pytest.mark.defect(PROBE_ARM_DEFECT)
+    async def test_a_signature_cache_hit_confirms_but_arms_nothing(self, scenes, caplog) -> None:
+        caplog.set_level(logging.WARNING, logger='orchestrator.merge_lane')
+        scene = await scenes(verify_admission_enabled=False)
+        scene.runner.problem = TreeProblem.OVER_BUDGET
+        red = _signature_red()
+        script_bare_main(red, fails=True, main_sha=MAIN)
+
+        outcome = await scene.red_probed_by_main(red, V1, V2)
+
+        assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
+        assert len(scene.book_scene.filer.breaks) == 1
+        assert scene.entries() == {}
+        assert HOOK_RAISED not in caplog.text, 'the PROBE arm ran and chose to arm nothing'
+
+
 class TestNothingArmsWithoutAConfirmation:
     async def test_a_probe_answering_not_main_arms_nothing(self, scenes) -> None:
         scene = await scenes()
@@ -230,3 +324,44 @@ class TestNothingArmsWithoutAConfirmation:
         assert isinstance(outcome, MergeOutcome) and outcome.status == 'blocked'
         assert scene.entries() == {}
         assert len(scene.book_scene.filer.breaks) == 1
+
+
+class TestArmConfirmed:
+    """The collects split every confirmed arm shares, called directly on a book (task 12440)."""
+
+    async def test_an_audit_arm_records_its_source_commit_and_last_green(self, tmp_path) -> None:
+        scene = await make_book(tmp_path)
+
+        await arm_confirmed(
+            scene.book, (T, NON_COLLECTING), MAIN, source=ArmSource.AUDIT, last_green_sha=LAST_GREEN,
+        )
+
+        entries = {entry.check: entry for entry in scene.book.open()}
+        assert {check: entry.collects for check, entry in entries.items()} == {T: True, NON_COLLECTING: False}
+        assert all(
+            (entry.armed_by, entry.first_red_sha, entry.last_green_sha, entry.fix_task_id)
+            == (ArmSource.AUDIT, MAIN, LAST_GREEN, None)
+            for entry in entries.values()
+        )
+
+    async def test_arm_from_probe_still_arms_with_probe_and_its_fix_task(self, tmp_path) -> None:
+        scene = await make_book(tmp_path)
+
+        verdict = MainProbeVerdict(MainProbeAnswer.PREEXISTING, MAIN, failing_on_main=T.covered.node_ids)
+
+        await arm_from_probe(scene.book, (T,), verdict, FIX_TASK)
+
+        (entry,) = scene.book.open()
+        assert (entry.check, entry.armed_by, entry.fix_task_id, entry.first_red_sha, entry.last_green_sha) == (
+            T, ArmSource.PROBE, FIX_TASK, MAIN, None,
+        )
+
+    async def test_arm_from_probe_arms_nothing_main_was_not_seen_failing(self, tmp_path) -> None:
+        scene = await make_book(tmp_path)
+        verdict = MainProbeVerdict(
+            MainProbeAnswer.PREEXISTING, MAIN, failing_on_main=frozenset({'pkg/tests/test_other.py::test_x'}),
+        )
+
+        await arm_from_probe(scene.book, (T, NON_COLLECTING), verdict, FIX_TASK)
+
+        assert scene.book.open() == ()

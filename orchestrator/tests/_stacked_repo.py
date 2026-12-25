@@ -44,6 +44,26 @@ The rebased-edge scene (:func:`build_rebased_edge_scene`, task 14988), oldest fi
           (``merged_main``); then n2 adds h.txt
 With ``leave_one_commit_off=True``, only r1 is cherry-picked, so r2
 (``r_left_off``) has no patch-equivalent on main.
+
+The replay scenes (task 14698) each give a branch whose own commits are
+replayed onto main after an upstream, as a :class:`ReplayScene`.  Every one
+starts from main M0 plus f.py, and main last rewrites f.py:
+  conflicting:      task/A: a1 rewrites f.py
+  reverted line:    task/B: b1 rewrites f.py's line X, b2 puts it back (the
+                    task 12427 shape: the whole tip merges clean onto main)
+  borrowed:         task/P: p1 rewrites f.py; task/D from p1: d1 adds d.txt,
+                    the stack-base ledger names p1, the upstream is p1
+  picked:           task/C: c1 rewrites f.py's line X; main moves, picks c1,
+                    then rewrites line X itself
+  merge only:       task/E: merges main (which added m1.txt), rewriting f.py
+                    in the merge commit itself
+  clean:            task/K: ``own_commits`` commits, each adding its own file
+  built base:       task/P: p1 adds p.txt; base: build_base(main, [P's tip]),
+                    its edge recorded; task/D created on the base: d1 writes
+                    ``own`` (by default it edits p.txt); main last writes
+                    ``main_writes`` (by default f.py); the upstream is the base
+                    (task 15310)
+The merged-main scene is one too (:func:`build_merged_main_replay`).
 """
 
 from __future__ import annotations
@@ -175,6 +195,26 @@ def fail_git_calls_starting(monkeypatch: pytest.MonkeyPatch, where: Path, prefix
     each matched call, so a test can tell the shim was reached."""
     fail_git(monkeypatch, where / 'bin', f'{prefix}*')
     return where / 'bin' / 'matched'
+
+
+class FailingGitRunner:
+    """The real git runner, in process: every call is appended to
+    :attr:`calls`, and while :attr:`failing` is non-empty a call whose
+    arguments start with it answers rc 128 without running."""
+
+    def __init__(self, *failing: str) -> None:
+        self.failing: tuple[str, ...] = failing
+        self.calls: list[list[str]] = []
+
+    async def __call__(self, cmd: list[str], cwd: Path | None = None) -> tuple[int, str, str]:
+        self.calls.append(list(cmd))
+        if self.failing and tuple(cmd[1:1 + len(self.failing)]) == self.failing:
+            return 128, '', 'fatal: injected failure'
+        return await _run(cmd, cwd=cwd)
+
+    def count(self, subcommand: str) -> int:
+        """How many calls ran git *subcommand*."""
+        return sum(1 for cmd in self.calls if cmd[1] == subcommand)
 
 
 @dataclass(frozen=True)
@@ -418,3 +458,137 @@ async def build_rebased_edge_scene(
         r_left_off=r_tip if leave_one_commit_off else None,
         merged_main=merged_main, n_tip=n_tip,
     )
+
+
+F_FILE = 'f.py'
+_LINES = 'one\n{}\nthree\n'
+
+
+@dataclass(frozen=True)
+class ReplayScene:
+    """task/<name>'s commits after ``upstream``, to be replayed onto ``main``
+    (module docstring).  ``own_commits`` are the commits the builder made on
+    the branch, oldest first, merges included."""
+
+    git_ops: GitOps
+    name: str
+    main: str
+    upstream: str
+    tip: str
+    own_commits: tuple[str, ...]
+
+    @property
+    def root(self) -> Path:
+        return self.git_ops.project_root
+
+    @property
+    def branch(self) -> str:
+        return f'task/{self.name}'
+
+    @property
+    def worktree(self) -> Path:
+        return self.git_ops.worktree_base / self.name
+
+    @property
+    def ledger(self) -> StackBaseLedger:
+        return ledger_of(self.git_ops)
+
+
+async def _main_rewrites(root: Path, content: str) -> str:
+    return await commit_files(root, {F_FILE: content}, 'main rewrites f.py')
+
+
+async def build_conflicting_replay(git_ops: GitOps, *, name: str = 'A') -> ReplayScene:
+    root = git_ops.project_root
+    await commit_files(root, {F_FILE: 'a\n'}, 'main writes f.py')
+    wt = await add_worktree(git_ops, name, 'main')
+    own = await commit_files(wt, {F_FILE: 'own\n'}, f'{name.lower()}1: rewrite f.py')
+    main = await _main_rewrites(root, 'main\n')
+    return ReplayScene(git_ops, name, main=main, upstream=main, tip=own, own_commits=(own,))
+
+
+async def build_reverted_line_replay(git_ops: GitOps) -> ReplayScene:
+    root = git_ops.project_root
+    await commit_files(root, {F_FILE: _LINES.format('X')}, 'main writes f.py')
+    wt = await add_worktree(git_ops, 'B', 'main')
+    first = await commit_files(wt, {F_FILE: _LINES.format('own')}, 'b1: rewrite line X')
+    tip = await commit_files(wt, {F_FILE: _LINES.format('X')}, 'b2: put line X back')
+    main = await _main_rewrites(root, _LINES.format('main'))
+    return ReplayScene(git_ops, 'B', main=main, upstream=main, tip=tip, own_commits=(first, tip))
+
+
+async def build_borrowed_conflict_replay(git_ops: GitOps) -> ReplayScene:
+    root = git_ops.project_root
+    await commit_files(root, {F_FILE: 'a\n'}, 'main writes f.py')
+    p_wt = await add_worktree(git_ops, 'P', 'main')
+    borrowed = await commit_files(p_wt, {F_FILE: 'p\n'}, 'p1: rewrite f.py')
+    d_wt = await add_worktree(git_ops, 'D', borrowed)
+    tip = await commit_files(d_wt, {D_FILE: 'd\n'}, 'd1: own work')
+    await ledger_of(git_ops).record('task/D', borrowed)
+    main = await _main_rewrites(root, 'main\n')
+    return ReplayScene(git_ops, 'D', main=main, upstream=borrowed, tip=tip, own_commits=(tip,))
+
+
+async def build_picked_replay(git_ops: GitOps) -> ReplayScene:
+    root = git_ops.project_root
+    await commit_files(root, {F_FILE: _LINES.format('X')}, 'main writes f.py')
+    wt = await add_worktree(git_ops, 'C', 'main')
+    own = await commit_files(wt, {F_FILE: _LINES.format('own')}, 'c1: rewrite line X')
+    await commit_files(root, {'moved.txt': 'moved\n'}, 'main moves, so the pick is a new sha')
+    await git(root, 'cherry-pick', own)
+    main = await _main_rewrites(root, _LINES.format('main'))
+    return ReplayScene(git_ops, 'C', main=main, upstream=main, tip=own, own_commits=(own,))
+
+
+async def build_merge_only_replay(git_ops: GitOps) -> ReplayScene:
+    root = git_ops.project_root
+    await commit_files(root, {F_FILE: 'a\n'}, 'main writes f.py')
+    wt = await add_worktree(git_ops, 'E', 'main')
+    await commit_files(root, {'m1.txt': 'm1\n'}, 'main advances')
+    await git(wt, 'merge', '--no-ff', '--no-commit', 'main')
+    (wt / F_FILE).write_text('merged\n')
+    await git(wt, 'add', '--', F_FILE)
+    await git(wt, 'commit', '--no-edit')
+    merge = await rev_parse(wt, 'HEAD')
+    main = await _main_rewrites(root, 'main\n')
+    return ReplayScene(git_ops, 'E', main=main, upstream=main, tip=merge, own_commits=(merge,))
+
+
+async def build_clean_replay(git_ops: GitOps, *, own_commits: int = 2) -> ReplayScene:
+    root = git_ops.project_root
+    await commit_files(root, {F_FILE: 'a\n'}, 'main writes f.py')
+    wt = await add_worktree(git_ops, 'K', 'main')
+    own = [
+        await commit_files(wt, {f'own{n}.txt': f'{n}\n'}, f'k{n}: own work')
+        for n in range(own_commits)
+    ]
+    main = await _main_rewrites(root, 'main\n')
+    return ReplayScene(git_ops, 'K', main=main, upstream=main, tip=own[-1], own_commits=tuple(own))
+
+
+async def build_merged_main_replay(git_ops: GitOps) -> ReplayScene:
+    """The merged-main scene as a replay scene: the upstream is its recorded
+    base, and its own commits are n1, its merge of main, and n2."""
+    scene = await build_merged_main_scene(git_ops)
+    own = tuple([await rev_parse(scene.root, f'{scene.n_tip}~{n}') for n in (2, 1, 0)])
+    return ReplayScene(
+        git_ops, 'N', main=await rev_parse(scene.root, 'main'), upstream=scene.base,
+        tip=scene.n_tip, own_commits=own,
+    )
+
+
+async def build_built_base_replay(
+    git_ops: GitOps, *, kind: EdgeKind = EdgeKind.DEPENDENCY,
+    own: dict[str, str] | None = None, main_writes: dict[str, str] | None = None,
+) -> ReplayScene:
+    """The built-base scene (module docstring): D's own work sits on a base
+    whose one edge, of *kind*, is P's tip."""
+    root = git_ops.project_root
+    await commit_files(root, {F_FILE: 'a\n'}, 'main writes f.py')
+    p_wt = await add_worktree(git_ops, 'P', 'main')
+    p_tip = await commit_files(p_wt, {P_FILE: 'p\n'}, 'p1: write p.txt')
+    base = await build_base_on_main(git_ops, BaseEdge('P', p_tip, kind))
+    d_wt = await create_stacked_worktree(git_ops, 'D', base)
+    tip = await commit_files(d_wt, own or {P_FILE: 'd\n'}, 'd1: own work')
+    main = await commit_files(root, main_writes or {F_FILE: 'main\n'}, 'main writes last')
+    return ReplayScene(git_ops, 'D', main=main, upstream=base, tip=tip, own_commits=(tip,))

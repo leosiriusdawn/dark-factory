@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from _orch_helpers import pydantic_spec
+from _workflow_helpers import FakeMetadataBackend, assert_escalated_naming_the_lost_counter
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.workflow import TaskWorkflow, WorkflowOutcome
@@ -505,3 +506,17 @@ async def test_backend_wins_on_collision(tmp_path: Path):
     assert persisted.get('memory_hints') == {'entities': ['NEW']}, (
         f'Backend value must win on collision; got {persisted.get("memory_hints")!r}'
     )
+
+
+
+@pytest.mark.asyncio
+async def test_a_refused_counter_write_escalates_to_human(tmp_path: Path):
+    """Boundary row 7: a store that refuses the no-plan counter write is a lost increment."""
+    f = _make(project_root=tmp_path, main_sha='SHA-A')
+    backend = FakeMetadataBackend.refusing('99')
+    f.update_task.side_effect = backend.update_task
+
+    outcome = await f.wf._handle_no_plan_failure('no plan', detail='')
+
+    assert outcome == WorkflowOutcome.BLOCKED
+    assert_escalated_naming_the_lost_counter(f.mark_blocked, backend, 'no-plan cycle counter')

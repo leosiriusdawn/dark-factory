@@ -22,7 +22,6 @@ import logging
 import math
 import os
 import re
-import shutil
 import time
 import traceback
 import uuid
@@ -65,6 +64,7 @@ from orchestrator.git_ops import (
     _run,
 )
 from orchestrator.guard_state import PersistentSet, guard_path
+from orchestrator.host_disk import volume_free_bytes
 from orchestrator.log_coalesce import ExponentialLogCoalescer
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.main_health_fix_owner import (
@@ -77,7 +77,7 @@ from orchestrator.main_health_fix_owner import (
 from orchestrator.main_probe_turns import MainProbeTurns
 from orchestrator.merge_evidence_config import MergeEvidenceConfig
 from orchestrator.merge_lane.batch_rule import Candidate, Caps, Kind, RulePlan, plan_members
-from orchestrator.merge_lane.batch_state import AloneReason, BatchState
+from orchestrator.merge_lane.batch_state import AloneReason, BatchState, EntryVerdict
 from orchestrator.merge_lane.cas_cursor import (
     CasCursor,
     CasExhausted,
@@ -222,6 +222,7 @@ from orchestrator.merge_lane.ports import (
     ClockPort,
     ContainmentPredicate,
     EscalationPort,
+    FreeSpaceProbe,
     MergeFinalizedSink,
     ProductionClock,
     ProductionVerifier,
@@ -266,7 +267,7 @@ from orchestrator.merge_lane.reverify_gate_decision import (
 )
 from orchestrator.merge_lane.root_control import run_control
 from orchestrator.merge_lane.rule_rates import RateWindow
-from orchestrator.merge_lane.scan_lane import EntryVerdict, ScanProbe, ScanQueue, ScanRunner
+from orchestrator.merge_lane.scan_lane import ScanProbe, ScanQueue, ScanRunner
 from orchestrator.merge_lane.screen import Bounce, ScreenPort, ScreenSite, screen_or_proceed
 from orchestrator.merge_lane.shadow import (
     _maybe_schedule_shadow_compare,
@@ -398,6 +399,7 @@ from orchestrator.verify_runner import (
     RunnerUnavailable,
     VerifyRunner,
 )
+from orchestrator.warm_base_pin_alarm import WarmBasePinAlarm
 
 if TYPE_CHECKING:
     from orchestrator.config import ModuleConfig, OrchestratorConfig
@@ -655,6 +657,8 @@ async def _ensure_verify_disk_space(
     min_free_bytes: int,
     task_id: str,
     keep_worktrees: Collection[Path] | None = None,
+    *,
+    free_space_probe: FreeSpaceProbe,
 ) -> str | None:
     """Pre-verify disk guard.  Returns a blocked-reason string (prefixed with
     ``TRANSIENT_INFRA_REASON_PREFIX``) when free space on *merge_wt*'s volume
@@ -664,7 +668,7 @@ async def _ensure_verify_disk_space(
     proceed with verify (either there was already enough space, or pruning
     freed enough).
 
-    Fails open: any ``shutil.disk_usage`` ``OSError`` returns ``None``.  A
+    Fails open: any ``OSError`` from *free_space_probe* returns ``None``.  A
     merge must never be blocked because we couldn't stat the volume — the
     post-verify ENOSPC retry/escalate path is the backstop for builds that
     pass this guard (≥ threshold free) but still exhaust the disk mid-run.
@@ -676,10 +680,10 @@ async def _ensure_verify_disk_space(
     """
     gib = 1024**3
     try:
-        free = shutil.disk_usage(merge_wt).free
+        free = free_space_probe(merge_wt)
     except OSError as exc:
         logger.warning(
-            'Task %s: pre-verify disk guard: disk_usage(%s) failed (%s); '
+            'Task %s: pre-verify disk guard: free-space probe of %s failed (%s); '
             'failing open (proceeding with verify)',
             task_id, merge_wt, exc,
         )
@@ -694,10 +698,10 @@ async def _ensure_verify_disk_space(
     keep = {merge_wt, *(keep_worktrees or ())}
     pruned = await git_ops.prune_stale_merge_worktrees(keep=keep)
     try:
-        free = shutil.disk_usage(merge_wt).free
+        free = free_space_probe(merge_wt)
     except OSError as exc:
         logger.warning(
-            'Task %s: pre-verify disk guard: post-prune disk_usage(%s) failed '
+            'Task %s: pre-verify disk guard: post-prune free-space probe of %s failed '
             '(%s); failing open (proceeding with verify)',
             task_id, merge_wt, exc,
         )
@@ -726,6 +730,7 @@ PRODUCTION_VERIFIER: ProductionVerifier = ProductionVerifier(
     disk_guard=lambda: _ensure_verify_disk_space,
     cold_shadow_verify=lambda: _run_cold_shadow_verify,
     dry_run=lambda: run_dry_run_unblock,
+    free_space_probe=volume_free_bytes,
 )
 PRODUCTION_CLOCK: ClockPort = ProductionClock(
     content_mtime=lambda: newest_content_mtime, cpu_ticks=lambda: verify_tree_cpu_ticks,
@@ -4804,6 +4809,20 @@ _VERIFY_PHASES = frozenset({
     ItemLifecycleState.GATE_REVERIFY.value,
     ItemLifecycleState.FINALIZING.value,
 })
+# Statuses with which an entry's own verify settled its request: re-queued
+# (operator halt, or released unblamed past a known-red check) or dropped
+# (tasks 4582, 4151).
+_VERIFY_SETTLED_STATUSES = frozenset({
+    InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE, InflightStatus.DROPPED,
+})
+
+
+def _settled_by_own_verify(entry: InflightEntry, finished: InflightStatus | None) -> bool:
+    """The entry's own verify already requeued, released or dropped its request
+    (tasks 4582, 4151), so a teardown must dispose of the entry and not re-park it."""
+    return entry.vacated or finished in _VERIFY_SETTLED_STATUSES
+
+
 # Outcome of a coalesce train dissolved, unstarted, by an admission halt.
 _COALESCE_DISSOLVED_REASON = (
     'Coalesce train dissolved before its verify started (restart-drain '
@@ -5228,7 +5247,10 @@ class SpeculativeMergeWorker:
         # The known-red book (task 12435): its detached controls run in the worker's background set.
         self._known_red: KnownRedHandles | None = known_red_handles(
             known_red_book, self._background_tasks, run=root_control_run,
-            prefetch=known_red_prefetch, scanning=lambda: self._scan_queue.scanning,
+            prefetch=known_red_prefetch,
+            would_scan=lambda own_members, facts, tree, result: self._scan_queue.would_scan(
+                own_members, facts, tree, result,
+            ),
         )
         self._main_probe_turns = MainProbeTurns()
         self._dry_run_handles = DryRunInvestigationHandles(
@@ -5261,6 +5283,7 @@ class SpeculativeMergeWorker:
         self._verifier: VerifyPort = verifier
         self._clock: ClockPort = clock
         self._escalation: EscalationPort = escalation_port(escalation_queue)
+        self._warm_base_pin_alarm = WarmBasePinAlarm(escalation_queue)
         self._phantom_heads = PhantomHeadMonitor()
         self._finalize_running: set[str] = set()
         # Alone, cleared, released and in scan, per request (task 11051,
@@ -5280,6 +5303,7 @@ class SpeculativeMergeWorker:
             wake=lambda: self._resume_signal.set(),
             spawn_probe=self._spawn_scan_probe,
             background_tasks=self._background_tasks,
+            known_red_book=lambda: None if self._known_red is None else self._known_red.book,
         )
         self._task_metadata: TaskMetadataPort = task_metadata_port(scheduler)
         # Shared done_evidence_stale sink (task 2677): injected BY REFERENCE
@@ -5333,6 +5357,7 @@ class SpeculativeMergeWorker:
                 escalation_queue=lambda: self._escalation_queue,
                 on_unavailable=lambda name, exc: self.bench_unavailable_runner(name, exc),
                 halted=lambda: self._new_work_halted(),
+                on_promote_decision=self._warm_base_pin_alarm.observe,
             ),
         )
         # Durable landed-row journal (task 2153 / W1 α): survives until the
@@ -5678,9 +5703,8 @@ class SpeculativeMergeWorker:
             assert_merger_owns=lambda structure: self._assert_single_writer(
                 self._merger_task, structure,
             ),
-            is_reserved=lambda rid: (
-                self._chain_reservations.holds(rid) or self._batch_state.in_scan(rid)
-            ),
+            is_chain_reserved=lambda rid: self._chain_reservations.holds(rid),
+            is_in_scan=lambda rid: self._batch_state.in_scan(rid),
             task_priority=task_priority,
             finalized_sink=shadow_coordinator,
             on_outcome=lambda request: self._note_outcome(request),
@@ -6707,11 +6731,7 @@ class SpeculativeMergeWorker:
                 quarantine_divergent=self._host_quarantine.quarantine_divergent,
                 halt_hook=lambda reason: self.operator_halt(reason),
                 dry_run_handles=lambda: self._dry_run_handles,
-                main_health_probe=lambda: MainHealthProbeHandles(
-                    background_tasks=self._background_tasks,
-                    auto_heal=self._auto_heal_main_health_deferred,
-                    probe_turns=self._main_probe_turns,
-                ),
+                main_health_probe=self._main_health_probe_handles,
                 known_red=lambda: self._known_red,
             ),
             custody=DispatchCustody(
@@ -7286,11 +7306,10 @@ class SpeculativeMergeWorker:
         """*req* is no train, no other round owns it, its outcome is undecided, and it may verify chained."""
         return (
             not isinstance(req, GroupMergeRequest)
-            and not self._chain_reservations.holds(req.request_id)
+            and not self._intake.is_hidden(req.request_id)
             and req.request_id not in self._coalescing_ids
             and not req.result.done()
             and not self._batch_state.alone(req.request_id)
-            and not self._batch_state.in_scan(req.request_id)
         )
 
     def _newest_frozen_commit(self) -> str | None:
@@ -11763,9 +11782,8 @@ class SpeculativeMergeWorker:
             and req.lane == 'normal'
             and not req.result.done()
             and not req.result.cancelled()
-            and not self._chain_reservations.holds(req.request_id)
+            and not self._intake.is_hidden(req.request_id)
             and not self._batch_state.alone(req.request_id)
-            and not self._batch_state.in_scan(req.request_id)
         ]
 
         # Guard: need at least 2 candidates to form a train.
@@ -13431,10 +13449,10 @@ class SpeculativeMergeWorker:
                     for _entry in _downstream:
                         try:
                             # Default (non-shutdown-defensive) teardown; the
-                            # status peek detects REQUEUED (operator halt):
-                            # the request is already back on _queue via the
-                            # abort-poll, so it must not be re-parked, to avoid
-                            # a duplicate re-dispatch.
+                            # status peek finds a request its own verify already
+                            # settled: back on _queue (halt or release), or
+                            # dropped and retired (sole-waiter abandon).
+                            # Neither may be re-parked.
                             _entry_status = await self._tear_down_inflight_entry(
                                 _entry, VerifyCancelCause.CASCADE,
                             )
@@ -13443,7 +13461,7 @@ class SpeculativeMergeWorker:
                             # is freed on a skip path below, or stays with the
                             # parked item, or moves to its replacement's claim
                             # (plans/merge-lane-policy-prd.md D1).
-                            if _entry_status in (InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE):
+                            if _settled_by_own_verify(_entry, _entry_status):
                                 await self._discard_entry_merge_wt(_entry)
                                 self._free_entry_permit(_entry)
                                 continue
@@ -14095,14 +14113,18 @@ class SpeculativeMergeWorker:
         self._lineage_shadow.on_verdict(verdict)
         return self._scan_queue.note_verdict(verdict)
 
+    def _main_health_probe_handles(self) -> MainHealthProbeHandles:
+        """What a deferred main-health probe needs from the worker, read as it stands now."""
+        return MainHealthProbeHandles(
+            background_tasks=self._background_tasks,
+            auto_heal=self._auto_heal_main_health_deferred,
+            probe_turns=self._main_probe_turns,
+        )
+
     def _spawn_scan_probe(self, probe: ScanProbe) -> None:
         """The deferred main-health probe for a scanned batch's owner whose root failed."""
         spawn_main_health_probe(
-            MainHealthProbeHandles(
-                background_tasks=self._background_tasks,
-                auto_heal=self._auto_heal_main_health_deferred,
-                probe_turns=self._main_probe_turns,
-            ),
+            self._main_health_probe_handles(),
             self._git_ops, probe.owner, probe.result,
             escalation_queue=self._escalation_queue, event_store=self._event_store,
             origin_is_local=probe.origin_is_local,
@@ -15508,9 +15530,7 @@ class SpeculativeMergeWorker:
             # REQUEUED -> idempotent bounce to QUEUED, guarded on a non-vacated
             # entry and on VERIFYING so a merger-loop-raced requeue already past
             # QUEUED, or a re-dispatched incarnation, is left alone.
-            if vr is not None and vr.status in (
-                InflightStatus.DROPPED, InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE,
-            ):
+            if vr is not None and vr.status in _VERIFY_SETTLED_STATUSES:
                 _cancel_release = True
                 # abandon / operator-halt / deep-tip non-adoption → chain stale.
                 #
@@ -16176,7 +16196,8 @@ class SpeculativeMergeWorker:
             )
             # Which landings promote, and when:
             # orchestrator/src/orchestrator/git_ops.py::GitOps::promote_warm_base_if_due.
-            await self._git_ops.promote_warm_base_if_due(merge_wt, candidate.built_commit)
+            decision = await self._git_ops.promote_warm_base_if_due(merge_wt, candidate.built_commit)
+            await self._warm_base_pin_alarm.observe(decision, candidate.built_commit)
         # ── task 3186 (PRD δ): THE IN-ORDER CAS WALK ────────────
         # Chain item #1 (this entry) is now on main; I2..Ik follow,
         # in order, on the SAME tip verdict's authority.  Placed
@@ -16375,7 +16396,9 @@ class SpeculativeMergeWorker:
         behind it to re-anchor at its own dispatch (plans/merge-lane-policy-prd.md
         D3).  ``_inflight`` is empty on return, so no head-failure cascade runs.
         The head's task is marked un-chained, so its re-verify covers its own
-        rebased tree alone, a dispatch-time re-merge included (D3).
+        rebased tree alone, a dispatch-time re-merge included (D3).  A request
+        already alone keeps its alone entry, so a block of its rebased head
+        still releases the rest of its red set.
 
         False when the head did not dispatch: its request was cancelled while
         the gate ran (:meth:`_retire_if_cancelled_during_gate`), or
@@ -16396,9 +16419,10 @@ class SpeculativeMergeWorker:
             candidate, rebased_sha=gate.rebased_sha, rebased_onto=gate.rebased_onto,
             merge_wt=merge_wt, cap_permit=self._merge_ahead_ledger.try_acquire(),
         )
-        self._batch_state.verify_alone(
-            [req.request_id], red_set=None, reason=AloneReason.REBASED_HEAD, scanning=False,
-        )
+        if not self._batch_state.alone(req.request_id):
+            self._batch_state.verify_alone(
+                [req.request_id], red_set=None, reason=AloneReason.REBASED_HEAD, scanning=False,
+            )
         self._note_transition(
             req.request_id, ItemLifecycleState.GATE_REVERIFY,
             ItemLifecycleState.REDISPATCH_PARKED, live_obj=head,
@@ -16528,7 +16552,7 @@ class SpeculativeMergeWorker:
         self, entry: InflightEntry, main_sha: str,
     ) -> SpeculativeItem | None:
         status = await self._tear_down_inflight_entry(entry, VerifyCancelCause.GATE_REANCHOR)
-        if entry.vacated or status in (InflightStatus.REQUEUED, InflightStatus.MAIN_RED_RELEASE):
+        if _settled_by_own_verify(entry, status):
             await self._discard_entry_merge_wt(entry)
             self._free_entry_permit(entry)
             return None

@@ -54,16 +54,17 @@ from __future__ import annotations
 # here (amendment: reviewer_comprehensive flagged this coupling as
 # low-priority test-infra debt).
 import asyncio  # noqa: F401
+import enum
 import json
 import logging
-import math
+import os
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from shared.proc_liveness import pid_alive
+from shared.fleet_coordination import WATCH_CLOSURE, Tier, classify, describe
 
 if TYPE_CHECKING:
     from orchestrator.event_store import EventStore
@@ -76,39 +77,13 @@ from orchestrator.streaks import StreakCounter
 
 logger = logging.getLogger(__name__)
 
-
-# ---------------------------------------------------------------------------
-# Fleet-deploy clock path (task 2396, fleet-redeploy β) — single source of
-# truth
-# ---------------------------------------------------------------------------
-
-# Relative path (from project_root) of the shared fleet-deploy clock file:
-# the coordinator's own last-fire-wall persistence AND (as of task 2396) the
-# file restart-all-orchestrators.sh stamps on a verified-fresh fleet restart
-# and scripts/orchestrator-watchdog.py reads to gate its staleness backstop.
-# An interim copy of shared/src/shared/fleet_coordination.py::FLEET_DEPLOY_CLOCK,
-# pinned to it by tests/scripts/test_orchestrator_watchdog.py::
-# test_interim_copies_match_fleet_coordination until S24 gamma replaces it.
-FLEET_DEPLOY_CLOCK_RELPATH = 'data/orchestrator/last_redeploy_orchestrator.json'
-
-# Relative path (from project_root) of the IN-FLIGHT fleet-redeploy lease
-# (task 4755). The clock above records when a sweep last FINISHED, which says
-# nothing while one is still running; this file is written by
-# restart-all-orchestrators.sh for exactly as long as its sweep lasts, and
-# removed on every exit path a shell can catch.
-#
-# An interim copy of shared/src/shared/fleet_coordination.py::REDEPLOY_LEASE,
-# pinned to it by tests/scripts/test_orchestrator_watchdog.py::
-# test_interim_copies_match_fleet_coordination until S24 gamma replaces it.
-FLEET_LEASE_RELPATH = 'data/orchestrator/fleet_redeploy_lease.json'
-
-# How old a lease may be before its readers stop believing it. The default of
-# orchestrator.config's orchestrator_restart_lease_max_age_secs; a --drain sweep
-# is fitted under it at scripts/restart-all-orchestrators.sh::DRAIN_SWEEP_VERIFY_MAX_WAIT_SECS.
-# A lease leaked by a SIGKILLed
-# sweep (whose EXIT trap cannot run, by construction) therefore delays at most
-# ONE redeploy window and can never wedge the fleet.
-DEFAULT_FLEET_LEASE_MAX_AGE_SECS = 14400.0
+# Task 4823's clock provenance, mirroring df_pytest_isolation.py's
+# CLOCK_PROVENANCE_SOURCE_KEY, CLOCK_PROVENANCE_SESSION_KEY and
+# PYTEST_SESSION_TOKEN_ENV as scripts/_watchdog_state.py does; pinned together
+# by orchestrator/tests/test_service_restart.py.
+_CLOCK_PROVENANCE_SOURCE_KEY = 'source'
+_CLOCK_PROVENANCE_SESSION_KEY = 'pytest_session'
+_PYTEST_SESSION_TOKEN_ENV = 'DF_PYTEST_SESSION_ID'
 
 
 # ---------------------------------------------------------------------------
@@ -137,90 +112,6 @@ def diff_touches_watched_paths(
             if path == prefix or path.startswith(boundary):
                 return True
     return False
-
-
-# ---------------------------------------------------------------------------
-# In-flight fleet-redeploy lease reader (task 4755)
-# ---------------------------------------------------------------------------
-
-def lease_is_live(path: Path | None, *, now: float, max_age_secs: float) -> bool:
-    """Whether a fleet-redeploy sweep is holding the lease at *path* right now.
-
-    Liveness requires BOTH that the recorded pid is still running AND that the
-    lease is younger than *max_age_secs*, and neither half is redundant.
-    Dropping the age check would let one SIGKILLed sweep wedge every redeploy
-    tier indefinitely, since SIGKILL is uncatchable and the producer's EXIT
-    trap cannot run; dropping the pid check would make a crashed sweep hold
-    the fleet for the whole bound rather than until it died.
-
-    FAIL-OPEN throughout: a missing, corrupt, unreadable or nonsensical lease
-    reads as "no sweep in flight" and never raises. Same direction as
-    ``_load_last_fire_wall`` below and ``merge_phase_hold``, and deliberately
-    the opposite of ``restart_precondition``'s fail-safe/defer — a file nobody
-    can read must never be able to stop the fleet redeploying. The same
-    asymmetry as ``_load_last_fire_wall`` applies to logging: an ABSENT lease
-    is the ordinary no-sweep-running case and is silent, while a present but
-    unusable one logs, because it means something is wrong with a file that
-    should not be there in that state.
-
-    A FUTURE-dated lease is released for the same reason, and the asymmetry is
-    the one the max-age bound itself rests on: honouring a negative age makes
-    the lease immortal, because no bound can ever expire it, while releasing it
-    costs at most one collision — exactly pre-4755 behaviour. A backwards clock
-    step is the cheap failure; a wedged fleet is not.
-
-    The type checks here gate this function's WARNING for a malformed lease,
-    which ``pid_alive``'s silent False would not give.
-    """
-    if path is None:
-        return False
-    try:
-        raw = json.loads(path.read_text(encoding='utf-8'))
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError) as exc:
-        logger.warning(
-            'ignoring unreadable/corrupt fleet-redeploy lease at %s: %s', path, exc,
-        )
-        return False
-    if not isinstance(raw, dict):
-        logger.warning(
-            'ignoring fleet-redeploy lease at %s: body is %s, not an object',
-            path,
-            type(raw).__name__,
-        )
-        return False
-    pid = raw.get('pid')
-    started_ts = raw.get('started_ts')
-    if (
-        not isinstance(pid, int)
-        or isinstance(pid, bool)
-        or not isinstance(started_ts, (int, float))
-        or isinstance(started_ts, bool)
-        # json.loads accepts bare NaN/Infinity/-Infinity and hands back a
-        # float, so a non-finite timestamp passes every check above and then
-        # DEFEATS the bound rather than failing it: every comparison against
-        # NaN is False. Same guard block, same WARNING, so the one invariant
-        # ("this lease's age is usable") is enforced at one site.
-        or not math.isfinite(started_ts)
-    ):
-        logger.warning(
-            'ignoring fleet-redeploy lease at %s: unusable pid/started_ts in %r',
-            path,
-            raw,
-        )
-        return False
-    age = now - started_ts
-    if age < 0.0:
-        logger.warning(
-            'ignoring fleet-redeploy lease at %s: stamped %.0fs in the future',
-            path,
-            -age,
-        )
-        return False
-    if age >= max_age_secs:
-        return False
-    return pid_alive(pid)
 
 
 # ---------------------------------------------------------------------------
@@ -329,6 +220,15 @@ async def schedule_detached_systemd_restart(
 # ---------------------------------------------------------------------------
 
 
+class _Refusal(enum.Enum):
+    """A gate that stopped ``maybe_restart`` from firing an armed restart."""
+
+    PRECONDITION_UNSATISFIED = enum.auto()
+    MERGE_PHASE_HELD = enum.auto()
+    MIN_INTERVAL = enum.auto()
+    SWEEP_IN_FLIGHT = enum.auto()
+
+
 class StaleServiceRestartCoordinator:
     """Arms and fires a debounced restart of a service after code-touching merges.
 
@@ -342,7 +242,8 @@ class StaleServiceRestartCoordinator:
         May be None (no-op emit).
     watch_prefixes:
         File path prefixes that trigger a restart when present in the diff.
-        Default: ``['fused-memory/src/']``.
+        Default: fused-memory's code closure,
+        ``shared/fleet_coordination.py::WATCH_CLOSURE[Tier.FUSED_MEMORY]``.
     debounce_secs:
         Minimum quiet-time (seconds, monotonic) since the LAST
         watched-path merge before the restart fires.
@@ -406,11 +307,13 @@ class StaleServiceRestartCoordinator:
         fires — a restart-safe rate cap on top of the (monotonic, single-burst)
         debounce.  ``0.0`` (the default) DISABLES the cap entirely, preserving
         byte-identical behaviour for coordinators that don't need it
-        (fused-memory, dashboard).  When ``> 0`` and the last fire was less
+        (the dashboard).  When ``> 0`` and the last fire was less
         than ``min_interval_secs`` ago, ``maybe_restart`` defers WITHOUT
         clearing pending (it fires as soon as the window elapses).  Used by the
         orchestrator's own self-redeploy coordinator to cap deploy-on-commit
-        churn to ~1 per 8 h.
+        churn to ~1 per 8 h, and by the fused-memory coordinator to cap its
+        on-merge restarts to one per
+        ``config.fused_memory_restart_min_interval_secs`` (4 h by default).
     wall_clock:
         Injectable callable returning a WALL-CLOCK epoch float (default:
         ``time.time``).  This is deliberately SEPARATE from ``clock`` (the
@@ -438,9 +341,9 @@ class StaleServiceRestartCoordinator:
         exit-0 path — so a detached restart that later fails at fire time
         never silences the watchdog backstop for a full
         ``min_interval_secs`` window (closes the "failed-detached-deploy
-        silences the backstop" hole).  Default True keeps the fused-memory
-        and dashboard coordinators (which pass no ``state_path`` anyway)
-        byte-identical.
+        silences the backstop" hole).  The fused-memory coordinator keeps the
+        default True: its persisted clock is FM_ON_MERGE_CLOCK, which it alone
+        writes, on each fire.  The dashboard passes no ``state_path``.
 
         Caveat when False: THIS coordinator's own ``_last_fire_wall`` still
         re-seeds from ``state_path`` at every construction — i.e. on every
@@ -457,8 +360,8 @@ class StaleServiceRestartCoordinator:
         kept each sweep running for ~81m, producing three dark_factory runs
         of 1.26h/0.92h/1.33h that together spent $146.39, landed zero tasks
         and soft-cancelled 14 workflows. The race is now additionally
-        covered by ``lease_path`` below: while a sweep holds its in-flight
-        lease this coordinator stands down regardless of what its re-seeded
+        covered by ``lease_tier`` below: while a sweep holds its tier's
+        sweep lock this coordinator stands down regardless of what its re-seeded
         clock says, so a re-seed can no longer turn into a redeploy on top
         of the running sweep. Callers that need a hard cross-restart rate
         limit should still treat the watchdog's independent clock gate
@@ -481,31 +384,16 @@ class StaleServiceRestartCoordinator:
         orchestrator's own self-redeploy coordinator, whose polite path
         (``require_idle=True``) can otherwise starve indefinitely under
         chronic fleet saturation.
-    lease_path:
-        Path of the in-flight fleet-redeploy lease (task 4755), normally
-        ``project_root / FLEET_LEASE_RELPATH``. While
-        ``restart-all-orchestrators.sh`` is mid-sweep it holds that file;
-        ``maybe_restart`` then defers — on the polite AND the force-fire
-        path, and without clearing pending — so this coordinator cannot
-        redeploy the fleet on top of a sweep that is still restarting it.
-
-        THE ONLY gate here that reads disk at gate time, and necessarily so:
-        ``_load_last_fire_wall`` runs once, in ``__init__``, so the clock
-        alone can never reveal a sweep that started after this process did.
-        The clock records when a sweep FINISHED; the lease is the only state
-        that says one is running NOW.
-
-        ``None`` (the default, and the fused-memory / dashboard instances'
-        value) disables the gate entirely, leaving both paths
-        byte-identical. A missing, corrupt or expired lease is fail-OPEN —
-        see ``lease_is_live``.
-    lease_max_age_secs:
-        How old a lease may be before ``maybe_restart`` stops believing it
-        (default ``DEFAULT_FLEET_LEASE_MAX_AGE_SECS``, whose derivation is
-        at that constant). Not belt-and-braces: SIGKILL is uncatchable, so a
-        killed sweep's EXIT trap cannot remove its lease, and without this
-        bound one such sweep would wedge every redeploy tier until an
-        operator noticed by hand.
+    lease_tier:
+        The restart tier whose sweep this coordinator must not collide with
+        (task 4755). In flight iff that tier's kernel sweep lock is held
+        (plans/review-all-s24-fleet-watchdog-and-redeploy-coordination-prd.md
+        C2 L2), read at gate time because ``_load_last_fire_wall`` runs only
+        once: ``maybe_restart`` then defers on the polite AND the force-fire
+        path, without clearing pending. An OVERRUN sweep is still in flight;
+        the kernel frees the lock on any exit, SIGKILL included, so nothing
+        stranded can wedge the gate. ``None`` (the dashboard's value)
+        disables it.
     """
 
     def __init__(
@@ -532,13 +420,13 @@ class StaleServiceRestartCoordinator:
         force_fire_after_secs: float = 0.0,
         merge_phase_hold: Callable[[], bool] | None = None,
         merge_phase_grace_secs: float = 0.0,
-        lease_path: Path | None = None,
-        lease_max_age_secs: float = DEFAULT_FLEET_LEASE_MAX_AGE_SECS,
+        lease_tier: Tier | None = None,
     ) -> None:
         self._git_ops = git_ops
         self._event_store = event_store
         self._watch_prefixes: list[str] = (
-            watch_prefixes if watch_prefixes is not None else ['fused-memory/src/']
+            watch_prefixes if watch_prefixes is not None
+            else list(WATCH_CLOSURE[Tier.FUSED_MEMORY])
         )
         self._debounce_secs = debounce_secs
         self._enabled = enabled
@@ -596,16 +484,7 @@ class StaleServiceRestartCoordinator:
         # raising hold is fail-open (proceed to fire) — see maybe_restart.
         self._merge_phase_hold = merge_phase_hold
         self._merge_phase_grace_secs = merge_phase_grace_secs
-        # In-flight fleet-redeploy lease (task 4755). When set, maybe_restart
-        # stands down for as long as a sweep is holding it — on BOTH the
-        # polite and the force-fire paths. None (the default, and the
-        # fused-memory / dashboard instances' value) => byte-identical prior
-        # behaviour, no gate. This is the ONE gate in this class that reads
-        # disk at gate time, and it has to: _load_last_fire_wall runs once, in
-        # this constructor, so nothing a sweep writes during this process's
-        # lifetime is otherwise observable.
-        self._lease_path = lease_path
-        self._lease_max_age_secs = lease_max_age_secs
+        self._lease_tier = lease_tier
 
         # State
         self._pending: bool = False
@@ -627,6 +506,10 @@ class StaleServiceRestartCoordinator:
         # exhausted-transient, successful-fire) in maybe_restart, so
         # pending=True iff _first_pending_monotonic is not None.
         self._first_pending_monotonic: float | None = None
+        # The refusal _log_refusal_once last logged. Cleared when note_merge
+        # arms a new pending episode and when maybe_restart gets past every
+        # gate to a fire attempt, so the next refusal after either is logged.
+        self._last_refusal: _Refusal | None = None
 
     # ------------------------------------------------------------------
     # Properties
@@ -641,6 +524,20 @@ class StaleServiceRestartCoordinator:
     def enabled(self) -> bool:
         """True if the coordinator is enabled."""
         return self._enabled
+
+    @property
+    def owed_age_secs(self) -> float | None:
+        """Seconds on ``clock`` since the pending restart was first armed.
+
+        None when no restart is pending. A re-arm does not reset it; this is
+        the age ``force_fire_after_secs`` is measured against.
+        """
+        return self._owed_age_at(self._clock())
+
+    def _owed_age_at(self, now: float) -> float | None:
+        if self._first_pending_monotonic is None:
+            return None
+        return now - self._first_pending_monotonic
 
     # ------------------------------------------------------------------
     # API
@@ -691,6 +588,7 @@ class StaleServiceRestartCoordinator:
         now = self._clock()
         if not self._pending:
             self._first_pending_monotonic = now
+            self._last_refusal = None
         self._pending = True
         self._last_request_monotonic = now
         self._trigger_task_ids.append(task_id)
@@ -710,8 +608,8 @@ class StaleServiceRestartCoordinator:
         Conditions: enabled AND pending AND (agents_idle AND debounce elapsed
         AND (no restart_precondition OR restart_precondition() is truthy))
         OR the force-fire escape (see below). In both cases the min_interval
-        wall-clock cap and then the in-flight fleet-redeploy lease gate
-        (``lease_path``) are still enforced afterward — the lease last, so
+        wall-clock cap and then the in-flight sweep gate
+        (``lease_tier``) are still enforced afterward — the lease last, so
         the disk read happens only on a call that would otherwise fire, and
         on both paths, since a sweep in flight is a reason to stand down
         however the fire was reached.
@@ -741,11 +639,11 @@ class StaleServiceRestartCoordinator:
             return False
 
         now = self._clock()
-        first_pending = self._first_pending_monotonic
+        owed = self._owed_age_at(now)
         force_fire = (
             self._force_fire_after_secs > 0
-            and first_pending is not None
-            and (now - first_pending) >= self._force_fire_after_secs
+            and owed is not None
+            and owed >= self._force_fire_after_secs
         )
 
         if not force_fire:
@@ -766,17 +664,19 @@ class StaleServiceRestartCoordinator:
                     )
                     return False
                 if not satisfied:
-                    logger.info(
-                        f'{self._service_name} restart deferred: restart_precondition'
-                        ' not satisfied (pending retained).',
+                    self._log_refusal_once(
+                        _Refusal.PRECONDITION_UNSATISFIED,
+                        '%s restart deferred: restart_precondition not satisfied'
+                        ' (pending retained).',
+                        self._service_name,
                     )
                     return False
         else:
-            # force_fire is only True when the `and` chain above proved
-            # first_pending is not None; re-assert so the type checker
-            # narrows it here too (its own narrowing doesn't survive past
-            # the boolean expression that produced `force_fire`).
-            assert first_pending is not None
+            # force_fire is only True when the `and` chain above proved owed
+            # is not None; re-assert so the type checker narrows it here too
+            # (its own narrowing doesn't survive past the boolean expression
+            # that produced `force_fire`).
+            assert owed is not None
             # Bounded pre-enqueue MERGE-phase hold (task 2753). Defer the
             # force-fire while a MERGE-phase workflow is still racing to the
             # durable merge journal (merge_phase_hold() truthy), but ONLY up to
@@ -788,7 +688,6 @@ class StaleServiceRestartCoordinator:
             # to fire), preserving force-fire's anti-starvation guarantee; the
             # durable-queue crash-recovery + graceful SIGTERM remain the safety
             # net for the rare workflow still un-enqueued at the ceiling.
-            owed = now - first_pending
             ceiling = self._force_fire_after_secs + self._merge_phase_grace_secs
             if self._merge_phase_hold is not None and owed < ceiling:
                 try:
@@ -802,26 +701,19 @@ class StaleServiceRestartCoordinator:
                         exc_info=True,
                     )
                 if held:
-                    logger.info(
-                        f'{self._service_name} restart force-fire HELD: a'
-                        ' pre-enqueue MERGE-phase workflow is racing to the'
-                        ' durable journal (owed %.0fs < %.0fs ceiling ='
-                        ' force_fire_after %.0fs + merge_phase_grace %.0fs);'
-                        ' pending retained.',
+                    self._log_refusal_once(
+                        _Refusal.MERGE_PHASE_HELD,
+                        '%s restart force-fire HELD: a pre-enqueue MERGE-phase'
+                        ' workflow is racing to the durable journal (owed %.0fs <'
+                        ' %.0fs ceiling = force_fire_after %.0fs + merge_phase_grace'
+                        ' %.0fs); pending retained.',
+                        self._service_name,
                         owed,
                         ceiling,
                         self._force_fire_after_secs,
                         self._merge_phase_grace_secs,
                     )
                     return False
-            logger.warning(
-                f'{self._service_name} restart FORCE-FIRING: pending restart owed'
-                ' %.0fs (>= %.0fs bound) — bypassing agents_idle, the debounce, and'
-                ' the merge-drain preference; the min_interval clock is still'
-                ' honored.',
-                now - first_pending,
-                self._force_fire_after_secs,
-            )
 
         # Restart-safe minimum-interval rate cap (wall-clock). Enforced AFTER
         # every other gate so it only ever gates an otherwise-ready fire. When
@@ -833,15 +725,16 @@ class StaleServiceRestartCoordinator:
         ):
             elapsed = self._wall_clock() - self._last_fire_wall
             if elapsed < self._min_interval_secs:
-                logger.info(
-                    f'{self._service_name} skip redeploy: %.0fs since last,'
-                    ' %.0fs cap (pending retained).',
+                self._log_refusal_once(
+                    _Refusal.MIN_INTERVAL,
+                    '%s skip redeploy: %.0fs since last, %.0fs cap (pending retained).',
+                    self._service_name,
                     elapsed,
                     self._min_interval_secs,
                 )
                 return False
 
-        # In-flight fleet-redeploy lease (task 4755). Sited HERE — after the
+        # In-flight restart sweep (task 4755, S24 C2). Sited HERE — after the
         # in-memory min-interval cap, before the executor — for two reasons.
         # It must gate BOTH the polite and the force-fire paths, and the
         # force-fire one is the half the measured 2026-08-24/25 incident
@@ -853,17 +746,32 @@ class StaleServiceRestartCoordinator:
         # Defers WITHOUT clearing pending and without touching the owed-age
         # anchor, identical to the cap above: the restart fires on the first
         # tick after the sweep finishes rather than waiting to be re-armed.
-        if self._lease_path is not None and lease_is_live(
-            self._lease_path,
-            now=self._wall_clock(),
-            max_age_secs=self._lease_max_age_secs,
-        ):
-            logger.info(
-                f'{self._service_name} skip redeploy: a fleet-redeploy sweep is'
-                ' already in flight (lease at %s); pending retained.',
-                self._lease_path,
+        if self._lease_tier is not None:
+            wall_now = self._wall_clock()
+            reading = classify(self._lease_tier, now=wall_now, log=logger.warning)
+            if reading.held:
+                self._log_refusal_once(
+                    _Refusal.SWEEP_IN_FLIGHT,
+                    '%s skip redeploy: a %s restart sweep is already in flight'
+                    ' (%s, %s); pending retained.',
+                    self._service_name,
+                    self._lease_tier.value,
+                    reading.state.value,
+                    describe(reading.lease, now=wall_now),
+                )
+                return False
+
+        self._last_refusal = None
+        if force_fire:
+            logger.warning(
+                '%s restart FORCE-FIRING: pending restart owed %.0fs (>= %.0fs'
+                ' bound) — firing past agents_idle, the debounce, and the'
+                ' merge-drain preference; the min_interval clock and the sweep'
+                ' gate both passed.',
+                self._service_name,
+                owed,
+                self._force_fire_after_secs,
             )
-            return False
 
         # Snapshot trigger metadata before clearing
         trigger_task_ids = list(self._trigger_task_ids)
@@ -972,6 +880,17 @@ class StaleServiceRestartCoordinator:
 
         return True
 
+    def _log_refusal_once(self, reason: _Refusal, msg: str, *args: object) -> None:
+        """INFO-log ``msg`` unless ``reason`` is the refusal last logged.
+
+        ``maybe_restart`` runs every tick and one refusing gate can hold a
+        pending restart for days, so only a change of reason is news.
+        """
+        if self._last_refusal is reason:
+            return
+        self._last_refusal = reason
+        logger.info(msg, *args)
+
     async def _default_restart_executor(self) -> None:
         """Fire-and-forget: spawn the restart script detached.
 
@@ -1032,6 +951,11 @@ class StaleServiceRestartCoordinator:
     def _persist_last_fire_wall(self, ts: float) -> None:
         """Atomically persist the last-fire epoch to ``state_path`` (non-fatal).
 
+        The body is ``{ts, iso, source, pytest_session}``: ``pytest_session``
+        is always present and empty outside a pytest session, so
+        df_pytest_isolation.py::deploy_clock_change_report reads a genuine fire
+        on a change-detected clock as a redeploy, not a falsification.
+
         Mirrors ``MergeQueueStore._save_raw``: lazy ``mkdir(parents=True)`` +
         tmp-file write + ``os.replace``.  A failure here is swallowed to a
         WARNING — the restart already fired, so a lost timestamp must not block
@@ -1044,6 +968,10 @@ class StaleServiceRestartCoordinator:
             payload = {
                 'ts': ts,
                 'iso': datetime.fromtimestamp(ts, tz=UTC).isoformat(),
+                _CLOCK_PROVENANCE_SOURCE_KEY: (
+                    f'orchestrator.service_restart:{self._service_name}'
+                ),
+                _CLOCK_PROVENANCE_SESSION_KEY: os.environ.get(_PYTEST_SESSION_TOKEN_ENV, ''),
             }
             tmp = self._state_path.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(payload), encoding='utf-8')

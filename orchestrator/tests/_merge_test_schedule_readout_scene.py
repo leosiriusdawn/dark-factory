@@ -37,6 +37,7 @@ from orchestrator.flake_ledger import (
 )
 from orchestrator.guard_state import guard_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.leaks import DetectedBy, LeakClass, LeakRow
 from orchestrator.merge_test_schedule.model import FileClass, Mode, ModelFit, RunReason
 from orchestrator.merge_test_schedule.plan import (
     FileDecision,
@@ -60,6 +61,8 @@ from orchestrator.merge_test_schedule.state import (
     BoundCheck,
     ScheduleStore,
     WouldLeakRow,
+    classify_leak,
+    open_leak,
     read_newest_moves,
     record_move,
     record_verdict,
@@ -277,15 +280,17 @@ class ReadoutScene:
         self, episode_id: str, *, leak_class: str = 'SCHEDULE', cause_task_id: str | None = None,
         move_seq: int | None = None, file: str = A1,
     ) -> None:
-        """One leak row; no producer writes the table before leaf B4, so a plain sqlite insert does."""
-        assert self.store.path.exists(), 'write through a producer first, so the store has its schema'
-        with sqlite3.connect(self.store.path) as conn:
-            conn.execute(
-                'INSERT INTO leak (episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
-                'members_exposed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-                (episode_id, file, leak_class, None, cause_task_id, 'scene', move_seq, 1),
-            )
-        conn.close()
+        """One leak row of *file*, opened and then classed through state.py's leak writers."""
+        pending = LeakRow(
+            episode_id=episode_id, file=file, leak_class=LeakClass.PENDING, cause_sha=None, cause_task_id=None,
+            detected_by=DetectedBy.ROOT_CONTROL, move_seq=None, members_exposed=None, opened_at=RECENT,
+        )
+        assert asyncio.run(open_leak(self.store, pending))
+        classified = classify_leak(
+            self.store, episode_id, file, leak_class=LeakClass(leak_class), cause_sha=None,
+            cause_task_id=cause_task_id, move_seq=move_seq, last_green_sha=None, classified_at=RECENT,
+        )
+        assert asyncio.run(classified) is not None
 
     def outcome_run(
         self,
@@ -347,7 +352,8 @@ class ReadoutScene:
         """file_coverage rows for *paths* under *run_key*, through state.record_verdict."""
         asyncio.run(
             record_verdict(
-                self.store, None, {'alpha': frozenset(paths)}, self.head(), run_key, Mode.LOG, now=at,
+                self.store, GitCli(self.root, 'main'), None, {'alpha': frozenset(paths)}, self.head(), run_key,
+                Mode.LOG, now=at, config=CONFIG,
             ),
         )
 

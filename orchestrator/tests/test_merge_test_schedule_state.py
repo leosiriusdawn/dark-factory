@@ -20,6 +20,7 @@ from shared.whole_tree_guard_family import WHOLE_TREE_GUARD_MARKER
 from orchestrator.config import ModuleConfig
 from orchestrator.flake_ledger import FlakeOccurrenceRow, FlakeVerdict, ledger_db_path
 from orchestrator.merge_test_schedule.git_reads import GitCli
+from orchestrator.merge_test_schedule.leaks import DetectedBy, LeakClass, LeakRow
 from orchestrator.merge_test_schedule.model import (
     PRICED_CLASSES,
     FileClass,
@@ -41,16 +42,19 @@ from orchestrator.merge_test_schedule.plan import (
 )
 from orchestrator.merge_test_schedule.state import (
     BoundBreach,
-    LeakRow,
     MainMove,
     ModeState,
     ScheduleStore,
     WouldLeakRow,
     advance_cursor,
     cache_guard_flags,
+    classify_leak,
+    close_leak,
     effective_mode,
     last_green_main_commit,
     left_out_at,
+    move_seqs,
+    open_leak,
     read_leaks,
     read_mode_state,
     read_model_fit,
@@ -62,6 +66,7 @@ from orchestrator.merge_test_schedule.state import (
     record_move,
     record_verdict,
     record_would_leaks,
+    rekey_leak_episode,
     settle_would_leaks,
     write_model_fit,
 )
@@ -131,9 +136,10 @@ async def _states(store, git, tree, **kwargs) -> dict[str, FileState]:
     return {state.path: state for state in snapshot.files}
 
 
-async def _credit(store, tip, *paths, selection=None, run_key='r0'):
+async def _credit(store, git, tip, *paths, selection=None, run_key='r0'):
     await record_verdict(
-        store, selection, {'A': frozenset(paths)}, tip_commit=tip, run_key=run_key, mode=Mode.LOG, now=NOW,
+        store, git, selection, {'A': frozenset(paths)}, tip_commit=tip, run_key=run_key, mode=Mode.LOG, now=NOW,
+        config=CONFIG,
     )
 
 
@@ -176,8 +182,8 @@ class _SeamGit:
     def changed_paths(self, a, b):
         return self._ask('changed_paths', a, b)
 
-    def merge_base(self, a, b):
-        return self._ask('merge_base', a, b)
+    def is_ancestor(self, a, b):
+        return self._ask('is_ancestor', a, b)
 
     def blobs(self, ids):
         return self._ask('blobs', ids)
@@ -235,7 +241,7 @@ class TestColdStart:
 class TestCoverageAndMoves:
     async def test_covered_at_the_root_is_this_tree_and_what_is_in_flight_below(self, repo, git, store):
         root = repo.head()
-        await _credit(store, root, F)
+        await _credit(store, git, root, F)
 
         states = await _states(store, git, tree_for(_tip_above(repo), root, members=2), in_flight_below=1)
 
@@ -245,7 +251,7 @@ class TestCoverageAndMoves:
 
     async def test_rows_sharing_a_run_key_are_one_move_and_members_add_up(self, repo, git, store):
         root0 = repo.head()
-        await _credit(store, root0, F)
+        await _credit(store, git, root0, F)
         for key in ('k1', 'k1', 'k2'):
             await _move(store, git, repo.commit({'README.md': f'{key}{repo.head()}\n'}), key)
         root = repo.head()
@@ -257,7 +263,7 @@ class TestCoverageAndMoves:
 
     async def test_moved_from_an_unrecorded_head_is_one_move_with_no_run_key(self, repo, git, store):
         root0 = repo.head()
-        await _credit(store, root0, F)
+        await _credit(store, git, root0, F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
         direct = repo.commit({'README.md': '2\n'})
         await _move(store, git, repo.commit({'README.md': '3\n'}), 'k2', moved_from=direct)
@@ -268,7 +274,7 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_members == 1 + 3
 
     async def test_moved_from_the_newest_recorded_tip_writes_no_extra_row(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         first = repo.commit({'README.md': '1\n'})
         await _move(store, git, first, 'k1')
         await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2', moved_from=first)
@@ -279,7 +285,7 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_members == 1 + 2
 
     async def test_moved_from_with_no_move_recorded_yet_is_one_move_with_no_run_key(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         direct = repo.commit({'README.md': '1\n'})
         await _move(store, git, repo.commit({'README.md': '2\n'}), 'k1', moved_from=direct)
 
@@ -289,7 +295,7 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_members == 1 + 2
 
     async def test_direct_commits_above_the_newest_row_are_one_advance_and_one_request(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
         repo.commit({'README.md': '2\n'})
         repo.commit({'README.md': '3\n'})
@@ -300,7 +306,7 @@ class TestCoverageAndMoves:
         assert states[F].uncovered_members == 1 + 1 + 1
 
     async def test_coverage_deeper_than_the_history_cap_is_none(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         for n in range(3):
             repo.commit({'README.md': f'{n}\n'})
         tree = tree_for(_tip_above(repo), repo.head())
@@ -313,10 +319,10 @@ class TestCoverageAndMoves:
         assert within[F].uncovered_members == 1 + 1
 
     async def test_an_unlanded_tree_commit_covers_from_its_merge_base_with_the_root(self, repo, git, store):
-        await _credit(store, repo.head(), G)
+        await _credit(store, git, repo.head(), G)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1')
         side = repo.branch_commit({'README.md': 'side\n'})
-        await _credit(store, side, F, run_key='rs')
+        await _credit(store, git, side, F, run_key='rs')
         await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2')
 
         states = await _states(store, git, tree_for(_tip_above(repo), repo.head()))
@@ -326,7 +332,7 @@ class TestCoverageAndMoves:
         assert states[G].uncovered_moves == 2
 
     async def test_a_tip_already_recorded_writes_no_second_row(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         moved = repo.commit({'README.md': '1\n'})
         await _move(store, git, moved, 'k1')
         await _move(store, git, moved, 'k9', members=5)
@@ -339,7 +345,7 @@ class TestCoverageAndMoves:
     async def test_a_verdict_credits_nothing_the_selection_left_out(self, repo, git, store):
         root = repo.head()
         selection = _selection(root, {F: RunReason.VALUE, G: None})
-        await _credit(store, root, F, G, selection=selection)
+        await _credit(store, git, root, F, G, selection=selection)
 
         states = await _states(store, git, tree_for(_tip_above(repo), root))
 
@@ -351,7 +357,7 @@ class TestCoverageAndMoves:
 class TestChanged:
     async def test_a_file_the_tree_changes(self, repo, git, store):
         root = repo.head()
-        await _credit(store, root, F, G)
+        await _credit(store, git, root, F, G)
 
         states = await _states(store, git, tree_for(_tip_above(repo, {F: _test('a') + '# edit\n'}), root))
 
@@ -359,7 +365,7 @@ class TestChanged:
         assert states[G].changed is False
 
     async def test_a_file_changed_on_main_since_its_covered_commit(self, repo, git, store):
-        await _credit(store, repo.head(), F, G)
+        await _credit(store, git, repo.head(), F, G)
         root = repo.commit({F: _test('a') + '# on main\n'})
 
         states = await _states(store, git, tree_for(_tip_above(repo), root))
@@ -573,7 +579,7 @@ class TestRestart:
     async def test_fresh_store_objects_over_one_file_give_equal_snapshots_and_selections(self, repo, git, tmp_path):
         path = tmp_path / 's.db'
         writer = ScheduleStore(path)
-        await _credit(writer, repo.head(), F)
+        await _credit(writer, git, repo.head(), F)
         await _move(writer, git, repo.commit({'README.md': '1\n'}), 'k1')
         await advance_cursor(writer)
         tip = _tip_above(repo, {G: _test('b') + '# edit\n'})
@@ -607,7 +613,7 @@ async def _move_leaving_out(store, git, tip, run_key, *left_out, mode=Mode.LOG):
 @pytest.mark.asyncio
 class TestBoundCheck:
     async def test_a_file_left_out_after_n_minus_one_earlier_moves_is_a_breach(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
         await _move(store, git, repo.commit({'README.md': '2\n'}), 'k2', config=BOUND3)
 
@@ -618,7 +624,7 @@ class TestBoundCheck:
         assert check.breaches == (BoundBreach(F, expected, 3),)
 
     async def test_a_file_left_out_after_n_minus_two_earlier_moves_is_no_breach(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
 
         check = await _move_leaving_out(store, git, repo.commit({'README.md': '2\n'}), 'k2', F)
@@ -631,7 +637,7 @@ class TestBoundCheck:
         assert check.breaches == (BoundBreach(G, None, 3),)
 
     async def test_rows_of_this_run_key_are_this_move_not_earlier_ones(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         await _move(store, git, repo.commit({'README.md': '1\n'}), 'k1', config=BOUND3)
 
         first = await _move_leaving_out(store, git, repo.commit({'README.md': '2\n'}), 'k2', F)
@@ -642,7 +648,7 @@ class TestBoundCheck:
 
     async def test_a_stacked_tree_planned_with_its_in_flight_base_is_no_breach(self, repo, git, store):
         root = repo.head()
-        await _credit(store, root, F)
+        await _credit(store, git, root, F)
         planned = await _states(
             store, git, tree_for(_tip_above(repo), root, members=2), in_flight_below=1, config=BOUND3,
         )
@@ -654,7 +660,7 @@ class TestBoundCheck:
         assert check.breaches == ()
 
     async def test_a_listing_git_cannot_give_makes_every_left_out_file_a_breach(self, repo, git, store, caplog):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         tip = repo.commit({'README.md': '1\n'})
         blind = _SeamGit(git, failing=frozenset({'first_parent'}))
 
@@ -667,7 +673,7 @@ class TestBoundCheck:
         assert 'bound unchecked' in caplog.text
 
     async def test_no_selection_is_no_breach(self, repo, git, store):
-        await _credit(store, repo.head(), F)
+        await _credit(store, git, repo.head(), F)
         for key in ('k1', 'k2', 'k3', 'k4'):
             check = await _move(store, git, repo.commit({'README.md': f'{key}\n'}), key, config=BOUND3)
             assert check.breaches == ()
@@ -698,11 +704,11 @@ class _Stack:
 async def _stacked_on_landed_entries(repo: SchedRepo, git, store) -> _Stack:
     """F covered three recorded moves below the root R and G covered at R; three built-on entries landed above R,
     each a recorded move; a live batch entry of four built-on members, then the own tip, unlanded above them."""
-    await _credit(store, repo.head(), F)
+    await _credit(store, git, repo.head(), F)
     for n in range(1, 4):
         await _move(store, git, repo.commit({'README.md': f'{n}\n'}), f'k{n}', config=BOUND8)
     root = repo.head()
-    await _credit(store, root, G, run_key='rg')
+    await _credit(store, git, root, G, run_key='rg')
     landed: list[str] = []
     for n in range(4, 7):
         landed.append(repo.commit({'README.md': f'{n}\n'}))
@@ -793,36 +799,132 @@ class TestStackedOnLandedEntries:
         assert result.reason is ScheduleUnavailableReason.TIP_UNRESOLVED
 
 
+@dataclass(frozen=True)
+class _LandedByNewMerges:
+    """A red stacked tree's green leg S over root M, whose two members then landed through new merge commits."""
+
+    root: str
+    stacked: str
+    tip: str
+
+
+async def _red_stacked_tree_landed_by_new_merges(repo: SchedRepo, git, store) -> _LandedByNewMerges:
+    """F covered at S, which merges members B1 and B2 onto M off main; main then lands B1 and B2 by --no-ff
+    merges, so merge-base(S, tip) is a member's branch tip and M is the newest main commit below S."""
+    root = repo.head()
+    b1 = repo.branch_commit({'A/src/b1.py': 'B1 = 1\n'}, parent=root)
+    b2 = repo.branch_commit({'A/src/b2.py': 'B2 = 1\n'}, parent=root)
+    s1 = repo.branch_commit({'A/src/b1.py': 'B1 = 1\n'}, parent=root, merged=(b1,))
+    stacked = repo.branch_commit({'A/src/b2.py': 'B2 = 1\n'}, parent=s1, merged=(b2,))
+    await _credit(store, git, stacked, F)
+    repo.merge(b1)
+    return _LandedByNewMerges(root=root, stacked=stacked, tip=repo.merge(b2))
+
+
+async def _record_the_landing(store, git, scene: _LandedByNewMerges):
+    return await record_move(
+        store, git, scene.tip, members=2, run_key='kl', mode=Mode.LOG,
+        selection=_selection(scene.tip, {F: None, G: RunReason.VALUE}), now=NOW, config=BOUND8,
+        moved_from=scene.root,
+    )
+
+
+# esc-5317-4, breach event 1172293: after a red stacked tree's members landed through new merge commits, files
+# covered at its green leg were placed at merge-base(leg, tip), a member's tip off main, and read as no coverage.
+@pytest.mark.asyncio
+class TestARedStackedTreeWhoseMembersLandThroughNewMerges:
+    async def test_the_bound_check_at_the_landing_is_no_breach(self, repo, git, store):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+
+        check = await _record_the_landing(store, git, scene)
+
+        assert check.breaches == ()
+
+    async def test_a_plan_over_the_new_tip_counts_the_landing_as_one_move(self, repo, git, store):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+        await _record_the_landing(store, git, scene)
+
+        states = await _states(store, git, tree_for(_tip_above(repo), scene.tip), config=BOUND8)
+
+        assert states[F].uncovered_moves == 1
+
+    async def test_the_last_green_main_commit_is_the_root(self, repo, git, store):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+
+        assert last_green_main_commit(store, git, F, config=CONFIG) == scene.root
+
+    async def test_an_ancestry_git_cannot_answer_is_no_coverage(self, repo, git, store):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+        blind = _SeamGit(git, failing=frozenset({'is_ancestor'}))
+
+        check = await _record_the_landing(store, blind, scene)
+        states = await _states(store, blind, tree_for(_tip_above(repo), scene.tip), config=BOUND8)
+
+        assert check.breaches == (BoundBreach(F, None, 8),)
+        assert states[F].uncovered_moves is None
+
+
 @pytest.mark.asyncio
 class TestLastGreenMainCommit:
     async def test_no_store_and_no_row_are_none(self, repo, git, store):
-        assert last_green_main_commit(store, git, F) is None
+        assert last_green_main_commit(store, git, F, config=CONFIG) is None
         assert not store.path.exists()
-        await _credit(store, repo.head(), G)
-        assert last_green_main_commit(store, git, F) is None
+        await _credit(store, git, repo.head(), G)
+        assert last_green_main_commit(store, git, F, config=CONFIG) is None
 
     async def test_coverage_at_a_landed_commit_is_that_commit(self, repo, git, store):
         covered = repo.head()
-        await _credit(store, covered, F)
+        await _credit(store, git, covered, F)
         repo.commit({'README.md': '1\n'})
 
-        assert last_green_main_commit(store, git, F) == covered
+        assert last_green_main_commit(store, git, F, config=CONFIG) == covered
 
-    async def test_the_last_verdict_for_a_path_wins_even_at_an_older_commit(self, repo, git, store):
+    async def test_a_verdict_placed_older_than_the_held_coverage_leaves_it(self, repo, git, store):
         older = repo.head()
         newer = repo.commit({'README.md': '1\n'})
-        await _credit(store, newer, F)
-        await _credit(store, older, F, run_key='r1')
+        await _credit(store, git, newer, F)
+        await _credit(store, git, older, F, run_key='r1')
 
-        assert last_green_main_commit(store, git, F) == older
+        assert last_green_main_commit(store, git, F, config=CONFIG) == newer
 
-    async def test_coverage_at_an_unlanded_tree_is_its_merge_base_with_main(self, repo, git, store):
+    @pytest.mark.parametrize('failing', ['main_head', 'first_parent', 'is_ancestor'])
+    async def test_a_verdict_git_cannot_place_replaces_the_held_coverage(self, repo, git, store, failing):
+        older = repo.head()
+        newer = repo.commit({'README.md': '1\n'})
+        side = repo.branch_commit({'README.md': 'side\n'}, parent=older)
+        await _credit(store, git, newer, F)
+
+        await _credit(store, _SeamGit(git, failing=frozenset({failing})), side, F, run_key='r1')
+
+        assert last_green_main_commit(store, git, F, config=CONFIG) == older
+
+    async def test_a_verdict_placed_newer_replaces_the_held_coverage(self, repo, git, store):
+        older = repo.head()
+        newer = repo.commit({'README.md': '1\n'})
+        await _credit(store, git, older, F)
+        await _credit(store, git, newer, F, run_key='r1')
+
+        assert last_green_main_commit(store, git, F, config=CONFIG) == newer
+
+    async def test_a_red_stacked_tree_finishing_after_its_members_landed_leaves_the_landed_coverage(
+        self, repo, git, store,
+    ):
+        scene = await _red_stacked_tree_landed_by_new_merges(repo, git, store)
+        await _credit(store, git, scene.tip, F, run_key='landing')
+        await _credit(store, git, scene.stacked, F, run_key='late-red')
+
+        states = await _states(store, git, tree_for(_tip_above(repo), scene.tip))
+
+        assert last_green_main_commit(store, git, F, config=CONFIG) == scene.tip
+        assert states[F].uncovered_moves == 0
+
+    async def test_coverage_at_an_unlanded_tree_is_its_fork_point_on_main(self, repo, git, store):
         landed = repo.commit({'README.md': '1\n'})
         side = repo.branch_commit({'README.md': 'side\n'})
-        await _credit(store, side, F)
+        await _credit(store, git, side, F)
         repo.commit({'README.md': '2\n'})
 
-        assert last_green_main_commit(store, git, F) == landed
+        assert last_green_main_commit(store, git, F, config=CONFIG) == landed
 
 
 @pytest.mark.asyncio
@@ -1217,46 +1319,241 @@ class TestReadModelFits:
         assert f'model fit {bad}' in result.detail
 
 
-def _insert_leak(store: ScheduleStore, *row) -> None:
-    """Leaf B4 writes the leak table; until then a test inserts its rows by hand."""
-    with sqlite3.connect(store.path) as conn:
-        conn.execute(
-            'INSERT INTO leak (episode_id, file, leak_class, cause_sha, cause_task_id, detected_by, move_seq, '
-            'members_exposed) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-            row,
+_OLD_LEAK_SCHEMA = (
+    'CREATE TABLE leak (episode_id TEXT PRIMARY KEY, file TEXT, leak_class TEXT, cause_sha TEXT, '
+    'cause_task_id TEXT, detected_by TEXT, move_seq INTEGER, members_exposed INTEGER)'
+)
+
+
+def _pending(episode_id='e1', file=F, *, first_red_sha: str | None = 'b' * 40, opened_at=NOW) -> LeakRow:
+    return LeakRow(
+        episode_id=episode_id, file=file, leak_class=LeakClass.PENDING, cause_sha=None, cause_task_id=None,
+        detected_by=DetectedBy.ROOT_CONTROL, move_seq=None, members_exposed=None, first_red_sha=first_red_sha,
+        opened_at=opened_at,
+    )
+
+
+async def _classify(
+    store, episode_id='e1', file=F, *, leak_class=LeakClass.SCHEDULE, move_seq: int | None = 3, **fields,
+):
+    facts = dict(cause_sha='c' * 40, cause_task_id='101', last_green_sha='a' * 40, classified_at=NOW)
+    return await classify_leak(
+        store, episode_id, file, leak_class=leak_class, move_seq=move_seq, **{**facts, **fields},
+    )
+
+
+async def _seqs(store) -> dict[str, int]:
+    moves = await read_newest_moves(store, 100)
+    assert isinstance(moves, tuple), moves
+    return {move.tip_commit: move.seq for move in moves}
+
+
+@pytest.mark.asyncio
+class TestLeakRows:
+    """The leak table's writers (task 12440), keyed (episode_id, file); moves are seeded through record_move."""
+
+    async def test_open_writes_a_row_once(self, store):
+        row = _pending()
+
+        assert await open_leak(store, row) is True
+        assert await open_leak(store, dataclasses.replace(row, detected_by=DetectedBy.SCAN)) is False
+
+        assert await read_leaks(store) == (row,)
+
+    async def test_two_files_of_one_episode_are_two_rows(self, store):
+        await open_leak(store, _pending('e1', F))
+        await open_leak(store, _pending('e1', G))
+
+        leaks = await read_leaks(store)
+
+        assert isinstance(leaks, tuple)
+        assert [(leak.episode_id, leak.file) for leak in leaks] == [('e1', F), ('e1', G)]
+
+    async def test_classify_sets_the_class_and_its_facts_once(self, store):
+        await open_leak(store, _pending())
+        later = NOW + timedelta(minutes=5)
+
+        classified = await _classify(store, classified_at=later)
+        assert await _classify(store, leak_class=LeakClass.UNSETTLED, cause_sha=None, move_seq=None) is None
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        (leak,) = leaks
+        assert leak.leak_class is LeakClass.SCHEDULE
+        assert leak == dataclasses.replace(
+            _pending(), leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='101', move_seq=3,
+            last_green_sha='a' * 40, classified_at=later,
         )
+        assert classified == leak
+
+    async def test_classify_of_no_row_is_false(self, store):
+        assert await _classify(store) is None
+
+    async def test_close_counts_the_lane_members_landed_after_the_cause_up_to_the_clearing_move(
+        self, repo, git, store,
+    ):
+        seed = repo.head()
+        cause = repo.commit({'README.md': '1\n'})
+        await _move(store, git, cause, 'k1', members=2, moved_from=seed)
+        after = repo.commit({'README.md': '2\n'})
+        await _move(store, git, after, 'k2', members=3)
+        direct = repo.commit({'README.md': '3\n'})
+        clearing = repo.commit({'README.md': '4\n'})
+        await _move(store, git, clearing, 'k3', members=4, moved_from=direct)
+        beyond = repo.commit({'README.md': '5\n'})
+        await _move(store, git, beyond, 'k4', members=5)
+        seqs = await _seqs(store)
+        await open_leak(store, _pending())
+        await _classify(store, move_seq=seqs[cause])
+        closed_at = NOW + timedelta(hours=1)
+
+        closed = await close_leak(store, 'e1', F, moved_sha=clearing, closed_at=closed_at)
+
+        assert closed is not None
+        assert closed.members_exposed == 3 + 4
+        assert closed.closed_at == closed_at
+        assert not closed.is_open
+        assert await read_leaks(store) == (closed,)
+        assert await close_leak(store, 'e1', F, moved_sha=beyond, closed_at=closed_at) is None
+
+    @pytest.mark.parametrize('clearing', ['none', 'unrecorded'])
+    async def test_close_at_an_unknown_clearing_move_counts_nothing(self, repo, git, store, clearing):
+        cause = repo.commit({'README.md': '1\n'})
+        await _move(store, git, cause, 'k1')
+        await open_leak(store, _pending())
+        await _classify(store, move_seq=(await _seqs(store))[cause])
+        moved_sha = None if clearing == 'none' else 'f' * 40
+
+        closed = await close_leak(store, 'e1', F, moved_sha=moved_sha, closed_at=NOW)
+
+        assert closed is not None
+        assert closed.members_exposed is None
+        assert closed.closed_at == NOW
+
+    async def test_close_of_a_row_with_no_cause_move_counts_nothing(self, repo, git, store):
+        clearing = repo.commit({'README.md': '1\n'})
+        await _move(store, git, clearing, 'k1', members=4)
+        await open_leak(store, _pending())
+
+        closed = await close_leak(store, 'e1', F, moved_sha=clearing, closed_at=NOW)
+
+        assert closed is not None
+        assert closed.members_exposed is None
+        assert closed.leak_class is LeakClass.PENDING
+
+    async def test_close_of_no_row_is_none(self, store):
+        assert await close_leak(store, 'e1', F, moved_sha=None, closed_at=NOW) is None
+
+    async def test_move_seqs_maps_each_recorded_tip_and_omits_the_rest(self, repo, git, store):
+        first = repo.commit({'README.md': '1\n'})
+        await _move(store, git, first, 'k1')
+        second = repo.commit({'README.md': '2\n'})
+        await _move(store, git, second, 'k2')
+        seqs = await _seqs(store)
+
+        assert await move_seqs(store, [second, 'f' * 40, first]) == {first: seqs[first], second: seqs[second]}
+        assert await move_seqs(store, []) == {}
+
+    async def test_move_seqs_of_a_store_that_does_not_exist_is_empty_and_never_created(self, store):
+        assert await move_seqs(store, ['f' * 40]) == {}
+        assert not store.path.exists()
+
+    async def test_rekey_moves_an_episode_s_open_rows_to_the_kept_episode(self, store):
+        await open_leak(store, _pending('e2', F))
+        await open_leak(store, _pending('e2', G))
+        await close_leak(store, 'e2', G, moved_sha=None, closed_at=NOW)
+        await open_leak(store, _pending('e1', G))
+
+        moved = await rekey_leak_episode(store, 'e2', 'e1')
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        assert sorted((leak.episode_id, leak.file, leak.is_open) for leak in leaks) == [
+            ('e1', F, True), ('e1', G, True), ('e2', G, False),
+        ]
+        assert moved == (_pending('e1', F),)
+
+    async def test_rekey_leaves_a_file_the_kept_episode_holds_with_the_absorbed_episode(self, store):
+        await open_leak(store, _pending('e2', G))
+        await open_leak(store, _pending('e1', G))
+
+        assert await rekey_leak_episode(store, 'e2', 'e1') == ()
+
+        leaks = await read_leaks(store)
+        assert isinstance(leaks, tuple)
+        assert sorted((leak.episode_id, leak.file, leak.is_open) for leak in leaks) == [
+            ('e1', G, True), ('e2', G, True),
+        ]
+
+    async def test_an_old_schema_store_keeps_its_row_and_takes_a_second_file_of_the_episode(self, store):
+        with sqlite3.connect(store.path) as conn:
+            conn.execute(_OLD_LEAK_SCHEMA)
+            conn.execute(
+                'INSERT INTO leak VALUES (?, ?, ?, ?, ?, ?, ?, ?)', ('e1', F, 'SCHEDULE', 'c' * 40, '101', 'PROBE', 4, 2),
+            )
+        conn.close()
+        old = LeakRow(
+            episode_id='e1', file=F, leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='101',
+            detected_by=DetectedBy.PROBE, move_seq=4, members_exposed=2,
+        )
+
+        assert await read_leaks(store) == (old,)
+        assert await open_leak(store, _pending('e1', G)) is True
+
+        assert await read_leaks(store) == (old, _pending('e1', G))
+
+    async def test_a_stored_class_that_is_no_leak_class_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE leak SET leak_class = 'MAIN'")
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+
+    async def test_a_stored_detector_that_is_no_arm_source_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute("UPDATE leak SET detected_by = 'scene'")
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
+
+    async def test_a_naive_stored_time_is_state_unreadable(self, store):
+        await open_leak(store, _pending())
+        with sqlite3.connect(store.path) as conn:
+            conn.execute('UPDATE leak SET opened_at = ?', (NOW.replace(tzinfo=None).isoformat(),))
+        conn.close()
+
+        result = await read_leaks(store)
+
+        assert isinstance(result, ScheduleUnavailable)
+        assert result.reason is ScheduleUnavailableReason.STATE_UNREADABLE
 
 
 @pytest.mark.asyncio
 class TestReadLeaks:
-    """The leak table's rows (task 12430); no producer writes them before leaf B4."""
+    """The leak table's rows in write order (task 12430), written through the leak writers."""
 
     async def test_rows_come_back_in_write_order_with_every_column(self, store):
-        await write_model_fit(store, _fit(fit_id=0), source_counts={})
-        _insert_leak(store, 'ep-z', F, 'SCHEDULE', 'c' * 40, '777', 'probe', 4, 2)
-        _insert_leak(store, 'ep-a', G, 'MAIN', None, None, 'lane', None, None)
+        await open_leak(store, _pending('ep-z', F))
+        await open_leak(store, _pending('ep-a', G, first_red_sha=None))
+        await _classify(store, 'ep-z', F, cause_task_id='777', move_seq=4)
 
         leaks = await read_leaks(store)
 
         assert leaks == (
-            LeakRow(
-                episode_id='ep-z', file=F, leak_class='SCHEDULE', cause_sha='c' * 40, cause_task_id='777',
-                detected_by='probe', move_seq=4, members_exposed=2,
+            dataclasses.replace(
+                _pending('ep-z', F), leak_class=LeakClass.SCHEDULE, cause_sha='c' * 40, cause_task_id='777',
+                move_seq=4, last_green_sha='a' * 40, classified_at=NOW,
             ),
-            LeakRow(
-                episode_id='ep-a', file=G, leak_class='MAIN', cause_sha=None, cause_task_id=None,
-                detected_by='lane', move_seq=None, members_exposed=None,
-            ),
+            _pending('ep-a', G, first_red_sha=None),
         )
-
-    async def test_a_leak_row_is_frozen(self):
-        row = LeakRow(
-            episode_id='e', file=F, leak_class='SCHEDULE', cause_sha=None, cause_task_id=None, detected_by=None,
-            move_seq=None, members_exposed=None,
-        )
-        field = 'file'
-        with pytest.raises(dataclasses.FrozenInstanceError):
-            setattr(row, field, G)
 
     async def test_an_empty_table_is_no_rows(self, repo, git, store):
         await _move(store, git, repo.head(), 'k1')

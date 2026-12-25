@@ -7,7 +7,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from shared.scheduler_overrides import OverrideRow, OverrideSource, OverrideStore
+from shared.pin_vocab import OverrideSource
+from shared.scheduler_overrides import OverrideRow, OverrideStore
 from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
 
 from orchestrator.scheduler_priority_lookup import (

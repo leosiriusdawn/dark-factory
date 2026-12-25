@@ -27,11 +27,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Self
+from typing import Annotated, Any, Self
 
 from pydantic import (
     AwareDatetime,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     StrictInt,
@@ -40,6 +41,7 @@ from pydantic import (
 )
 
 from shared.built_on_edge import EdgeKind
+from shared.pin_vocab import SourceReading, read_optional_source
 from shared.project_layout import StrPath, runs_db, scheduler_state_json
 from shared.runs_read.query import Absent, Unreadable, read_runs_db
 from shared.runs_read.scheduler import MalformedSchedulerStateRow, scheduler_state_rows
@@ -80,11 +82,16 @@ class ParkRecord(BaseModel):
     installed_at: str = ''
 
 
+_PinSource = Annotated[SourceReading | None, BeforeValidator(read_optional_source)]
+"""A pin's stored source; one this reader does not know reads 'unknown', and None means the producer predates the field."""
+
+
 class PinQueueEntry(BaseModel):
     model_config = _RECORD_CONFIG
 
     task_id: str
     order: int | None = None
+    source: _PinSource = None
 
 
 class StartFirstEntry(BaseModel):
@@ -106,6 +113,8 @@ class OverrideRecord(BaseModel):
     pinned: bool = False
     reserve_now: bool = False
     ttl_until: str | None = None
+    source: _PinSource = None
+    pin_order: int | None = None
 
 
 class RequeueCooldown(BaseModel):

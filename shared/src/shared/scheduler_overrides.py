@@ -30,31 +30,62 @@ argument before it opens a connection.  Constructing a store, though, creates
 the file and its schema, so a caller that must touch nothing on rejected input
 (the fused-memory tools) runs the public ``validate_*`` checks first; the store
 methods call the same checks, so there is one definition of each rule.
+
+The pin journal
+---------------
+Every override writer runs through one journaled write
+(:meth:`OverrideStore._journaled_write`): inside the same ``BEGIN IMMEDIATE``
+it snapshots the project's rows before and after the body, inserts the
+``pin_transitions`` rows :func:`shared.pin_vocab.transition_rows` derives from
+the two snapshots, and bumps ``pin_queue_meta.pin_revision`` (a pin facet
+changed) or ``override_revision`` (boost, reserve-now or TTL changed).  A pin
+change therefore never commits without its journal row.  :class:`PinJournal`
+is the projector's read and sync-marker API over the same file
+(orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector).
 """
 
 from __future__ import annotations
 
 import contextlib
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
+from shared.pin_vocab import (
+    PIN_TRANSITION_COLUMNS,
+    PIN_TRANSITION_INSERT_SQL,
+    PIN_TRANSITIONS_DDL,
+    DispatchCohort,
+    JournalEntry,
+    OverrideSource,
+    PinActor,
+    PinCheckpoint,
+    PinMember,
+    PinState,
+    PinTransitionReason,
+    read_source,
+    transition_from_row,
+    transition_rows,
+)
 from shared.sqlite_sync_base import CheckpointResult, apply_full_durability_pragmas_sync
 from shared.task_priorities import PRIORITY_TIERS, pinned_storage_refusal
 
 __all__ = [
     'VALID_CLEAR_FIELDS',
+    'JournalBatch',
+    'JournalSyncState',
     'OverrideRow',
-    'OverrideSource',
     'OverrideStore',
     'OverrideValidationError',
     'ParkEvictionRequestStore',
+    'PinJournal',
     'PinOrderCollision',
+    'PinRevisions',
+    'PruneCounts',
     'normalize_reorder_ids',
     'validate_clear_field',
     'validate_set_override_args',
@@ -76,6 +107,20 @@ def _connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@contextlib.contextmanager
+def _read_snapshot(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """Run the body's reads inside one deferred transaction, so they see one snapshot."""
+    conn.execute('BEGIN')
+    try:
+        yield conn
+    finally:
+        conn.execute('COMMIT')
+
+
 @contextlib.contextmanager
 def _write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """Run the body inside ``BEGIN IMMEDIATE``; COMMIT on success, ROLLBACK on any exception.
@@ -91,6 +136,13 @@ def _write_transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]
             conn.execute('ROLLBACK')
         raise
     conn.execute('COMMIT')
+
+
+class _JournaledWrite(NamedTuple):
+    """A journaled write's connection and the clock reading taken under its write lock."""
+
+    conn: sqlite3.Connection
+    at: datetime
 
 
 # ---------------------------------------------------------------------------
@@ -125,22 +177,6 @@ VALID_CLEAR_FIELDS: frozenset[str] = frozenset(
     {'boost_tier', 'pinned', 'reserve_now', 'ttl'}
 )
 """The field names :meth:`OverrideStore.clear_override` accepts besides None."""
-
-
-class OverrideSource(StrEnum):
-    """Who owns an overrides row.
-
-    An operator write always takes ownership.  The starvation watchdog only
-    ever creates a row where none exists and only ever deletes rows it still
-    owns, so it can never clobber or clear an operator's override.  The
-    main-health fix owner pins at the head and moves every other pin back one
-    place in order; it never takes over an operator row, and it does take
-    over a watchdog row.
-    """
-
-    OPERATOR = 'operator'
-    STARVATION_WATCHDOG = 'starvation_watchdog'
-    MAIN_HEALTH_FIX = 'main_health_fix'
 
 
 class OverrideValidationError(ValueError):
@@ -301,15 +337,82 @@ def _row_to_override(row: Any) -> OverrideRow:
 _EXPIRED_WHERE = 'project_root=? AND ttl_until IS NOT NULL AND ttl_until < ?'
 
 
-def _expired_params(project_root: str, now: datetime | None) -> tuple[str, str]:
-    """Bind ``_EXPIRED_WHERE`` for *now* (default: the current UTC time)."""
-    if now is not None and now.tzinfo is None:
+def _expired_params(project_root: str, now: datetime) -> tuple[str, str]:
+    """Bind ``_EXPIRED_WHERE`` for *now*."""
+    if now.tzinfo is None:
         raise OverrideValidationError(
             'now must be timezone-aware; got a naive datetime'
         )
-    if now is None:
-        now = datetime.now(UTC)
     return project_root, now.astimezone(UTC).isoformat()
+
+
+def _read_rows(conn: sqlite3.Connection, project_root: str) -> dict[str, OverrideRow]:
+    rows = conn.execute(
+        f'SELECT task_id, {_ROW_COLUMNS} FROM overrides WHERE project_root=?',
+        (project_root,),
+    ).fetchall()
+    return {row[0]: _row_to_override(row[1:]) for row in rows}
+
+
+def _pin_states(rows: Mapping[str, OverrideRow]) -> dict[str, PinState]:
+    return {
+        tid: PinState(source=row.source, pinned=row.pinned, pin_order=row.pin_order)
+        for tid, row in rows.items()
+    }
+
+
+def _override_facet(row: OverrideRow | None) -> tuple[object, ...]:
+    """The non-pin columns whose change moves ``override_revision``."""
+    if row is None:
+        return (None, False, None)
+    return (row.boost_tier, row.reserve_now, row.ttl_until)
+
+
+def _override_changed(
+    before: Mapping[str, OverrideRow], after: Mapping[str, OverrideRow],
+) -> bool:
+    return any(
+        _override_facet(before.get(tid)) != _override_facet(after.get(tid))
+        for tid in before.keys() | after.keys()
+    )
+
+
+_BUMP_REVISIONS_SQL = """
+    INSERT INTO pin_queue_meta
+        (project_root, pin_revision, override_revision, updated_at)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT(project_root) DO UPDATE SET
+        pin_revision      = pin_revision + excluded.pin_revision,
+        override_revision = override_revision + excluded.override_revision,
+        updated_at        = excluded.updated_at
+"""
+
+
+def _journal_diff(
+    conn: sqlite3.Connection,
+    project_root: str,
+    before: Mapping[str, OverrideRow],
+    after: Mapping[str, OverrideRow],
+    *,
+    reason: PinTransitionReason,
+    actor: PinActor,
+    effective_at: datetime,
+    terminal_statuses: Mapping[str, str | None] | None,
+) -> None:
+    """Insert the transitions between two snapshots and bump the revisions they move."""
+    rows = transition_rows(
+        _pin_states(before), _pin_states(after),
+        project_root=project_root, reason=reason, actor=actor,
+        effective_at=effective_at, terminal_statuses=terminal_statuses,
+    )
+    conn.executemany(PIN_TRANSITION_INSERT_SQL, [row.insert_params() for row in rows])
+    pin_bump = int(bool(rows))
+    override_bump = int(_override_changed(before, after))
+    if pin_bump or override_bump:
+        conn.execute(
+            _BUMP_REVISIONS_SQL,
+            (project_root, pin_bump, override_bump, effective_at.isoformat()),
+        )
 
 
 def _write_main_health_fix_pin(
@@ -405,15 +508,19 @@ class OverrideStore:
     serialises under ``BEGIN IMMEDIATE``.
     """
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self, db_path: Path, *, clock: Callable[[], datetime] = _utc_now,
+    ) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._clock = clock
         # Test hook: called inside set_override's write transaction, between
         # the MAX(pin_order) SELECT and the UPSERT, so a test can probe that
         # the write lock is held across the read-then-write.  It must not
         # wait: a sleep here would trip the timing-dependence gate.
         self._after_max_select: Callable[[], None] | None = None
         self._ensure_schema()
+        self.journal = PinJournal(db_path, clock=clock)
 
     @classmethod
     def if_exists(cls, db_path: Path) -> OverrideStore | None:
@@ -433,8 +540,38 @@ class OverrideStore:
 
     def _ensure_schema(self) -> None:
         with closing(self._connect()) as conn:
-            conn.executescript(_SCHEMA)
+            conn.executescript(_SCHEMA + PIN_TRANSITIONS_DDL)
             _migrate_add_source_column(conn)
+
+    def _now(self) -> datetime:
+        return self._clock().astimezone(UTC)
+
+    @contextlib.contextmanager
+    def _journaled_write(
+        self,
+        project_root: str,
+        *,
+        reason: PinTransitionReason,
+        actor: PinActor,
+        terminal_statuses: Mapping[str, str | None] | None = None,
+    ) -> Iterator[_JournaledWrite]:
+        """One ``BEGIN IMMEDIATE`` write whose pin transitions are journaled with it.
+
+        The clock is read once the write lock is held, so journal seq order
+        (commit order) and ``effective_at`` order agree; the body stamps its
+        rows with the same reading.  The project's rows are read before and
+        after the body; a body that raises journals nothing and rolls back,
+        and one that returns early journals what it actually changed.
+        """
+        with closing(self._connect()) as conn, _write_transaction(conn):
+            at = self._now()
+            before = _read_rows(conn, project_root)
+            yield _JournaledWrite(conn, at)
+            _journal_diff(
+                conn, project_root, before, _read_rows(conn, project_root),
+                reason=reason, actor=actor, effective_at=at,
+                terminal_statuses=terminal_statuses,
+            )
 
     def checkpoint(self) -> CheckpointResult:
         """Run ``PRAGMA wal_checkpoint(TRUNCATE)`` and return the result.
@@ -462,6 +599,7 @@ class OverrideStore:
         pin_order: int | None = None,
         reserve_now: bool | None = None,
         ttl_until: datetime | None = None,
+        actor: PinActor = PinActor.UNATTRIBUTED,
     ) -> None:
         """Upsert an override row for ``(project_root, task_id)``.
 
@@ -492,8 +630,10 @@ class OverrideStore:
             ttl_until=ttl_until,
         )
 
-        now_iso = datetime.now(UTC).isoformat()
-        with closing(self._connect()) as conn, _write_transaction(conn):
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.OPERATOR_SET, actor=actor,
+        ) as (conn, at):
+            now_iso = at.isoformat()
             # Resolve auto-assigned pin_order when pinning without an explicit order.
             if pinned is True and pin_order is None:
                 # An already-pinned task keeps its pin_order, so re-pinning
@@ -571,6 +711,8 @@ class OverrideStore:
         project_root: str,
         task_id: str,
         field: str | None = None,
+        *,
+        actor: PinActor = PinActor.UNATTRIBUTED,
     ) -> bool:
         """Clear an override row or a single field within it.
 
@@ -581,8 +723,9 @@ class OverrideStore:
         Returns True iff a row existed (and was modified).
         """
         validate_clear_field(field)
-        now_iso = datetime.now(UTC).isoformat()
-        with closing(self._connect()) as conn, _write_transaction(conn):
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.OPERATOR_CLEAR, actor=actor,
+        ) as (conn, at):
             if field is None:
                 cur = conn.execute(
                     'DELETE FROM overrides WHERE project_root=? AND task_id=?',
@@ -590,7 +733,7 @@ class OverrideStore:
                 )
             else:
                 cur = conn.execute(
-                    _CLEAR_FIELD_SQL[field], (now_iso, project_root, task_id),
+                    _CLEAR_FIELD_SQL[field], (at.isoformat(), project_root, task_id),
                 )
             return cur.rowcount > 0
 
@@ -598,6 +741,8 @@ class OverrideStore:
         self,
         project_root: str,
         ordered_task_ids: list[str] | str,
+        *,
+        actor: PinActor = PinActor.UNATTRIBUTED,
     ) -> None:
         """Rewrite ``pin_order`` values to match the supplied ordering.
 
@@ -609,8 +754,10 @@ class OverrideStore:
         nothing.
         """
         ordered = normalize_reorder_ids(ordered_task_ids)
-        now_iso = datetime.now(UTC).isoformat()
-        with closing(self._connect()) as conn, _write_transaction(conn):
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.OPERATOR_REORDER, actor=actor,
+        ) as (conn, at):
+            now_iso = at.isoformat()
             current_ids = {
                 r[0] for r in conn.execute(
                     'SELECT task_id FROM overrides WHERE project_root=? AND pinned=1',
@@ -650,8 +797,11 @@ class OverrideStore:
         operator row would later let :meth:`clear_expired` delete it.
         """
         _require_aware_ttl(ttl_until)
-        now_iso = datetime.now(UTC).isoformat()
-        with closing(self._connect()) as conn, _write_transaction(conn):
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.WATCHDOG_PIN,
+            actor=PinActor.ORCHESTRATOR,
+        ) as (conn, at):
+            now_iso = at.isoformat()
             existing = conn.execute(
                 'SELECT 1 FROM overrides WHERE project_root=? AND task_id=?',
                 (project_root, task_id),
@@ -682,7 +832,10 @@ class OverrideStore:
         check, so a concurrent operator write can never be lost to a
         read-then-delete race.  Returns True iff a row was deleted.
         """
-        with closing(self._connect()) as conn, _write_transaction(conn):
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.WATCHDOG_RELEASE,
+            actor=PinActor.ORCHESTRATOR,
+        ) as (conn, _):
             cur = conn.execute(
                 'DELETE FROM overrides '
                 'WHERE project_root=? AND task_id=? AND source=?',
@@ -710,9 +863,63 @@ class OverrideStore:
         be given its rule here.  Rationale:
         docs/main-health-fix-run-slot-reserve.md (task 10399).
         """
-        now_iso = datetime.now(UTC).isoformat()
-        with closing(self._connect()) as conn, _write_transaction(conn):
-            return _write_main_health_fix_pin(conn, project_root, task_id, now_iso)
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.MAIN_HEALTH_FIX_GRANT,
+            actor=PinActor.ORCHESTRATOR,
+        ) as (conn, at):
+            return _write_main_health_fix_pin(conn, project_root, task_id, at.isoformat())
+
+    # ------------------------------------------------------------------
+    # Dispatch
+    # ------------------------------------------------------------------
+
+    def settle_dispatch(
+        self,
+        project_root: str,
+        task_id: str,
+        *,
+        dispatched_at: datetime,
+        actor: PinActor = PinActor.ORCHESTRATOR,
+    ) -> bool:
+        """Record the pin *task_id* held at dispatch, and release a watchdog row.
+
+        A pinned task gets a ``dispatch_pin_cohorts`` row carrying its source
+        and order at *dispatched_at*.  A row the watchdog owns is deleted in
+        the same transaction, as :meth:`release_watchdog_pin` would.  Returns
+        True iff a row was deleted.
+        """
+        if dispatched_at.tzinfo is None:
+            raise OverrideValidationError(
+                'dispatched_at must be timezone-aware; got a naive datetime'
+            )
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.DISPATCH_RELEASE, actor=actor,
+        ) as (conn, _):
+            row = conn.execute(
+                'SELECT source, pinned, pin_order FROM overrides '
+                'WHERE project_root=? AND task_id=?',
+                (project_root, task_id),
+            ).fetchone()
+            if row is None:
+                return False
+            source, pinned, pin_order = row
+            if pinned:
+                conn.execute(
+                    'INSERT OR IGNORE INTO dispatch_pin_cohorts '
+                    '(project_root, task_id, dispatched_at, source, pin_order) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (
+                        project_root, task_id,
+                        dispatched_at.astimezone(UTC).isoformat(), source, pin_order,
+                    ),
+                )
+            if source != OverrideSource.STARVATION_WATCHDOG:
+                return False
+            conn.execute(
+                'DELETE FROM overrides WHERE project_root=? AND task_id=? AND source=?',
+                (project_root, task_id, OverrideSource.STARVATION_WATCHDOG),
+            )
+            return True
 
     def count_pins(self, project_root: str, source: OverrideSource) -> int:
         """Count pinned rows owned by *source*."""
@@ -731,22 +938,27 @@ class OverrideStore:
     def clear_terminal(
         self,
         project_root: str,
-        terminal_task_ids: set[str],
+        terminal_statuses: Mapping[str, str | None],
     ) -> list[str]:
-        """Delete override rows for terminal (done/cancelled/etc.) tasks.
+        """Delete override rows for terminal (done/cancelled/etc.) or missing tasks.
 
-        Returns the sorted list of task IDs that were deleted.
+        *terminal_statuses* maps each task id to its status (None when the task
+        is missing), which each journal row of the deletion carries.  Returns
+        the sorted list of task IDs that were deleted.
         """
-        if not terminal_task_ids:
+        if not terminal_statuses:
             return []
 
-        placeholders = ','.join('?' * len(terminal_task_ids))
-        with closing(self._connect()) as conn, _write_transaction(conn):
+        placeholders = ','.join('?' * len(terminal_statuses))
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.TERMINAL_GC,
+            actor=PinActor.ORCHESTRATOR, terminal_statuses=terminal_statuses,
+        ) as (conn, _):
             rows = conn.execute(
                 f'DELETE FROM overrides '
                 f'WHERE project_root=? AND task_id IN ({placeholders}) '
                 f'RETURNING task_id',
-                (project_root, *sorted(terminal_task_ids)),
+                (project_root, *sorted(terminal_statuses)),
             ).fetchall()
             return sorted(r[0] for r in rows)
 
@@ -757,11 +969,14 @@ class OverrideStore:
     ) -> list[str]:
         """Delete override rows whose TTL has expired.
 
-        ``now`` defaults to the current UTC time.  Returns the sorted list of
+        ``now`` defaults to the store clock's time.  Returns the sorted list of
         deleted task IDs.
         """
-        params = _expired_params(project_root, now)
-        with closing(self._connect()) as conn, _write_transaction(conn):
+        with self._journaled_write(
+            project_root, reason=PinTransitionReason.TTL_EXPIRED,
+            actor=PinActor.ORCHESTRATOR,
+        ) as (conn, at):
+            params = _expired_params(project_root, at if now is None else now)
             rows = conn.execute(
                 f'DELETE FROM overrides WHERE {_EXPIRED_WHERE} RETURNING task_id',
                 params,
@@ -774,7 +989,7 @@ class OverrideStore:
         now: datetime | None = None,
     ) -> list[str]:
         """The sorted ids :meth:`clear_expired` would delete at *now*, deleting nothing."""
-        params = _expired_params(project_root, now)
+        params = _expired_params(project_root, self._now() if now is None else now)
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 f'SELECT task_id FROM overrides WHERE {_EXPIRED_WHERE}',
@@ -789,12 +1004,17 @@ class OverrideStore:
     def get_overrides(self, project_root: str) -> dict[str, OverrideRow]:
         """Return all override rows for *project_root*, pinned or not, keyed by task_id."""
         with closing(self._connect()) as conn:
-            rows = conn.execute(
-                f'SELECT task_id, {_ROW_COLUMNS} '
-                'FROM overrides WHERE project_root=?',
+            return _read_rows(conn, project_root)
+
+    def revisions(self, project_root: str) -> PinRevisions:
+        """The project's pin and override revisions; both 0 before its first change."""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                'SELECT pin_revision, override_revision FROM pin_queue_meta '
+                'WHERE project_root=?',
                 (project_root,),
-            ).fetchall()
-            return {row[0]: _row_to_override(row[1:]) for row in rows}
+            ).fetchone()
+        return PinRevisions(0, 0) if row is None else PinRevisions(*row)
 
     def get_pin_queue(
         self,
@@ -814,6 +1034,173 @@ class OverrideStore:
                 (project_root,),
             ).fetchall()
             return [(row[0], _row_to_override(row[1:])) for row in rows]
+
+
+class PinRevisions(NamedTuple):
+    """``pin_queue_meta``'s two counters for one project."""
+
+    pin_revision: int
+    override_revision: int
+
+
+# ---------------------------------------------------------------------------
+# The pin journal's projector API
+# ---------------------------------------------------------------------------
+
+
+class JournalSyncState(NamedTuple):
+    """How far the projector has synced a project's journal, and how far it goes."""
+
+    synced_seq: int
+    max_seq: int
+
+
+class JournalBatch(NamedTuple):
+    """Journal rows above a seq, and dispatch cohorts not yet synced."""
+
+    entries: tuple[JournalEntry, ...]
+    cohorts: tuple[DispatchCohort, ...]
+
+
+class PruneCounts(NamedTuple):
+    """Rows :meth:`PinJournal.prune` deleted, per table."""
+
+    transitions: int
+    cohorts: int
+    command_results: int
+
+
+_SYNC_STATE_SQL = """
+    SELECT
+        COALESCE((SELECT synced_seq FROM pin_queue_meta WHERE project_root=?), 0),
+        COALESCE((SELECT MAX(seq) FROM pin_transitions WHERE project_root=?), 0)
+"""
+
+_SET_SYNCED_SEQ_SQL = """
+    INSERT INTO pin_queue_meta (project_root, synced_seq, updated_at)
+    VALUES (?, ?, ?)
+    ON CONFLICT(project_root) DO UPDATE SET
+        synced_seq = excluded.synced_seq,
+        updated_at = excluded.updated_at
+"""
+
+
+def _sync_state(conn: sqlite3.Connection, project_root: str) -> JournalSyncState:
+    return JournalSyncState(*conn.execute(_SYNC_STATE_SQL, (project_root, project_root)).fetchone())
+
+
+class PinJournal:
+    """The projector's reads and sync markers over scheduler_overrides.db's journal.
+
+    Reached as :attr:`OverrideStore.journal`; it shares the store's file,
+    connection setup and transaction implementation.
+    """
+
+    def __init__(self, db_path: Path, *, clock: Callable[[], datetime]) -> None:
+        self.db_path = db_path
+        self._clock = clock
+
+    def sync_state(self, project_root: str) -> JournalSyncState:
+        with closing(_connect(self.db_path)) as conn:
+            return _sync_state(conn, project_root)
+
+    def pending(self, project_root: str, *, after_seq: int, limit: int) -> JournalBatch:
+        """Up to *limit* journal rows above *after_seq*, ascending, and up to *limit* unsynced cohorts."""
+        with closing(_connect(self.db_path)) as conn, _read_snapshot(conn):
+            entries = conn.execute(
+                f'SELECT {PIN_TRANSITION_COLUMNS} FROM pin_transitions '
+                'WHERE project_root=? AND seq>? ORDER BY seq LIMIT ?',
+                (project_root, after_seq, limit),
+            ).fetchall()
+            cohorts = conn.execute(
+                'SELECT task_id, dispatched_at, source, pin_order '
+                'FROM dispatch_pin_cohorts '
+                'WHERE project_root=? AND synced_at IS NULL '
+                'ORDER BY dispatched_at, task_id LIMIT ?',
+                (project_root, limit),
+            ).fetchall()
+        return JournalBatch(
+            entries=tuple(transition_from_row(row) for row in entries),
+            cohorts=tuple(
+                DispatchCohort(
+                    project_root=project_root, task_id=task_id,
+                    dispatched_at=datetime.fromisoformat(dispatched_at),
+                    source=read_source(source), pin_order=pin_order,
+                )
+                for task_id, dispatched_at, source, pin_order in cohorts
+            ),
+        )
+
+    def checkpoint(self, project_root: str, *, at: datetime) -> PinCheckpoint:
+        """The live pin membership, read with the journal's max seq in one snapshot."""
+        with closing(_connect(self.db_path)) as conn, _read_snapshot(conn):
+            members = conn.execute(
+                'SELECT task_id, source, pin_order FROM overrides '
+                'WHERE project_root=? AND pinned=1 ORDER BY pin_order',
+                (project_root,),
+            ).fetchall()
+            state = _sync_state(conn, project_root)
+        return PinCheckpoint(
+            project_root=project_root,
+            synced_seq=state.max_seq,
+            effective_at=at,
+            members=tuple(
+                PinMember(task_id=tid, source=read_source(source), pin_order=order)
+                for tid, source, order in members
+            ),
+        )
+
+    def mark_synced(
+        self,
+        project_root: str,
+        *,
+        through_seq: int,
+        cohorts: Sequence[DispatchCohort],
+        synced_at: datetime,
+    ) -> None:
+        """Set synced_seq to *through_seq* and stamp synced_at on exactly *cohorts*."""
+        synced_iso = synced_at.astimezone(UTC).isoformat()
+        with closing(_connect(self.db_path)) as conn, _write_transaction(conn):
+            conn.execute(_SET_SYNCED_SEQ_SQL, (project_root, through_seq, synced_iso))
+            conn.executemany(
+                'UPDATE dispatch_pin_cohorts SET synced_at=? '
+                'WHERE project_root=? AND task_id=? AND dispatched_at=?',
+                [
+                    (synced_iso, project_root, c.task_id,
+                     c.dispatched_at.astimezone(UTC).isoformat())
+                    for c in cohorts
+                ],
+            )
+
+    def reset_sync(self, project_root: str) -> None:
+        """Set synced_seq back to 0, so every journal row is projected again."""
+        now_iso = self._clock().astimezone(UTC).isoformat()
+        with closing(_connect(self.db_path)) as conn, _write_transaction(conn):
+            conn.execute(_SET_SYNCED_SEQ_SQL, (project_root, 0, now_iso))
+
+    def prune(self, project_root: str, *, before: datetime) -> PruneCounts:
+        """Delete synced journal rows, synced cohorts and command results older than *before*.
+
+        The journal row at synced_seq is always kept, and an unsynced row is
+        never deleted.
+        """
+        cutoff = before.astimezone(UTC).isoformat()
+        with closing(_connect(self.db_path)) as conn, _write_transaction(conn):
+            transitions = conn.execute(
+                'DELETE FROM pin_transitions WHERE project_root=? AND effective_at<? '
+                'AND seq < (SELECT synced_seq FROM pin_queue_meta WHERE project_root=?)',
+                (project_root, cutoff, project_root),
+            ).rowcount
+            cohorts = conn.execute(
+                'DELETE FROM dispatch_pin_cohorts WHERE project_root=? '
+                'AND synced_at IS NOT NULL AND dispatched_at<?',
+                (project_root, cutoff),
+            ).rowcount
+            command_results = conn.execute(
+                'DELETE FROM pin_command_results WHERE project_root=? AND created_at<?',
+                (project_root, cutoff),
+            ).rowcount
+        return PruneCounts(transitions, cohorts, command_results)
 
 
 # ---------------------------------------------------------------------------

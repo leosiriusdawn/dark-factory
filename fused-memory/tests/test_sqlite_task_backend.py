@@ -50,7 +50,7 @@ from fused_memory.backends.task_backend_errors import (
 )
 from fused_memory.backends.task_backend_protocol import PrivilegedAuditWriter, TaskBackendProtocol
 from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.candidate_key import compute_candidate_key
+from fused_memory.utils.candidate_key import compute_candidate_key
 from fused_memory.utils.stage_trace import StageTrace, stage_trace
 
 

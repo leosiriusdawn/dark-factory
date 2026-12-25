@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -30,6 +30,7 @@ from orchestrator.config import ModuleConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.git_ops import GitOps
 from orchestrator.known_red_wire import covered_checks_field
+from orchestrator.main_probe_answer import MainProbeVerdict
 from orchestrator.merge_known_red_config import KnownRedMode, MergeKnownRedConfig
 from orchestrator.merge_lane.culprit_scan import TreeRun
 from orchestrator.merge_lane.known_red import (
@@ -48,7 +49,9 @@ from orchestrator.merge_lane.root_control import (
     file_checks_of,
     run_control,
 )
+from orchestrator.merge_lane.tested_tree import TestedTree
 from orchestrator.sentinel_l1 import SentinelL1, file_sentinel_l1
+from orchestrator.verify import VerifyResult
 
 logger = logging.getLogger(__name__)
 
@@ -275,18 +278,29 @@ async def no_prefetch(pairs: Iterable[tuple[str, str]]) -> None:
     """The prefetch of an Ancestry that answers without one, such as a test's fake."""
 
 
-def never_scanning() -> bool:
+class WouldScan(Protocol):
+    """Whether the culprit scan would take a red of *own_members* over *tree* now
+    (``merge_lane/scan_lane.py::ScanQueue.would_scan``)."""
+
+    def __call__(
+        self, own_members: int, facts: VerdictFacts | None, tree: TestedTree | None, result: VerifyResult | None,
+    ) -> bool: ...
+
+
+def never_scans(
+    own_members: int, facts: VerdictFacts | None, tree: TestedTree | None, result: VerifyResult | None,
+) -> bool:
     return False
 
 
 @dataclass(frozen=True)
 class KnownRedHandles:
-    """The book, the worker's control spawner, the book's ancestry prefetch and whether red batches are scanned."""
+    """The book, the worker's control spawner, the book's ancestry prefetch and the scan queue's would-scan rule."""
 
     book: KnownRedBook
     controls: LogControls
     prefetch: AncestryPrefetch = no_prefetch
-    scanning: Callable[[], bool] = never_scanning
+    would_scan: WouldScan = never_scans
 
 
 def known_red_handles(
@@ -295,12 +309,12 @@ def known_red_handles(
     run: ControlRunner = run_control,
     *,
     prefetch: AncestryPrefetch = no_prefetch,
-    scanning: Callable[[], bool] = never_scanning,
+    would_scan: WouldScan = never_scans,
 ) -> KnownRedHandles | None:
     """The merge worker's bundle over its *background_tasks*; None without a book."""
     if book is None:
         return None
-    return KnownRedHandles(book, LogControls(background_tasks, run=run), prefetch=prefetch, scanning=scanning)
+    return KnownRedHandles(book, LogControls(background_tasks, run=run), prefetch=prefetch, would_scan=would_scan)
 
 
 def known_red_status(handles: KnownRedHandles | None, now: datetime) -> dict[str, Any] | None:
@@ -503,18 +517,35 @@ async def _release(
     first_red = next(
         (entry.first_red_sha for entry in handles.book.open() if entry.check == armed[0]), root,
     )
-    listed = covered_checks_field(check.covered for check in armed)
-    await _emit(ports, EventType.merge_main_red_release, red.task_id, {
-        'request_id': red.request_id,
-        'task_id': red.task_id,
+    await _emit(ports, EventType.merge_main_red_release, red.task_id, main_red_release_data(
+        request_id=red.request_id, task_id=red.task_id, checks=armed, first_red_sha=first_red, root_sha=root,
+        source=ArmSource.ROOT_CONTROL, release_count=count,
+    ))
+    return Release(MainRedRelease(checks=armed, first_red_sha=first_red))
+
+
+def main_red_release_data(
+    *,
+    request_id: str | None,
+    task_id: str | None,
+    checks: Sequence[FileCheck],
+    first_red_sha: str,
+    root_sha: str,
+    source: ArmSource,
+    release_count: int,
+) -> dict[str, Any]:
+    """The ``merge_main_red_release`` row of one release past *checks*, whichever path released it."""
+    listed = covered_checks_field(check.covered for check in checks)
+    return {
+        'request_id': request_id,
+        'task_id': task_id,
         'checks': listed['checks'],
         'checks_overflow': listed['overflow'],
-        'first_red_sha': first_red,
-        'root_sha': root,
-        'source': ArmSource.ROOT_CONTROL.value,
-        'release_count': count,
-    })
-    return Release(MainRedRelease(checks=armed, first_red_sha=first_red))
+        'first_red_sha': first_red_sha,
+        'root_sha': root_sha,
+        'source': source.value,
+        'release_count': release_count,
+    }
 
 
 def _release_cap_l1(red: RedAtRoot, count: int, settings: MergeKnownRedConfig) -> SentinelL1:
@@ -531,20 +562,39 @@ def _release_cap_l1(red: RedAtRoot, count: int, settings: MergeKnownRedConfig) -
     )
 
 
-async def arm_from_probe(
-    book: KnownRedBook, checks: Iterable[FileCheck], main_sha: str, fix_task_id: str | None,
+async def arm_confirmed(
+    book: KnownRedBook,
+    checks: Iterable[FileCheck],
+    sha: str,
+    *,
+    source: ArmSource,
+    fix_task_id: str | None = None,
+    last_green_sha: str | None = None,
 ) -> None:
-    """Arm *checks* from a confirmed main probe on *main_sha*, owned by *fix_task_id* (PRD §6.6).
+    """Arm *checks*, each already proven to fail twice on main commit *sha* by *source* (K1).
 
-    The signature probe and its isolated confirm re-run on *main_sha* are K1's two failures. A check
-    that does not collect is recorded with ``collects=False``: owned, never covered.
+    A check that does not collect is recorded with ``collects=False``: owned, never covered.
     """
     listed = tuple(dict.fromkeys(checks))
-    proof = ArmEvidence(sha=main_sha, failed_twice=frozenset(listed))
+    proof = ArmEvidence(sha=sha, failed_twice=frozenset(listed))
     for collects in (True, False):
         group = [check for check in listed if _collects(check) is collects]
         if group:
             await book.arm(
-                group, first_red_sha=main_sha, source=ArmSource.PROBE, evidence=proof,
-                collects=collects, fix_task_id=fix_task_id,
+                group, first_red_sha=sha, source=source, evidence=proof, collects=collects,
+                fix_task_id=fix_task_id, last_green_sha=last_green_sha,
             )
+
+
+async def arm_from_probe(
+    book: KnownRedBook, checks: Iterable[FileCheck], verdict: MainProbeVerdict, fix_task_id: str | None,
+) -> None:
+    """Arm those of *checks* the confirming *verdict* saw failing on main, owned by *fix_task_id* (PRD §6.6).
+
+    Only a check one of whose printed spellings is in ``verdict.failing_on_main`` is armed, on
+    ``verdict.main_sha``; none is when none matches. Main's probe run is K1's first failure. Its second is the
+    3597 confirm gate's isolated re-run only when the gate could run one: an unconfirmable gate still leaves the
+    verdict PREEXISTING, so a check can be armed here on one main run.
+    """
+    seen = [check for check in checks if check.covered.node_ids & verdict.failing_on_main]
+    await arm_confirmed(book, seen, verdict.main_sha, source=ArmSource.PROBE, fix_task_id=fix_task_id)

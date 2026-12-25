@@ -69,6 +69,7 @@ from shared.cli_invoke import (
 from shared.proc_group import terminate_process_group
 from shared.process_cost import next_resume_prior
 
+from orchestrator.agent_cgroups import AgentCgroups, placement_kwargs
 from orchestrator.agents.briefing import caller_agent_id
 from orchestrator.agents.invocation_scope import invocation_scope
 from orchestrator.agents.invoke import invoke_agent
@@ -79,6 +80,7 @@ from orchestrator.agents.steward_digest import (
     StewardBriefingChoice,
     choose_steward_briefing,
 )
+from orchestrator.build_canon import with_canon_path
 from orchestrator.event_store import EventStore, EventType, cli_resume_failed_data
 from orchestrator.git_ops import WorktreeMissing
 from orchestrator.guard_state import PersistentMap, PersistentSet, guard_path
@@ -110,12 +112,6 @@ if TYPE_CHECKING:
     from orchestrator.workflow_types import StewardOutcome
 
 logger = logging.getLogger(__name__)
-
-# Hard cap on consecutive cap-hit retries in _invoke_with_session.  Legitimate
-# retries are bounded by the failover-account count plus a few same-account
-# resumes; anything past this indicates a misconfigured gate or a loop bug
-# (e.g. a mock that never settles), so we raise instead of spinning.
-_MAX_CAP_RETRIES = 16
 
 # Backstop for ``_run_loop``: if the same generic ``Exception`` keeps firing
 # this many times in a row (no progress), bail to L1 instead of churning.
@@ -171,6 +167,7 @@ class TaskSteward:
         event_store: EventStore | None = None,
         cost_store: CostStore | None = None,
         shadow: StewardShadowSink | None = None,
+        agent_cgroups: AgentCgroups | None = None,
     ):
         self.task_id = task_id
         self.task = task
@@ -184,6 +181,8 @@ class TaskSteward:
         self.event_store = event_store
         self.cost_store = cost_store
         self._shadow = shadow
+        # Places each steward spawn in its own cgroup; an unprepared one places none.
+        self.agent_cgroups = AgentCgroups(config) if agent_cgroups is None else agent_cgroups
         # One lineage per instance: the steward shadow carries its session across exactly these L0s.
         self._lineage_id = uuid.uuid4().hex
 
@@ -878,9 +877,9 @@ class TaskSteward:
 
         Task 3170, review fix D4.  ``metrics.invocations`` is bumped only after
         :meth:`_invoke_with_session` returns (:597), i.e. after the WHOLE
-        ``invoke_with_cap_retry`` loop finishes.  That loop legitimately runs up
-        to ``_MAX_CAP_RETRIES`` (16) subprocess attempts behind that single
-        return, sleeping an exponential cooldown (capped at 300s) between them
+        ``invoke_with_cap_retry`` loop finishes.  That loop legitimately runs as
+        many subprocess attempts as the shared cap patience allows behind that
+        single return, sleeping an exponential cooldown (capped at 300s) between them
         while it waits for a usage-cap reset — a routine, designed-for condition
         here.  A steward parked in that wait is HEALTHY but invisible to
         ``invocations``, and
@@ -996,12 +995,18 @@ class TaskSteward:
             claude_md_in_system_prompt=scope.claude_md_in_system_prompt,
             codex_auth=scope.codex_auth,
             effort=decision.effort,
-            env_overrides={ESCALATION_IDENTITY_ENV: caller_agent_id(self.task_id, STEWARD.name)},
+            env_overrides=with_canon_path(
+                self.config.build_canon,
+                {ESCALATION_IDENTITY_ENV: caller_agent_id(self.task_id, STEWARD.name)},
+            ),
         )
         if self._session_id is not None:
             kwargs['resume_session_id'] = self._session_id
             if self._session_reported_total_usd is not None:
                 kwargs['resume_prior_total_cost_usd'] = self._session_reported_total_usd
+        kwargs.update(placement_kwargs(
+            self.agent_cgroups.placement_for(task_id=self.task_id, role=STEWARD.name)
+        ))
         armed = kwargs.get('resume_session_id')
 
         # `backend` below reaches invoke_agent: invoke_with_cap_retry forwards
@@ -1017,7 +1022,6 @@ class TaskSteward:
             invoke_fn=self._invoke_agent_counted,
             config_dir=self._config_dir,
             backend=self.config.backends.steward,
-            max_cap_retries=_MAX_CAP_RETRIES,
             build_prompt=build_prompt,
             resume_delivers_prompt=True,
             # NOTE: cost_store/run_id/task_id/project_id/role below are
