@@ -56,6 +56,7 @@ import json
 import os
 import sqlite3
 import sys
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -1160,11 +1161,18 @@ def main(argv):
         for unit in units:
             if unit not in state['enabled_timers']:
                 state['enabled_timers'].append(unit)
+    unknown = [unit for unit in units if unit not in state['enabled_timers']]
+    if verb == 'disable' and os.environ.get('FAKE_SYSTEMCTL_IGNORE_DISABLE') != '1':
+        state['enabled_timers'] = [u for u in state['enabled_timers'] if u not in units]
     with open(STATE_PATH, 'w') as f:
         json.dump(state, f)
 
     if verb in ('daemon-reload', 'enable'):
         return 0
+    if verb == 'disable':
+        for unit in unknown:
+            print('Failed to disable unit: Unit file %s does not exist.' % unit, file=sys.stderr)
+        return 1 if unknown else 0
     if verb == 'start':
         if os.environ.get('FAKE_SYSTEMCTL_FAIL_START') == '1':
             unit = units[0] if units else '<unit>'
@@ -1198,16 +1206,21 @@ class FakeTimerSystemctl:
     into ``calls()``. ``daemon-reload`` succeeds. ``enable`` marks each
     non-flag argument enabled. ``list-timers`` prints one line per enabled
     unit, then ``N timers listed.``. ``show`` prints $FAKE_SYSTEMCTL_WORKDIR.
-    ``start`` succeeds. Any other verb exits 1, so an installer that starts
-    calling a new verb fails loudly.
+    ``start`` succeeds. ``disable`` (``--now`` ignored) un-lists each non-flag
+    unit and exits 0, or 1 when one was not listed, systemd's "does not exist"
+    for a unit already removed. Any other verb exits 1, so an installer that
+    starts calling a new verb fails loudly.
 
-    Two env vars, read per call, inject faults. FAKE_SYSTEMCTL_OMIT_LIST_TIMERS=1
+    Three env vars, read per call, inject faults. FAKE_SYSTEMCTL_OMIT_LIST_TIMERS=1
     makes ``list-timers`` list nothing. FAKE_SYSTEMCTL_FAIL_START=1 makes
     ``start`` print systemd's own ``Job for <unit> failed.`` wording and exit 1.
     That text shares a stream with the script under test's own stderr, so a
     test must assert on a token only that script prints.
+    FAKE_SYSTEMCTL_IGNORE_DISABLE=1 makes ``disable`` record the call and exit
+    as usual but leave the unit listed, a timer that survived its disable.
 
-    State persists across calls until ``reset()``.
+    State persists across calls until ``reset()``, which can start with
+    *enabled_timers* already listed.
     """
 
     def __init__(self, bin_dir: Path, state_path: Path):
@@ -1218,8 +1231,8 @@ class FakeTimerSystemctl:
     def calls(self) -> list[list[str]]:
         return json.loads(self._state_path.read_text())['calls']
 
-    def reset(self) -> None:
-        self._state_path.write_text(json.dumps({'calls': [], 'enabled_timers': []}))
+    def reset(self, enabled_timers: Sequence[str] = ()) -> None:
+        self._state_path.write_text(json.dumps({'calls': [], 'enabled_timers': list(enabled_timers)}))
 
 
 @pytest.fixture
