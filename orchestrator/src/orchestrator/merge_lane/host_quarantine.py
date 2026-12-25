@@ -1116,6 +1116,13 @@ class HostQuarantine:
         # have tripped the time-based threshold goes directly to the
         # recovery path, avoiding a spurious open→immediate-resolve L1.
         evidence = await self.probe_host(name, runner)
+        if self._runner_unavailable.get(name) is not entry:
+            logger.debug(
+                'reprobe: host %r left the tracker while its probe ran (retired, cleared '
+                'or re-benched); dropping the probe result',
+                name,
+            )
+            return
         if evidence is not None:
             await self._readmit_if_battery_allows(allocator, name, entry, runner, now, evidence)
         else:

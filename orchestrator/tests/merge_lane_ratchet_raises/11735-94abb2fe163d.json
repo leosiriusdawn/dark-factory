@@ -1,0 +1,24 @@
+{
+  "task_id": "11735",
+  "reason": "Defect fix review:11735:ec3e423a17fd: HostQuarantine._reprobe_host re-checks the tracker entry's identity after its awaited probe, so a host retired, cleared or re-benched while the probe ran is not alarmed on a stale entry. One added guard (+1 cognitive), the same re-check the sweep loop and _readmit_if_battery_allows already use; net-additive, not a failed refactor.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py",
+      "baseline": 151,
+      "current": 152
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/host_quarantine.py::HostQuarantine::_reprobe_host",
+      "baseline": 3,
+      "current": 4
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 7319,
+      "current": 7320
+    }
+  ]
+}
