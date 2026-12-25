@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # reclaim-orphaned-worktrees.sh -- run one reclaim sweep of the .worktrees-orphaned/
-# parkings of every known project root. ExecStart of
-# scripts/reclaim-orphaned-worktrees.service; the job is described in
-# OPERATIONS.md §"Orphaned-worktree reclaim (04:00)".
+# parkings of every known project root. Run by the orphaned-worktree-reclaim
+# chain's predicate, scripts/reclaim-orphaned-worktrees-predicate.sh, and by
+# hand; the job is described in OPERATIONS.md §"Orphaned-worktree reclaim
+# (04:00)".
 #
 # The roots are fused-memory.service's DASHBOARD_KNOWN_PROJECT_ROOTS, read from
 # the installed unit on every run by scripts/lib/known_project_roots.sh. The

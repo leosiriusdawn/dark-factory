@@ -32,9 +32,7 @@ SCRIPT = Path(__file__).parent.parent / "legibility" / "check_transcript_persist
 
 
 def test_script_is_executable():
-    """Mirrors test_install_transcript_check_timer.py::test_script_is_executable.
-
-    deterministic_task_guard.py::_validate_before_done requires
+    """deterministic_task_guard.py::_validate_before_done requires
     os.access(resolved, os.X_OK) before a script can be bound as
     metadata.before_done.script, so a non-executable mode bit silently makes
     this detector un-bindable (task 4616)."""
