@@ -46,6 +46,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
+from escalation.categories import EscalationCategory
 from escalation.models import Escalation
 from shared.api_health import ApiHealthGate, GateState, GateStats, Open, Probing
 from shared.cli_result import is_server_error_status
@@ -121,13 +122,17 @@ def _ignore_outage(_outage: ProviderOutage | None) -> None:
 def is_api_attributed(esc: Escalation) -> bool:
     """True when *esc* is an L1 the provider outage caused.
 
-    Reads the record's structured cause
-    (``orchestrator/src/orchestrator/digest.py::escalation_cause``), never its
-    prose (INV-1).  Today that is a ``retry_cap_exhausted`` record whose
-    tripping requeue was a provider 5xx.  Task 3328 extends this function when
-    it adds the ``api_degraded`` category.
+    Reads structured fields, never prose (INV-1).  Two records are attributed:
+
+    * a ``retry_cap_exhausted`` record whose tripping requeue was a provider
+      5xx (its cause, ``orchestrator/src/orchestrator/digest.py::escalation_cause``);
+    * the outage's own narrative record, category ``api_degraded``
+      (``orchestrator/src/orchestrator/api_degraded.py``).
     """
-    return escalation_cause(esc) == RequeueCause.PROVIDER_SERVER_ERROR
+    return (
+        esc.category == EscalationCategory.API_DEGRADED
+        or escalation_cause(esc) == RequeueCause.PROVIDER_SERVER_ERROR
+    )
 
 
 class ApiHealthPolicy:
