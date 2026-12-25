@@ -298,7 +298,7 @@ def test_a_failed_exec_of_strace_runs_the_test_untraced_and_is_collected_untrace
     assert scene.call(['close'], session).returncode == 0
 
     assert ran.returncode == 5, ran.stderr
-    assert _collected(session)['scripts/untraced.sh'].reasons == {R.UNTRACED}
+    assert _collected(session)['scripts/untraced.sh'].reasons == {R.UNTRACED, R.FAILED}
 
 
 @pytest.mark.timing(reason='a signal is sent to the client only once its unit is running under the tracer')

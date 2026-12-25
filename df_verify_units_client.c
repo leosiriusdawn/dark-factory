@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -47,6 +48,7 @@ extern char **environ;
 #define TRACE_LOCK "trace.lock"
 #define TRACER_CPU "tracer.cpu"
 #define OUTPUTS_DIR "outputs"
+#define UNTRACED_MARK "untraced"
 #define UNIT_TEMP_PREFIX "df-unit-"
 #define UNIT_DIR_TEMPLATE "u-XXXXXX"
 #define CONF_VERSION "df-verify-units-conf/1\n"
@@ -401,35 +403,35 @@ static int current_conf(const char *session, const char *policy, const char *key
 typedef struct {
     const char *unit_class, *unit, *policy;
     long attempt;
+    int has_limit;
+    double limit_seconds;
     const char **outputs;
     size_t output_count;
     char **argv; /* the test's, NULL-terminated */
 } Options;
 
-static const char *parse_options(int argc, char **argv, Options *options) {
-    memset(options, 0, sizeof *options);
-    options->outputs = calloc((size_t)argc, sizeof *options->outputs);
-    for (int index = 2; index < argc; index += 2) {
-        const char *option = argv[index];
-        if (strcmp(option, "--") == 0) {
-            options->argv = argv + index + 1;
-            break;
-        }
-        if (index + 1 >= argc) return "an option has no value";
-        const char *value = argv[index + 1];
-        if (strcmp(option, "--class") == 0) options->unit_class = value;
-        else if (strcmp(option, "--unit") == 0) options->unit = value;
-        else if (strcmp(option, "--attempt") == 0) {
-            char *end;
-            errno = 0;
-            options->attempt = strtol(value, &end, 10);
-            if (errno || end == value || *end || options->attempt < 1) return "--attempt is not a number >= 1";
-        }
-        else if (strcmp(option, "--policy") == 0) options->policy = value;
-        else if (strcmp(option, "--output") == 0) options->outputs[options->output_count++] = value;
-        else return "an unknown option";
-    }
-    if (!options->argv || !options->argv[0]) return "no command after --";
+static const char *take_option(Options *options, const char *option, const char *value) {
+    char *end;
+    errno = 0;
+    if (!value) return "an option has no value";
+    if (strcmp(option, "--class") == 0) options->unit_class = value;
+    else if (strcmp(option, "--unit") == 0) options->unit = value;
+    else if (strcmp(option, "--policy") == 0) options->policy = value;
+    else if (strcmp(option, "--output") == 0) options->outputs[options->output_count++] = value;
+    else if (strcmp(option, "--attempt") == 0) {
+        options->attempt = strtol(value, &end, 10);
+        if (errno || end == value || *end || options->attempt < 1) return "--attempt is not a number >= 1";
+    } else if (strcmp(option, "--limit") == 0) {
+        options->limit_seconds = strtod(value, &end);
+        options->has_limit = 1;
+        if (errno || end == value || *end || !isfinite(options->limit_seconds) || options->limit_seconds < 0)
+            return "--limit is not a number of seconds >= 0";
+    } else return "an unknown option";
+    return NULL;
+}
+
+static const char *checked(const Options *options) {
+    if (!options->argv[0]) return "no command after --";
     if (!options->unit_class || !options->unit || !options->unit[0] || !options->attempt || !options->policy)
         return "--class, --unit, --attempt and --policy are required";
     static const char *const classes[] = {"rust", "infra", "gui"}; /* documents.py::TestUnitClass */
@@ -438,10 +440,54 @@ static const char *parse_options(int argc, char **argv, Options *options) {
     return "--class names no class";
 }
 
-/* A fault before the test starts. */
+/* The options up to --, and the command after it; the command is found even when an option is
+   wrong, so a fault can still run it. */
+static const char *parse_options(int argc, char **argv, Options *options) {
+    memset(options, 0, sizeof *options);
+    options->outputs = calloc((size_t)argc, sizeof *options->outputs);
+    for (int index = 2; index < argc; index += 2) {
+        if (strcmp(argv[index], "--") == 0) {
+            options->argv = argv + index + 1;
+            return checked(options);
+        }
+        const char *why = take_option(options, argv[index], index + 1 < argc ? argv[index + 1] : NULL);
+        if (why) {
+            for (int rest = index; rest < argc && !options->argv; rest++)
+                if (strcmp(argv[rest], "--") == 0) options->argv = argv + rest + 1;
+            return why;
+        }
+    }
+    return "no -- before the command";
+}
+
+/* Execs *argv* searched on *environment*'s PATH, with that environment; on failure exits as a shell would. */
+static void exec_test(char **argv, const Environment *environment) {
+    environ = environment->entries;
+    execvp(argv[0], argv);
+    int code = errno == ENOENT ? 127 : 126;
+    fprintf(stderr, "df_verify_units_client: cannot exec %s: %s\n", argv[0], strerror(errno));
+    _exit(code);
+}
+
+/* What a fault before the fork needs: the journal to note it in, the unit, and the command to run. */
+static const char *fault_session, *fault_unit;
+static char **fault_argv;
+
+/* A fault before the test starts: journalled when the journal can be written, then the test runs
+   untraced, as given, without the session's variables. */
 static void fallback(const char *reason) {
-    fprintf(stderr, "df_verify_units_client: %s\n", reason);
-    exit(70);
+    fprintf(stderr, "df_verify_units_client: %s; the test runs untraced\n", reason);
+    if (fault_session) {
+        Buffer record = {0};
+        add_text(&record, "{\"record\":\"fault\",\"test_unit\":");
+        add_json_text_or_null(&record, fault_unit);
+        add_text(&record, ",\"reason\":");
+        add_json_string(&record, reason);
+        append_record(fault_session, &record);
+    }
+    if (!fault_argv || !fault_argv[0]) exit(2);
+    Environment environment = inherited_environment();
+    exec_test(fault_argv, &environment);
 }
 
 static char *absolute(const char *path, const char *cwd) {
@@ -450,6 +496,7 @@ static char *absolute(const char *path, const char *cwd) {
 
 typedef struct {
     const char *cwd, *session, *policy_key, *unit_dir_name, *unit_dir, *unit_temp;
+    const char *untraced; /* journal.py::UntracedReason, or NULL: traced */
     char **outputs; /* absolute */
     Options options;
 } Unit;
@@ -550,12 +597,15 @@ static int append_entered(const Unit *unit, long long started_ns) {
     add_json_string(&record, unit->options.unit);
     add_text(&record, ",\"class\":");
     add_json_string(&record, unit->options.unit_class);
-    add_format(&record, ",\"attempt\":%ld,\"limit_seconds\":null,\"unit_dir\":", unit->options.attempt);
+    add_format(&record, ",\"attempt\":%ld,\"limit_seconds\":", unit->options.attempt);
+    if (unit->options.has_limit) add_format(&record, "%.17g", unit->options.limit_seconds);
+    else add_text(&record, "null");
+    add_text(&record, ",\"unit_dir\":");
     add_json_string(&record, unit->unit_dir_name);
     add_text(&record, ",\"policy_key\":");
     add_json_string(&record, unit->policy_key);
     add_text(&record, ",\"untraced_reason\":");
-    add_json_text_or_null(&record, NULL);
+    add_json_text_or_null(&record, unit->untraced);
     add_format(&record, ",\"started_ns\":%lld,\"pid\":%ld,\"cwd\":", started_ns, (long)getpid());
     add_json_string(&record, unit->cwd);
     add_text(&record, ",\"unit_temp\":");
@@ -569,13 +619,14 @@ static int append_entered(const Unit *unit, long long started_ns) {
     return append_record(unit->session, &record);
 }
 
-static void append_ended(const Unit *unit, int status, double cpu_seconds, double wall_seconds) {
+static void append_ended(const Unit *unit, int status, int stopped, double cpu_seconds, double wall_seconds) {
     Buffer record = {0};
     add_text(&record, "{\"record\":\"ended\",\"unit_dir\":");
     add_json_string(&record, unit->unit_dir_name);
     if (WIFSIGNALED(status)) add_format(&record, ",\"exit_code\":null,\"signal\":%d", WTERMSIG(status));
     else add_format(&record, ",\"exit_code\":%d,\"signal\":null", WEXITSTATUS(status));
-    add_format(&record, ",\"stopped\":false,\"cpu_seconds\":%.6f,\"wall_seconds\":%.6f", cpu_seconds, wall_seconds);
+    add_format(&record, ",\"stopped\":%s,\"cpu_seconds\":%.6f,\"wall_seconds\":%.6f", stopped ? "true" : "false",
+               cpu_seconds, wall_seconds);
     append_record(unit->session, &record);
 }
 
@@ -679,12 +730,53 @@ static void exit_as(int status) {
     exit(WIFEXITED(status) ? WEXITSTATUS(status) : 1);
 }
 
+/* Why a unit runs untraced: no recording could be made of it, or there is no tracer. */
+static const char *untraced_reason(const Options *options, const Conf *conf) {
+    if (options->attempt > 1) return "later_attempt";
+    if (strcmp(conf->retry, "1") == 0) return "retry";
+    for (size_t index = 0; index < conf->never_trace_count; index++)
+        if (strcmp(options->unit, conf->never_trace[index]) == 0) return "never_trace";
+    return conf->not_tracing ? "no_tracer" : NULL;
+}
+
+static const int FORWARDED[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT};
+#define FORWARDED_COUNT (sizeof FORWARDED / sizeof *FORWARDED)
+static volatile sig_atomic_t stopped_by, test_pid;
+
+static void forward(int signo) {
+    stopped_by = signo;
+    if (test_pid > 0) kill((pid_t)test_pid, signo);
+}
+
+/* Passes each forwarded signal this process does not ignore on to the test; an ignored one stays
+   ignored, so the test inherits it so. *handled* says which were installed. */
+static void install_forwarding(int handled[FORWARDED_COUNT]) {
+    for (size_t index = 0; index < FORWARDED_COUNT; index++) {
+        struct sigaction current, action;
+        sigaction(FORWARDED[index], NULL, &current);
+        handled[index] = current.sa_handler != SIG_IGN;
+        if (!handled[index]) continue;
+        memset(&action, 0, sizeof action);
+        action.sa_handler = forward;
+        sigemptyset(&action.sa_mask);
+        sigaction(FORWARDED[index], &action, NULL);
+    }
+}
+
+static void reset_forwarding(const int handled[FORWARDED_COUNT]) {
+    for (size_t index = 0; index < FORWARDED_COUNT; index++)
+        if (handled[index]) signal(FORWARDED[index], SIG_DFL);
+}
+
 static int run(int argc, char **argv) {
     Unit unit = {0};
     const char *why = parse_options(argc, argv, &unit.options);
+    fault_argv = unit.options.argv;
+    fault_unit = unit.options.unit && unit.options.unit[0] ? unit.options.unit : NULL;
     if (why) fallback(why);
     unit.session = getenv(SESSION_VARIABLE);
     if (!unit.session || !unit.session[0]) fallback("no " SESSION_VARIABLE);
+    fault_session = unit.session;
     unit.cwd = getcwd(NULL, 0);
     if (!unit.cwd) fallback("the working directory cannot be named");
     char *policy = absolute(unit.options.policy, unit.cwd);
@@ -693,7 +785,7 @@ static int run(int argc, char **argv) {
     unit.policy_key = key;
     Conf conf;
     if (current_conf(unit.session, policy, key, &conf, &why) != 0) fallback(why);
-    if (conf.not_tracing) fallback(conf.not_tracing);
+    unit.untraced = untraced_reason(&unit.options, &conf);
 
     char *units = format("%s/%s", unit.session, UNITS_DIR);
     if (mkdir(units, 0755) != 0 && errno != EEXIST) fallback("the session's units directory cannot be made");
@@ -713,35 +805,43 @@ static int run(int argc, char **argv) {
     clock_gettime(CLOCK_REALTIME_COARSE, &started);
     if (append_entered(&unit, (long long)started.tv_sec * 1000000000LL + started.tv_nsec) != 0)
         fallback("the journal cannot be written");
-    char **strace = strace_argv(&conf, &unit, &test);
-    Environment strace_env = strace_environment(&conf, &unit, &test);
+    char **strace = unit.untraced ? NULL : strace_argv(&conf, &unit, &test);
+    Environment strace_env = unit.untraced ? test : strace_environment(&conf, &unit, &test);
 
     sigset_t forwarded, previous;
     sigemptyset(&forwarded);
-    sigaddset(&forwarded, SIGTERM);
-    sigaddset(&forwarded, SIGINT);
-    sigaddset(&forwarded, SIGHUP);
-    sigaddset(&forwarded, SIGQUIT);
+    for (size_t index = 0; index < FORWARDED_COUNT; index++) sigaddset(&forwarded, FORWARDED[index]);
     sigprocmask(SIG_BLOCK, &forwarded, &previous);
+    int handled[FORWARDED_COUNT];
+    install_forwarding(handled);
     struct timespec wall;
     clock_gettime(CLOCK_MONOTONIC, &wall);
     pid_t child = fork();
     if (child < 0) {
+        reset_forwarding(handled);
         sigprocmask(SIG_SETMASK, &previous, NULL);
         fallback("fork failed");
     }
     if (child == 0) {
+        reset_forwarding(handled);
         sigprocmask(SIG_SETMASK, &previous, NULL);
-        execve(strace[0], strace, strace_env.entries);
-        _exit(127);
+        if (strace) {
+            execve(strace[0], strace, strace_env.entries);
+            char *mark = format("%s/%s", unit.unit_dir, UNTRACED_MARK);
+            write_file(mark, "", 0);
+        }
+        exec_test(unit.options.argv, &test);
     }
+    /* From here on a failure costs only the recording: the exit status is the test's. */
+    test_pid = child;
+    sigprocmask(SIG_SETMASK, &previous, NULL);
     int status;
     struct rusage usage;
     while (wait4(child, &status, 0, &usage) < 0)
         if (errno != EINTR) _exit(70);
     double wall_seconds = elapsed(wall);
     copy_outputs(&unit);
-    append_ended(&unit, status, seconds(usage.ru_utime) + seconds(usage.ru_stime), wall_seconds);
+    append_ended(&unit, status, stopped_by != 0, seconds(usage.ru_utime) + seconds(usage.ru_stime), wall_seconds);
     exit_as(status);
     return 1;
 }
