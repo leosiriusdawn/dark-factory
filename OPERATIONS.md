@@ -10187,8 +10187,10 @@ because the verdict note is ingested into memory.
 **Reading a failed link.** If the last line reads `escalated: false` with
 `missing` of 1 or more, the escalation server was unreachable: check it is
 up, then resolve the escalation. That re-runs the check, which re-posts the
-finding and passes. If there is no JSON last line, the detector crashed, and
-the traceback is in the tail.
+finding and passes. If there is no JSON last line, the run never reached a
+verdict. A traceback in the tail is a detector crash. Exit 127 with an
+`ERROR:` line means the launcher could not load `scripts/lib/resolve_uv.sh`
+or resolve `uv`.
 
 **Liveness.** The chain gauge (`scheduled`, `overdue`, `paused` in the
 `chains` section of `/api/v2/dashboard/invariants`) is the "does it run?"
