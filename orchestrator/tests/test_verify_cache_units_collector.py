@@ -6,6 +6,7 @@ them out, over a checkout that is a plain directory with its TrackedTree written
 """
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -13,7 +14,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
-from _verify_cache_unit_dirs import COMMAND, UnitSpec, ended_trace, write_unit
+from _verify_cache_unit_dirs import COMMAND, UnitSpec, ended_trace, held, write_unit
 from df_access_classes import TrackedTree
 
 from orchestrator.verify_cache.units import collector, journal, observations
@@ -53,7 +54,8 @@ def scene(tmp_path: Path) -> _Scene:
         tree=TrackedTree(frozenset({PurePosixPath('data.txt')}), frozenset()), object_format='sha1', ignore=(),
         second_roots=(),
     )
-    return _Scene(session_dir, root, tmp_path / 'unit-tmp', checkout, time.time_ns())
+    (session_dir / journal.SESSION_FILE).write_text(docs.dump_session(_session()))
+    return _Scene(session_dir, root, tmp_path / f'{journal.UNIT_TEMP_PREFIX}1', checkout, time.time_ns())
 
 
 def _read_data(scene: _Scene) -> bytes:
@@ -174,3 +176,197 @@ class TestTheCommandFile:
         command = replace(COMMAND, start=replace(COMMAND.start, affinity=(), limits={'core': (None, None)}))
 
         assert collector.read_command(collector.render_command(command)) == command
+
+
+# --- the collector's life ---------------------------------------------------------------------------
+
+
+class _Clock:
+    """A clock that moves only when the collector pauses, plus what to do at each pause."""
+
+    def __init__(self, at_pause: Any = None) -> None:
+        self.now = 1000.0
+        self.pauses = 0
+        self._at_pause = at_pause
+
+    def __call__(self) -> float:
+        return self.now
+
+    def pause(self, seconds: float) -> None:
+        self.pauses += 1
+        self.now += seconds
+        if self._at_pause is not None:
+            self._at_pause(self)
+
+
+def _seams(scene: _Scene, clock: _Clock | None = None, **changes: Any) -> collector.Seams:
+    ticking = clock or _Clock()
+    fields: dict[str, Any] = {
+        'clock': ticking, 'pause': ticking.pause, 'alive': lambda sid: True, 'now': lambda: NOW,
+        'checkout_of': lambda session_dir, policy_key: scene.checkout,
+    }
+    fields.update(changes)
+    return collector.Seams(**fields)
+
+
+def _ended_unit(scene: _Scene, unit_dir: str = 'u-000001', **spec: Any) -> journal.Entered:
+    entered, _ = write_unit(
+        scene.session_dir, UnitSpec(unit_dir=unit_dir, trace=_read_data(scene), **spec),
+        started_ns=scene.started_ns, cwd=scene.root, unit_temp=scene.unit_temp / unit_dir,
+    )
+    return entered
+
+
+def _first_use(scene: _Scene) -> None:
+    journal.append(scene.session_dir, journal.FirstUse('h1', 4100, 4000, str(scene.root), NOW))
+
+
+def _collected_dirs(scene: _Scene) -> list[str]:
+    return [unit.unit_dir for unit in collector.load_collected(scene.session_dir)]
+
+
+class TestSweep:
+    def test_it_collects_each_ended_unit_with_a_final_trace_then_deletes_its_trace_and_temp(self, scene: _Scene) -> None:
+        entered = _ended_unit(scene, outputs={str(scene.root.parent / 'count'): b'3'})
+        unit = journal.unit_directory(scene.session_dir, entered.unit_dir)
+
+        swept = collector.Collector(scene.session_dir, _seams(scene)).sweep()
+
+        assert swept == collector.Swept(collected=1, pending=0)
+        assert _collected_dirs(scene) == ['u-000001']
+        assert not (unit / journal.TRACE).exists() and not Path(entered.unit_temp).exists()
+        assert (unit / journal.COLLECTED).exists() and (unit / journal.OUTPUTS_DIR / '1').read_bytes() == b'3'
+
+    def test_a_held_trace_lock_waits_until_final_wait_after_the_end_then_is_incomplete(self, scene: _Scene) -> None:
+        entered = _ended_unit(scene)
+        clock = _Clock()
+        sweeping = collector.Collector(scene.session_dir, _seams(scene, clock))
+
+        with held(journal.unit_directory(scene.session_dir, entered.unit_dir) / journal.TRACE_LOCK):
+            waiting = sweeping.sweep()
+            clock.now += collector.FINAL_WAIT_SECONDS
+            late = sweeping.sweep()
+
+        assert waiting == collector.Swept(collected=0, pending=1)
+        assert late == collector.Swept(collected=1, pending=0)
+        [unit] = collector.load_collected(scene.session_dir)
+        assert docs.NotRecordedReason.INCOMPLETE in unit.reasons
+
+    def test_an_entered_unit_with_no_end_is_left_as_it_is(self, scene: _Scene) -> None:
+        write_unit(scene.session_dir, UnitSpec(), started_ns=scene.started_ns, cwd=scene.root,
+                   unit_temp=scene.unit_temp, ended=False)
+
+        assert collector.Collector(scene.session_dir, _seams(scene)).sweep() == collector.Swept(0, 0)
+        assert _collected_dirs(scene) == []
+
+
+class TestServe:
+    def test_it_holds_the_lock_while_serving_and_returns_once_told_to_stop(self, scene: _Scene) -> None:
+        running: list[bool] = []
+
+        def at_pause(clock: _Clock) -> None:
+            running.append(journal.collector_running(scene.session_dir))
+            (scene.session_dir / journal.COLLECTOR_STOP).touch()
+
+        served = collector.Collector(scene.session_dir, _seams(scene, _Clock(at_pause))).serve()
+
+        assert served is collector.Served.STOPPED
+        assert running == [True] and not journal.collector_running(scene.session_dir)
+
+    def test_a_second_serve_returns_at_once_while_the_lock_is_held(self, scene: _Scene) -> None:
+        clock = _Clock()
+
+        with held(scene.session_dir / journal.COLLECTOR_LOCK):
+            served = collector.Collector(scene.session_dir, _seams(scene, clock)).serve()
+
+        assert served is collector.Served.HELD
+
+    def test_it_ends_by_itself_when_no_live_process_carries_the_first_uses_session_id(self, scene: _Scene) -> None:
+        _first_use(scene)
+        write_unit(scene.session_dir, UnitSpec(), started_ns=scene.started_ns, cwd=scene.root,
+                   unit_temp=scene.unit_temp, ended=False)
+        asked: list[int] = []
+
+        def alive(sid: int) -> bool:
+            asked.append(sid)
+            return False
+
+        served = collector.Collector(scene.session_dir, _seams(scene, alive=alive)).serve()
+
+        assert served is collector.Served.ABANDONED and asked == [4000]
+        assert collector.read_ending(scene.session_dir) is docs.SessionEnding.ABANDONED
+        records, _ = journal.read_journal(scene.session_dir)
+        assert [entered.unit_dir for entered in journal.units_without_end(records)] == ['u-000001']
+
+    def test_it_ends_by_itself_once_the_sessions_stop_at_has_passed(self, scene: _Scene) -> None:
+        _first_use(scene)
+
+        served = collector.Collector(scene.session_dir, _seams(scene, now=lambda: NOW + timedelta(hours=25))).serve()
+
+        assert served is collector.Served.ABANDONED
+
+
+class TestDrain:
+    def test_with_no_collector_running_it_collects_in_process(self, scene: _Scene) -> None:
+        _ended_unit(scene)
+        seams = _seams(scene)
+
+        drained = collector.drain(scene.session_dir, seams.clock() + 5, seams)
+
+        assert drained == collector.Drained()
+        assert _collected_dirs(scene) == ['u-000001']
+
+    def test_with_a_collector_serving_it_goes_through_the_drain_request(self, scene: _Scene) -> None:
+        _first_use(scene)
+        serving = collector.Collector(scene.session_dir, _seams(scene, clock=time.monotonic, pause=time.sleep))
+        thread = threading.Thread(target=serving.serve)
+        thread.start()
+        try:
+            while not journal.collector_running(scene.session_dir):
+                time.sleep(0.005)
+            _ended_unit(scene)
+
+            drained = collector.drain(scene.session_dir, time.monotonic() + 5, _seams(
+                scene, clock=time.monotonic, pause=time.sleep,
+            ))
+        finally:
+            (scene.session_dir / journal.COLLECTOR_STOP).touch()
+            thread.join(5)
+
+        assert drained == collector.Drained()
+        assert (scene.session_dir / journal.DRAIN_DONE).exists()
+        assert _collected_dirs(scene) == ['u-000001']
+
+    def test_a_drain_past_its_deadline_is_late(self, scene: _Scene) -> None:
+        _ended_unit(scene)
+        seams = _seams(scene)
+
+        with held(scene.session_dir / journal.COLLECTOR_LOCK):
+            drained = collector.drain(scene.session_dir, seams.clock() + 1, seams)
+
+        assert isinstance(drained, collector.Late)
+
+
+class TestStop:
+    def test_stop_ends_serve_then_collects_a_unit_that_ended_after_its_last_sweep(self, scene: _Scene) -> None:
+        def at_pause(clock: _Clock) -> None:
+            _ended_unit(scene)
+            (scene.session_dir / journal.COLLECTOR_STOP).touch()
+
+        served = collector.Collector(scene.session_dir, _seams(scene, _Clock(at_pause))).serve()
+        uncollected = _collected_dirs(scene)
+        seams = _seams(scene)
+
+        stopped = collector.stop(scene.session_dir, seams.clock() + 5, seams)
+
+        assert (served, uncollected, stopped) == (collector.Served.STOPPED, [], collector.Drained())
+        assert _collected_dirs(scene) == ['u-000001']
+
+    def test_stop_while_a_collector_never_lets_go_is_late(self, scene: _Scene) -> None:
+        seams = _seams(scene)
+
+        with held(scene.session_dir / journal.COLLECTOR_LOCK):
+            stopped = collector.stop(scene.session_dir, seams.clock() + 1, seams)
+
+        assert isinstance(stopped, collector.Late)
+        assert (scene.session_dir / journal.COLLECTOR_STOP).exists()
