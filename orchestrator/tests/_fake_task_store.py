@@ -53,6 +53,8 @@ class FakeTaskStore:
         self.submits: list[dict] = []
         self.updates: list[dict] = []
         self.dispatched: list[str] = []
+        self.lookups: list[str] = []
+        self.failing_lookup_keys: set[str] = set()
         self.precedence_grants: list[tuple[str, str]] = []
         self.lookup_fails = lookup_fails
         self.submit_fails = submit_fails
@@ -106,9 +108,10 @@ class FakeTaskStore:
 
     def _find(self, arguments: dict) -> dict:
         """``find_tasks_by_metadata``: no ``value`` is a presence lookup."""
-        if self.lookup_fails:
-            return {'error': 'store unavailable', 'error_type': 'BackendError'}
         key = arguments['key']
+        self.lookups.append(key)
+        if self.lookup_fails or key in self.failing_lookup_keys:
+            return {'error': 'store unavailable', 'error_type': 'BackendError'}
         rows = []
         for tid, task in sorted(self.tasks.items()):
             metadata = task['metadata']

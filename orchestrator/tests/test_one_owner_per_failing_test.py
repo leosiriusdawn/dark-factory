@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from _fake_task_store import FakeTaskStore
@@ -23,6 +24,10 @@ from orchestrator.failing_test_owner import (
     owner_metadata,
 )
 from orchestrator.flake_ledger import DebtRow, open_debt, read_debt, resolve_debt
+from orchestrator.main_health_fix_owner import SIGNATURE_KEY, FixOwner, MainBreak, MainFixTaskFiler
+from orchestrator.merge_lane.main_health_probe import _build_main_health_outcome
+from orchestrator.merge_lane.types import MergeOutcome
+from orchestrator.verify import VerifyResult
 
 PROJECT = 'dark_factory'
 T0 = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
@@ -169,3 +174,154 @@ class TestFlakeLedgerAdoptsAnOpenOwner:
 
         assert len(store.submits) == 1
         assert row is not None and row.owner_task_id not in (None, closed)
+
+
+def _break() -> MainBreak:
+    """The break the main-health probe reports for TEST, attributed to its member."""
+    return MainBreak('test_failure', TEST, 'main red', failing_tests=(FailingTest('orchestrator', TEST),))
+
+
+async def _ensure(store: FakeTaskStore, brk: MainBreak | None = None) -> FixOwner:
+    return await MainFixTaskFiler(store).ensure(brk or _break(), project_root='/proj')
+
+
+@pytest.mark.asyncio
+class TestMainFixFilerAdoptsATestOwner:
+    async def test_an_open_flake_debt_task_is_adopted_and_promoted(self, store: FakeTaskStore) -> None:
+        owner = _indexed(store, TEST, spawn_context='flake_ledger_debt', merge_lane='normal')
+
+        fix = await _ensure(store)
+
+        assert store.submits == []
+        assert (fix.task_id, fix.filed) == (owner, False)
+        metadata = store.tasks[owner]['metadata']
+        assert metadata[SIGNATURE_KEY] == _break().signature
+        assert metadata['merge_lane'] == 'high'
+        assert {'filer': 'main_health', 'test': QUALIFIED} in metadata[FAILING_TEST_SIGHTINGS]
+        assert store.precedence_grants == [(owner, 'pending')]
+
+    async def test_an_adoptee_keeps_a_signature_it_already_owns(self, store: FakeTaskStore) -> None:
+        owner = _indexed(store, TEST, main_health_signature='another-break')
+
+        fix = await _ensure(store)
+
+        assert store.submits == []
+        assert fix.task_id == owner
+        metadata = store.tasks[owner]['metadata']
+        assert metadata[SIGNATURE_KEY] == 'another-break'
+        assert metadata['merge_lane'] == 'high'
+
+    async def test_a_second_break_finds_the_adoptee_by_its_signature(self, store: FakeTaskStore) -> None:
+        owner = _indexed(store, TEST, spawn_context='flake_ledger_debt')
+        await _ensure(store)
+        store.lookups.clear()
+
+        fix = await _ensure(store)
+
+        assert store.submits == []
+        assert fix.task_id == owner
+        assert store.lookups == [SIGNATURE_KEY]
+
+    async def test_a_second_break_finds_the_adoptee_by_its_tests_when_the_promotion_failed(
+        self, store: FakeTaskStore,
+    ) -> None:
+        owner = _indexed(store, TEST, spawn_context='flake_ledger_debt')
+        store.update_fails = True
+        first = await _ensure(store)
+        assert first.task_id == owner
+        assert SIGNATURE_KEY not in store.tasks[owner]['metadata']
+        store.update_fails = False
+        store.lookups.clear()
+
+        fix = await _ensure(store)
+
+        assert store.submits == []
+        assert fix.task_id == owner
+        assert store.lookups == [SIGNATURE_KEY, FAILING_TEST_KEYS]
+        assert store.tasks[owner]['metadata'][SIGNATURE_KEY] == _break().signature
+
+    async def test_a_filed_fix_main_task_is_indexed_by_the_breaks_tests(self, store: FakeTaskStore) -> None:
+        fix = await _ensure(store)
+
+        assert fix.filed
+        (filed,) = store.submits
+        assert filed['metadata'][FAILING_TEST_KEYS] == [TEST, QUALIFIED]
+
+    async def test_a_break_naming_no_tests_asks_only_for_its_signature(self, store: FakeTaskStore) -> None:
+        _indexed(store, TEST)
+        brk = MainBreak('test_failure', TEST, 'main red')
+
+        fix = await _ensure(store, brk)
+
+        assert fix.filed
+        assert store.lookups == [SIGNATURE_KEY]
+        assert store.submits[0]['metadata'].get(FAILING_TEST_KEYS, []) == []
+
+    async def test_a_failed_test_lookup_files_nothing(self, store: FakeTaskStore) -> None:
+        store.failing_lookup_keys.add(FAILING_TEST_KEYS)
+
+        fix = await _ensure(store)
+
+        assert store.submits == []
+        assert fix.task_id is None
+
+
+class TestMainBreakOfOutcome:
+    def test_it_carries_the_outcomes_failure_and_tests(self) -> None:
+        tests = (FailingTest('orchestrator', TEST),)
+        outcome = MergeOutcome(
+            'blocked', reason='main red', failure_category='test_failure',
+            failure_cause_hint=TEST, failing_tests=tests,
+        )
+
+        brk = MainBreak.of_outcome(outcome)
+
+        assert brk == MainBreak('test_failure', TEST, 'main red', failing_tests=tests)
+
+    def test_an_object_lacking_the_fields_reads_today_s_defaults(self) -> None:
+        result = SimpleNamespace(failure_category=None)
+
+        brk = MainBreak.of_outcome(result)
+
+        assert brk == MainBreak('', '', str(result))
+        assert brk.failing_tests == ()
+
+    def test_the_signature_ignores_the_failing_tests(self) -> None:
+        bare = MainBreak('test_failure', TEST, 'main red')
+        assert _break().signature == bare.signature
+
+
+def test_the_main_health_probe_carries_the_verifys_failing_tests() -> None:
+    verify = VerifyResult(
+        passed=False, test_output=f'FAILED {TEST}', lint_output='', type_output='',
+        summary='pytest failed', cause_hint=TEST, category='test_failure',
+        failing_test_ids=[TEST], failing_test_ids_by_module={'orchestrator': [TEST]},
+    )
+
+    outcome = _build_main_health_outcome(verify, 'deadbeef' * 5)
+
+    assert outcome.failing_tests == (FailingTest('orchestrator', TEST),)
+
+
+@pytest.mark.asyncio
+class TestOneRedOneTask:
+    """The 2026-12-02 incident: the main-health filer and the flake ledger met one red test."""
+
+    LEDGER_IDS = (TEST, f'{TEST}[absolute]', f'{TEST}[relative]')
+
+    async def test_the_main_filer_first_then_the_ledger(self, ledger: _Ledger, store: FakeTaskStore) -> None:
+        fix = await _ensure(store)
+        for test_id in self.LEDGER_IDS:
+            await ledger.open(test_id)
+
+        assert len(store.tasks) == 1
+        assert {ledger.row(test_id).owner_task_id for test_id in self.LEDGER_IDS} == {fix.task_id}
+
+    async def test_the_ledger_first_then_the_main_filer(self, ledger: _Ledger, store: FakeTaskStore) -> None:
+        for test_id in self.LEDGER_IDS:
+            await ledger.open(test_id)
+        fix = await _ensure(store)
+
+        assert len(store.tasks) == 1
+        assert {ledger.row(test_id).owner_task_id for test_id in self.LEDGER_IDS} == {fix.task_id}
+        assert store.tasks[fix.task_id]['metadata'][SIGNATURE_KEY] == _break().signature
