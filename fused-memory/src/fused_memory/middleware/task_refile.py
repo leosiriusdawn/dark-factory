@@ -351,7 +351,7 @@ class TaskRefile:
         source_root, source_task_id = request.source_root, request.source_task_id
         source = Endpoint(resolve_project_id(source_root), source_root, source_task_id)
         destination = Endpoint(resolve_project_id(request.dest_root), request.dest_root)
-        refusals = [*self._project_refusals(source, destination)]
+        refusals = await asyncio.to_thread(self._project_refusals, source, destination)
         parsed_reason = _parse_reason(request.reason, refusals)
         if isinstance(source_task_id, bool) or source_task_id <= 0:
             refusals.append(Notice(
