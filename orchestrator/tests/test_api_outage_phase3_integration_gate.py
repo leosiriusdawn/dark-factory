@@ -41,6 +41,7 @@ async def test_full_storm_rows_11_to_13_hold_in_one_harness_run(
     ledger = await run_full_storm(tmp_path, monkeypatch)
 
     _assert_premises(ledger)
+    _assert_census_reads_both_queue_tiers(ledger)
     _assert_storm_reports(ledger)
     _assert_row_11_record(ledger)
     _assert_row_11_throttle(ledger)
@@ -67,6 +68,29 @@ def _assert_premises(ledger: StormLedger) -> None:
         f'premise: no member reaches the transient requeue cap ({config.transient_requeue_cap}); '
         f'the worst reached {worst}'
     )
+
+
+def _assert_census_reads_both_queue_tiers(ledger: StormLedger) -> None:
+    census_ids = [esc.id for esc in ledger.escalations]
+    duplicates = sorted({i for i in census_ids if census_ids.count(i) > 1})
+    assert not duplicates, f'census: the escalation census lists ids twice: {duplicates}'
+    found_per_task = {esc.id for esc in ledger.api_degraded}
+    found_per_task |= {esc.id for escs in ledger.escalations_by_task.values() for esc in escs}
+    if ledger.seeded_l1_id is not None:
+        found_per_task.add(ledger.seeded_l1_id)
+    missing = sorted(found_per_task - set(census_ids))
+    assert not missing, f'census: the escalation census misses records the per-task reads found: {missing}'
+    resolved_inside_run = [
+        *ledger.api_degraded,
+        *(esc for esc in ledger.escalations_by_task[ledger.cast.steward] if esc.level == 0),
+        *(esc for esc in ledger.escalations_by_task[ledger.cast.watchdog_b] if esc.level == 0),
+    ]
+    assert len(resolved_inside_run) == 3, (
+        f'census: expected the api_degraded record and the two members\' L0s, '
+        f'got {[esc.id for esc in resolved_inside_run]}'
+    )
+    unresolved = [(esc.id, esc.status) for esc in resolved_inside_run if esc.status != 'resolved']
+    assert not unresolved, f'census: records expected to resolve inside the run did not: {unresolved}'
 
 
 def _assert_storm_reports(ledger: StormLedger) -> None:
