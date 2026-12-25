@@ -1213,6 +1213,29 @@ class Run:
     revive_times: list[float] = dataclasses.field(default_factory=list)
     page_times: list[float] = dataclasses.field(default_factory=list)
 
+    def test_a_revive_that_leaves_the_same_wedged_instance_is_capped_without_a_second_escalation(
+        self,
+    ) -> None:
+        """The default fake revive starts no new instance, so the heartbeat streak re-completes inside the 900 s cap."""
+        spec, host = wedge_spec(), answering_host()
+        stall(host)
+
+        run = run_checks(spec, host, 18, WEDGE_SENTINEL_A)
+
+        first, second = (run.times.index(revived) for revived in run.revive_times)
+        assert run.times[second] - run.times[first] >= 900
+        assert [(d.kind, d.gate) for d in run.decisions[first + 1 : first + 3]] == [
+            (UnitOutcome.STREAK_PENDING, Gate.HEARTBEAT)
+        ] * 2
+        capped = run.decisions[first + 3 : second]
+        assert capped
+        assert {(d.kind, d.gate) for d in capped} == {(UnitOutcome.CAPPED, Gate.REVIVE_CAP)}
+        assert (run.decisions[second].kind, run.decisions[second].gate) == (
+            UnitOutcome.REVIVED, Gate.HEARTBEAT,
+        )
+        assert run.page_times == run.revive_times
+        assert len(wedge_pages(host)) == 2
+
 
 def run_checks(spec: TierSpec, host: FakeHost, checks: int, sentinel: str) -> Run:
     run = Run()
