@@ -40,6 +40,7 @@ _SINCE = datetime(2026, 3, 1, 12, tzinfo=UTC)
 _ATTEMPT = EventType.merge_attempt
 _VERIFY = EventType.merge_verify
 _FINALIZED = EventType.merge_finalized
+_OBSERVATION = EventType.merge_observation
 _MERGED = EventType.train_merged
 
 
@@ -333,8 +334,54 @@ def test_chain_telemetry_of_an_empty_window_is_the_no_data_value(tmp_path):
     assert _read(db, chain_telemetry_in_window(since=_SINCE)) == ChainTelemetry()
 
 
+def _observation(*, reserved: int, built: int) -> dict:
+    return {
+        "rule_plan": {"members": ["mr-owner", "mr-next"]},
+        "chain_build": {"reserved": reserved, "built": built, "truncated_reason": None},
+    }
+
+
+def test_chain_telemetry_in_window_reads_the_canary_rows_of_the_same_window(tmp_path):
+    observations = [_observation(reserved=2, built=2), _observation(reserved=2, built=1)]
+    attempts = [{"outcome": "main_health_red", "main_sha": "A"}]
+    finalizeds = [{"state": "done", "landed_via_chain": 1, "merge_sha": "A", "source": "mcp"}]
+    events = [{"event_type": _OBSERVATION, "timestamp": _at(i), "data": d} for i, d in enumerate(observations)]
+    events += [{"event_type": _ATTEMPT, "timestamp": _at(10), "data": attempts[0]}]
+    events += [{"event_type": _FINALIZED, "timestamp": _at(11), "data": finalizeds[0]}]
+    events += [
+        {"event_type": _OBSERVATION, "timestamp": _at(-1), "data": _observation(reserved=3, built=3)},
+        {"event_type": _ATTEMPT, "timestamp": _at(100), "data": {"outcome": "main_health_red", "main_sha": "B"}},
+    ]
+    db = _db(tmp_path, events)
+
+    telemetry = _read(db, chain_telemetry_in_window(
+        since=_SINCE, until=_SINCE + timedelta(seconds=100),
+    ))
+
+    assert telemetry == summarize_chain_telemetry(
+        [], finalizeds, merge_observation_data=observations, merge_attempt_data=attempts,
+    )
+    assert (telemetry.share.eligible_dispatches, telemetry.share.build_fallbacks) == (2, 1)
+    assert dict(telemetry.chain_landing_sources.by_route) == {"mcp": 1}
+    assert (telemetry.red_mains.red_mains, telemetry.red_mains.chain_attributed) == (1, 1)
+
+
+@pytest.mark.parametrize("data", [{}, {"outcome": None}, {"outcome": 3}])
+def test_chain_telemetry_names_a_merge_attempt_with_no_outcome(tmp_path, data):
+    db = _db(tmp_path, [
+        {"event_type": _ATTEMPT, "timestamp": _at(0), "data": {"outcome": "main_health_red", "main_sha": "A"}},
+        {"event_type": _ATTEMPT, "timestamp": _at(1), "data": data},
+    ])
+
+    with pytest.raises(MalformedEventRow) as excinfo:
+        read_runs_db(db, chain_telemetry_in_window(since=_SINCE))
+
+    assert "events row 2:" in str(excinfo.value)
+    assert "outcome" in str(excinfo.value)
+
+
 @pytest.mark.parametrize("payload", ["{not json", "[2, 3]"])
-@pytest.mark.parametrize("event_type", [_VERIFY, _FINALIZED])
+@pytest.mark.parametrize("event_type", [_VERIFY, _FINALIZED, _OBSERVATION, _ATTEMPT])
 def test_chain_telemetry_names_a_row_whose_data_is_not_a_json_object(tmp_path, payload, event_type):
     db = _db(tmp_path, [
         {"event_type": _VERIFY, "timestamp": _at(0), "data": {"chain_items": 2, "passed": True}},
