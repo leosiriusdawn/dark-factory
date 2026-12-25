@@ -1749,6 +1749,21 @@ entries:
     manifested_phase: architect
     note: The filed task text stated a false premise about lane routing (the nightly legibility job as a docs-lane example). The agent found the premise was wrong and recorded a correction on the plan. The digest shows no verification at filing time, so origin phase is unknown.
     evidence_quote: '**Task-text correction:** the task gives the nightly legibility job as an example of a run of docs requests. It always enqueues in the normal lane, so it never sends docs-lane requests; I recorded that correction on the plan.'
+  - date: '2026-12-22'
+    project: dark_factory
+    session: 52053cfb-65f9-4ee0-a941-09896a6eecc3
+    origin_phase: unknown
+    manifested_phase: implement
+    note: A plan step assumed the illegal_transition message prints a string-valued category. The implementer checked the current tool, found it prints the enum repr, and wrote the test against the real text. The unverified plan premise was caught in the implement phase, and the origin of the plan is not visible in the digest.
+    evidence_quote: '**Plan correction:** step-3 assumed the `illegal_transition` message prints `category=''scope_violation''`. I checked the current tool and it actually prints the enum form, `category=<EscalationCategory.SCOPE_VIOLATION: ''scope_violation''>`.'
+  - date: '2026-12-22'
+    project: dark_factory
+    session: bcc6e66c-2b0a-486d-9754-4560e63fd0a1
+    origin_phase: recon
+    manifested_phase: unknown
+    invariant_violated: corroborate-before-acting
+    note: 'Recon filed task 11306 with a status claim (''harness does not exist'') that was never checked against the tree. By dispatch, #5521 had already merged, so the premise was stale when the task was dispatched.'
+    evidence_quote: 'dispatch time. Example: task 11306 proposed marking #5521 as \"pending, harness does not exist\" in docs/prds/v0_6/spec-conformance-suite.md. By dispatch #5521 had already merged (2026-11-18)'
   last_seen_runs:
   - census-dark_factory-20261024
   - census-dark_factory-20261210
@@ -30898,6 +30913,13 @@ entries:
     manifested_phase: verify
     note: Orchestrated task session was denied read-only Bash inspection (git log/diff, tail of verify logs) in don't-ask mode while diagnosing a verify failure.
     evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
+  - date: '2026-12-22'
+    project: dark_factory
+    session: 4a8d4d53-6dae-4e1f-893e-f218fc167795
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: Read-only git inspection (git branch -a --contains, git grep) was denied in don't-ask mode. The digest does not show the verify-failure diagnosis or the blind-guess consequence named in the title, so the match rests on the denial mechanism alone.
+    evidence_quote: Permission to use Bash has been denied because Claude Code is running in don't ask mode.
   filed_tickets:
   - ticket: null
     project_root: /home/leo/src/dark-factory
@@ -32246,6 +32268,13 @@ entries:
     manifested_phase: verify
     note: A TDD RED test file imports first-party module orchestrator.merge_test_schedule.leaks, which does not exist yet. Ruff's isort check then reports I001 on that import block at the ruff gate, matching the entry's mechanism.
     evidence_quote: "I001 [*] Import block is un-sorted or un-formatted\n  --> orchestrator/tests/test_merge_test_schedule_leaks.py:3:1 ... from orchestrator.merge_test_schedule.leaks import LeakClass, LeakRow, LeakTransition, leak_event_data ... written against the new module orchestrator.merge_test_schedule.leaks (it does not exist yet)."
+  - date: '2026-12-22'
+    project: dark_factory
+    session: 4036c4a0-8031-466a-a772-79ea3199f5c2
+    origin_phase: implement
+    manifested_phase: implement
+    note: Ruff isort reports I001 on a test file whose import block includes a first-party module (escalation.landing_index) that does not exist yet, which is the TDD RED state. The digest shows the I001 error on that same import block.
+    evidence_quote: They run over a real tmp directory and import `escalation.landing_index`, which does not exist yet.
   filed_tickets:
   - ticket: tkt_0RXZ3N01T6F1V0NE1WV3WAKQFM
     project_root: /home/leo/src/dark-factory
@@ -32953,6 +32982,27 @@ entries:
     manifested_phase: ops
     note: The not_found signal fired on 'does not exist' text quoted inside an escalation body, not on a failed command or file lookup. This is the same mechanism as the matched entry, applied to file-not-exist prose instead of command-not-found prose.
     evidence_quote: '[does not exist] ...ling for task 12182. That decision is reserved to Leo. The file it would change does not exist yet.\nevidence: WHAT THE TASK IS. Task 12916 is info escalation esc-12182-1'
+  - date: '2026-12-22'
+    project: dark_factory
+    session: 86054129-bf3a-4ebb-9af8-5eb1fd07527c
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on quoted text rather than on a failed command. Record 68 is documentation prose from a docstring, and record 44 is grep output of a source line, so neither is an actual failed lookup. The entry names command-not-found text from documentation prose, which is close to but not identical to the source-line case in record 44.
+    evidence_quote: '- (record 68) [does not exist] archive root.  Returns an empty dict when the archive root does not exist.'
+  - date: '2026-12-22'
+    project: dark_factory
+    session: 7787715b-e943-408c-af76-79c5e64c235d
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on a 'command not found' phrase quoted in documentation prose (an exit-127 description), not on an actual failed command.
+    evidence_quote: (record 555) [command not found] 269:# check <file>`` that exits 127 (command not found). ``uv run ruff`` resolves
+  - date: '2026-12-22'
+    project: dark_factory
+    session: 9b70ac3b-8b8d-4bea-b0f2-c282bef864d3
+    origin_phase: unknown
+    manifested_phase: unknown
+    note: The not_found signal fired on a 'does not exist' error string quoted inside a memory record's prose (record 48, kind amendment). No command actually failed in this session, so the signal reflects quoted documentation text rather than a real failed command.
+    evidence_quote: '(record 48) [does not exist] .../<wt> meta root must exist first, or plan-tools exits with \"Error: <meta-root> does not exist\".'
 - id: entry-cand-20261214-4
   title: Offline-lane pass detector files a missing-dependency import failure as an unconfirmable test verdict
   severity: low
@@ -52876,6 +52926,45 @@ candidates:
   finding_tags:
   - h11
   - kind:confusion
+- id: cand-20261222-1
+  title: Orchestrated agent repeatedly re-reads and tails background suite output files instead of blocking on completion
+  cause: A session with no user turns polls background test-run output through repeated Read and tail calls (one output file read 10 times, step-log tails repeated 4 to 6 times), spending context-window budget on near-identical progress checks rather than a single blocking wait for completion.
+  area: background-task-polling
+  first_seen: '2026-12-22'
+  disposition: pending
+  sightings:
+  - date: '2026-12-22'
+    project: dark_factory
+    session: 145e4d95-52d1-4c8c-8602-bbf645410eb9
+    origin_phase: unknown
+    manifested_phase: unknown
+    evidence_quote: 'Read x10: {"file_path": "/tmp/claude-1000/-home-leo-src-dark-factory--worktrees-6760/145e4d95-52d1-4c8c-8602-bbf645410eb9/tasks/bq1j5z41r.output"}'
+- id: cand-20261222-2
+  title: Ad-hoc analysis scripts run under system python3 instead of the project venv, failing on missing numpy before the agent switches interpreters
+  cause: The agent ran analysis scripts with bare python3 from a cache directory, outside the project's .venv. numpy was not importable there, so the script failed. Only after the failure did the agent switch to .venv/bin/python. Nothing in the working context told the agent which interpreter holds the project dependencies, so the wrong-interpreter attempt cost a turn and was resolved by trial and error.
+  area: tooling
+  first_seen: '2026-12-22'
+  disposition: pending
+  sightings:
+  - date: '2026-12-22'
+    project: dark_factory
+    session: eef082cb-2c63-45c6-bb72-2e92eac51c47
+    origin_phase: recon
+    manifested_phase: recon
+    evidence_quote: 'ModuleNotFoundError: No module named ''numpy'''
+- id: cand-20261222-3
+  title: Unblock skill's metadata-restore step rests on stale merge semantics and doubles dry_run_proposals on re-apply
+  cause: The unblock skill documents the 'additive' restore as merging into existing metadata and relies on an older claim that set_task_status drops metadata keys. Additive merge concatenates lists of dicts with no dedup, so following the step duplicates entries.
+  area: skill-instructions / task metadata merge
+  first_seen: '2026-12-22'
+  disposition: pending
+  sightings:
+  - date: '2026-12-22'
+    project: dark_factory
+    session: 99ee52ca-eab2-451d-95be-363ddd1a41b3
+    origin_phase: unknown
+    manifested_phase: ops
+    evidence_quote: 'That''s wrong for lists of dicts like `dry_run_proposals`, which are concatenated with no dedup. The step also rests on an older claim that is no longer true: `set_task_status` no longer drops those keys. So following the step doubles the proposals list.'
 historical_backfill:
   run_id: census-dark_factory-20261024
   unmatched_task_ids:
