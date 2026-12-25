@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
+
 from orchestrator.verify_cache.units import content_identity as ci
 
 SHT_PROGBITS, SHT_STRTAB, SHT_NOTE, SHT_NOBITS = 1, 3, 7, 8
@@ -35,9 +36,11 @@ class Section:
 
 
 def _note(owner: bytes, kind: int, descriptor: bytes, *, align: int = 4, order: str = '<') -> bytes:
-    def padded(field: bytes) -> bytes:
-        return field + b'\0' * (-len(field) % align)
-    return struct.pack(f'{order}III', len(owner), len(descriptor), kind) + padded(owner) + padded(descriptor)
+    """One note as the gABI lays it out: the descriptor starts at the header and owner rounded up to
+    *align*, and the note ends at the descriptor's end rounded up the same way."""
+    head = struct.pack(f'{order}III', len(owner), len(descriptor), kind) + owner
+    head += b'\0' * (-len(head) % align)
+    return head + descriptor + b'\0' * (-(len(head) + len(descriptor)) % align)
 
 
 def _program(
