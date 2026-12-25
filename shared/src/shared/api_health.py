@@ -58,7 +58,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from shared.invocation_outcome import OK, InvocationOutcome, ServerError
 
@@ -74,6 +74,7 @@ __all__ = [
     'Open',
     'Probing',
     'ApiHealthGate',
+    'ApiHealthReporter',
 ]
 
 # PRD C4 `api_health.*` config-block defaults.  These are the documented
@@ -84,6 +85,59 @@ DEFAULT_MIN_FAILURES = 8
 DEFAULT_MIN_DISTINCT_TASKS = 3
 DEFAULT_FAILURE_RATE_THRESHOLD = 0.5
 DEFAULT_CLOSE_AFTER_SUCCESSES = 2
+
+
+@runtime_checkable
+class ApiHealthReporter(Protocol):
+    """The one shape the invocation choke point depends on: report an outcome.
+
+    ``shared.cli_invoke.invoke_with_cap_retry`` reports every dispatched
+    attempt through this, so the executor needs neither the gate's state
+    machine nor the orchestrator policy that wraps it.  :class:`ApiHealthGate`
+    satisfies it directly; the orchestrator passes its
+    ``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy``,
+    which owns enablement and the call-time thresholds.
+    """
+
+    async def report(
+        self,
+        outcome: InvocationOutcome,
+        *,
+        task_id: str | None,
+        account: str,
+        role: str,
+    ) -> object: ...
+
+
+def _validate_thresholds(
+    *,
+    window_secs: float,
+    min_failures: int,
+    min_distinct_tasks: int,
+    failure_rate_threshold: float,
+) -> None:
+    """Reject a trip threshold that would invert the breaker; the one definition.
+
+    Enforced both at construction and at :meth:`ApiHealthGate.retune`, so a
+    hot-reloaded config cannot reach the live gate through a weaker check than
+    the one startup applies.
+
+    Validate eagerly and fail LOUD rather than clamping to something
+    plausible.  A clamped-to-zero threshold is not a degraded gate, it is an
+    inverted one: ``min_failures=0`` or ``failure_rate_threshold=0`` trips on
+    the empty window and stays tripped, throttling the entire fleet forever
+    with no signal anywhere that a config typo caused it.
+    """
+    if window_secs <= 0:
+        raise ValueError(f'window_secs must be > 0, got {window_secs!r}')
+    if min_failures < 1:
+        raise ValueError(f'min_failures must be >= 1, got {min_failures!r}')
+    if min_distinct_tasks < 1:
+        raise ValueError(f'min_distinct_tasks must be >= 1, got {min_distinct_tasks!r}')
+    if not 0 < failure_rate_threshold <= 1:
+        raise ValueError(
+            f'failure_rate_threshold must be in (0, 1], got {failure_rate_threshold!r}'
+        )
 
 
 @dataclass(frozen=True)
@@ -181,10 +235,11 @@ class ApiHealthGate:
     The in-memory state is authoritative; the ``api_error`` rows written to
     :class:`~shared.cost_store.CostStore` are forensics only.
 
-    Thresholds are constructor keywords defaulting to PRD C4's values.  Note
-    there is deliberately no ``enabled`` flag: enablement is xi's wiring
-    concern (it simply does not construct/report when disabled), and carrying
-    a disabled branch here would be a dead path this task cannot test.
+    Thresholds are constructor keywords defaulting to PRD C4's values; a live
+    gate takes new ones through :meth:`retune`.  Note there is deliberately no
+    ``enabled`` flag: enablement belongs to the orchestrator policy that wraps
+    the gate (``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy``),
+    which stops reporting and stops every consumer effect when disabled.
     """
 
     def __init__(
@@ -201,23 +256,14 @@ class ApiHealthGate:
         monotonic_clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
-        # Validate eagerly and fail LOUD rather than clamping to something
-        # plausible.  A clamped-to-zero threshold is not a degraded gate, it
-        # is an inverted one: `min_failures=0` or `failure_rate_threshold=0`
-        # trips on the empty window and stays tripped, throttling the entire
-        # fleet forever with no signal anywhere that a config typo caused it.
-        # Refusing to construct surfaces the typo at startup, next to the
-        # config that caused it.
-        if window_secs <= 0:
-            raise ValueError(f'window_secs must be > 0, got {window_secs!r}')
-        if min_failures < 1:
-            raise ValueError(f'min_failures must be >= 1, got {min_failures!r}')
-        if min_distinct_tasks < 1:
-            raise ValueError(f'min_distinct_tasks must be >= 1, got {min_distinct_tasks!r}')
-        if not 0 < failure_rate_threshold <= 1:
-            raise ValueError(
-                f'failure_rate_threshold must be in (0, 1], got {failure_rate_threshold!r}'
-            )
+        # Refusing to construct surfaces a threshold typo at startup, next to
+        # the config that caused it — see `_validate_thresholds`.
+        _validate_thresholds(
+            window_secs=window_secs,
+            min_failures=min_failures,
+            min_distinct_tasks=min_distinct_tasks,
+            failure_rate_threshold=failure_rate_threshold,
+        )
         if close_after_successes < 1:
             raise ValueError(f'close_after_successes must be >= 1, got {close_after_successes!r}')
 
@@ -246,6 +292,55 @@ class ApiHealthGate:
         # time-sensitive consumer whether a degraded state still has live
         # evidence behind it — see `seconds_since_last_report`.
         self._last_report_monotonic: float | None = None
+
+    def retune(
+        self,
+        *,
+        window_secs: float,
+        min_failures: int,
+        min_distinct_tasks: int,
+        failure_rate_threshold: float,
+    ) -> None:
+        """Replace the trip thresholds of a LIVE gate, keeping its state and window.
+
+        This is how a hot-reloaded ``api_health.*`` config reaches the breaker:
+        the thresholds are copied at construction, so without it a reload would
+        report 'applied' while the gate kept its old numbers.  Reconstructing
+        the gate instead would discard a tripped state, its ``since`` and the
+        window of evidence behind it.
+
+        Validates first and assigns only if every value passes, so a rejected
+        retune leaves the previous thresholds in force as a whole.  The new
+        values act at the next :meth:`report`: a window shrunk here is evicted
+        then, and an ``Open`` gate stays ``Open`` (only a probe closes it).
+
+        ``close_after_successes`` is not retunable: PRD C4 mandates 2 and it is
+        not a config leaf.
+        """
+        _validate_thresholds(
+            window_secs=window_secs,
+            min_failures=min_failures,
+            min_distinct_tasks=min_distinct_tasks,
+            failure_rate_threshold=failure_rate_threshold,
+        )
+        self.window_secs = window_secs
+        self.min_failures = min_failures
+        self.min_distinct_tasks = min_distinct_tasks
+        self.failure_rate_threshold = failure_rate_threshold
+
+    def attach_cost_store(
+        self, cost_store: CostStore, *, project_id: str | None, run_id: str | None
+    ) -> None:
+        """Give the gate its forensics store after construction.
+
+        Mirrors ``shared/src/shared/usage_gate.py::UsageGate.attach_cost_store``:
+        the harness builds its gate before its CostStore opens at run start.
+        Reports made before the attach write no ``api_error`` row; the
+        in-memory state is authoritative either way.
+        """
+        self._cost_store = cost_store
+        self._project_id = project_id
+        self._run_id = run_id
 
     async def report(
         self,

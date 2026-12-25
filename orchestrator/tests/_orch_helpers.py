@@ -27,12 +27,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pydantic import BaseModel
+from shared.api_health import ApiHealthGate
 from shared.config_models import AccountConfig, UsageCapConfig
 from shared.psi import PsiSample
 from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
 from orchestrator.agent_cgroups import AgentCgroups
+from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
 from orchestrator.dispatch_row import FreshRow
 
@@ -1326,7 +1328,7 @@ async def reap_leaked_aiosqlite_connections() -> int:
 
 
 def _init_harness_state_for_test(h: Harness) -> None:
-    """Initialise task-1327 AFK-hardening digest counters on a __new__-built Harness.
+    """Initialise the state every __new__-built Harness needs: digest counters and the api-health policy.
 
     Fixtures that construct ``Harness`` via ``Harness.__new__(Harness)`` and
     manually set only the attributes their tests exercise must call this helper
@@ -1344,6 +1346,12 @@ def _init_harness_state_for_test(h: Harness) -> None:
     """
     # task 1449: delegates to canonical method so no values are duplicated here
     h._init_digest_state()
+    # Task 3327: every invocation the harness makes reports to its
+    # provider-health policy.  Harness.__init__ builds the gate from
+    # config.api_health; fixtures set h.config only after this call, so the
+    # gate starts at the package-default thresholds and the policy retunes it
+    # from the late-bound config at each report, as it does in production.
+    h._api_health = ApiHealthPolicy(ApiHealthGate(), lambda: h.config.api_health)
     # Unprepared, so it never reads the config it holds: fixtures set h.config later.
     h.agent_cgroups = AgentCgroups(OrchestratorConfig.model_construct())
 

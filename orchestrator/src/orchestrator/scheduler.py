@@ -905,6 +905,16 @@ class SchedulerCallbacks:
     landed and this task is being closed found_on_main
     (``orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate``).
 
+    ``api_dispatch_throttle()`` answers True while the provider is degraded
+    (``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.throttles_dispatch``);
+    dispatch is then held to one in-flight probe (PRD
+    plans/server-side-api-error-handling-prd.md decision 10: throttle, not halt).
+    ``api_deferring_tasks()`` lists the tasks waiting out the outage in a
+    steward deferral
+    (``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.deferring_task_ids``).
+    A deferring task makes no invocations, so none of them is the in-flight
+    probe.
+
     ``halted_lane_merge_waiter(task_id)`` is the merge lane's answer to "does
     this lock holder's merge request wait in a halted lane" (task 12013).
     """
@@ -925,6 +935,8 @@ class SchedulerCallbacks:
     ) = None
     allowance_reserve_refusal: ReserveRefusalQuery | None = None
     auto_eval_pair_gate: Callable[[Mapping[str, Any], Mapping[str, str]], Awaitable[bool]] | None = None
+    api_dispatch_throttle: Callable[[], bool] | None = None
+    api_deferring_tasks: Callable[[], AbstractSet[str]] | None = None
     halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None
 
 
@@ -1853,6 +1865,11 @@ class Scheduler:
         self._backfill_scan_cache: _BackfillScanCache | None = None
         self._mcp_session = mcp_session
         self._dispatched: set[str] = set()
+        # Tasks admitted while the provider-degradation throttle was on: the
+        # probes.  Liveness is this set intersected with _dispatched, which
+        # release() discards, so no dispatch-ending path can strand it; a
+        # probe api_deferring_tasks lists leaves it for good.
+        self._api_probes: set[str] = set()
         # Claims held by nothing before them whose row _confirm_claim is still
         # re-reading; held_task_ids withholds them from the claimant lease.
         self._unconfirmed_claims: set[str] = set()
@@ -8967,6 +8984,11 @@ class Scheduler:
         the scope admits (the harness passes MAIN_HEALTH_FIX when only the
         reserved run slot is free).
 
+        While the provider is degraded (``api_dispatch_throttle``) it admits
+        one probe at a time: it returns ``None`` before reading any task while
+        a task admitted during the degradation is still dispatched and has not
+        deferred its steward (``api_deferring_tasks``).
+
         Returns ``None`` immediately when the scheduler is paused.
         The only work while paused is the priority lookup's pin re-read, at
         most once a minute, into a map of its own (not the tick's override
@@ -9003,6 +9025,15 @@ class Scheduler:
             return None
 
         await self._project_pin_journal()
+
+        live_probes = self._live_api_probes()
+        if live_probes:
+            logger.debug(
+                'acquire_next() short-circuit: provider degraded, probe %s in flight',
+                sorted(live_probes),
+            )
+            return None
+        api_throttled = live_probes is not None
 
         # Tick clock starts HERE, not at the phase loop: the get_tasks preamble
         # below is a real per-tick cost (an ~11.6MB MCP payload on this repo)
@@ -9096,6 +9127,8 @@ class Scheduler:
                 if r is not _CONTINUE:
                     terminal_phase = label
                     assignment = r.assignment
+                    if api_throttled and assignment is not None:
+                        self._api_probes.add(assignment.task_id)
                     return assignment
             return None
         finally:
@@ -9103,6 +9136,40 @@ class Scheduler:
             self._emit_tick_telemetry(
                 ctx, tick_started, phase_ms, terminal_phase, assignment, scope,
             )
+
+    def _live_api_probes(self) -> frozenset[str] | None:
+        """This tick's live probes while the provider-degradation throttle is on, else None.
+
+        A live probe was admitted during THIS degradation, is still
+        dispatched, and has never been listed by ``api_deferring_tasks``.  A
+        deferring probe produces no evidence, so it leaves the probe set for
+        good, and its steward, once started, never takes the slot back.  An
+        unthrottled tick empties the set.
+
+        Fails OPEN, one way for both callbacks: a raising callback is logged
+        and the tick is unthrottled, so a policy bug can never halt dispatch.
+        """
+        callbacks = self._callbacks
+        throttled = False
+        deferring: AbstractSet[str] = frozenset()
+        reading = 'api_dispatch_throttle'
+        try:
+            if callbacks.api_dispatch_throttle is not None:
+                throttled = bool(callbacks.api_dispatch_throttle())
+            if throttled and callbacks.api_deferring_tasks is not None:
+                reading = 'api_deferring_tasks'
+                deferring = callbacks.api_deferring_tasks()
+        except Exception:
+            logger.warning(
+                '%s raised — dispatching unthrottled this tick', reading, exc_info=True,
+            )
+            throttled = False
+        if not throttled:
+            self._api_probes.clear()
+            return None
+        self._api_probes &= self._dispatched
+        self._api_probes -= deferring
+        return frozenset(self._api_probes)
 
     def _settle_reserve_hold(self, ctx: TickContext) -> None:
         """Keep the tick's reserve holds for :attr:`last_tick_reserve_hold`, and record any as one event.

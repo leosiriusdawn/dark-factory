@@ -48,6 +48,7 @@ from escalation.pins import classify_pins
 from escalation.ruling_target import ruling_target
 from shared import delivered_check_polarity
 from shared.account_reserve import ReserveRefusal, WorkClass, WorkKind
+from shared.api_health import ApiHealthGate
 from shared.asyncio_tasks import abandon_task, cancel_all_within, track_task
 from shared.chain_telemetry import ChainTelemetry
 from shared.cli_invoke import (
@@ -135,6 +136,7 @@ from orchestrator.already_landed_tick_view import (
     branch_absent_and_unmarked,
     read_already_landed_tick_view,
 )
+from orchestrator.api_health_policy import ApiHealthPolicy
 from orchestrator.artifacts import RESUMED_PLAN_STATES, Plan, TaskArtifacts
 from orchestrator.attempt_register import MergeRequestAttempts
 from orchestrator.auto_eval_pair import (
@@ -1975,6 +1977,13 @@ class Harness:
         #     through the bound method so self._auto_eval_pair_gate (built
         #     below) is resolved at call time; see
         #     orchestrator/src/orchestrator/auto_eval_pair.py::AutoEvalPairGate.
+        #   - api_dispatch_throttle (task 3327): True while the provider is
+        #     degraded, so dispatch is held to one in-flight probe; through the
+        #     bound method so self._api_health (built below) is resolved at
+        #     call time.
+        #   - api_deferring_tasks (task 3327): the tasks waiting out the outage
+        #     in a steward deferral, none of which is the probe; through the
+        #     bound method for the same reason.
         #   - halted_lane_merge_waiter (task 12013): whether a lock holder's merge
         #     request waits in a halted lane, through the bound method so the
         #     merge worker built later in run() is resolved at call time.
@@ -1995,6 +2004,8 @@ class Harness:
                 read_pending_escalations_by_task=self._read_pending_escalations_by_task,
                 allowance_reserve_refusal=self._allowance_reserve_refusal,
                 auto_eval_pair_gate=self._auto_eval_pair_dispatch_hold,
+                api_dispatch_throttle=self._api_dispatch_throttled,
+                api_deferring_tasks=self._api_deferring_tasks,
                 halted_lane_merge_waiter=self._halted_lane_merge_waiter,
             ),
             override_store=OverrideStore(config.overrides_db_path),
@@ -2204,6 +2215,24 @@ class Harness:
         # Usage cap gate
         self.usage_gate: UsageGate | None = (
             UsageGate(config.usage_cap) if config.usage_cap.enabled else None
+        )
+
+        # Provider-health gate (PRD plans/server-side-api-error-handling-prd.md
+        # C4, task 3327): every invocation reports to it, and the policy holds
+        # what dispatch, stewards and the watcher do while it is degraded.
+        # Always built: api_health.enabled is read at call time by the policy,
+        # as is every threshold (retuned onto the live gate at each report), so
+        # a hot reload reaches it.  Kept apart from the UsageGate, which can be
+        # absent and owns the account pool, not the provider's health.
+        api_health = config.api_health
+        self._api_health = ApiHealthPolicy(
+            ApiHealthGate(
+                window_secs=api_health.window_secs,
+                min_failures=api_health.min_failures,
+                min_distinct_tasks=api_health.min_distinct_tasks,
+                failure_rate_threshold=api_health.failure_rate_threshold,
+            ),
+            lambda: self.config.api_health,
         )
 
         # Places each agent spawn in its own cgroup once startup step 1c1j has
@@ -2587,6 +2616,11 @@ class Harness:
     def shadow_coordinator(self) -> ShadowCoordinator | None:
         """This run's coordinator, None until 'shadow-eval' starts or when the run hosts none."""
         return self._shadow_coordinator
+
+    @property
+    def api_health(self) -> ApiHealthPolicy:
+        """The provider-health policy every invocation, dispatch, steward and watcher consults (task 3327)."""
+        return self._api_health
 
     @property
     def _merge_pipeline_depth(self) -> Callable[[], int] | None:
@@ -3571,6 +3605,13 @@ class Harness:
             self.usage_gate._run_id = run_id
             self.usage_gate.attach_cost_store(self.cost_store)
 
+        # Provider-health forensics (task 3327): a ServerError report writes an
+        # api_error row once the store is open.
+        if self.cost_store:
+            self._api_health.attach_cost_store(
+                self.cost_store, project_id=self.config.fused_memory.project_id, run_id=run_id,
+            )
+
         # The review cadence is read from the event store, and each review
         # that ran is recorded to it, so wire it whenever reviews are on.
         if self.review_checkpoint:
@@ -3759,10 +3800,9 @@ class Harness:
             await self._launch_merge_worker_loop()
 
             # 3. Run workflow slots
-            slots = RunSlots(
-                self.config.max_concurrent_tasks,
-                self.config.main_health_fix_reserved_slots,
-            )
+            general_run_slots = self.config.max_concurrent_tasks
+            slots = RunSlots(general_run_slots, self.config.main_health_fix_reserved_slots)
+            self._api_health.attach_general_run_slots(general_run_slots)
 
             slot_wait: SlotWait | None = None
             # The startup pass has just swept stranded tasks; a launched slot
@@ -11525,6 +11565,7 @@ class Harness:
                         event_store=self.event_store,
                         cost_store=self.cost_store,
                         shadow=self._shadow_coordinator,
+                        api_health=self._api_health,
                         agent_cgroups=self.agent_cgroups,
                     )
                 steward_factory = _make_steward
@@ -11636,6 +11677,9 @@ class Harness:
                     assignment, scheduler=self.scheduler, git_ops=self.git_ops,
                     event_store=self.event_store, config=self.config,
                 ),
+                # Task 3327: every invocation reports to the provider-health
+                # gate, and a 5xx block defers its steward while it is degraded.
+                api_health=self._api_health,
                 agent_cgroups=self.agent_cgroups,
             )
             self._slot_workflow_registry()[assignment.task_id] = workflow
@@ -15166,6 +15210,14 @@ class Harness:
         gate = self.usage_gate
         return None if gate is None else gate.reserve_refusal(work_class)
 
+    def _api_dispatch_throttled(self) -> bool:
+        """Whether the provider-health policy holds dispatch to one probe now (task 3327)."""
+        return self._api_health.throttles_dispatch()
+
+    def _api_deferring_tasks(self) -> frozenset[str]:
+        """The tasks deferring their steward through the outage, none of them the probe (task 3327)."""
+        return self._api_health.deferring_task_ids()
+
     def _halted_lane_merge_waiter(self, task_id: str) -> HaltedLaneWaiter | None:
         """*task_id*'s undecided merge request waiting in a halted lane, if any (task 12013)."""
         if self._merge_worker is None:
@@ -16975,6 +17027,10 @@ class Harness:
             project_id=cfg.fused_memory.project_id,
             role='escalation-watcher-auto',
             task_id='',
+            # Task 3327: the rotation reports to the provider-health gate too;
+            # its task_id '' reports as None, so a watcher failure never
+            # counts toward the distinct-task breadth that trips the gate.
+            api_health=self._api_health,
             work_class=WorkClass(
                 kind=WorkKind.ESSENTIAL, project_id=cfg.fused_memory.project_id,
                 role='escalation-watcher-auto',
@@ -17056,6 +17112,28 @@ class Harness:
             ', '.join(actionable_ids),
         )
         return True
+
+    def _watcher_rotation_deferred_by_api_outage(
+        self, actionable: Sequence[Escalation] | None,
+    ) -> bool:
+        """The api-outage deferral's decision over one actionable-L1 read (None fails open).
+
+        Sibling of :meth:`_watcher_launches_for`, over the same read.  The rule
+        is
+        ``orchestrator/src/orchestrator/api_health_policy.py::ApiHealthPolicy.defers_watcher_rotation``;
+        a raising policy is logged and does not defer.
+        """
+        if actionable is None:
+            return False
+        try:
+            return self._api_health.defers_watcher_rotation(actionable)
+        except Exception:
+            logger.warning(
+                'Escalation-watcher-auto: api-outage deferral check failed — '
+                'failing open (not deferring the rotation)',
+                exc_info=True,
+            )
+            return False
 
     def _watcher_actionable_l1s(
         self, *, wall_clock: Callable[[], datetime] = _utc_now,
@@ -17345,6 +17423,23 @@ class Harness:
                 # readable queue (it fails open otherwise); the helper decides
                 # whether that clears a stale watcher-outage L2.
                 self._resolve_watcher_outage_l2(WatcherRecoveryEvidence.DRAINED_QUEUE)
+                try:
+                    await asyncio.sleep(poll)
+                except asyncio.CancelledError:
+                    raise  # clean shutdown
+                continue
+
+            # Task 3327: the same pure pre-boot bypass while the provider is
+            # degraded and every actionable L1 is the outage's own.  Touches no
+            # counter or guard, and unlike a drained queue offers no
+            # watcher-outage recovery evidence: a deferral proves nothing about
+            # the watcher.
+            if self._watcher_rotation_deferred_by_api_outage(launch_actionable):
+                poll = self.config.watcher_empty_queue_poll_secs
+                logger.info(
+                    'Escalation-watcher-auto: rotation deferred: provider degraded and '
+                    'every actionable L1 is API-attributed (poll=%.1fs)', poll,
+                )
                 try:
                     await asyncio.sleep(poll)
                 except asyncio.CancelledError:

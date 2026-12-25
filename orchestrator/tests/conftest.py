@@ -115,6 +115,7 @@ from shared.pytest_secret_env import (  # noqa: E402  # debt: ticket tkt_0RX7VH7
 from orchestrator.agents.briefing import BriefingAssembler  # noqa: E402
 from orchestrator.config import (  # noqa: E402
     AgentCgroupsConfig,
+    ApiHealthConfig,
     BuildCanonConfig,
     EscalationConfig,
     FusedMemoryConfig,
@@ -1418,6 +1419,10 @@ def mock_orch_config(tmp_path: Path) -> MagicMock:
     # Always registered, so a real model gives it a float interval; disabled, so a
     # pass reads nothing off the mock harness (task 3171).
     config.progress_age = ProgressAgeConfig(enabled=False)
+    # Harness.__init__ builds its ApiHealthGate from these thresholds (task
+    # 3327), so they must be real numbers; package defaults, enabled as in
+    # production.
+    config.api_health = ApiHealthConfig()
     # Gates both the deterministic recon sweep and the scheduled-deploy
     # settler, which share this interval.
     config.deterministic_recon_sweep_enabled = False

@@ -60,6 +60,7 @@ from shared.yaml_memo import load_yaml_file
 from orchestrator.agent_cgroups_config import AgentCgroupsConfig
 from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.agents.review_briefing import ReviewBriefing
+from orchestrator.api_health_config import ApiHealthConfig
 from orchestrator.build_canon_config import BuildCanonConfig
 
 # Strictly one-way (config -> config_census_ignore): the census-ignore grammar
@@ -6856,6 +6857,10 @@ class OrchestratorConfig(BaseSettings):
     # Defect-test gates and the verify-leg plugin injection (plans/defect-tests-prd.md).
     defect_tests: DefectTestsConfig = Field(default_factory=DefectTestsConfig)
 
+    # Provider-degradation breaker and its open-state consumer rules
+    # (plans/server-side-api-error-handling-prd.md C4, task 3327).
+    api_health: ApiHealthConfig = Field(default_factory=ApiHealthConfig)
+
     # The leaf-owner execution path switch and its trial arms (task 5372,
     # docs/leaf-owner-trial.md).
     leaf_owner_path: LeafOwnerPathConfig = Field(default_factory=LeafOwnerPathConfig)
@@ -8516,6 +8521,9 @@ RELOADABLE_FIELDS: frozenset[str] = frozenset().union(
     _submodel_leaf_paths('shadow_eval', ShadowEvalConfig),
     # Defect tests: green tier, so the human gate flips mode without a restart (PRD Config).
     _submodel_leaf_paths('defect_tests', DefectTestsConfig),
+    # Provider-health breaker: green tier. ApiHealthPolicy reads every leaf at call
+    # time and retunes the live gate's thresholds at each report.
+    _submodel_leaf_paths('api_health', ApiHealthConfig),
     # Leaf-owner path: green tier, read at each dispatch, so adoption flips
     # trial_arms to 'off' without a restart (docs/leaf-owner-trial.md).
     _submodel_leaf_paths('leaf_owner_path', LeafOwnerPathConfig),
