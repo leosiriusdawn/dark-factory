@@ -27,6 +27,7 @@ from _defect_records_fake import FakeDefectRecords
 from _git_fixtures import RepoSeed, seed_repo
 from _merge_lane_fakes import FakeVerifier
 from _orch_helpers import pydantic_spec, wire_scheduler_liveness_mock
+from _write_authority_floor import write_authority_refusal
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 from shared.cli_invoke import PromptBuilder
@@ -330,7 +331,7 @@ class FakeMetadataBackend:
     """Merge-faithful ``metadata`` backend for workflow tests (task 3579).
 
     Unlike ``FakeScheduler`` — whose ``update_task`` records call arguments and
-    persists nothing — this fake keeps a real ``blob`` and models BOTH:
+    persists nothing — this fake keeps a real ``blob`` and models:
 
     - fused-memory's #1827 ``metadata_mode`` contract.  The mode is resolved by
       ``shared/src/shared/task_metadata_wire.py::write_modes``, the one resolver
@@ -352,8 +353,16 @@ class FakeMetadataBackend:
       (task 2868) of ``handle_blast_radius_expansion``.  The only non-persist
       path is the no-op early return when the depth-normalised module set is
       unchanged, modelled here too.
+    - fused-memory's write-authority floor for the passthrough-only keys
+      (``done_provenance``, ``defects``, ``defect_test_retirements``), from
+      ``_write_authority_floor.py``: outside ``'replace'`` a carried key is
+      refused even unchanged, and under ``'replace'`` each must be carried
+      exactly as stored.  A refused write is recorded and leaves the blob
+      untouched, like a set ``refusal`` below.
 
-    NOT modelled: the corrupt-existing-blob guard (``'merge'``/``'additive'``
+    NOT modelled: the status-owned (``deferral``, ``cancel_reason``) and
+    ``declared_scope`` floors, because an unchanged echo of those passes in
+    production too; the corrupt-existing-blob guard (``'merge'``/``'additive'``
     raise ``TaskmasterError`` rather than clobber a non-dict blob), the legacy
     ``memory_hints`` shape normalisation, and the lock-table/``set_task_status``
     side-effects of the requeue branch — no workflow test drives any of them,
@@ -417,6 +426,9 @@ class FakeMetadataBackend:
         if self.refusal is not None:
             raise self.refusal
         payload = json.loads(metadata) if isinstance(metadata, str) else metadata
+        floor_refusal = write_authority_refusal(task_id, self.blob, payload, mode)
+        if floor_refusal is not None:
+            raise floor_refusal
         match mode:
             case 'merge':
                 self.blob = {**self.blob, **payload}
