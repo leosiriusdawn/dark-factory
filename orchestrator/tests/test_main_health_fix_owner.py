@@ -17,10 +17,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _fake_task_store import FakeTaskStore
 from escalation.models import Escalation, MainFixTaskRefusal
 from escalation.queue import EscalationQueue
 from shared.elision import elision_marker
-from shared.task_submit import SubmitFailed, SubmittedTask
 from test_merge_queue_main_health import (
     COMPILE_ERROR_RESULT,
     MAIN_SHA,
@@ -70,95 +70,6 @@ OWNED_ACTIONS = frozenset({
     MainHealthNextAction.FIX_TASK_FILED,
     MainHealthNextAction.AUTO_HEAL_IN_FLIGHT,
 })
-
-
-def _envelope(payload: dict) -> dict:
-    return {'result': {'content': [{'type': 'text', 'text': json.dumps(payload)}]}}
-
-
-class FakeTaskStore:
-    """An in-memory task store speaking the scheduler's dispatch_tool/submit_task seam."""
-
-    def __init__(
-        self, *, lookup_fails: bool = False, submit_fails: bool = False, commit_fails: bool = False,
-        grant_fails: bool = False,
-    ) -> None:
-        self.tasks: dict[str, dict] = {}
-        self.submits: list[dict] = []
-        self.precedence_grants: list[tuple[str, str]] = []
-        self.lookup_fails = lookup_fails
-        self.submit_fails = submit_fails
-        self.commit_fails = commit_fails
-        self.grant_fails = grant_fails
-        self.combine_into: str | None = None
-
-    def add(self, *, status: str, metadata: dict) -> str:
-        task_id = str(9000 + len(self.tasks))
-        self.tasks[task_id] = {'status': status, 'metadata': dict(metadata)}
-        return task_id
-
-    def open_owners(self, signature: str) -> list[str]:
-        return [
-            tid for tid, task in self.tasks.items()
-            if task['metadata'].get(SIGNATURE_KEY) == signature
-            and task['status'] not in ('done', 'cancelled')
-        ]
-
-    async def dispatch_tool(self, name: str, arguments: dict, *, timeout: float = 15) -> dict:
-        await asyncio.sleep(0)
-        if name == 'find_tasks_by_metadata':
-            if self.lookup_fails:
-                return _envelope({'error': 'store unavailable', 'error_type': 'BackendError'})
-            rows = [
-                {'task_id': int(tid), 'status': task['status']}
-                for tid, task in sorted(self.tasks.items())
-                if task['metadata'].get(arguments['key']) == arguments['value']
-                and task['status'] in arguments['statuses']
-            ]
-            return _envelope({'results': rows})
-        if name == 'get_task':
-            task = self.tasks[arguments['id']]
-            return _envelope({'data': {'id': arguments['id'], **task}})
-        if name == 'commit_planning':
-            return _envelope(self._commit_planning(arguments))
-        raise AssertionError(f'unexpected tool {name}')
-
-    def _commit_planning(self, arguments: dict) -> dict:
-        """Like fused-memory: only a planning hold (or none) is released."""
-        if self.commit_fails:
-            return {'error': 'timed out', 'error_type': 'TimeoutError'}
-        for tid in arguments['task_ids'].split(','):
-            task = self.tasks[tid]
-            if task['metadata'].get('deferral', {'kind': 'planning'})['kind'] != 'planning':
-                return {'error': 'not a planning hold', 'error_type': 'DeferralInvalid'}
-            if task['status'] == 'deferred':
-                task['status'] = arguments['target_status']
-                task['metadata'].pop('deferral', None)
-        return {'success': True}
-
-    async def submit_task(self, arguments: dict, *, timeout: float = 30) -> SubmittedTask | SubmitFailed:
-        await asyncio.sleep(0)
-        self.submits.append(arguments)
-        if self.submit_fails:
-            return SubmitFailed('submit refused')
-        if self.combine_into is not None:
-            return SubmittedTask(self.combine_into, self.tasks[self.combine_into]['status'], combined=True)
-        if arguments.get('planning_mode'):
-            metadata = {**arguments['metadata'], 'deferral': {'kind': 'planning'}}
-            return SubmittedTask(self.add(status='deferred', metadata=metadata), 'deferred')
-        return SubmittedTask(self.add(status='pending', metadata=arguments['metadata']), 'pending')
-
-    async def post_submit_tasks(self, arguments_list: list[dict]) -> None:
-        for arguments in arguments_list:
-            await self.submit_task(arguments)
-
-    async def grant_main_health_fix_precedence(self, task_id: str) -> int | None:
-        """Record ``(task_id, its status at the grant)``; the scheduler's override-store seam."""
-        await asyncio.sleep(0)
-        if self.grant_fails:
-            raise RuntimeError('override store unavailable')
-        self.precedence_grants.append((task_id, self.tasks[task_id]['status']))
-        return len(self.precedence_grants)
 
 
 def _break_of(outcome) -> MainBreak:
