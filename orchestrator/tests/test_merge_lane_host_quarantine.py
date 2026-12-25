@@ -1308,6 +1308,31 @@ def test_retiring_a_benched_host_forgets_its_bench_and_resolves_its_alarm(scene:
 
 
 @pytest.mark.asyncio
+@pytest.mark.defect('review:11735:ec3e423a17fd')
+async def test_a_retire_during_a_failed_reprobe_files_no_alarm_for_the_retired_host(
+    scene: _Scene,
+) -> None:
+    scene.adopt(after_n=1, after_secs=0.0)
+    scene.bench()
+    [l1] = scene.open_l1s()
+    scene.remotes[_HOST].healthy = False
+
+    def retire_mid_probe() -> None:
+        scene.reload([_disabled()])
+
+    scene.remotes[_HOST].during_next_health = retire_mid_probe
+
+    await scene.sweep()
+
+    assert scene.remotes[_HOST].probes == ['health'], 'the probe was in flight when the retire landed'
+    assert scene.open_l1s() == []
+    assert scene.quarantine.unavailability(_HOST) is None
+    assert _names(scene) == ['local']
+    [retired] = scene.events.of(EventType.verify_host_retired)
+    assert retired['resolved_alarms'] == 1
+
+
+@pytest.mark.asyncio
 async def test_a_draining_host_enabled_again_keeps_its_lease(scene: _Scene) -> None:
     lease = _busy(scene)
     scene.reload([_disabled()])
