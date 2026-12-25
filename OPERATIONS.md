@@ -7554,7 +7554,9 @@ the fleet-wide lines below, and in addition to the unit / start-time /
 newest-watched-commit / verdict columns, per unit:
 
 - **`FLEET-LEASE:`** — one line per tier, `FLEET-LEASE: <tier> <state>`, then
-  the entry as `(tier T, pid N, units U..., age Xs)` when there is one. A sweep
+  the entry as `(tier T, pid N, units U..., age Xs)` when there is one. While
+  a sweep holds the lock but has not yet recorded its entry, the window at a
+  sweep's start, the suffix reads `(holder entry not yet written)`. A sweep
   is in flight exactly when the tier's sweep lock is held. The states are
   `shared/src/shared/fleet_coordination.py::LeaseState`:
   - `none`: no sweep holds the lock and no entry is recorded.

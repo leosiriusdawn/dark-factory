@@ -69,10 +69,11 @@ FUSED_MEMORY_UNIT = "fused-memory.service"
 FUSED_MEMORY_PORT = 8002
 FUSED_MEMORY_HEALTH_URL = f"http://127.0.0.1:{FUSED_MEMORY_PORT}/health"
 # /health (the route in fused-memory/src/fused_memory/server/tools.py::create_mcp_server)
-# runs two sequential backing-store probes (FalkorDB, Qdrant), each bounded at
-# 5 s, so a degraded-but-alive server can take ~10s to return its 503. 15s clears that
-# ~10s worst case with margin, so only a genuinely wedged loop (no response
-# at all) times out here.
+# probes both backing stores concurrently, each bounded at 5 s
+# (fused-memory/src/fused_memory/services/memory_reads.py::store_inventory),
+# so a degraded-but-alive server answers its 503 within ~5 s. 15 s leaves
+# margin for a slow loop, so only a genuinely wedged loop (no response at
+# all) times out here.
 FUSED_MEMORY_HEALTH_TIMEOUT_SECS = 15
 
 # The liveness probe's target. Its path is pinned against the server's
