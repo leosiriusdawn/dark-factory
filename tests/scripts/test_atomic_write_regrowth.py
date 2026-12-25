@@ -474,6 +474,17 @@ _ALLOWED_RENAMERS = {
         'test_atomic_write_text_helpers_only_delegate inspects, so this entry '
         'silences no delegate check. A migration candidate only if targets ever '
         'gain ``shared``. Added by task 7045.',
+    # --- task 15445
+    ('orchestrator/src/orchestrator/verify_cache/units/client_setup.py', 'write_client_conf'):
+        'BYTES PAYLOAD. The client conf is read by the compiled C client '
+        '(df_verify_units_client.c) as NUL-framed bytes '
+        '(verify_cache/units/tagged_fields.py::encode): os.fsencode-d paths and '
+        'strace arguments, which need not be UTF-8, and the policy file\'s raw '
+        'bytes, which the client compares byte for byte to detect a stale conf. '
+        'atomic_write_text takes a str and encodes it, so it cannot carry these '
+        'bytes exactly. Its sibling text writers in units/collector.py delegate '
+        'to atomic_write_text. A migration candidate if safe_io ever gains a '
+        'bytes writer. Added by task 15445.',
 }
 
 

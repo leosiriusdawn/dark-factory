@@ -36,6 +36,7 @@ from df_access_classes import TrackedTree, tracked_tree_from_ls_files
 from df_child_trace import FINAL_WAIT_SECONDS as DEFAULT_FINAL_WAIT_SECONDS
 from df_child_trace import lock_released, read_tracer_cpu
 from df_child_trace_writes import read_unit_trace
+from shared.safe_io import atomic_write_text
 
 from orchestrator.verify_cache.instants import utc_now
 from orchestrator.verify_cache.units import journal, tagged_fields
@@ -203,9 +204,7 @@ def _faulted(entered: journal.Entered, ended: journal.Ended, session: Session, f
 def dump_collected(session_dir: Path, collected: CollectedUnit) -> None:
     """Keeps *collected* in its unit's directory, renamed into place whole."""
     target = journal.unit_directory(session_dir, collected.unit_dir) / journal.COLLECTED
-    temporary = target.with_name(f'.{target.name}.{os.getpid()}')
-    temporary.write_text(json.dumps(collected.to_wire(), sort_keys=True))
-    os.replace(temporary, target)
+    atomic_write_text(target, json.dumps(collected.to_wire(), sort_keys=True))
 
 
 def load_collected(session_dir: Path) -> tuple[CollectedUnit, ...]:
@@ -498,8 +497,8 @@ class Collector:
                 if swept.pending == 0:
                     _answer_drain(self._session_dir, self._offset)
                 if self._abandoned():
-                    _write_whole(self._session_dir / journal.COLLECTOR_STATE,
-                                 json.dumps({_ENDING_KEY: SessionEnding.ABANDONED.value}))
+                    atomic_write_text(self._session_dir / journal.COLLECTOR_STATE,
+                                      json.dumps({_ENDING_KEY: SessionEnding.ABANDONED.value}))
                     return Served.ABANDONED
                 self._seams.pause(POLL_SECONDS)
             return Served.STOPPED
@@ -563,7 +562,7 @@ def drain(session_dir: Path, deadline: float, seams: Seams = REAL_SEAMS) -> Drai
             if free:
                 return _settle(Collector(session_dir, seams), deadline, seams)
         if not requested:
-            _write_whole(session_dir / journal.DRAIN_REQUEST, str(offset))
+            atomic_write_text(session_dir / journal.DRAIN_REQUEST, str(offset))
             requested = True
         if _drained_to(session_dir) >= offset:
             return Drained()
@@ -625,7 +624,7 @@ def _answer_drain(session_dir: Path, offset: int) -> None:
     except FileNotFoundError:
         return
     if offset >= requested and _drained_to(session_dir) < offset:
-        _write_whole(session_dir / journal.DRAIN_DONE, str(offset))
+        atomic_write_text(session_dir / journal.DRAIN_DONE, str(offset))
 
 
 def _drained_to(session_dir: Path) -> int:
@@ -633,12 +632,6 @@ def _drained_to(session_dir: Path) -> int:
         return int((session_dir / journal.DRAIN_DONE).read_text())
     except FileNotFoundError:
         return -1
-
-
-def _write_whole(target: Path, text: str) -> None:
-    temporary = target.with_name(f'.{target.name}.{os.getpid()}.{threading.get_ident()}')
-    temporary.write_text(text)
-    os.replace(temporary, target)
 
 
 def _clear(directory: Path, entered: journal.Entered) -> None:

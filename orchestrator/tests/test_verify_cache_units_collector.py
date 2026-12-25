@@ -22,6 +22,9 @@ from orchestrator.verify_cache.units import documents as docs
 
 R = docs.NotRecordedReason
 NOW = datetime(2026, 12, 25, 19, 0, tzinfo=UTC)
+#: How long a collector serving on a real thread may take to answer before the test gives up: a hang
+#: tripwire, far above any loaded host, since a passing run returns as soon as the collector answers.
+_SERVING_WAIT_SECS = 60.0
 
 
 def _session(*, retry: bool = False) -> docs.Session:
@@ -319,18 +322,23 @@ class TestDrain:
     def test_with_a_collector_serving_it_goes_through_the_drain_request(self, scene: _Scene) -> None:
         _first_use(scene)
         real_time = {'clock': time.monotonic, 'pause': collector.REAL_SEAMS.pause}
-        serving = collector.Collector(scene.session_dir, _seams(scene, **real_time))
+        serving_paused = threading.Event()
+
+        def serving_pause(seconds: float) -> None:
+            serving_paused.set()
+            collector.REAL_SEAMS.pause(seconds)
+
+        serving = collector.Collector(scene.session_dir, _seams(scene, clock=time.monotonic, pause=serving_pause))
         thread = threading.Thread(target=serving.serve)
         thread.start()
         try:
-            while not journal.collector_running(scene.session_dir):
-                time.sleep(0.005)
+            assert serving_paused.wait(_SERVING_WAIT_SECS)
             _ended_unit(scene)
 
-            drained = collector.drain(scene.session_dir, time.monotonic() + 5, _seams(scene, **real_time))
+            drained = collector.drain(scene.session_dir, time.monotonic() + _SERVING_WAIT_SECS, _seams(scene, **real_time))
         finally:
             (scene.session_dir / journal.COLLECTOR_STOP).touch()
-            thread.join(5)
+            thread.join(_SERVING_WAIT_SECS)
 
         assert drained == collector.Drained()
         assert (scene.session_dir / journal.DRAIN_DONE).exists()
