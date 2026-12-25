@@ -2,15 +2,22 @@
 production options and untraced, and two builds of one tree compared by content identity
 (plans/verify-result-cache-prd-a8-recorded-runs.md A8.5, leaf P).
 
-The small tests here drive the harness's documents, its comparison of runs and of builds, and what it
-prints.
+The small tests drive the harness's documents, its comparison of runs and of builds, and what it
+prints. The rest run it on a git copy of the fixture project, orchestrator/tests/_verify_units_fixture/:
+those that measure need cc and a working ptrace (cost class host, as leaf B's run tests) and fail,
+never skip, without them; the one that needs only cargo is large.
 """
 from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
+import subprocess
+import sys
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
 
 import pytest
 import verify_units_trace_cost as harness
@@ -268,3 +275,137 @@ class TestComparingBuilds:
         assert status == 0
         assert json.loads(out.read_text())['programs'] == []
         assert 'contents differ: none' in printed.getvalue().splitlines()
+
+
+HARNESS = Path(harness.__file__).resolve()
+FIXTURE = HARNESS.parents[1] / 'orchestrator' / 'tests' / '_verify_units_fixture'
+SCRIPTS = ('scripts/reads_tracked.sh', 'scripts/lists_and_probes.sh', 'scripts/traces_itself.sh')
+#: How long one harness or cargo command may take before a case calls it hung.
+COMMAND_TIMEOUT_SECONDS = 600
+
+
+def _fixture_checkout(tmp_path: Path) -> Path:
+    """A git checkout of the fixture project of its own, every file added, nothing built."""
+    checkout = tmp_path / 'fixture'
+    shutil.copytree(FIXTURE, checkout, ignore=shutil.ignore_patterns('target'))
+    for command in (['git', 'init', '--quiet'], ['git', 'add', '--all']):
+        subprocess.run(command, cwd=checkout, check=True, capture_output=True)
+    return checkout
+
+
+def _env(tmp_path: Path) -> dict[str, str]:
+    temp = tmp_path / 'tmp'
+    temp.mkdir(exist_ok=True)
+    inherited = {name: value for name, value in os.environ.items() if not name.startswith('DF_VERIFY_UNITS')}
+    return {**inherited, 'TMPDIR': str(temp), 'CARGO_TARGET_DIR': str(tmp_path / 'target')}
+
+
+def _command(arguments: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(arguments, cwd=cwd, env=env, capture_output=True, text=True, timeout=COMMAND_TIMEOUT_SECONDS,
+                          check=False)
+
+
+def _harness(arguments: list[str], cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """The harness as reify's leaf π runs it: dark-factory's interpreter, the script by its absolute
+    path, from the checkout measured."""
+    return _command([sys.executable, str(HARNESS), *arguments], cwd, env)
+
+
+def _measured(tmp_path: Path, checkout: Path, units: str, env: dict[str, str]) -> tuple[dict[str, Any], str]:
+    document = tmp_path / 'units.json'
+    document.write_text(units)
+    report = tmp_path / 'report.json'
+    measured = _harness(['measure', '--units', str(document), '--policy', 'policy.toml', '--json', str(report)],
+                        checkout, env)
+    assert measured.returncode == 0, measured.stderr
+    return json.loads(report.read_text()), measured.stdout
+
+
+@pytest.mark.host
+def test_measure_on_the_fixture_scripts_reports_both_ways_and_names_the_script_that_uses_ptrace(
+    tmp_path: Path,
+) -> None:
+    checkout, env = _fixture_checkout(tmp_path), _env(tmp_path)
+    units = _harness(['units', 'scripts', '--class', 'infra', '--start', 'sh', *SCRIPTS], checkout, env)
+    assert units.returncode == 0, units.stderr
+
+    report, table = _measured(tmp_path, checkout, units.stdout, env)
+
+    by_unit = {unit['unit']: unit for unit in report['units']}
+    assert list(by_unit) == list(SCRIPTS)
+    for name, unit in by_unit.items():
+        assert unit['untraced']['ending'] == 'passed', (name, unit)
+        for way in ('traced', 'untraced'):
+            assert unit[way]['cpu_seconds'] is not None and unit[way]['wall_seconds'] is not None, (name, way, unit)
+        assert unit['traced']['tracer_cpu_seconds'] is not None, (name, unit)
+        assert unit['untraced']['tracer_cpu_seconds'] is None, (name, unit)
+    assert {name: unit['change'] for name, unit in by_unit.items()} == {
+        'scripts/reads_tracked.sh': 'same', 'scripts/lists_and_probes.sh': 'same', 'scripts/traces_itself.sh': 'uses_ptrace',
+    }
+    assert by_unit['scripts/traces_itself.sh']['traced']['ending'] == 'failed'
+    assert report['totals']['uses_ptrace'] == ['scripts/traces_itself.sh']
+    lines = table.splitlines()
+    assert 'changed under tracing: scripts/traces_itself.sh (uses ptrace)' in lines
+    assert any(line.startswith('class infra: 3 units, 3 measured both ways') for line in lines), table
+
+
+def _nextest_listing(checkout: Path, env: dict[str, str]) -> str:
+    listed = _command(['cargo', 'nextest', 'list', '--locked', '--message-format', 'json'], checkout, env)
+    assert listed.returncode == 0, listed.stderr
+    return listed.stdout
+
+
+@pytest.mark.host
+def test_measure_on_the_fixture_workspace_measures_every_rust_unit_both_ways(tmp_path: Path) -> None:
+    checkout, env = _fixture_checkout(tmp_path), _env(tmp_path)
+    listing = tmp_path / 'list.json'
+    listing.write_text(_nextest_listing(checkout, env))
+    units = _harness(['units', 'nextest', '--list', str(listing), '--pass', 'debug'], checkout, env)
+    assert units.returncode == 0, units.stderr
+
+    report, table = _measured(tmp_path, checkout, units.stdout, env)
+
+    by_unit = {unit['unit']: unit for unit in report['units']}
+    assert sorted(by_unit) == [
+        'fixture-core::reads_data@debug$reads_greeting', 'fixture-core@debug$tests::adds',
+        'fixture-tools@debug$tests::doubles',
+    ]
+    for name, unit in by_unit.items():
+        assert (unit['traced']['ending'], unit['untraced']['ending'], unit['change']) == ('passed', 'passed', 'same'), (
+            name, unit)
+        assert unit['traced']['tracer_cpu_seconds'] is not None, (name, unit)
+    assert 'changed under tracing: none' in table.splitlines()
+
+
+def _build(checkout: Path, env: dict[str, str], target: Path) -> None:
+    built = _command(['cargo', 'build', '--tests', '--locked', '--target-dir', str(target)], checkout, env)
+    assert built.returncode == 0, built.stderr
+
+
+@pytest.mark.large
+def test_compare_builds_of_one_tree_finds_every_program_the_same_and_after_an_edit_names_what_changed(
+    tmp_path: Path,
+) -> None:
+    checkout, env = _fixture_checkout(tmp_path), _env(tmp_path)
+    first, second = tmp_path / 'target-a', tmp_path / 'target-b'
+    _build(checkout, env, first)
+    _build(checkout, env, second)
+
+    unchanged = harness.compare_builds(first, second)
+
+    assert len(unchanged.programs) >= 3, unchanged
+    assert {program.verdict for program in unchanged.programs} == {harness.Verdict.SAME}, unchanged
+
+    tools = checkout / 'crates' / 'tools' / 'src' / 'lib.rs'
+    tools.write_text(tools.read_text().replace('super::twice(3), 6', 'super::twice(4), 8'))
+    _build(checkout, env, second)
+    out = tmp_path / 'builds.json'
+    printed = io.StringIO()
+    with redirect_stdout(printed):
+        assert harness.main(['compare-builds', str(first), str(second), '--json', str(out)]) == 0
+
+    wire = json.loads(out.read_text())
+    differ = wire['differ']
+    assert differ and all('fixture_tools-' in program for program in differ), wire
+    assert any('fixture_core-' in program['program'] and program['verdict'] == 'same' for program in wire['programs'])
+    assert f'contents differ: {", ".join(differ)}' in printed.getvalue().splitlines()
