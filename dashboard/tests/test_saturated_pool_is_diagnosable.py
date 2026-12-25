@@ -11,7 +11,9 @@ The two route scenarios run through ``httpx.ASGITransport`` on
 ``shared/src/shared/testing_virtual_clock.py::virtual_clock_test``: TestClient's
 portal loop runs on the host clock, where a stall can expire an enclosing
 deadline before the pool's own failure is observed. The curator scenario's host
-stall is what pins that.
+stall is what pins that. The escalation-probe scenarios run on the virtual clock
+too, and their pre-pool stall pins that the pool budget expires before the
+exchange ceiling and the enclosing deadline armed ahead of it.
 
 Each per-request budget is a private module constant with no config seam (the
 same constants ``test_app_http_limits.py`` and ``test_metrics_curator.py``
@@ -237,7 +239,7 @@ async def test_metrics_memory_and_queue_samplers_name_pool_timeout(
     )
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_task_runtime_probe_names_pool_timeout_in_the_dashboard_fault_domain(
     fresh_mcp_sessions, caplog,
 ):
@@ -260,7 +262,7 @@ async def test_task_runtime_probe_names_pool_timeout_in_the_dashboard_fault_doma
 
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_merge_halt_probe_names_pool_timeout(fresh_mcp_sessions):
     async with _starved_saturated_client() as client:
         result = await merge_halt.get_merge_halt_status(
@@ -276,7 +278,7 @@ async def test_merge_halt_probe_names_pool_timeout(fresh_mcp_sessions):
     )
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_live_merge_queue_probe_names_pool_timeout(fresh_mcp_sessions):
     async with _starved_saturated_client() as client:
         result = await merge_queue.fetch_live_merge_queues(
@@ -293,7 +295,7 @@ async def test_live_merge_queue_probe_names_pool_timeout(fresh_mcp_sessions):
     )
 
 
-@pytest.mark.asyncio
+@virtual_clock_test
 async def test_pins_probe_names_pool_timeout(fresh_mcp_sessions, caplog):
     with caplog.at_level(logging.WARNING, logger=_PROBE_LOGGER):
         async with _starved_saturated_client() as client:
