@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
@@ -55,6 +56,7 @@ from _workflow_helpers import (
 )
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.wait_ledger import SpanKind, TimeLedger, bound_ledger, waiting
 
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import IMPLEMENTER
@@ -1397,6 +1399,163 @@ class TestObservableProgressRefreshesTheWait:
         assert waited < 10 / 2, (
             f'the silent producer must still be given up on promptly, not '
             f'ride the test\'s own backstop; the wait took {waited:.1f}s'
+        )
+
+
+def _make_limit_waiting_steward(
+    queue: EscalationQueue,
+    task_id: str,
+    *,
+    wait: float,
+    then_silent: float,
+    markers: list[str],
+) -> type:
+    """A steward that sits in one usage-limit wait, then dismisses its L0.
+
+    Both tick counters stay frozen, as they do for a real steward parked on a
+    frozen pool or a backend window: such a wait dispatches nothing.  Its only
+    liveness signal is a real ``metrics.limit_waits`` ledger, on which the wait
+    is an open LIMIT_WAIT span for *wait* seconds.  It then stays silent for
+    *then_silent* seconds before dismissing its L0.
+    """
+
+    class _Metrics:
+        def __init__(self) -> None:
+            self.invocations = 0
+            self.subprocess_attempts = 0
+            self.limit_waits = TimeLedger(time.monotonic)
+
+    class _FakeSteward:
+        def __init__(self, wt_path, cfg_dir):
+            self._outcome_channel = None
+            self._wip_probe = None
+            self.metrics = _Metrics()
+            self.work_task: asyncio.Task | None = None
+
+        def set_outcome_channel(self, channel) -> None:
+            self._outcome_channel = channel
+
+        def set_wip_probe(self, probe) -> None:
+            self._wip_probe = probe
+
+        async def _work(self) -> None:
+            with bound_ledger(self.metrics.limit_waits), waiting(SpanKind.LIMIT_WAIT):
+                await asyncio.sleep(wait)
+            await asyncio.sleep(then_silent)
+            for esc in queue.get_by_task(task_id, status='pending', level=0):
+                queue.resolve(
+                    esc.id,
+                    'Auto-dismissed: steward interrupted (attempt_cap) with WIP '
+                    'present — resuming plan, not escalating',
+                    dismiss=True,
+                    resolved_by='steward-auto-dismissed',
+                )
+                if self._outcome_channel is not None:
+                    self._outcome_channel.put_nowait(PublishedStewardOutcome(
+                        esc.id,
+                        StewardInterrupted('attempt_cap', wip_commits_present=True),
+                    ))
+
+        async def start(self) -> None:
+            self.work_task = asyncio.create_task(self._work())
+
+        async def stop(self) -> None:
+            markers.append('steward-stop')
+            if self.work_task is not None:
+                self.work_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self.work_task
+
+    return _FakeSteward
+
+
+@pytest.mark.asyncio
+class TestALimitWaitingStewardKeepsItsL0:
+    """A steward parked in a usage-limit wait is waiting out a cap, not silent.
+
+    A gate park on a frozen pool or a backend-window wait dispatches nothing,
+    so neither tick counter moves, possibly for hours.  The waiter must read
+    the advancing limit-wait time as liveness, so a cap never ends the
+    steward's work; and only an ADVANCING wait counts, so a steward that goes
+    silent after its wait has ended is still given up on.
+    """
+
+    async def _run(
+        self, config, git_ops, task_assignment, tmp_path, *, wait, then_silent,
+    ):
+        local_config = _short_window_config(
+            config,
+            completion=_PROGRESS_COMPLETION,
+            invocation=_PROGRESS_INVOCATION,
+        )
+        wt = await _make_advanced_worktree(git_ops, task_assignment.task_id)
+        queue = EscalationQueue(tmp_path / 'queue')
+        esc = _submit_l0(queue, task_assignment.task_id)
+        store = _RecordingEventStore()
+        workflow, _scheduler = _build_workflow(
+            local_config, git_ops, task_assignment, queue, wt, event_store=store,
+        )
+        _wire_resolve_callback(queue, workflow)
+        markers: list[str] = []
+        workflow._steward_factory = _make_limit_waiting_steward(
+            queue, task_assignment.task_id,
+            wait=wait, then_silent=then_silent, markers=markers,
+        )
+        evrl_mock, _state = _make_evrl_returner(
+            [WorkflowOutcome.ESCALATED, WorkflowOutcome.DONE],
+        )
+        workflow._execute_verify_review_loop = evrl_mock  # type: ignore[method-assign]
+        workflow._invoke = _make_marking_invoke(markers)  # type: ignore[method-assign]
+        timing = _time_the_wait(workflow)
+
+        await asyncio.wait_for(workflow.run(), 10)
+
+        return queue.get(esc.id), esc, store, markers, timing
+
+    async def test_a_steward_parked_in_a_limit_wait_past_two_windows_keeps_its_l0(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        archived, _esc, store, markers, _timing = await self._run(
+            config, git_ops, task_assignment, tmp_path,
+            wait=_PROGRESS_DURATION, then_silent=0,
+        )
+
+        assert archived is not None, 'the record must still be readable'
+        assert archived.resolved_by == 'steward-auto-dismissed', (
+            f'the steward sat in one usage-limit wait for {_PROGRESS_DURATION}s, '
+            f'more than two idle windows, with its limit-wait time advancing '
+            f'throughout; resolved_by={archived.resolved_by!r} means a cap '
+            f'ended its work'
+        )
+        assert _steward_wait_timeouts(store) == [], (
+            'a steward waiting out a usage limit is not a silent producer'
+        )
+        assert 'steward-stop' not in markers[:markers.index('implementer-resumed')], (
+            f'the give-up path must not have stopped the limit-waiting steward; '
+            f'markers={markers}'
+        )
+
+    async def test_a_limit_wait_that_has_ended_does_not_hold_the_wait(
+        self, config, git_ops, task_assignment, tmp_path,
+    ):
+        archived, esc, store, _markers, timing = await self._run(
+            config, git_ops, task_assignment, tmp_path,
+            wait=0.2, then_silent=30,
+        )
+
+        assert archived is not None, 'the record must still be readable'
+        assert archived.resolved_by == 'auto-dismissed', (
+            f'a steward silent after its limit wait ended must still be given '
+            f'up on; got resolved_by={archived.resolved_by!r}'
+        )
+        assert [e['escalation_ids'] for e in _steward_wait_timeouts(store)] == [
+            [esc.id],
+        ]
+        waited = timing.get('elapsed')
+        assert waited is not None, 'the ESCALATED wait was never entered'
+        assert waited < 5, (
+            f'a finished limit wait must not hold the waiter; the wait took '
+            f'{waited:.1f}s'
         )
 
 
