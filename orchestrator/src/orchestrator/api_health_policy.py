@@ -12,7 +12,10 @@ consumer do about it?":
 * a workflow blocked on a 5xx defers its steward
   (:meth:`ApiHealthPolicy.suppresses_steward`,
   :meth:`ApiHealthPolicy.wait_until_steward_allowed`), until the gate closes or
-  the escape clock ``api_health.max_open_before_l2_hours`` runs out;
+  the escape clock ``api_health.max_open_before_l2_hours`` runs out.  A
+  deferring task produces no evidence, so it is not the scheduler's probe
+  (:meth:`ApiHealthPolicy.deferring_task_ids`).  It still holds its run slot,
+  so the deferrals never hold the last general run slot;
 * the harness defers a watcher rotation whose every actionable L1 is
   API-attributed (:meth:`ApiHealthPolicy.defers_watcher_rotation`).
 
@@ -98,6 +101,8 @@ class ApiHealthPolicy:
         # when evidence arrives rather than on a timer alone.
         self._reported = asyncio.Event()
         self.recheck_secs = STEWARD_DEFERRAL_RECHECK_SECS
+        # Tasks whose block is waiting in wait_until_steward_allowed right now.
+        self._deferring: set[str] = set()
 
     @property
     def gate(self) -> ApiHealthGate:
@@ -161,17 +166,52 @@ class ApiHealthPolicy:
         remaining = self._seconds_to_escape()
         return remaining is not None and remaining > 0
 
-    async def wait_until_steward_allowed(self, api_error_status: int | None) -> None:
-        """Return once :meth:`suppresses_steward` no longer holds for *api_error_status*.
+    def deferring_task_ids(self) -> frozenset[str]:
+        """The tasks whose steward start is deferred right now.
 
-        Wakes on every report and at the latest every :attr:`recheck_secs`,
-        never sleeping past the escape.
+        None of them is the scheduler's probe: a deferring task makes no
+        invocations, so it produces no evidence for the gate.
         """
-        while self.suppresses_steward(api_error_status):
-            reported = self._reported
-            remaining = self._seconds_to_escape() or 0.0
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(reported.wait(), timeout=min(remaining, self.recheck_secs))
+        return frozenset(self._deferring)
+
+    async def wait_until_steward_allowed(
+        self, api_error_status: int | None, *, task_id: str, general_run_slots: int,
+    ) -> bool:
+        """Defer *task_id*'s steward start while :meth:`suppresses_steward` holds.
+
+        Returns True once it has deferred, and False when it returned without
+        waiting.  It returns False when nothing is suppressed, and also when
+        ``general_run_slots - 1`` tasks are already deferring.  A deferring
+        workflow keeps its run slot, so a deferral never takes the last one,
+        and a fleet blocked by the outage can still dispatch a probe.  The
+        refused block's steward starts, and its invocations report to the gate.
+
+        While deferring, *task_id* is listed in :meth:`deferring_task_ids`.  The
+        wait wakes on every report and at the latest every
+        :attr:`recheck_secs`, and never sleeps past the escape.
+        """
+        if not self.suppresses_steward(api_error_status):
+            return False
+        if len(self._deferring) >= general_run_slots - 1:
+            logger.warning(
+                'Task %s: steward starts despite the degraded provider: %d of %d general '
+                'run slots would be held by deferrals',
+                task_id, len(self._deferring) + 1, general_run_slots,
+            )
+            return False
+        logger.warning(
+            'Task %s: steward spawn deferred: provider degraded (HTTP %s)', task_id, api_error_status,
+        )
+        self._deferring.add(task_id)
+        try:
+            while self.suppresses_steward(api_error_status):
+                reported = self._reported
+                remaining = self._seconds_to_escape() or 0.0
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(reported.wait(), timeout=min(remaining, self.recheck_secs))
+        finally:
+            self._deferring.discard(task_id)
+        return True
 
     def defers_watcher_rotation(self, actionable_l1s: Iterable[Escalation]) -> bool:
         """True while a watcher rotation would only re-handle the outage's own L1s.
