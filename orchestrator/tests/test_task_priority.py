@@ -21,13 +21,13 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from df_pytest_child_env import workspace_child_env
 from shared.project_layout import scheduler_state_json
+from shared.scheduler_overrides import OverrideRow, OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.task_priorities import PRIORITY_TIERS
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
 from orchestrator.merge_verify_facts import ChainMembers, MergeVerifyDispatchFacts, RunnerReason
-from orchestrator.overrides import OverrideRow, OverrideStore
 from orchestrator.pause_policy import PauseClass
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import (
@@ -193,8 +193,9 @@ class TestSchedulerTaskPriority:
             tier='high', pinned=False, base_tier='high', age_anchor=_TICK_AT,
         )
         assert scheduler.task_priority('unranked') == TaskPriority(tier=None, pinned=False)
-        effective = scheduler.get_state_snapshot().effective_priorities
-        assert (effective['A'], effective['P']) == ('high', 'low')
+        snapshot = scheduler.get_state_snapshot()
+        assert (snapshot.effective_priorities['A'], snapshot.effective_priorities['P']) == ('high', PINNED)
+        assert (snapshot.base_tiers['A'], snapshot.base_tiers['P']) == ('high', 'low')
 
     @pytest.mark.asyncio
     async def test_a_watchdog_pin_reads_pinned_and_automatic(self, schedulers: Schedulers, tmp_path: Path) -> None:
@@ -429,10 +430,6 @@ def test_task_priority_imports_nothing_from_the_orchestrator() -> None:
 
 
 class TestGateRank:
-
-    def test_pinned_ranks_ahead_of_every_tier(self) -> None:
-        assert PINNED == 'pinned'
-        assert (PINNED, *PRIORITY_TIERS) == GATE_RANK
 
     def test_a_known_tier_ranks_by_its_place(self) -> None:
         assert gate_rank('pinned') == 0

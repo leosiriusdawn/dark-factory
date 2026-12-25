@@ -9,13 +9,13 @@ import json
 import logging
 from dataclasses import replace
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import shared.project_layout
 from _eval_refusal import answered
 from click.testing import CliRunner
+from shared.cli_result import AgentResult
 from shared.project_layout import (
     KNOWN_PROJECT_ROOTS_ENV,
     CheckoutRootError,
@@ -124,7 +124,7 @@ class TestHarnessCallsRunInTheMainCheckout:
 
         async def fake(**kwargs):
             calls.append(kwargs)
-            return SimpleNamespace(structured_output=None, output='x')
+            return AgentResult(success=True, output='x')
 
         await optimizer.propose_heuristics_edit(
             'h', [], [], max_edits=1, optimizer_model='m', invoke_fn=fake

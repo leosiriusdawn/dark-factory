@@ -1140,17 +1140,22 @@ obligations follow:
   deliverable as "a recorded go/no-go with the log evidence", which the lane's
   record satisfies.
 
-Each item carries `@pytest.mark.timeout(960)` with an inner subprocess timeout
-of 900s (raised from 360/300 on 2026-07-30 — rationale and arithmetic on
-`SUBPROC_TIMEOUT`). The two move together and never independently: the marker
-must stay strictly above the subprocess timeout, and the 60s gap is the
-post-kill recovery `communicate(timeout=30)` doubled. The marker is required
-because `orchestrator/pyproject.toml` sets
-`timeout = 60` with `timeout_method = "thread"` and `--max-worker-restart=0`: a
-bare local `pytest tests/warm-lane` would otherwise get 60s, and an over-limit
-item `os._exit()`s its whole xdist worker. Keeping the subprocess timeout
-strictly below the pytest timeout means a hung bash test fails as one clean
-pytest failure with its stdout/stderr captured.
+Each item carries `@pytest.mark.timeout(960, func_only=True)` with an inner
+subprocess timeout of 900s (raised from 360/300 on 2026-07-30 — rationale and
+arithmetic on `SUBPROC_TIMEOUT`). The two move together and never
+independently: the marker must stay strictly above the subprocess timeout, and
+the 60s gap is the post-kill recovery `communicate(timeout=30)` doubled. The
+marker exists so that a bare local `pytest tests/warm-lane` does not inherit the
+much smaller default timeout in `orchestrator/pyproject.toml`. `func_only`
+confines its alarm to the test function: without it the alarm also covers
+pytest's own report formatting. On 2026-12-23 `test_warm_lane_gc.sh` overran
+900s under host load, the 960s alarm fired while pytest was formatting that
+failure, the xdist worker died with INTERNALERROR (exit 3), the remaining suites
+never ran, and the offline lane could name no failing test (task 15208; passes
+20261223T103506-f49272 and 20261223T211948-ec8d5e). With `func_only` a hung bash
+test fails as one clean pytest failure with its stdout/stderr captured;
+`orchestrator/tests/test_warm_lane_bash_timeout_scope.py` is the executable
+proof.
 
 Delivering that failure shape takes an explicit `Popen` with
 `start_new_session=True` plus a `killpg` on timeout, not a plain

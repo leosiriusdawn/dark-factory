@@ -14,7 +14,10 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from types import MappingProxyType
 
-from fused_memory.services.triage_observation import ShadowVerdict, TrialMeasures
+from fused_memory.services.triage_observation import ObservedAction, ShadowVerdict, TrialMeasures
+
+#: The verdicts that file a note apart from its pair's parent.
+SEPARATIONS: frozenset[ObservedAction] = frozenset({ObservedAction.STANDALONE, ObservedAction.STANDALONE_WITH_PREVIEW})
 
 
 class Phase(StrEnum):
@@ -417,6 +420,8 @@ class TrialRecord:
     child_sha256: str | None
     #: The parent the durable write actually linked to, from its receipt.
     linked_parent_id: str | None = None
+    #: The earlier record the stored note's related-note reference names, from its receipt.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -429,6 +434,8 @@ class Receipt:
     at: datetime
     #: The parent the stored record links to, as its journaled intent says; ``None`` for a standalone.
     linked_parent_id: str | None = None
+    #: The earlier record the stored note's related-note reference names; ``None`` when it carries none.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +445,43 @@ class TrialEvidence:
     record: TrialRecord
     measures: TrialMeasures | None
     verdict: ShadowVerdict | None
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluatedCursor:
+    """Where a page of :meth:`TriageStore.evaluated_trials` ended: the last row's settle order key."""
+
+    settled_at: datetime
+    write_key: str
+    lifetime: int
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluatedTrial:
+    """One settled trial of an epoch for the audit: its evidence, and its frozen pair while the text is kept.
+
+    ``evidence.verdict`` is ``None`` while the evaluation is pending; ``pair``
+    is ``None`` once retention purged, or an erasure dropped, the pair text,
+    and ``pair_erased`` says which.
+    """
+
+    evidence: TrialEvidence
+    pair: TrialPair | None
+    #: An erasure dropped this trial's pair text, at offer, at settle or after; never set for a purge.
+    pair_erased: bool = False
+
+    def __post_init__(self) -> None:
+        if self.pair_erased and self.pair is not None:
+            raise ValueError(
+                f'trial {self.evidence.record.key} has pair_erased set, so it carries no pair text',
+            )
+
+    @property
+    def cursor(self) -> EvaluatedCursor:
+        record = self.evidence.record
+        if record.settled_at is None:
+            raise ValueError('an evaluated trial is always settled')
+        return EvaluatedCursor(record.settled_at, record.key.write_key, record.key.lifetime)
 
 
 @dataclass(frozen=True, slots=True)

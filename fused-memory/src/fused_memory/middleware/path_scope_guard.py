@@ -66,8 +66,8 @@ plus one bypass that PRECEDES all three:
    escalation establishes that a task exists (task 4159).  ITSELF GATED on
    attribution —
    :func:`local_attesting_signals` (task 3106) asks whether the DECLARED
-   deliverables (``metadata.files`` ∪ ``files_to_modify``)
-   attest work in the FILING project, i.e. at least one is owned by it and
+   deliverables (``metadata.files``, read by
+   ``shared.declared_files.declared_files``) attest work in the FILING project, i.e. at least one is owned by it and
    NONE is owned by another; when they do, the interceptor suppresses BOTH
    the stamp and the escalation, logging the decision at INFO instead.  The
    same suppression applies to a PURE consolidation gate (task 2948): a
@@ -188,9 +188,9 @@ def _build_pattern(prefixes: tuple[str, ...]) -> re.Pattern[str]:
     DECLARED foreign file and is untouched by this change.
 
     That backstop is specific to that path, and the guarantee is NOT blanket:
-    :func:`check_candidate_for_scope` folds ``files_to_modify`` into this same
+    :func:`check_candidate_for_scope` folds ``files`` into this same
     prose scan with no certain-check fallback, so a declared *directory* entry
-    (``files_to_modify=['fused-memory/src']``) now goes undetected there —
+    (``files=['fused-memory/src']``) now goes undetected there —
     measured: that call returns ``ok`` where :func:`check_files_for_scope`
     returns ``rejection``.  Harmless today because that function has no
     production caller (the interceptor imports only ``check_files_for_scope``
@@ -534,10 +534,10 @@ def check_candidate_for_scope(
     """Reject *candidate* when it cites paths owned by another project.
 
     Scans ``title``, ``description``, ``details``, and
-    ``files_to_modify``.  Returns ``ok`` when the registry is empty, when
+    ``files``.  Returns ``ok`` when the registry is empty, when
     no prefixes match, or when every match is owned by ``project_id``.
 
-    CAVEAT (task 3120): ``files_to_modify`` entries are folded into the same
+    CAVEAT (task 3120): ``files`` entries are folded into the same
     heuristic prose scan as the free text, so they inherit :func:`find_paths`'
     right-boundary requirement — a declared *directory* entry such as
     ``['fused-memory/src']`` is NOT detected here, and unlike the
@@ -554,7 +554,7 @@ def check_candidate_for_scope(
         candidate.description or '',
         candidate.details or '',
     ]
-    parts.extend(candidate.files_to_modify or [])
+    parts.extend(candidate.files or [])
     combined = '\n'.join(parts)
 
     matched = find_paths(combined, registry.all_prefixes())
@@ -687,23 +687,22 @@ def local_attesting_signals(
     predicate: :func:`local_deliverable_attested` is ``bool()`` of this, so
     the two cannot drift and every signal is classified exactly once.
 
-    *signals* are the submission's DECLARED deliverables — the union of
-    ``metadata.files`` and ``metadata.files_to_modify`` (task 3106).
+    *signals* are the submission's DECLARED deliverables:
+    ``shared.declared_files.declared_files`` over its metadata, the same list
+    the caller's upstream ``check_files_for_scope`` classifies (task 3106;
+    the retired ``metadata.files_to_modify`` is refused before either runs).
     Attestation requires BOTH:
 
     1. at least one signal OWNED by *project_id* (the positive half the
        module docstring describes), and
     2. NO signal owned by a DIFFERENT project.
 
-    (2) exists because the caller's upstream ``check_files_for_scope`` sees a
-    NARROWER list than this one: only ``files``, or (when ``files`` is
-    absent) ``files_to_modify`` — never a ``files_to_modify`` entry
-    shadowed by a present ``files`` key.  A foreign entry in that
-    non-overlapping remainder was therefore never classified by the hard
-    reject, so a MIXED declaration (local ``files`` + a foreign
-    ``files_to_modify`` shadowed by it) must not buy silence here.  It is
-    advisory-only: declining to attest leaves such a submission on the
-    unchanged stamp-plus-advisory path, and never creates a new rejection.
+    (2) is the foreign veto. While the hard reject saw a narrower list than
+    attribution did, it was what kept a MIXED declaration from buying
+    silence; with one list it is redundant but kept, because it errs in the
+    safe direction. It is advisory-only: declining to attest leaves such a
+    submission on the unchanged stamp-plus-advisory path, and never creates
+    a new rejection.
 
     Signals are classified with the CERTAIN
     :meth:`ProjectPrefixRegistry.attributed_owner` lookup, never the
@@ -731,7 +730,7 @@ def local_attesting_signals(
         if owner is None:
             continue  # unowned → neutral
         if owner != project_id:
-            return []  # foreign entry anywhere in the union → no attestation
+            return []  # foreign entry anywhere in the signals → no attestation
         local.append(signal)
     return local
 

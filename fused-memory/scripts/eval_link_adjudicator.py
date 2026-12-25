@@ -109,7 +109,7 @@ from fused_memory.maintenance.link_heal_store import (
     server_tool_caller,
 )
 from fused_memory.maintenance.verdict_majority import Pair, Resolution, resolve_verdicts
-from fused_memory.server.grouped_read import AMENDMENT_KIND
+from fused_memory.memory_metadata import AMENDMENT_KIND
 from fused_memory.utils.script_loader import load_script
 
 _SCRIPTS = Path(__file__).resolve().parent

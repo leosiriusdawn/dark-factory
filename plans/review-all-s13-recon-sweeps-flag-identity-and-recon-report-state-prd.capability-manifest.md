@@ -68,7 +68,7 @@ Closes fk-d9bfbf342b5b. Dep α. 23 declared paths, 16 of them one-line import re
 
 | Capability | Binding | Verdict | Delivered check |
 |---|---|---|---|
-| grammar-module | built here — reconciliation/recon_prose_grammar.py holds the grammar half verbatim | PASS | grep present `^COUNT_SNAPSHOT_RE` in `fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py` |
+| grammar-module | built here — reconciliation/recon_prose_grammar.py holds the grammar half verbatim | PASS | grep present `^PRIOR_STATE_RE` in `fused-memory/src/fused_memory/reconciliation/recon_prose_grammar.py` |
 | task-filter-holds-no-regex | anti-inversion — the tree half compiles no regex (measured: all 17 re.compile sites are in the grammar half) | PASS | grep absent `re\.compile\(` in `fused-memory/src/fused_memory/reconciliation/task_filter.py` |
 
 ## δ2 — Derive the recon status lexicon and terminal sets from shared.task_statuses; make active-tree selection a typed value

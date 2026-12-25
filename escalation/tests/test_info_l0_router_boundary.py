@@ -108,6 +108,7 @@ class TestRow10SilentAllInfoPromoteIsRefused:
             'unusable': [],
             'derived_severity': 'info',
             'next_action': mock.ANY,
+            'gate': 'info_only',
         }
         assert _level_two_records(queue) == []
 

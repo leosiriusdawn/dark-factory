@@ -4,12 +4,19 @@ const { Glyph: GL, ProjectGroup, Pip, DatumReading, Segmented, ChipGroup } = win
 const DF = window.DF_DATA;
 const { rtCell, rtAge } = window.DF_RUNTIME_FMT;
 // Unguarded, like the DF_* destructures above: index.html loads
-// tab_memory_evals.jsx BEFORE this file (guarded by test_tab_memory_evals.py),
-// which is the contract — the tab_scheduler.jsx:15 / DF_SCHED_HEATMAP idiom.
+// tab_memory_evals.jsx BEFORE this file, which is the contract — the idiom of
+// tab_scheduler.jsx's DF_SCHED_HEATMAP destructure. That order is held by every
+// jsdom render build (dom_harness.mjs::buildDashboardWindow loads index.html's
+// tags in order and fails when this file throws at load); the read staying
+// unguarded is render_memory_tabs.test.mjs's "tabs.jsx refuses to load without
+// DF_MEMORY_EVALS".
 const { MemoryEvalsSection } = window.DF_MEMORY_EVALS;
 // Unguarded, as DF_MEMORY_EVALS is: index.html loads merge_chains.jsx BEFORE
 // this file (pinned by test_index_html.py::_MODULE_EDGES).
 const { VerifyingNowPanel } = window.DF_MERGE_CHAINS;
+// Unguarded likewise: index.html loads merge_verifies.jsx BEFORE this file (pinned
+// by test_index_html.py::_MODULE_EDGES); jsx_render_merge.test.mjs's assertRefusesToLoad checks the read stays unguarded.
+const { RecentVerifiesPanel } = window.DF_MERGE_VERIFIES;
 // Guarded, unlike the DF_* destructures above: those globals gate real
 // rendering, but orchEmptyLabel only supplies one cosmetic empty-state label.
 // A 404'd / mis-ordered orch_filter.js must not throw here and blank every tab
@@ -39,9 +46,9 @@ const {
   projectLandingRate, landingRateCaption, landingRateReading,
   projectChains, deepFailRateText, itemsPerDeepVerifyText, itemsPerDeepVerifyHint,
   singleVerifyPassText, singleVerifyPassHint, chainLengthRows, deepChainsCaption,
-  projectVerifyingNow, inFlightText, durationText,
+  projectVerifyingNow, inFlightText, durationText, projectVerifies,
 } = window.DF_MERGE_QUEUE;
-const { writeQueue, queueHint, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
+const { writeQueue, queueHint, graphitiNodes, mem0Memories, newestHourOps, opsTotals, opsCaption, opsTotalText, planRoute, planRouteText, planRouteHealth, referentSourceCounts, referentSourceNames, referentWritesText, referentSourceRows } = window.DF_MEMORY_READINGS;
 // The one health -> tone mapping the Overview's rows read too — system_health.js.
 const { healthTone } = window.DF_SYSTEM_HEALTH;
 // PerfTab reads the served cards, and why a tile over them is empty — performance_cards.js.
@@ -52,6 +59,8 @@ const { useState: uS } = React;
 // The persisted UI-preference hooks — persisted_state.js.
 const { createPersistedHooks } = window.DF_PERSISTED_STATE;
 const { usePersistedState, useOpenSet } = createPersistedHooks(React);
+// Content-keyed memo of a chart element — value_memo.js.
+const { useValueMemo } = window.DF_VALUE_MEMO.createValueMemo(React);
 // OrchTab requests and lists terminal windows through task_snapshot.js's hook.
 const { useTerminalWindows } = createTerminalWindowHooks(React, window.DF_DATA_LOADER);
 
@@ -596,11 +605,9 @@ function MemoryTab({ projectFilter, onNavigate }) {
   return (
     <div className="grid cols-12" style={{ gap: 12 }}>
       <div className="col-span-12 grid cols-5">
-        <ST label="Graphiti nodes" datum={plainDatum(DF.MEMORY_STATUS.graphiti.node_count, EP.memory)} format={fmtCount}
-            hint={`${DF.MEMORY_STATUS.graphiti.edge_count.toLocaleString()} edges`}
+        <ST label="Graphiti nodes" datum={graphitiNodes(DF)} format={fmtCount}
             history={(DF.MEMORY_STATUS.graphiti.spark?.values || []).slice(-30)} sparkColor={CP.accent} />
-        <ST label="Mem0 memories" datum={plainDatum(DF.MEMORY_STATUS.mem0.memory_count, EP.memory)} format={fmtCount}
-            hint={`${DF.MEMORY_STATUS.graphiti.episode_count.toLocaleString()} episodes`}
+        <ST label="Mem0 memories" datum={mem0Memories(DF)} format={fmtCount}
             history={(DF.MEMORY_STATUS.mem0.spark?.values || []).slice(-30)} sparkColor={CP.info} />
         <ST label="Write queue" datum={queue} format={q => fmtCount(q.pending)}
             hint={queueHint(queue)}
@@ -955,7 +962,7 @@ function MergeTab({ projectFilter }) {
                         {tried.outcomes.labels.map((l, i) => (
                           <div key={l} style={{ display: 'grid', gridTemplateColumns: '8px 1fr auto', gap: 6, alignItems: 'center', fontSize: 11 }}>
                             <span style={{ width: 8, height: 8, background: tried.outcomes.colors[i] || CP.accent, borderRadius: 2 }}></span>
-                            <span style={{ color: 'var(--fg-2)' }}>{l}</span>
+                            <span style={{ color: 'var(--fg-2)' }}>{l}{tried.outcomes.families?.[i] === 'retired' && <span className="outcome-family-mark" title="no current merge outcome names this recorded code" style={{ marginLeft: 6, color: 'var(--fg-3)', fontStyle: 'italic' }}>{tried.outcomes.families[i]}</span>}</span>
                             <span className="mono">{tried.outcomes.values[i]}</span>
                           </div>
                         ))}
@@ -1038,6 +1045,8 @@ function MergeTab({ projectFilter }) {
                   </div>
                 </div>
 
+                <RecentVerifiesPanel verifies={projectVerifies(DF, pid)} echo={windowEcho(DF.__receipt, EP.mergeQueue)} />
+
                 {(d.train_events || []).length > 0 && (
                   <div className="col-span-12 panel">
                     <div className="panel-head"><span className="title">Train events</span></div>
@@ -1047,22 +1056,15 @@ function MergeTab({ projectFilter }) {
                         <tbody>
                           {(d.train_events || []).map((ev, i) => {
                             const dt = (ev.data || {});
-                            const rawDetail = ev.event_type === 'train_member_deferred'
-                              ? `deferred: ${dt.deferred_reason || '—'}`
-                              : ev.event_type === 'train_derailed'
-                              ? `reason: ${dt.derail_reason || '—'}`
-                              : dt.member_task_ids
-                              ? `members: ${(dt.member_task_ids || []).join(', ')}`
-                              : '—';
+                            // The server decides the badge and the detail
+                            // (data/merge_queue.py::recent_train_events), so no event type is spelled here.
+                            const rawDetail = ev.detail || '—';
                             // Truncate long strings (e.g. verify failure reports) to keep
                             // the column width sane; full text is exposed via title attr.
                             const detail = rawDetail.length > 120
                               ? rawDetail.slice(0, 120) + '…'
                               : rawDetail;
-                            const evBadge = ev.event_type === 'train_merged' ? 'ok'
-                              : ev.event_type === 'train_derailed' ? 'bad'
-                              : ev.event_type === 'train_member_deferred' ? 'warn'
-                              : 'info';
+                            const evBadge = ev.badge || 'info';
                             return (
                               <tr key={i}>
                                 <td><span className={`badge ${evBadge}`}>{ev.event_type}</span></td>
@@ -1200,6 +1202,27 @@ function CostsTab({ projectFilter }) {
 }
 
 // ── Burndown ──
+//
+// The status-mix chart and the velocity sparks are memoised on the content
+// they draw, so a poll that carried the same series redraws neither
+// (value_memo.js states the contract the element builders obey). StatTile,
+// DatumReading and Pip read the clock, so they stay outside every memo.
+function burnStatusMixElement(labels, stacks, height) {
+  return <SA labels={labels} stacks={stacks} height={height} countAxis formatX={window.DF_SHELL.fmtDateTime} />;
+}
+
+function burnVelocitySparkElement(series, labels, smoothSecs, color) {
+  return <SP values={deriveVelocitySeries(series, labels, smoothSecs)} color={color} />;
+}
+
+function BurnStatusMixChart({ labels, stacks, height }) {
+  return useValueMemo(burnStatusMixElement, labels, stacks, height);
+}
+
+function BurnVelocitySpark({ series, labels, smoothSecs, color }) {
+  return useValueMemo(burnVelocitySparkElement, series, labels, smoothSecs, color);
+}
+
 function BurnTab({ projectFilter, displayWindow }) {
   const b = DF.BURNDOWN;
   const [view, setView] = uS('aggregate'); // 'aggregate' | 'per-project'
@@ -1272,7 +1295,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                 <span key={l} style={{ color: 'var(--fg-2)' }}><span style={{ display: 'inline-block', width: 10, height: 10, background: c, marginRight: 5, verticalAlign: 'middle', borderRadius: 2 }}></span>{l}</span>
               ))}
             </div>
-            <SA labels={b.labels} stacks={burndownStacks(b, CP)} height={300} countAxis formatX={window.DF_SHELL.fmtDateTime} />
+            <BurnStatusMixChart labels={b.labels} stacks={burndownStacks(b, CP)} height={300} />
           </div>
         </div>
       )}
@@ -1296,7 +1319,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                       <td className="num" style={{ color: CP.bad }}><DatumReading datum={pbLatest} format={r => r.counts.blocked} /></td>
                       <td className="num" style={{ color: CP.warn }}><DatumReading datum={pbLatest} format={r => r.counts.pending} /></td>
                       <td className="num" style={{ color: CP.info }}><DatumReading datum={pbLatest} format={heldReading} /></td>
-                      <td style={{ width: 200 }}><div style={{ height: 22 }}><SP values={deriveVelocitySeries(pb.done, pb.labels, smoothSecs)} color={CP.accent} /></div></td>
+                      <td style={{ width: 200 }}><div style={{ height: 22 }}><BurnVelocitySpark series={pb.done} labels={pb.labels} smoothSecs={smoothSecs} color={CP.accent} /></div></td>
                     </tr>
                   );
                 })}
@@ -1340,7 +1363,7 @@ function BurnTab({ projectFilter, displayWindow }) {
                         is, restored from its label_spans: b.labels is the sorted union across all
                         projects (redux_api.py shape_burndown), so pairing it with pb.* both
                         overruns and index-shifts them. */}
-                    <SA labels={pb.labels} stacks={burndownStacks(pb, CP)} height={220} countAxis formatX={window.DF_SHELL.fmtDateTime} />
+                    <BurnStatusMixChart labels={pb.labels} stacks={burndownStacks(pb, CP)} height={220} />
                   </div>
                 </div>
 
@@ -1353,11 +1376,11 @@ function BurnTab({ projectFilter, displayWindow }) {
                     </div>
                     <div>
                       <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Completion trend</div>
-                      <div style={{ height: 36 }}><SP values={deriveVelocitySeries(pb.done, pb.labels, smoothSecs)} color={CP.ok} /></div>
+                      <div style={{ height: 36 }}><BurnVelocitySpark series={pb.done} labels={pb.labels} smoothSecs={smoothSecs} color={CP.ok} /></div>
                     </div>
                     <div>
                       <div style={{ fontSize: 10, color: 'var(--fg-3)', marginBottom: 4 }}>Backlog change rate</div>
-                      <div style={{ height: 36 }}><SP values={deriveVelocitySeries(pb.pending, pb.labels, smoothSecs)} color={CP.warn} /></div>
+                      <div style={{ height: 36 }}><BurnVelocitySpark series={pb.pending} labels={pb.labels} smoothSecs={smoothSecs} color={CP.warn} /></div>
                     </div>
                   </div>
                 </div>

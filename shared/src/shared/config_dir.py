@@ -26,7 +26,6 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
 
 from shared.proc_liveness import pid_alive
 
@@ -71,6 +70,14 @@ _PID_SUFFIX_RE = re.compile(r'-(\d+)$')
 # per path is sufficient because the hook targets the resolved Path, not the
 # instance: a later TaskConfigDir at the same path is already covered by it.
 _atexit_registered_dirs: set[Path] = set()
+
+
+def default_scratch_root() -> Path:
+    """Where per-process scratch config dirs and their dead-PID sweeps live unless an owner passes a root.
+
+    Read on every call, so a re-pointed ``tempfile.tempdir`` is honoured.
+    """
+    return Path(tempfile.gettempdir())
 
 
 def sweep_stale_pid_dirs(
@@ -153,7 +160,7 @@ def sweep_stale_pid_dirs(
     — there is no cheap runtime way to detect the mismatch, so the invariant
     is documented here rather than defended in code.
     """
-    base = base_dir or Path(tempfile.gettempdir())
+    base = base_dir or default_scratch_root()
     deadline = clock() + deadline_secs
     now = time.time()
     removed = 0
@@ -238,15 +245,16 @@ _swept_prefixes: set[str] = set()
 def sweep_stale_pid_dirs_once(
     prefix: str,
     *,
-    sweep: Callable[..., int],
+    base_dir: Path,
+    reclaim: Callable[[Path], object] | None = None,
     on_reclaimed: Callable[[int], None] | None = None,
     on_failure: Callable[[BaseException], None] | None = None,
-    **sweep_kwargs: Any,
 ) -> int:
-    """Run *sweep* over *prefix* at most once per process. Never raises.
+    """Run :func:`sweep_stale_pid_dirs` over *prefix* under *base_dir* at most once per process. Never raises.
 
-    Returns the number of dirs *sweep* reported removing — 0 when this prefix was
-    already swept in this process, and 0 on failure.
+    Returns the number of dirs the sweep reported removing — 0 when this prefix
+    was already swept in this process, and 0 on failure. *base_dir* is required,
+    so every owner states the root it sweeps; *reclaim* is forwarded to the sweep.
 
     WHY ONCE. The sweep reclaims OTHER (dead) processes' leftovers, not this
     one's, so its result cannot change during a process's life in any way this
@@ -259,7 +267,9 @@ def sweep_stale_pid_dirs_once(
     (``usage-gate-probe-``, ``startup-probe-``). Under one flag, whichever caller
     initialised first would mark the process as swept and suppress the other's
     sweep entirely — silently converting the probe's SIGKILL-recovery half into a
-    no-op inside any process that also builds a UsageGate.
+    no-op inside any process that also builds a UsageGate. It is keyed by prefix
+    alone, not by root, because in production each owner uses one root for its
+    process lifetime.
 
     WHY THE MARK IS SET BEFORE THE CALL. So a sweep that raises every time cannot
     re-run on every subsequent construction. The cost of the ordering is that one
@@ -273,45 +283,22 @@ def sweep_stale_pid_dirs_once(
     real money to retake, both of which are strictly worse outcomes than leaving a
     stale /tmp dir behind.
 
-    WHY REPORTING IS INJECTED. The two callers report through genuinely different
-    sinks and neither converts without loss: ``usage_gate`` logs under its own
-    logger name with ``exc_info=True`` (its tests assert on those caplog records),
-    while the probe deliberately has no logger and prints to stderr (its tests
-    read capsys). ``on_reclaimed`` fires only on a NON-ZERO count — silent in the
-    steady state so an operator sees the population draining rather than
-    rebuilding — and ``on_failure`` receives the exception INSTANCE, so a caller
-    can interpolate it or let ``exc_info`` pick it up. Both are optional.
-
-    *sweep* is REQUIRED and keyword-only. Two alternatives were rejected, for
-    DIFFERENT reasons. A def-time default (``sweep = sweep_stale_pid_dirs``)
-    binds this module's global at ``def`` time and so cannot be intercepted at
-    all: three existing fixtures patch each CALLER's module-level
-    ``sweep_stale_pid_dirs``, and one of them
-    (``test_startup_completion_probe.py::_confine_stale_dir_sweep``, autouse and
-    module-wide) is the only thing stopping that suite from rmtree-ing real
-    ``/tmp/claude-config-startup-probe-*`` dirs — under a default all three
-    silently stop intercepting: green tests, real deletions. Calling the global
-    by NAME in the body would NOT have that problem — that is a call-time
-    lookup, so ``patch('shared.config_dir.sweep_stale_pid_dirs')`` intercepts it
-    and the fixtures would simply move their target one module over. It is
-    rejected on blast radius instead: it collapses both callers onto ONE
-    interception point, so a fixture confining the PROBE's sweep to a tmp root
-    would necessarily rebind ``usage_gate``'s too, for every gate built anywhere
-    in that process — the same containment argument
-    :func:`reset_sweep_once_state`'s ``prefix`` argument makes, one level down.
-    Passing the caller's own name keeps that containment and adds no NEW
-    dimension of variability, since reporting is already injected (above) for
-    reasons that have nothing to do with tests. The cost is real and worth
-    naming: every caller must supply a sweep, and one that supplies the wrong
-    one gets no warning.
-
-    Extra keyword arguments are forwarded verbatim to *sweep*.
+    WHY REPORTING IS INJECTED. The four owners (``usage_gate``, the fused-memory
+    curator, the legibility session runner, the startup probe) report through
+    genuinely different sinks and none converts without loss: ``usage_gate``
+    logs under its own logger name with ``exc_info=True`` (its tests assert on
+    those caplog records), while the probe deliberately has no logger and prints
+    to stderr (its tests read capsys). ``on_reclaimed`` fires only on a NON-ZERO
+    count — silent in the steady state so an operator sees the population
+    draining rather than rebuilding — and ``on_failure`` receives the exception
+    INSTANCE, so a caller can interpolate it or let ``exc_info`` pick it up. Both
+    are optional.
     """
     if prefix in _swept_prefixes:
         return 0
     _swept_prefixes.add(prefix)
     try:
-        reclaimed = sweep(prefix, **sweep_kwargs)
+        reclaimed = sweep_stale_pid_dirs(prefix, base_dir=base_dir, reclaim=reclaim)
         if reclaimed and on_reclaimed is not None:
             on_reclaimed(reclaimed)
         return reclaimed
@@ -375,7 +362,7 @@ class TaskConfigDir:
         for transcript archival and ``--resume``. Only ephemeral scratch dirs
         under /tmp — the ``UsageGate`` probe dirs — opt in.
         """
-        base = base_dir or Path(tempfile.gettempdir())
+        base = base_dir or default_scratch_root()
         self._dir = base / f'{CONFIG_DIR_PREFIX}{task_id}'
         self._dir.mkdir(parents=True, exist_ok=True)
         if cleanup_at_exit and self._dir not in _atexit_registered_dirs:

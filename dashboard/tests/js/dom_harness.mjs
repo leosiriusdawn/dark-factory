@@ -5,6 +5,7 @@
 // tab into it with mount(), or the whole page app.jsx bootstraps with
 // mountPage(), and query the DOM it produces.
 //
+// Importing it bounds this process's memory (see _memory_watchdog.mjs).
 // A helper module, not a test: the `*.test.mjs` glob skips it.
 // dom_harness.test.mjs holds its contract.
 import fs from 'node:fs';
@@ -22,7 +23,14 @@ import {
   readIndexHtml,
   sha384Digest,
 } from './_served_bundle.mjs';
+import { watchProcessMemory } from './_memory_watchdog.mjs';
 import { servingEndpoint } from './wire_fixtures.mjs';
+
+const JSDOM_ASSERT_HINT =
+  'In a jsdom render test the usual cause is a failing node:assert whose actual or expected is a jsdom element: ' +
+  'its diff allocates O(N\u00b2) memory outside the V8 heap. Compare text, counts or booleans, never an element.';
+
+watchProcessMemory({ hint: JSDOM_ASSERT_HINT });
 
 export const NPM_CI = 'npm ci --no-audit --no-fund';
 

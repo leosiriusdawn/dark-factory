@@ -21,16 +21,13 @@
 #   line back out to match the host.
 #
 #   Divergence from the fleet, flagged so it does not read as an oversight:
-#   the After= below is NARROWER than every sibling orchestrator unit's — it
-#   omits pytest-jobserver.service (and reify-jobserver.service). That is
-#   correct here, not drift to be widened. Those units seed FIFO token buckets
-#   consumed by the `shared.pytest_jobserver` pytest plugin, which a project
-#   opts into via `pytest_plugins` in its own conftest.py. pump-web-ui's verify
-#   lane shells out to its own backend/.venv/bin/pytest, an isolated venv with
-#   no dependency on dark-factory's `shared` package and no such opt-in, so it
-#   never touches /tmp/pytest-jobserver and inherits no boot-race from starting
-#   before the jobservers. If pump-web-ui ever adopts the shared plugin, add
-#   pytest-jobserver.service to After= at the same time.
+#   the After= below is NARROWER than most sibling orchestrator units' — it
+#   omits reify-jobserver.service. That is correct here, not drift to be
+#   widened. reify-jobserver.service is reify's cargo jobserver: it seeds the
+#   /tmp/reify-jobserver-{merge,task} FIFO pools that reify's cargo builds
+#   draw on through CARGO_MAKEFLAGS. pump-web-ui's verify lane shells out to its own
+#   backend/.venv/bin/pytest, an isolated venv that never draws on that
+#   jobserver, so it inherits no boot-race from starting before it.
 
 [Unit]
 Description=Pump Web UI Orchestrator (supervised)

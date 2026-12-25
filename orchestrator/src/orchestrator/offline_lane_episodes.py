@@ -130,11 +130,13 @@ from orchestrator.offline_lane_filing import (
     SPAWN_CONTEXT,
     SPAWN_CONTEXT_KEY,
     UNKNOWN,
+    BookOwners,
     CountedPassEvidence,
     TestEvidence,
     build_lane_command_task_arguments,
     build_lane_fix_task_arguments,
     covering_lane_task,
+    no_book_owners,
 )
 from orchestrator.offline_lane_ledger import (
     DebtDecision,
@@ -517,6 +519,22 @@ def _release_reason(answer: ProbeResult | None) -> str:
     return _NO_PROBE_DECLARED if answer is None else _RELEASED_BECAUSE[ProbeKind(answer.result)]
 
 
+def _warn_of_named_tests(observation: PassObservation) -> None:
+    """Warn when a command declaring ``names_tests: false`` had its detection name failing tests anyway.
+
+    The lane then confirms and tracks those tests as it would any command's, while the ledger
+    gate keeps every row and debt for them: the declaration no longer matches the command.
+    """
+    named = () if observation.detect is None else tuple(failure.node for failure in observation.detect.failures)
+    if named:
+        logger.warning(
+            'offline-lane: %s declares names_tests: false, yet its detection at %s named %d failing test(s): %s; '
+            'the lane tracks them as tests while the flake ledger records none of them '
+            '(config.py::LaneCommand.names_tests)',
+            observation.command, observation.head[:12], len(named), ', '.join(named),
+        )
+
+
 def _no_effect(escalations_raised: tuple[str, ...]) -> PassEffect:
     return PassEffect(
         tests_counted=(), episodes_started=(), episodes_extended=(), episodes_ended=(),
@@ -538,6 +556,7 @@ class LaneEngine:
         now: Callable[[], datetime] | None = None,
         probe_runner: ProbeSeam = run_probe,
         read_psi: Callable[[], PsiSample] = read_psi_sample,
+        book_owners: BookOwners = no_book_owners,
     ) -> None:
         self._config = config
         self._git = git
@@ -546,6 +565,7 @@ class LaneEngine:
         self._now = now or _utc_now
         self._probe_runner = probe_runner
         self._read_psi = read_psi
+        self._book_owners = book_owners
         self._store = EpisodeStore(config.project_root, clock=self._now)
         self._records = RunRecordStore(config.project_root, clock=self._now)
         self._tick_failures = _TickFailures(escalation_queue, self._now)
@@ -593,10 +613,15 @@ class LaneEngine:
     ) -> tuple[tuple[OfferedDebt, ...], tuple[str, ...], tuple[str, ...]]:
         """D6: what this pass tells the flake ledger, written before the episodes' new state and any filing.
 
-        A red pass's call comes first, so its rows land before any recovery's item.  Returns
-        the debts offered, the tests left undecided by an unreadable covering status, and
-        the tests whose failures starvation of the lane explains.
+        A red pass's call comes first, so its rows land before any recovery's item.  A pass
+        of a command that names no tests tells the ledger nothing, neither rows nor debts,
+        and warns when its detection named failing tests regardless.
+        Returns the debts offered, the tests left undecided by an unreadable covering
+        status, and the tests whose failures starvation of the lane explains.
         """
+        if not observation.names_tests:
+            _warn_of_named_tests(observation)
+            return (), (), ()
         offered: tuple[OfferedDebt, ...] = ()
         undecided: tuple[str, ...] = ()
         starved: tuple[str, ...] = ()
@@ -1116,15 +1141,17 @@ class LaneEngine:
     async def _adopt_open_tasks(
         self, lookup: _OpenLaneTaskLookup, record: CommandRecord, nodes: tuple[str, ...],
     ) -> tuple[CommandRecord, tuple[str, ...]]:
-        """R13: the saved record with every node an open lane fix task covers bound to it; the nodes left to submit."""
+        """R13: the saved record with every node an open lane fix task, or the book, covers bound to that task;
+        the nodes left to submit."""
         open_tasks, failure = await lookup.answer()
         if failure is not None:
             logger.warning('offline-lane: %s: filing for %s not attempted, still due: %s',
                            record.command, list(nodes), failure)
             return await self._saved(record, _with_episodes(record, nodes, filing_failure=failure)), ()
+        owned = self._book_owners(record.command, nodes)
         adopted = {
             node: task_id for node in nodes
-            if (task_id := covering_lane_task(open_tasks, record.command, node)) is not None
+            if (task_id := covering_lane_task(open_tasks, record.command, node, owned)) is not None
         }
         if adopted:
             logger.warning('offline-lane: %s: adopted the open lane fix tasks covering %s, not filing for them',

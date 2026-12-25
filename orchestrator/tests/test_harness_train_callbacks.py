@@ -30,6 +30,7 @@ from shared.task_metadata import parse_metadata
 from orchestrator.config import OrchestratorConfig
 from orchestrator.merge_lane.landed_outbox import LandedOutbox, LandedRow, MergeProvenance
 from orchestrator.merge_lane.types import QueuedBranch
+from orchestrator.task_write import MetadataWriteFailed
 
 
 @pytest.fixture(autouse=True)
@@ -561,7 +562,7 @@ class TestRedriveStampsMergeRetryPending:
         assert sched.statuses['5001'] == ['in-progress']
 
     @pytest.mark.parametrize(
-        'failure', ['tip_unresolved', 'main_sha_raises', 'update_raises', 'update_false'],
+        'failure', ['tip_unresolved', 'main_sha_raises', 'update_raises', 'update_refused'],
     )
     async def test_stamp_failure_never_blocks_the_pending_flip(
         self, failure: str, caplog, monkeypatch: pytest.MonkeyPatch,
@@ -576,9 +577,11 @@ class TestRedriveStampsMergeRetryPending:
                 git_ops, 'get_main_sha', AsyncMock(side_effect=RuntimeError('git down')),
             )
         elif failure == 'update_raises':
-            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=RuntimeError('mcp down')))
-        elif failure == 'update_false':
-            monkeypatch.setattr(sched, 'update_task', AsyncMock(return_value=False))
+            outage = MetadataWriteFailed.unreachable('5001', ConnectionError('mcp down'))
+            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=outage))
+        elif failure == 'update_refused':
+            refusal = MetadataWriteFailed.refused('5001', {'error': 'refused', 'error_type': 'X'})
+            monkeypatch.setattr(sched, 'update_task', AsyncMock(side_effect=refusal))
 
         cbs = build_train_callback_factory(sched, git_ops)('train-xyz')
         assert cbs.redrive_member is not None
@@ -590,6 +593,8 @@ class TestRedriveStampsMergeRetryPending:
         assert any(
             '5001' in r.getMessage() and 'train-xyz' in r.getMessage() for r in warned
         ), [r.getMessage() for r in warned]
+        if failure in ('update_raises', 'update_refused'):
+            assert all(r.exc_info is None for r in warned), 'a write that did not land is no crash'
         if failure == 'main_sha_raises':
             # base_sha is advisory: the stamp still lands, carrying ''.
             stamps = [

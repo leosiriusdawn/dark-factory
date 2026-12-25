@@ -17,9 +17,9 @@ from _session_hook_fixtures import (
     owner_ppid_env,
     write_bound_parent,
 )
+from shared.session import records as session_records
 
 from orchestrator import session_hooks as sh
-from orchestrator import session_records
 from orchestrator.session_ownership_probes import EventProbes, ProcessTree
 
 

@@ -15,6 +15,7 @@ import pytest
 from polarity_fixture_repo import init_git_repo
 
 from shared.delivered_check_polarity import lint_delivered_checks, polarity_error
+from shared.delivered_check_siblings import SiblingClaims, sibling_claims
 
 pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.medium]
 
@@ -625,6 +626,185 @@ class TestAbsentOverbroad:
         )
 
         assert [f.severity for f in findings] == ['warn']
+
+
+
+def _path_absent(*paths: str) -> dict[str, object]:
+    return {'name': 'gone', 'kind': 'path', 'expect': 'absent', 'paths': list(paths)}
+
+
+class TestAbsentOverbroadSibling:
+    """An over-broad ``expect='absent'`` whose every outside match another open
+    task removes is a SEQUENCING fact, not an over-broad pattern: the check
+    goes green once those siblings land. Still a WARN (task 7150)."""
+
+    @pytest.fixture
+    def repo(self, tmp_path: Path) -> Path:
+        return init_git_repo(
+            tmp_path / 'repo',
+            {'src/owned.py': 'legacy_token = 1\n', 'src/doomed.py': 'legacy_token = 2\n'},
+        )
+
+    @staticmethod
+    def _check() -> dict[str, object]:
+        return {
+            'name': 'legacy-gone',
+            'kind': 'grep',
+            'pattern': 'legacy_token',
+            'expect': 'absent',
+            'paths': [],
+        }
+
+    def _lint(self, root: Path, siblings: SiblingClaims | None = None) -> list:
+        extra = {} if siblings is None else {'siblings': siblings}
+        return lint_delivered_checks(
+            [self._check()], files=['src/owned.py'], repo_root=root, ref='HEAD', **extra
+        )
+
+    def test_a_sibling_deleting_the_outside_file_turns_the_warn_sequential(self, repo):
+        findings = self._lint(repo, sibling_claims([(77, [_path_absent('src/doomed.py')])]))
+
+        assert [(f.severity, f.code) for f in findings] == [('warn', 'absent_overbroad_sibling')]
+        assert '77' in findings[0].message
+        assert 'src/doomed.py' in '\n'.join(findings[0].detail)
+
+    def test_a_sibling_retiring_the_outside_line_turns_the_warn_sequential(self, repo):
+        retire = {
+            'name': 'retire',
+            'kind': 'grep',
+            'expect': 'absent',
+            'pattern': 'legacy_token = 2',
+            'paths': ['src/doomed.py'],
+        }
+
+        findings = self._lint(repo, sibling_claims([(78, [retire])]))
+
+        assert [(f.severity, f.code) for f in findings] == [('warn', 'absent_overbroad_sibling')]
+        assert '78' in findings[0].message
+
+    def test_one_unclaimed_outside_file_keeps_the_plain_warn(self, tmp_path):
+        repo = init_git_repo(
+            tmp_path / 'repo',
+            {
+                'src/owned.py': 'legacy_token = 1\n',
+                'src/doomed.py': 'legacy_token = 2\n',
+                'src/elsewhere.py': 'legacy_token = 3\n',
+            },
+        )
+
+        findings = self._lint(repo, sibling_claims([(77, [_path_absent('src/doomed.py')])]))
+
+        assert [f.code for f in findings] == ['absent_overbroad']
+
+    @pytest.mark.parametrize('siblings', [None, SiblingClaims()], ids=['default', 'empty'])
+    def test_no_known_sibling_is_the_plain_absent_overbroad_warn(self, repo, siblings):
+        assert [f.code for f in self._lint(repo, siblings)] == ['absent_overbroad']
+
+    def test_the_sibling_warn_never_enters_the_reject_payload(self, repo):
+        findings = self._lint(repo, sibling_claims([(77, [_path_absent('src/doomed.py')])]))
+
+        assert polarity_error(findings, task_id='7150')['checks'] == []
+
+
+class TestPresentAnchorMovedBySibling:
+    """An ``expect='present'`` check scoped to a path another open task deletes
+    can never go green if that task lands first (task 7150). A WARN: whether
+    the anchor moves first is an ordering choice, not a defect."""
+
+    @pytest.fixture
+    def repo(self, tmp_path: Path) -> Path:
+        return init_git_repo(tmp_path / 'repo', {'src/doomed.py': 'old = 1\n'})
+
+    @staticmethod
+    def _grep_present(paths: list[str]) -> dict[str, object]:
+        return {
+            'name': 'new-symbol',
+            'kind': 'grep',
+            'pattern': 'BrandNewSymbol',
+            'expect': 'present',
+            'paths': paths,
+        }
+
+    @staticmethod
+    def _moved(findings: list) -> list:
+        return [f for f in findings if f.code == 'present_anchor_moved_by_sibling']
+
+    def test_a_grep_anchored_in_a_deleted_file_warns(self, repo):
+        findings = lint_delivered_checks(
+            [self._grep_present(['src/doomed.py'])],
+            files=['src/doomed.py'],
+            repo_root=repo,
+            ref='HEAD',
+            siblings=sibling_claims([(91, [_path_absent('src/doomed.py')])]),
+        )
+
+        moved = self._moved(findings)
+        assert [(f.severity, f.code) for f in moved] == [
+            ('warn', 'present_anchor_moved_by_sibling')
+        ]
+        assert '91' in moved[0].message
+        assert 'src/doomed.py' in '\n'.join(moved[0].detail)
+
+    def test_a_path_check_under_a_deleted_directory_warns(self, repo):
+        check = {'name': 'new-file', 'kind': 'path', 'expect': 'present', 'paths': ['src/new.py']}
+
+        findings = lint_delivered_checks(
+            [check],
+            files=['src/new.py'],
+            repo_root=repo,
+            ref='HEAD',
+            siblings=sibling_claims([(91, [_path_absent('src')])]),
+        )
+
+        assert [f.severity for f in self._moved(findings)] == ['warn']
+
+    def test_a_sibling_that_only_retires_lines_moves_no_anchor(self, repo):
+        retire = {
+            'name': 'retire',
+            'kind': 'grep',
+            'expect': 'absent',
+            'pattern': 'old',
+            'paths': ['src/doomed.py'],
+        }
+
+        findings = lint_delivered_checks(
+            [self._grep_present(['src/doomed.py'])],
+            files=['src/doomed.py'],
+            repo_root=repo,
+            ref='HEAD',
+            siblings=sibling_claims([(91, [retire])]),
+        )
+
+        assert self._moved(findings) == []
+
+    def test_an_absent_check_or_no_siblings_moves_no_anchor(self, repo):
+        absent = {**self._grep_present(['src/doomed.py']), 'pattern': 'old', 'expect': 'absent'}
+        siblings = sibling_claims([(91, [_path_absent('src/doomed.py')])])
+
+        with_siblings = lint_delivered_checks(
+            [absent], files=['src/doomed.py'], repo_root=repo, ref='HEAD', siblings=siblings
+        )
+        without = lint_delivered_checks(
+            [self._grep_present(['src/doomed.py'])],
+            files=['src/doomed.py'],
+            repo_root=repo,
+            ref='HEAD',
+        )
+
+        assert self._moved(with_siblings) == []
+        assert self._moved(without) == []
+
+    def test_the_anchor_warn_never_enters_the_reject_payload(self, repo):
+        findings = lint_delivered_checks(
+            [self._grep_present(['src/doomed.py'])],
+            files=['src/doomed.py'],
+            repo_root=repo,
+            ref='HEAD',
+            siblings=sibling_claims([(91, [_path_absent('src/doomed.py')])]),
+        )
+
+        assert [f.severity for f in self._moved(findings)] == ['warn']
+        assert polarity_error(findings, task_id='7150')['checks'] == []
 
 
 # ---------------------------------------------------------------------------

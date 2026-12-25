@@ -58,7 +58,8 @@ the pure/injectable split and ``merge_liveness.py`` for the alarm/recovery pair:
 * :func:`emit_zero_progress_requeue_alert` — the fail-open escalation filer.
 * :func:`resolve_zero_progress_requeue_alert` — its recovery half.  Without it
   the filed L1 would sit ``pending`` forever after the loop self-healed, and —
-  worse — the ``has_open_l1`` dedup would then permanently suppress the alarm
+  worse — the emitter's dedup (an open level-1 record of its category on the
+  sentinel) would then permanently suppress the alarm
   for a genuine LATER recurrence on the same task, silencing the detector after
   one incident per task for the whole life of the queue.
 * :func:`inherit_zero_progress_alarms` — the restart-surviving half of the
@@ -91,11 +92,18 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from escalation.categories import EscalationCategory
+from escalation.filing import EscalationDraft, EscalationFiler, Filed, FilingPolicy, SentinelSubject
+from escalation.models import Sentinel
 
 from orchestrator.sentinel_alarm_wrappers import discharge_sentinel_wrappers
+from orchestrator.streaks import StreakCounter
 from orchestrator.workflow_types import WorkflowOutcome
+
+if TYPE_CHECKING:
+    from escalation.queue import EscalationQueue
 
 logger = logging.getLogger(__name__)
 
@@ -105,12 +113,16 @@ logger = logging.getLogger(__name__)
 #: merge_liveness's ``_verify_host_unreachable_sentinel``.  An L2 wrapping
 #: these alarms must be minted under the sentinel too; the server enforces
 #: that through ``escalation.authority.PROMOTE_SENTINEL_BOUND_ROLES``.
-ZERO_PROGRESS_SENTINEL_PREFIX = '__zero_progress_requeue__'
+ZERO_PROGRESS_SENTINEL_PREFIX = Sentinel.ZERO_PROGRESS_REQUEUE.value
 
-#: Category used for both the filed escalation and the has_open_l1 signature
-#: filter.  Filtering on category (task 2757's rationale) keeps an UNRELATED
-#: open L1 from silently suppressing this signal.
-_CATEGORY = 'risk_identified'
+#: Category used for both the filed escalation and the open-L1 dedup's
+#: signature filter.  Filtering on category (task 2757's rationale) keeps an
+#: UNRELATED open L1 from silently suppressing this signal.
+_CATEGORY = EscalationCategory.RISK_IDENTIFIED
+
+#: One alarm per unresolved incident: skip while a level-1 record of this
+#: category is open on the sentinel, checked inside the filing door's subject lock.
+_ALARM_POLICY = FilingPolicy.open_l1(category=_CATEGORY)
 
 #: agent_role stamped on both the alarm and its resolution.
 #:
@@ -124,7 +136,7 @@ ZERO_PROGRESS_REQUEUE_ROLE = 'orchestrator-zero-progress-requeue'
 
 def _sentinel(task_id: str) -> str:
     """Return the synthetic task id this detector files *task_id*'s alarm under."""
-    return f'{ZERO_PROGRESS_SENTINEL_PREFIX}{task_id}'
+    return SentinelSubject(Sentinel.ZERO_PROGRESS_REQUEUE, task_id).task_id
 
 
 def _alarm_subject(esc_task_id: str | None) -> str | None:
@@ -138,17 +150,6 @@ def _alarm_subject(esc_task_id: str | None) -> str | None:
     if subject == esc_task_id or not subject:
         return None
     return subject
-
-
-@dataclass
-class _Streak:
-    """One task's live zero-progress streak."""
-
-    count: int
-    #: Clock reading at the FIRST zero-progress requeue of this streak.  Held
-    #: on the streak (not per-record) so the span measures the whole loop, and
-    #: dropped with it on reset.
-    started_at: float
 
 
 class ZeroProgressRequeueTracker:
@@ -166,11 +167,13 @@ class ZeroProgressRequeueTracker:
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
-        #: task_id -> live streak.  Entries are POPPED on reset rather than set
-        #: to 0, so the dict stays proportional to the number of tasks
+        #: task_id -> live streak, stamped with the clock reading at the
+        #: run's FIRST zero-progress requeue so the span measures the whole
+        #: loop.  A reset clears the key (count and stamp) rather than storing
+        #: 0, so the counter stays proportional to the number of tasks
         #: CURRENTLY looping (zero, for a healthy fleet) instead of growing one
         #: entry per task ever dispatched over a weeks-long run.
-        self._streaks: dict[str, _Streak] = {}
+        self._streaks: StreakCounter[str] = StreakCounter()
 
     def record(
         self,
@@ -192,23 +195,20 @@ class ZeroProgressRequeueTracker:
             nothing to show for it), and ``0`` for every other combination.
         """
         if outcome is WorkflowOutcome.REQUEUED and agent_invocations == 0:
-            live = self._streaks.get(task_id)
-            if live is None:
+            count = self._streaks.bump(task_id)
+            if count == 1:
                 # First of a new streak — stamp the span origin.
-                self._streaks[task_id] = _Streak(count=1, started_at=self._clock())
-                return 1
-            live.count += 1
-            return live.count
+                self._streaks.stamp(task_id, self._clock())
+            return count
 
         # Any other outcome is progress (or at least a visible terminal state
         # that other machinery already alarms on) — forget the task entirely.
-        self._streaks.pop(task_id, None)
+        self._streaks.clear(task_id)
         return 0
 
     def streak(self, task_id: str) -> int:
         """Return ``task_id``'s current streak — ``0`` if never seen."""
-        live = self._streaks.get(task_id)
-        return live.count if live is not None else 0
+        return self._streaks.value(task_id)
 
     def span(self, task_id: str) -> float:
         """Return seconds elapsed since ``task_id``'s streak began.
@@ -217,18 +217,18 @@ class ZeroProgressRequeueTracker:
         the alarm predicate (see the module docstring): a streak that accrued
         in seconds is fleet contention, not a stuck task.
         """
-        live = self._streaks.get(task_id)
-        if live is None:
+        if not self._streaks.holds(task_id):
             return 0.0
-        return max(0.0, self._clock() - live.started_at)
+        return max(0.0, self._streaks.age(task_id, self._clock()))
 
     def tracked_task_ids(self) -> Iterable[str]:
         """Return the task ids currently holding a non-zero streak.
 
         Introspection hook: exists so tests (and any future operator dump) can
-        assert the pop-on-reset footprint contract directly.
+        assert the clear-on-reset footprint contract directly.  Keys come in
+        the order each first gained state, as the release edges iterate them.
         """
-        return tuple(self._streaks)
+        return self._streaks.tracked_in_order()
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -240,9 +240,9 @@ def _fmt_duration(seconds: float) -> str:
     return f'{seconds / 3600.0:.1f} h'
 
 
-def emit_zero_progress_requeue_alert(
+async def emit_zero_progress_requeue_alert(
     *,
-    escalation_queue: Any,
+    escalation_queue: EscalationQueue | None,
     event_store: Any,
     task_id: str,
     streak: int,
@@ -309,9 +309,7 @@ def emit_zero_progress_requeue_alert(
         return False
 
     try:
-        sentinel = _sentinel(task_id)
-
-        # Dedup: one alert per unresolved incident.  ``has_open_l1`` globs and
+        # Dedup: one alert per unresolved incident.  The door's open-L1 scan globs and
         # JSON-parses every pending escalation in the queue, and this runs on
         # every completed dispatch of every looping task — i.e. hardest during
         # exactly the many-tasks-looping incident this exists to catch.  So the
@@ -323,15 +321,6 @@ def emit_zero_progress_requeue_alert(
             last_checked = filed_at.get(task_id)
             if last_checked is not None and streak - last_checked < threshold:
                 return False
-
-        # The category filter keeps an unrelated open L1 on this sentinel from
-        # suppressing us.
-        if escalation_queue.has_open_l1(sentinel, category=_CATEGORY):
-            if filed_at is not None:
-                filed_at[task_id] = streak
-            return False
-
-        from escalation.models import Escalation
 
         span_str = _fmt_duration(span_seconds)
         summary = (
@@ -362,13 +351,11 @@ def emit_zero_progress_requeue_alert(
             'x ~349 requeues over 46h.'
         )
 
-        esc = Escalation(
-            id=escalation_queue.make_id(sentinel),
-            task_id=sentinel,
+        draft = EscalationDraft(
+            subject=SentinelSubject(Sentinel.ZERO_PROGRESS_REQUEUE, task_id),
             target_task_id=task_id,
             agent_role=ZERO_PROGRESS_REQUEUE_ROLE,
             severity='blocking',
-            level=1,
             category=_CATEGORY,
             summary=summary,
             detail=detail,
@@ -397,8 +384,10 @@ def emit_zero_progress_requeue_alert(
     # The escalation and the event are submitted under INDIVIDUAL try/excepts:
     # the escalation is the load-bearing output and the event is telemetry, so
     # a failure of the second must not cost us the first.
+    # The category filter in _ALARM_POLICY keeps an unrelated open L1 on this
+    # sentinel from suppressing us.
     try:
-        escalation_queue.submit(esc)
+        outcome = await EscalationFiler(escalation_queue).file(draft, _ALARM_POLICY)
     except Exception as exc:  # fail-open backstop
         logger.warning(
             'zero-progress-requeue escalation for task %s could not be filed '
@@ -408,6 +397,8 @@ def emit_zero_progress_requeue_alert(
 
     if filed_at is not None:
         filed_at[task_id] = streak
+    if not isinstance(outcome, Filed):
+        return False
 
     logger.warning(
         'Zero-progress requeue alert filed for task %s: %d consecutive '
@@ -456,8 +447,9 @@ def resolve_zero_progress_requeue_alert(
     """Resolve a filed alarm once ``task_id`` starts making progress again.
 
     The recovery half of the ``merge_liveness`` alarm/recovery pair, and NOT
-    optional polish: ``emit_zero_progress_requeue_alert`` dedups on
-    ``has_open_l1``, so an L1 left ``pending`` after the loop self-healed would
+    optional polish: ``emit_zero_progress_requeue_alert`` dedups on an open
+    level-1 record of its category on the sentinel, so an L1 left ``pending``
+    after the loop self-healed would
     (a) leave an operator holding a blocking alarm for a cleared condition and
     (b) permanently suppress the alarm for a genuine LATER recurrence on the
     same task — the detector would silence itself after one incident per task,
@@ -593,8 +585,8 @@ def _resolve_own_alarms(
 ) -> int:
     """Resolve this task's L1 alarms in *pending*; wrappers are left to their membership pass.
 
-    "Own" must cover the emitter's ``has_open_l1(sentinel, category=_CATEGORY)``
-    dedup set, which ignores ``agent_role``, so this ignores it too: an L1 that
+    "Own" must cover the emitter's dedup set (an open level-1 record of
+    ``_CATEGORY`` on the sentinel), which ignores ``agent_role``, so this ignores it too: an L1 that
     suppresses the next filing but survives the recovery would silence the
     detector for this task until someone closes it by hand.
     """

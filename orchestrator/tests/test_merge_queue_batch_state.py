@@ -31,6 +31,7 @@ from _batch_state_scene import (
     task_request,
     tree_tips,
 )
+from _foreign_main_commit import FOREIGN_PATH, move_main_by_a_foreign_commit
 from _merge_lane_fakes import RestartScene, TreeKeyedVerifier, passes, times_out
 
 from orchestrator.event_store import EventType
@@ -178,6 +179,51 @@ class TestTheReleaseRule:
         assert chain_items(scene, 'B3') == [1]
         assert chain_items(scene, 'S') == [4, 1]
         assert [row['released'] for row in batch_rows(scene, 'blocked')] == [[]]
+
+
+class TestARedSetMemberRebasedAtTheGate:
+    """Task 14034: a rebased-head re-verify keeps the red set its request was sent alone in."""
+
+    async def test_a_block_on_the_rebased_head_releases_the_rest_of_the_red_set(self, tmp_path: Path) -> None:
+        """The batch is red and unscannable, so all four verify alone. Main moves
+        during B2's alone verify, so B2's pass is gate-rebased and its rebased head
+        re-verified; that re-verify is red. B2's block releases B3 and S."""
+        members = frozenset(f'{name}.txt' for name in _BATCH)
+
+        def verdict(files: frozenset[str]) -> VerifyResult:
+            if files >= members:
+                return red_with('B3')(files)
+            if {'B2.txt', FOREIGN_PATH} <= files:
+                return red_with('B2')(files)
+            return passes().result
+
+        scene = deep_scene(tmp_path)
+        reqs = await _requests(scene, *_BATCH)
+        verifier = HoldingTreeVerifier(
+            verdict, hold=lambda files: 'B2.txt' in files and 'S.txt' not in files and FOREIGN_PATH not in files,
+        )
+        async with running(scene, verifier) as run:
+            run.put(*reqs.values())
+            await run.run.reaches(verifier.entered, label="B2's alone verify under way")
+            b2_alone = run.lane.batch_state.alone_reason(reqs['B2'].request_id)
+            await move_main_by_a_foreign_commit(scene.git_ops.project_root, tmp_path)
+            verifier.release.set()
+            statuses = await _statuses(run, reqs)
+
+        assert b2_alone is not None and b2_alone.red_set is not None
+        assert statuses['B2'] == 'blocked'
+        gate_reasons = [
+            row['data']['reason'] for row in scene.events('reader').fetch_events_after(
+                [EventType.merge_reverify_gate], 0, 1_000,
+            ) if row['task_id'] == 'B2'
+        ]
+        assert gate_reasons == ['disjoint_untrusted']
+        rebased = [row for row in _alone_rows(scene) if row['reason'] == 'rebased_head']
+        assert rebased == []
+        (blocked,) = [row for row in batch_rows(scene, 'blocked') if row['request_id'] == reqs['B2'].request_id]
+        assert blocked['red_set'] == b2_alone.red_set
+        assert sorted(blocked['released']) == sorted(_ids(reqs, 'B3', 'S'))
+        assert chain_items(scene, 'B3') == [2]
 
 
 class TestARaisedBatchVerify:

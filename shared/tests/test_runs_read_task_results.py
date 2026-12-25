@@ -22,7 +22,10 @@ from shared.runs_read.fixture import write_runs_db_fixture
 from shared.runs_read.query import Read, RunsQuery, Unreadable, read_runs_db
 from shared.runs_read.task_results import (
     COUNTED_OUTCOMES,
+    DONE_OUTCOME,
     TaskResultRow,
+    done_results_by_day,
+    latest_done_result_per_task,
     review_cycle_totals,
     task_results_in_window,
 )
@@ -285,3 +288,127 @@ def test_review_cycle_totals_refuse_a_plain_string_naming_it():
         _untyped_caller_totals("7")
 
     assert "'7'" in str(excinfo.value)
+
+
+# --- done completions -----------------------------------------------------------
+
+
+def _value(db: Path, query: RunsQuery):
+    result = read_runs_db(db, query)
+    assert isinstance(result, Read), result
+    return result.value
+
+
+def test_done_outcome_is_a_workflow_outcome():
+    assert DONE_OUTCOME in WORKFLOW_OUTCOMES
+
+
+def test_latest_done_result_per_task_maps_each_task_to_its_newest_done_completion(tmp_path):
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "r1", "task_id": "1", "outcome": DONE_OUTCOME, "completed_at": _at(1)},
+        {"run_id": "r2", "task_id": "1", "outcome": DONE_OUTCOME, "completed_at": _at(9)},
+        {"run_id": "r3", "task_id": "1", "outcome": "blocked", "completed_at": _at(20)},
+        {"run_id": "r1", "task_id": "2", "outcome": DONE_OUTCOME, "completed_at": _at(4)},
+        {"run_id": "r1", "task_id": "3", "outcome": DONE_OUTCOME, "completed_at": None},
+        {"run_id": "r1", "task_id": "4", "outcome": "escalated", "completed_at": _at(5)},
+    ])
+
+    latest = _value(db, latest_done_result_per_task())
+
+    assert dict(latest) == {
+        "1": _SINCE + timedelta(seconds=9),
+        "2": _SINCE + timedelta(seconds=4),
+    }
+    assert all(at.tzinfo is not None for at in latest.values())
+
+
+@pytest.mark.parametrize("completed_at", ["2026-03-01T12:00:00", "yesterday"])
+def test_latest_done_result_per_task_names_a_completion_time_that_is_not_aware_iso(
+    tmp_path, completed_at,
+):
+    """The read model's one timestamp rule: a runs.db timestamp carries its offset."""
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"task_id": "7", "outcome": DONE_OUTCOME, "completed_at": completed_at},
+    ])
+
+    with pytest.raises(ValueError) as excinfo:
+        read_runs_db(db, latest_done_result_per_task())
+
+    assert "task 7" in str(excinfo.value)
+    assert repr(completed_at) in str(excinfo.value)
+
+
+@pytest.mark.parametrize("completed_at", ["2026-03-02T12:00:00", "2026-03-02 later"])
+def test_a_task_result_whose_completion_time_is_not_aware_iso_names_the_row(
+    tmp_path, completed_at,
+):
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "run-1", "task_id": "7", "completed_at": completed_at},
+    ])
+
+    with pytest.raises(ValueError) as excinfo:
+        read_runs_db(db, task_results_in_window(since=_SINCE))
+
+    assert "run run-1 task 7" in str(excinfo.value)
+    assert repr(completed_at) in str(excinfo.value)
+
+
+def test_latest_done_result_per_task_is_none_when_the_table_is_absent(tmp_path):
+    db = write_runs_db_fixture(
+        tmp_path / "runs.db", events=[{"event_type": EventType.task_started}]
+    )
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("DROP TABLE task_results")
+        conn.commit()
+
+    result = read_runs_db(db, latest_done_result_per_task())
+
+    assert result == Read(None)
+
+
+def test_latest_done_result_per_task_is_none_when_completed_at_is_missing(tmp_path):
+    db = write_runs_db_fixture(tmp_path / "runs.db")
+    with contextlib.closing(sqlite3.connect(db)) as conn:
+        conn.execute("DROP TABLE task_results")
+        conn.execute(
+            "CREATE TABLE task_results (run_id TEXT NOT NULL, task_id TEXT NOT NULL, "
+            "outcome TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO task_results VALUES ('r', '1', 'done')")
+        conn.commit()
+
+    result = read_runs_db(db, latest_done_result_per_task())
+
+    assert result == Read(None)
+
+
+def test_latest_done_result_per_task_on_a_pre_charter_class_store_is_read(tmp_path):
+    db = _pre_8462_store(tmp_path)
+
+    latest = _value(db, latest_done_result_per_task())
+
+    assert dict(latest) == {"1": _SINCE + timedelta(seconds=1)}
+
+
+def test_done_results_by_day_counts_done_rows_by_completion_date(tmp_path):
+    day_one = datetime(2026, 3, 1, 23, 59, tzinfo=UTC).isoformat()
+    day_two = datetime(2026, 3, 2, 0, 1, tzinfo=UTC).isoformat()
+    db = write_runs_db_fixture(tmp_path / "runs.db", task_results=[
+        {"run_id": "r1", "task_id": "1", "outcome": DONE_OUTCOME, "completed_at": day_one},
+        {"run_id": "r1", "task_id": "2", "outcome": DONE_OUTCOME, "completed_at": day_one},
+        {"run_id": "r1", "task_id": "3", "outcome": DONE_OUTCOME, "completed_at": day_two},
+        {"run_id": "r1", "task_id": "4", "outcome": "blocked", "completed_at": day_two},
+        {"run_id": "r1", "task_id": "5", "outcome": DONE_OUTCOME, "completed_at": None},
+        {"run_id": "r1", "task_id": "6", "outcome": DONE_OUTCOME, "completed_at": ""},
+    ])
+
+    counts = _value(db, done_results_by_day())
+
+    assert dict(counts) == {"2026-03-01": 2, "2026-03-02": 1}
+    assert not isinstance(counts, MutableMapping)
+
+
+def test_done_results_by_day_of_an_empty_table_is_empty(tmp_path):
+    db = write_runs_db_fixture(tmp_path / "runs.db")
+
+    assert dict(_value(db, done_results_by_day())) == {}

@@ -7,9 +7,10 @@ double is ``tests/server/notes_store_harness.py::NotesStore``; the service is a
 real ``MemoryService`` built through the conftest ``build_memory_service``
 fixture factory.
 
-The ``journal``, ``notes`` and ``service`` fixtures are activated by import, per
-module: ``from _related_note_fixtures import journal_fixture as journal_fixture``
-(and likewise ``notes_fixture`` and ``service_fixture``); the redundant alias
+The ``journal``, ``index_store``, ``notes`` and ``service`` fixtures are activated
+by import, per module: ``from _related_note_fixtures import journal_fixture as
+journal_fixture`` (and likewise ``index_store_fixture``, ``notes_fixture`` and
+``service_fixture``); the redundant alias
 marks an explicit re-export, so ruff does not report it as F401 and no
 suppression is needed. Each attribute ends in ``_fixture`` while the
 fixture NAME does not, because a module-level ``journal`` binding would be
@@ -27,12 +28,17 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
+from mcp.server.fastmcp import FastMCP
 from server.notes_store_harness import NotesStore
 
 from fused_memory.maintenance.link_heal_store import text_sha256
 from fused_memory.memory_metadata import RelatedNoteReference
 from fused_memory.server.triage_prompts import PROMPTS_VERSION
-from fused_memory.services.related_note_index import IndexedRelatedNote, RelatedNoteIncident
+from fused_memory.services.related_note_index import (
+    IndexedRelatedNote,
+    RelatedNoteIncident,
+    RelatedNoteIndexStore,
+)
 from fused_memory.services.write_journal import WriteJournal
 
 PROJECT = 'dark_factory'
@@ -117,11 +123,6 @@ def seed(
     return memory_id
 
 
-def build_service(build_memory_service: Any, config: Any, *, notes: Any, journal: Any) -> Any:
-    """A real ``MemoryService`` over *notes* and *journal* (never initialised)."""
-    return build_memory_service(config, mem0=notes, write_journal=journal)
-
-
 def seed_earlier(notes: NotesStore, *, project: str = PROJECT) -> str:
     """Seed one earlier record of :data:`EARLIER_TEXT` in :data:`EARLIER_CATEGORY`; returns its id."""
     return seed(notes, EARLIER_TEXT, project=project, category=EARLIER_CATEGORY)
@@ -146,36 +147,43 @@ async def write_source(service: Any, earlier_id: str, *, text: str = SOURCE_TEXT
     return memory_id
 
 
+async def call_tool(server: FastMCP, tool: str, **arguments: Any) -> dict[str, Any]:
+    """Call *tool* on *server* in :data:`PROJECT` unless *arguments* name another; the reply must carry no error."""
+    reply = await server._tool_manager.call_tool(tool, {'project_id': PROJECT, **arguments})
+    assert 'error' not in reply, reply
+    return reply
+
+
 class IndexSpy:
-    """The journal's related-note index calls, delegated; a test overrides the one it observes.
+    """A related-note index store, delegated; a test overrides the call it observes.
 
     Implements ``server/related_notes.py::RelatedNoteIndex`` explicitly, so a
     signature change there breaks every spy loudly.
     """
 
-    def __init__(self, journal: WriteJournal) -> None:
-        self.journal = journal
+    def __init__(self, store: RelatedNoteIndexStore) -> None:
+        self.store = store
 
     async def related_note_sources(
         self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
     ) -> Mapping[str, tuple[IndexedRelatedNote, ...]]:
-        return await self.journal.related_note_sources(project_id, earlier_ids, per_earlier=per_earlier)
+        return await self.store.related_note_sources(project_id, earlier_ids, per_earlier=per_earlier)
 
     async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
-        return await self.journal.open_related_note_incidents(incidents)
+        return await self.store.open_related_note_incidents(incidents)
 
     async def related_note_index_page(self, *, after: int, limit: int) -> tuple[IndexedRelatedNote, ...]:
-        return await self.journal.related_note_index_page(after=after, limit=limit)
+        return await self.store.related_note_index_page(after=after, limit=limit)
 
     async def erase_related_notes(self, source_ids: Sequence[str]) -> int:
-        return await self.journal.erase_related_notes(source_ids)
+        return await self.store.erase_related_notes(source_ids)
 
 
 class FailingIncidentIndex(IndexSpy):
     """Every attempt to open an incident raises; ``attempts`` counts them."""
 
-    def __init__(self, journal: WriteJournal) -> None:
-        super().__init__(journal)
+    def __init__(self, store: RelatedNoteIndexStore) -> None:
+        super().__init__(store)
         self.attempts = 0
 
     async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
@@ -184,15 +192,29 @@ class FailingIncidentIndex(IndexSpy):
 
 
 class CountingIncidentIndex(IndexSpy):
-    """Counts the incidents each open call names, then opens them on the journal."""
+    """Counts the incidents each open call names, then opens them in the store."""
 
-    def __init__(self, journal: WriteJournal) -> None:
-        super().__init__(journal)
+    def __init__(self, store: RelatedNoteIndexStore) -> None:
+        super().__init__(store)
         self.opened_calls: list[list[str]] = []
 
     async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
         self.opened_calls.append([incident.source_id for incident in incidents])
-        return await self.journal.open_related_note_incidents(incidents)
+        return await super().open_related_note_incidents(incidents)
+
+
+class LookupCountingIndex(IndexSpy):
+    """Counts the ``related_note_sources`` lookups, then answers them from the store."""
+
+    def __init__(self, store: RelatedNoteIndexStore) -> None:
+        super().__init__(store)
+        self.lookups = 0
+
+    async def related_note_sources(
+        self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
+    ) -> Mapping[str, tuple[IndexedRelatedNote, ...]]:
+        self.lookups += 1
+        return await super().related_note_sources(project_id, earlier_ids, per_earlier=per_earlier)
 
 
 @pytest_asyncio.fixture(name='journal')
@@ -202,6 +224,11 @@ async def journal_fixture(tmp_path: Path) -> AsyncIterator[WriteJournal]:
     await opened.close()
 
 
+@pytest.fixture(name='index_store')
+def index_store_fixture(journal: WriteJournal) -> RelatedNoteIndexStore:
+    return journal.related_note_index_store()
+
+
 @pytest.fixture(name='notes')
 def notes_fixture() -> RelatedNotesStore:
     return new_notes()
@@ -209,4 +236,4 @@ def notes_fixture() -> RelatedNotesStore:
 
 @pytest.fixture(name='service')
 def service_fixture(mock_config: Any, build_memory_service: Any, journal: WriteJournal, notes: Any) -> Any:
-    return build_service(build_memory_service, mock_config, notes=notes, journal=journal)
+    return build_memory_service(mock_config, mem0=notes, write_journal=journal)

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
+from _codex_login_fixture import CountingLoginProbe, codex_sol_candidate
 from _orch_helpers import wait_responsive
 from _shadow_all_in_seed import RULES, SHEET
 from _shadow_budget_seed import write_roles_result
@@ -419,6 +420,35 @@ async def test_a_stuck_run_neither_extends_nor_breaks_the_failure_streak(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_a_login_absent_run_neither_extends_nor_breaks_the_failure_streak(tmp_path, costs):
+    candidate = 'codex-gpt6.2-sol'
+    rig = build_coordinator(
+        tmp_path, costs, config=shadow_config(failure_streak_pause=2, candidates=[candidate]),
+        candidates=_codex_block_candidates(),
+    )
+
+    async def run_ending(task_id: str, **script) -> None:
+        rig.runner.script(ShadowShape.IMPLEMENTER, candidate, **script)
+        await _plan_exit(rig, make_task(task_id))
+        await rig.coordinator.join()
+        rig.clock.advance(timedelta(minutes=1))
+        await rig.coordinator.expire(rig.clock.now())
+
+    await run_ending('failed-1', run_raises=RuntimeError('runner broke'))
+    for task_id in ('login-absent-1', 'login-absent-2', 'login-absent-3'):
+        await run_ending(task_id, outcome=CellRunOutcome(end=RunEnd.CHATGPT_LOGIN_ABSENT))
+
+    assert rig.coordinator.storm_state().paused is False
+    excluded = [cell for cell in _cells(rig) if cell.state is _S.CAP_EXCLUDED]
+    assert sorted(cell.task_id for cell in excluded) == ['login-absent-1', 'login-absent-2', 'login-absent-3']
+    assert {cell.reason for cell in excluded} == {'chatgpt_login_absent'}
+
+    await run_ending('failed-2', run_raises=RuntimeError('runner broke'))
+
+    assert rig.coordinator.storm_state().paused is True
+
+
+@pytest.mark.asyncio
 async def test_credits_exhaustion_holds_the_candidate_for_the_credit_window(tmp_path, costs):
     rig = build_coordinator(tmp_path, costs, config=shadow_config(candidates=['glm-5.3-endpoint']))
     rig.runner.script(
@@ -705,6 +735,53 @@ async def test_a_blank_credential_drops_only_its_own_arm(tmp_path, costs):
     assert _skips(rig) == [(blank.name, 'no_credentials')]
 
 
+def _codex_block_candidates() -> dict[str, EvalConfig]:
+    return {
+        config.name: config
+        for config in (codex_sol_candidate(), metered_native_config(), glm_subscription_config())
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_codex_arm_without_the_chatgpt_login_drops_only_its_own_arm(tmp_path, costs):
+    candidates = _codex_block_candidates()
+    login = CountingLoginProbe(present=False)
+    rig = _block_rig(
+        tmp_path, costs, names=list(candidates), candidates=candidates, chatgpt_login=login,
+    )
+
+    opened = await _plan_exit(rig, make_task('14423'))
+    await rig.coordinator.join()
+
+    assert len(opened) == 2
+    assert sorted(cell.candidate for cell in _cells(rig)) == sorted(
+        name for name in candidates if name != 'codex-gpt6.2-sol'
+    )
+    assert _skips(rig) == [('codex-gpt6.2-sol', 'no_credentials')]
+    [skip] = rig.events_of(EventType.shadow_cell_skipped)
+    assert skip['data'] == {
+        'reason': 'no_credentials', 'shape': ShadowShape.IMPLEMENTER.value, 'candidate': 'codex-gpt6.2-sol',
+    }
+    assert login.reads == 1
+
+
+@pytest.mark.asyncio
+async def test_a_codex_arm_with_the_chatgpt_login_opens_beside_the_others(tmp_path, costs):
+    candidates = _codex_block_candidates()
+    login = CountingLoginProbe(present=True)
+    rig = _block_rig(
+        tmp_path, costs, names=list(candidates), candidates=candidates, chatgpt_login=login,
+    )
+
+    opened = await _plan_exit(rig, make_task('14423'))
+    await rig.coordinator.join()
+
+    assert len(opened) == 3
+    assert sorted(cell.candidate for cell in _cells(rig)) == sorted(candidates)
+    assert _skips(rig) == []
+    assert login.reads == 1
+
+
 @pytest.mark.asyncio
 async def test_a_credits_exhausted_hold_drops_only_the_held_arm(tmp_path, costs):
     held = glm_subscription_config().name
@@ -947,6 +1024,7 @@ def _deps_only(tmp_path: Path) -> ShadowCoordinatorDeps:
         read_task=FakeTaskReader(),
         read_production_plan=FakePlanReader(),
         budget_spend=lambda cells: BudgetSpend.all_at_list(cells, 'deps-only rig: no price sheet'),
+        chatgpt_login=lambda: True,
     )
 
 

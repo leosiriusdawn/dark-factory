@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Protocol
 
 from escalation.amendments import RepeatScope
-from escalation.models import Escalation, cascade_parent_id
+from escalation.models import Escalation
 from escalation.queue import EscalationQueue, ResolveOutcome, blank_resolve_outcome
 from shared.task_fields import is_deterministic
 from shared.task_statuses import TaskStatus
@@ -250,7 +250,7 @@ def _flag_framing(record: Escalation, verdict: MootVerdict) -> tuple[str, str]:
 def _sibling_parents(l2: Escalation, members: Mapping[str, Escalation | None]) -> list[str]:
     """The other L2s whose cascades closed *l2*'s members."""
     closers = (
-        cascade_parent_id(member.resolved_by)
+        member.cascade_parent_id
         for member in (members.get(mid) for mid in l2.members)
         if member is not None
     )

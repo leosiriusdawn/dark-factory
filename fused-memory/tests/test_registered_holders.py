@@ -309,7 +309,7 @@ async def test_an_update_that_would_ungate_a_registered_holder_is_refused_in_the
 ) -> None:
     holder, _held = await _arrange_registered(stack)
     stored = await stack.metadata(holder)
-    mode_args = {} if mode is None else {'metadata_mode': mode}
+    mode_args = {'metadata_mode': 'merge' if mode is None else mode}
 
     answer = await stack.call('update_task', id=holder, metadata=metadata, **mode_args)
 
@@ -323,7 +323,7 @@ async def test_an_update_that_keeps_a_registered_holder_gated_is_written(
 ) -> None:
     holder, _held = await _arrange_registered(stack)
 
-    answer = await stack.call('update_task', id=holder, metadata={'x_note': 'kept'})
+    answer = await stack.call('update_task', id=holder, metadata={'x_note': 'kept'}, metadata_mode='merge')
 
     assert 'error' not in answer, answer
     assert (await stack.metadata(holder))['x_note'] == 'kept'

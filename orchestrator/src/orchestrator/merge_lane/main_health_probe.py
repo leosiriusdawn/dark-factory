@@ -29,6 +29,7 @@ from orchestrator.event_store import EventStore
 from orchestrator.flake_recorder import record_flake_observation
 from orchestrator.git_ops import GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
+from orchestrator.main_probe_answer import MainProbeVerdict
 from orchestrator.main_probe_events import main_probe_sink
 from orchestrator.main_probe_record import ProbeCallContext
 from orchestrator.main_probe_turns import MainProbeTurns
@@ -39,7 +40,7 @@ from orchestrator.triage_text import clip_cause, clip_summary
 from orchestrator.verify import (
     FlakeObservationSink,
     VerifyResult,
-    verify_failure_is_preexisting_on_main,
+    main_probe_verdict,
 )
 from orchestrator.verify_categories import PREEXISTING_BREAK_SKIP_CATEGORIES
 
@@ -62,7 +63,12 @@ concurrent failing merge to the steward would cause an ~85 min-per-task
 livelock for every task whose verify runs against a red main."""
 
 
-AutoHeal = Callable[[MergeOutcome, MergeRequest], Awaitable[None]]
+AutoHeal = Callable[[MergeOutcome, MergeRequest], Awaitable[str | None]]
+
+#: Told ``(verdict, fix_task_id)`` of a confirmed, still-fresh break once the auto-heal returned: the
+#: PREEXISTING verdict, with what main was seen failing, and the task the auto-heal ensured, None when
+#: none was (tasks 12439, 15254).
+ConfirmedBreak = Callable[[MainProbeVerdict, str | None], Awaitable[None]]
 """The lane's response to a confirmed, still-fresh pre-existing break."""
 
 
@@ -159,6 +165,21 @@ def _classification_skipped(req: MergeRequest, verify: VerifyResult) -> bool:
     )
 
 
+#: Told whether bare main fails alike, once a probe has answered; a skipped, raising or dropped probe
+#: never calls it.
+ProbeAnswer = Callable[[bool], Awaitable[None]]
+
+
+async def _tell_probe_answer(on_answer: ProbeAnswer | None, req: MergeRequest, verdict: MainProbeVerdict) -> None:
+    """Hand *on_answer* the probe's answer, only when it answered; a raising hook is logged and changes nothing."""
+    if on_answer is None or not verdict.answered:
+        return
+    try:
+        await on_answer(verdict.is_preexisting)
+    except Exception:
+        logger.warning('Task %s: the main-health probe answer hook raised', req.task_id, exc_info=True)
+
+
 async def _bare_main_fails_alike(
     git_ops: GitOps,
     req: MergeRequest,
@@ -167,13 +188,13 @@ async def _bare_main_fails_alike(
     event_store: EventStore | None,
     escalation_queue: Any,
     origin_is_local: bool,
-) -> tuple[bool, str]:
-    """``(is_preexisting, probe_sha)``: whether bare main fails *verify*'s way, at which sha.
+) -> MainProbeVerdict:
+    """Whether bare main fails *verify*'s way, at which sha, or that the probe could not answer.
 
     The guard's record of the call becomes one ``main_probe`` row and one INFO
     line (``orchestrator/src/orchestrator/main_probe_events.py::main_probe_sink``).
     """
-    return await verify_failure_is_preexisting_on_main(
+    return await main_probe_verdict(
         req.worktree, req.config, req.module_configs, req.task_files,
         verify, git_ops, role='merge',
         flake_sink=_main_probe_flake_sink(
@@ -197,9 +218,13 @@ async def classify_main_health_red(
     event_store: EventStore | None = None,
     *,
     escalation_queue: Any = None,
+    on_answer: ProbeAnswer | None = None,
     origin_is_local: bool = True,
 ) -> MergeOutcome | None:
     """Probe whether *verify* is a pre-existing break already on bare main HEAD.
+
+    *on_answer* is told whether bare main fails alike once the probe answers; never when it is
+    skipped, raises or is dropped (the merge test schedule settles its would-leaks on it).
 
     *origin_is_local* only records where the failing verify ran, as the
     ``main_probe`` row's ``origin_host``; the probe always runs locally.
@@ -224,15 +249,16 @@ async def classify_main_health_red(
     if _classification_skipped(req, verify):
         return None
     try:
-        is_preexisting, probe_sha = await _bare_main_fails_alike(
+        verdict = await _bare_main_fails_alike(
             git_ops, req, verify, event_store=event_store, escalation_queue=escalation_queue,
             origin_is_local=origin_is_local,
         )
     except Exception:
         return None
-    if not is_preexisting:
+    await _tell_probe_answer(on_answer, req, verdict)
+    if not verdict.is_preexisting:
         return None
-    outcome = _build_main_health_outcome(verify, probe_sha)
+    outcome = _build_main_health_outcome(verify, verdict.main_sha)
     _emit_merge_attempt(event_store, req.task_id, OutcomeKind.main_health_red)
     return outcome
 
@@ -310,8 +336,15 @@ async def _run_deferred_main_health_probe(
     event_store: EventStore | None = None,
     auto_heal: AutoHeal | None = None,
     origin_is_local: bool = True,
+    on_answer: ProbeAnswer | None = None,
+    on_confirmed: ConfirmedBreak | None = None,
 ) -> None:
     """Off-critical-path main-health classification (task 2564).
+
+    *on_confirmed* is told a confirmed, still-fresh break after the auto-heal (or the fallback
+    escalation) handled it; a raising hook is logged and changes nothing.
+
+    *on_answer* is told the probe's answer as :func:`classify_main_health_red` tells it.
 
     LEASE-SAFETY & HOST-AFFINITY (task 2565): this probe is a leaseless,
     local-only detective classifier.  It verifies via the local
@@ -334,7 +367,7 @@ async def _run_deferred_main_health_probe(
     main would falsely conclude main is red, and would re-introduce the
     remote-lease / orphaned-remote-build hazards task 1757's
     ``_abort_remote_verify`` teardown exists to avoid.  See
-    :func:`verify_failure_is_preexisting_on_main` for the full contract.
+    :func:`~orchestrator.verify.main_probe_verdict` for the full contract.
 
     Spawned by :func:`spawn_main_health_probe` as a DETACHED task with no
     awaiter, so every externally-visible effect must come from what this
@@ -345,7 +378,7 @@ async def _run_deferred_main_health_probe(
     already applied before spawning (:func:`_classification_skipped`;
     defense in depth for any future direct caller).
 
-    Calls :func:`verify_failure_is_preexisting_on_main` directly (rather than
+    Calls :func:`~orchestrator.verify.main_probe_verdict` directly (rather than
     :func:`classify_main_health_red`) so it can capture ``probe_sha`` for
     the staleness check below.  A raising probe is caught and logged — this
     is a detached background task with no awaiter, so a swallowed exception
@@ -392,7 +425,7 @@ async def _run_deferred_main_health_probe(
     if _classification_skipped(req, verify):
         return
     try:
-        is_preexisting, probe_sha = await _bare_main_fails_alike(
+        verdict = await _bare_main_fails_alike(
             git_ops, req, verify, event_store=event_store, escalation_queue=escalation_queue,
             origin_is_local=origin_is_local,
         )
@@ -402,22 +435,36 @@ async def _run_deferred_main_health_probe(
             exc_info=True,
         )
         return
-    if not is_preexisting or not await _main_is_still_at(git_ops, req, probe_sha):
+    await _tell_probe_answer(on_answer, req, verdict)
+    if not verdict.is_preexisting or not await _main_is_still_at(git_ops, req, verdict.main_sha):
         return
 
-    outcome = _build_main_health_outcome(verify, probe_sha)
+    outcome = _build_main_health_outcome(verify, verdict.main_sha)
     _emit_merge_attempt(
         event_store, req.task_id, OutcomeKind.main_health_red,
         origin_host='local' if origin_is_local else 'remote',
         probe_host='local',
     )
+    fix_task_id: str | None = None
     if auto_heal is not None:
-        await auto_heal(outcome, req)
+        fix_task_id = await auto_heal(outcome, req)
     else:
         file_main_health_escalation(
             escalation_queue, req, outcome,
             suggested_action=MainHealthNextAction.NO_FIX_OWNER,
         )
+    await _tell_confirmed(on_confirmed, req, verdict, fix_task_id)
+
+
+async def _tell_confirmed(
+    on_confirmed: ConfirmedBreak | None, req: MergeRequest, verdict: MainProbeVerdict, fix_task_id: str | None,
+) -> None:
+    if on_confirmed is None:
+        return
+    try:
+        await on_confirmed(verdict, fix_task_id)
+    except Exception:
+        logger.warning('Task %s: the confirmed main-break hook raised', req.task_id, exc_info=True)
 
 
 def file_main_health_escalation(
@@ -504,9 +551,13 @@ def spawn_main_health_probe(
     escalation_queue: Any = None,
     event_store: EventStore | None = None,
     origin_is_local: bool = True,
+    on_answer: ProbeAnswer | None = None,
+    on_confirmed: ConfirmedBreak | None = None,
 ) -> bool:
     """Fire-and-forget: spawn the deferred (off-critical-path) main-health
     classification for a post-merge-verify failure.
+
+    *on_confirmed* is forwarded to :func:`_run_deferred_main_health_probe`.
 
     *origin_is_local* (task 2565) is forwarded unchanged into the spawned
     :func:`_run_deferred_main_health_probe` coroutine — it only RECORDS
@@ -576,6 +627,8 @@ def spawn_main_health_probe(
                     escalation_queue=escalation_queue, event_store=event_store,
                     auto_heal=handles.auto_heal,
                     origin_is_local=origin_is_local,
+                    on_answer=on_answer,
+                    on_confirmed=on_confirmed,
                 ),
                 limit=lambda: req.config.deferred_main_probe_max_concurrent,
                 label=req.task_id,

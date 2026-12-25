@@ -162,7 +162,7 @@ def orchestrator_task_store(repo: Path) -> Path | None:
     """*repo*'s orchestrator task store when present; an unreadable path counts as present.
 
     The layout is fixed per project root by fused-memory's sqlite_task_backend.py
-    (dashboard/src/dashboard/project_dbs.py::TASKS_DB_REL_PATH), mirrored here
+    (shared/src/shared/project_layout.py::tasks_db), mirrored here
     because this file is stdlib-only.
     """
     store = repo / TASK_STORE_REL_PATH

@@ -32,6 +32,7 @@ from shared.psi import PsiSample
 from shared.python_env import without_python_env_selection
 from shared.usage_gate import AccountState, UsageGate
 
+from orchestrator.agent_cgroups import AgentCgroups
 from orchestrator.config import ModuleConfig, OrchestratorConfig, package_defaults_config
 from orchestrator.dispatch_row import FreshRow
 
@@ -1343,6 +1344,8 @@ def _init_harness_state_for_test(h: Harness) -> None:
     """
     # task 1449: delegates to canonical method so no values are duplicated here
     h._init_digest_state()
+    # Unprepared, so it never reads the config it holds: fixtures set h.config later.
+    h.agent_cgroups = AgentCgroups(OrchestratorConfig.model_construct())
 
 
 _LANE_TIMING_INPUTS = (
@@ -1535,6 +1538,7 @@ _GATE_PROPERTY_DEFAULTS: dict[str, object] = {
     'is_paused': False,
     'project_id': None,
     'run_id': None,
+    'reserve_waits': (),
 }
 # Guard: catch stale keys in _GATE_PROPERTY_DEFAULTS (e.g. renamed @property).
 # Runs at import time so a typo or post-rename ghost key surfaces immediately.

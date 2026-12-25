@@ -65,19 +65,18 @@ Harness approach — drive REAL seams both ways, fake runners, no ssh (the
 ``orchestrator.verify.run_verification`` (never a real subprocess) and
 inspects the executed ``ModuleConfig``(s) / ``VerifyResult.plan`` /
 ``VerifyResult.summary``. The CONSUMER/merge-gate side drives the REAL
-``run_post_merge_verify`` chokepoint (merge_queue.py), opting OUT of the
-autouse ``_mock_merge_queue_verification`` stub via
-``@pytest.mark.exercise_merge_verify`` so ``orchestrator.merge_lane.worker.
-run_scoped_verification`` stays bound to the REAL function — which, in turn,
+``run_post_merge_verify`` chokepoint (merge_lane/post_merge_verify.py) on
+``verifier=PRODUCTION_VERIFIER``, whose scoped leg resolves
+``orchestrator.merge_lane.worker.run_scoped_verification`` — the REAL
+function, since no fixture rebinds it — which, in turn,
 calls the SAME patched ``orchestrator.verify.run_verification`` fake. One
 patched seam, two chokepoints, both real end-to-end.
 
 conftest.py's autouse fixtures (``_clear_probe_cache`` — resets BOTH
 ``verify._PROBE_CACHE`` and ``verify._BASELINE_FAILING_IDS_CACHE`` before
-and after every test — ``_mock_merge_queue_verification``,
-``_neutralize_verify_admission``) already apply to this module; nothing to
-import or opt into beyond the ``exercise_merge_verify`` marker on the rows
-that need it. Neither this module nor its dependencies touch conftest.py or
+and after every test — and ``_neutralize_verify_admission``) already apply
+to this module; nothing to import or opt into. Neither this module nor its
+dependencies touch conftest.py or
 any production file — scope is this single new test module.
 
 Golden diff (row 1) — CONSTRUCTED, not mined: the confusion-codebook's
@@ -142,9 +141,9 @@ from orchestrator.merge_lane.worker import PRODUCTION_VERIFIER, MergeOutcome
 from orchestrator.verify import (
     VerifyResult,
     _mc_attr_for_run_or_none,
+    main_probe_verdict,
     run_scoped_verification,
     seed_main_baseline,
-    verify_failure_is_preexisting_on_main,
 )
 from orchestrator.verify_categories import INFRA_TRANSIENT_CATEGORIES
 from orchestrator.verify_cmd import render
@@ -294,10 +293,9 @@ async def _drive_merge_gate(
     listed here), and a ``GitOps`` double whose ``get_main_sha`` resolves to
     *main_sha*. Patches ``orchestrator.verify.run_verification`` with
     *run_verification_fake* for the duration of the drive so the REAL
-    ``run_scoped_verification`` (unmocked — the caller must mark its test
-    ``@pytest.mark.exercise_merge_verify`` to opt out of the autouse
-    ``_mock_merge_queue_verification`` stub) executes against canned
-    per-module results, never a real subprocess.
+    ``run_scoped_verification``, which the drive's ``PRODUCTION_VERIFIER``
+    resolves, executes against canned per-module results, never a real
+    subprocess.
 
     *task_files_content* (``{relative path: file content}``) is written into
     the MERGE worktree (``merge_wt`` — the actual worktree
@@ -427,7 +425,6 @@ class TestRow1SourceOnlySiblingBreakRejectedAtMergeGate:
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.exercise_merge_verify
     async def test_row1_source_only_sibling_break_rejected_at_merge_gate(
         self, tmp_path: Path,
     ) -> None:
@@ -572,7 +569,6 @@ class TestRow3ProseOnlyTrivialBothRoles:
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.exercise_merge_verify
     @pytest.mark.parametrize('role', ['task', 'merge'])
     async def test_row3_docs_only_trivial_both_roles(
         self, tmp_path: Path, role: Literal['task', 'merge'],
@@ -795,7 +791,6 @@ class TestRow4NewVsPreexistingBaselineAttribution:
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.exercise_merge_verify
     async def test_row4_new_failure_blocked_preexisting_routes_main_health(
         self, tmp_path: Path,
     ) -> None:
@@ -864,7 +859,7 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
     reports is already in the baseline. TWO separate merges against the
     SAME main SHA must BOTH route MAIN_HEALTH_RED (the branch is never
     charged). The REAL classification entry point
-    (``verify_failure_is_preexisting_on_main``) — wrapped, not replaced, so
+    (``main_probe_verdict``) — wrapped, not replaced, so
     its real logic genuinely runs — is expected to be invoked ONCE PER
     MERGE (twice total): that entry point is not itself the cache. The
     actual cache-hit guarantee (μ B2) lives one layer inside, in
@@ -875,7 +870,6 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.exercise_merge_verify
     async def test_row5_wholly_preexisting_main_health_red_and_cache_hit(
         self, tmp_path: Path,
     ) -> None:
@@ -887,9 +881,9 @@ class TestRow5WhollyPreexistingMainHealthRedAndCacheHit:
         # worktree the μ B2 baseline cache is supposed to make unnecessary —
         # can be inspected once, after both merges, below.
         shared_git_ops = _make_git_ops(tmp_path)
-        probe_spy = AsyncMock(wraps=verify_failure_is_preexisting_on_main)
+        probe_spy = AsyncMock(wraps=main_probe_verdict)
         with patch(
-            'orchestrator.merge_lane.main_health_probe.verify_failure_is_preexisting_on_main',
+            'orchestrator.merge_lane.main_health_probe.main_probe_verdict',
             new=probe_spy,
         ):
             outcome1 = await _drive_merge_gate(
@@ -986,7 +980,6 @@ class TestRow6InfraTransientConsumesNoAttemptBothConsumers:
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.exercise_merge_verify
     async def test_row6_infra_transient_consumes_no_attempt_both_consumers(
         self, tmp_path: Path,
     ) -> None:
@@ -1650,7 +1643,6 @@ class TestRow6bExternalKillIsAnInfraHoldNotABranchVerdict:
     """
 
     @pytest.mark.asyncio
-    @pytest.mark.exercise_merge_verify
     async def test_row6b_persistent_kill_routes_the_infra_hold_and_says_so(
         self, tmp_path: Path,
     ) -> None:

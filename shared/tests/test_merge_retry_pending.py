@@ -12,7 +12,7 @@ from shared.merge_retry_pending import (
     MergeRetryPending,
     merge_retry_pending_stamp,
 )
-from shared.task_metadata import parse_metadata, registered_metadata_submodel
+from shared.task_metadata import parse_metadata, registered_slices
 
 _WELL_FORMED_SLICE = {
     'branch_head': 'a' * 40,
@@ -22,7 +22,7 @@ _WELL_FORMED_SLICE = {
 
 
 def test_the_key_is_registered_with_the_model() -> None:
-    assert registered_metadata_submodel(MERGE_RETRY_PENDING_KEY) is MergeRetryPending
+    assert registered_slices()[MERGE_RETRY_PENDING_KEY].model is MergeRetryPending
 
 
 def test_the_builder_keeps_the_persisted_key_names() -> None:

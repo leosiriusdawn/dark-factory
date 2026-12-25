@@ -7,7 +7,11 @@ orchestrator/src/orchestrator/event_store.py::EventStore.emit.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
+from typing import Any
 
 
 class EventType(StrEnum):
@@ -125,6 +129,19 @@ class EventType(StrEnum):
     # by evidencing the DURABLE write; persisted=False means the in-memory
     # narrowing applied but the metadata write failed (non-critical).
     set_to_plan = 'set_to_plan'
+    # One row per acquire-failure requeue in
+    # orchestrator/src/orchestrator/scheduler.py::Scheduler.handle_blast_radius_expansion,
+    # on both arms.  data: {modules: the needed lock set, requested: the
+    # additional modules the refused acquire asked for, persisted: whether the
+    # metadata.files write landed, repended: whether the pending write landed,
+    # repend_error: 'Type: message' or null, contested: {path: holder} for each
+    # persisted file whose lock key the refusal named (a holder, a sealed
+    # attempt or a parked owner), spelled by
+    # orchestrator/src/orchestrator/module_charter.py::contested_paths, as on
+    # scope_drift (task 5733)}.  repended=false is the
+    # store-unavailable arm: the locks are released and the row is left
+    # in-progress for the stranded sweep (docs/task-escalation-state-spec.md §8 E6).
+    blast_radius_requeue = 'blast_radius_requeue'
     # A writer's scope moving past its declared files, one row per boundary
     # that had something to apply; the row's phase is the workflow phase the
     # boundary ran in.  Payload: {reason, boundary, role, iteration,
@@ -254,6 +271,9 @@ class EventType(StrEnum):
     # emitter such as shadow, the history leg or a train re-verify);
     # otherwise the wire shape of
     # orchestrator/src/orchestrator/merge_verify_facts.py::ChainDepthReason.wire.
+    # PLUS schedule (task 12427): absent in merge test schedule mode off; else the
+    # bounded block of orchestrator/src/orchestrator/merge_test_schedule/record.py::schedule_block
+    # (plans/rotating-merge-test-schedule-prd.md §6.5).
     merge_verify = 'merge_verify'
     # The merge lane cancelled a still-running merge verify (task 8523).
     # task_id-keyed, phase='merge'; emitted by
@@ -266,6 +286,14 @@ class EventType(StrEnum):
     # batch_size the entry's own member count (absent before task 11056).
     # verify_cancellation.py::read_merge_verify_cancelled decodes it.
     merge_verify_cancelled = 'merge_verify_cancelled'
+    # A landing moved main past a test file the merge test schedule left out
+    # although N-1 moves had missed it (plans/rotating-merge-test-schedule-prd.md
+    # S2, task 12427). One row per breaching move, task_id-keyed, phase='merge';
+    # emitted by orchestrator/src/orchestrator/merge_test_schedule/record.py::
+    # record_landing. data {run_key, tip_commit, count, breaches: [{path,
+    # uncovered, bound}]}: every breach, uncapped; uncovered is null when the
+    # file has no usable coverage.
+    merge_schedule_bound_breach = 'merge_schedule_bound_breach'
     # A merge-role scoped-verify red that the isolated-rerun-confirm gate
     # (verify.apply_merge_flake_suppression, PRD task α) demonstrated was a
     # CPU-starvation flake and suppressed so the merge could proceed.
@@ -327,6 +355,10 @@ class EventType(StrEnum):
     # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._emit_review_completed; data:
     # orchestrator/src/orchestrator/review_outcome.py::review_completed_payload.
     review_completed = 'review_completed'
+    # The blocker severity check (task 12182), one per review while it is on. Producer:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._check_blocker_severity; data:
+    # orchestrator/src/orchestrator/blocker_severity_check.py::SeverityCheckOutcome.event_data.
+    review_severity_check = 'review_severity_check'
     # Local-vs-remote verdict AGREEMENT.  THREE producers emit this member with
     # deliberately DIFFERENT data shapes — read the producer before the payload:
     #   - verify_runner.DriftDetector.check (the off-lane drift detective) emits
@@ -422,6 +454,15 @@ class EventType(StrEnum):
     # 'duplicate_submission' / 'live_original_redrain'
     # (merge_lane/intake_buffers.py).
     merge_deduplicated = 'merge_deduplicated'
+    # A request enqueued while a DIFFERENT request holds its branch's in-flight
+    # slot, so two live requests now exist for one branch (task 10116).
+    # Emitted by orchestrator/src/orchestrator/merge_lane/intake.py::register_and_enqueue_merge_request.
+    # data: {branch, request_id, snapshot_tip, holder_request_id, holder_task_id,
+    # holder_source, holder_snapshot_tip}; a tip is null when unknown.
+    # holder_source is the registry's acquire label: 'recovery' for a
+    # journal-recovered slot, 'mcp' for both MCP-door and workflow-dispatched
+    # slots; tell same-task holders apart via holder_task_id.
+    merge_twin_enqueued = 'merge_twin_enqueued'
     # Periodic queue-depth heartbeat: emitted while items wait in the pipeline.
     # Queue-scoped (task_id=None). Payload: {depth, oldest_age_secs, head_of_line,
     # verify_in_progress}.  Closes the journalctl blind spot during long queue waits.
@@ -458,8 +499,32 @@ class EventType(StrEnum):
     # readers filter state='done'.  The three vouching_* keys (task 7810) name
     # the verify a request landed on -- its request, verified commit and host
     # -- and are null unless that verify was another request's, not its own.
+    # conflicted_paths, conflicted_paths_total and, when attributed,
+    # counterpart_task_ids are present only when the outcome carries task
+    # 7302's ConflictEvidence, in its spelling: a 'conflict', a train whose tip
+    # merge conflicted, or a needs-rebase bounce (task 5733).
     # The serializer is merge_lane/types.py::TerminalOutcomeRecord.merge_finalized_data.
+    # A merge worker stop writes merge_suspended instead (task 6310); rows
+    # written before that task record a restart as state 'blocked' with reason
+    # 'Merge worker shutting down'.
     merge_finalized = 'merge_finalized'
+    # A merge request suspended by a merge worker stop (task 6310).
+    # task_id-keyed; payload shape: {request_id, branch, reason,
+    # absorbed_request_ids}, the last as on merge_finalized.  Sole emit
+    # site: orchestrator/src/orchestrator/merge_lane/intake.py::enqueue_merge_request,
+    # when the request's future is resolved with the merge worker's shutdown
+    # outcome (orchestrator/src/orchestrator/merge_lane/suspension.py::resolved_with_shutdown).
+    # The journal keeps such a request, and the next start re-enqueues it under
+    # the same request_id, so it is not terminal and gets no merge_finalized row.
+    merge_suspended = 'merge_suspended'
+    # One review checkpoint that RAN (task 5343); a skipped or capped review
+    # emits nothing.  Payload: {review_id, mode, findings_count, tasks_filed,
+    # cost_usd, reviewed_through, landings_covered}, where reviewed_through is
+    # the events-table id of the newest 'done' merge_finalized row the review
+    # covered.  Serializer:
+    # orchestrator/src/orchestrator/review_cadence.py::ReviewRun.event_data;
+    # reader: orchestrator/src/orchestrator/review_cadence.py::read_review_backlog.
+    review_checkpoint_run = 'review_checkpoint_run'
     # Unconditional observability of the generic merge-blocked fall-through in
     # TaskWorkflow._submit_to_merge_queue.  Emitted BEFORE _mark_blocked and
     # ungated by has_open_l1, so `merge_finalized state=blocked` can never again
@@ -479,6 +544,12 @@ class EventType(StrEnum):
     # in task 7302's ConflictEvidence spelling; counterpart_task_ids is [] because
     # the conflict is against main itself.
     dispatch_base_conflict = 'dispatch_base_conflict'
+    # A merger run skipped because the pre-merger rebase onto main already moved
+    # the branch past the lane's conflict (task 10465).  Sole emit site:
+    # orchestrator/src/orchestrator/workflow.py::TaskWorkflow._resolve_and_resubmit,
+    # once per skipped run; skips never chain.  task_id-keyed.  data:
+    #   {branch, pre_rebase_head, rebased_head}
+    merger_skipped_after_rebase = 'merger_skipped_after_rebase'
     # PRD merge-worktree-lifecycle-integrity §4 C4 (task 2930/η): the serial-lane
     # TRIPWIRE — a second concurrent LOCAL merge verify was dispatched while the
     # _MERGE_AHEAD_BOUND-derived per-host in-flight bound is 1.  DETECTION ONLY:
@@ -535,6 +606,36 @@ class EventType(StrEnum):
     # abandoned, data built by merge_lane/scan_lane.py::merge_scan_data ({observation_id,
     # request_ids, outcome, reason, trees, verdict, waited_secs, probe}).
     merge_scan = 'merge_scan'
+    # Task 12435 (plans/rotating-merge-test-schedule-prd.md §6.7, §6.11): one row per (transition,
+    # episode, file) of the known-red book, data built by
+    # orchestrator/src/orchestrator/merge_lane/known_red.py::known_red_event_data ({transition, episode_id,
+    # file, module, test_ids, test_ids_overflow, first_red_sha, last_green_sha, source, reason, by, moved_sha,
+    # fix_task_id, passed_over, collects, replacements, armed_files_24h}); task_id is the fix task, or null.
+    main_known_red = 'main_known_red'
+    # Task 12435 (§6.7): one row per request released past checks that fail on main; produced by the
+    # red path of leaf B3 of the same PRD.
+    merge_main_red_release = 'merge_main_red_release'
+    # Task 12435 (§6.6): one row per root control, written when it ends; data built by
+    # orchestrator/src/orchestrator/merge_lane/root_control.py::control_run_data ({mode, detached, sha,
+    # request_id, checks, checks_overflow, secs, budget_secs, over_budget, problem, failed_twice, armed}),
+    # emitted by merge_lane/known_red_arm.py; task_id is the request's task. A start refused at
+    # known_red_arm.py's control cap writes no row and is counted in the known_red block's
+    # controls.skipped_at_cap.
+    control_run = 'control_run'
+    # Task 12440 (plans/rotating-merge-test-schedule-prd.md §6.3, §6.11): one row per leak-row transition
+    # (opened, classified, closed) of one known-red episode's file, written by
+    # orchestrator/src/orchestrator/merge_lane/known_red_leaks.py; data built by
+    # orchestrator/src/orchestrator/merge_test_schedule/leaks.py::leak_event_data ({transition, episode_id,
+    # file, leak_class, cause_sha, cause_task_id, detected_by, members_exposed, last_green_sha,
+    # first_red_sha}); task_id is null.
+    merge_schedule_leak = 'merge_schedule_leak'
+    # Task 13293 (plans/merge-lane-verify-base-class-2026-12-08.md §8 item 4): one row per
+    # difference between today's base rules and the lineage judge, at a closed site (base_choice,
+    # launch, detector, death, cascade), plus not_judged and failed findings. Produced by
+    # orchestrator/src/orchestrator/merge_lane/lineage_shadow.py::LineageShadow; data is
+    # merge_lineage_shadow_data's shape {site, finding, at, ...site fields}, and
+    # read_merge_lineage_shadow decodes it. The lane's behaviour does not depend on it.
+    merge_lineage_shadow = 'merge_lineage_shadow'
     # Contract-currency (INV-2, plans/merge-verdict-integrity-prd.md §1, §3.1)
     # telemetry: a RemoteRunner's verdict is adoptable only if the remote ran
     # the dispatcher's own gate code.  Since task 6565 every remote verify runs
@@ -598,7 +699,9 @@ class EventType(StrEnum):
     # its phase's threshold (task 3171, orchestrator/src/orchestrator/progress_age.py).
     # One row per L1 filed, keyed on the REAL task_id, phase = the slot's phase.
     # data: {age_secs, threshold_secs, measured_from, slot_started_at,
-    #        last_event_type, last_event_role, last_event_at}
+    #        last_event_type, last_event_role, last_event_at,
+    #        reserve_account, reserve_release_at}; the two reserve keys name the
+    #        allowance-reserve wait the task is still in, None when it is in none.
     workflow_progress_stalled = 'workflow_progress_stalled'
 
     # Warm-lane session resume (task γ, plans/warm-lane-session-resume-prd.md).
@@ -847,6 +950,13 @@ class EventType(StrEnum):
 
     # Scheduler fairness
     task_skipped = 'task_skipped'
+    # Producer: scheduler.py::Scheduler._note_passed_over, when a task's
+    # passed-over count reaches a multiple of `passed_over_event_stride` (the
+    # INV-4 storm escape; every count is in the snapshot's passed_over_counts).
+    # Payload {passed_over_count, stride, rank, dispatched_task_id}: the count,
+    # the stride it crossed, the task's 1-based rank in the scan, and the
+    # lower-ranked winner.  Observability only (PRD C8).
+    task_passed_over = 'task_passed_over'
     # Producer: scheduler.py::Scheduler._journal_age_resets, for each reset
     # age_anchors.py::AgeAnchors.observe returns.  Payload
     # {anchor: int, pending_since: str}: the max_id the task's age now counts
@@ -929,31 +1039,45 @@ class EventType(StrEnum):
 
     # Scheduler priority overrides
     #
-    # Pin-order observation contract (decided in task 1290):
+    # Pin-event contract (task 1290, rewritten by task 14553):
     #
-    # These events are observability-only and may lag OverrideStore / MCP
-    # writes by one scheduler tick.  ``pin_queue_reordered`` fires ONLY on a
-    # pure reorder (tasks already pinned shifting position via
-    # reorder_pin_queue) and carries the complete new ordering in
-    # ``data['new_order']``.  It is intentionally NOT emitted on pin add
-    # (task_pinned) or remove (task_unpinned), since those events already
-    # fully describe the change.
+    # Every pin transition is journaled once, in the same transaction as the
+    # override write, in scheduler_overrides.db::pin_transitions, and projected
+    # exactly once into runs.db by
+    # orchestrator/src/orchestrator/pin_journal.py::PinJournalProjector,
+    # dedup-keyed by data.mutation_id (the partial UNIQUE index
+    # idx_events_pin_mutation_id).  Each projected row's timestamp is the
+    # transition's effective_at, not the projection time.  The six projected
+    # types are IDEMPOTENT_EVENT_TYPES below; their payloads (schema_version 2)
+    # are built and decoded only by shared/src/shared/pin_vocab.py.  The
+    # authoritative current queue is still OverrideStore.get_pin_queue.
     #
-    # Consumer strategies for current pin order:
-    #   (i)  Event recomposition — task_pinned → append task_id;
-    #        task_unpinned → remove task_id;
-    #        pin_queue_reordered → replace list with new_order.
-    #   (ii) Authoritative snapshot (preferred) — call
-    #        OverrideStore.get_pin_queue(project_root) or read
-    #        snapshot.pin_queue from the scheduler's public API directly.
-    #
-    # See also: _emit_override_diff_events docstring in scheduler.py
-    # (producer side) for full rationale and example consumer code.
+    # priority_override_set / priority_override_cleared: boost and
+    #   reserve-now changes, still diffed per tick by
+    #   scheduler.py::Scheduler._emit_override_diff_events.
+    # task_pinned: a transition of kind pinned.
+    # task_unpinned: kinds unpinned and terminal_gc (terminal_gc carries
+    #   terminal_status).
+    # pin_queue_reordered: kind reordered, one row per moved task.
     priority_override_set = 'priority_override_set'
     priority_override_cleared = 'priority_override_cleared'
     task_pinned = 'task_pinned'
     task_unpinned = 'task_unpinned'
     pin_queue_reordered = 'pin_queue_reordered'
+    # pin_owner_changed: kinds owner_changed (a pin changed source) and
+    #   tombstone_cleared (an automatic source's unpinned row was deleted).
+    #   Producer: PinJournalProjector; payload: pin_vocab.JournalEntry.to_event.
+    pin_owner_changed = 'pin_owner_changed'
+    # pin_journal_checkpoint: the project's whole pin membership as of a
+    #   synced journal seq, written on the projector's first sync per process
+    #   and after a journal gap.  Scheduler-scoped (task_id=None).  Producer:
+    #   PinJournalProjector; payload: pin_vocab.PinCheckpoint.to_event.
+    pin_journal_checkpoint = 'pin_journal_checkpoint'
+    # pin_dispatch_cohort: a task dispatched while holding a pin, with that
+    #   pin's source and order at the dispatch instant.  Producer:
+    #   PinJournalProjector from scheduler_overrides.db::dispatch_pin_cohorts;
+    #   payload: pin_vocab.DispatchCohort.to_event.
+    pin_dispatch_cohort = 'pin_dispatch_cohort'
 
     # Scheduler park-and-stop pause (AFK hardening, task 1322).
     # scheduler_paused: emitted when Harness.pause_scheduler() is called
@@ -983,6 +1107,14 @@ class EventType(StrEnum):
     #   task's current text; the Lever-B skip is declined and the architect told.
     #   data: {drift, plan_text_fp, task_text_fp, plan_session_id}
     plan_text_drift = 'plan_text_drift'
+    # Task 7708 — a replan ruling resolved after the plan's confirmation moved plan.json into
+    #   the superseded-plans archive; the architect plans fresh, keeping the branch.
+    #   data: {escalation_id, archived_as, plan_session_id}
+    plan_superseded = 'plan_superseded'
+    # Task 7708 — a confirmed crash-recovered plan was not adopted, because rulings were
+    #   resolved after its confirmation; _plan() takes it instead.
+    #   data: {escalation_ids}
+    recovered_plan_demoted = 'recovered_plan_demoted'
     # Task 4032 — a revalidated plan dropped a done step without a descope record or newly
     #   shared a done commit, and one remedy architect pass did not fix it; the prior plan is
     #   restored and the task takes the no-plan hold.
@@ -1466,12 +1598,74 @@ class EventType(StrEnum):
     # for every attempt it is built on to land.  Payload: {attempts:
     # [{task_id, serial, kind, tip}]}, the live attempts it waits on.
     early_start_waiting = 'early_start_waiting'
-    # early_start_settled — a task's own commits were replayed onto main and
-    # its stack-base record dropped.  Payload: {edges: [{task_id, kind,
-    # outcome}], restacks: int, waited_secs: float, conflict_resolved: bool,
-    # verify_rerun: bool}; outcome is landed_as_built_on, landed_changed or cut.
+    # early_start_settled — a task's own work was moved onto main and its
+    # stack-base record dropped: its own commits replayed, or, for a branch
+    # that merged main, its resolved tree carried onto that main as one
+    # commit (task 14699).  Payload: {edges: [{task_id, kind, outcome}],
+    # restacks: int, waited_secs: float, conflict_resolved: bool,
+    # verify_rerun: bool, own_work: 'replayed' | 'carried', carried_from:
+    # sha | None}; outcome is landed_as_built_on, landed_changed or cut, and
+    # carried_from is the original tip a carry preserved.
     early_start_settled = 'early_start_settled'
     # early_start_returned — a dependency a task was built on dropped out, so
     # the task returns to pending with its branch and record (an uncounted
     # requeue).  Payload: {dependency: task_id, tip: sha}.
     early_start_returned = 'early_start_returned'
+    # A task whose own commits conflict when replayed onto main alone is
+    # offered only ordinary starts (plans/start-on-queued-work-prd.md 5.4),
+    # written by orchestrator/src/orchestrator/queued_work_main_conflicts.py.
+    # early_start_main_conflict — a replay_conflicts refusal was confirmed on
+    # main alone.  Payload: {tip: sha, record_base: sha | None, upstream: sha,
+    # main: sha, commit: sha, paths: [str], retry_at: float, recorded: bool};
+    # commit is the first own commit that conflicts, retry_at the epoch second
+    # the suppression lapses, and recorded whether its git-ref ledger record
+    # was written: one that was not is kept in memory only and lost at a
+    # restart.
+    early_start_main_conflict = 'early_start_main_conflict'
+    # early_start_main_conflict_lifted — that suppression ended.  Payload:
+    # {reason: 'resolved' | 'branch_gone' | 'window_elapsed', tip: sha,
+    # main: sha}, the tip and main of the verdict lifted.
+    early_start_main_conflict_lifted = 'early_start_main_conflict_lifted'
+
+
+IDEMPOTENT_EVENT_TYPES: frozenset[EventType] = frozenset({
+    EventType.task_pinned,
+    EventType.task_unpinned,
+    EventType.pin_queue_reordered,
+    EventType.pin_owner_changed,
+    EventType.pin_journal_checkpoint,
+    EventType.pin_dispatch_cohort,
+})
+"""The event types written only through EventStore.emit_idempotent, deduplicated by data.mutation_id."""
+
+
+@dataclass(frozen=True)
+class IdempotentEvent:
+    """One row for orchestrator/src/orchestrator/event_store.py::EventStore.emit_idempotent.
+
+    The timestamp is the instant the event describes, stamped on the row as
+    written; data must carry a non-blank ``mutation_id``, the dedup key.
+    """
+
+    event_type: EventType
+    timestamp: datetime
+    task_id: str | None
+    data: Mapping[str, Any]
+
+    def __post_init__(self) -> None:
+        if self.event_type not in IDEMPOTENT_EVENT_TYPES:
+            raise ValueError(
+                f'IdempotentEvent: event type {self.event_type!r} is not one of '
+                f'IDEMPOTENT_EVENT_TYPES'
+            )
+        mutation_id = self.data.get('mutation_id')
+        if not isinstance(mutation_id, str) or not mutation_id.strip():
+            raise ValueError(
+                f'IdempotentEvent: data.mutation_id must be a non-blank string; '
+                f'got {mutation_id!r}'
+            )
+        if self.timestamp.tzinfo is None:
+            raise ValueError(
+                f'IdempotentEvent: timestamp must be timezone-aware; got naive '
+                f'{self.timestamp.isoformat()}'
+            )

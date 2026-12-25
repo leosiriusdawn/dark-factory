@@ -17,6 +17,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from _escalation_events import deliver
 from _fake_verify_scope_reaper import no_leftover_verify_scopes as no_leftover_verify_scopes
 from _harness_mock_rig import make_harness_with_mocks as _make_harness_with_mocks
 from _harness_mock_rig import query_events as _query_events
@@ -1880,9 +1881,12 @@ class TestDigestConfig:
 # ---------------------------------------------------------------------------
 
 
-def _make_fake_escalation(task_id: str = 't1') -> object:
-    """Build a minimal Escalation instance for callback tests."""
-    from escalation.models import Escalation
+def _make_fake_escalation(task_id: str = 't1') -> Escalation:
+    """Build a minimal Escalation instance for callback tests.
+
+    It is resolved, so the queue could deliver it to the resolve callback too
+    (``_on_escalation`` takes any record).
+    """
     return Escalation(
         id=f'esc-{task_id}-1',
         task_id=task_id,
@@ -1890,6 +1894,7 @@ def _make_fake_escalation(task_id: str = 't1') -> object:
         severity='info',
         category='infra_issue',
         summary='s',
+        status='resolved',
     )
 
 
@@ -1927,8 +1932,8 @@ class TestHarnessEscalationEventCounter:
         harness._on_escalation(esc)
         harness._on_escalation(esc)
         harness._on_escalation(esc)
-        harness._on_escalation_resolved(esc)
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
+        deliver(harness, esc)
 
         assert harness._escalation_event_count == 5, (
             f'Expected 5 (3 submit + 2 resolve); got {harness._escalation_event_count}'
@@ -1982,8 +1987,8 @@ class TestHarnessEscalationEventCounter:
         harness._on_escalation(esc)
         harness._on_escalation(esc)
         harness._on_escalation(esc)
-        harness._on_escalation_resolved(esc)
-        harness._on_escalation_resolved(esc)
+        deliver(harness, esc)
+        deliver(harness, esc)
 
         assert harness._escalation_event_count == 5, (
             f'Expected 5 lifecycle events (3 submit + 2 resolve); '

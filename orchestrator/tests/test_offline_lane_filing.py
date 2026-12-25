@@ -447,3 +447,16 @@ def test_the_first_covering_task_in_mapping_order_wins_and_its_id_is_returned_as
 
     assert covering_lane_task(tasks, COMMAND, NODE) == '869'
     assert covering_lane_task(dict(reversed(tasks.items())), COMMAND, NODE) == '850'
+
+
+def test_a_node_another_owner_holds_is_covered_by_its_task_with_no_lane_task_at_all():
+    assert covering_lane_task({}, COMMAND, NODE, owned={NODE: '7'}) == '7'
+    assert covering_lane_task(_tasks(LEGACY_METADATA), COMMAND, NODE, owned={NODE: '7'}) == '7'
+    assert covering_lane_task({}, COMMAND, OTHER_NODE, owned={NODE: '7'}) is None
+
+
+def test_with_no_other_owner_the_lane_tasks_alone_decide():
+    tasks = _tasks(LEGACY_METADATA)
+
+    assert covering_lane_task(tasks, COMMAND, NODE, owned={}) == covering_lane_task(tasks, COMMAND, NODE) == '850'
+    assert covering_lane_task({}, COMMAND, NODE, owned={}) is None

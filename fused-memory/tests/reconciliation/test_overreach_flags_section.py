@@ -12,7 +12,8 @@ import logging
 import sqlite3
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Any
+from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
@@ -24,7 +25,6 @@ from fused_memory.models.reconciliation import (
     StageReport,
     Watermark,
 )
-from fused_memory.reconciliation.harness import ReconciliationHarness
 from fused_memory.reconciliation.overreach_flags import (
     FLAGS_SECTION_HEADER,
     FLAGS_SECTION_LIMIT,
@@ -42,7 +42,7 @@ from fused_memory.services.overreach_shadow import (
 )
 from reconciliation.consolidator_fixtures import make_consolidator
 from reconciliation.harness_fixtures import make_harness_config, open_harness, stub_stage_runs
-from reconciliation.stage_builders import assemble, set_stage_inputs
+from reconciliation.stage_builders import assemble
 
 MODULE_LOGGER = 'fused_memory.reconciliation.overreach_flags'
 PROJECT, OTHER = 'proj', 'other'
@@ -267,8 +267,8 @@ class TestRender:
         assert 'update_edge' in section and 'invalid_at' in section
 
 
-def _stage(flags: OverreachFlagPage | None) -> MemoryConsolidator:
-    return make_consolidator(project_root='/home/leo/src/test_proj', overreach_flags=flags)
+def _stage(flags: OverreachFlagPage | None, **inputs: Any) -> MemoryConsolidator:
+    return make_consolidator(project_root='/home/leo/src/test_proj', overreach_flags=flags, **inputs)
 
 
 async def _payload(stage: MemoryConsolidator) -> str:
@@ -278,9 +278,8 @@ async def _payload(stage: MemoryConsolidator) -> str:
     )
 
 
-def _assembled(stage: MemoryConsolidator) -> MemoryConsolidator:
-    set_stage_inputs(stage, assembled_payload=AssembledPayload(events=[], context_items={}))
-    return stage
+def _assembled(flags: OverreachFlagPage | None) -> MemoryConsolidator:
+    return _stage(flags, assembled_payload=AssembledPayload(events=[], context_items={}))
 
 
 class TestConsolidatorWiring:
@@ -290,40 +289,23 @@ class TestConsolidatorWiring:
 
     @pytest.mark.asyncio
     async def test_the_assembled_payload_carries_the_section(self) -> None:
-        assert FLAGS_SECTION_HEADER in await _payload(_assembled(_stage(PAGE)))
+        assert FLAGS_SECTION_HEADER in await _payload(_assembled(PAGE))
 
     @pytest.mark.asyncio
     async def test_the_remediation_payload_does_not(self) -> None:
-        stage = _stage(PAGE)
-        set_stage_inputs(stage, remediation_findings=[{'description': 'fix this'}])
+        stage = _stage(PAGE, remediation_findings=[{'description': 'fix this'}])
         assert FLAGS_SECTION_HEADER not in await _payload(stage)
 
     @pytest.mark.asyncio
     async def test_no_flags_means_no_section_in_either_builder(self) -> None:
         assert FLAGS_SECTION_HEADER not in await _payload(_stage(None))
-        assert FLAGS_SECTION_HEADER not in await _payload(_assembled(_stage(None)))
+        assert FLAGS_SECTION_HEADER not in await _payload(_assembled(None))
 
-    def test_the_class_default_is_none(self) -> None:
-        assert MemoryConsolidator.overreach_flags is None
-
-
-def _tier() -> MagicMock:
-    tier = MagicMock()
-    tier.episode_limit, tier.memory_limit = 5, 10
-    return tier
+    def test_inputs_without_flags_hand_over_none(self) -> None:
+        assert make_consolidator().inputs.overreach_flags is None
 
 
 class TestHarnessWiring:
-    def test_configure_sets_the_flags(self) -> None:
-        stage = MagicMock(spec=MemoryConsolidator)
-        ReconciliationHarness._configure_consolidator(stage, _tier(), overreach_flags=PAGE)
-        assert stage.overreach_flags is PAGE
-
-    def test_configure_defaults_them_to_none(self) -> None:
-        stage = MagicMock(spec=MemoryConsolidator)
-        ReconciliationHarness._configure_consolidator(stage, _tier())
-        assert stage.overreach_flags is None
-
     @pytest.mark.asyncio
     async def test_a_completed_cycle_acknowledges_what_stage_1_was_shown(
         self, cycle_harness, shadow, stage_1_pages,
@@ -403,10 +385,9 @@ def stage_1_pages(monkeypatch):
     """Stub every stage's run; record the flag page Stage 1 was configured with."""
     pages: list[OverreachFlagPage | None] = []
 
-    async def fake_run(self, events, watermark, prior_reports, run_id,
-                       model=None) -> StageReport:
+    async def fake_run(self, events, watermark, prior_reports, run) -> StageReport:
         if isinstance(self, MemoryConsolidator):
-            pages.append(self.overreach_flags)
+            pages.append(self.inputs.overreach_flags)
         now = datetime.now(UTC)
         return StageReport(stage=self.stage_id, started_at=now, completed_at=now)
 

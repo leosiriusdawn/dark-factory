@@ -68,7 +68,9 @@ and the next filing goes straight through.
 
 This is a LEAF ``middleware`` module: it imports nothing from
 ``reconciliation/`` or ``server/`` (the same contract
-``live_task_write_guard.py`` states and realizes for itself). The task
+``live_task_write_guard.py`` states and realizes for itself); its one
+middleware import beyond the metadata parser is the leaf
+``operational_routing_guard.inject_operational_routing``. The task
 corpus is supplied by an INJECTED async callable, so the module never
 reaches for :class:`~fused_memory.middleware.task_interceptor.TaskInterceptor`
 — the import cycle that already forced ``operational_routing_guard.py``
@@ -82,9 +84,12 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from typing import Any
 
+from shared.agent_identity import parse_agent_identity
+from shared.gate_declaration import gate_declaration
 from shared.task_statuses import TERMINAL
 
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
+from fused_memory.middleware.operational_routing_guard import inject_operational_routing
 
 __all__ = [
     'GATE_SUBJECT_ALIASES',
@@ -195,27 +200,14 @@ def extract_gate_subject(
 
 
 def is_gate_submission(metadata: str | dict[str, Any] | None) -> bool:
-    """True when *metadata* declares a human-gate carrier submission.
+    """True when *metadata* files a human gate, classified after the submit-time coercion.
 
-    ``execution_class == 'operational'`` AND ``operational_mode`` is
-    ``'gate'`` — where ABSENT counts as ``'gate'``. That default is not a
-    convenience: ``TaskMetadata.operational_mode`` is declared
-    ``Literal['gate', 'llm'] = 'gate'``, and ``inject_operational_routing``
-    coerces "operational + gate/absent" into a deterministic pure gate, so
-    an ``operational`` submission that merely OMITS the key still becomes a
-    born-at-L2 critical ``milestone_gate`` on dispatch — exactly the
-    population this guard exists to bound.
-
-    The comparison is VALUE-sensitive, mirroring
-    ``TaskInterceptor._is_gate_metadata``: it tests ``== 'gate'`` rather
-    than truthiness, so ``operational_mode=1`` or ``'false'`` never
-    satisfies the predicate (``bool('false')`` is True and would silently
-    accept the opposite of the caller's intent).
+    The C6 rule (``shared/src/shared/gate_declaration.py::GateDeclaration.is_human_gate``)
+    is read on what ``inject_operational_routing`` would store, so where tools.py calls
+    this guard relative to that coercion does not change the answer.
     """
-    meta = raw_metadata_dict(metadata, source='recurring_gate_guard')
-    if meta.get('execution_class') != 'operational':
-        return False
-    return meta.get('operational_mode', 'gate') == 'gate'
+    parsed = raw_metadata_dict(metadata, source='recurring_gate_guard')
+    return gate_declaration(inject_operational_routing(parsed)).is_human_gate
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +265,9 @@ def find_open_gate(tasks: Any, subject: str) -> dict[str, Any] | None:
         )
         if extract_gate_subject(meta) != subject:
             continue
-        if not is_gate_submission(meta):
+        # The STORED shape, never re-coerced: a legacy operational normal task
+        # dispatches to an agent, so it is no carrier.
+        if not gate_declaration(meta).is_human_gate:
             continue
         task_id = str(row.get('id', '') or '')
         if not task_id:
@@ -324,8 +318,8 @@ def recurring_gate_error(
             f'Do not file a new gate. Amend the existing one: call '
             f'update_task on task {task_id} to refresh its evidence and bump '
             f'metadata.recurrence_count. '
-            f'CAUTION: update_task\'s append=True governs only details and '
-            f'prompt — it does NOT append description, which always '
+            f'CAUTION: update_task\'s text_mode=\'append\' governs only details '
+            f'and prompt — it is refused with description, which always '
             f'overwrites. To amend the description, read the current text '
             f'first, write the full merged text, and verify the echoed '
             f'updated_task reflects what you intended. '
@@ -364,8 +358,8 @@ async def recurring_gate_guard_error(
     I/O.
 
     Gates run cheapest-first, so the extra task read is issued ONLY on the
-    narrow recon gate-filing path: a non-recon caller costs one string
-    ``startswith`` and nothing else. ``fetch_tasks`` is awaited at most once.
+    narrow recon gate-filing path: a non-recon caller costs one
+    ``parse_agent_identity`` and nothing else. ``fetch_tasks`` is awaited at most once.
 
     FAILS OPEN. If the lookup raises, this logs a WARNING and returns
     ``None``, letting the submission proceed — the same policy
@@ -379,9 +373,11 @@ async def recurring_gate_guard_error(
 
     Args:
         metadata: The submission's declared metadata (dict, JSON string or
-            None), read BEFORE ``inject_operational_routing`` normalizes it.
+            None). :func:`is_gate_submission` classifies it as the submit-time
+            coercion will store it, whether or not that coercion has run.
         agent_id: The resolved caller identity. Enforcement fires only when
-            this is a string starting with ``'recon-stage-'``.
+            this names a recon stage in either spelling
+            (``shared/agent_identity.py::AgentIdentity.is_recon_stage``).
         project_root: Absolute path to the project root. Unused — the check
             is metadata-only — but kept to mirror ``execution_class_error``'s
             signature so the two guards read as a matched pair, and so a
@@ -390,7 +386,7 @@ async def recurring_gate_guard_error(
             ``get_tasks`` result. The caller is responsible for narrowing it
             to non-terminal statuses; :func:`find_open_gate` re-checks anyway.
     """
-    if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
 
     meta = raw_metadata_dict(metadata, source='recurring_gate_guard')

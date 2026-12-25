@@ -18,6 +18,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+import _checkout as _checkout
 import _repo_root as _repo_root
 from shared.pytest_mark_grammar import (
     marker_name,

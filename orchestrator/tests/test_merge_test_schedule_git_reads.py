@@ -54,6 +54,17 @@ class TestHistory:
         assert cli.main_head() == later
         assert cli.merge_base(side, later) == base
 
+    def test_is_ancestor_along_main_and_off_it(self, repo, cli):
+        base = repo.head()
+        side = repo.branch_commit({'A/tests/test_side.py': 'def test_s(): pass\n'})
+        later = repo.commit({'README.md': 'y\n'})
+
+        assert cli.is_ancestor(base, later) is True
+        assert cli.is_ancestor(base, side) is True
+        assert cli.is_ancestor(later, later) is True
+        assert cli.is_ancestor(later, base) is False
+        assert cli.is_ancestor(side, later) is False
+
 
 class TestTrees:
     def test_tree_entries_map_paths_to_blob_ids(self, repo, cli):
@@ -95,6 +106,7 @@ class TestFailuresAreNone:
         assert cli.tree_entries(_MISSING) is None
         assert cli.changed_paths(head, _MISSING) is None
         assert cli.merge_base(head, _MISSING) is None
+        assert cli.is_ancestor(head, _MISSING) is None
         assert cli.blobs([_MISSING]) is None
 
     def test_a_plain_directory_inside_a_repo_is_not_read_as_that_repo(self, repo):
@@ -106,6 +118,7 @@ class TestFailuresAreNone:
         assert cli.tree_entries('main') is None
         assert cli.changed_paths('main', 'main') is None
         assert cli.merge_base('main', 'main') is None
+        assert cli.is_ancestor('main', 'main') is None
         assert cli.blobs([repo.rev('main:README.md')]) is None
 
     def test_a_fresh_directory_under_tmp_is_not_a_repo(self, tmp_path):

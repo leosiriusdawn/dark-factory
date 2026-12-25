@@ -7,8 +7,12 @@ from unittest.mock import AsyncMock
 import pytest
 from shared.task_statuses import TaskStatus
 
-from fused_memory.backends.task_backend_errors import TaskmasterError
+from fused_memory.backends.task_backend_errors import TaskmasterError, TaskNotFoundError
 from fused_memory.reconciliation.flag_identity import FamilyMatch
+
+
+class RenamedAbsence(TaskNotFoundError):
+    """A different class name and no declaration of its own (PRD review-all-s14 B8)."""
 
 # ---------------------------------------------------------------------------
 # Step 7: confirm_task_absent fail-closed classifier (RED tests)
@@ -420,6 +424,26 @@ class TestFilterFalseAbsenceFlags:
             "RED: confirm_task_absent does not yet accept error_type == "
             "'TaskNotFoundError', so the flag is dropped."
         )
+
+    @pytest.mark.asyncio
+    async def test_absence_flag_when_get_task_raises_a_renamed_not_found_error_is_kept(self):
+        """B8 on the recon path: a renamed TaskNotFoundError subclass still confirms absence.
+
+        The raised exception is normalised to its declared wire code, so a
+        subclass under another class name keeps TaskNotFoundError's code and
+        the task_absent flag is positively confirmed (task 6719).
+        """
+        from fused_memory.reconciliation.flag_filters.task_state_refutations import (
+            filter_false_absence_flags,
+        )
+
+        taskmaster = AsyncMock()
+        taskmaster.get_task = AsyncMock(side_effect=RenamedAbsence('9999', tag='master'))
+
+        flag = {'task_id': '9999', 'flag_type': 'task_absent', 'description': 'confirmed absent'}
+        result = await filter_false_absence_flags(taskmaster, '/proj', [flag])
+
+        assert result == [flag]
 
     def test_the_absence_vocabulary_is_an_exact_family(self):
         from fused_memory.reconciliation.flag_filters.task_state_refutations import (

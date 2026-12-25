@@ -1,0 +1,24 @@
+{
+  "task_id": "12427",
+  "reason": "typed main-probe answer: a dropped probe no longer settles would-leaks (review:12427:62f66a42cf8f)",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/main_health_probe.py",
+      "baseline": 29,
+      "current": 30
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/main_health_probe.py::_tell_probe_answer",
+      "baseline": 2,
+      "current": 3
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6506,
+      "current": 6507
+    }
+  ]
+}

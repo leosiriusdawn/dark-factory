@@ -1,6 +1,6 @@
 """The ONE home for the pending-anchor-fold escalation filer skeleton (INV-5).
 
-`middleware/_folded_escalation.file_folded_escalation` is the extracted body
+`escalators/folded_escalation.file_folded_escalation` is the extracted body
 that seven fused-memory filers had each been carrying verbatim: defensive
 optional-`escalation`-package import, guarded queue construction, a
 `get_by_task(anchor, status='pending')` fold, and a never-raise
@@ -39,8 +39,8 @@ from _fm_helpers import make_insufficient_quota_error
 from shared.project_layout import escalation_queue_dir
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-from fused_memory.middleware import _folded_escalation
-from fused_memory.middleware._folded_escalation import (
+from fused_memory.escalators import folded_escalation
+from fused_memory.escalators.folded_escalation import (
     file_folded_escalation,
     pending_folded_escalations,
     refresh_folded_escalation,
@@ -60,7 +60,7 @@ pytestmark = [pytest.mark.whole_tree_guard, pytest.mark.timeout(WHOLE_TREE_SCAN_
 #: anchor collision that only fails where the escalation package happens to be
 #: installed is an alarm switched off exactly where nobody is looking.
 _needs_escalation = pytest.mark.skipif(
-    not _folded_escalation.HAS_ESCALATION,
+    not folded_escalation.HAS_ESCALATION,
     reason='escalation package unavailable (minimal env); the HAS_ESCALATION '
            'no-op arm is covered separately below',
 )
@@ -445,7 +445,7 @@ class TestDedupeFold:
     def test_dedupe_false_never_calls_get_by_task_at_all(self, tmp_path, monkeypatch):
         """Not merely "ignores the result": the lookup is skipped, so a
         non-deduping filer cannot be broken by a queue-scan failure."""
-        real_queue = _folded_escalation.EscalationQueue
+        real_queue = folded_escalation.EscalationQueue
         calls: list[tuple] = []
 
         class _RecordingQueue(real_queue):  # type: ignore[misc,valid-type]
@@ -453,7 +453,7 @@ class TestDedupeFold:
                 calls.append((args, kwargs))
                 return super().get_by_task(*args, **kwargs)
 
-        monkeypatch.setattr(_folded_escalation, 'EscalationQueue', _RecordingQueue)
+        monkeypatch.setattr(folded_escalation, 'EscalationQueue', _RecordingQueue)
 
         assert _emit(tmp_path, dedupe=False) is not None
         assert calls == []
@@ -575,7 +575,7 @@ class TestReadingAndResolvingUnderAnAnchor:
         """Same lost-alarm level file_folded_escalation uses: a resolve that
         cannot run leaves a page open, a read that cannot run re-pages."""
         _emit(tmp_path)
-        monkeypatch.setattr(_folded_escalation, 'HAS_ESCALATION', False)
+        monkeypatch.setattr(folded_escalation, 'HAS_ESCALATION', False)
         caplog.clear()
 
         with caplog.at_level(logging.DEBUG):
@@ -647,7 +647,7 @@ class TestRefreshingAFoldedRecordInPlace:
     ):
         filed = _emit(tmp_path, level=2)
         assert filed is not None
-        monkeypatch.setattr(_folded_escalation, 'HAS_ESCALATION', False)
+        monkeypatch.setattr(folded_escalation, 'HAS_ESCALATION', False)
         caplog.clear()
 
         with caplog.at_level(logging.DEBUG):
@@ -680,7 +680,7 @@ class TestNeverRaises:
             def submit(self, _esc):
                 raise OSError('read-only filesystem')
 
-        monkeypatch.setattr(_folded_escalation, 'EscalationQueue', _BrokenQueue)
+        monkeypatch.setattr(folded_escalation, 'EscalationQueue', _BrokenQueue)
 
         with caplog.at_level(logging.DEBUG):
             assert _emit(tmp_path) is None
@@ -696,13 +696,13 @@ class TestNeverRaises:
         """A read failure must not BLOCK the alarm — better a possible
         duplicate than a silenced storm.  This arm is reached only when the
         queue directory is already misbehaving."""
-        real_queue = _folded_escalation.EscalationQueue
+        real_queue = folded_escalation.EscalationQueue
 
         class _UnreadableQueue(real_queue):  # type: ignore[misc,valid-type]
             def get_by_task(self, *_a, **_kw):
                 raise OSError('queue scan failed')
 
-        monkeypatch.setattr(_folded_escalation, 'EscalationQueue', _UnreadableQueue)
+        monkeypatch.setattr(folded_escalation, 'EscalationQueue', _UnreadableQueue)
 
         esc_id = _emit(tmp_path)
         assert isinstance(esc_id, str), (
@@ -716,7 +716,7 @@ class TestNeverRaises:
         def _explode(*_a, **_kw):
             raise OSError('cannot create queue dir')
 
-        monkeypatch.setattr(_folded_escalation, 'EscalationQueue', _explode)
+        monkeypatch.setattr(folded_escalation, 'EscalationQueue', _explode)
 
         assert _emit(tmp_path) is None
 
@@ -727,7 +727,7 @@ class TestNeverRaises:
         def _explode(*_a, **_kw):
             raise ValueError('malformed escalation payload')
 
-        monkeypatch.setattr(_folded_escalation, 'Escalation', _explode)
+        monkeypatch.setattr(folded_escalation, 'Escalation', _explode)
 
         assert _emit(tmp_path) is None
 
@@ -736,7 +736,7 @@ class TestNeverRaises:
         must behave identically whether or not the optional `escalation`
         workspace package is installed. The line it logs is pinned by
         TestTheEmittedLevels."""
-        monkeypatch.setattr(_folded_escalation, 'HAS_ESCALATION', False)
+        monkeypatch.setattr(folded_escalation, 'HAS_ESCALATION', False)
 
         assert _emit(tmp_path) is None
         assert not (tmp_path / 'data' / 'escalations').exists()
@@ -832,12 +832,12 @@ class TestFoldHookAndLogging:
 
         names = {r.name for r in caplog.records}
         assert 'fused_memory.server.some_caller' in names
-        assert 'fused_memory.middleware._folded_escalation' not in names
+        assert 'fused_memory.escalators.folded_escalation' not in names
 
     def test_context_reaches_the_no_op_arms_too(self, tmp_path, monkeypatch, caplog):
         """The quiet arms are where an operator most needs to know WHAT went
         unescalated, so `context` must not be dropped on them."""
-        monkeypatch.setattr(_folded_escalation, 'HAS_ESCALATION', False)
+        monkeypatch.setattr(folded_escalation, 'HAS_ESCALATION', False)
 
         with caplog.at_level('DEBUG'):
             assert _emit(tmp_path, context='the subject that went unescalated') is None
@@ -882,7 +882,7 @@ class TestTheEmittedLevels:
         logs the same condition at WARNING. The volume is bounded: callers
         reach the helper only on a breach, and the storm callers rate-limit
         their breaches per window."""
-        monkeypatch.setattr(_folded_escalation, 'HAS_ESCALATION', False)
+        monkeypatch.setattr(folded_escalation, 'HAS_ESCALATION', False)
 
         with caplog.at_level(logging.DEBUG):
             assert _emit(tmp_path) is None
@@ -911,7 +911,7 @@ class _Filer(NamedTuple):
     label: str
     #: Dotted path of the filer's OWN module, which is also the name of the
     #: logger it logs on. The spy is installed HERE, not on
-    #: `_folded_escalation`, because that is where the name the filer body
+    #: `folded_escalation`, because that is where the name the filer body
     #: resolves actually lives — patching the helper's home would prove nothing
     #: about what this caller forwards.
     module: str
@@ -1014,6 +1014,18 @@ async def _no_parked_or_in_flight_writes() -> int:
     return 0
 
 
+def _triage_rollout_alert(module: Any, project_root: str) -> object:
+    from fused_memory.services.triage_controls import AlertKind, AlertRecord
+
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    alert = AlertRecord(
+        dedup_key='stop:e1:r1', kind=AlertKind.STOP, epoch_id='e1', report_id='r1',
+        enqueued_at=at, next_attempt_at=at,
+    )
+    facts = module.AlertFacts(reason='gates', observed={}, required={}, affected_ops=0)
+    return module.emit_triage_rollout_escalation(project_root, alert, facts)
+
+
 def _plan_cap(module: Any, project_root: str) -> object:
     since = datetime(2026, 11, 24, 12, tzinfo=UTC)
     snapshot = PlanRouteSnapshot(
@@ -1063,7 +1075,7 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
     ),
     _Filer(
         'candidate_key_escalation',
-        'fused_memory.middleware.candidate_key_escalation',
+        'fused_memory.escalators.candidate_key_escalation',
         lambda m, root: m.emit_residual_candidate_key_escalation(
             root,
             [{'tag': 't', 'candidate_key': 'k', 'task_ids': ['1', '2'],
@@ -1073,7 +1085,7 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
     ),
     _Filer(
         'referent_repair_storm_escalator',
-        'fused_memory.middleware.referent_repair_storm_escalator',
+        'fused_memory.escalators.referent_repair_storm_escalator',
         lambda m, root: m.emit_referent_repair_storm_escalation(
             root, project_id='dark_factory', streak=10, threshold=10,
             repairs=1, records=[],
@@ -1196,6 +1208,12 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
         ),
         1,
     ),
+    _Filer(
+        'triage_alerts',
+        'fused_memory.server.triage_alerts',
+        _triage_rollout_alert,
+        1,
+    ),
 )
 
 
@@ -1203,7 +1221,7 @@ _MIGRATED_FILERS: tuple[_Filer, ...] = (
 #: never an inherited venv's editable install of some other checkout.
 _SRC_ROOT = Path(__file__).parents[1] / 'src' / 'fused_memory'
 
-_HELPER_MODULE = _folded_escalation.__name__
+_HELPER_MODULE = folded_escalation.__name__
 
 
 def _imported_targets(tree: ast.AST, package: str) -> set[str]:
@@ -1312,7 +1330,7 @@ class TestEveryFilerPinsItsLevels:
         filer such as the ticket janitor logs once on construction, and driving
         an async filer starts an event loop that logs on `asyncio`; neither is
         the lost alarm."""
-        monkeypatch.setattr(_folded_escalation, 'HAS_ESCALATION', False)
+        monkeypatch.setattr(folded_escalation, 'HAS_ESCALATION', False)
         module = importlib.import_module(filer.module)
 
         caplog.clear()
@@ -1321,7 +1339,7 @@ class TestEveryFilerPinsItsLevels:
 
         records = [
             (r.name, r.levelno) for r in caplog.records
-            if r.pathname == _folded_escalation.__file__
+            if r.pathname == folded_escalation.__file__
         ]
         assert records == [(filer.module, logging.WARNING)], (
             f'{filer.label} logged {records!r} for a lost alarm. Every filer '
@@ -1367,23 +1385,23 @@ class TestEveryFilerPinsItsLevels:
         )
 
     @pytest.mark.parametrize(('source', 'package'), [
-        ('from fused_memory.middleware._folded_escalation import file_folded_escalation',
+        ('from fused_memory.escalators.folded_escalation import file_folded_escalation',
          'fused_memory.server'),
-        ('from fused_memory.middleware import _folded_escalation', 'fused_memory.server'),
-        ('import fused_memory.middleware._folded_escalation', 'fused_memory.server'),
-        ('import fused_memory.middleware._folded_escalation as fe', 'fused_memory.server'),
-        ('from ._folded_escalation import file_folded_escalation', 'fused_memory.middleware'),
-        ('from . import _folded_escalation', 'fused_memory.middleware'),
-        ('from ..middleware._folded_escalation import file_folded_escalation',
+        ('from fused_memory.escalators import folded_escalation', 'fused_memory.server'),
+        ('import fused_memory.escalators.folded_escalation', 'fused_memory.server'),
+        ('import fused_memory.escalators.folded_escalation as fe', 'fused_memory.server'),
+        ('from .folded_escalation import file_folded_escalation', 'fused_memory.escalators'),
+        ('from . import folded_escalation', 'fused_memory.escalators'),
+        ('from ..escalators.folded_escalation import file_folded_escalation',
          'fused_memory.services'),
     ])
     def test_the_census_counts_every_import_spelling(self, source, package):
         assert _imports_the_helper(ast.parse(source), package)
 
     @pytest.mark.parametrize(('source', 'package'), [
-        ('from fused_memory.middleware import candidate_key_escalation', 'fused_memory.server'),
-        ('from ._folded_escalation_neighbour import x', 'fused_memory.middleware'),
-        ('from .middleware import _folded_escalation', 'fused_memory.services'),
+        ('from fused_memory.escalators import candidate_key_escalation', 'fused_memory.server'),
+        ('from .folded_escalation_neighbour import x', 'fused_memory.escalators'),
+        ('from .escalators import folded_escalation', 'fused_memory.services'),
     ])
     def test_the_census_ignores_a_lookalike(self, source, package):
         assert not _imports_the_helper(ast.parse(source), package)
@@ -1422,6 +1440,18 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     the property that makes a colliding RENAME fail this test: a copy of the
     values in this file would keep passing while production went silent.
     """
+    from fused_memory.escalators.candidate_key_escalation import (
+        _ANCHOR_TASK_ID as CANDIDATE_KEY_ANCHOR,
+    )
+    from fused_memory.escalators.entity_mint_storm_escalator import (
+        _ANCHOR_TASK_ID as ENTITY_MINT_ANCHOR,
+    )
+    from fused_memory.escalators.mem0_update_storm_escalator import (
+        _ANCHOR_TASK_ID as MEM0_UPDATE_ANCHOR,
+    )
+    from fused_memory.escalators.referent_repair_storm_escalator import (
+        _ANCHOR_TASK_ID as REFERENT_REPAIR_ANCHOR,
+    )
     from fused_memory.maintenance.link_heal_executor import (
         ADJUDICATOR_ANCHOR as LINK_HEAL_ADJUDICATOR_ANCHOR,
     )
@@ -1458,29 +1488,14 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.maintenance.overtaken_claim_alarms import (
         WRITES_WITHHELD_ANCHOR as OVERTAKEN_CLAIMS_WRITES_WITHHELD_ANCHOR,
     )
-    from fused_memory.middleware.candidate_key_escalation import (
-        _ANCHOR_TASK_ID as CANDIDATE_KEY_ANCHOR,
-    )
     from fused_memory.middleware.curator_escalator import (
         _ANCHOR_TASK_ID as CURATOR_ANCHOR,
-    )
-    from fused_memory.middleware.dead_letter_escalator import (
-        _ANCHOR_TASK_ID as DEAD_LETTER_ANCHOR,
-    )
-    from fused_memory.middleware.entity_mint_storm_escalator import (
-        _ANCHOR_TASK_ID as ENTITY_MINT_ANCHOR,
     )
     from fused_memory.middleware.followup_promotion_escalation import (
         ANCHOR_TASK_ID as FOLLOWUP_PROMOTION_ANCHOR,
     )
     from fused_memory.middleware.host_half_successor_escalation import (
         ANCHOR_TASK_ID as HOST_HALF_SUCCESSOR_ANCHOR,
-    )
-    from fused_memory.middleware.mem0_update_storm_escalator import (
-        _ANCHOR_TASK_ID as MEM0_UPDATE_ANCHOR,
-    )
-    from fused_memory.middleware.referent_repair_storm_escalator import (
-        _ANCHOR_TASK_ID as REFERENT_REPAIR_ANCHOR,
     )
     from fused_memory.middleware.scope_violation_escalator import (
         _ANCHOR_TASK_ID as SCOPE_VIOLATION_ANCHOR,
@@ -1509,6 +1524,7 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     from fused_memory.server.markup_tripwire import (
         _RESIDUE_ANCHOR_TASK_ID as TRIPWIRE_RESIDUE_ANCHOR,
     )
+    from fused_memory.server.triage_alerts import ANCHOR_PREFIX as TRIAGE_ROLLOUT_ANCHOR_PREFIX
     from fused_memory.server.write_triage import (
         _ANCHOR_TASK_ID as WRITE_TRIAGE_ANCHOR,
     )
@@ -1520,6 +1536,9 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
     )
     from fused_memory.services.completion_claim_gate import (
         _ANCHOR_PREFIX as UNVERIFIED_CLAIM_PREFIX,
+    )
+    from fused_memory.services.dead_letter_escalator import (
+        _ANCHOR_TASK_ID as DEAD_LETTER_ANCHOR,
     )
     from fused_memory.services.falkor_server_alarm import (
         ANCHOR_TASK_IDS as FALKOR_ANCHORS,
@@ -1567,6 +1586,7 @@ def _anchors_read_from_their_own_homes() -> dict[str, str]:
         'falkor_server_alarm unreadable': FALKOR_ANCHORS[FalkorAlarmKind.UNREADABLE],
         'billing_exhaustion_alarm': BILLING_EXHAUSTION_ANCHOR,
         'plan_cap_alarm': PLAN_CAP_ANCHOR,
+        'triage_alerts prefix': TRIAGE_ROLLOUT_ANCHOR_PREFIX,
         'followup_promotion_escalation': FOLLOWUP_PROMOTION_ANCHOR,
         'host_half_successor_escalation': HOST_HALF_SUCCESSOR_ANCHOR,
         # -- markup_guard, which CALLS the tripwire's filers with anchors of
@@ -1640,7 +1660,7 @@ def _modules_the_sweep_reads() -> set[str]:
 #: The modules that reach `<project_root>/data/escalations` but file no anchor
 #: another filer could squat, each with its reason. The census finds the
 #: modules that DIRECTLY import `escalation_queue_dir` or the
-#: `_folded_escalation` helper, one verdict per module. Two filers are
+#: `folded_escalation` helper, one verdict per module. Two filers are
 #: therefore swept by hand, not by the census: a module that forwards its own
 #: anchor through another module's emitter (`markup_guard`, through
 #: `markup_tripwire`'s), and a new anchor added to a module already swept.
@@ -1648,7 +1668,7 @@ def _modules_the_sweep_reads() -> set[str]:
 #: are out of scope: an anchor on a different queue cannot squat one on this
 #: queue.
 _QUEUE_FILERS_OUTSIDE_THE_SWEEP: dict[str, str] = {
-    'fused_memory.middleware._folded_escalation':
+    'fused_memory.escalators.folded_escalation':
         'the helper itself; every caller passes its own anchor and is swept '
         'by that constant',
     'fused_memory.reconciliation.reconciler_escalation':
@@ -1804,7 +1824,7 @@ class TestNoTwoFilersShareAnAnchor:
         'from shared import project_layout',
         'import shared.project_layout',
         'import shared.project_layout as pl',
-        'from fused_memory.middleware import _folded_escalation',
+        'from fused_memory.escalators import folded_escalation',
     ])
     def test_the_queue_census_counts_every_import_spelling(self, source):
         assert _reaches_the_project_queue(ast.parse(source), 'fused_memory.server')
@@ -1835,13 +1855,13 @@ class TestTheFiledAnchorAndTheLookupAreTheSame:
         self, tmp_path, monkeypatch,
     ):
         seen: list = []
-        real_get_by_task = _folded_escalation.EscalationQueue.get_by_task
+        real_get_by_task = folded_escalation.EscalationQueue.get_by_task
 
         def _spy(self, task_id, status=None, **kwargs):
             seen.append(task_id)
             return real_get_by_task(self, task_id, status=status, **kwargs)
 
-        monkeypatch.setattr(_folded_escalation.EscalationQueue, 'get_by_task', _spy)
+        monkeypatch.setattr(folded_escalation.EscalationQueue, 'get_by_task', _spy)
         _emit(tmp_path, anchor_task_id='a-distinctive-anchor')
 
         filed = _filed(tmp_path)

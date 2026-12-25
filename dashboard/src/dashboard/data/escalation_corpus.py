@@ -39,23 +39,24 @@ from typing import TypeVar
 
 from escalation.models import Escalation
 from escalation.scan import iter_all_escalation_paths
+from shared.project_layout import escalation_queue_dir, runs_db
 from shared.task_tags import DEFAULT_TAG
 
 from dashboard.config import DashboardConfig
 from dashboard.data.datum import Datum, DatumState, unknown_datum
-from dashboard.data.mcp_fanout import TTLCache
 from dashboard.data.served_read import ServedRead
 from dashboard.data.task_ids import parse_task_id
+from dashboard.data.ttl_cache import ESCALATION_CORPUS_POLICY, TTLCache, caches
 
 logger = logging.getLogger(__name__)
 
 _TaskKey = TypeVar('_TaskKey', str, int)
 
-CORPUS_TTL_SECONDS = 60.0
-"""How long one walk is served before the next request walks again."""
+# One walk is served for the TTL of ``ttl_cache.py::ESCALATION_CORPUS_POLICY``
+# before the next request walks again.
 
-CORPUS_FRESHNESS_BOUND_SECONDS = int(2 * CORPUS_TTL_SECONDS)
-"""Twice the TTL, so a walk served at any age inside it is still fresh."""
+CORPUS_FRESHNESS_BOUND_SECONDS = int(2 * ESCALATION_CORPUS_POLICY.ttl_seconds)
+"""Twice the walk TTL, so a walk served at any age inside it is still fresh."""
 
 
 class QueueKind(enum.StrEnum):
@@ -149,10 +150,9 @@ class EscalationCorpus:
 
 def _orchestrator_queue(root: Path, label: str) -> QueueRef:
     """The escalation queue of the project at *root*, beside that project's run ledger."""
-    data = root / 'data'
     return QueueRef(
         id=str(root), label=label, kind=QueueKind.ORCHESTRATOR,
-        directory=data / 'escalations', runs_db=data / 'orchestrator' / 'runs.db',
+        directory=escalation_queue_dir(root), runs_db=runs_db(root),
     )
 
 
@@ -227,20 +227,11 @@ def _partial_disclosure(scans: Iterable[QueueScan]) -> str | None:
     return 'partial scan, so at least this many — ' + '; '.join(partial)
 
 
-_corpus_cache: TTLCache[Datum[EscalationCorpus], tuple[QueueRef, ...]] = TTLCache(
-    ttl_seconds=lambda: CORPUS_TTL_SECONDS
-)
-
-
-_served_corpus: ServedRead[tuple[QueueRef, ...], EscalationCorpus] = ServedRead(
-    ttl_seconds=lambda: 0.0, freshness_bound_seconds=CORPUS_FRESHNESS_BOUND_SECONDS,
-)
-
-
 def _corpus_cache_clear() -> None:
     """Clear the corpus cache and its last good walk (test/admin hook)."""
-    _corpus_cache.clear()
-    _served_corpus.clear()
+    registry = caches()
+    registry.escalation_corpus.clear()
+    registry.served_corpus.clear()
 
 
 def measure_corpus(queues: Iterable[QueueRef], *, now: datetime) -> Datum[EscalationCorpus]:
@@ -256,11 +247,12 @@ async def acquire_corpus(
 ) -> Datum[EscalationCorpus]:
     """The corpus over *queues*, walked at most once per TTL; *now* stamps a new walk."""
     key = tuple(queues)
+    cache: TTLCache[Datum[EscalationCorpus], tuple[QueueRef, ...]] = caches().escalation_corpus
 
     async def _refresh() -> Datum[EscalationCorpus]:
         return await asyncio.to_thread(measure_corpus, key, now=now)
 
-    return await _corpus_cache.get_or_refresh(
+    return await cache.get_or_refresh(
         key, _refresh, cache_ok=lambda datum: datum.value is not None and datum.value.reached_any,
     )
 
@@ -274,8 +266,10 @@ async def serve_corpus(
     or unknown before any; a slow walk still lands in the one walk cache.
     """
     key = tuple(queues)
-    return await _served_corpus.serve(
-        key, lambda: acquire_corpus(key, now=now), now=now, wait_seconds=wait_seconds,
+    served: ServedRead[tuple[QueueRef, ...], EscalationCorpus] = caches().served_corpus
+    return await served.serve(
+        key, lambda: acquire_corpus(key, now=now), now=now,
+        freshness_bound_seconds=CORPUS_FRESHNESS_BOUND_SECONDS, wait_seconds=wait_seconds,
     )
 
 

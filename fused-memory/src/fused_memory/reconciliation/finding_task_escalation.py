@@ -164,7 +164,7 @@ FINDING_TASK_ESCALATION_CATEGORY = 'recon_task_finding'
 # the level a routed record is filed at is part of this module's CROSS-MODULE
 # contract, not an implementation detail.  It is what
 # `ReconciliationHarness._file_finding_task_escalation`'s docstring, the
-# call-site comment in `_run_remediation_pass` and
+# call-site comment in `ReconciliationHarness._escalate_persistent_findings` and
 # `test_routed_record_is_invisible_to_the_orchestrator_l1_guards` all reason
 # about.  A leading underscore would have signalled module-local and invited a
 # future reader to inline the literal — and, worse, to weaken it without

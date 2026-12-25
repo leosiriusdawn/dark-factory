@@ -38,6 +38,7 @@ _PERSISTED_REASON = {
     RunEnd.CREDITS_EXHAUSTED: 'credits_exhausted',
     RunEnd.PROVIDER_LIMIT: 'provider_limit',
     RunEnd.STUCK: 'stuck',
+    RunEnd.CHATGPT_LOGIN_ABSENT: 'chatgpt_login_absent',
 }
 
 
@@ -71,6 +72,13 @@ def test_every_run_that_did_not_complete_is_cap_excluded_by_its_own_reason(end):
     assert (change.cost_usd, change.cost_credits, change.served_model, change.tip_sha) == (
         0.5, 12.0, 'glm-5.3', _TIP_SHA,
     )
+
+
+def test_a_run_codex_refused_for_want_of_its_login_is_cap_excluded_naming_the_login():
+    change = run_end_change(CellRunOutcome(end=RunEnd.CHATGPT_LOGIN_ABSENT), _RUN_ENDED_AT)
+
+    assert change.state is _S.CAP_EXCLUDED
+    assert change.reason == CellEndReason.CHATGPT_LOGIN_ABSENT.value == 'chatgpt_login_absent'
 
 
 def test_a_completed_run_awaits_its_reference_carrying_its_result():

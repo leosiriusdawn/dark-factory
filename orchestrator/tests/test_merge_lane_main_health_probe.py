@@ -40,7 +40,7 @@ from shared.testing_elision import ends_in_elided
 
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventStore, EventType
-from orchestrator.git_ops import GitOps
+from orchestrator.git_ops import EphemeralWorktreeError, GitOps
 from orchestrator.main_health_actions import MainHealthNextAction
 from orchestrator.merge_lane.disposition import MergeFailureDisposition
 from orchestrator.merge_lane.main_health_probe import (
@@ -462,6 +462,108 @@ class TestDeferredProbesTakeTurns:
             await wait_responsive(asyncio.gather(*in_flight), label='the deferred probes finished')
 
         asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# (f) The answer hook hears an answer, never a dropped probe (review:12427:62f66a42cf8f)
+
+
+class _Heard:
+    """An ``on_answer`` hook that records what it hears."""
+
+    def __init__(self) -> None:
+        self.heard: list[bool] = []
+
+    async def __call__(self, is_preexisting: bool) -> None:
+        self.heard.append(is_preexisting)
+
+
+def _main_sha_raises(git_ops: GitOps) -> None:
+    git_ops.get_main_sha = AsyncMock(side_effect=RuntimeError('main sha unreadable'))
+
+
+def _main_sha_empty(git_ops: GitOps) -> None:
+    git_ops.get_main_sha = AsyncMock(return_value='')
+
+
+def _probe_worktree_unavailable(git_ops: GitOps) -> None:
+    git_ops.ephemeral_worktree = MagicMock(side_effect=EphemeralWorktreeError('worktree add failed'))
+
+
+_DROPPED = pytest.mark.parametrize(
+    'drop',
+    [
+        pytest.param(_main_sha_raises, id='main sha raises'),
+        pytest.param(_main_sha_empty, id='main sha empty'),
+        pytest.param(_probe_worktree_unavailable, id='probe worktree add fails'),
+    ],
+)
+
+
+class TestTheProbeTellsOnlyAnAnswer:
+    @pytest.mark.parametrize('fails', [True, False])
+    def test_an_answered_probe_tells_its_answer(self, tmp_path: Path, fails: bool) -> None:
+        config = _config(tmp_path)
+        _script_bare_main(COMPILE_ERROR, fails=fails)
+        hook = _Heard()
+
+        asyncio.run(classify_main_health_red(
+            _git_ops(tmp_path), _request(tmp_path, config), COMPILE_ERROR, on_answer=hook,
+        ))
+
+        assert hook.heard == [fails]
+
+    @pytest.mark.defect('review:12427:62f66a42cf8f')
+    @_DROPPED
+    def test_a_dropped_probe_tells_nothing(self, tmp_path: Path, drop) -> None:
+        config = _config(tmp_path)
+        git_ops = _git_ops(tmp_path)
+        drop(git_ops)
+        hook = _Heard()
+
+        outcome = asyncio.run(classify_main_health_red(
+            git_ops, _request(tmp_path, config), COMPILE_ERROR, on_answer=hook,
+        ))
+
+        assert outcome is None
+        assert hook.heard == []
+
+    def _settle_deferred(self, tmp_path: Path, git_ops: GitOps, hook: _Heard, queue: EscalationQueue) -> None:
+        config = _config(tmp_path)
+        handles = MainHealthProbeHandles(background_tasks=set())
+
+        async def spawn_and_settle() -> None:
+            assert spawn_main_health_probe(
+                handles, git_ops, _request(tmp_path, config), COMPILE_ERROR,
+                escalation_queue=queue, on_answer=hook,
+            )
+            in_flight = set(handles.background_tasks)
+            await wait_responsive(asyncio.gather(*in_flight), label='the deferred probe finished')
+
+        asyncio.run(spawn_and_settle())
+
+    def test_an_answered_deferred_probe_tells_its_answer(self, tmp_path: Path) -> None:
+        _script_bare_main(COMPILE_ERROR, fails=False)
+        hook = _Heard()
+        queue = EscalationQueue(tmp_path / 'escalations')
+
+        self._settle_deferred(tmp_path, _git_ops(tmp_path), hook, queue)
+
+        assert hook.heard == [False]
+        assert queue.get_pending() == []
+
+    @pytest.mark.defect('review:12427:62f66a42cf8f')
+    @_DROPPED
+    def test_a_dropped_deferred_probe_tells_nothing(self, tmp_path: Path, drop) -> None:
+        git_ops = _git_ops(tmp_path)
+        drop(git_ops)
+        hook = _Heard()
+        queue = EscalationQueue(tmp_path / 'escalations')
+
+        self._settle_deferred(tmp_path, git_ops, hook, queue)
+
+        assert hook.heard == []
+        assert queue.get_pending() == []
 
 
 # ---------------------------------------------------------------------------

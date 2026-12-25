@@ -41,7 +41,8 @@ from escalation.abandon_children import (
     refusal_rows,
     unverified,
 )
-from escalation.models import Escalation, cascade_resolved_by
+from escalation.authority import COORDINATOR_IDENTITY
+from escalation.models import Escalation
 
 HEAD = '5869'
 
@@ -491,13 +492,15 @@ def _record(
     *,
     status: str = 'pending',
     resolved_by: str | None = None,
+    cascade_parent_id: str | None = None,
     worktree: str | None = None,
     target_task_id: str | None = None,
 ) -> Escalation:
     return Escalation(
         id=f'esc-{task_id}-{seq}', task_id=str(task_id), agent_role='harness-test',
         severity='blocking', category='design_concern', summary='held', status=status,
-        resolved_by=resolved_by, worktree=worktree, target_task_id=target_task_id,
+        resolved_by=resolved_by, cascade_parent_id=cascade_parent_id, worktree=worktree,
+        target_task_id=target_task_id,
     )
 
 
@@ -516,17 +519,23 @@ class TestCascadeTaskIds:
 
     def test_a_member_this_heads_cascade_closed_is_included(self) -> None:
         head = _record(P)
-        closed = _record(C1, status='dismissed', resolved_by=cascade_resolved_by(head.id))
+        closed = _record(
+            C1, status='dismissed', resolved_by=COORDINATOR_IDENTITY, cascade_parent_id=head.id,
+        )
 
         assert cascade_task_ids(head, [closed]) == [str(P), str(C1)]
 
     @pytest.mark.parametrize(
-        'resolved_by',
-        ['interactive', cascade_resolved_by('esc-999-1')],
+        ('resolved_by', 'cascade_parent_id'),
+        [('interactive', None), (COORDINATOR_IDENTITY, 'esc-999-1')],
         ids=['closed_by_hand', 'closed_by_another_l2'],
     )
-    def test_a_member_closed_any_other_way_is_excluded(self, resolved_by: str) -> None:
-        member = _record(C1, status='dismissed', resolved_by=resolved_by)
+    def test_a_member_closed_any_other_way_is_excluded(
+        self, resolved_by: str, cascade_parent_id: str | None,
+    ) -> None:
+        member = _record(
+            C1, status='dismissed', resolved_by=resolved_by, cascade_parent_id=cascade_parent_id,
+        )
 
         assert cascade_task_ids(_record(P), [member]) == [str(P)]
 

@@ -667,7 +667,7 @@ class TestDbPool:
         ``test_concurrent_get_same_path_opens_once``.
 
         Production reachability is real: ``/healthz``'s ``_probe_db``
-        (dashboard/app.py) is the cancelling getter and ``_metrics_loop``'s
+        (dashboard/app.py) is the cancelling getter and ``metrics_loop``'s
         ``_run_once`` gets the very same paths on its poll cycle.
         """
         db_path = tmp_path / 'test.db'

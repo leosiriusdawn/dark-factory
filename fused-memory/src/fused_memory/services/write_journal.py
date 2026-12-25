@@ -19,7 +19,7 @@ import json
 import logging
 import time
 import uuid as uuid_mod
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -37,6 +37,7 @@ from shared.async_sqlite_base import (
 from shared.sqlite_column_migration import add_column_if_missing
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
+from fused_memory.memory_metadata import PARENT_ID_KEY, related_note_reference
 from fused_memory.services import related_note_index
 from fused_memory.services.read_rollup import (
     COUNT_READ_SQL,
@@ -532,11 +533,6 @@ def decode_mem0_intent_write_method(intent: Mapping[str, Any]) -> Mem0WriteMetho
     return Mem0WriteMethod(intent.get('write_method'))
 
 
-#: The journaled-metadata key naming an attach's parent; the same spelling as
-#: ``server/grouped_read.py::PARENT_ID_KEY``, which a services module cannot import.
-_INTENT_PARENT_ID_KEY = 'parent_id'
-
-
 @dataclass(frozen=True, slots=True)
 class JournaledIntent:
     """One ``mem0_intents`` row as a receipt reads it: ids, never text.
@@ -549,6 +545,8 @@ class JournaledIntent:
     status: Mem0IntentStatus
     memory_ids: tuple[str, ...] | None
     parent_id: str | None
+    #: The earlier record the intent's related-note reference names; ``None`` when it carries none or a malformed one.
+    related_earlier_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -599,10 +597,33 @@ class UndecodableJournalRow(ValueError):
         self.cause = cause
 
 
+#: ``authorize()``: whether a gated Mem0 intent may commit, asked inside the unit that inserts it.
+IntentAuthorization = Callable[[], Awaitable[bool]]
+
+
+class Mem0IntentNotCommitted(RuntimeError):
+    """A gated Mem0 intent was not committed, so its write must not reach Mem0 (:meth:`WriteJournal.log_mem0_intent`)."""
+
+    def __init__(self, intent_id: str, write_op_id: str, why: str) -> None:
+        super().__init__(f'mem0 intent {intent_id} of write_op_id={write_op_id} not committed: {why}')
+        self.intent_id = intent_id
+        self.write_op_id = write_op_id
+
+
+class Mem0IntentRefused(Mem0IntentNotCommitted):
+    """The intent's authorization answered no."""
+
+
+class Mem0IntentNotDurable(Mem0IntentNotCommitted):
+    """The authorization or the insert failed; the unit rolled back."""
+
+
 def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledIntent:
     try:
         raw_ids = row['memory_ids']
-        parent = decode_mem0_intent_metadata(row).get(_INTENT_PARENT_ID_KEY)
+        metadata = decode_mem0_intent_metadata(row)
+        parent = metadata.get(PARENT_ID_KEY)
+        reference = related_note_reference(metadata)
         ids = None if raw_ids is None else json.loads(raw_ids)
         if ids is not None and (
             not isinstance(ids, list) or not all(isinstance(i, str) for i in ids)
@@ -612,6 +633,7 @@ def _journaled_intent(write_op_id: str, row: Mapping[str, Any]) -> JournaledInte
             status=Mem0IntentStatus(row['status']),
             memory_ids=None if ids is None else tuple(ids),
             parent_id=parent if isinstance(parent, str) else None,
+            related_earlier_id=None if reference is None else reference.earlier_id,
         )
     except (ValueError, TypeError, AttributeError) as exc:
         raise UndecodableJournalRow(write_op_id, type(exc).__name__) from exc
@@ -639,12 +661,14 @@ class WriteJournal:
         *,
         index_clock: related_note_index.IndexClock = related_note_index.index_clock,
     ):
-        """*index_clock* stamps related-note index rows and incidents (``services/related_note_index.py``)."""
+        """*index_clock* stamps the related-note index store's rows and incidents (:meth:`related_note_index_store`)."""
         self.data_dir = Path(data_dir)
-        self._index_clock = index_clock
         self._access: AtomicConnection | None = None
         self._dropped: collections.Counter[str] = collections.Counter()
         self._pruned_below: dict[str, str] = {}
+        self._related_note_index_store = related_note_index.RelatedNoteIndexStore(
+            self._require_access, clock=index_clock,
+        )
 
     @property
     def db_path(self) -> Path:
@@ -722,6 +746,10 @@ class WriteJournal:
         if self._access is None:
             raise RuntimeError('WriteJournal not initialized — call initialize() first')
         return self._access
+
+    def related_note_index_store(self) -> related_note_index.RelatedNoteIndexStore:
+        """The related-note index over this journal's connection (``services/related_note_index.py``)."""
+        return self._related_note_index_store
 
     async def _migrate(self) -> None:
         """Add columns introduced after initial schema (idempotent)."""
@@ -1281,6 +1309,7 @@ class WriteJournal:
         metadata: dict | None = None,
         payload_digest: str | None,
         write_method: Mem0WriteMethod,
+        authorize: IntentAuthorization | None = None,
     ) -> None:
         """Write-ahead a Mem0 write intent.
 
@@ -1293,9 +1322,18 @@ class WriteJournal:
 
         Fire-and-forget: logs loudly (ERROR) on failure but never raises — a
         journaling hiccup must not fail an otherwise-good write.
+
+        With *authorize* the intent is REQUIRED instead: *authorize* is awaited
+        inside the write unit, before the insert, so whatever it checks still
+        holds when the intent commits (the write-triage live override,
+        ``server/triage_writer.py``). A refusal raises :class:`Mem0IntentRefused`
+        and any failure :class:`Mem0IntentNotDurable`; either way nothing is
+        written and the caller must not write to Mem0.
         """
         try:
             async with self._require_access().write() as db:
+                if authorize is not None and not await authorize():
+                    raise Mem0IntentRefused(intent_id, write_op_id, 'authorization refused')
                 await db.execute(
                     """INSERT INTO mem0_intents
                        (id, write_op_id, causation_id, project_id, agent_id,
@@ -1317,7 +1355,11 @@ class WriteJournal:
                         datetime.now(UTC).isoformat(),
                     ),
                 )
+        except Mem0IntentRefused:
+            raise
         except Exception as e:
+            if authorize is not None:
+                raise Mem0IntentNotDurable(intent_id, write_op_id, type(e).__name__) from e
             logger.error(f'Failed to log mem0_intent {intent_id}: {e}')
 
     async def resolve_mem0_intent(
@@ -1341,7 +1383,9 @@ class WriteJournal:
         id, in the same transaction, when the reference is scoped to the
         intent's project (``services/related_note_index.py``). Every landing,
         a retried one included, resolves here, so the index is keyed on the
-        actual standalone id.
+        actual standalone id. The index step runs under a savepoint: a fault in
+        it is rolled back to the savepoint, counted in :meth:`journal_drop_stats`
+        as ``related_note_index`` and logged, and never un-stamps the landing.
 
         Fire-and-forget — logs loudly on failure and returns ``False``, never
         raises.
@@ -1380,8 +1424,29 @@ class WriteJournal:
             )
             return False
 
-    async def _index_related_note(self, db: Any, intent_id: str, *, source_id: str) -> None:
-        """Index the reference a just-completed intent carries, inside the resolving transaction."""
+    async def _index_related_note(self, db: aiosqlite.Connection, intent_id: str, *, source_id: str) -> None:
+        """Index the reference a just-completed intent carries, under a savepoint of the resolving transaction.
+
+        A fault in the step is rolled back to the savepoint, counted as a lost
+        ``related_note_index`` row and logged, so the COMPLETED stamp still
+        commits. A failure of the savepoint statements themselves propagates.
+        """
+        await db.execute('SAVEPOINT related_note_index')
+        try:
+            await self._read_and_index_related_note(db, intent_id, source_id=source_id)
+        except Exception as exc:
+            await db.execute('ROLLBACK TO related_note_index')
+            self._dropped['related_note_index'] += 1
+            # Class name only: a message could carry record text.
+            logger.error(
+                'related-note reference not indexed (index fault %s): intent=%s source=%s',
+                type(exc).__name__, intent_id, source_id,
+            )
+        await db.execute('RELEASE related_note_index')
+
+    async def _read_and_index_related_note(
+        self, db: aiosqlite.Connection, intent_id: str, *, source_id: str,
+    ) -> None:
         cursor = await db.execute(
             'SELECT metadata, project_id FROM mem0_intents WHERE id = ?', (intent_id,),
         )
@@ -1396,9 +1461,8 @@ class WriteJournal:
                 'intent=%s source=%s', intent_id, source_id,
             )
             return
-        await related_note_index.index_reference(
-            db, metadata, intent_id=intent_id, source_id=source_id,
-            project_id=row['project_id'], indexed_at=self._index_clock(),
+        await self._related_note_index_store.index_reference(
+            db, metadata, intent_id=intent_id, source_id=source_id, project_id=row['project_id'],
         )
 
     async def schedule_mem0_retry(
@@ -1511,36 +1575,6 @@ class WriteJournal:
         sql, params = count_rejected_writes_by_gate_query(since=since, until=until)
         rows = await self._require_access().read_all(sql, params)
         return {row[0]: row[1] for row in rows}
-
-    # Related-note index (task 14597): delegates to services/related_note_index.py, which documents each.
-
-    async def related_note_sources(
-        self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
-    ) -> Mapping[str, tuple[related_note_index.IndexedRelatedNote, ...]]:
-        return await related_note_index.read_related_note_sources(
-            self._require_access(), project_id, earlier_ids, per_earlier=per_earlier,
-        )
-
-    async def related_note_index_page(
-        self, *, after: int, limit: int,
-    ) -> tuple[related_note_index.IndexedRelatedNote, ...]:
-        return await related_note_index.read_index_page(self._require_access(), after=after, limit=limit)
-
-    async def erase_related_notes(self, source_ids: Sequence[str]) -> int:
-        return await related_note_index.erase_related_notes(self._require_access(), source_ids)
-
-    async def open_related_note_incidents(
-        self, incidents: Sequence[related_note_index.RelatedNoteIncident],
-    ) -> int:
-        # Stamped by this journal's index clock, as index rows are.
-        return await related_note_index.open_incidents(
-            self._require_access(), incidents, opened_at=self._index_clock(),
-        )
-
-    async def related_note_incidents(
-        self, *, limit: int,
-    ) -> tuple[related_note_index.RelatedNoteIncident, ...]:
-        return await related_note_index.read_incidents(self._require_access(), limit=limit)
 
     async def record_terminal_outcome(
         self,

@@ -18,7 +18,7 @@ import functools
 import logging
 from collections.abc import Callable, Coroutine
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, overload
 
 from orchestrator.config import OrchestratorConfig
 from orchestrator.git_ops import GitOps
@@ -46,12 +46,15 @@ from orchestrator.merge_lane.inflight_verify import (
     InflightVerifyRun,
     PlannedChainBuild,
 )
+from orchestrator.merge_lane.known_red import MainRedRelease
+from orchestrator.merge_lane.known_red_arm import KnownRedHandles
 from orchestrator.merge_lane.ports import ClockPort, VerifyPort
 from orchestrator.merge_lane.post_merge_verify import (
     placeholder_local_runner,
     run_post_merge_verify,
 )
 from orchestrator.merge_lane.remerge_base import DispatchAnchor, RemergeClaim, entry_successor_base
+from orchestrator.merge_lane.reverify_gate_decision import DecidedGate
 from orchestrator.merge_lane.tested_tree import TestedTree, TreeMember, resolve_tested_tree
 from orchestrator.merge_lane.types import (
     AnchorPending,
@@ -84,7 +87,7 @@ from orchestrator.merge_verify_facts import (
     RunnerReason,
     classify_base_relation,
 )
-from orchestrator.verify_runner import HostAllocator, HostLease, LocalRunner
+from orchestrator.verify_runner import HostAllocator, HostLease, LocalRunner, RunnerUnavailable
 
 logger = logging.getLogger('orchestrator.merge_lane')
 
@@ -92,6 +95,11 @@ GATE_INLINE_VERIFY_FACTS = MergeVerifyDispatchFacts(
     runner_reason=RunnerReason.LOCAL_ONLY_RULE, base_relation=BaseRelation.MAIN,
 )
 """A gate's inline verify checks the head rebased onto main, on the local-only runner."""
+
+_GATE_ON_HEAD_HOST_FACTS = MergeVerifyDispatchFacts(
+    runner_reason=RunnerReason.GATE_ON_HEAD_HOST, base_relation=BaseRelation.MAIN,
+)
+"""A decided docs gate's inline check on the remote the parked head holds (task 14033)."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,7 +305,11 @@ class VerifyDispatcher:
             event_store=lane_context.event_store,
             escalation_queue=lane_context.escalation_queue,
             retry_budgets=lane_context.retry_budgets,
-            post_merge_verify=lambda *args, **kwargs: self.post_merge_verify(*args, **kwargs),
+            # The in-flight verify alone carries the known-red book; gate_inline_verify does not (task 12435).
+            post_merge_verify=lambda *args, **kwargs: self.post_merge_verify(
+                *args, known_red=lane_context.known_red(), **kwargs,
+            ),
+            live_trees=lambda: self._frontier.live_trees(),
         )
 
     def note_chain_invalidated(self) -> None:
@@ -349,14 +361,29 @@ class VerifyDispatcher:
         )
         return await InflightVerifyRun(self._inflight_lane, call).run()
 
+    @overload
     def post_merge_verify(
-        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, **per_call: Any,
-    ) -> Coroutine[Any, Any, MergeOutcome | None]:
-        """The single place that decides which lane handles a single-branch merge verify inherits."""
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, *, known_red: None = None, **per_call: Any,
+    ) -> Coroutine[Any, Any, MergeOutcome | None]: ...
+
+    @overload
+    def post_merge_verify(
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, *,
+        known_red: KnownRedHandles | None, **per_call: Any,
+    ) -> Coroutine[Any, Any, MergeOutcome | MainRedRelease | None]: ...
+
+    def post_merge_verify(
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, *,
+        known_red: KnownRedHandles | None = None, **per_call: Any,
+    ) -> Coroutine[Any, Any, MergeOutcome | MainRedRelease | None]:
+        """The single place that decides which lane handles a single-branch merge verify inherits.
+
+        Only a call carrying *known_red* can end in a ``MainRedRelease`` (task 12439).
+        """
         context = self._lane_context
         budgets = context.retry_budgets()
         return run_post_merge_verify(
-            git_ops, req, merge_wt,
+            git_ops, req, merge_wt, known_red=known_red,
             max_narrowed=budgets.max_narrowed,
             narrowed_retries=budgets.narrowed_retries,
             event_store=context.event_store(),
@@ -370,20 +397,39 @@ class VerifyDispatcher:
         )
 
     async def gate_inline_verify(
-        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, **gate_kwargs: Any,
+        self, git_ops: GitOps, req: MergeRequest, merge_wt: Path, *,
+        lease: HostLease | None = None, decided_gate: DecidedGate | None = None, **gate_kwargs: Any,
     ) -> MergeOutcome | None:
         """Run a parked gate's inline leg: the only verify a single-branch gate runs itself.
 
         A full re-verify leaves the gate as a dispatch of the rebased head
         (task 8525), so what a parked gate still verifies is a declared
         history leg on a same tree, or the docs checks of a docs-class main
-        delta (task 6661). Its runner is local-only, so it runs on local
-        whatever host the head holds, and acquires no slot.
+        delta (task 6661). A *decided_gate* on a remote *lease*, the host the
+        parked head still holds, runs there, its plan on the wire spec (task
+        14033). A ``RunnerUnavailable`` benches that host by name, leaving its
+        release to finalize, and the check re-runs on local. Every other
+        inline leg runs on local, unleased, whatever host the head holds.
         """
-        return await self.post_merge_verify(
-            git_ops, req, merge_wt,
-            dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
-        )
+        def local() -> Coroutine[Any, Any, MergeOutcome | None]:
+            return self.post_merge_verify(
+                git_ops, req, merge_wt, known_red=None, decided_gate=decided_gate,
+                dispatch_facts=with_chain_members(GATE_INLINE_VERIFY_FACTS, req, None), **gate_kwargs,
+            )
+        if decided_gate is None or lease is None or lease.is_local:
+            return await local()
+        try:
+            return await self.post_merge_verify(
+                git_ops, req, merge_wt, known_red=None, decided_gate=decided_gate, runner=lease.runner,
+                dispatch_facts=with_chain_members(_GATE_ON_HEAD_HOST_FACTS, req, None), **gate_kwargs,
+            )
+        except RunnerUnavailable as exc:
+            self._custody.bench_unavailable_runner(lease.name, exc)
+            logger.warning(
+                'Task %s: the docs gate gave no verdict on %s (%s); benched, re-checking on local',
+                req.task_id, lease.name, exc.kind,
+            )
+        return await local()
 
     async def dispatch(self, item: SpeculativeItem) -> InflightEntry | ParkedDispatch:
         """Dispatch *item* to a verify host.

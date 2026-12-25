@@ -18,14 +18,14 @@ from escalation.models import Escalation
 from escalation.shadow_ruling import ShadowRuling
 from fake_systemctl import install_fake_systemctl
 from landing_history import landing_repo
-from orchestrator.decision_registry import (
+from orchestrator.digest import PER_DONE_RUN_LABEL
+from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
+from shared.session.decisions import (
     AuditOutcome,
     AuditVerdict,
     DecisionRecord,
     normalize_escalations_dir,
 )
-from orchestrator.digest import PER_DONE_RUN_LABEL
-from shared.project_layout import KNOWN_PROJECT_ROOTS_ENV
 from shared.testing_landing_history import LandingRepo, record_merge_done, record_train
 from sitting import apply as apply_mod
 from sitting import audits, brief, fleet_state, payloads

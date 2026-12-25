@@ -31,9 +31,11 @@ import pytest_asyncio
 from _census_helpers import census_lines
 from _fm_helpers import LoopFreedomProbe, as_async_run_git
 from shared.task_metadata import _BLESSED_METADATA_KEYS, parse_metadata
+from shared.task_transitions import ActorClass
 
 import fused_memory.services.live_workflow_detector as detector_module
-from fused_memory.config.schema import FusedMemoryConfig
+from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
+from fused_memory.config.schema import FusedMemoryConfig, TaskmasterConfig
 from fused_memory.live_workflow_thresholds import DEFAULT_MAX_WORKTREE_AGE_HOURS
 from fused_memory.middleware import recon_write_policy
 from fused_memory.middleware.project_prefix_registry import ProjectPrefixRegistry
@@ -391,7 +393,7 @@ class TestCheckGate2LiveWorkflow:
     # Gate 2 forwarded ONLY `status`, never `task_kind`, so no task_kind-scoped
     # detector rule was ever reachable here — including task 2067's rule 2. The
     # new `task_metadata` kwarg lets check() derive both `task_kind` and
-    # `pure_gate` (via is_pure_gate_metadata) and forward them, which is what
+    # `pure_gate` (via GateDeclaration.is_pure_human_gate) and forward them, which is what
     # makes rule 5 — and hence the fix for task 3845's 3-cycle stall — reachable
     # at the one gate where the bare orchestrator lock actually blocks a write.
 
@@ -402,7 +404,7 @@ class TestCheckGate2LiveWorkflow:
         This is dark_factory task 3845's real metadata (verified first-hand):
         `always_escalates=True` with NO `before_done`. The incidental
         `operational_mode`/`execution_class` labels are deliberately NOT what the
-        classification keys on — see is_pure_gate_metadata.
+        classification keys on — see GateDeclaration.is_pure_human_gate.
         """
         captured = _install_capturing_detector(monkeypatch)
         await _check(
@@ -435,6 +437,30 @@ class TestCheckGate2LiveWorkflow:
                 'always_escalates': True,
                 'before_done': {'kind': 'predicate'},
             },
+        )
+
+        assert captured['kwargs'].get('task_kind') == 'deterministic'
+        assert captured['kwargs'].get('pure_gate') is False
+
+    @pytest.mark.parametrize(
+        'task_metadata',
+        [
+            {'task_kind': 'deterministic', 'always_escalates': 'true'},
+            {
+                'task_kind': 'deterministic',
+                'always_escalates': True,
+                'before_done': {'kind': 'deploy', 'script': 'scripts/deploy.sh'},
+            },
+        ],
+        ids=['always-escalates-string-true', 'act-then-ask-before-done'],
+    )
+    async def test_gate_2_forwards_pure_gate_false_unless_the_rule_holds_exactly(
+        self, monkeypatch, task_metadata,
+    ):
+        """GateDeclaration.is_pure_human_gate is value-sensitive and excludes before_done."""
+        captured = _install_capturing_detector(monkeypatch)
+        await _check(
+            'set_task_status', task_id='7', live_status='pending', task_metadata=task_metadata,
         )
 
         assert captured['kwargs'].get('task_kind') == 'deterministic'
@@ -974,14 +1000,14 @@ class TestIsTerminalAnnotationClear:
 
     # -- positive: exemption applies ---------------------------------------
 
-    def test_clear_to_none_default_mode_is_true(self):
+    def test_clear_to_none_merge_mode_is_true(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_clear_via_json_string_metadata_is_true(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': '{"possible_scope_mismatch": {"matched_paths": ["a"]}}'},
+            {'metadata': '{"possible_scope_mismatch": {"matched_paths": ["a"]}}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_explicit_merge_mode_is_true(self):
@@ -1001,7 +1027,7 @@ class TestIsTerminalAnnotationClear:
                         'suggested_project': 'other_project',
                         'source': 'prose',
                     },
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1016,7 +1042,7 @@ class TestIsTerminalAnnotationClear:
                 'metadata': {
                     'possible_scope_mismatch': None,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1024,39 +1050,39 @@ class TestIsTerminalAnnotationClear:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: task-content fields disqualify ---------------------------
 
     def test_title_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'title': 'x'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     def test_description_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'description': 'd'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'description': 'd'},
         ) is False
 
     def test_details_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'details': 'd'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'details': 'd'},
         ) is False
 
     def test_prompt_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'prompt': 'p'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'prompt': 'p'},
         ) is False
 
     def test_priority_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'priority': 'high'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'priority': 'high'},
         ) is False
 
     def test_dependencies_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'dependencies': [1, 2]},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'dependencies': [1, 2]},
         ) is False
 
     # -- negative: unrecognized kwargs fail closed (robustness amendment) ---
@@ -1068,7 +1094,7 @@ class TestIsTerminalAnnotationClear:
         kwarg it doesn't recognize, unlike a denylist which would silently
         let an unenumerated field through."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'owner': 'alice'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'owner': 'alice'},
         ) is False
 
     def test_unrecognized_kwarg_alone_is_false(self):
@@ -1082,7 +1108,7 @@ class TestIsTerminalAnnotationClear:
         """`tag` selects the tag-scoped row (addressing); it is never itself
         written, so it is not a content mutation."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'tag': 'master'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'tag': 'master'},
         ) is True
 
     def test_status_present_is_still_true(self):
@@ -1091,29 +1117,29 @@ class TestIsTerminalAnnotationClear:
         unconditionally rejects a non-None status for every caller before
         any DB write, regardless of this predicate's verdict."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'status': 'done'},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'status': 'done'},
         ) is True
 
     # -- negative: non-allowlisted metadata keys -----------------------------
 
     def test_non_allowlisted_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_files_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'files': ['a/b.py']}},
+            {'metadata': {'files': ['a/b.py']}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_done_provenance_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'done_provenance': {'kind': 'merged'}}},
+            {'metadata': {'done_provenance': {'kind': 'merged'}}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_allowlisted_and_non_allowlisted_keys_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None, 'arbitrary': 1}},
+            {'metadata': {'possible_scope_mismatch': None, 'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: non-merge modes -------------------------------------------
@@ -1126,15 +1152,21 @@ class TestIsTerminalAnnotationClear:
             },
         ) is False
 
-    def test_append_true_additive_is_false(self):
+    def test_metadata_mode_additive_is_false(self):
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'append': True},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'additive'},
         ) is False
 
-    def test_append_false_replace_is_false(self):
+    def test_a_missing_metadata_mode_is_false(self):
+        """Fails closed: only an explicit metadata_mode='merge' counts as merge."""
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {'possible_scope_mismatch': None}}) is False
+
+    def test_merge_with_text_mode_replace_present_is_true(self):
+        """The tool forwards text_mode on every call; its default does not disqualify."""
         assert recon_write_policy.is_terminal_annotation_clear(
-            {'metadata': {'possible_scope_mismatch': None}, 'append': False},
-        ) is False
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge', 'text_mode': 'replace'},
+        ) is True
+
 
     # -- negative: absent / empty / unparseable metadata ---------------------
 
@@ -1142,19 +1174,19 @@ class TestIsTerminalAnnotationClear:
         assert recon_write_policy.is_terminal_annotation_clear({}) is False
 
     def test_metadata_none_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': None}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': None, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_empty_dict_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {}}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': {}, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_non_dict_int_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 42}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 42, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_json_list_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': '[1,2]'}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': '[1,2]', 'metadata_mode': 'merge'}) is False
 
     def test_metadata_unparseable_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 'not json'}) is False
+        assert recon_write_policy.is_terminal_annotation_clear({'metadata': 'not json', 'metadata_mode': 'merge'}) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1165,9 +1197,9 @@ class TestIsTerminalAnnotationClear:
 class TestIsTerminalAnnotationAdd:
     # -- positive: exemption applies ---------------------------------------
 
-    def test_single_x_key_default_mode_is_true(self):
+    def test_single_x_key_merge_mode_is_true(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_incident_two_key_payload_is_true(self):
@@ -1178,13 +1210,13 @@ class TestIsTerminalAnnotationAdd:
                 'metadata': {
                     'x_refile_superseded_by': 'task-2431',
                     'x_reopen_abandoned_reason': 'superseded',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
     def test_x_key_via_json_string_metadata_is_true(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': '{"x_foo": {"a": 1}}'},
+            {'metadata': '{"x_foo": {"a": 1}}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_explicit_merge_mode_is_true(self):
@@ -1199,7 +1231,7 @@ class TestIsTerminalAnnotationAdd:
         """`tag` selects the tag-scoped row (addressing); it is never itself
         written, so it is not a content mutation."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'tag': 'master'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'tag': 'master'},
         ) is True
 
     # -- causation-id tracing co-key tolerance (task 2697) -------------------
@@ -1215,7 +1247,7 @@ class TestIsTerminalAnnotationAdd:
                     'x_refile_superseded_by': '2673',
                     'x_reopen_abandoned_reason': 'superseded',
                     '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1223,7 +1255,7 @@ class TestIsTerminalAnnotationAdd:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_x_keys_plus_causation_id_plus_files_is_false(self):
@@ -1235,7 +1267,7 @@ class TestIsTerminalAnnotationAdd:
                     'x_foo': 1,
                     '_causation_id': 'run-1',
                     'files': ['a/b.py'],
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is False
 
@@ -1243,38 +1275,38 @@ class TestIsTerminalAnnotationAdd:
 
     def test_title_present_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'title': 'x'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     # -- negative: unrecognized kwargs fail closed (robustness amendment) ---
 
     def test_unrecognized_future_kwarg_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'owner': 'alice'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'owner': 'alice'},
         ) is False
 
     # -- negative: non-x_ metadata keys --------------------------------------
 
     def test_mixed_with_load_bearing_files_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1, 'files': ['a/b.py']}},
+            {'metadata': {'x_foo': 1, 'files': ['a/b.py']}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_with_done_provenance_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1, 'done_provenance': {'kind': 'merged'}}},
+            {'metadata': {'x_foo': 1, 'done_provenance': {'kind': 'merged'}}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_possible_scope_mismatch_alone_is_false(self):
         """Clearable but non-x_ — the add predicate is x_-only. Clearing
         possible_scope_mismatch is is_terminal_annotation_clear's job."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_arbitrary_non_x_key_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     # -- negative: non-merge modes -------------------------------------------
@@ -1287,15 +1319,21 @@ class TestIsTerminalAnnotationAdd:
             },
         ) is False
 
-    def test_append_true_additive_is_false(self):
+    def test_metadata_mode_additive_is_false(self):
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'append': True},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'additive'},
         ) is False
 
-    def test_append_false_replace_is_false(self):
+    def test_a_missing_metadata_mode_is_false(self):
+        """Fails closed: only an explicit metadata_mode='merge' counts as merge."""
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': {'x_foo': 1}}) is False
+
+    def test_merge_with_text_mode_replace_present_is_true(self):
+        """The tool forwards text_mode on every call; its default does not disqualify."""
         assert recon_write_policy.is_terminal_annotation_add(
-            {'metadata': {'x_foo': 1}, 'append': False},
-        ) is False
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'text_mode': 'replace'},
+        ) is True
+
 
     # -- negative: absent / empty / unparseable metadata ---------------------
 
@@ -1303,19 +1341,19 @@ class TestIsTerminalAnnotationAdd:
         assert recon_write_policy.is_terminal_annotation_add({}) is False
 
     def test_metadata_none_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': None}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': None, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_empty_dict_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': {}}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': {}, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_non_dict_int_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': 42}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': 42, 'metadata_mode': 'merge'}) is False
 
     def test_metadata_json_list_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': '[1,2]'}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': '[1,2]', 'metadata_mode': 'merge'}) is False
 
     def test_metadata_unparseable_string_is_false(self):
-        assert recon_write_policy.is_terminal_annotation_add({'metadata': 'not json'}) is False
+        assert recon_write_policy.is_terminal_annotation_add({'metadata': 'not json', 'metadata_mode': 'merge'}) is False
 
 
 # ---------------------------------------------------------------------------
@@ -1334,12 +1372,12 @@ class TestIsTerminalAnnotationExempt:
 
     def test_clear_only_payload_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'possible_scope_mismatch': None}},
+            {'metadata': {'possible_scope_mismatch': None}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_add_only_payload_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1}},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_mixed_clearable_and_x_keys_is_false(self):
@@ -1349,17 +1387,17 @@ class TestIsTerminalAnnotationExempt:
         this is the one case a naive "each key is clearable-or-x_" helper
         would get wrong (see review discussion, task 2695 amendment)."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'possible_scope_mismatch': None, 'x_foo': 1}},
+            {'metadata': {'possible_scope_mismatch': None, 'x_foo': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_neither_clearable_nor_x_is_false(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'arbitrary': 1}},
+            {'metadata': {'arbitrary': 1}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_disqualifying_kwarg_is_false(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1}, 'title': 'x'},
+            {'metadata': {'x_foo': 1}, 'metadata_mode': 'merge', 'title': 'x'},
         ) is False
 
     def test_metadata_absent_is_false(self):
@@ -1369,7 +1407,7 @@ class TestIsTerminalAnnotationExempt:
 
     def test_add_plus_causation_id_is_true(self):
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'x_foo': 1, '_causation_id': 'run-1'}},
+            {'metadata': {'x_foo': 1, '_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is True
 
     def test_clear_plus_causation_id_is_true(self):
@@ -1378,7 +1416,7 @@ class TestIsTerminalAnnotationExempt:
                 'metadata': {
                     'possible_scope_mismatch': None,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is True
 
@@ -1386,7 +1424,7 @@ class TestIsTerminalAnnotationExempt:
         """A bare tracing co-key with no real annotation content is a pure
         trace no-op and must stay rejected on a terminal task."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': {'_causation_id': 'run-1'}},
+            {'metadata': {'_causation_id': 'run-1'}, 'metadata_mode': 'merge'},
         ) is False
 
     def test_mixed_clearable_and_x_and_causation_id_is_false(self):
@@ -1399,7 +1437,7 @@ class TestIsTerminalAnnotationExempt:
                     'possible_scope_mismatch': None,
                     'x_foo': 1,
                     '_causation_id': 'run-1',
-                },
+                }, 'metadata_mode': 'merge',
             },
         ) is False
 
@@ -1411,13 +1449,13 @@ class TestIsTerminalAnnotationExempt:
         coercion, so the stripping applies identically regardless of
         whether metadata arrived as a dict or a JSON string."""
         assert recon_write_policy.is_terminal_annotation_exempt(
-            {'metadata': '{"x_foo": 1, "_causation_id": "run-1"}'},
+            {'metadata': '{"x_foo": 1, "_causation_id": "run-1"}', 'metadata_mode': 'merge'},
         ) is True
 
     def test_unreadable_metadata_is_false_and_logs_one_census_line(self, caplog):
         with caplog.at_level(logging.WARNING):
             assert recon_write_policy.is_terminal_annotation_exempt(
-                {'metadata': '{not json'},
+                {'metadata': '{not json', 'metadata_mode': 'merge'},
             ) is False
         source = 'recon_write_policy.terminal_annotation_merge'
         assert len(census_lines(caplog, source)) == 1
@@ -1568,7 +1606,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1593,7 +1631,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
             metadata={
                 'possible_scope_mismatch': None,
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1608,7 +1646,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             title='x',
             agent_id=AGENT_ID,
         )
@@ -1622,7 +1660,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'arbitrary_key': 1},
+            metadata={'arbitrary_key': 1}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1651,7 +1689,7 @@ class TestInterceptorUpdateTaskAnnotationClearBoundary:
 
         await interceptor.update_task(
             '1', '/project',
-            metadata={'possible_scope_mismatch': None},
+            metadata={'possible_scope_mismatch': None}, metadata_mode='merge',
             agent_id=None,
         )
 
@@ -1677,7 +1715,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
             metadata={
                 'x_refile_superseded_by': 'task-2431',
                 'x_reopen_abandoned_reason': 'superseded',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1700,7 +1738,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
                 'x_refile_superseded_by': '2673',
                 'x_reopen_abandoned_reason': 'superseded',
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1722,7 +1760,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
                 'x_reopen_abandoned_reason': 'superseded',
                 '_causation_id': '06f2658a-474a-476c-9cf3-232d76e9ffb9',
                 'files': ['a/b.py'],
-            },
+            }, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1737,7 +1775,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1},
+            metadata={'x_foo': 1}, metadata_mode='merge',
             title='x',
             agent_id=AGENT_ID,
         )
@@ -1753,7 +1791,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         result = await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1, 'files': ['a/b.py']},
+            metadata={'x_foo': 1, 'files': ['a/b.py']}, metadata_mode='merge',
             agent_id=AGENT_ID,
         )
 
@@ -1768,7 +1806,7 @@ class TestInterceptorUpdateTaskXAnnotationAddBoundary:
 
         await interceptor.update_task(
             '1', '/project',
-            metadata={'x_foo': 1},
+            metadata={'x_foo': 1}, metadata_mode='merge',
             agent_id=None,
         )
 
@@ -2650,53 +2688,57 @@ class TestGate2PendingAwaitingDependency:
 
     @pytest.mark.asyncio
     async def test_dispatch_claim_racing_a_rule_6_cancel_is_refused_at_the_terminal_exit_gate(
-        self, interceptor, taskmaster, monkeypatch,
+        self, reconciler, event_buffer, tmp_path, monkeypatch,
     ):
         """The dispatch write rides set_task_status under _write_lock, so a dispatch
-        that raced a rule-6 recon cancel is refused at the terminal-exit gate rather
-        than overwriting it."""
-        row = _task_8162(dependencies=[9739])
-        written: list[str] = []
-        entered = asyncio.Event()
-        released = asyncio.Event()
+        that raced a rule-6 recon cancel is refused by the backend's transition
+        verdict (task 9248) rather than overwriting it. Real backend; only the
+        blocking dependency read is wrapped."""
+        root = str(tmp_path)
+        backend = SqliteTaskBackend(TaskmasterConfig(project_root=root))
+        await backend.start()
+        try:
+            dependency = (await backend.add_task(project_root=root, title='dependency'))['id']
+            await backend.set_task_status(dependency, 'in-progress', root, actor=ActorClass.HUMAN)
+            target = (await backend.add_task(
+                project_root=root, title='target', dependencies=str(dependency),
+                metadata=json.dumps({'task_kind': 'normal'}),
+            ))['id']
+            entered = asyncio.Event()
+            released = asyncio.Event()
+            read_statuses = backend.get_statuses_raw
 
-        async def get_task(*args, **kwargs):
-            return dict(row)
+            async def statuses(project_root, tag=None, ids=None):
+                if ids is not None:
+                    entered.set()
+                    await released.wait()
+                return await read_statuses(project_root, tag=tag, ids=ids)
 
-        async def write_status(task_id, status, *args, **kwargs):
-            row['status'] = status
-            written.append(status)
-            return {'success': True}
+            monkeypatch.setattr(backend, 'get_statuses_raw', statuses)
+            self._force_orchestrator_live(monkeypatch)
+            interceptor = TaskInterceptor(backend, reconciler, event_buffer)
 
-        async def statuses(project_root, tag=None, ids=None):
-            if ids is None:
-                return {}  # the cancel-children gate's project-wide read
-            entered.set()
-            await released.wait()
-            return {'9739': 'in-progress'}
+            recon = asyncio.create_task(
+                interceptor.set_task_status(target, 'cancelled', root, agent_id=AGENT_ID),
+            )
+            await entered.wait()
+            claim = asyncio.create_task(interceptor.set_task_status(
+                target, 'in-progress', root,
+                claimant_run_id=f'run-{target}',
+                heartbeat_at=_heartbeat(_FRESH_HEARTBEAT),
+                agent_id='orchestrator',  # ORCHESTRATOR_MCP_IDENTITY
+            ))
+            for _ in range(50):
+                await asyncio.sleep(0)
+            released.set()
+            recon_result, claim_result = await asyncio.gather(recon, claim)
 
-        taskmaster.get_task = AsyncMock(side_effect=get_task)
-        taskmaster.set_task_status = AsyncMock(side_effect=write_status)
-        taskmaster.set_status_and_stamp_audit = AsyncMock(side_effect=write_status)
-        taskmaster.get_statuses_raw = AsyncMock(side_effect=statuses)
-        self._force_orchestrator_live(monkeypatch)
-
-        recon = asyncio.create_task(self._cancel(interceptor))
-        await entered.wait()
-        claim = asyncio.create_task(interceptor.set_task_status(
-            '8162', 'in-progress', '/project',
-            claimant_run_id='run-8162',
-            heartbeat_at=_heartbeat(_FRESH_HEARTBEAT),
-            agent_id='orchestrator',  # ORCHESTRATOR_MCP_IDENTITY
-        ))
-        for _ in range(50):
-            await asyncio.sleep(0)
-        released.set()
-        recon_result, claim_result = await asyncio.gather(recon, claim)
-
-        assert recon_result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
-        assert claim_result.get('error') == 'terminal_exit_rejected'
-        assert written == ['cancelled']
+            assert recon_result.get('error_type') != 'ReconLiveWorkflowWriteRejected'
+            assert 'error' not in recon_result, recon_result
+            assert claim_result.get('error') == 'terminal_exit_rejected', claim_result
+            assert (await backend.get_statuses(root))[target] == 'cancelled'
+        finally:
+            await backend.close()
 
     # --- cross-project external_deps at the interceptor seam (task 8599) ---
 
@@ -3256,7 +3298,7 @@ class TestInterceptorUpdateTaskStaleSnapshotBoundary:
         )
 
         result = await interceptor.update_task(
-            '1', '/project', metadata={'snapshot_status': 'pending'}, agent_id=AGENT_ID,
+            '1', '/project', metadata={'snapshot_status': 'pending'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
         assert result.get('error_type') == 'ReconStaleSnapshotRejected'
@@ -3269,7 +3311,7 @@ class TestInterceptorUpdateTaskStaleSnapshotBoundary:
         )
 
         await interceptor.update_task(
-            '1', '/project', metadata={'snapshot_status': 'in-progress'}, agent_id=AGENT_ID,
+            '1', '/project', metadata={'snapshot_status': 'in-progress'}, metadata_mode='merge', agent_id=AGENT_ID,
         )
 
         taskmaster.update_task.assert_awaited_once()

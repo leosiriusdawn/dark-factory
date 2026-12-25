@@ -16,9 +16,10 @@ from __future__ import annotations
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock
 
 import pytest
+from shared.project_layout import park_eviction_requests_db
 
 from fused_memory.server.tools import create_mcp_server
 
@@ -59,12 +60,8 @@ def mcp_server(memory_service):
 
 
 def _db_path(project_root: str | Path) -> Path:
-    """Return the canonical park_eviction_requests.db path for a project_root.
-
-    Mirrors _park_eviction_db_path in tools.py — same resolved path the
-    scheduler drain opens when looking for rows to consume.
-    """
-    return Path(project_root).resolve() / 'data' / 'orchestrator' / 'park_eviction_requests.db'
+    """Return the park_eviction_requests.db path the tool and the scheduler drain open."""
+    return park_eviction_requests_db(Path(project_root).resolve())
 
 
 def _open_db(project_root: str | Path) -> sqlite3.Connection:
@@ -299,26 +296,20 @@ async def test_request_park_eviction_noncanonical_project_root(tmp_path, mcp_ser
 
 @pytest.mark.asyncio
 async def test_request_park_eviction_db_error(tmp_path, mcp_server):
-    """A DB-open failure returns an error dict; the exception is not propagated.
+    """A store failure returns an error dict; the exception is not propagated.
 
-    The tool's except-branch is an explicit part of the return contract
-    (returns {'error': ..., 'error_type': ...}); this test confirms it is
-    exercised and that the exception does not bubble up as an unhandled error.
+    ``<root>/data/orchestrator`` is a regular FILE, so the store cannot create
+    its directory.  The tool's error contract ({'error': ..., 'error_type': ...})
+    must hold and no DB may exist.
     """
-    injected = RuntimeError('simulated DB open failure')
+    (tmp_path / 'data').mkdir()
+    (tmp_path / 'data' / 'orchestrator').write_text('not a directory')
 
-    with patch(
-        'fused_memory.server.tools._open_park_eviction_db',
-        side_effect=injected,
-    ):
-        result = await mcp_server._tool_manager.call_tool(
-            'request_park_eviction',
-            {'task_id': '7', 'project_root': str(tmp_path)},
-        )
+    result = await mcp_server._tool_manager.call_tool(
+        'request_park_eviction',
+        {'task_id': '7', 'project_root': str(tmp_path)},
+    )
 
     assert 'error' in result, f'expected error key in result, got {result!r}'
     assert 'error_type' in result, f'expected error_type key in result, got {result!r}'
-    # No row should have been written since the DB open itself failed.
-    assert _row_count(tmp_path) == 0, (
-        'expected 0 rows after DB-open failure, found rows'
-    )
+    assert not _db_path(tmp_path).exists()

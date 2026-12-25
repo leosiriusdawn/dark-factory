@@ -1,6 +1,6 @@
 """The names in the per-project cgroup topology: the slice name rule's builder and
-recogniser (one systemd slice level per project id) and the daemon's subgroup
-inside its service.
+recogniser (one systemd slice level per project id), the daemon's subgroup and
+the agent children inside its service.
 
 Contract: docs/cgroup-slice-topology.md.
 """
@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import re
 
-__all__ = ['DAEMON_SUBGROUP', 'is_project_slice_name', 'project_slice_name']
+__all__ = ['AGENT_CHILD_PREFIX', 'DAEMON_SUBGROUP', 'is_project_slice_name', 'project_slice_name']
 
 DAEMON_SUBGROUP = 'daemon'
+AGENT_CHILD_PREFIX = 'agent-'
 
 _SLICE_ALPHABET = 'a-z0-9_'
 _SLICE_PREFIX = 'df-'

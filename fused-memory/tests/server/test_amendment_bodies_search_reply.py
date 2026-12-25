@@ -19,13 +19,10 @@ import pytest
 from _pre_7518_digest import PRE_7518_DIGEST_CHARS
 from pydantic_core import to_jsonable_python
 
+from fused_memory.memory_metadata import AMENDMENT_KIND
 from fused_memory.models.enums import MemoryCategory, SourceStore
 from fused_memory.models.memory import MemoryResult
-from fused_memory.server.grouped_read import (
-    AMENDMENT_KIND,
-    AMENDMENT_LIST_CAP,
-    DEFAULT_AMENDMENT_TEXT_CHARS,
-)
+from fused_memory.server.grouped_read import AMENDMENT_LIST_CAP, DEFAULT_AMENDMENT_TEXT_CHARS
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.services.memory_reads import SearchResults
 

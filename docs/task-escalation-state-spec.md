@@ -390,7 +390,7 @@ against code on 2026-10-26 (task 6082).
   write escalates via `_escalate_cascade_status_rejection` (pinned by
   `orchestrator/tests/test_harness_infra_resume_truthful.py`).
 - **E6 — blast-radius requeue pending-write failure**
-  (`scheduler.py:7024-7037`): held in-memory locks make the row read as
+  (`scheduler.py::Scheduler.handle_blast_radius_expansion`): held in-memory locks make the row read as
   actively-held → LEAVE until restart; the "next reconcile cycle"
   comment is false. Partly closed by task 6051 (spawned from θ's review;
   not a PRD leaf): `scheduler.py::Scheduler.handle_blast_radius_expansion`
@@ -402,13 +402,18 @@ against code on 2026-10-26 (task 6082).
   (`orchestrator/src/orchestrator/workflow.py::TaskWorkflow._apply_revalidation_skip`)
   now exits through `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._requeue_on_lock_conflict`
   like the other plan-boundary consumers, instead of falling through to
-  the architect. Still open: the
-  scheduler keeps its locks "for reconcile to recover", but
-  `harness.py::Harness._run_slot`'s exit releases them anyway
-  (`SlotLease.release` → `Scheduler.release`). The row is left
-  `(in-progress, NULL claimant)`, an ordinary strand for the stranded
-  sweep rather than the actively-held LEAVE described above. Task 5735
-  owns making that contract explicit.
+  the architect. Closed by task 5735: the scheduler no longer promises
+  to keep its locks. Both not-applied arms release through
+  `Scheduler.release` after the attempted pending write, so a dead-write
+  row is left `(in-progress, NULL claimant)`, an ordinary crash-shaped
+  strand for the stranded sweep (`exit_contract.py` relaxation 2).
+  Holding the locks instead would keep the task in
+  `Scheduler.held_task_ids()` and `Scheduler.is_actively_held`: the
+  claimant lease (`claimant_lease.py::ClaimantLease`) would keep stamping
+  the row, the stranded sweep would read it as a live claimant, and
+  nothing else releases those locks. Every acquire-failure requeue now
+  leaves a `blast_radius_requeue` event whose `repended` field tells the
+  two arms apart.
 - **E7 — the recovery veto is `bool(open)` at any level/severity**,
   five hand-rolled copies (task_ground_truth `_shape`; harness
   `:5560`; scheduler `:5719`; harness `:11759`+`:11373`), silent at

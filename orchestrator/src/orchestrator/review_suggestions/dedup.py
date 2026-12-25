@@ -31,7 +31,7 @@ def sha256_16(data: str) -> str:
 
     * ``fused-memory/src/fused_memory/middleware/curator_types.py::CandidateTask.payload_hash``
       — curator decision-cache key; combine-on-combine drift guard.
-    * ``fused-memory/src/fused_memory/middleware/candidate_key.py::compute_candidate_key``
+    * ``fused-memory/src/fused_memory/utils/candidate_key.py::compute_candidate_key``
       — the task "sameness" key; ``TaskCurator._normalize_key`` delegates to it
       for the R3 pre-LLM short-circuit.
     * ``fused-memory/src/fused_memory/middleware/followup_packing.py::_sha256_16``

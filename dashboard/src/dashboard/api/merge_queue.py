@@ -20,9 +20,10 @@ import asyncio
 import httpx
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
+from shared.project_layout import runs_db
 
 from dashboard.api.clock import app_clock
-from dashboard.api.window import _parse_window, with_window
+from dashboard.api.window import parse_window, with_window
 from dashboard.config import DashboardConfig
 from dashboard.data import redux_api
 from dashboard.data.db import DbPool
@@ -37,7 +38,6 @@ from dashboard.data.merge_queue import (
     resolve_verifying_now,
 )
 from dashboard.data.metrics import get_merge_active_series
-from dashboard.data.task_activity import RUNS_DB
 from dashboard.data.task_lookup import lookup_tasks
 from dashboard.project_dbs import roots_without_file
 
@@ -46,17 +46,17 @@ router = APIRouter()
 
 async def _project_runs_dbs(config: DashboardConfig, pool: DbPool) -> list[ProjectRunsDb]:
     """Each known root's runs.db, its path derived once for the pool's connection and the landing read."""
-    stores = [(str(root), root / RUNS_DB) for root in config.all_project_roots]
+    stores = [(str(root), runs_db(root)) for root in config.all_project_roots]
     return [ProjectRunsDb(label, await pool.get(path), path) for label, path in stores]
 
 
 @router.get('/api/v2/dashboard/merge-queue')
 async def api_merge_queue(request: Request) -> JSONResponse:
-    """MERGE_QUEUE — per-project depth/attempts/recent/in_queue/train_throughput/landing_rate/chains/verifying_now."""
+    """MERGE_QUEUE — per-project depth/attempts/recent/in_queue/train_throughput/landing_rate/chains/verifies/verifying_now."""
     config: DashboardConfig = request.app.state.config
     labels = config.project_labels
     pool: DbPool = request.app.state.db
-    window = _parse_window(request.query_params)
+    window = parse_window(request.query_params)
     clock = app_clock(request.app)
     render_at = clock()
 
@@ -67,7 +67,7 @@ async def api_merge_queue(request: Request) -> JSONResponse:
             project_dbs,
             hours=window.days * 24,
             now=render_at,
-            runs_db_absent=roots_without_file(config, RUNS_DB),
+            runs_db_absent=roots_without_file(config, runs_db),
         ),
         get_merge_halt_status(http_client, config.escalation_urls),
         fetch_live_merge_queues(http_client, config.escalation_urls, now=render_at),

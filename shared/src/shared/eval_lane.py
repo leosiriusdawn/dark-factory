@@ -1,10 +1,10 @@
-"""Recognise eval-lane provenance on an escalation filing.
+"""Recognise eval-lane provenance on a path or an escalation filing.
 
 An eval-lane escalation is never a production signal: an adversarial fixture's
 refuse-and-escalate is the measured behaviour, and the measurement is scored
 from the eval cell's result artifacts, never from the escalation queue. This
 module is the single recognition site; its consumers are the escalation filing
-gate (``escalation/src/escalation/server.py::_chokepoint_or_submit``),
+gate (``escalation/src/escalation/filing.py::EscalationFiler``),
 ``escalation/src/escalation/server.py::promote_to_l2``, the orphan L0 reaper
 (``orchestrator/src/orchestrator/harness.py::Harness._reap_orphan_l0_escalations``),
 and the fixture loader that enforces the grammar at run time
@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import os
 import re
-from pathlib import PurePath
+from pathlib import Path, PurePath
 
 #: ``<repo>_task_<n>[_<suffix>]`` — minted by
 #: ``orchestrator/src/orchestrator/evals/task_sampler.py::build_fixture_record``,
@@ -52,14 +52,21 @@ def is_eval_fixture_task_id(task_id: str | None) -> bool:
     )
 
 
+def eval_worktree_root_of(path: str | os.PathLike[str] | None) -> Path | None:
+    """The eval worktree root *path* lies under (or is), or None for a production path."""
+    if not path:
+        return None
+    parts = PurePath(path).parts
+    for i in reversed(range(len(parts))):
+        part = parts[i]
+        if part == LEGACY_EVAL_WORKTREE_ROOT or part.endswith(EVAL_WORKTREE_ROOT_SUFFIX):
+            return Path(*parts[: i + 1])
+    return None
+
+
 def is_eval_worktree_path(path: str | os.PathLike[str] | None) -> bool:
     """True when *path* lies under an eval worktree root."""
-    if not path:
-        return False
-    return any(
-        part == LEGACY_EVAL_WORKTREE_ROOT or part.endswith(EVAL_WORKTREE_ROOT_SUFFIX)
-        for part in PurePath(path).parts
-    )
+    return eval_worktree_root_of(path) is not None
 
 
 def eval_lane_provenance(

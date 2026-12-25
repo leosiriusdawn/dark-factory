@@ -34,9 +34,13 @@ from fused_memory.maintenance.link_heal_store import (
     PointScroller,
     parse_record_time,
 )
-from fused_memory.memory_metadata import FILE_LINKS_KEY, TASK_LINKS_KEY, declaration
+from fused_memory.memory_metadata import (
+    FILE_LINKS_KEY,
+    TASK_LINKS_KEY,
+    child_parent_id,
+    declaration,
+)
 from fused_memory.models.scope import Scope
-from fused_memory.server.grouped_read import child_parent_id
 from fused_memory.utils.referent_resolution import Declaration, Relation, qualified_referent
 
 logger = logging.getLogger(__name__)

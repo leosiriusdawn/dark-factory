@@ -47,7 +47,7 @@ _REWRITE = {
     'title': 'Harden the retry loop',
     'description': 'Both retry-loop follow-ups as one task.',
     'details': '- surface the timeout\n- back off between attempts',
-    'files_to_modify': ['src/app/retry.py'],
+    'files': ['src/app/retry.py'],
     'priority': 'low',
 }
 _BATCH_ROLE = 'task_curator_batch'

@@ -300,7 +300,7 @@ class TestStewardArmConfig:
         assert config.max_turns == 60
         assert config.role is RoleUnderTest.STEWARD
         assert cost_basis_of(config) is CostBasis.METERED
-        assert candidate_has_credentials(config)
+        assert candidate_has_credentials(config, chatgpt_login=True)
 
     @pytest.mark.parametrize('shape', list(ShadowShape), ids=lambda s: s.value)
     def test_only_the_steward_shape_admits_an_arm(self, shape):

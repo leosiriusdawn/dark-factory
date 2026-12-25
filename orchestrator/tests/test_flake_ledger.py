@@ -1137,9 +1137,10 @@ class TestRecordFlakeOccurrence:
         assert _rows(db_path, 'SELECT COUNT(*) AS n FROM flake_occurrence')[0]['n'] == 1
 
 
-class TestOccurrenceEvidenceInDetail:
-    """A suppression's per-test evidence lands in that test's row's ``detail``; a row
-    with no evidence keeps today's bytes."""
+class TestOccurrenceDetail:
+    """A suppression's per-test evidence lands in that test's row's ``detail``, and an
+    offline-lane suppression's ``command`` in every row's (task 14537); a row with
+    neither keeps today's bytes."""
 
     A = 'tests/test_a.py::test_one'
     B = 'tests/test_a.py::test_two'
@@ -1248,6 +1249,61 @@ class TestOccurrenceEvidenceInDetail:
 
         assert self._details(db_path) == {self.A: '{}', self.B: '{}'}
         assert 'evidence' in caplog.text
+
+    def test_an_unknown_test_row_names_its_command(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import UNKNOWN_TEST_ID, FlakeVerdict, record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression(
+            verdict=FlakeVerdict.unconfirmable,
+            test_ids=(),
+            unconfirmable_reason='confirm_exited_nonzero_naming_no_test',
+            call_site='offline_lane',
+            command='verify-cache-report',
+        )
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        details = self._details(db_path)
+        assert list(details) == [UNKNOWN_TEST_ID]
+        assert json.loads(details[UNKNOWN_TEST_ID]) == {
+            'unconfirmable_reason': 'confirm_exited_nonzero_naming_no_test',
+            'command': 'verify-cache-report',
+        }
+
+    def test_every_per_test_row_names_its_command_beside_its_evidence(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression(
+            test_ids=(self.A, self.B),
+            call_site='offline_lane',
+            evidence={self.A: self._evidence()},
+            command='integration',
+        )
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        details = {test_id: json.loads(d) for test_id, d in self._details(db_path).items()}
+        assert details == {
+            self.A: {
+                'command': 'integration',
+                'evidence': {
+                    'kind': 'failed',
+                    'first_line': 'AssertionError: 1 != 2',
+                    'record_dir': '/records/p1',
+                },
+            },
+            self.B: {'command': 'integration'},
+        }
+
+    def test_a_suppression_without_a_command_keeps_todays_bytes(self, tmp_path: Path) -> None:
+        from orchestrator.flake_ledger import record_flake_occurrence
+
+        db_path = tmp_path / 'runs.db'
+        s = _suppression()
+        assert s.command is None
+        record_flake_occurrence(db_path, 'dark_factory', s, merge_sha=None, task_id=None)
+
+        assert self._details(db_path) == {self.A: '{}'}
 
 
 class TestRecordFlakeOccurrenceIdempotence:

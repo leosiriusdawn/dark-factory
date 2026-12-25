@@ -7,15 +7,16 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from shared.scheduler_state import SchedulerStateSnapshot
+from shared.pin_vocab import OverrideSource
+from shared.scheduler_overrides import OverrideRow, OverrideStore
+from shared.scheduler_state import PinQueueEntry, SchedulerStateSnapshot
 
-from orchestrator.overrides import OverrideRow, OverrideSource, OverrideStore
 from orchestrator.scheduler_priority_lookup import (
     PAUSED_PIN_REFRESH_SECS,
     LookupPins,
     PinsInForce,
     combine_priority,
-    last_written_tiers,
+    read_last_written,
 )
 from orchestrator.task_priority import PINNED, TaskPriority
 
@@ -57,17 +58,23 @@ def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
     return [r for r in caplog.records if r.levelno == logging.WARNING]
 
 
-class TestLastWrittenTiers:
+class TestReadLastWritten:
+    """The start-up read of scheduler_state.json: base tiers and the last tick's pin reach (PRD 6.2)."""
 
     def test_no_path_reads_nothing(self) -> None:
-        assert last_written_tiers(None) == {}
+        last = read_last_written(None)
+        assert last.base_tiers == {}
+        assert last.pin_reach.orders == {}
 
     def test_a_missing_file_reads_nothing_silently(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture,
     ) -> None:
         caplog.set_level(logging.WARNING)
 
-        assert last_written_tiers(tmp_path / 'absent.json') == {}
+        last = read_last_written(tmp_path / 'absent.json')
+
+        assert last.base_tiers == {}
+        assert last.pin_reach.orders == {}
         assert _warnings(caplog) == []
 
     @pytest.mark.parametrize('content', [
@@ -75,6 +82,7 @@ class TestLastWrittenTiers:
         b'{"effective_priorities": ["not", "a", "map"]}',
         b'{"effective_priorities": {"P": "\xff"}}',
         b'{"effective_priorities": ' + b'1' * 5000 + b'}',
+        b'{"pin_orders": {"A": "two"}}',
     ])
     def test_an_unreadable_snapshot_reads_nothing_and_warns(
         self, tmp_path: Path, caplog: pytest.LogCaptureFixture, content: bytes,
@@ -83,16 +91,52 @@ class TestLastWrittenTiers:
         path.write_bytes(content)
         caplog.set_level(logging.WARNING)
 
-        assert last_written_tiers(path) == {}
+        last = read_last_written(path)
+
+        assert last.base_tiers == {}
+        assert last.pin_reach.orders == {}
         assert len(_warnings(caplog)) == 1
 
-    def test_a_pinned_entry_is_no_base_tier(self, tmp_path: Path) -> None:
+    def test_base_tiers_and_the_pin_reach_are_restored(self, tmp_path: Path) -> None:
+        path = tmp_path / 'scheduler_state.json'
+        path.write_text(json.dumps(SchedulerStateSnapshot(
+            effective_priorities={'A': PINNED, 'B': PINNED, 'Q': 'low'},
+            pin_orders={'A': 2, 'B': 2},
+            base_tiers={'A': 'low', 'B': 'polish', 'Q': 'low'},
+            pin_queue=(PinQueueEntry(task_id='B', order=2),),
+        ).to_json()))
+
+        last = read_last_written(path)
+
+        assert last.base_tiers == {'A': 'low', 'B': 'polish', 'Q': 'low'}
+        assert last.pin_reach.inherited('A') == 2
+        assert last.pin_reach.inherited('B') is None
+        assert last.pin_reach.inherited('Q') is None
+
+    def test_a_stored_pin_with_no_order_counts_as_zero(self, tmp_path: Path) -> None:
+        path = tmp_path / 'scheduler_state.json'
+        path.write_text(json.dumps(SchedulerStateSnapshot(
+            effective_priorities={'A': PINNED, 'B': PINNED},
+            pin_orders={'A': 0, 'B': 0},
+            base_tiers={'A': 'low', 'B': 'low'},
+            pin_queue=(PinQueueEntry(task_id='B', order=None),),
+        ).to_json()))
+
+        last = read_last_written(path)
+
+        assert last.pin_reach.inherited('B') is None
+        assert last.pin_reach.inherited('A') == 0
+
+    def test_an_older_snapshot_restores_base_tiers_from_effective_priorities(self, tmp_path: Path) -> None:
         path = tmp_path / 'scheduler_state.json'
         path.write_text(json.dumps(SchedulerStateSnapshot(
             effective_priorities={'P': PINNED, 'Q': 'low'},
         ).to_json()))
 
-        assert last_written_tiers(path) == {'Q': 'low'}
+        last = read_last_written(path)
+
+        assert last.base_tiers == {'Q': 'low'}
+        assert last.pin_reach.orders == {}
 
 
 class TestPinsInForce:
@@ -158,6 +202,53 @@ class TestCombinePriority:
         assert combine_priority('U', 'high', None) == TaskPriority(
             tier='high', pinned=None, base_tier='high',
         )
+
+    def test_an_inherited_pin_reads_pinned_with_its_order_but_not_own_pinned(self) -> None:
+        pins = PinsInForce(orders={'B': 2}, automatic=frozenset())
+
+        assert combine_priority('A', 'low', pins, inherited=2) == TaskPriority(
+            tier=PINNED, pinned=False, base_tier='low', pin_order=2, automatic_pin=False,
+        )
+
+    def test_a_smaller_inherited_order_beats_the_tasks_own_pin(self) -> None:
+        pins = PinsInForce(orders={'P': 5}, automatic=frozenset())
+
+        assert combine_priority('P', 'low', pins, inherited=2) == TaskPriority(
+            tier=PINNED, pinned=True, base_tier='low', pin_order=2,
+        )
+
+    def test_an_own_smaller_pin_beats_an_inherited_order(self) -> None:
+        pins = PinsInForce(orders={'P': 1}, automatic=frozenset())
+
+        assert combine_priority('P', 'low', pins, inherited=4).pin_order == 1
+
+    def test_an_own_automatic_pin_stays_automatic_with_no_inherited_order(self) -> None:
+        pins = PinsInForce(orders={'W': 7}, automatic=frozenset({'W'}))
+
+        assert combine_priority('W', 'low', pins, inherited=None).automatic_pin is True
+
+    def test_a_smaller_inherited_order_makes_an_automatic_pin_not_automatic(self) -> None:
+        pins = PinsInForce(orders={'W': 7}, automatic=frozenset({'W'}))
+
+        assert combine_priority('W', 'low', pins, inherited=3) == TaskPriority(
+            tier=PINNED, pinned=True, base_tier='low', pin_order=3, automatic_pin=False,
+        )
+
+    def test_unknown_pins_with_an_inherited_order_read_pinned_with_pinned_unknown(self) -> None:
+        assert combine_priority('A', 'low', None, inherited=2) == TaskPriority(
+            tier=PINNED, pinned=None, base_tier='low', pin_order=2,
+        )
+
+    @pytest.mark.parametrize(('task_id', 'base', 'pins'), [
+        ('W', 'low', PinsInForce(orders={'W': 3}, automatic=frozenset({'W'}))),
+        ('P', 'low', PinsInForce(orders={'P': 3}, automatic=frozenset())),
+        ('U', 'high', PinsInForce(orders={'P': 3}, automatic=frozenset())),
+        ('U', 'high', None),
+    ])
+    def test_no_inherited_order_leaves_every_answer_unchanged(
+        self, task_id: str, base: str, pins: PinsInForce | None,
+    ) -> None:
+        assert combine_priority(task_id, base, pins, inherited=None) == combine_priority(task_id, base, pins)
 
     def test_lookup_pins_answers_as_combine_priority_over_its_pin_map(self, tmp_path: Path) -> None:
         store = OverrideStore(tmp_path / 'overrides.db')

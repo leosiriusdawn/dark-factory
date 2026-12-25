@@ -13,6 +13,7 @@ import contextlib
 import functools
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import (
     AsyncIterator,
@@ -25,7 +26,7 @@ from collections.abc import (
 )
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Any, cast, overload
+from typing import Any, Final, cast, overload
 
 import aiosqlite
 from shared.async_sqlite_base import (
@@ -36,6 +37,7 @@ from shared.async_sqlite_base import (
     connect_daemon,
 )
 from shared.cancel_dispositions import CANCEL_REASON_KEY
+from shared.declared_files import DECLARED_FILES_KEY, declared_files, refuse_retired_files_key
 from shared.defects import (
     DEFECT_TEST_RETIREMENTS_METADATA_KEY,
     DEFECTS_METADATA_KEY,
@@ -56,11 +58,19 @@ from shared.task_metadata import (
     apply_migrations,
     parse_metadata,
 )
-from shared.task_metadata_wire import coerce_task_metadata
+from shared.task_metadata_wire import (
+    MUTATING_UPDATE_FIELDS,
+    MetadataMode,
+    TextMode,
+    coerce_task_metadata,
+    replace_only_offenders,
+    write_modes,
+)
 from shared.task_statuses import TERMINAL, TaskStatus
 from shared.task_store_schema import TASK_STORE_DDL
 from shared.task_tags import DEFAULT_TAG
 from shared.task_timestamp import format_task_timestamp
+from shared.task_transitions import ActorClass, TransitionVerdict, transition_verdict
 
 from fused_memory.backends.defect_records import (
     DEFECT_RECORD_KEYS,
@@ -91,13 +101,16 @@ from fused_memory.backends.task_backend_errors import (
     DependencyCycle,
     DoneProvenanceWriteAuthorityError,
     DuplicateCandidateKeyError,
+    IllegalTransitionError,
     LegacyCancelReasonRefusedError,
     MetadataNotAnObjectError,
     MetadataTooDeepError,
     NoFieldsToUpdateError,
+    StatusCensusUnavailable,
     StatusWriteAuthorityError,
     TaskmasterError,
     TaskNotFoundError,
+    refuse_pinned_priority,
 )
 from fused_memory.backends.task_backend_types import (
     AddTaskResult,
@@ -128,12 +141,12 @@ from fused_memory.backends.task_rows_sql import (
     task_rows_query,
 )
 from fused_memory.backends.task_text_markup_gate import refuse_leaked_task_text
-from fused_memory.config.schema import TaskmasterConfig
-from fused_memory.middleware.candidate_key import compute_candidate_key
-from fused_memory.middleware.candidate_key_escalation import (
+from fused_memory.config.schema import TaskmasterConfig, TaskStatusConfig
+from fused_memory.escalators.candidate_key_escalation import (
     emit_residual_candidate_key_escalation,
 )
 from fused_memory.models.scope import resolve_project_id
+from fused_memory.utils.candidate_key import compute_candidate_key
 from fused_memory.utils.stage_trace import mark_stage
 
 logger = logging.getLogger(__name__)
@@ -208,8 +221,8 @@ _UNSET = object()
 _VALID_STATUSES: frozenset[TaskStatus] = frozenset(TaskStatus)
 
 # `SchemaWarning.code` values that `_validate_metadata_on_write`'s enforce-mode
-# gate (below) must NOT treat as fatal when deciding whether an incoming-key
-# warning re-triggers whole-blob validation. `unknown_key` is the ONLY code
+# gate (below) must NOT raise for, even on a key the write changes.
+# `unknown_key` is the ONLY code
 # `parse_metadata(..., enforce=True)` never actually raises on: `TaskMetadata`
 # has `model_config = ConfigDict(extra='allow')`, so an unrecognised top-level
 # key is accepted into the model and its `unknown_key` warning is emitted only
@@ -345,40 +358,18 @@ def _format_task_id(task_id: int) -> str:
     return str(task_id)
 
 
-_CANDIDATE_KEY_FILE_KEYS: tuple[str, ...] = ('files', 'files_to_modify')
-"""The metadata keys ``candidate_key`` reads files from, in precedence order (:func:`_files_for_key`)."""
+def _candidate_key_of(title: str | None, metadata_raw: str | None) -> str | None:
+    """The ``candidate_key`` of a row titled *title* whose metadata wire value is *metadata_raw*.
 
-
-def _files_for_key(metadata_raw: str | None) -> list[Any]:
-    """Extract the files list used for ``candidate_key`` computation from a
-    metadata JSON string.
-
-    Single owner of the "parse metadata JSON → prefer ``files``, fall back
-    to ``files_to_modify``, else ``[]``" precedence (Open Q #5: different
-    producers use either key). Every candidate_key computation site —
-    ``add_task`` / ``update_task`` (in-flight call args) and
-    ``_migrate_v2_to_v3`` (already-persisted rows) — calls this instead of
-    hand-mirroring the block, so a future change to the precedence lands in
-    exactly one place instead of three.
-
-    Defensive: a missing/``None``/malformed-JSON/non-dict ``metadata_raw``,
-    or a non-list value under either key, all yield ``[]`` rather than
-    raising — key computation must never be the reason an insert/update/
-    migration fails. (``compute_candidate_key`` further filters non-``str``
-    entries out of whatever list this returns.)
+    The files half is :func:`shared.declared_files.declared_files`, the one
+    reader of a task's declared files, over the silently resolved blob
+    (:func:`shared.task_metadata_wire.coerce_task_metadata`): absent,
+    malformed or non-object metadata declares nothing, so key computation is
+    never the reason an insert, update or migration fails. Every key site
+    (``add_task``, ``update_task``'s recompute, ``_migrate_v2_to_v3``'s
+    backfill and ``_classify_residual_group``) calls this.
     """
-    if not metadata_raw:
-        return []
-    try:
-        parsed = json.loads(metadata_raw)
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(parsed, dict):
-        return []
-    raw_files = next(
-        (parsed[key] for key in _CANDIDATE_KEY_FILE_KEYS if parsed.get(key) is not None), None,
-    )
-    return raw_files if isinstance(raw_files, list) else []
+    return compute_candidate_key(title, declared_files(coerce_task_metadata(metadata_raw)))
 
 
 async def _migrate(
@@ -595,7 +586,7 @@ async def _migrate_v2_to_v3(conn: aiosqlite.Connection) -> None:
     # first read after connection-open.
     updates: list[tuple[str, str, int]] = []
     for row in await cursor.fetchall():
-        candidate_key = compute_candidate_key(row['title'], _files_for_key(row['metadata']))
+        candidate_key = _candidate_key_of(row['title'], row['metadata'])
         if candidate_key is not None:
             updates.append((candidate_key, row['tag'], row['id']))
     if updates:
@@ -666,7 +657,7 @@ def _classify_residual_group(
     """
     stored_key = rows[0]['candidate_key']
     if any(
-        compute_candidate_key(row['title'], _files_for_key(row['metadata'])) != stored_key
+        _candidate_key_of(row['title'], row['metadata']) != stored_key
         for row in rows
     ):
         return ('flag', 'title_divergent')
@@ -1009,6 +1000,44 @@ async def _task_row_columns(conn: aiosqlite.Connection) -> tuple[str, ...]:
     return tuple(column for column in TASK_COLUMNS if column in present)
 
 
+CANDIDATE_KEY_SCOPE_SQL: Final[str] = "status != 'cancelled'"
+"""The rows a live ``candidate_key`` must be unique among, within one tag.
+
+The survivor lookups (:func:`_raise_if_candidate_key_survivor`) read it, and the
+live ``ux_tasks_candidate_key`` index must carry exactly it
+(:func:`_check_candidate_key_index_scope`). The migrations keep their own
+literal predicates: changing this constant needs a new migration that rebuilds
+the index.
+"""
+
+_CANDIDATE_KEY_INDEX_WHERE: Final[str] = f'candidate_key IS NOT NULL AND {CANDIDATE_KEY_SCOPE_SQL}'
+
+
+class CandidateKeyIndexScopeError(RuntimeError):
+    """The live ``ux_tasks_candidate_key`` WHERE clause is not the survivor scope.
+
+    Raised at write-connection bring-up, so a store whose index and survivor
+    lookups disagree about which rows are unique is refused, not served.
+    """
+
+
+def _check_candidate_key_index_scope(index_sql: str) -> None:
+    """Raise :class:`CandidateKeyIndexScopeError` unless *index_sql*'s WHERE clause is the scope.
+
+    Whitespace runs compare as one space, because SQLite keeps the CREATE
+    INDEX text as written and a store's statement may be split across lines.
+    """
+    parts = re.split(r'\bWHERE\b', index_sql, maxsplit=1, flags=re.IGNORECASE)
+    live = ' '.join(parts[1].split()) if len(parts) == 2 else ''
+    if live != _CANDIDATE_KEY_INDEX_WHERE:
+        raise CandidateKeyIndexScopeError(
+            f'ux_tasks_candidate_key has WHERE clause {live!r}, expected '
+            f'{_CANDIDATE_KEY_INDEX_WHERE!r}: the survivor lookups and the index '
+            'would disagree about which rows are unique. A narrowed or widened '
+            'scope needs a new migration that rebuilds the index.'
+        )
+
+
 async def _candidate_key_index_present(conn: aiosqlite.Connection) -> bool:
     """True iff the ``ux_tasks_candidate_key`` partial UNIQUE index exists on ``tasks``.
 
@@ -1027,11 +1056,22 @@ async def _candidate_key_index_present(conn: aiosqlite.Connection) -> bool:
     ``SqliteTaskBackend._candidate_key_index_cache`` (which
     ``reaudit_candidate_key_index`` refreshes from ``user_version`` after a
     live rebuild, without calling this) and reused by the write
-    paths so a hot add_task/update_task loop doesn't re-run ``PRAGMA
-    index_list`` on every call.
+    paths so a hot add_task/update_task loop doesn't re-read the schema on
+    every call.
+
+    A present index must carry the survivor scope: its WHERE clause is
+    checked by :func:`_check_candidate_key_index_scope`, which raises
+    :class:`CandidateKeyIndexScopeError` rather than report a mismatched
+    index present (D9a).
     """
-    index_rows = await (await conn.execute('PRAGMA index_list(tasks)')).fetchall()
-    return any(row[1] == 'ux_tasks_candidate_key' for row in index_rows)
+    rows = await conn.execute_fetchall(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'ux_tasks_candidate_key'",
+    )
+    rows = list(rows)
+    if not rows:
+        return False
+    _check_candidate_key_index_scope(rows[0][0])
+    return True
 
 
 def _usable_timestamp(value: Any) -> bool:
@@ -1325,7 +1365,7 @@ def stamp_pending_since(
     except (TypeError, ValueError):
         # TypeError is the non-str/bytes arm (measured: a dict raises "the JSON
         # object must be str, bytes or bytearray"). Caught for the same reason
-        # :func:`_merge_metadata` and :func:`_files_for_key` catch it, and
+        # :func:`_merge_metadata` catches it, and
         # because ``add_task`` feeds this helper the return of
         # :func:`strip_machine_authored_metadata` — which deliberately tolerates
         # a dict and hands one straight back. Without this arm the "NEVER
@@ -1503,13 +1543,10 @@ def carry_machine_authored_metadata(stored: Mapping[str, Any], incoming: dict) -
 def _emit_schema_warning(task_id: int, warning: SchemaWarning) -> None:
     """Emit the write-boundary census line for one :class:`SchemaWarning`.
 
-    One WARNING line per warning ``parse_metadata`` returns — this is not
-    scoped to warn-mode. In warn-mode every violation surfaces this way
-    (``parse_metadata`` never raises there). In enforce-mode, only non-fatal
-    warnings that ``parse_metadata`` returns *without* raising still reach
-    here (e.g. ``unknown_key`` on an otherwise-valid blob); violations that
-    raise (invalid fields, invariant breaches, unparseable JSON) never do,
-    because the caller's ``_write_unit`` rolls back before this is called. The
+    One WARNING line per warning ``parse_metadata`` returns, in both modes:
+    :meth:`SqliteTaskBackend._validate_metadata_on_write` logs every warning
+    first and only then, under enforcement, raises for a fatal one, so a
+    refused write still leaves its census lines. The
     literal token ``task_metadata.schema_warning`` is what the enforce-gate
     census greps for in the fused-memory journal (PRD §1/§5) — it is
     deliberately distinct from the ``_warn_malformed_metadata_once``
@@ -1709,6 +1746,45 @@ def _metadata_lookup_row(
 
 _ReadAll = Callable[[str, Iterable[Any]], Awaitable[Iterable[aiosqlite.Row]]]
 """Run one SELECT and return every row: ``AtomicConnection.read_all`` or ``execute_fetchall``."""
+
+
+def _is_unique_violation(exc: sqlite3.IntegrityError) -> bool:
+    """True iff *exc* is a UNIQUE index violation (not PRIMARY KEY, NOT NULL, CHECK ...)."""
+    return exc.sqlite_errorname == 'SQLITE_CONSTRAINT_UNIQUE'
+
+
+async def _raise_if_candidate_key_survivor(
+    read_all: _ReadAll,
+    *,
+    tag: str,
+    candidate_key: str,
+    exclude_id: int | None = None,
+    cause: BaseException | None = None,
+) -> None:
+    """Raise :class:`DuplicateCandidateKeyError` naming the in-scope survivor, if one exists.
+
+    The survivor is the lowest-id row of *tag* with *candidate_key* inside
+    :data:`CANDIDATE_KEY_SCOPE_SQL`, other than *exclude_id*. Returns when
+    there is none: a pre-write guard then goes on to write, and an except
+    site re-raises its own error unchanged. *cause* is chained as the
+    raised error's ``__cause__``.
+    """
+    sql = (
+        'SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? '
+        f'AND {CANDIDATE_KEY_SCOPE_SQL}'
+    )
+    params: list[Any] = [tag, candidate_key]
+    if exclude_id is not None:
+        sql += ' AND id != ?'
+        params.append(exclude_id)
+    rows = list(await read_all(sql + ' ORDER BY id LIMIT 1', params))
+    if rows:
+        raise DuplicateCandidateKeyError(
+            existing_id=rows[0]['id'],
+            existing_status=rows[0]['status'],
+            tag=tag,
+            candidate_key=candidate_key,
+        ) from cause
 
 
 def _int_task_ids(ids: Iterable[str]) -> list[int]:
@@ -2005,6 +2081,7 @@ class SqliteTaskBackend:
         config: TaskmasterConfig | None = None,
         *,
         task_metadata_enforce: bool = False,
+        task_status: TaskStatusConfig | None = None,
         residual_dup_escalation_cb: Any = None,
     ) -> None:
         self.config = config
@@ -2014,6 +2091,11 @@ class SqliteTaskBackend:
         # True is enforce-mode — the same violation raises and the write is
         # rolled back. See config.schema.TaskMetadataConfig.
         self._task_metadata_enforce = task_metadata_enforce
+        # RED-TIER / restart-only (task 9248): whether an edge outside the
+        # actor's Table A set is refused (True) or only logged (False). A
+        # terminal exit without a reopen reason is refused either way. None
+        # means the schema default, so TaskStatusConfig stays its one home.
+        self._enforce_transitions = (task_status or TaskStatusConfig()).enforce_transitions
         # Injectable escalation seam for the v3->v4 migration's residual-dup
         # skip path (fm-task-dedup W8 task A2) — defaults to the production
         # helper so escalations fire without any server wiring; tests inject
@@ -2216,22 +2298,32 @@ class SqliteTaskBackend:
             db_path = tasks_db(project_root)
             await asyncio.to_thread(db_path.parent.mkdir, parents=True, exist_ok=True)
             conn = await connect_daemon(str(db_path))
-            conn.row_factory = aiosqlite.Row
-            await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)
-            await conn.execute('PRAGMA foreign_keys=OFF')
-            await conn.executescript(TASK_STORE_DDL)
-            await conn.commit()
-            await _migrate(
-                conn,
-                project_root=project_root,
-                residual_dup_escalation_cb=self._residual_dup_escalation_cb,
-            )
-            # Cache once per project_root — see the field docstring in
-            # __init__ for why this is safe to compute a single time here
-            # rather than on every claimant write.
-            self._claimant_columns_cache[project_root] = await _claimant_columns_present(conn)
-            self._task_row_columns_cache[project_root] = await _task_row_columns(conn)
-            self._candidate_key_index_cache[project_root] = await _candidate_key_index_present(conn)
+            try:
+                conn.row_factory = aiosqlite.Row
+                await apply_full_durability_pragmas(conn, busy_timeout_ms=5000)
+                await conn.execute('PRAGMA foreign_keys=OFF')
+                await conn.executescript(TASK_STORE_DDL)
+                await conn.commit()
+                await _migrate(
+                    conn,
+                    project_root=project_root,
+                    residual_dup_escalation_cb=self._residual_dup_escalation_cb,
+                )
+                # Cache once per project_root — see the field docstring in
+                # __init__ for why this is safe to compute a single time here
+                # rather than on every claimant write.
+                claimant_columns = await _claimant_columns_present(conn)
+                task_row_columns = await _task_row_columns(conn)
+                # Raises CandidateKeyIndexScopeError for a mismatched index (D9a).
+                index_present = await _candidate_key_index_present(conn)
+            except BaseException:
+                # A refused or failed bring-up leaks no connection.
+                with contextlib.suppress(Exception):
+                    await conn.close()
+                raise
+            self._claimant_columns_cache[project_root] = claimant_columns
+            self._task_row_columns_cache[project_root] = task_row_columns
+            self._candidate_key_index_cache[project_root] = index_present
             access = AtomicConnection(conn)
             self._write_accesses[project_root] = access
             logger.info('SqliteTaskBackend opened %s', db_path)
@@ -2675,6 +2767,7 @@ class SqliteTaskBackend:
     async def get_statuses_fresh(
         self,
         project_root: str,
+        *,
         ids: list[str] | None = None,
         tag: str | None = None,
     ) -> dict[str, str]:
@@ -2698,13 +2791,13 @@ class SqliteTaskBackend:
         with the reads it checks cannot fail that way, whichever connection
         those reads use.
 
-        Fails open to ``{}`` on any error (including a not-yet-created DB
-        file) — this is a best-effort freshness upgrade for a cross-check,
-        never a reason to raise into the reconciliation cycle. Contrast
-        :meth:`get_statuses_raw`, which must propagate errors rather than
-        fail open — see its docstring's "Snapshot consistency" note for the
-        related caveat about reading it alongside :meth:`get_task`/
-        :meth:`get_tasks`.
+        Never answers an empty census for a failure: a missing DB file raises
+        :class:`StatusCensusUnavailable` (``store_absent``, and the store is
+        never created), and any error opening or reading it raises
+        ``read_failed`` chained from that error. The caller skips the census
+        and logs. :meth:`get_statuses_raw` likewise propagates errors — see
+        its docstring's "Snapshot consistency" note for the related caveat
+        about reading it alongside :meth:`get_task`/:meth:`get_tasks`.
 
         Args:
             project_root: Absolute path to the project root.
@@ -2713,30 +2806,26 @@ class SqliteTaskBackend:
             tag: Tag context; defaults to ``DEFAULT_TAG`` when ``None``.
 
         Returns:
-            ``{str(id): status}`` mapping; ``{}`` if the DB file does not
-            exist yet or the read fails for any reason.
+            ``{str(id): status}`` mapping; ``{}`` only for a store that
+            really holds no matching rows.
+
+        Raises:
+            StatusCensusUnavailable: the store is absent or could not be read.
         """
         db_path = tasks_db(project_root)
         if not await asyncio.to_thread(db_path.exists):
-            return {}
-        # conn is opened *inside* the try (not before it) so that a failure
-        # to even open the dedicated connection — e.g. a permission error,
-        # disk I/O failure, or corrupt file — also fails open to {} per the
-        # "any error" contract documented above, instead of propagating.
+            raise StatusCensusUnavailable(project_root, db_path, 'store_absent')
+        # conn is opened inside the try so that a failure to even open the
+        # dedicated connection (a permission error, disk I/O failure, corrupt
+        # file) is a read_failed census too, not a bare error.
         conn: aiosqlite.Connection | None = None
         try:
             conn = await connect_daemon(str(db_path), isolation_level=None)
             await apply_wal_pragmas(conn, busy_timeout_ms=5000)
             conn.row_factory = aiosqlite.Row
             return await _read_status_map(conn.execute_fetchall, tag or DEFAULT_TAG, ids)
-        except Exception:
-            logger.warning(
-                "get_statuses_fresh: failing open to {} for project_root=%r "
-                "after error reading fresh status census",
-                project_root,
-                exc_info=True,
-            )
-            return {}
+        except Exception as exc:
+            raise StatusCensusUnavailable(project_root, db_path, 'read_failed') from exc
         finally:
             if conn is not None:
                 with contextlib.suppress(Exception):
@@ -2807,6 +2896,9 @@ class SqliteTaskBackend:
         tid: int,
         task_id: str,
         status: str,
+        old_status: str,
+        actor: ActorClass,
+        reopen_reason: str | None,
         row_candidate_key: str | None,
         claimant_run_id: str | None,
         heartbeat_at: str | None,
@@ -2837,7 +2929,27 @@ class SqliteTaskBackend:
 
         Does not mutate the caller's ``set_columns``/``set_values`` lists —
         the claimant tri-state columns are appended to local copies.
+
+        The one enforcement point of the status-transition verdict (task
+        9248): before the ``UPDATE`` it judges ``old_status -> status`` for
+        ``actor`` with :func:`shared.task_transitions.transition_verdict`,
+        where ``old_status`` is the row the caller read inside this same
+        ``_write_unit``. A refusing verdict raises
+        :class:`IllegalTransitionError`, which rolls the unit back so nothing
+        is written; an edge refused only under enforcement logs an
+        ``illegal_transition would-reject`` WARNING and the write proceeds.
         """
+        verdict = transition_verdict(
+            old_status, status, actor,
+            reopen_reason=reopen_reason, enforce=self._enforce_transitions,
+        )
+        if verdict.refuses:
+            raise IllegalTransitionError(task_id, old_status, status, actor, verdict)
+        if verdict is TransitionVerdict.UNENFORCED_ILLEGAL_EDGE:
+            logger.warning(
+                'illegal_transition would-reject %s->%s actor=%s task_id=%s',
+                old_status, status, actor, task_id,
+            )
         # Copy rather than append in place: callers build these lists fresh
         # per call today, but the helper should not rely on that — mutating
         # caller-owned lists in place is a surprising contract for a shared
@@ -2865,29 +2977,20 @@ class SqliteTaskBackend:
                 conn, set_columns, set_values, tag, tid,
             )
         except sqlite3.IntegrityError as exc:
-            # Only the candidate_key partial UNIQUE index is mapped to a
-            # typed collision (mirrors add_task's collision mapping); any
-            # other integrity violation is unrelated and re-raised
-            # untouched. Reachable via the narrow un-cancel path (see
-            # set_task_status's docstring). Nothing in this transaction has
-            # been written yet when this is the first write statement, so
-            # this survivor lookup sees the same state a post-rollback read
-            # would (this row's own candidate_key/status are unaffected,
-            # having never been applied).
-            if row_candidate_key is None or 'candidate_key' not in str(exc):
+            # A UNIQUE violation with an in-scope survivor is a typed
+            # collision (mirrors add_task's mapping); anything else,
+            # survivorless UNIQUE included, propagates unchanged (D9).
+            # Reachable via the narrow un-cancel path (see set_task_status's
+            # docstring). Nothing in this transaction has been written yet
+            # when this is the first write statement, so this survivor
+            # lookup sees the same state a post-rollback read would.
+            if row_candidate_key is None or not _is_unique_violation(exc):
                 raise
-            survivor_cursor = await conn.execute(
-                "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                "AND status != 'cancelled' ORDER BY id LIMIT 1",
-                (tag, row_candidate_key),
+            await _raise_if_candidate_key_survivor(
+                conn.execute_fetchall, tag=tag, candidate_key=row_candidate_key,
+                cause=exc,
             )
-            survivor = await survivor_cursor.fetchone()
-            raise DuplicateCandidateKeyError(
-                existing_id=survivor['id'] if survivor is not None else None,
-                existing_status=survivor['status'] if survivor is not None else None,
-                tag=tag,
-                candidate_key=row_candidate_key,
-            ) from exc
+            raise
 
         verify_cursor = await conn.execute(
             'SELECT status FROM tasks WHERE tag = ? AND id = ?', (tag, tid),
@@ -2909,6 +3012,8 @@ class SqliteTaskBackend:
         project_root: str,
         tag: str | None = None,
         *,
+        actor: ActorClass,
+        reopen_reason: str | None = None,
         claimant_run_id: str | None = _UNSET,  # type: ignore[assignment]
         heartbeat_at: str | None = _UNSET,  # type: ignore[assignment]
         pending_since_now: str | None = None,
@@ -2921,6 +3026,11 @@ class SqliteTaskBackend:
         plain status change must never wipe a live claimant. Fails safe
         (WARNING, status-only write, no error) when the claimant columns are
         absent from a not-yet-migrated connection.
+
+        ``actor`` is the writer the transition verdict judges, and
+        ``reopen_reason`` is what lets a write leave ``done``/``cancelled``;
+        a refused verdict raises :class:`IllegalTransitionError` and writes
+        nothing (see :meth:`_write_status_and_verify`).
 
         Raises :class:`DuplicateCandidateKeyError` (fm-task-dedup W8 task A2
         review amendment) instead of letting a raw ``sqlite3.IntegrityError``
@@ -3008,6 +3118,9 @@ class SqliteTaskBackend:
                     tid=tid,
                     task_id=task_id,
                     status=status,
+                    old_status=old_status,
+                    actor=actor,
+                    reopen_reason=reopen_reason,
                     row_candidate_key=row_candidate_key,
                     claimant_run_id=claimant_run_id,
                     heartbeat_at=heartbeat_at,
@@ -3034,6 +3147,8 @@ class SqliteTaskBackend:
         tag: str | None = None,
         *,
         audit_fields: dict,
+        actor: ActorClass,
+        reopen_reason: str | None = None,
         clear_keys: frozenset[str] = frozenset(),
         claimant_run_id: str | None = _UNSET,  # type: ignore[assignment]
         heartbeat_at: str | None = _UNSET,  # type: ignore[assignment]
@@ -3057,8 +3172,11 @@ class SqliteTaskBackend:
         AND updates the status column in a SINGLE ``UPDATE`` inside ONE
         ``_write_unit`` — both commit or both roll back.
 
-        Reuses the same claimant tri-state handling and IntegrityError ->
-        DuplicateCandidateKeyError collision mapping as :meth:`set_task_status`.
+        Reuses the same claimant tri-state handling, IntegrityError ->
+        DuplicateCandidateKeyError collision mapping and transition verdict
+        (``actor``, ``reopen_reason``) as :meth:`set_task_status`. The
+        verdict reads only ``reopen_reason``, never a ``reopen_reason`` key
+        inside ``audit_fields``.
 
         Post-write read-back verify (task 2649, requirement #3): ``newStatus``
         is re-SELECTed from the row after the ``UPDATE``, never a fabricated
@@ -3081,9 +3199,9 @@ class SqliteTaskBackend:
         :meth:`set_task_status` for why the interceptor's CSV branch passes
         one value for a whole batch.
 
-        Deliberately NOT declared on :class:`TaskBackendProtocol` — mirrors
-        :meth:`stamp_audit_metadata`, kept off the 12-method contract so
-        other callers do not treat it as sanctioned public surface.
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`, so other callers do not treat it as
+        sanctioned public surface.
         """
         if unclearable := clear_keys - _STATUS_CLEARABLE_KEYS:
             raise ValueError(
@@ -3160,6 +3278,9 @@ class SqliteTaskBackend:
                     tid=tid,
                     task_id=task_id,
                     status=status,
+                    old_status=old_status,
+                    actor=actor,
+                    reopen_reason=reopen_reason,
                     row_candidate_key=row_candidate_key,
                     claimant_run_id=claimant_run_id,
                     heartbeat_at=heartbeat_at,
@@ -3349,62 +3470,40 @@ class SqliteTaskBackend:
 
     async def _validate_metadata_on_write(
         self,
-        metadata: str | None,
+        metadata: object,
         *,
         project_root: str,
         tag: str,
         task_id: int,
         incoming_keys: set[str] | None = None,
     ) -> None:
-        """Validate a ``metadata`` JSON blob at the add_task/update_task write boundary.
+        """Validate a write's whole ``metadata`` blob (JSON text or decoded dict) in one parse.
 
-        Always parses once in warn-mode (``enforce=False``) so every
-        :class:`SchemaWarning` the blob produces — including ones that would
-        otherwise raise — is logged as one ``task_metadata.schema_warning``
-        census line (unchanged census behaviour).
-
-        In enforce-mode, a second, authoritative pass decides whether to
-        raise. ``incoming_keys`` — the top-level keys the CURRENT write
-        changes (``None`` means "unknown/whole-blob", e.g.
-        ``add_task``, which enforces every field) — scopes the raise to
-        findings the write is responsible for (task 2401): a warning whose
-        ``field`` is in ``incoming_keys``, or the whole-blob sentinel
-        (:data:`_WHOLE_METADATA_FIELD`, always fatal), re-triggers validation
-        with ``enforce=True`` so the authentic ``ValidationError`` /
-        ``ValueError`` / ``TypeError`` propagates uncaught — the caller's
-        ``_write_unit`` rolls back. This tolerates an untouched legacy field (e.g. a
-        pre-existing ``done_provenance`` missing the now-required ``kind``)
-        rather than blocking every future write to the row. An incoming-key
-        warning only opens this gate when its code is genuinely fatal (i.e.
-        not in :data:`_NON_FATAL_WRITE_WARNING_CODES`): an ``unknown_key``
-        warning is never fatal under ``enforce=True`` (``TaskMetadata``
-        accepts unrecognised top-level keys via ``extra='allow'``), so a
-        patch whose OWN keys are themselves unrecognised (e.g. a
-        reconciliation sidecar patch) must not, by itself, re-trigger
-        whole-blob validation and trip over an untouched fatal field
-        elsewhere in the row (task 2405).
-
-        ``project_root``/``tag`` are accepted but not yet read by this method
-        — the census line only carries ``task_id``/field/error. They mirror
-        ``_warn_malformed_metadata_once``'s ``(project_root, tag, task_id)``
-        triple so a future write-side census enrichment (e.g. scoping/dedup
-        by project) can use them without changing either call site's
-        signature.
+        Every :class:`SchemaWarning` is logged as one
+        ``task_metadata.schema_warning`` census line, in both modes. Under
+        enforcement the first fatal finding in scope is raised as the
+        exception ``enforce=True`` would raise for it (``ValidationError``,
+        ``ValueError`` or ``TypeError``), so the caller's ``_write_unit``
+        rolls back. In scope: every finding when ``incoming_keys`` is None
+        (``add_task``), else the whole-blob sentinel
+        (:data:`_WHOLE_METADATA_FIELD`) and the keys this write changes, so
+        an untouched legacy field never locks its row (tasks 2401, 5281).
+        ``unknown_key`` is never fatal (:data:`_NON_FATAL_WRITE_WARNING_CODES`).
+        ``project_root``/``tag`` are not read yet.
         """
         _, warnings = parse_metadata(metadata, direction='write', enforce=False)
         for warning in warnings:
             _emit_schema_warning(task_id, warning)
-        if self._task_metadata_enforce and warnings:
-            if incoming_keys is None:
-                should_reraise = True
-            else:
-                should_reraise = any(
-                    (w.field == _WHOLE_METADATA_FIELD or w.field in incoming_keys)
-                    and w.code not in _NON_FATAL_WRITE_WARNING_CODES
-                    for w in warnings
-                )
-            if should_reraise:
-                parse_metadata(metadata, direction='write', enforce=True)
+        if not self._task_metadata_enforce:
+            return
+        for warning in warnings:
+            in_scope = (
+                incoming_keys is None
+                or warning.field == _WHOLE_METADATA_FIELD
+                or warning.field in incoming_keys
+            )
+            if in_scope and warning.code not in _NON_FATAL_WRITE_WARNING_CODES:
+                raise warning.enforced_as or ValueError(warning.message)
 
     async def add_task(
         self,
@@ -3427,6 +3526,9 @@ class SqliteTaskBackend:
         # The backstop for creators that bypass TaskInterceptor.submit_task;
         # an unreadable blob is left to _validate_metadata_on_write.
         require_creation_floor(coerce_task_metadata(metadata))
+        # 'pinned' is an effective-only tier, never a stored priority; this
+        # and update_task are the only writers of the priority column.
+        refuse_pinned_priority(priority, task_id=None)
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
         if status not in _VALID_STATUSES:
@@ -3452,12 +3554,11 @@ class SqliteTaskBackend:
         deps_list = _parse_dependency_list(dependencies)
 
         # candidate_key (fm-task-dedup W8 task A1): computed from title +
-        # metadata['files'] (via the shared ``_files_for_key`` extraction,
-        # which falls back to metadata['files_to_modify'] — Open Q #5:
-        # different producers use either key) on every insert. Defensive —
+        # metadata['files'] (declared_files, the one reader; the retired
+        # files_to_modify contributes nothing) on every insert. Defensive —
         # malformed/non-dict metadata yields an empty file list rather than
         # raising; the key must never be the reason an insert fails.
-        candidate_key = compute_candidate_key(title, _files_for_key(metadata))
+        candidate_key = _candidate_key_of(title, metadata)
 
         try:
             async with self._write_unit(project_root) as conn:
@@ -3542,19 +3643,9 @@ class SqliteTaskBackend:
                 if candidate_key is not None and not self._candidate_key_index_cache.get(
                     project_root, False,
                 ):
-                    guard_cursor = await conn.execute(
-                        "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                        "AND status != 'cancelled' ORDER BY id LIMIT 1",
-                        (tag, candidate_key),
+                    await _raise_if_candidate_key_survivor(
+                        conn.execute_fetchall, tag=tag, candidate_key=candidate_key,
                     )
-                    guard_row = await guard_cursor.fetchone()
-                    if guard_row is not None:
-                        raise DuplicateCandidateKeyError(
-                            existing_id=guard_row['id'],
-                            existing_status=guard_row['status'],
-                            tag=tag,
-                            candidate_key=candidate_key,
-                        )
 
                 await conn.execute(
                     """
@@ -3597,44 +3688,33 @@ class SqliteTaskBackend:
                 'message': f'Successfully added new task #{next_id}',
             }
         except sqlite3.IntegrityError as exc:
-            # Only the partial UNIQUE index on candidate_key is mapped to a
-            # typed collision — any other integrity violation (e.g. a PRIMARY
-            # KEY clash, which the id high-water allocation above should make
-            # unreachable) is unrelated and re-raised untouched. SQLite names
-            # the violated columns in the message ('UNIQUE constraint failed:
-            # tasks.tag, tasks.candidate_key'), and this is the only index
-            # that references candidate_key, so the substring check is
-            # unambiguous. A NULL candidate_key can never trip this index
-            # (the partial predicate excludes it), so it's checked first.
-            if candidate_key is None or 'candidate_key' not in str(exc):
+            # A typed collision needs a UNIQUE violation (by sqlite_errorname,
+            # never by message text) AND an in-scope survivor with this
+            # (tag, candidate_key). Anything else propagates unchanged (D9):
+            # a PRIMARY KEY clash, a NOT NULL, and a UNIQUE violation of some
+            # other index with no survivor. A NULL candidate_key can never
+            # trip the partial index, so it is checked first.
+            if candidate_key is None or not _is_unique_violation(exc):
                 raise
             # The write unit above has already rolled back the failed INSERT
-            # (zero orphan rows) by the time this except runs. Look up the
-            # surviving non-cancelled row with this (tag, candidate_key) in
-            # one atomic read over the same cached connection.
+            # (zero orphan rows) by the time this except runs, so the lookup
+            # is one atomic read over the same cached connection.
             access = await self._get_write_access(project_root)
-            survivor = await access.read_one(
-                "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                "AND status != 'cancelled' ORDER BY id LIMIT 1",
-                (tag, candidate_key),
+            await _raise_if_candidate_key_survivor(
+                access.read_all, tag=tag, candidate_key=candidate_key, cause=exc,
             )
-            raise DuplicateCandidateKeyError(
-                existing_id=survivor['id'] if survivor is not None else None,
-                existing_status=survivor['status'] if survivor is not None else None,
-                tag=tag,
-                candidate_key=candidate_key,
-            ) from exc
+            raise
 
     async def update_task(
         self,
         task_id: str,
         project_root: str,
         prompt: str | None = None,
-        metadata: str | None = None,
-        append: bool | None = None,
+        metadata: str | dict[str, Any] | None = None,
         tag: str | None = None,
         *,
-        metadata_mode: str | None = None,
+        metadata_mode: MetadataMode | None = None,
+        text_mode: TextMode = 'replace',
         title: str | None = None,
         description: str | None = None,
         details: str | None = None,
@@ -3644,7 +3724,7 @@ class SqliteTaskBackend:
     ) -> UpdateTaskResult:
         arguments_as_received = dict(
             task_id=task_id, project_root=project_root, prompt=prompt,
-            metadata=metadata, append=append, tag=tag, metadata_mode=metadata_mode,
+            metadata=metadata, tag=tag, metadata_mode=metadata_mode, text_mode=text_mode,
             title=title, description=description, details=details,
             priority=priority, status=status, dependencies=dependencies,
         )
@@ -3667,14 +3747,14 @@ class SqliteTaskBackend:
         # checks it inside the transaction below. The same floor, from the
         # same table (_PASSTHROUGH_ONLY_REFUSALS), covers the two defect
         # keys, whose only writers are declare_defect / record_defect_outcome. The gate reads the RAW
-        # metadata_mode because _resolve_metadata_mode can itself raise, and
-        # resolving first would change which error a bad call surfaces.
+        # metadata_mode: write_modes runs later, so a floor refusal outranks a mode refusal.
         # The status-owned keys (metadata.deferral, metadata.cancel_reason;
         # _STATUS_OWNED_REFUSALS) have their own floor,
         # _assert_status_owned_keys_unchanged, judged in-transaction against
         # the stored row in every mode; an unchanged echo passes.
         if status is not None:
             raise StatusWriteAuthorityError(task_id, status)
+        refuse_pinned_priority(priority, task_id=task_id)
         parsed_metadata: dict | None = None
         if metadata is not None:
             # _metadata_past_pre_connect_floors runs, in order, the
@@ -3709,60 +3789,24 @@ class SqliteTaskBackend:
                 _metadata_object_or_raise(metadata, task_id), task_id,
                 project_root=project_root, replace=metadata_mode == 'replace',
             )
-        # Third pre-connection floor: reject an append=True
-        # write aimed at a REPLACE-ONLY column. Placed here deliberately —
-        # after the two write-authority floors and BEFORE _resolve_metadata_mode
-        # and ensure_connected() — so the rejection precedes existence and
-        # connection errors, and so a call tripping BOTH this guard and
-        # _resolve_metadata_mode's merge+append carve-out surfaces the
-        # content-loss message rather than the metadata one (the description
-        # wipe is the hazard that was silent). Under metadata_mode='replace'
-        # the done_provenance half of the floors is the in-transaction
-        # passthrough check, which runs after this guard: a replace call
-        # tripping both surfaces AppendUnsupportedFieldError, and either way
-        # nothing is written. See
-        # sqlite_task_backend.py::_reject_append_on_replace_only_fields.
-        _reject_append_on_replace_only_fields(
-            append, title=title, description=description, priority=priority,
+        # Third pre-connection floor (task 4039): text_mode='append' aimed at a
+        # REPLACE-ONLY column. It precedes write_modes, the existence lookup
+        # and ensure_connected(), so the content-loss refusal is the one a
+        # caller sees; see _refuse_text_append_on_replace_only_fields.
+        _refuse_text_append_on_replace_only_fields(
+            text_mode, title=title, description=description, priority=priority,
             task_id=task_id,
         )
-        # How each field resolves against the current row:
-        # - ``title``/``description``/``priority`` are REPLACE-ONLY — a non-None
-        #   value overwrites the current row, and combining any of them with
-        #   ``append=True`` is REJECTED outright by the floor above (task 4039;
-        #   the pair used to be accepted silently and destroy authored prose,
-        #   four recorded live repros).
-        # - ``details`` honors ``append`` (concatenate) and otherwise replaces.
-        #   ``prompt`` is kept for backward compatibility: when no explicit
-        #   ``details`` is passed it feeds the details path with the same
-        #   append-or-replace semantics.
-        # - ``metadata`` keys off ``append``/``metadata_mode`` via
-        #   _resolve_metadata_mode.
-        # - ``dependencies`` is also replace-only but is deliberately NOT
-        #   covered by the task-4039 guard: the list is short, structurally
-        #   visible in ``get_task`` and cheap to re-derive, unlike the multi-KB
-        #   authored prose the repros destroyed. That is a decision, not an
-        #   oversight — widening the guard to a list-valued parameter with
-        #   different merge semantics is a separate call. Each new entry must
-        #   exist, must not be the task itself, and must not close a local
-        #   cycle (DependencyCycle, path named; qualified deps are not walked).
-        # Validate the metadata_mode VALUE unconditionally — a bad value should
-        # always raise immediately, even if no metadata is supplied in this
-        # call. But scope the bare-append=False rejection (the task-2180
-        # metadata-wipe guard inside _resolve_metadata_mode) to metadata-present
-        # writes via metadata_present: ``append`` ALSO independently drives the
-        # details/prompt-append path below, so a details-only
-        # update_task(details=..., append=False) with no metadata must NOT be
-        # rejected. Resolution is stored so the metadata block can reuse it
-        # without a second call (and to keep the single call-site clear).
-        resolved_mode = _resolve_metadata_mode(
-            metadata_mode, append, metadata_present=metadata is not None,
+        # Both write axes, resolved once: shared.task_metadata_wire::write_modes.
+        resolved_mode, resolved_text_mode = write_modes(
+            metadata_present=metadata is not None, metadata_mode=metadata_mode,
+            text_present=details is not None or prompt is not None, text_mode=text_mode,
         )
 
         # Last pre-connection floor (task 4867), after every refusal of a
         # supplied-but-wrong argument: with no mutating argument there is
-        # nothing to be wrong, and a bad ``status`` or ``metadata_mode`` is
-        # the more specific mistake to report. Before ensure_connected() so a
+        # nothing to be wrong, and a bad ``status`` or write mode is the more
+        # specific mistake to report. Before ensure_connected() so a
         # fieldless call never reaches the row, never bumps ``updated_at``.
         _refuse_update_with_no_mutating_field(task_id, arguments_as_received)
 
@@ -3801,42 +3845,20 @@ class SqliteTaskBackend:
             # NOTE: status is intentionally absent — the guard at the top of
             # this method unconditionally raises before reaching this point.
 
-            # details: explicit param wins over prompt. Both honor ``append``.
-            #
-            # ``append`` IS NOT SCOPED TO METADATA (task 4216). The same flag
-            # that selects the additive metadata merge also drives the
-            # ``details`` and ``prompt`` TEXT columns here: when the row
-            # already has a non-empty body, the write becomes
-            # ``existing + '\n\n' + new`` rather than a replacement.
-            #
-            # So a SINGLE update_task carrying BOTH a details rewrite and a
-            # metadata attach under ``append=True`` splits in two: the
-            # metadata half unions exactly as advertised while the details
-            # half is silently DUPLICATED, and the response still reads as a
-            # clean success. Callers wanting a details rewrite alongside a
-            # hints attach must SPLIT the call — a metadata-only write with
-            # ``append=True``, then a details-only write with ``append``
-            # OMITTED. Every clause above is pinned in
-            # tests/test_sqlite_task_backend.py — the ``details=`` spelling of
-            # the hazard by
-            # test_update_task_details_and_metadata_append_true_concatenates_details,
-            # the ``prompt=`` spelling by
-            # test_update_task_prompt_and_metadata_append_true_concatenates_details,
-            # and the split-call remedy by
-            # test_update_task_split_call_details_rewrite_leaves_one_body_and_unions_hints.
+            # details: explicit param wins over prompt; text_mode governs both.
             existing_details = row['details'] or ''
             new_details: str | None = None
             if details is not None:
                 new_details = (
                     f'{existing_details}\n\n{details}'
-                    if (append and existing_details) else details
+                    if (resolved_text_mode == 'append' and existing_details) else details
                 )
                 set_columns.append('details = ?')
                 set_values.append(new_details)
             elif prompt is not None:
                 new_details = (
                     f'{existing_details}\n\n{prompt}'
-                    if (append and existing_details) else prompt
+                    if (resolved_text_mode == 'append' and existing_details) else prompt
                 )
                 set_columns.append('details = ?')
                 set_values.append(new_details)
@@ -3850,7 +3872,7 @@ class SqliteTaskBackend:
             )
 
             new_metadata: str | None = None
-            if parsed_metadata is not None:
+            if parsed_metadata is not None and resolved_mode is not None:
                 new_metadata = await self._metadata_past_write_floors(
                     row['metadata'], parsed_metadata, resolved_mode,
                     project_root=project_root, tag=tag, task_id=tid, task_ref=task_id,
@@ -3868,9 +3890,7 @@ class SqliteTaskBackend:
             if title is not None or metadata is not None:
                 final_title = title if title is not None else row['title']
                 final_metadata_raw = new_metadata if metadata is not None else row['metadata']
-                new_candidate_key = compute_candidate_key(
-                    final_title, _files_for_key(final_metadata_raw),
-                )
+                new_candidate_key = _candidate_key_of(final_title, final_metadata_raw)
                 set_columns.append('candidate_key = ?')
                 set_values.append(new_candidate_key)
 
@@ -3892,19 +3912,10 @@ class SqliteTaskBackend:
                 if new_candidate_key is not None and not self._candidate_key_index_cache.get(
                     project_root, False,
                 ):
-                    guard_cursor = await conn.execute(
-                        "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                        "AND status != 'cancelled' AND id != ? ORDER BY id LIMIT 1",
-                        (tag, new_candidate_key, tid),
+                    await _raise_if_candidate_key_survivor(
+                        conn.execute_fetchall, tag=tag, candidate_key=new_candidate_key,
+                        exclude_id=tid,
                     )
-                    guard_row = await guard_cursor.fetchone()
-                    if guard_row is not None:
-                        raise DuplicateCandidateKeyError(
-                            existing_id=guard_row['id'],
-                            existing_status=guard_row['status'],
-                            tag=tag,
-                            candidate_key=new_candidate_key,
-                        )
 
             # updated_at always advances on a write that supplies a mutating
             # field, even one whose values equal the stored ones; a call that
@@ -3921,30 +3932,21 @@ class SqliteTaskBackend:
                     set_values,
                 )
             except sqlite3.IntegrityError as exc:
-                # Only the candidate_key partial UNIQUE index is mapped to a
-                # typed collision (mirrors add_task; fm-task-dedup W8 task A2
-                # review amendment); any other integrity violation is
-                # unrelated and re-raised untouched. Reachable only when this
-                # call recomputed candidate_key above (title/metadata
-                # touched) and the new key collides with another
-                # non-cancelled row of the same tag. Nothing in this
-                # transaction has been written yet — this is the first write
-                # statement — so this survivor lookup sees the same state a
-                # post-rollback read would.
-                if new_candidate_key is None or 'candidate_key' not in str(exc):
+                # A UNIQUE violation with an in-scope survivor is a typed
+                # collision (mirrors add_task); anything else, survivorless
+                # UNIQUE included, propagates unchanged (D9). Reachable only
+                # when this call recomputed candidate_key above
+                # (title/metadata touched). Nothing in this transaction has
+                # been written yet — this is the first write statement — so
+                # this survivor lookup sees the same state a post-rollback
+                # read would.
+                if new_candidate_key is None or not _is_unique_violation(exc):
                     raise
-                survivor_cursor = await conn.execute(
-                    "SELECT id, status FROM tasks WHERE tag = ? AND candidate_key = ? "
-                    "AND status != 'cancelled' ORDER BY id LIMIT 1",
-                    (tag, new_candidate_key),
+                await _raise_if_candidate_key_survivor(
+                    conn.execute_fetchall, tag=tag, candidate_key=new_candidate_key,
+                    cause=exc,
                 )
-                survivor = await survivor_cursor.fetchone()
-                raise DuplicateCandidateKeyError(
-                    existing_id=survivor['id'] if survivor is not None else None,
-                    existing_status=survivor['status'] if survivor is not None else None,
-                    tag=tag,
-                    candidate_key=new_candidate_key,
-                ) from exc
+                raise
 
             # Dependencies: replace-mode only. Empty list clears all deps.
             # Runs after the UPDATE above, the unit's first write, as the
@@ -4004,8 +4006,8 @@ class SqliteTaskBackend:
         *mode* is the resolved metadata mode. Runs on the caller's open write
         unit, so a refusal rolls the whole write back.
         """
-        # Strip reserved update_task call-flag key names (append,
-        # metadata_mode) from the INCOMING payload before merging —
+        # Strip reserved update_task call-flag key names
+        # (_RESERVED_METADATA_CONTROL_KEYS) from the INCOMING payload before merging —
         # a caller that conflates the call-flag with a metadata field
         # (task 2682) must not have the literal key persisted.
         incoming = _strip_reserved_control_keys(
@@ -4041,7 +4043,7 @@ class SqliteTaskBackend:
         written_blob = coerce_task_metadata(new_metadata)
         _assert_status_owned_keys_unchanged(stored_blob, parsed, written_blob, task_ref)
         await self._validate_metadata_on_write(
-            new_metadata, project_root=project_root, tag=tag, task_id=task_id,
+            written_blob, project_root=project_root, tag=tag, task_id=task_id,
             incoming_keys=_keys_changed_by_write(stored_blob, incoming, written_blob),
         )
         return new_metadata
@@ -4058,9 +4060,11 @@ class SqliteTaskBackend:
         Every payload passes update_task's pre-connect floors before the unit
         opens (:func:`_metadata_past_pre_connect_floors`), and each row its
         in-transaction floors inside it (:meth:`_metadata_past_write_floors`),
-        so a refusal anywhere in the batch rolls the whole unit back. ``files`` and
-        ``files_to_modify`` are refused rather than re-keyed: this writer does
-        not recompute ``candidate_key`` (:func:`_files_for_key`).
+        so a refusal anywhere in the batch rolls the whole unit back. A payload
+        carrying the retired ``files_to_modify`` is refused as retired
+        (:func:`shared.declared_files.refuse_retired_files_key`), and one
+        carrying ``files`` is refused rather than re-keyed: this writer does
+        not recompute ``candidate_key`` (:func:`_candidate_key_of`).
         """
         if not drops:
             return {}
@@ -4073,11 +4077,12 @@ class SqliteTaskBackend:
                     f'drop_edges_with_metadata: task {drop.task_id} is named twice in one batch',
                 )
             seen.add(drop.task_id)
+            refuse_retired_files_key(drop.metadata)
             payload = dict(drop.metadata)
-            if moved := sorted(payload.keys() & set(_CANDIDATE_KEY_FILE_KEYS)):
+            if DECLARED_FILES_KEY in payload:
                 raise ValueError(
                     f'drop_edges_with_metadata: the payload for task {drop.task_id} carries '
-                    f'{moved}, which candidate_key derives from',
+                    f'{[DECLARED_FILES_KEY]}, which candidate_key derives from',
                 )
             payloads.append(_metadata_past_pre_connect_floors(
                 payload, str(drop.task_id), project_root=project_root, replace=False,
@@ -4183,8 +4188,8 @@ class SqliteTaskBackend:
         keys, preserving every omitted sibling key (``memory_hints``, ``files``,
         ``external_deps``, ...) via ``_merge_metadata(mode='merge')``.
 
-        Deliberately NOT declared on :class:`TaskBackendProtocol` — keeping it
-        off the 12-method contract prevents other callers from treating it as
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`, so other callers do not treat it as
         sanctioned public surface.
         """
         tag = tag or DEFAULT_TAG
@@ -4249,8 +4254,8 @@ class SqliteTaskBackend:
         is answered ``stamped: False`` and nothing is written. Otherwise it merges the
         legacy record and any free text moved aside.
 
-        Deliberately NOT declared on :class:`TaskBackendProtocol`, like
-        :meth:`stamp_audit_metadata`: reachable only from :class:`TaskInterceptor`.
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`: reachable only from :class:`TaskInterceptor`.
         """
         await self.ensure_connected()
         tag = tag or DEFAULT_TAG
@@ -4316,8 +4321,8 @@ class SqliteTaskBackend:
         (:func:`_assert_status_owned_keys_unchanged`),
         and refuses a corrupt stored blob rather than repairing it.
 
-        Deliberately NOT declared on :class:`TaskBackendProtocol`, like
-        :meth:`stamp_audit_metadata`.
+        Declared on ``task_backend_protocol.py::PrivilegedAuditWriter``, not
+        :class:`TaskBackendProtocol`.
         """
         arguments_as_received = dict(
             task_id=task_id, project_root=project_root, description=description,
@@ -4361,7 +4366,8 @@ class SqliteTaskBackend:
             new_blob = carry_machine_authored_metadata(stored, incoming)
             new_metadata = json.dumps(new_blob)
             _assert_status_owned_keys_unchanged(stored, incoming, new_blob, task_id)
-            stored_files, new_files = _files_for_key(row['metadata']), _files_for_key(new_metadata)
+            stored_files = declared_files(coerce_task_metadata(row['metadata']))
+            new_files = declared_files(new_blob)
             if stored_files != new_files:
                 raise ValueError(
                     f'Task {task_id}: an audit-trail rotation never changes files '
@@ -4708,123 +4714,6 @@ def _parse_dependency_list(raw: str | None) -> list[int]:
     return out
 
 
-_METADATA_MODES: frozenset[str] = frozenset({'merge', 'additive', 'replace'})
-
-
-def _resolve_metadata_mode(
-    metadata_mode: str | None,
-    append: bool | None,
-    *,
-    metadata_present: bool = True,
-) -> str:
-    """Resolve the effective metadata merge mode from the two input signals.
-
-    Precedence (high → low):
-    1. ``metadata_mode`` — explicit tri-state wins, with ONE carve-out:
-       ``metadata_mode='merge'`` alongside ``append=True`` is **rejected**
-       as a contradiction (the task-3581 nested-metadata clobber,
-       2026-08-11). ``append=True`` means exactly one thing — 'additive' —
-       so the pair asks for two incompatible resolutions of the same
-       write, and silently picking 'merge' shallow-overwrote nested keys
-       (a whole ``memory_hints`` blob, authored ``entities``/``queries``
-       and all, replaced by an incoming stub). Like the rule-2 rejection
-       below this is scoped to ``metadata_present`` writes — with no
-       metadata there is nothing to clobber and ``append`` is driving the
-       details-append path instead. The other explicit/append combinations
-       are unchanged: ``('replace', True)`` stays honored (the sanctioned
-       destructive co-signal rule 2 points callers at) and
-       ``('additive', False)`` stays 'additive'.
-    2. ``append`` legacy shim — True → 'additive'. A bare ``append=False``
-       (no explicit ``metadata_mode``) is **rejected** when
-       ``metadata_present`` is True: it used to resolve to a silent
-       whole-blob 'replace' that wiped a live in-progress task's metadata
-       (the task-2180 metadata-wipe incident, 2026-07-18). Callers who
-       genuinely want a destructive overwrite must pass the explicit
-       ``metadata_mode='replace'`` co-signal (honored via rule 1 above);
-       callers who want a safe merge pass ``metadata_mode='merge'`` or
-       ``append=True``. When ``metadata_present`` is False (a details/
-       prompt-only write with no metadata) the rejection is inert and
-       'replace' is returned unused — ``append`` still independently drives
-       the details-append path in the backend.
-    3. Default — 'merge' (shallow last-write-wins) when both are None.
-
-    Raises :class:`TaskmasterError` (``TASKMASTER_TOOL_ERROR``) in three
-    cases, all loud over silent: an unrecognised ``metadata_mode`` value; the
-    contradictory ``metadata_mode='merge'`` + ``append=True`` pair (rule 1);
-    and a bare ``append=False`` metadata write (rule 2). ``metadata_present``
-    defaults to True (fail-safe strict) so any future 2-arg caller gets the
-    guards.
-    """
-    if metadata_mode is not None:
-        if metadata_mode not in _METADATA_MODES:
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                f"Invalid metadata_mode {metadata_mode!r}; "
-                f"must be one of {sorted(_METADATA_MODES)}.",
-            )
-        if metadata_mode == 'merge' and append is True and metadata_present:
-            # Contradiction: 'merge' is shallow last-write-wins while
-            # append=True means 'additive' (recursive union). Silently
-            # honoring 'merge' clobbered nested metadata wholesale — the
-            # task-3581 / DF-3260 memory_hints clobber.
-            #
-            # Scoped to metadata-present writes, exactly like the task-2180
-            # guard below: with no metadata there is nothing to merge, so
-            # metadata_mode is inert and ``append`` means something else
-            # entirely (it independently drives the details/prompt-append
-            # path). A details-only update_task(details=..., append=True)
-            # that happens to also carry metadata_mode='merge' is not
-            # contradictory and must NOT be rejected.
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                "Refusing a contradictory metadata_mode='merge' + append=True "
-                "write: append=True asks for the ADDITIVE union merge while "
-                "metadata_mode='merge' asks for a SHALLOW last-write-wins "
-                "overwrite, and there is no coherent way to do both. Resolving "
-                "it silently to 'merge' overwrote nested keys wholesale — a "
-                "task's whole memory_hints blob (authored entities/queries and "
-                "all) replaced by the incoming stub instead of unioned with it "
-                "(the task-3581 nested-metadata clobber). State intent "
-                "explicitly: pass metadata_mode='additive' (or append=True "
-                "alone) to UNION nested list/dict fields like memory_hints into "
-                "the existing blob, or drop append and keep "
-                "metadata_mode='merge' to CONFIRM a shallow top-level "
-                "last-write-wins overwrite.",
-            )
-        return metadata_mode
-    if append is True:
-        return 'additive'
-    if append is False:
-        # Bare append=False (no explicit metadata_mode): the old destructive
-        # 'replace' default wiped a live task's whole metadata blob. Reject
-        # loudly and make the caller state intent explicitly.
-        if metadata_present:
-            raise TaskmasterError(
-                'TASKMASTER_TOOL_ERROR',
-                "Refusing a bare append=False metadata write: with no explicit "
-                "metadata_mode this used to silently REPLACE the whole metadata "
-                "blob, wiping a live in-progress task's metadata "
-                "(substrate_confirmed/files/branch_base_sha/prd_path/routing) — "
-                "the task-2180 metadata-wipe incident (2026-07-18). State intent "
-                "explicitly: pass metadata_mode='replace' to CONFIRM a whole-blob "
-                "overwrite, or metadata_mode='merge' (or append=True) to merge "
-                "into the existing blob.",
-            )
-        return 'replace'
-    return 'merge'
-
-
-_REPLACE_ONLY_FIELDS: tuple[str, ...] = ('title', 'description', 'priority')
-
-# The update_task parameters that make a call a write. ``status`` is absent
-# because it is refused unconditionally; ``task_id``, ``project_root``,
-# ``tag``, ``append`` and ``metadata_mode`` only steer how a write is applied.
-_MUTATING_UPDATE_FIELDS: tuple[str, ...] = (
-    'prompt', 'metadata', 'title', 'description', 'details', 'priority',
-    'dependencies',
-)
-
-
 def _refuse_update_with_no_mutating_field(
     task_id: str, arguments: Mapping[str, object],
 ) -> None:
@@ -4833,93 +4722,39 @@ def _refuse_update_with_no_mutating_field(
     Keyed on the supplied arguments, never on which columns the write would
     set: ``dependencies=[]`` writes outside the column list and
     ``metadata='{}'`` is a real write, and both are not ``None``. A name in
-    ``_MUTATING_UPDATE_FIELDS`` missing from *arguments* raises ``KeyError``,
+    ``shared.task_metadata_wire::MUTATING_UPDATE_FIELDS`` missing from
+    *arguments* raises ``KeyError``,
     so the constant and the update_task signature cannot drift apart silently.
     """
-    if all(arguments[name] is None for name in _MUTATING_UPDATE_FIELDS):
-        raise NoFieldsToUpdateError('update_task', task_id, _MUTATING_UPDATE_FIELDS)
+    if all(arguments[name] is None for name in MUTATING_UPDATE_FIELDS):
+        raise NoFieldsToUpdateError('update_task', task_id, MUTATING_UPDATE_FIELDS)
 
 
-def _reject_append_on_replace_only_fields(
-    append: bool | None,
+def _refuse_text_append_on_replace_only_fields(
+    text_mode: str,
     *,
     title: str | None = None,
     description: str | None = None,
     priority: str | None = None,
     task_id: str | None = None,
 ) -> None:
-    """Reject ``append=True`` combined with a REPLACE-ONLY text column.
+    """Refuse ``text_mode='append'`` combined with a REPLACE-ONLY text column.
 
     INVARIANT: ``title``, ``description`` and ``priority`` can only ever be
-    REPLACED. ``append`` governs exactly two things — the ``details`` /
-    ``prompt`` concatenation and the metadata merge mode (see
-    ``sqlite_task_backend.py::_resolve_metadata_mode``) — and has never
-    applied to these three columns. Before task 4039 the combination was
-    accepted silently and the incoming value OVERWROTE the column: a caller
-    who wrote ``update_task(description='\\n\\n--- addendum ---',
-    append=True)`` believing they were extending the field instead destroyed
-    the whole original, with no error and no warning. Four live repros are on
-    record; the worst wiped ~17KB of a human-ratified decomposition record.
-
-    Task 4039 took the REJECT arm rather than making ``description``
-    concatenate like ``details``: the append-it arm would silently CHANGE the
-    meaning of an existing call shape (every historical
-    ``description=…, append=True`` caller wrote a replace and got a replace),
-    whereas rejecting changes no successful call's result — no in-repo caller
-    combines the two. This is the same loud-over-silent trade
-    ``_resolve_metadata_mode`` makes for the task-2180 metadata-wipe and the
-    task-3581 nested-metadata clobber; the two guards are twins on the same
-    method and should be read together.
-
-    PURE — a function of the call flags only. It never reads the stored row,
-    so it fires even when the existing column is empty. Making the rejection
-    depend on invisible stored state is precisely the recurrence mechanism
-    task 4039 documents: a caller whose first ``append=True`` description
-    write happens to land on an empty column learns "it worked", then gets
-    bitten later on the multi-KB record. Purity also lets the call sit before
-    ``ensure_connected()`` and the row SELECT, so the rejection precedes any
-    existence or connection error.
-
-    ``dependencies`` is also replace-only and is deliberately NOT covered —
-    the list is short, structurally visible in ``get_task``, and cheap to
-    re-derive, unlike the authored prose the recorded repros destroyed.
-
-    Args:
-        append: The call's ``append`` flag. Checked with ``is True`` (not
-            truthiness), matching ``_resolve_metadata_mode``, whose
-            merge+append carve-out and legacy shim both key on identity.
-            One cell is KNOWINGLY left uncovered by that choice: a truthy
-            NON-bool, which the details/prompt concatenation below does
-            treat as an append (``if (append and existing_details)``) while
-            a co-passed ``description`` would still be overwritten. It is
-            left to the details path deliberately, not overlooked — the wire
-            caller ``server/tools.py::update_task`` declares
-            ``append: bool | None`` and pydantic coerces there (measured:
-            ``1`` and ``'yes'`` arrive as ``True`` and DO trip this guard,
-            ``2`` is rejected outright), so the cell is reachable only from
-            an in-process caller that bypasses the annotation, and keeping
-            the two sibling guards on this method agreeing about what counts
-            as ``append=True`` was preferred to covering it.
-        title / description / priority: The call's replace-only field values;
-            non-``None`` means the write would touch that column.
-        task_id: Recorded on the raised error for structural branching.
+    REPLACED (``shared.task_metadata_wire::REPLACE_ONLY_FIELDS``, the rule's
+    one home, which the MCP tool also enforces through ``write_modes``). Before
+    task 4039 an append aimed at ``description`` overwrote the column. PURE:
+    it reads no stored row, so it fires on an empty column and sits before
+    ``ensure_connected()``.
 
     Raises:
-        AppendUnsupportedFieldError: When ``append is True`` and at least one
-            replace-only field is non-``None``. ``.fields`` lists the
-            offenders in ``_REPLACE_ONLY_FIELDS`` order (deterministic, not
-            set-iteration order) and the message names them.
-        KeyError: If ``_REPLACE_ONLY_FIELDS`` ever names a field with no
-            matching keyword parameter. The ``candidates`` lookup below is
-            the single place the constant and the signature must agree, so
-            a half-done widening fails loudly at that one site instead of
-            silently skipping the new field.
+        AppendUnsupportedFieldError: When ``text_mode == 'append'`` and at
+            least one replace-only field is non-``None``; ``.fields`` lists
+            the offenders in ``REPLACE_ONLY_FIELDS`` order.
     """
-    if append is not True:
-        return
     candidates = {'title': title, 'description': description, 'priority': priority}
-    offending = tuple(
-        name for name in _REPLACE_ONLY_FIELDS if candidates[name] is not None
+    offending = replace_only_offenders(
+        text_mode, [name for name, value in candidates.items() if value is not None],
     )
     if offending:
         raise AppendUnsupportedFieldError(offending, task_id)
@@ -4963,35 +4798,23 @@ def _merge_values(old: object, new: object) -> object:
     return old
 
 
-_JSON_TYPE_NAMES: dict[type, str] = {
-    list: 'array',
-    str: 'string',
-    bool: 'boolean',
-    int: 'number',
-    float: 'number',
-    type(None): 'null',
-}
-
-
-def _metadata_object_or_raise(metadata: str | dict, task_id: str | None) -> dict:
+def _metadata_object_or_raise(metadata: object, task_id: str | None) -> dict:
     """Parse an update_task metadata payload, refusing anything but a JSON object.
 
-    A dict is returned as-is, so a caller bypassing the documented ``str``
-    signature cannot slip a payload past the floors that read the result.
-    Anything else is ``json.loads``-ed; text that does not parse, or JSON
-    that decodes to a non-object, raises :class:`MetadataNotAnObjectError`.
-    Such a payload has no keys to merge, and treating it as last-write-wins
-    wiped the whole stored blob, done_provenance included (task 6130).
+    A dict is returned as-is; text is ``json.loads``-ed. Anything that is not
+    a JSON object raises :class:`MetadataNotAnObjectError` (its ``for_payload``
+    names what was sent): such a payload has no keys to merge, and treating it
+    as last-write-wins wiped the whole stored blob, done_provenance included
+    (task 6130).
     """
     if isinstance(metadata, dict):
         return metadata
-    try:
-        loaded = json.loads(metadata)
-    except (ValueError, TypeError):
-        raise MetadataNotAnObjectError(task_id, 'invalid_json') from None
-    if not isinstance(loaded, dict):
-        raise MetadataNotAnObjectError(task_id, _JSON_TYPE_NAMES[type(loaded)])
-    return loaded
+    if isinstance(metadata, str):
+        with contextlib.suppress(ValueError):
+            loaded = json.loads(metadata)
+            if isinstance(loaded, dict):
+                return loaded
+    raise MetadataNotAnObjectError.for_payload(metadata, task_id)
 
 
 _PASSTHROUGH_ONLY_REFUSALS: Mapping[str, Callable[[str], TaskmasterError]] = (
@@ -5214,8 +5037,7 @@ def _merge_metadata(
 ) -> str:
     """Merge ``incoming`` metadata JSON into ``existing_raw`` using ``mode``.
 
-    ``mode`` must be one of the three values produced by
-    :func:`_resolve_metadata_mode`:
+    ``mode`` must be one of the three ``shared.task_metadata_wire.METADATA_MODES``:
 
     * ``'replace'`` — return ``incoming`` verbatim; bypasses the corrupt-blob
       guard (the sanctioned path to repair a corrupt row). One restriction
@@ -5225,8 +5047,8 @@ def _merge_metadata(
       :func:`_assert_passthrough_only_keys`.
     * ``'merge'`` — shallow last-write-wins: ``{**existing, **incoming}``.
       Omitted keys are preserved; every supplied key (scalar **or** list)
-      overwrites wholesale.  Falls back to ``incoming`` when the existing
-      blob is valid JSON but not a dict.
+      overwrites wholesale.  An existing blob that is valid JSON but not an
+      object keeps nothing (:func:`merged_metadata`'s rule, in both modes).
     * ``'additive'`` — existing recursive ``_merge_values`` semantics: list
       union+dedup, dict-recursive, scalar/type-collision OLD-wins.  Keeps the
       legacy ``memory_hints`` list-shape normalisation before the dict union.
@@ -5268,37 +5090,54 @@ def _merge_metadata(
             f'(original bytes preserved).',
             raw=existing_raw,
         ) from err
-    if not isinstance(old, dict):
-        return incoming
+    return json.dumps(
+        merged_metadata(old, new, mode='merge' if mode == 'merge' else 'additive', task_id=task_ref)
+    )
+
+
+def merged_metadata(
+    old: object,
+    new: Mapping[str, Any],
+    *,
+    mode: MetadataMode,
+    task_id: str | None = None,
+) -> dict[str, Any]:
+    """The metadata a write of *new* under *mode* leaves over the stored *old*: the one home of the mode rule.
+
+    ``replace`` is *new*; ``merge`` is shallow last-write-wins; ``additive`` is
+    the recursive :func:`_merge_values` union, with the legacy ``memory_hints``
+    list shape normalised only when both sides carry it, and raises
+    :class:`MetadataTooDeepError` for a collision nested too deeply to recurse.
+    An *old* that is not an object (stored JSON that decodes to a list, say, or
+    None for a value the caller could not read) has nothing to keep, so every
+    mode yields *new*. Pure: neither argument is mutated.
+    """
+    if mode == 'replace' or not isinstance(old, Mapping):
+        return dict(new)
     if mode == 'merge':
-        # Shallow last-write-wins: every supplied key overwrites wholesale.
-        return json.dumps({**old, **new})
-    # mode == 'additive': recursive _merge_values with memory_hints normalization.
-    # Normalize legacy memory_hints list shape on both sides before merging.
-    # Only fires when BOTH sides carry memory_hints — i.e. on the merge collision
-    # path — so a write that omits memory_hints does not silently migrate the
-    # stored legacy shape.
-    if "memory_hints" in old and "memory_hints" in new:
-        old = {**old, "memory_hints": apply_migrations({"memory_hints": old["memory_hints"]})["memory_hints"]}
-        new = {**new, "memory_hints": apply_migrations({"memory_hints": new["memory_hints"]})["memory_hints"]}
+        return {**old, **new}
+    old, new = dict(old), dict(new)
+    if 'memory_hints' in old and 'memory_hints' in new:
+        old['memory_hints'] = apply_migrations({'memory_hints': old['memory_hints']})['memory_hints']
+        new['memory_hints'] = apply_migrations({'memory_hints': new['memory_hints']})['memory_hints']
     try:
         merged = _merge_values(old, new)
     except RecursionError:
-        raise MetadataTooDeepError(task_ref) from None
-    return json.dumps(merged)
+        raise MetadataTooDeepError(task_id) from None
+    assert isinstance(merged, dict)
+    return merged
 
 
 # ── reserved control-flag key stripping (task 2735) ────────────────────
 #
-# ``append`` and ``metadata_mode`` are update_task CALL-FLAGS consumed by
-# _resolve_metadata_mode above — not metadata fields. A caller that
-# conflates the two (e.g. update_task(metadata={..., "append": True},
-# append=True), as the Stage-2 recon LLM did — task 2682) must not have the
-# literal key persisted: _merge_metadata treats every key in the incoming
-# payload as data, so an unstripped "append"/"metadata_mode" key would be
+# ``metadata_mode`` and ``text_mode`` are update_task CALL-FLAGS, and
+# ``append`` is the retired one — not metadata fields. A caller that put a
+# call-flag inside the payload (as the Stage-2 recon LLM did — task 2682)
+# must not have the literal key persisted: _merge_metadata treats every key
+# in the incoming payload as data, so an unstripped flag key would be
 # faithfully written into the stored blob.
 
-_RESERVED_METADATA_CONTROL_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode'})
+_RESERVED_METADATA_CONTROL_KEYS: frozenset[str] = frozenset({'append', 'metadata_mode', 'text_mode'})
 
 
 def _drop_reserved_control_keys(meta: dict) -> tuple[dict, set[str]]:

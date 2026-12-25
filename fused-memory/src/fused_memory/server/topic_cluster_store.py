@@ -42,6 +42,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from shared.mcp_envelope import error_envelope
 from shared.sqlite_sync_base import apply_full_durability_pragmas_sync
 
 from fused_memory.config.schema import ProceduralTopicCluster
@@ -486,12 +487,7 @@ def seed_topic_cluster(
             project_id,
             exc_info=True,
         )
-        return {
-            'outcome': 'failed',
-            'topic_id': topic,
-            'error': str(exc),
-            'error_type': type(exc).__name__,
-        }
+        return {'outcome': 'failed', 'topic_id': topic, **error_envelope(exc)}
     return {'outcome': 'seeded', 'topic_id': cluster.topic_id, 'phrases': list(cluster.phrases)}
 
 

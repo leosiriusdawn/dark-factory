@@ -262,8 +262,21 @@ class _FalsyMcpStub:
 
     url = 'http://127.0.0.1:1'
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict:
         return {}
+
+
+def test_eval_mcp_lifecycle_composes_no_escalation_server(tmp_path: Path) -> None:
+    """D13: an eval cell stays escalation-less even when handed a URL and an identity (task 9817)."""
+    cfg = OrchestratorConfig(project_root=tmp_path)
+
+    out = runner.eval_mcp_lifecycle(cfg).mcp_config_json(
+        escalation_url='http://h:9999/mcp', escalation_identity='claude-task-9-architect',
+    )
+
+    assert 'escalation' not in out.get('mcpServers', {})
 
 
 _ORCH_ONLY = AgentRole(name='probe_orch_only', system_prompt='x', allowed_tools=[],
@@ -333,14 +346,20 @@ async def test_invoke_production_default_keeps_the_composed_plan_tools_config(tm
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('role', 'composed'), [
-    (_ORCH_ONLY, {}),
-    (_NO_MCP, None),
-], ids=['falsy-orchestrator-config', 'no-families'])
-async def test_invoke_production_default_passes_a_falsy_config_through(
-    tmp_path: Path, role: AgentRole, composed: dict | None,
-) -> None:
-    kw = await _invoke_probe(tmp_path, role, strict=False)
+async def test_invoke_production_default_passes_a_falsy_config_through(tmp_path: Path) -> None:
+    kw = await _invoke_probe(tmp_path, _ORCH_ONLY, strict=False)
 
     assert kw.get('strict_mcp_config') is False
-    assert kw['mcp_config'] == composed
+    assert kw['mcp_config'] == {}
+
+
+@pytest.mark.asyncio
+async def test_invoke_production_default_scopes_a_no_family_role_to_zero_servers(
+    tmp_path: Path,
+) -> None:
+    """A role with no family and no mcp__ grant is strict by itself (task 12182),
+    so even a non-strict project config hands it the zero-server config."""
+    kw = await _invoke_probe(tmp_path, _NO_MCP, strict=False)
+
+    assert kw.get('strict_mcp_config') is True
+    assert kw['mcp_config'] == {'mcpServers': {}}

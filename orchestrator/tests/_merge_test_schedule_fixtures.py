@@ -7,7 +7,7 @@ Imports no merge-lane module except ``merge_lane.tested_tree``, which it only us
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -43,21 +43,36 @@ class SchedRepo:
     def rev(self, spec: str) -> str:
         return git(self.root, 'rev-parse', spec)
 
-    def branch_commit(self, files: Mapping[str, str], message: str = 'off main') -> str:
-        """A commit whose parent is main's head and whose tree is main's plus *files*.
+    def branch_commit(
+        self, files: Mapping[str, str], message: str = 'off main', parent: str = 'HEAD', merged: Sequence[str] = (),
+    ) -> str:
+        """A commit whose parent is *parent*, main's head by default, and whose tree is the parent's plus *files*.
 
-        Built on a scratch index, so main, the working tree and the index are left as they were.
+        Built on a scratch index, so main, the working tree and the index are left as they were; passing an
+        unlanded commit as *parent* chains unlanded commits. Each of *merged* is a further parent, after
+        *parent*, which makes an off-main merge commit like a stacked tested tree's in-lane merges.
         """
         index = self.root / '.git' / 'branch-commit-index'
         try:
-            _git_on_index(self.root, index, 'read-tree', 'HEAD')
+            _git_on_index(self.root, index, 'read-tree', parent)
             for path, content in sorted(files.items()):
                 blob = _git_on_index(self.root, index, 'hash-object', '-w', '--stdin', stdin=content)
                 _git_on_index(self.root, index, 'update-index', '--add', '--cacheinfo', f'100644,{blob},{path}')
             tree = _git_on_index(self.root, index, 'write-tree')
         finally:
             index.unlink(missing_ok=True)
-        return git(self.root, 'commit-tree', tree, '-p', 'HEAD', '-m', message)
+        further = [arg for extra in merged for arg in ('-p', extra)]
+        return git(self.root, 'commit-tree', tree, '-p', parent, *further, '-m', message)
+
+    def fast_forward(self, commit: str) -> str:
+        """Advance main to *commit*, a descendant of its head, so main's first-parent line runs through it."""
+        git(self.root, 'merge', '--ff-only', '-q', commit)
+        return self.head()
+
+    def merge(self, commit: str, message: str = 'merge') -> str:
+        """Land *commit* on main through a new merge commit, so *commit* itself stays off the first-parent line."""
+        git(self.root, 'merge', '--no-ff', '-q', '-m', message, commit)
+        return self.head()
 
 
 def _git_on_index(root: Path, index: Path, *args: str, stdin: str = '') -> str:
@@ -83,3 +98,15 @@ def tree_for(tip: str, root: str | None, members: int = 1) -> TestedTree:
     )
     own = TreeMember(request_id='req-own', task_id='own', merge_commit=tip, tip=None, own=True)
     return TestedTree(base_commit=root or tip, root_commit=root, members=(*built_on, own))
+
+
+def stacked_tree(root: str, members: Iterable[tuple[str, str, bool]]) -> TestedTree:
+    """A tested tree over *root* from explicit ``(request_id, merge_commit, own)`` members, in land order.
+
+    Unlike ``tree_for``, each member keeps its own merge commit, as an entry stacked on other entries does.
+    """
+    listed = tuple(
+        TreeMember(request_id=request_id, task_id=request_id, merge_commit=merge_commit, tip=None, own=own)
+        for request_id, merge_commit, own in members
+    )
+    return TestedTree(base_commit=root, root_commit=root, members=listed)

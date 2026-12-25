@@ -485,7 +485,8 @@ class AmendmentScene:
         self._text = {**self._text, 'description': description}
         if title is not None:
             self._title = title
-        return await self._metadata.update_task(task_id, metadata, metadata_mode='merge')
+        await self._metadata.update_task(task_id, metadata, metadata_mode='merge')
+        return True
 
     def _workflow(self, description: str, details: str | None) -> TaskWorkflow:
         """A fresh dispatch, reading this task text and the stored metadata."""

@@ -21,6 +21,8 @@ from types import ModuleType
 
 import pytest
 from _watched_module_removals import ModuleRemovals, removals_since
+from shared.fleet_coordination import WATCH_CLOSURE, Tier
+from shared.testing_fleet_lease import hold_sweep_lock, write_lease_body
 
 from df_pytest_isolation import synthetic_unit
 
@@ -73,15 +75,6 @@ def test_malformed_module_removal_grace_falls_back_to_default(
 ) -> None:
     monkeypatch.setenv("ORCH_MODULE_REMOVAL_GRACE_SECS", "ten-minutes")
     assert _load_watchdog().MODULE_REMOVAL_GRACE_SECS == 600
-
-
-def test_module_removal_watched_paths_extend_watched_paths_with_shared() -> None:
-    wdog = _load_watchdog()
-    watched = wdog.MODULE_REMOVAL_WATCHED_PATHS
-    assert set(wdog.WATCHED_PATHS) <= set(watched)
-    assert "shared/src/" in watched
-    missing = [path for path in watched if not (REPO_ROOT / path).exists()]
-    assert not missing, f"MODULE_REMOVAL_WATCHED_PATHS entries naming no path: {missing}"
 
 
 @pytest.fixture
@@ -193,56 +186,50 @@ class _RecordingLog:
 
 
 def _probe(
-    wdog: ModuleType, repo_dir: pathlib.Path, since: float = STARTED, log: _RecordingLog | None = None
+    repo_dir: pathlib.Path, since: float = STARTED, log: _RecordingLog | None = None
 ) -> ModuleRemovals | None:
     return removals_since(
-        str(repo_dir), since, wdog.MODULE_REMOVAL_WATCHED_PATHS, log or _RecordingLog()
+        str(repo_dir), since, WATCH_CLOSURE[Tier.ORCHESTRATOR_FLEET], log or _RecordingLog()
     )
 
 
 @pytest.mark.parametrize(("scenario", "expected"), TRIGGERS)
 def test_removed_watched_module_is_reported_with_its_landing_time(
-    wdog: ModuleType, tmp_path: pathlib.Path, scenario: Scenario, expected: tuple[str, ...]
+    tmp_path: pathlib.Path, scenario: Scenario, expected: tuple[str, ...]
 ) -> None:
     repo = _build_repo(tmp_path)
     scenario(repo, CHANGE)
-    assert _probe(wdog, repo) == ModuleRemovals(expected, CHANGE)
+    assert _probe(repo) == ModuleRemovals(expected, CHANGE)
 
 
 @pytest.mark.parametrize("scenario", NON_TRIGGERS)
 def test_change_that_removes_no_watched_module_reports_nothing(
-    wdog: ModuleType, tmp_path: pathlib.Path, scenario: Scenario
+    tmp_path: pathlib.Path, scenario: Scenario
 ) -> None:
     repo = _build_repo(tmp_path)
     scenario(repo, CHANGE)
-    assert _probe(wdog, repo) is None
+    assert _probe(repo) is None
 
 
-def test_module_turned_into_a_package_reads_as_a_removal(
-    wdog: ModuleType, tmp_path: pathlib.Path
-) -> None:
+def test_module_turned_into_a_package_reads_as_a_removal(tmp_path: pathlib.Path) -> None:
     repo = _build_repo(tmp_path)
     _turn_into_package(repo, CHANGE)
-    assert _probe(wdog, repo) == ModuleRemovals((GONE,), CHANGE)
+    assert _probe(repo) == ModuleRemovals((GONE,), CHANGE)
 
 
-def test_side_branch_removal_is_dated_by_its_merge_onto_main(
-    wdog: ModuleType, tmp_path: pathlib.Path
-) -> None:
+def test_side_branch_removal_is_dated_by_its_merge_onto_main(tmp_path: pathlib.Path) -> None:
     repo = _build_repo(tmp_path)
     _git(repo, CHANGE - 1000, "checkout", "-q", "-b", "side")
     _delete(repo, CHANGE - 1000)
     _git(repo, CHANGE, "checkout", "-q", "main")
     _git(repo, CHANGE, "merge", "-q", "--no-ff", "-m", "merge side", "side")
-    assert _probe(wdog, repo) == ModuleRemovals((GONE,), CHANGE)
+    assert _probe(repo) == ModuleRemovals((GONE,), CHANGE)
 
 
-def test_removal_before_the_baseline_is_not_reported(
-    wdog: ModuleType, tmp_path: pathlib.Path
-) -> None:
+def test_removal_before_the_baseline_is_not_reported(tmp_path: pathlib.Path) -> None:
     repo = _build_repo(tmp_path)
     _delete(repo, T0 + 50)
-    assert _probe(wdog, repo) is None
+    assert _probe(repo) is None
 
 
 ProbeBreaker = Callable[[pytest.MonkeyPatch, pathlib.Path, pathlib.Path], tuple[pathlib.Path, float]]
@@ -287,7 +274,6 @@ def _a_baseline_before_all_history(
     ],
 )
 def test_failed_probe_reports_nothing_and_warns(
-    wdog: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
     breaker: ProbeBreaker,
@@ -296,7 +282,7 @@ def test_failed_probe_reports_nothing_and_warns(
     _delete(repo, CHANGE)
     repo_dir, since = breaker(monkeypatch, tmp_path, repo)
     log = _RecordingLog()
-    assert _probe(wdog, repo_dir, since, log) is None
+    assert _probe(repo_dir, since, log) is None
     assert log.warnings
 
 
@@ -321,7 +307,7 @@ def _point_at(
     _write_clock(clock, DEPLOY)
     monkeypatch.setattr(wdog, "REPO_DIR", str(repo))
     monkeypatch.setattr(wdog, "FLEET_DEPLOY_CLOCK_PATH", str(clock))
-    monkeypatch.setattr(wdog, "FLEET_LEASE_PATH", str(tmp_path / "fleet_redeploy_lease.json"))
+    monkeypatch.setenv("ORCH_FLEET_LEASE", str(tmp_path / "fleet_redeploy_lease.json"))
     monkeypatch.setattr(wdog, "ORCH_RESTART_MIN_INTERVAL_SECS", 259200)
     _set_now(wdog, monkeypatch, now)
     lines: list[str] = []
@@ -547,11 +533,14 @@ def test_live_lease_still_blocks_a_due_removal(
     _delete(repo, CHANGE)
     now = _next_log_bucket(wdog, CHANGE + wdog.MODULE_REMOVAL_GRACE_SECS)
     lines = _point_at(wdog, monkeypatch, tmp_path, repo, now)
-    lease = {"pid": os.getpid(), "started_ts": now - 60, "current_unit": synthetic_unit("held")}
-    pathlib.Path(wdog.FLEET_LEASE_PATH).write_text(json.dumps(lease))
+    env = {"ORCH_FLEET_LEASE": os.environ["ORCH_FLEET_LEASE"]}
+    write_lease_body(env, {"schema": 1, "tiers": {Tier.ORCHESTRATOR_FLEET.value: {
+        "pid": os.getpid(), "started_ts": now - 60, "current_units": [synthetic_unit("held")],
+    }}})
     delegations = _wire_pass(wdog, monkeypatch)
 
-    wdog.staleness_pass()
+    with hold_sweep_lock(Tier.ORCHESTRATOR_FLEET, env):
+        wdog.staleness_pass()
 
     assert delegations == []
     assert any("lease" in line for line in lines), lines

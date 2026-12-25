@@ -23,6 +23,7 @@ from enum import StrEnum, unique
 class EscalationCategory(StrEnum):
     ADJUDICATOR_CONFIG_DEFECT = 'adjudicator_config_defect'
     ALREADY_LANDED = 'already_landed'
+    BACKGROUND_SERVICE_FAILING = 'background_service_failing'
     BRANCH_RESET = 'branch_reset'
     BYPASS_DONE = 'bypass_done'
     CANDIDATE_KEY_RESIDUAL_DUPLICATES = 'candidate_key_residual_duplicates'
@@ -56,6 +57,14 @@ class EscalationCategory(StrEnum):
     ILLEGAL_DEPLOY_TRANSITION = 'illegal_deploy_transition'
     INFRA_ISSUE = 'infra_issue'
     INTEGRATION_SKEW = 'integration_skew'
+    # The known-red book (task 12435, plans/rotating-merge-test-schedule-prd.md §6.7):
+    # orchestrator/src/orchestrator/merge_lane/known_red.py files each.
+    KNOWN_RED_BOOK_UNLOADABLE = 'known_red_book_unloadable'
+    KNOWN_RED_EXPIRED = 'known_red_expired'
+    # A request past merge_known_red.release_cap (task 12439): merge_lane/known_red_arm.py files it.
+    KNOWN_RED_RELEASE_CAP = 'known_red_release_cap'
+    KNOWN_RED_STORM = 'known_red_storm'
+    LANDED_ROW_PARKED_OVERDUE = 'landed_row_parked_overdue'
     LANDING_DETECTOR_GIT_ERROR = 'landing_detector_git_error'
     LIMIT_EXHAUSTED = 'limit_exhausted'
     LINK_HEAL_RUN_REPORT = 'link_heal_run_report'
@@ -77,6 +86,7 @@ class EscalationCategory(StrEnum):
     MERGE_PHASE_STRANDED = 'merge_phase_stranded'
     MERGE_REQUEST_STUCK = 'merge_request_stuck'
     MERGE_RESOURCE_LEAK = 'merge_resource_leak'
+    MERGE_SCHEDULE_BOUND_BREACH = 'merge_schedule_bound_breach'
     MERGE_SCOPE_MISMATCH = 'merge_scope_mismatch'
     MERGE_SCREEN = 'merge_screen'
     MERGE_SCREEN_UNAVAILABLE = 'merge_screen_unavailable'
@@ -140,9 +150,11 @@ class EscalationCategory(StrEnum):
     VERIFY_CROSS_CHECK_MISMATCH = 'verify_cross_check_mismatch'
     VERIFY_DRIFT_DIVERGENCE = 'verify_drift_divergence'
     VERIFY_ENV_DIVERGENCE = 'verify_env_divergence'
+    VERIFY_HOST_LOW_DISK = 'verify_host_low_disk'
     VERIFY_HOST_SKEW = 'verify_host_skew'
     VERIFY_HOST_UNREACHABLE = 'verify_host_unreachable'
     VERIFY_WORKTREE_CONTENTION = 'verify_worktree_contention'
+    WARM_BASE_PIN_FAILED = 'warm_base_pin_failed'
     WIP_CONFLICT = 'wip_conflict'
     WORKFLOW_EXIT_CONTRACT = 'workflow_exit_contract'
     WORKFLOW_PROGRESS_STALLED = 'workflow_progress_stalled'
@@ -150,6 +162,7 @@ class EscalationCategory(StrEnum):
     WORKTREE_REBASE_CONFLICT = 'worktree_rebase_conflict'
     WRITE_CLASSIFIER_FALLBACK_STORM = 'write_classifier_fallback_storm'
     WRITE_TRIAGE_FAIL_OPEN_STORM = 'write_triage_fail_open_storm'
+    WRITE_TRIAGE_ROLLOUT_STOP = 'write_triage_rollout_stop'
 
 
 _REGISTERED_VALUES: frozenset[str] = frozenset(m.value for m in EscalationCategory)

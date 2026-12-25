@@ -8,7 +8,9 @@ before any persistence happens.
 ## Contract (PRD §8.5; task 2225/W5-η)
 
 Enforcement is scoped to recon-stage callers only: ``agent_id`` must satisfy
-``isinstance(agent_id, str) and agent_id.startswith('recon-stage-')``. Every
+``parse_agent_identity(agent_id).is_recon_stage``
+(``shared/agent_identity.py::AgentIdentity.is_recon_stage``, either the
+``recon-stage-`` or the ``reconciliation-stage`` spelling). Every
 other caller (human, ``claude-interactive``, an absent agent_id, ...) is
 entirely unaffected — ``execution_class_error`` returns ``None``
 immediately.
@@ -39,6 +41,8 @@ persistence seam that later work (W3/2158) can type against.
 from __future__ import annotations
 
 from typing import Any
+
+from shared.agent_identity import parse_agent_identity
 
 from fused_memory.middleware.metadata_dict import raw_metadata_dict
 from fused_memory.recon_state.recon_self_model import EXECUTION_CLASSES
@@ -88,14 +92,15 @@ def execution_class_error(
     Args:
         metadata: Task metadata (dict, JSON string, or None).
         agent_id: The resolved caller identity. Enforcement fires only when
-            this is a string starting with ``'recon-stage-'``.
+            this names a recon stage in either spelling
+            (``shared/agent_identity.py::AgentIdentity.is_recon_stage``).
         project_root: Absolute path to the project root. Unused — no
             filesystem check is needed for a metadata-only field — but kept
             to mirror ``deterministic_task_error``'s signature (PRD §8.5) so
             the two guards read as a matched pair, and so a future
             project-scoped rule has a home without a signature change.
     """
-    if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
 
     execution_class = raw_metadata_dict(metadata, source='execution_class_guard').get('execution_class')

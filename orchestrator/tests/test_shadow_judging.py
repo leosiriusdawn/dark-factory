@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 from _eval_reader_doubles import pairwise_sections
-from _eval_refusal import answered, refused_agent_result
+from _eval_refusal import answered, server_refused_agent_result
 from _orch_helpers import MERGE_GATE_BARRIER_TIMEOUT, wait_responsive
 from _shadow_judge_seed import (
     CANDIDATE,
@@ -37,6 +37,7 @@ from _shadow_report_seed import BLOCKED_REVIEW_METRICS, PROJECT_ID, SETTLED_AT, 
 from shared.cli_result import AgentResult, SubprocessResult
 
 from orchestrator.agents.code_quality import guidance
+from orchestrator.agents.codex_login import CodexAuth
 from orchestrator.evals import configs
 from orchestrator.evals.configs import EvalConfig, registered_configs
 from orchestrator.evals.shadow_judge_records import (
@@ -156,9 +157,6 @@ def test_population_refuses_a_pair_whose_cells_disagree_on_base(tmp_path):
 # The run: both seats, the hash-fixed order, the swap re-judge, resumable records.
 # ---------------------------------------------------------------------------
 
-_CREDENTIALS = ('OPENAI_API_KEY', 'CODEX_API_KEY', 'CODEX_ACCESS_TOKEN')
-
-
 def _a_wins(_call: dict[str, Any]) -> AgentResult:
     return answered({'winner': 'A', 'confidence': 0.7, 'reasoning': 'A reads better'})
 
@@ -168,7 +166,6 @@ class _Judges:
 
     def __init__(self, answer: Callable[[dict[str, Any]], AgentResult] = _a_wins) -> None:
         self.calls: list[dict[str, Any]] = []
-        self.runner_envs: list[dict[str, str]] = []
         self._answer = answer
 
     async def invoke(self, **kwargs: Any) -> AgentResult:
@@ -176,7 +173,6 @@ class _Judges:
         return self._answer(kwargs)
 
     async def runner(self, cmd: list[str], cwd: Path, env: dict[str, str], **kwargs: Any) -> SubprocessResult:
-        self.runner_envs.append(env)
         return SubprocessResult(stdout='', stderr='', returncode=0, duration_ms=0)
 
     def deps(self) -> JudgingDeps:
@@ -341,7 +337,7 @@ async def test_records_are_saved_beside_the_candidate_result_with_both_cells_ver
 
 
 def _sol_refuses(call: dict[str, Any]) -> AgentResult:
-    return refused_agent_result() if call['backend'] == 'codex' else _a_wins(call)
+    return server_refused_agent_result() if call['backend'] == 'codex' else _a_wins(call)
 
 
 @pytest.mark.asyncio
@@ -477,20 +473,17 @@ def test_reading_a_population_sorts_each_pair_into_a_record_an_unreadable_or_an_
 
 
 @pytest.mark.asyncio
-async def test_the_sol_seats_runner_strips_the_codex_api_credentials(tmp_path):
+async def test_every_sol_seat_call_runs_on_the_chatgpt_login(tmp_path):
     project = make_project(tmp_path)
     [task_id] = task_ids(CANDIDATE, 1, sampled=False)
     seed_judged_task(project, task_id, candidates=(CANDIDATE,))
     judges = _Judges()
     await _run(project, judges)
-    [sol] = judges.backend('codex')
+    sol_calls = judges.backend('codex')
 
-    await sol['runner'](
-        ['codex'], Path('/x'), {**{name: 'secret' for name in _CREDENTIALS}, 'PATH': '/usr/bin'},
-        backend='codex', model='m',
-    )
-
-    assert judges.runner_envs == [{'PATH': '/usr/bin'}]
+    assert sol_calls
+    assert all(call['codex_auth'] is CodexAuth.CHATGPT_LOGIN for call in sol_calls)
+    assert all(call['runner'] == judges.runner for call in sol_calls)
 
 
 @pytest.mark.asyncio

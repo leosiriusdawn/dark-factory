@@ -120,12 +120,44 @@ From `docs/code-quality.md`:
 ## 6. Residuals
 
 - A fix no longer waits behind another pin head's reservation, a PSI-deferred
-  one included: the filed fix is the pin head (§7). What remains is a fix whose
-  planned files overlap modules a merge-waiter holds while the normal merge lane
-  is halted for the heal. That holder cannot finish before the heal lands, and
-  nothing may preempt it. Today only the starvation watchdog's `park_blocked`
-  L1 names it for a human, after `park_blocked_age_secs` (default 4 h). Raising
-  that case at once for a main-health fix is task 12013.
+  one included: the filed fix is the pin head (§7). What remained was a fix
+  whose planned files overlap modules a merge-waiter holds while the normal
+  merge lane is halted for the heal. That holder cannot finish before the heal
+  lands, and nothing may preempt it.
+  - Resolved for the park path by task 12013. The starvation watchdog's
+    `heal_blocked_by_merge_waiter` gate files the L1 at once for a fix carrying
+    `metadata.main_health_signature` whose park waits on a module held, as
+    writer or sealed holder, by a task whose merge request waits, undecided, in
+    a halted lane. Its threshold is
+    `starvation_watchdog.heal_blocked_by_merge_waiter_age_secs` (default 0,
+    green-tier). The L1 names each holder's task, merge request and lane, so a
+    human or the steward can cancel or requeue that request.
+  - The gate never pins and never preempts (PRD §7 of
+    `plans/scheduler-dispatch-scoring-and-lock-layer-prd.md`).
+    `park_blocked`'s 4 h stays the backstop for every other park, and for a fix
+    whose lookup fails.
+  - The fact comes from
+    `orchestrator/src/orchestrator/merge_lane/intake_buffers.py::MergeIntake.halted_lane_waiter`
+    through `SchedulerCallbacks.halted_lane_merge_waiter`. The watchdog now
+    reports a `main_health_fix`-owned override row's disposition as
+    `main_health_fix_pin`, not `operator_override`.
+  - Resolved for the merge-entry wait by task 14732. With
+    `early_start.enabled` on (the default), a pinned fix blocked only by
+    sealed holders starts on queued work built on them
+    (`plans/start-on-queued-work-prd.md` 5.4) instead of parking, so the park
+    gate covers it only when start on queued work is refused or switched off.
+    The fix then waits at merge entry. There the settle files its wait alarm
+    (`merge_request_stuck`, role `harness-queued-work-settle`) at once, not
+    after `early_start.merge_entry_alert_secs`, when a live edge's task has
+    an undecided merge request in a halted lane. The alarm names that task,
+    its request and its lane.
+  - The code is
+    `orchestrator/src/orchestrator/queued_work_settle.py::halted_lane_port_for`
+    and `QueuedWorkSettle`, wired by
+    `orchestrator/src/orchestrator/workflow.py::TaskWorkflow._run_settle` from
+    the same `MergeIntake.halted_lane_waiter` read. A running fix whose plan
+    widens onto a key only the waiter holds is requeued, and its next start on
+    queued work reaches the same settle. Nothing preempts the waiter.
 - With `pin_reservation_max_active` above 1, a pin the fix moved back off the
   head keeps the pin-rank parks it already holds. Those parks still rank as
   `PinOrder(1)`, because
@@ -155,7 +187,7 @@ What is written, and by whom:
   owner. On those, `reserve_now` would be refused and consumed at once.
 - The grant goes through
   `orchestrator/src/orchestrator/scheduler.py::Scheduler.grant_main_health_fix_precedence`
-  to `orchestrator/src/orchestrator/overrides.py::OverrideStore.pin_main_health_fix`.
+  to `shared/src/shared/scheduler_overrides.py::OverrideStore.pin_main_health_fix`.
 - The row is owned by `OverrideSource.MAIN_HEALTH_FIX` (`main_health_fix`). It is
   pinned at the head, with `reserve_now` armed and no TTL.
 - A failed grant is logged. It never costs the break its fix owner.
@@ -180,7 +212,7 @@ Ownership rules:
   `clear_expired` cannot later remove the fix's pin.
 - A row of any other source raises `ValueError` and writes nothing. A new
   `OverrideSource` must be given its rule in
-  `orchestrator/src/orchestrator/overrides.py::_write_main_health_fix_pin`.
+  `shared/src/shared/scheduler_overrides.py::_write_main_health_fix_pin`.
 
 Why the in-process store, not the `set_task_priority_override` MCP tool: both
 write `scheduler_overrides.db`, but the tool stamps `source='operator'`, so a

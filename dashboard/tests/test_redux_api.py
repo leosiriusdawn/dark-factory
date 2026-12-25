@@ -7,6 +7,12 @@ from datetime import UTC, datetime, timedelta, timezone
 import pytest
 from _escalation_rows import escalation_queue_row
 from shared.chain_telemetry import ChainBucket, ChainTelemetry
+from shared.runs_read.merge_lane import (
+    MergeVerifyActivity,
+    MergeVerifyRow,
+    VerdictVoidRow,
+    VerifyCancelRow,
+)
 
 from dashboard.data import burndown, census, redux_api
 from dashboard.data.datum import (
@@ -18,14 +24,10 @@ from dashboard.data.datum import (
 )
 from dashboard.data.escalation_corpus import EscalationView
 from dashboard.data.label_spans import labels_from_spans
-from dashboard.data.memory import (
-    PLAN_ROUTE_FRESHNESS_BOUND_SECONDS,
-    WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
-    plan_route_datum,
-    write_queue_datum,
-)
 from dashboard.data.merge_chains import Chain, ChainLink, LinkFlag, VerifyingNow, VerifyRow
 from dashboard.data.merge_queue import MergeAttempts, TrainThroughput, trailing_landing_rates
+from dashboard.data.merge_verifies import verifies_wire
+from dashboard.data.outcome_colors import served_family
 from dashboard.data.performance import PerformanceCards, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
 from dashboard.project_labels import ProjectLabels
@@ -210,470 +212,6 @@ def test_shape_orchestrators_degraded_defaults_false_when_absent():
 
 
 # ---------------------------------------------------------------------------
-# shape_memory
-# ---------------------------------------------------------------------------
-
-_MEMORY_SERVED_AT = datetime(2026, 10, 3, 12, 0, 30, tzinfo=UTC)
-_ONLINE_STATUS = {'graphiti': {}, 'mem0': {}, 'projects': {}}
-_OFFLINE_STATUS = {'offline': True, 'error': 'unreachable'}
-
-
-def _queue_datum(*, pending=0, retry=0, dead=0, oldest=None, measured_at=_MEMORY_SERVED_AT):
-    """A reachable write-queue reading, built by its real producer."""
-    return write_queue_datum(
-        {
-            'counts': {'pending': pending, 'retry': retry, 'dead': dead},
-            'oldest_pending_age_seconds': oldest,
-        },
-        measured_at=measured_at,
-    )
-
-
-def _plan_route_reading(*, state='ok', measured_at=_MEMORY_SERVED_AT, **fields):
-    """A reachable plan-route reading, built by its real producer."""
-    return plan_route_datum(
-        {**_ONLINE_STATUS, 'plan_route': {'state': state, **fields}}, measured_at=measured_at,
-    )
-
-
-def _shape_memory(status, queue=None, **kwargs):
-    kwargs.setdefault('plan_route', _plan_route_reading())
-    return redux_api.shape_memory(
-        status,
-        _queue_datum() if queue is None else queue,
-        served_at=_MEMORY_SERVED_AT,
-        **kwargs,
-    )
-
-
-def test_shape_memory_offline_keeps_required_keys():
-    """fused-memory unreachable means its stores went unmeasured: neither
-    connected nor disconnected is honest, so ``connected`` is null."""
-    body = _shape_memory(_OFFLINE_STATUS)
-    ms = body['MEMORY_STATUS']
-    assert ms['graphiti']['connected'] is None
-    assert ms['mem0']['connected'] is None
-    assert 'taskmaster' not in ms, 'get_status serves no taskmaster key; any value is invented'
-    assert ms['queue']['stats']['value']['pending'] == 0
-    assert ms['offline'] is True
-
-
-def test_shape_memory_offline_status_still_renders_a_measured_queue():
-    """get_status offline / get_queue_stats online: the queue's state, not zeros."""
-    body = _shape_memory(_OFFLINE_STATUS, _queue_datum(pending=4, retry=1))
-    stats = body['MEMORY_STATUS']['queue']['stats']
-    assert stats['state'] == 'fresh'
-    assert stats['value']['pending'] == 4
-    assert stats['value']['retry'] == 1
-    assert stats['as_of'] == _MEMORY_SERVED_AT.isoformat()
-
-
-def test_shape_memory_online_status_renders_an_unmeasured_queue_as_unknown():
-    queue = unknown_datum(
-        'http://localhost:8002: ConnectError: refused', WRITE_QUEUE_FRESHNESS_BOUND_SECONDS,
-    )
-    body = _shape_memory(_ONLINE_STATUS, queue)
-    block = body['MEMORY_STATUS']['queue']
-    assert block['stats']['state'] == 'unknown'
-    assert block['stats']['value'] is None
-    assert block['stats']['reason'] == 'http://localhost:8002: ConnectError: refused'
-    assert 'counts' not in block
-    assert 'offline' not in block, 'the Datum state carries the offline fact now'
-
-
-@pytest.mark.parametrize('status', [_ONLINE_STATUS, _OFFLINE_STATUS], ids=['online', 'offline'])
-def test_shape_memory_queue_block_is_one_normaliser_for_both_branches(status):
-    queue = _queue_datum(pending=2, oldest=3.0)
-    spark = {'labels': ['2026-10-03T11:00:00+00:00'], 'values': [2]}
-    online = _shape_memory(_ONLINE_STATUS, queue, queue_spark=spark)
-    shaped = _shape_memory(status, queue, queue_spark=spark)
-    assert shaped['MEMORY_STATUS']['queue'] == online['MEMORY_STATUS']['queue']
-    assert shaped['MEMORY_STATUS']['queue']['spark'] == spark
-
-
-def test_shape_memory_refuses_a_queue_that_is_not_a_datum():
-    with pytest.raises(DatumContractError) as raised:
-        _shape_memory(_ONLINE_STATUS, {'counts': {'pending': 0}})
-    assert raised.value.invariant is DatumInvariant.DATUM_REQUIRED
-
-
-def test_shape_memory_ages_a_queue_reading_past_its_bound():
-    measured_at = _MEMORY_SERVED_AT - timedelta(seconds=WRITE_QUEUE_FRESHNESS_BOUND_SECONDS + 30)
-    body = _shape_memory(_ONLINE_STATUS, _queue_datum(pending=1, measured_at=measured_at))
-    stats = body['MEMORY_STATUS']['queue']['stats']
-    assert stats['state'] == 'stale'
-    assert stats['value']['pending'] == 1
-    assert 'freshness bound' in stats['reason']
-
-
-_CAPPED_ROUTE = {
-    'state': 'capped',
-    'capped_since': '2026-10-03T11:40:00+00:00',
-    'resets_at': '2026-10-03T16:00:00+00:00',
-    'next_probe_at': '2026-10-03T12:10:00+00:00',
-    'parked_items': 3,
-    'judge_fail_opens_since_latch': 2,
-    'escalation_id': 'esc-plan-route-capped-1',
-}
-
-
-@pytest.mark.parametrize('status', [_ONLINE_STATUS, _OFFLINE_STATUS], ids=['online', 'offline'])
-def test_shape_memory_serves_the_plan_route_on_both_branches(status):
-    """get_status's plan_route is one Datum served the same whether the stores answered."""
-    measured_at = _MEMORY_SERVED_AT - timedelta(seconds=5)
-    plan_route = _plan_route_reading(measured_at=measured_at, **_CAPPED_ROUTE)
-    body = _shape_memory(status, plan_route=plan_route)
-    served = body['MEMORY_STATUS']['plan_route']
-    assert served == plan_route.to_wire()
-    assert served['state'] == 'fresh'
-    assert served['value']['state'] == 'capped'
-    assert served['value']['parked_items'] == 3
-    assert served['as_of'] == measured_at.isoformat()
-
-
-@pytest.mark.parametrize('status', [_ONLINE_STATUS, _OFFLINE_STATUS], ids=['online', 'offline'])
-def test_shape_memory_serves_an_unmeasured_plan_route_as_unknown(status):
-    plan_route = unknown_datum('get_status reports no plan_route', PLAN_ROUTE_FRESHNESS_BOUND_SECONDS)
-    served = _shape_memory(status, plan_route=plan_route)['MEMORY_STATUS']['plan_route']
-    assert served['state'] == 'unknown'
-    assert served['value'] is None
-    assert served['reason'] == 'get_status reports no plan_route'
-
-
-def test_shape_memory_ages_a_plan_route_reading_past_its_bound():
-    measured_at = _MEMORY_SERVED_AT - timedelta(seconds=PLAN_ROUTE_FRESHNESS_BOUND_SECONDS + 30)
-    plan_route = _plan_route_reading(measured_at=measured_at, **_CAPPED_ROUTE)
-    served = _shape_memory(_ONLINE_STATUS, plan_route=plan_route)['MEMORY_STATUS']['plan_route']
-    assert served['state'] == 'stale'
-    assert served['value']['state'] == 'capped'
-    assert 'freshness bound' in served['reason']
-
-
-def test_shape_memory_refuses_a_plan_route_that_is_not_a_datum():
-    with pytest.raises(DatumContractError) as raised:
-        _shape_memory(_ONLINE_STATUS, plan_route={'state': 'ok'})
-    assert raised.value.invariant is DatumInvariant.DATUM_REQUIRED
-
-
-def test_shape_memory_payload_carries_served_at():
-    body = _shape_memory(_ONLINE_STATUS)
-    assert body['served_at'] == _MEMORY_SERVED_AT.isoformat()
-
-
-def test_shape_memory_uptime_threaded_when_present():
-    """online status with uptime fields → both appear in MEMORY_STATUS."""
-    body = _shape_memory(
-        {
-            'graphiti': {'node_count': 10},
-            'mem0': {'memory_count': 5},
-            'uptime_seconds': 277020,
-            'started_at': '2026-06-12T10:00:00+00:00',
-        },
-    )
-    ms = body['MEMORY_STATUS']
-    assert ms['uptime_seconds'] == 277020
-    assert ms['started_at'] == '2026-06-12T10:00:00+00:00'
-
-
-def test_shape_memory_uptime_none_when_absent():
-    """online status missing uptime fields → keys present but None."""
-    body = _shape_memory({'graphiti': {'node_count': 1}, 'mem0': {'memory_count': 1}})
-    ms = body['MEMORY_STATUS']
-    assert ms['uptime_seconds'] is None
-    assert ms['started_at'] is None
-
-
-def test_shape_memory_offline_uptime_keys_none():
-    """offline status → uptime_seconds and started_at present and None."""
-    body = _shape_memory(_OFFLINE_STATUS)
-    ms = body['MEMORY_STATUS']
-    assert 'uptime_seconds' in ms
-    assert ms['uptime_seconds'] is None
-    assert 'started_at' in ms
-    assert ms['started_at'] is None
-
-
-def test_shape_memory_online_passes_through_plus_defaults():
-    body = _shape_memory(
-        {'graphiti': {'node_count': 100}, 'mem0': {'memory_count': 50},
-         'projects': {'dark_factory': {'graphiti_nodes': 100}}},
-        _queue_datum(pending=4, oldest=12.5),
-    )
-    ms = body['MEMORY_STATUS']
-    assert ms['graphiti']['node_count'] == 100
-    assert ms['queue']['stats']['value']['pending'] == 4
-    assert ms['queue']['stats']['value']['oldest_pending_age_seconds'] == 12.5
-    assert ms['projects']['dark_factory']['graphiti_nodes'] == 100
-
-
-def test_shape_memory_online_serves_connectivity_as_get_status_measured_it():
-    body = _shape_memory({
-        'graphiti': {'connected': True},
-        'mem0': {'connected': False, 'error': 'qdrant down'},
-    })
-    ms = body['MEMORY_STATUS']
-    assert ms['graphiti']['connected'] is True
-    assert ms['mem0']['connected'] is False
-    assert ms['mem0']['error'] == 'qdrant down'
-
-
-def test_shape_memory_online_never_invents_connectivity():
-    """An absent flag is unmeasured (null), never True; and get_status serves
-    no taskmaster key, so none is served."""
-    body = _shape_memory({'graphiti': {}, 'mem0': {}})
-    ms = body['MEMORY_STATUS']
-    assert ms['graphiti']['connected'] is None
-    assert ms['mem0']['connected'] is None
-    assert 'taskmaster' not in ms
-
-
-# ---------------------------------------------------------------------------
-# shape_memory — WAL block
-# ---------------------------------------------------------------------------
-
-
-def _basic_status_and_queue():
-    return {'graphiti': {}, 'mem0': {}, 'projects': {}}, _queue_datum()
-
-
-def test_shape_memory_wal_offline_when_wal_missing():
-    status, queue = _basic_status_and_queue()
-    body = _shape_memory(status, queue, wal=None)
-    wal = body['MEMORY_STATUS']['wal']
-    assert wal['status'] == 'offline'
-    assert wal['rows'] == []
-
-
-def test_shape_memory_wal_offline_payload_propagates_error():
-    status, queue = _basic_status_and_queue()
-    body = _shape_memory(
-        status, queue, wal={'offline': True, 'error': 'unreachable'},
-    )
-    wal = body['MEMORY_STATUS']['wal']
-    assert wal['status'] == 'offline'
-    assert wal['reason'] == 'unreachable'
-
-
-def test_shape_memory_wal_ok_when_all_rows_healthy():
-    from datetime import UTC, datetime
-    now_iso = datetime.now(UTC).isoformat()
-    status, queue = _basic_status_and_queue()
-    body = _shape_memory(status, queue, wal={
-        'stores': {
-            'http://srv': {
-                'task_backend': {'ts': now_iso, 'busy': 0, 'log': 12, 'checkpointed': 12,
-                                 'detail': '1 project(s)'},
-                'recon_journal': {'ts': now_iso, 'busy': 0, 'log': 4, 'checkpointed': 4,
-                                  'detail': None},
-            },
-        },
-    })
-    wal = body['MEMORY_STATUS']['wal']
-    assert wal['status'] == 'ok'
-    assert wal['reason'] is None
-    assert {r['store'] for r in wal['rows']} == {'task_backend', 'recon_journal'}
-    for row in wal['rows']:
-        assert row['status'] == 'ok'
-
-
-def test_shape_memory_wal_red_on_busy_row():
-    from datetime import UTC, datetime
-    now_iso = datetime.now(UTC).isoformat()
-    status, queue = _basic_status_and_queue()
-    body = _shape_memory(status, queue, wal={
-        'stores': {'http://srv': {
-            'recon_journal': {'ts': now_iso, 'busy': 1, 'log': 200, 'checkpointed': 0,
-                              'detail': None},
-        }},
-    })
-    wal = body['MEMORY_STATUS']['wal']
-    assert wal['status'] == 'red'
-    assert 'recon_journal' in (wal['reason'] or '')
-    assert wal['rows'][0]['status'] == 'red'
-
-
-def test_shape_memory_wal_warn_on_log_frames_overflow():
-    from datetime import UTC, datetime
-    now_iso = datetime.now(UTC).isoformat()
-    status, queue = _basic_status_and_queue()
-    body = _shape_memory(status, queue, wal={
-        'stores': {'http://srv': {
-            'event_buffer': {'ts': now_iso, 'busy': 0, 'log': 10_000, 'checkpointed': 10_000,
-                             'detail': None},
-        }},
-    })
-    wal = body['MEMORY_STATUS']['wal']
-    assert wal['status'] == 'warn'
-    assert 'log=' in (wal['reason'] or '')
-
-
-def test_shape_memory_wal_red_on_stale_ts():
-    from datetime import UTC, datetime, timedelta
-    old_iso = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
-    status, queue = _basic_status_and_queue()
-    body = _shape_memory(status, queue, wal={
-        'stores': {'http://srv': {
-            'write_journal': {'ts': old_iso, 'busy': 0, 'log': 5, 'checkpointed': 5,
-                              'detail': None},
-        }},
-    })
-    wal = body['MEMORY_STATUS']['wal']
-    assert wal['status'] == 'red'
-    assert 'stale' in (wal['reason'] or '')
-
-
-def test_shape_wal_status_red_on_corrupt_ts(caplog):
-    """A corrupt ts string causes row status='red' with reason 'corrupt ts',
-    panel status escalates to 'red', and a WARNING is emitted (via parse_timestamp_or_warn).
-
-    Fails today because the except-ValueError path sets ts_dt=None -> age_s=None ->
-    stale guard skipped, so row stays 'ok' and no WARNING is emitted.
-    """
-    import logging
-
-    status, queue = _basic_status_and_queue()
-    with caplog.at_level(logging.WARNING):
-        body = _shape_memory(status, queue, wal={
-            'stores': {'http://srv': {
-                'task_backend': {
-                    'ts': 'not-a-date',
-                    'busy': 0,
-                    'log': 5,
-                    'checkpointed': 5,
-                    'detail': None,
-                },
-            }},
-        })
-    wal = body['MEMORY_STATUS']['wal']
-    # Row must be red with a 'corrupt ts' reason.
-    assert len(wal['rows']) == 1
-    row = wal['rows'][0]
-    assert row['status'] == 'red', (
-        f"expected row status='red' for corrupt ts, got {row['status']!r}; "
-        f"row reason: {row.get('reason')!r}"
-    )
-    assert 'corrupt' in (row['reason'] or '').lower(), (
-        f"expected 'corrupt' in row reason, got {row.get('reason')!r}"
-    )
-    # Panel-level status must escalate.
-    assert wal['status'] == 'red', (
-        f"expected panel status='red', got {wal['status']!r}"
-    )
-    # A WARNING must have been emitted (from shared.timestamps.parse_timestamp_or_warn).
-    warning_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert warning_records, (
-        'expected at least one WARNING for corrupt ts, but no warnings were emitted'
-    )
-
-
-def test_shape_wal_status_ok_on_valid_recent_ts():
-    """A store with a valid recent ts stays 'ok' — no regression from the fix."""
-    from datetime import UTC, datetime
-    now_iso = datetime.now(UTC).isoformat()
-    status, queue = _basic_status_and_queue()
-    body = _shape_memory(status, queue, wal={
-        'stores': {'http://srv': {
-            'task_backend': {'ts': now_iso, 'busy': 0, 'log': 0, 'checkpointed': 0,
-                             'detail': None},
-        }},
-    })
-    wal = body['MEMORY_STATUS']['wal']
-    assert wal['status'] == 'ok'
-    assert wal['rows'][0]['status'] == 'ok'
-
-
-def test_shape_wal_status_benign_on_missing_ts(caplog):
-    """A store where ts is None stays benign — missing ts is not an error."""
-    import logging
-
-    status, queue = _basic_status_and_queue()
-    with caplog.at_level(logging.WARNING):
-        body = _shape_memory(status, queue, wal={
-            'stores': {'http://srv': {
-                'task_backend': {'ts': None, 'busy': 0, 'log': 0, 'checkpointed': 0,
-                                 'detail': None},
-            }},
-        })
-    wal = body['MEMORY_STATUS']['wal']
-    row = wal['rows'][0]
-    assert row['status'] == 'ok', (
-        f"expected row status='ok' for missing ts (benign), got {row['status']!r}"
-    )
-    warning_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert not warning_records, (
-        f'expected no WARNINGs for missing ts, got: {[r.message for r in warning_records]}'
-    )
-
-
-# ---------------------------------------------------------------------------
-# _shape_wal_status now-threading (task 2281)
-# ---------------------------------------------------------------------------
-
-
-def test_shape_wal_status_now_threading_age_seconds():
-    """_shape_wal_status(wal, now=fixed) computes age_seconds against the passed now."""
-    from datetime import UTC, datetime, timedelta
-
-    fixed = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
-    ts = fixed - timedelta(minutes=10)
-    wal = {'stores': {'http://srv': {
-        'task_backend': {'ts': ts.isoformat(), 'busy': 0, 'log': 0, 'checkpointed': 0,
-                          'detail': None},
-    }}}
-
-    body = redux_api._shape_wal_status(wal, now=fixed)
-
-    assert body['rows'][0]['age_seconds'] == 600
-
-
-def test_shape_wal_status_now_threading_stale_boundary():
-    """Stale/red status flips exactly at _WAL_STALE_SECONDS relative to the passed now."""
-    from datetime import UTC, datetime, timedelta
-
-    fixed = datetime(2026, 4, 11, 12, 0, 0, tzinfo=UTC)
-    just_inside = fixed - timedelta(seconds=redux_api._WAL_STALE_SECONDS)
-    just_outside = fixed - timedelta(seconds=redux_api._WAL_STALE_SECONDS + 1)
-
-    def _wal_at(ts):
-        return {'stores': {'http://srv': {
-            'task_backend': {'ts': ts.isoformat(), 'busy': 0, 'log': 0, 'checkpointed': 0,
-                              'detail': None},
-        }}}
-
-    ok_body = redux_api._shape_wal_status(_wal_at(just_inside), now=fixed)
-    red_body = redux_api._shape_wal_status(_wal_at(just_outside), now=fixed)
-
-    assert ok_body['status'] == 'ok'
-    assert red_body['status'] == 'red'
-    assert 'stale' in (red_body['reason'] or '')
-
-
-def test_shape_wal_status_no_now_brackets_real_clock():
-    """Without now, _shape_wal_status still derives age_seconds from the current UTC clock.
-
-    Brackets the real clock read with before/after captures (rather than patching
-    a module-level ``datetime`` symbol) because the no-now branch resolves through
-    ``resolve_now`` in ``dashboard.data.utils``.
-    """
-    from datetime import UTC, datetime, timedelta
-
-    before = datetime.now(UTC)
-    ts = before - timedelta(minutes=5)
-    wal = {'stores': {'http://srv': {
-        'task_backend': {'ts': ts.isoformat(), 'busy': 0, 'log': 0, 'checkpointed': 0,
-                          'detail': None},
-    }}}
-
-    body = redux_api._shape_wal_status(wal)
-    after = datetime.now(UTC)
-
-    age = body['rows'][0]['age_seconds']
-    lower = int((before - ts).total_seconds())
-    upper = int((after - ts).total_seconds()) + 1
-    assert lower <= age <= upper
-
-
-# ---------------------------------------------------------------------------
 # shape_recon
 # ---------------------------------------------------------------------------
 
@@ -764,6 +302,7 @@ _MQ_MEASURED_QUEUE = {
         'labels': [], 'values': [], 'trailing_minutes': 1440, 'window_mean_per_day': 0.0,
     }),
     'chains': _mq_read(ChainTelemetry()),
+    'verifies': _mq_read(MergeVerifyActivity()),
     'verifying_now': Datum(VerifyingNow((), ()), MQ_SERVED_AT, DatumState.FRESH, None, 30),
 }
 """The queue fields the route resolves for every project: here, a measured empty queue."""
@@ -878,6 +417,52 @@ def test_shape_merge_queue_carries_the_recent_window_total():
     )['MERGE_QUEUE']
     assert mq['dark-factory']['recent_total'] == recent_total.to_wire()
     assert _task_ids(mq['dark-factory']['recent']) == _task_ids(recent)
+
+
+def test_shape_merge_queue_serves_the_recent_verifies():
+    at = MQ_SERVED_AT - timedelta(hours=1)
+    activity = MergeVerifyActivity(
+        verifies=(MergeVerifyRow(
+            id=1, timestamp=at, task_id='7', runner='verify-a', passed=False, duration_ms=600000,
+            runner_reason='prefer_remote_free', base_relation='stacked', chain_items=2,
+            chain_task_ids=('7', '9'), chain_id=None,
+        ),),
+        verify_total=4,
+        cancels=(VerifyCancelRow(
+            id=2, timestamp=at, task_id='8', cause='cascade', elapsed_ms=120000,
+            fraction=0.2, host='verify-a',
+        ),),
+        cancel_total=1,
+        voids=(VerdictVoidRow(
+            id=3, timestamp=at, task_id='9', item_commit='b' * 40, killer_site='head_failed',
+            verify_elapsed_ms=None, chain_id=None,
+        ),),
+        void_total=1,
+    )
+
+    wire = _shaped(verifies=_mq_read(activity))['verifies']
+
+    assert wire['state'] == 'fresh'
+    assert wire['value'] == verifies_wire(activity)
+
+
+def test_shape_merge_queue_serves_unknown_recent_verifies_as_their_own_wire():
+    unread = unknown_datum('the merge verifies could not be read from runs.db: OperationalError: boom', 30)
+
+    assert _shaped(verifies=unread)['verifies'] == unread.to_wire()
+
+
+def test_shape_merge_queue_refuses_a_project_without_recent_verifies():
+    """A project the route never gave its recent verifies is a wiring bug, not an empty list."""
+    project = {'recent': [], 'active': [], **_MQ_MEASURED_QUEUE}
+    del project['verifies']
+
+    with pytest.raises(DatumContractError) as excinfo:
+        redux_api.shape_merge_queue(
+            {'/home/leo/src/reify': project}, served_at=MQ_SERVED_AT, labels=_BASENAME_LABELS,
+        )
+
+    assert excinfo.value.invariant is DatumInvariant.DATUM_REQUIRED
 
 
 def test_shape_merge_queue_refuses_a_project_without_a_recent_total():
@@ -1013,6 +598,31 @@ def test_shape_merge_queue_attaches_outcome_colors():
         "outcomes['colors'] does not match assign_outcome_colors(labels)"
     )
 
+    assert outcomes.get('families') == [served_family(label) for label in _REIFY_LABELS], (
+        f"outcomes['families'] is not each label's served_family, parallel to labels: {outcomes.get('families')!r}"
+    )
+
+
+def _served_outcomes(outcomes: dict[str, int]) -> dict:
+    raw = {
+        '/home/leo/src/dark-factory': {
+            'recent': [],
+            'active': [],
+            **_MQ_MEASURED_QUEUE,
+            'attempts': _mq_read(MergeAttempts(outcomes=outcomes)),
+        },
+    }
+    body = redux_api.shape_merge_queue(raw, served_at=MQ_SERVED_AT, labels=_BASENAME_LABELS)
+    return body['MERGE_QUEUE']['dark-factory']['attempts']['value']['outcomes']
+
+
+def test_shape_merge_queue_serves_a_retired_outcome_family_for_a_non_member():
+    """A recorded code no OutcomeKind member names is served the family 'retired'."""
+    # Equal counts, so the chart's alphabetical tie-break orders the labels.
+    outcomes = _served_outcomes({'done': 1, 'superseded': 1})
+    assert outcomes['labels'] == ['done', 'superseded']
+    assert outcomes['families'] == ['terminal_success', 'retired']
+
 
 def test_shape_merge_queue_empty_outcomes_yields_empty_colors():
     """shape_merge_queue with empty outcomes attaches colors == []."""
@@ -1027,6 +637,9 @@ def test_shape_merge_queue_empty_outcomes_yields_empty_colors():
     outcomes = body['MERGE_QUEUE']['dark-factory']['attempts']['value']['outcomes']
     assert outcomes.get('colors') == [], (
         f"Expected colors == [] for empty outcomes, got {outcomes.get('colors')!r}"
+    )
+    assert outcomes.get('families') == [], (
+        f"Expected families == [] for empty outcomes, got {outcomes.get('families')!r}"
     )
 
 
@@ -2340,7 +1953,11 @@ class TestShapeMergeQueueServedDatums:
         chart = record.outcome_chart()
         assert section['attempts']['state'] == 'fresh'
         assert section['attempts']['value'] == {
-            'outcomes': {**chart, 'colors': assign_outcome_colors(chart['labels'])},
+            'outcomes': {
+                **chart,
+                'colors': assign_outcome_colors(chart['labels']),
+                'families': [served_family(label) for label in chart['labels']],
+            },
             'latency': record.latency(),
         }
         assert not {'outcomes', 'latency'} & set(section)

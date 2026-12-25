@@ -360,7 +360,8 @@ class MergeIntake:
         frozen_prefix_tip: Callable[[str], str],
         retire_item: Callable[[str], None],
         assert_merger_owns: Callable[[str], None],
-        is_reserved: Callable[[str], bool],
+        is_chain_reserved: Callable[[str], bool],
+        is_in_scan: Callable[[str], bool],
         task_priority: TaskPriorityLookup | None = None,
         finalized_sink: MergeFinalizedSink = NULL_FINALIZED_SINK,
         on_outcome: Callable[[MergeRequest], None] = _no_outcome_listener,
@@ -376,7 +377,8 @@ class MergeIntake:
         self._now = now
         self._note_pick = note_pick
         self._task_priority = task_priority
-        self._is_reserved = is_reserved
+        self._is_chain_reserved = is_chain_reserved
+        self._is_in_scan = is_in_scan
         # Task 5388: hears how each request first sighted here settled.
         self._finalized_sink = finalized_sink
         # Task 11051: hears each request first sighted here once its outcome is delivered.
@@ -422,13 +424,13 @@ class MergeIntake:
             frozen_requests=frozen_requests,
             frozen_prefix_tip=frozen_prefix_tip,
             retire_item=retire_item,
-            is_reserved=is_reserved,
+            is_hidden=self.is_hidden,
             waiting=lambda: (entry.request for entry in self.pool_order()),
             settings=self._merge_pool,
         )
         self._pick_records = PickRecords(
-            lanes=lanes, is_reserved=is_reserved, is_lane_halted=halt.is_lane_halted,
-            task_priority=task_priority,
+            lanes=lanes, is_chain_reserved=is_chain_reserved, is_in_scan=is_in_scan,
+            is_lane_halted=halt.is_lane_halted, task_priority=task_priority,
         )
 
     # ── reads ──────────────────────────────────────────────────────────────
@@ -437,10 +439,14 @@ class MergeIntake:
         """The requests waiting in *lane*, in buffer order."""
         return tuple(self._lane_buffers[lane])
 
+    def is_hidden(self, request_id: str) -> bool:
+        """Hidden from the pick, the suffix bounce, batch building and coalescing: chain-reserved or in scan."""
+        return self._is_chain_reserved(request_id) or self._is_in_scan(request_id)
+
     def pool_order(self) -> tuple[PoolEntry, ...]:
         """Every buffered request, in the order ``merge_pool.order`` takes them.
 
-        Reserved requests and halted lanes are listed too: the pick filters them.
+        Hidden requests and halted lanes are listed too: the pick filters them.
         """
         return self._order(self._ranker())
 
@@ -448,6 +454,20 @@ class MergeIntake:
         """The request waiting in a lane buffer under *request_id*, or None."""
         return next(
             (req for lane in self._lanes for req in self._lane_buffers[lane] if req.request_id == request_id),
+            None,
+        )
+
+    def halted_lane_waiter(self, task_id: str) -> MergeRequest | None:
+        """The undecided request of *task_id* waiting in a halted lane's buffer, or None.
+
+        :func:`answers_to` matches, so a coalesced train member matches by its
+        own task id.  A request already picked (merging or verifying) is not in
+        a buffer, so it never counts: its wait ends on its own (task 12013).
+        """
+        return next(
+            (req for lane in self._lanes if self._halt.is_lane_halted(lane)
+             for req in self._lane_buffers[lane]
+             if not req.result.done() and answers_to(req, None, task_id)),
             None,
         )
 
@@ -705,7 +725,7 @@ class MergeIntake:
         docs, normal), and within a lane the buffer as it stands under
         ``'arrival'`` or the task-priority ``order_key`` under ``'priority'``.
         The one pick filter, :meth:`_pickable`, then skips halted lanes and
-        reserved requests, and the first lane holding an admitted request
+        hidden requests, and the first lane holding an admitted request
         decides. Under ``'arrival'`` that lane's pick is task 1891's
         clique-minimal item: the FIFO-earliest admitted *x* that no admitted
         footprint-neighbour (per :attr:`suffix_conflict_graph`) out-ages by
@@ -727,9 +747,11 @@ class MergeIntake:
         this method), so wiring the transition here covers both paths in one
         chokepoint.
 
-        A request a deep chain reserves (task 7720) is invisible here, as a
-        candidate and as a neighbour: it belongs to that chain's round, whose
-        walk takes it through :meth:`take_buffered`.
+        A request a deep chain reserves (task 7720) or a culprit scan holds
+        (task 11052) is invisible here, as a candidate and as a neighbour. A
+        chain's link belongs to that chain's round, whose walk takes it
+        through :meth:`take_buffered`. A scan member waits until its scan is
+        applied or abandoned.
 
         One ranker, at one instant, orders the pool, gives the pick record
         each request's standing, and tells ``note_pick`` the picked request's
@@ -768,8 +790,8 @@ class MergeIntake:
         return order_pool(self._lane_buffers, self._lanes, order=self._merge_pool.order, ranker=ranker)
 
     def _pickable(self, entry: PoolEntry) -> bool:
-        """The one pick filter: the entry's lane is not halted and its request is not reserved."""
-        return not self._halt.is_lane_halted(entry.lane) and not self._is_reserved(entry.request.request_id)
+        """The one pick filter: the entry's lane is not halted and its request is not hidden."""
+        return not self._halt.is_lane_halted(entry.lane) and not self.is_hidden(entry.request.request_id)
 
     def _rebucket_relaned_requests(self) -> None:
         """Move each buffered request whose ``lane`` was changed by
@@ -873,7 +895,7 @@ class MergeIntake:
         """
         entry = min(
             (e for e in self.pool_order() if e.request.task_id == task_id),
-            key=lambda e: not self._is_reserved(e.request.request_id), default=None,
+            key=lambda e: not self._is_chain_reserved(e.request.request_id), default=None,
         )
         if entry is None:
             return None

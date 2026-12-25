@@ -1,0 +1,18 @@
+{
+  "task_id": "12442",
+  "reason": "task 12442 amendment (review suggestion 1): scan_known_red._outcome counts only collecting book entries as armed, the same rule the book's _covers applies, so a non-collecting main file keeps the probe and the release count",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_known_red.py",
+      "baseline": 36,
+      "current": 38
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/scan_known_red.py::_outcome",
+      "baseline": 8,
+      "current": 9
+    }
+  ]
+}

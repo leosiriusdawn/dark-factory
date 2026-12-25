@@ -166,7 +166,7 @@ timeout_method = "signal"
 #
 # WHY NOT A PER-DIRECTORY ruff.toml OR A scripts/pyproject.toml. A
 # scripts/pyproject.toml is NOT a safe vehicle: orchestrator.config's
-# _discover_module_configs and verify._single_subproject_prefix both key on
+# discover_module_configs and verify._single_subproject_prefix both key on
 # pyproject.toml PRESENCE, so adding one would silently re-route verify for
 # scripts/ diffs. Two ruff.toml files would patch today's two directories and
 # leave the NEXT non-member directory to re-open the same gap silently -- the

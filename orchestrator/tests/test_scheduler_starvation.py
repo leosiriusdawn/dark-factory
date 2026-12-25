@@ -9,7 +9,9 @@ clock drives cooldowns.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,7 +24,9 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
+from shared.pin_vocab import OverrideSource
 from shared.psi import PsiSample
+from shared.scheduler_overrides import OverrideStore
 
 from orchestrator.config import (
     OrchestratorConfig,
@@ -32,10 +36,13 @@ from orchestrator.config import (
 )
 from orchestrator.eligibility_clock import EligibilityClockStore
 from orchestrator.event_store import EventStore
-from orchestrator.overrides import OverrideSource, OverrideStore
 from orchestrator.scheduler import Scheduler, SchedulerCallbacks, TaskAssignment
 from orchestrator.starvation_state import StarvationStateStore, WatchdogPin, WatchdogState
-from orchestrator.starvation_watchdog import AUTO_PIN_CAP_SENTINEL, STARVATION_WATCHDOG_ROLE
+from orchestrator.starvation_watchdog import (
+    AUTO_PIN_CAP_SENTINEL,
+    STARVATION_WATCHDOG_ROLE,
+    HaltedLaneWaiter,
+)
 
 T0 = datetime(2026, 10, 1, tzinfo=UTC)
 FLOOR = 259200.0
@@ -167,6 +174,8 @@ def _rig(
     psi: PsiAdmissionConfig | None = None,
     tasks: list[dict] | None = None,
     wall: list[datetime] | None = None,
+    halted_lane_merge_waiter: Callable[[str], HaltedLaneWaiter | None] | None = None,
+    overrides: OverrideStore | None = None,
     **watchdog: Any,
 ) -> _Rig:
     config = OrchestratorConfig(
@@ -184,11 +193,15 @@ def _rig(
     warn, resolve = AsyncMock(), AsyncMock()
     task_list: list[dict] = tasks if tasks is not None else []
     events_db = tmp_path / 'runs.db'
-    overrides = OverrideStore(tmp_path / 'scheduler_overrides.db')
+    if overrides is None:
+        overrides = OverrideStore(tmp_path / 'scheduler_overrides.db')
     scheduler = schedulers.own(Scheduler(
         config,
         event_store=EventStore(events_db, run_id='run-starvation'),
-        callbacks=SchedulerCallbacks(on_starvation_warn=warn, on_starvation_resolve=resolve),
+        callbacks=SchedulerCallbacks(
+            on_starvation_warn=warn, on_starvation_resolve=resolve,
+            halted_lane_merge_waiter=halted_lane_merge_waiter,
+        ),
         time_source=lambda: mono[0],
         wall_time_source=lambda: wall[0],
         override_store=overrides,
@@ -382,11 +395,11 @@ async def test_leaving_pending_restarts_the_eligibility_age(
 PARK_FLOOR = 14400.0
 
 
-async def _parked_behind_holder(rig: _Rig) -> None:
+async def _parked_behind_holder(rig: _Rig, **p_metadata: Any) -> None:
     """H dispatches holding park/m2.py; P then parks over park/m1.py and park/m2.py."""
     rig.set_tasks([_task('H', 'critical', 'park/m2.py')])
     assert await rig.tick_id() == 'H'
-    rig.tasks.append(_task('P', 'medium', 'park/m1.py', 'park/m2.py'))
+    rig.tasks.append(_task('P', 'medium', 'park/m1.py', 'park/m2.py', **p_metadata))
 
 
 @pytest.mark.asyncio
@@ -410,6 +423,140 @@ async def test_park_blocked_fires_naming_the_live_holder(schedulers: Schedulers,
     rig.warn.assert_called_once()
     assert rig.warn.call_args.args[0] == 'P'
     assert rig.warn.call_args.kwargs['level'] == 1
+
+
+# ---------------------------------------------------------------------------
+# A main-health fix parked behind a halted-lane merge-waiter (task 12013)
+
+
+def _halted_waiter_for(*holders: str) -> Callable[[str], HaltedLaneWaiter | None]:
+    """A merge-lane lookup naming each of *holders* as waiting in the halted normal lane."""
+    def lookup(task_id: str) -> HaltedLaneWaiter | None:
+        if task_id in holders:
+            return HaltedLaneWaiter(task_id, f'mr-{task_id}', 'normal')
+        return None
+    return lookup
+
+
+def _raising_lookup(task_id: str) -> HaltedLaneWaiter | None:
+    raise RuntimeError(f'merge lane unreadable for {task_id}')
+
+
+async def _heal_parked(rig: _Rig, *, heal: bool = True) -> None:
+    """P (a main-health fix when *heal*) parks behind H's held park/m2.py."""
+    if heal:
+        await _parked_behind_holder(rig, main_health_signature='sig')
+    else:
+        await _parked_behind_holder(rig)
+    rig.scheduler.lock_table.install_parks('P', ['park/m1.py', 'park/m2.py'], 'medium')
+
+
+@pytest.mark.asyncio
+async def test_a_heal_parked_behind_a_halted_lane_waiter_files_an_l1_at_once(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    rig = _rig(schedulers, tmp_path, halted_lane_merge_waiter=_halted_waiter_for('H'))
+    await _heal_parked(rig)
+
+    assert await rig.tick() is None
+
+    [event] = rig.detected('P')
+    assert event['gate'] == 'heal_blocked_by_merge_waiter'
+    assert event['disposition'] == 'escalated_l1'
+    assert event['auto_pinned'] is False
+    assert event['heal_blocked_by'] == [
+        {'task_id': 'H', 'request_id': 'mr-H', 'lane': 'normal'},
+    ]
+    assert event['blocking_holder'] == 'H'
+    rig.warn.assert_called_once()
+    assert rig.warn.call_args.args[0] == 'P'
+    assert rig.warn.call_args.kwargs['level'] == 1
+    assert 'H' in rig.warn.call_args.kwargs['detail']
+    assert 'mr-H' in rig.warn.call_args.kwargs['detail']
+    assert 'P' not in rig.override_rows()
+
+    for _ in range(2):
+        assert await rig.tick() is None
+    assert len(rig.detected('P')) == 1
+    rig.warn.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('heal', 'lookup'), [
+    pytest.param(False, _halted_waiter_for('H'), id='not-a-main-health-fix'),
+    pytest.param(True, _halted_waiter_for(), id='holder-not-a-halted-lane-waiter'),
+    pytest.param(True, _raising_lookup, id='lookup-raises'),
+])
+async def test_otherwise_the_park_waits_for_the_park_blocked_floor(
+    schedulers: Schedulers, tmp_path: Path, heal: bool,
+    lookup: Callable[[str], HaltedLaneWaiter | None],
+) -> None:
+    rig = _rig(schedulers, tmp_path, halted_lane_merge_waiter=lookup)
+    await _heal_parked(rig, heal=heal)
+
+    assert await rig.tick() is None
+    assert rig.detected() == []
+    rig.warn.assert_not_called()
+
+    rig.advance(PARK_FLOOR)
+    assert await rig.tick() is None
+
+    [event] = rig.detected('P')
+    assert event['gate'] == 'park_blocked'
+    assert event['heal_blocked_by'] == []
+    assert event['blocking_holder'] == 'H'
+
+
+@pytest.mark.asyncio
+async def test_a_failing_lookup_is_logged_once_per_failing_spell(
+    schedulers: Schedulers, tmp_path: Path, caplog: pytest.LogCaptureFixture,
+) -> None:
+    failing = [True]
+
+    def lookup(task_id: str) -> HaltedLaneWaiter | None:
+        if failing[0]:
+            raise RuntimeError(f'merge lane unreadable for {task_id}')
+        return None
+
+    rig = _rig(schedulers, tmp_path, halted_lane_merge_waiter=lookup)
+    await _heal_parked(rig)
+
+    def lookup_errors() -> int:
+        return sum(
+            1 for r in caplog.records
+            if r.levelno == logging.ERROR and 'merge-waiter lookup' in r.getMessage()
+        )
+
+    with caplog.at_level(logging.DEBUG, logger='orchestrator.scheduler'):
+        for _ in range(3):
+            assert await rig.tick() is None
+        assert lookup_errors() == 1
+
+        failing[0] = False
+        assert await rig.tick() is None
+        failing[0] = True
+        for _ in range(2):
+            assert await rig.tick() is None
+        assert lookup_errors() == 2
+
+
+@pytest.mark.asyncio
+async def test_the_heal_gate_honours_its_age_floor(schedulers: Schedulers, tmp_path: Path) -> None:
+    rig = _rig(
+        schedulers, tmp_path, halted_lane_merge_waiter=_halted_waiter_for('H'),
+        heal_blocked_by_merge_waiter_age_secs=600.0,
+    )
+    await _heal_parked(rig)
+    rig.advance(599.0)
+
+    assert await rig.tick() is None
+    assert rig.detected() == []
+
+    rig.advance(1.0)
+    assert await rig.tick() is None
+
+    [event] = rig.detected('P')
+    assert event['gate'] == 'heal_blocked_by_merge_waiter'
 
 
 @pytest.mark.asyncio
@@ -499,6 +646,175 @@ async def test_an_operator_row_is_never_touched(schedulers: Schedulers, tmp_path
     assert event['auto_pinned'] is False
     assert event['disposition'] == 'operator_override'
     assert event['source'] == 'operator'
+    assert rig.warned_ids() == ['2']
+
+
+@pytest.mark.asyncio
+async def test_a_main_health_fix_row_is_reported_as_its_owners(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    rig = _rig(schedulers, tmp_path)
+    await _refused_while_lows_dispatch(rig)
+    rig.overrides.pin_main_health_fix(rig.root, '2')
+    # reserve_now's parks would suppress the lock_refused gate; the pin stays.
+    rig.overrides.clear_override(rig.root, '2', field='reserve_now')
+    before = rig.override_rows()['2']
+    assert before.source is OverrideSource.MAIN_HEALTH_FIX
+
+    await rig.tick_with_low_winner()
+
+    assert rig.override_rows()['2'] == before
+    [event] = rig.detected('2')
+    assert event['disposition'] == 'main_health_fix_pin'
+    assert event['source'] == 'main_health_fix'
+    assert event['auto_pinned'] is False
+
+
+# ---------------------------------------------------------------------------
+# Row 24: a pinned-tier candidate is neither counted as refused nor auto-pinned
+# (task 9939, plans/priority-at-later-gates-prd.md D6)
+# ---------------------------------------------------------------------------
+
+
+def _prerequisite_of_pinned_b() -> list[dict]:
+    """A (high, hot/b.py) is the unfinished prerequisite of B (medium), so a pin on B reaches A."""
+    b = _task('B', 'medium', 'free/b.py')
+    b['dependencies'] = ['A']
+    return [_task('A', 'high', 'hot/b.py'), b]
+
+
+def _pinning_gate_events(rig: _Rig, task_id: str) -> list[dict]:
+    return [e for e in rig.detected(task_id) if e['gate'] in ('dual', 'lock_refused')]
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_tier_prerequisite_is_never_auto_pinned(schedulers: Schedulers, tmp_path: Path) -> None:
+    """A is pinned-tier through B's operator pin and the score-top, but has no row of its own.
+
+    X, pinned ahead of B and also lock-blocked, is the one pin-reservation
+    head, so A owns no park and reaches the skip gate like any candidate.
+    """
+    rig = _rig(schedulers, tmp_path)
+    rig.set_tasks([_seed(), _task('X', 'medium', 'hot/a.py'), *_prerequisite_of_pinned_b()])
+    assert await rig.tick_id() == '0'
+    for tid in ('X', 'B'):
+        rig.overrides.set_override(rig.root, tid, pinned=True)
+    rig.advance(FLOOR)
+
+    threshold = rig.scheduler.config.starvation_watchdog.skip_threshold
+    for _ in range(threshold + 2):
+        await rig.tick_with_low_winner()
+
+    assert rig.scheduler.get_state_snapshot().skip_counts['A'] > threshold, 'fairness is unchanged'
+    assert rig.watchdog_pins() == []
+    assert 'A' not in rig.override_rows()
+    assert _pinning_gate_events(rig, 'A') == []
+
+
+async def _tick_with_pinned_tier_low_winner(rig: _Rig, dependent: str) -> None:
+    """One scan in which a fresh low prerequisite of *dependent* wins the pin phase below A."""
+    low = rig.fresh_low()
+    rig.tasks.append(low)
+    for task in rig.tasks:
+        if task['id'] == dependent:
+            task['dependencies'].append(low['id'])
+    assert await rig.tick_id() == low['id']
+
+
+@pytest.mark.asyncio
+async def test_refusals_met_in_the_pinned_tier_are_never_counted(schedulers: Schedulers, tmp_path: Path) -> None:
+    """A is refused hot/b.py in pin-phase scans that a lower-ranked pinned-tier task wins.
+
+    Those refusals are never counted: once B is unpinned, A fires
+    ``lock_refused`` only after it has been refused ``skip_threshold`` times
+    outside the pinned tier.
+    """
+    rig = _rig(schedulers, tmp_path)
+    rig.set_tasks([_seed(), *_prerequisite_of_pinned_b()])
+    assert await rig.tick_id() == '0'
+    rig.overrides.set_override(rig.root, 'B', pinned=True)
+    rig.advance(FLOOR)
+    # A fresh critical task is the score-top, so A accrues no skips.
+    rig.tasks.append(_task('T', 'critical', 'hot/a.py'))
+    threshold = rig.scheduler.config.starvation_watchdog.skip_threshold
+    for _ in range(threshold):
+        await _tick_with_pinned_tier_low_winner(rig, 'B')
+    assert rig.scheduler.get_state_snapshot().skip_counts.get('A', 0) == 0
+
+    rig.overrides.clear_override(rig.root, 'B', field='pinned')
+    for _ in range(threshold):
+        await rig.tick_with_low_winner()
+    assert _pinning_gate_events(rig, 'A') == [], 'no refusal met in the pinned tier was counted'
+
+    await rig.tick_with_low_winner()
+    [event] = rig.detected('A')
+    assert event['gate'] == 'lock_refused'
+    assert event['lock_refusals'] == threshold
+
+
+class _GrantLandsBeforeTheWatchdogPin(OverrideStore):
+    """A main-health grant lands between the tick's override read and the watchdog insert."""
+
+    def create_watchdog_pin(
+        self, project_root: str, task_id: str, *, ttl_until: datetime,
+    ) -> int | None:
+        self.pin_main_health_fix(project_root, task_id)
+        self.clear_override(project_root, task_id, field='reserve_now')
+        return super().create_watchdog_pin(project_root, task_id, ttl_until=ttl_until)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_watchdog_pin_reports_the_row_that_stands(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    rig = _rig(
+        schedulers, tmp_path,
+        overrides=_GrantLandsBeforeTheWatchdogPin(tmp_path / 'scheduler_overrides.db'),
+    )
+    await _refused_while_lows_dispatch(rig)
+
+    await rig.tick_with_low_winner()
+
+    [event] = rig.detected('2')
+    assert event['disposition'] == 'main_health_fix_pin'
+    assert event['source'] == 'main_health_fix'
+    assert event['auto_pinned'] is False
+
+
+class _RefusesOnceOnAVanishedRow(OverrideStore):
+    """create_watchdog_pin refuses once, and no row stands for the re-read to find."""
+
+    refused = False
+
+    def create_watchdog_pin(
+        self, project_root: str, task_id: str, *, ttl_until: datetime,
+    ) -> int | None:
+        if not self.refused:
+            self.refused = True
+            return None
+        return super().create_watchdog_pin(project_root, task_id, ttl_until=ttl_until)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_watchdog_pin_on_a_vanished_row_retries_next_tick(
+    schedulers: Schedulers, tmp_path: Path,
+) -> None:
+    store = _RefusesOnceOnAVanishedRow(tmp_path / 'scheduler_overrides.db')
+    rig = _rig(schedulers, tmp_path, overrides=store)
+    await _refused_while_lows_dispatch(rig)
+
+    await rig.tick_with_low_winner()
+
+    assert store.refused
+    assert rig.detected('2') == []
+    rig.warn.assert_not_called()
+
+    await rig.tick_with_low_winner()
+
+    [event] = rig.detected('2')
+    assert event['disposition'] == 'auto_pinned'
+    assert event['source'] == 'starvation_watchdog'
+    assert rig.watchdog_pins() == ['2']
     assert rig.warned_ids() == ['2']
 
 

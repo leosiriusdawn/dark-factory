@@ -13,6 +13,10 @@ from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
+from shared.project_layout import scheduler_overrides_db
+from shared.scheduler_overrides import OverrideStore
+from shared.sqlite_sync_base import CheckpointResult
+
 from fused_memory.maintenance.rebuild_summaries import RebuildResult
 from fused_memory.middleware.recurrence_mint import (
     REMINT_SWEEP_INTERVAL_SECS,
@@ -20,7 +24,6 @@ from fused_memory.middleware.recurrence_mint import (
 )
 from fused_memory.models.scope import is_phantom_project_root
 from fused_memory.server.manifest_resync import ManifestResyncSweeper, ResyncTaskStore
-from fused_memory.server.tools import _checkpoint_overrides_db_if_exists
 from fused_memory.server.wal_status import CHECKPOINT_STATUS
 from fused_memory.services.mem0_write_retry import run_periodic_mem0_retry
 from fused_memory.services.supersession_mark import mark_superseded_after_retry
@@ -89,6 +92,22 @@ _LOOP_LAG_INTERVAL = 5.0
 _LOOP_LAG_INFO_EVERY = 12
 
 
+def checkpoint_overrides_if_exists(project_root: str) -> CheckpointResult:
+    """TRUNCATE-checkpoint *project_root*'s scheduler_overrides.db, only if it exists.
+
+    Returns ``CheckpointResult(0, 0, 0)`` without creating anything when the
+    file is absent, so the periodic loop never creates an empty DB (plus WAL
+    and SHM side-cars) for a project that has never set an override.  The
+    existence check is re-run on every call, so a DB created after startup is
+    picked up on the next tick.  Synchronous: callers run it via
+    ``asyncio.to_thread``.
+    """
+    store = OverrideStore.if_exists(scheduler_overrides_db(project_root))
+    if store is None:
+        return CheckpointResult(0, 0, 0)
+    return store.checkpoint()
+
+
 def collect_checkpoint_targets(
     *,
     taskmaster,
@@ -100,6 +119,7 @@ def collect_checkpoint_targets(
     known_projects: dict[str, str] | None = None,
     recon_ledger=None,
     invocations_store: CostStore | None = None,
+    triage_targets: Iterable[tuple[str, object]] = (),
 ) -> list[tuple[str, object]]:
     """Gather every live SQLite store that exposes a ``checkpoint`` method.
 
@@ -109,10 +129,15 @@ def collect_checkpoint_targets(
 
     When *known_projects* is provided (a ``{project_id: project_root}`` map),
     one ``overrides:{project_id}`` target is appended per project.  Each target
-    calls :func:`~fused_memory.server.tools._checkpoint_overrides_db_if_exists`,
-    which is a no-op when the DB file is absent (preventing phantom DB creation
-    for projects that have never set an override).  Passing ``None`` (the
+    runs :func:`checkpoint_overrides_if_exists` off the event loop, which is a
+    no-op when the DB file is absent (preventing phantom DB creation for
+    projects that have never set an override).  Passing ``None`` (the
     default) leaves existing callers unchanged.
+
+    *triage_targets* are appended verbatim, last. The write-triage rollout
+    controller (``server/triage_controller.py::TriageController``) owns which
+    of its trial stores are long-lived, so it names them; the default adds
+    nothing.
     """
     targets: list[tuple[str, object]] = []
     if taskmaster is not None and hasattr(taskmaster, 'checkpoint_all'):
@@ -145,8 +170,9 @@ def collect_checkpoint_targets(
         for project_id, root in known_projects.items():
             targets.append((
                 f'overrides:{project_id}',
-                partial(_checkpoint_overrides_db_if_exists, root),
+                partial(asyncio.to_thread, checkpoint_overrides_if_exists, root),
             ))
+    targets.extend(triage_targets)
     return targets
 
 

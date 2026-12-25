@@ -18,6 +18,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 
+import _checkout as _checkout
 from shared.psi import read_runqueue_ratio
 
 USEC_PER_S = 1e6

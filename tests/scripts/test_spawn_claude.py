@@ -46,6 +46,8 @@ from _fake_t3_server import (
     replies_in_turn,
 )
 from _t3_catalogue import NON_CLAUDE_EFFORT_PROVIDERS
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
 # `_load_scaled_grace` lives in df_pytest_isolation (task 4890 promoted it out
@@ -57,8 +59,6 @@ from df_pytest_isolation import (
 )
 from orchestrator import (
     session_hooks,  # pyright: ignore[reportAttributeAccessIssue]
-    session_reaper,
-    session_records,
     session_registry,  # pyright: ignore[reportAttributeAccessIssue]
     spawn_effort,
 )

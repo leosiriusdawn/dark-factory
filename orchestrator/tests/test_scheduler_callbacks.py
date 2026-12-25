@@ -68,6 +68,7 @@ class TestSchedulerCallbacksDataclass:
             'read_pending_escalations_by_task',
             'allowance_reserve_refusal',
             'auto_eval_pair_gate',
+            'halted_lane_merge_waiter',
         }
 
     def test_is_frozen(self):

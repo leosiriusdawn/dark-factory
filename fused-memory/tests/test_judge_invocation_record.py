@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _sdk_client_stubs import sdk_client_double
-from shared.cli_invoke import AgentResult
+from shared.cli_result import AgentResult
 from shared.testing import make_gate_mock
 
 from fused_memory.config.schema import ReconciliationConfig

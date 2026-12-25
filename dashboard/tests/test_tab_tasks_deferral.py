@@ -3,9 +3,9 @@
 The cell DECISION is tested as a pure function in
 ``dashboard/tests/js/deferral_cell.test.mjs``. This module covers what that
 suite cannot see. First, the module is reachable from the browser, tagged in
-``index.html`` exactly once with its siblings' cache-buster, and evaluated
-before the JSX that reads its global; those tests assert structural facts about
-served HTML, never JSX source text. Second, rows the REAL collector shaped from
+``index.html`` exactly once, and evaluated before the JSX that reads its
+global; those tests assert structural facts about served HTML, never JSX
+source text. Second, rows the REAL collector shaped from
 ``_deferral_fixture.py`` render in the real Tasks tab, and each project's
 header count equals the count ``shared.task_deferral.needs_human`` gives over
 the same rows. ``js/tasks_deferral_render.mjs`` is the node half. Its name is
@@ -24,7 +24,6 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from _cache_buster_helpers import redux_cache_buster_versions
 from _canned_mcp import CannedMCP
 from _dashboard_helpers import node_path
 from _deferral_fixture import (
@@ -59,21 +58,12 @@ def test_cell_module_is_served(_client):
     resp = _client.get(_CELL_SRC)
 
     assert resp.status_code == 200
-    assert 'deferralCellState' in resp.text
 
 
-def test_index_html_tags_the_cell_once_with_the_sibling_cache_buster(index_html_body):
+def test_index_html_tags_the_cell_once(index_html_body):
     srcs = _redux_script_srcs(index_html_body)
     cell = [src for src in srcs if src.startswith(_CELL_SRC)]
     assert len(cell) == 1, f'expected exactly one {_CELL_SRC} tag, got {cell}'
-
-    sibling_versions = redux_cache_buster_versions(
-        ' '.join(src for src in srcs if not src.startswith(_CELL_SRC))
-    )
-    assert len(sibling_versions) == 1, f'the redux siblings disagree on ?v=: {sibling_versions}'
-    assert redux_cache_buster_versions(cell[0]) == sibling_versions, (
-        f'{cell[0]} does not carry its siblings\' ?v={sibling_versions}'
-    )
 
 
 def test_cell_module_loads_before_tab_tasks_jsx(index_html_body):

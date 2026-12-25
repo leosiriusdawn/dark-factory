@@ -20,7 +20,15 @@ import pytest
 from _queued_work_launch_rig import AgentView, LaunchRig, build_launch_rig, pending
 from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
-from _stacked_repo import commit_files, fail_git_calls_starting, ledger_of, rev_parse
+from _stacked_repo import (
+    F_FILE,
+    S_FILE,
+    build_conflicting_replay,
+    commit_files,
+    fail_git_calls_starting,
+    ledger_of,
+    rev_parse,
+)
 from shared.early_start_mark import (
     EARLY_START_METADATA_KEY,
     dropped_early_start_mark,
@@ -30,10 +38,13 @@ from shared.early_start_mark import (
 
 from orchestrator.branch_stack import StackRecordState
 from orchestrator.event_store import EventType
+from orchestrator.queued_work_claim import QueuedWorkRefusal
 from orchestrator.queued_work_launch import first_enqueued_at
+from orchestrator.queued_work_main_conflicts import LedgerLoad, LedgerLoadState
 from orchestrator.recut_ruling import RECUT_EXECUTED_KEY, RECUT_RULING_KEY
 from orchestrator.requeue_cause import RequeueCause
 from orchestrator.scheduler import RequeueLane
+from orchestrator.task_write import MetadataWriteFailed
 from orchestrator.workflow import WorkflowOutcome
 
 pytestmark = [pytest.mark.usefixtures('code_default_config'), pytest.mark.asyncio, pytest.mark.medium]
@@ -395,13 +406,15 @@ class TestUnknownsInARow:
 
 
 def _the_store_refuses_rulings(rig: LaunchRig) -> None:
-    """The task store reports failure for a metadata patch that issues a re-cut ruling, and stores every other."""
+    """The task store refuses a metadata patch that issues a re-cut ruling, and stores every other."""
     update_task = rig.scheduler.update_task
 
-    async def refusing(task_id: str, metadata: str | dict, **kwargs: Any) -> bool:
+    async def refusing(task_id: str, metadata: str | dict, **kwargs: Any) -> None:
         if isinstance(metadata, dict) and RECUT_RULING_KEY in metadata:
-            return False
-        return await update_task(task_id, metadata, **kwargs)
+            raise MetadataWriteFailed.refused(
+                task_id, {'error': 'refused', 'error_type': 'LockCharterViolation'},
+            )
+        await update_task(task_id, metadata, **kwargs)
 
     rig.monkeypatch.setattr(rig.scheduler, 'update_task', refusing)
 
@@ -449,3 +462,40 @@ class TestALockEdgeIsNeverAsked:
         _seen((await second.launch(_interrupted('N', 'f.py'))).agent.view)
 
         assert _recut_writes(second, 'N') == []
+
+
+def _rows(rig: LaunchRig, event_type: EventType, task_id: str) -> list[dict]:
+    return [event['data'] for event in rig.store.fetch_events_by_type(event_type) if event['task_id'] == task_id]
+
+
+class TestAReplayConflictOnMainSurvivesARestart:
+    async def test_the_restarted_scheduler_offers_only_ordinary_starts_until_main_reverts_the_conflict(
+        self, schedulers: Schedulers, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """task/N's own commit rewrites f.py, which main rewrote after N's branch point; sealed S holds f.py."""
+        first = await build_launch_rig(schedulers, tmp_path, monkeypatch)
+        await build_conflicting_replay(first.git_ops, name='N')
+        await first.queue('S', ('f.py',), {S_FILE: 's\n'})
+        run = await first.launch(pending('N', 'f.py'))
+        assert run.report is not None and run.report.outcome == WorkflowOutcome.REQUEUED
+        assert [row['recorded'] for row in _rows(first, EventType.early_start_main_conflict, 'N')] == [True]
+        refused = len(_rows(first, EventType.early_start_base_refused, 'N'))
+
+        second = await _restart(schedulers, tmp_path, monkeypatch, first)
+        await second.queue('S', ('f.py',), {}, workflow=False)
+
+        assert await second.claim(pending('N', 'f.py')) is None
+        assert second.scheduler.queued_work_main_conflict_ledger() == LedgerLoad(LedgerLoadState.LOADED)
+        assert second.scheduler.queued_work_refusal('N') is QueuedWorkRefusal.MAIN_REPLAY_CONFLICT
+        assert len(_rows(second, EventType.early_start_base_refused, 'N')) == refused
+
+        await commit_files(second.repo, {F_FILE: 'a\n'}, 'main reverts f.py')
+        second.clock.now += second.scheduler.config.early_start.settle_poll_secs
+        assignment = await second.claim(pending('N', 'f.py'))
+
+        assert [row['reason'] for row in _rows(second, EventType.early_start_main_conflict_lifted, 'N')] == [
+            'resolved',
+        ]
+        assert assignment is not None and assignment.task_id == 'N' and assignment.built_on
+        _seen((await second.run_slot(assignment)).agent.view)
+        assert len(_dispatched(second, 'N')) == 1

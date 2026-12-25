@@ -19,6 +19,7 @@ Usage (stdio transport, spawned by orchestrator):
 from __future__ import annotations
 
 import argparse
+import functools
 import logging
 import sys
 from collections.abc import Awaitable, Callable, Sequence
@@ -27,6 +28,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from escalation.models import Sentinel
 from fastmcp import FastMCP
 from shared.markup_override_param import accepts_markup_override
 
@@ -52,6 +54,7 @@ from orchestrator.mcp.markup_outbox import (
     deliver_outbox,
     outbox_escalation_sink,
 )
+from orchestrator.mcp.markup_sink import MarkupChannels
 from orchestrator.review_issue_contract import (
     REQUIRED_ISSUE_FIELDS,
     REVIEW_ISSUE_OFF_CONTRACT_FACT,
@@ -261,9 +264,11 @@ _MARKUP_OUTCOMES_AS_JQ = ', '.join(f'"{outcome}"' for outcome in MARKUP_OUTCOMES
 #: an inheritance of plan-tools' answers.
 MARKUP_SINK_SPEC = markup_sink.MarkupSinkSpec(
     server_label='verdict-tools',
-    agent_role='verdict-tools-markup-guard',
-    residue_anchor_task_id='verdict-tools-markup-residue',
-    storm_anchor_task_id='verdict-tools-markup-storm',
+    # A harness sentinel role (``escalation/models.py::is_harness_sentinel_role``),
+    # because the filing door keeps the residue's born-at-L2 level only under one.
+    agent_role='harness-verdict-tools-markup-guard',
+    residue_anchor_task_id=Sentinel.VERDICT_TOOLS_MARKUP_RESIDUE.value,
+    storm_anchor_task_id=Sentinel.VERDICT_TOOLS_MARKUP_STORM.value,
     refusal_consequence=(
         'NO verdict was written, so the review gate this call was supposed to '
         'close stays open until the reviewer resends it.'
@@ -326,8 +331,7 @@ def _markup_subject_task_id(artifacts: TaskArtifacts) -> str:
 
 
 def _markup_fact_journal(
-    artifacts: TaskArtifacts,
-    resolve_project_root: Callable[[Path], Path | None],
+    artifacts: TaskArtifacts, channels: MarkupChannels,
 ) -> Callable[[dict[str, Any]], Awaitable[str | None]]:
     """Build verdict-tools' DURABLE fact channel (task 4917).
 
@@ -343,7 +347,7 @@ def _markup_fact_journal(
     stays the single owner of the label and ``verdict-tools.jsonl`` cannot come
     to disagree with the storm record that points at it.
 
-    *resolve_project_root* is the caller's resolver, passed through unchanged.
+    It resolves its project root through *channels*, as the escalation sink does.
 
     ``subject_task_id`` stays a THUNK, evaluated per record on the worker
     thread: a verdict can be refused before its plan is readable.
@@ -355,8 +359,8 @@ def _markup_fact_journal(
     return markup_journal.make_fact_journal(
         worktree=artifacts.worktree,
         server_label=MARKUP_SINK_SPEC.server_label,
-        subject_task_id=lambda: _markup_subject_task_id(artifacts),
-        resolve_root=resolve_project_root,
+        subject_task_id=functools.partial(_markup_subject_task_id, artifacts),
+        resolve_root=channels.resolve_project_root,
     )
 
 
@@ -375,28 +379,23 @@ def _markup_outbox_sink(
     return outbox_escalation_sink(
         _markup_outbox(artifacts),
         worktree=artifacts.worktree,
-        subject_task_id=lambda: _markup_subject_task_id(artifacts),
+        subject_task_id=functools.partial(_markup_subject_task_id, artifacts),
         loss_sink=loss_sink,
     )
 
 
-def deliver_markup_outbox(
-    artifacts: TaskArtifacts,
-    *,
-    resolve_project_root: Callable[[Path], Path | None] = (
-        markup_sink.resolve_project_root
-    ),
-) -> OutboxDelivery:
+def deliver_markup_outbox(artifacts: TaskArtifacts) -> OutboxDelivery:
     """File what a sandboxed verdict-tools spooled for *artifacts* into the queue.
 
-    Resolved through the same seams the direct sink files through, so a relayed
-    record is the record the direct path would have filed.
+    Resolved through the production channels the direct sink files through, so
+    a relayed record is the record the direct path would have filed.
     """
+    channels = MarkupChannels.production()
     return deliver_outbox(
         _markup_outbox(artifacts),
         worktree=artifacts.worktree,
-        resolve_root=resolve_project_root,
-        open_channel=markup_sink.open_escalation_channel,
+        resolve_root=channels.resolve_project_root,
+        open_channel=channels.open_escalation_channel,
     )
 
 
@@ -405,17 +404,15 @@ def create_server(
     role: str,
     session_id: str = '',
     *,
-    resolve_project_root: Callable[[Path], Path | None] = (
-        markup_sink.resolve_project_root
-    ),
+    channels: MarkupChannels,
     markup_outbox: bool = False,
 ) -> FastMCP:
     """Create the verdict-tools MCP server with EXACTLY ONE tool registered,
     selected by *role*.
 
-    *resolve_project_root* maps the worktree to the checkout whose escalation
-    queue and markup journal both channels file into; it runs lazily, on the
-    first markup event, never at construction.
+    *channels* name the checkout whose escalation queue and markup journal the
+    guard files into, and the queue's filer; nothing is resolved or opened
+    until the first markup event.
 
     *markup_outbox* spools the guard's escalation records under the task root
     instead of filing them, for a sandboxed launch that cannot write the queue
@@ -521,13 +518,13 @@ def create_server(
     # deliberate here for the same reason it is on plan-tools (task 4744), and
     # a review that re-derives this trade should stop at this paragraph.
     #
-    # One injected resolver feeds both channels, so a residue record and the
-    # journal line about it land in the same checkout: two independently
-    # resolved roots could silently disagree. The one journal instance also
+    # One injected MarkupChannels bundle feeds both channels, so a residue
+    # record and the journal line about it land in the same checkout: two
+    # independently resolved roots could silently disagree. The one journal instance also
     # serves the reviewer tool's issue-contract facts below and the escalation
     # sink's loss records (see
     # orchestrator/src/orchestrator/mcp/markup_sink.py::make_escalation_sink).
-    fact_journal = _markup_fact_journal(artifacts, resolve_project_root)
+    fact_journal = _markup_fact_journal(artifacts, channels)
     mcp.add_middleware(MarkupGuardMiddleware(
         policy=RepairPolicy.FORWARD_REPAIR,
         exempt_tools=frozenset(),
@@ -537,9 +534,10 @@ def create_server(
             else markup_sink.make_escalation_sink(
                 worktree=artifacts.worktree,
                 spec=MARKUP_SINK_SPEC,
-                subject_task_id=lambda: _markup_subject_task_id(artifacts),
+                subject_task_id=functools.partial(_markup_subject_task_id, artifacts),
                 loss_sink=fact_journal,
-                resolve_root=resolve_project_root,
+                resolve_root=channels.resolve_project_root,
+                open_channel=channels.open_escalation_channel,
             )
         ),
         host_attribution=lambda: HostAttribution(agent_role=role),
@@ -669,7 +667,10 @@ def server_from_argv(argv: list[str] | None = None) -> FastMCP:
     """The server a stdio launch with *argv* serves, over its artifacts."""
     args = _cli_parser().parse_args(argv)
     artifacts, role, session_id = _launch_from_namespace(args)
-    return create_server(artifacts, role, session_id, markup_outbox=args.markup_outbox)
+    return create_server(
+        artifacts, role, session_id,
+        channels=MarkupChannels.production(), markup_outbox=args.markup_outbox,
+    )
 
 
 def _cli_parser() -> argparse.ArgumentParser:

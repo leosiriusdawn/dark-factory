@@ -86,7 +86,7 @@ class FlagChainContext:
     escalate_suppression_storm: SuppressionStormEscape
     project_id: str
     project_root: str
-    known_projects: dict[str, str]
+    known_projects: Mapping[str, str]
     run_id: str
     events: Sequence[ReconciliationEvent]
     active_tasks: Sequence[dict[str, Any]] | None

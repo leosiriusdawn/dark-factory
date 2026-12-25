@@ -3,23 +3,31 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import shutil
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
+import pytest
+from _landing_index_records import drop_archived, index_of, task_record
+from _raw_records import write_raw_record
 from _scan_race_helpers import (
     concurrently_pruned_rmtree,
     pruning_read_text,
     relocating_read_text,
     unreadable_read_text,
 )
+from shared.escalation_layout import archive_dir_for_date
 
 from escalation import sweep
-from escalation.models import Escalation
-from escalation.queue import EscalationQueue
+from escalation.landing_index import IndexEntry, LandingIndex
+from escalation.models import Escalation, FilingSite
+from escalation.queue import EscalationQueue, landing_index_for
 
 
 def _write_root_esc(
@@ -163,8 +171,7 @@ def _write_archive_esc(
         resolved_by=resolved_by,
         resolution_turns=resolution_turns,
     )
-    from escalation import archive as _archive
-    dated_dir = _archive.archive_dir_for_date(queue_dir, resolved_at)
+    dated_dir = archive_dir_for_date(queue_dir, resolved_at)
     dated_dir.mkdir(parents=True, exist_ok=True)
     path = dated_dir / f'{id}.json'
     path.write_text(esc.to_json())
@@ -414,20 +421,28 @@ class TestSweepSafety:
         assert report.skipped_unparsable == 1
         assert report.archived == 0
 
-    def test_unknown_status_value_skipped(self, tmp_path: Path):
-        """File with unknown status does not get archived and is counted as skipped."""
-        esc = Escalation(
+    def test_unknown_status_value_skipped(self, tmp_path: Path, caplog):
+        """File with unknown status does not get archived and is counted as skipped.
+
+        No Escalation can hold the status (task 9687), so the file is written
+        as raw JSON; the sweep's WARNING names the file and the field.
+        """
+        valid = Escalation(
             id='esc-1-1', task_id='1', agent_role='test',
             severity='info', category='cleanup_needed', summary='test',
-            status='weird',
         )
-        path = tmp_path / 'esc-1-1.json'
-        path.write_text(esc.to_json())
-        report = sweep.sweep(tmp_path, apply=True)
+        path = write_raw_record(tmp_path, valid, status='weird')
+        with caplog.at_level(logging.WARNING):
+            report = sweep.sweep(tmp_path, apply=True)
         assert path.exists()
         assert report.archived == 0
         assert report.skipped_unparsable == 1
         assert not (tmp_path / 'archive').exists()
+        assert any(
+            'esc-1-1.json' in r.getMessage() and 'status' in r.getMessage()
+            and r.levelno >= logging.WARNING
+            for r in caplog.records
+        ), [r.getMessage() for r in caplog.records]
 
 
 class TestSweepIdempotency:
@@ -1776,3 +1791,573 @@ class TestScanLogsNameTheScanThatHitTheFile:
         assert any(
             m.startswith('sweep.archive_copy:') and str(archive_copy) in m for m in msgs
         ), f"expected the warning to name the ARCHIVE copy's read; got {msgs}"
+
+
+# --- Backfill of the cascade parent (S2 β1, boundary row 6) -----------------
+
+_BACKFILL_NOW = datetime(2026, 12, 21, tzinfo=UTC)
+_BACKFILL_RESOLVED_AT = '2026-12-20T10:00:00+00:00'
+
+
+_BACKFILLED_KEYS = ('cascade_parent_id', 'filing_site')
+
+
+def _legacy_payload(**fields: Any) -> dict[str, Any]:
+    """A record's JSON without the keys the backfill writes (legacy shape), unless *fields* sets them."""
+    payload = Escalation(**{
+        'task_id': '9', 'agent_role': 'test', 'severity': 'info',
+        'category': 'cleanup_needed', 'summary': 'legacy record', **fields,
+    }).to_dict()
+    for key in _BACKFILLED_KEYS:
+        if key not in fields:
+            del payload[key]
+    return payload
+
+
+def _write_legacy_root(queue_dir: Path, id: str, **fields: Any) -> Path:
+    """A pending record in the root, written without the backfilled keys (legacy shape)."""
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    path = queue_dir / f'{id}.json'
+    path.write_text(json.dumps(_legacy_payload(id=id, **fields), indent=2))
+    return path
+
+
+#: The legacy done-step-commit orphan shape: no filing_site, discriminated only
+#: by role, category and suggested_action.
+_DONE_STEP_SHAPE: dict[str, Any] = {
+    'agent_role': 'orchestrator', 'category': 'infra_issue',
+    'suggested_action': 'verify_wip_reconciliation',
+}
+
+
+def _write_legacy_done_step(queue_dir: Path, id: str, **fields: Any) -> Path:
+    """A pending legacy done-step-commit orphan record in the root."""
+    return _write_legacy_root(queue_dir, id, **{**_DONE_STEP_SHAPE, **fields})
+
+
+def _write_legacy_cascade_member(queue_dir: Path, id: str, parent: str) -> Path:
+    """An archived member its parent's cascade closed, attributed only in resolved_by."""
+    return _write_archive_esc(
+        queue_dir, id, _BACKFILL_RESOLVED_AT, 'resolved', resolved_by=f'l2-cascade:{parent}',
+    )
+
+
+def _legacy_scene(queue_dir: Path) -> None:
+    """One archived cascade member, one parked L2 over two members, one unparked decoy L2."""
+    _write_legacy_cascade_member(queue_dir, 'esc-9-2', 'esc-9-1')
+    _write_legacy_root(
+        queue_dir, 'esc-9-3', level=2, resolution_action='park', resolution='held',
+        members=['esc-9-4', 'esc-9-5'],
+    )
+    _write_legacy_root(queue_dir, 'esc-9-4', level=1)
+    _write_legacy_root(queue_dir, 'esc-9-5', level=1)
+    _write_legacy_root(queue_dir, 'esc-9-6', level=2, members=['esc-9-7'])
+    _write_legacy_root(queue_dir, 'esc-9-7', level=1)
+
+
+def _stored(queue_dir: Path, esc_id: str) -> Escalation:
+    stored = EscalationQueue(queue_dir).get(esc_id)
+    assert stored is not None
+    return stored
+
+
+class TestBackfillRecordFacts:
+    """backfill_record_facts gives legacy records the cascade parent their shape implies."""
+
+    def test_legacy_cascade_and_park_shapes_gain_the_parent(self, tmp_path: Path):
+        _legacy_scene(tmp_path)
+        queue = EscalationQueue(tmp_path)
+
+        counts = sweep.backfill_record_facts(queue)
+
+        ids = ('esc-9-2', 'esc-9-4', 'esc-9-5', 'esc-9-7')
+        parents = {i: _stored(tmp_path, i).cascade_parent_id for i in ids}
+        assert parents == {
+            'esc-9-2': 'esc-9-1', 'esc-9-4': 'esc-9-3', 'esc-9-5': 'esc-9-3', 'esc-9-7': None,
+        }
+        resolvers = {i: _stored(tmp_path, i).resolved_by for i in ids[:3]}
+        assert resolvers == {'esc-9-2': 'l2-cascade:esc-9-1', 'esc-9-4': None, 'esc-9-5': None}
+        assert counts == sweep.BackfillCounts(attributed=1, held=2, failed=0)
+
+    @pytest.mark.parametrize(
+        ('resolved_by', 'parent'),
+        [
+            ('l2-cascade:esc-9-1', 'esc-9-1'),
+            ('l2-cascade:', None),
+            ('steward', None),
+            (None, None),
+            (7, None),
+        ],
+        ids=['legacy-attribution', 'empty-id', 'a-resolver', 'none', 'not-a-string'],
+    )
+    def test_only_a_legacy_attribution_naming_an_id_gains_that_parent(
+        self, tmp_path: Path, resolved_by: object, parent: str | None,
+    ):
+        """The backfill reads the retired attribution through its own parser, its only reader (S2 β2)."""
+        path = _write_archive_esc(tmp_path, 'esc-9-2', _BACKFILL_RESOLVED_AT, 'resolved')
+        payload = json.loads(path.read_text())
+        payload['resolved_by'] = resolved_by
+        del payload['cascade_parent_id']
+        path.write_text(json.dumps(payload))
+
+        sweep.backfill_record_facts(EscalationQueue(tmp_path))
+
+        assert _stored(tmp_path, 'esc-9-2').cascade_parent_id == parent
+
+    def test_a_second_run_changes_nothing(self, tmp_path: Path):
+        _legacy_scene(tmp_path)
+        _write_legacy_done_step(tmp_path, 'esc-9-8')
+        queue = EscalationQueue(tmp_path)
+        sweep.backfill_record_facts(queue)
+        before = _disk_snapshot(tmp_path)
+
+        counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts()
+        assert _disk_snapshot(tmp_path) == before
+
+    def test_a_failed_write_is_counted_and_named_and_the_pass_continues(
+        self, tmp_path: Path, caplog,
+    ):
+        _write_legacy_cascade_member(tmp_path, 'esc-9-2', 'esc-9-1')
+        _write_legacy_cascade_member(tmp_path, 'esc-9-8', 'esc-9-1')
+        queue = EscalationQueue(tmp_path)
+        real = queue.mark_closed_by_cascade
+
+        def failing(member_id: str, parent_id: str):
+            if member_id == 'esc-9-8':
+                raise OSError('disk full')
+            return real(member_id, parent_id)
+
+        with (
+            caplog.at_level(logging.WARNING, logger='escalation.sweep'),
+            patch.object(queue, 'mark_closed_by_cascade', side_effect=failing),
+        ):
+            counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts(attributed=1, held=0, failed=1)
+        assert _stored(tmp_path, 'esc-9-2').cascade_parent_id == 'esc-9-1'
+        assert _stored(tmp_path, 'esc-9-8').cascade_parent_id is None
+        warnings = [r.getMessage() for r in caplog.records if r.name == 'escalation.sweep']
+        assert any('esc-9-8' in m for m in warnings), warnings
+
+    def test_a_parked_member_closed_or_missing_is_skipped_and_unparseable_counts_failed(
+        self, tmp_path: Path, caplog,
+    ):
+        closed = _write_archive_esc(
+            tmp_path, 'esc-9-4', _BACKFILL_RESOLVED_AT, 'resolved', resolved_by='steward',
+        )
+        closed_before = closed.read_bytes()
+        _write_legacy_root(
+            tmp_path, 'esc-9-3', level=2, resolution_action='park', resolution='held',
+            members=['esc-9-4', 'esc-9-5', 'esc-9-6'],
+        )
+        (tmp_path / 'esc-9-5.json').write_text('{not json')
+        queue = EscalationQueue(tmp_path)
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts(attributed=0, held=0, failed=1)
+        warnings = [r.getMessage() for r in caplog.records if r.name == 'escalation.sweep']
+        assert any('esc-9-5' in m and 'unparseable' in m for m in warnings), warnings
+        assert not any('esc-9-4' in m or 'esc-9-6' in m for m in warnings), warnings
+        assert closed.read_bytes() == closed_before
+
+    def test_the_startup_sweep_backfills_and_reaps_the_locks_it_made(self, tmp_path: Path, caplog):
+        _write_legacy_cascade_member(tmp_path, 'esc-9-2', 'esc-9-1')
+
+        with caplog.at_level(logging.INFO, logger='escalation.sweep'):
+            report = sweep.run_startup_sweep(tmp_path, now=_BACKFILL_NOW)
+
+        assert _stored(tmp_path, 'esc-9-2').cascade_parent_id == 'esc-9-1'
+        assert report.backfill == sweep.BackfillCounts(attributed=1)
+        [info] = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.sweep' and r.levelno == logging.INFO
+        ]
+        assert 'backfill(attributed=1 held=0 sited=0 failed=0)' in info, info
+        assert not (tmp_path / 'esc-9-2.json.lock').exists()
+
+    def test_a_dry_run_startup_sweep_does_not_backfill(self, tmp_path: Path):
+        path = _write_legacy_cascade_member(tmp_path, 'esc-9-2', 'esc-9-1')
+        before = path.read_bytes()
+
+        report = sweep.run_startup_sweep(tmp_path, apply=False, now=_BACKFILL_NOW)
+
+        assert path.read_bytes() == before
+        assert report.backfill == sweep.BackfillCounts()
+
+    def test_a_startup_sweep_over_a_missing_queue_creates_nothing(self, tmp_path: Path):
+        missing = tmp_path / 'never-created'
+
+        report = sweep.run_startup_sweep(missing, now=_BACKFILL_NOW)
+
+        assert not missing.exists()
+        assert report.backfill == sweep.BackfillCounts()
+
+
+class TestBackfillFilingSite:
+    """backfill_record_facts stamps filing_site on legacy pending done-step records (S2 PRD C4)."""
+
+    def test_a_legacy_pending_done_step_record_gains_its_site(self, tmp_path: Path):
+        _write_legacy_done_step(tmp_path, 'esc-9-1')
+
+        counts = sweep.backfill_record_facts(EscalationQueue(tmp_path))
+
+        assert _stored(tmp_path, 'esc-9-1').filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+        assert counts == sweep.BackfillCounts(sited=1)
+
+    def test_decoys_are_left_byte_identical(self, tmp_path: Path):
+        archived_dir = archive_dir_for_date(tmp_path, _BACKFILL_RESOLVED_AT)
+        archived_dir.mkdir(parents=True)
+        archived = archived_dir / 'esc-9-2.json'
+        archived.write_text(json.dumps(_legacy_payload(
+            id='esc-9-2', status='resolved', resolved_at=_BACKFILL_RESOLVED_AT, **_DONE_STEP_SHAPE,
+        ), indent=2))
+        decoys = [
+            archived,
+            _write_legacy_root(
+                tmp_path, 'esc-9-3', agent_role='orchestrator', category='infra_issue',
+                suggested_action='reconcile_lock_scope',
+            ),
+            _write_legacy_done_step(tmp_path, 'esc-9-4', agent_role='implementer'),
+            _write_legacy_done_step(tmp_path, 'esc-9-5', filing_site='scope_divergence'),
+        ]
+        before = {path: path.read_bytes() for path in decoys}
+
+        counts = sweep.backfill_record_facts(EscalationQueue(tmp_path))
+
+        assert {path: path.read_bytes() for path in decoys} == before
+        assert counts == sweep.BackfillCounts()
+
+    def test_a_failed_write_is_counted_and_named_and_the_pass_continues(
+        self, tmp_path: Path, caplog,
+    ):
+        _write_legacy_done_step(tmp_path, 'esc-9-1')
+        _write_legacy_done_step(tmp_path, 'esc-9-2')
+        queue = EscalationQueue(tmp_path)
+        real = queue.mark_filing_site
+
+        def failing(esc_id: str, site: FilingSite):
+            if esc_id == 'esc-9-2':
+                raise OSError('disk full')
+            return real(esc_id, site)
+
+        with (
+            caplog.at_level(logging.WARNING, logger='escalation.sweep'),
+            patch.object(queue, 'mark_filing_site', side_effect=failing),
+        ):
+            counts = sweep.backfill_record_facts(queue)
+
+        assert counts == sweep.BackfillCounts(sited=1, failed=1)
+        assert _stored(tmp_path, 'esc-9-1').filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+        assert _stored(tmp_path, 'esc-9-2').filing_site is None
+        warnings = [r.getMessage() for r in caplog.records if r.name == 'escalation.sweep']
+        assert any('esc-9-2' in m for m in warnings), warnings
+
+
+class TestMarkFilingSiteWriter:
+    """EscalationQueue.mark_filing_site: the set-if-unset, pending-only writer the backfill rests on.
+
+    backfill_record_facts checks the site and the status itself before it
+    writes, so its own tests never reach the writer's guards. These call the
+    writer directly: a site already named is kept, and a record that is not
+    pending in the root is refused and left byte-identical.
+    """
+
+    def test_a_pending_record_without_a_site_gains_it(self, tmp_path: Path):
+        _write_legacy_done_step(tmp_path, 'esc-9-1')
+
+        result = EscalationQueue(tmp_path).mark_filing_site('esc-9-1', FilingSite.DONE_STEP_COMMIT_ORPHAN)
+
+        assert result.outcome == 'mutated'
+        assert _stored(tmp_path, 'esc-9-1').filing_site is FilingSite.DONE_STEP_COMMIT_ORPHAN
+
+    def test_a_site_already_named_is_kept(self, tmp_path: Path):
+        path = _write_legacy_done_step(tmp_path, 'esc-9-1', filing_site='scope_divergence')
+        before = path.read_bytes()
+
+        result = EscalationQueue(tmp_path).mark_filing_site('esc-9-1', FilingSite.DONE_STEP_COMMIT_ORPHAN)
+
+        assert result.outcome == 'unchanged'
+        assert path.read_bytes() == before
+        assert _stored(tmp_path, 'esc-9-1').filing_site is FilingSite.SCOPE_DIVERGENCE
+
+    def test_a_resolved_record_in_the_root_is_refused(self, tmp_path: Path):
+        path = _write_legacy_done_step(
+            tmp_path, 'esc-9-1', status='resolved', resolved_at=_BACKFILL_RESOLVED_AT,
+        )
+        before = path.read_bytes()
+
+        result = EscalationQueue(tmp_path).mark_filing_site('esc-9-1', FilingSite.DONE_STEP_COMMIT_ORPHAN)
+
+        assert result.outcome == 'not_pending'
+        assert path.read_bytes() == before
+
+    def test_an_archived_record_is_refused(self, tmp_path: Path):
+        archived_dir = archive_dir_for_date(tmp_path, _BACKFILL_RESOLVED_AT)
+        archived_dir.mkdir(parents=True)
+        archived = archived_dir / 'esc-9-1.json'
+        archived.write_text(json.dumps(_legacy_payload(
+            id='esc-9-1', status='resolved', resolved_at=_BACKFILL_RESOLVED_AT, **_DONE_STEP_SHAPE,
+        ), indent=2))
+        before = archived.read_bytes()
+
+        result = EscalationQueue(tmp_path).mark_filing_site('esc-9-1', FilingSite.DONE_STEP_COMMIT_ORPHAN)
+
+        assert result.outcome == 'not_in_root'
+        assert archived.read_bytes() == before
+
+
+class TestStartupSweepLandingIndexBackfill:
+    """Pass 0, ``sweep.backfill_landing_index``: report, idempotency, dry-run, cost (task 9177)."""
+
+    _NOW = datetime(2026, 6, 4, tzinfo=UTC)
+    _RESOLVED_AT_RECENT = '2026-05-20T10:00:00+00:00'
+
+    def _seed(self, queue_dir: Path) -> None:
+        _write_root_esc(queue_dir, 'esc-1-1', 'pending')
+        _write_archive_esc(queue_dir, 'esc-1-2', self._RESOLVED_AT_RECENT, 'resolved')
+        _write_archive_esc(queue_dir, 'esc-1-3', self._RESOLVED_AT_RECENT, 'dismissed')
+
+    def test_report_counts_the_appended_entries(self, tmp_path: Path):
+        self._seed(tmp_path)
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        assert report.index_backfilled == 3
+        assert sorted(e.id for e in EscalationQueue(tmp_path).get_by_task('1')) == [
+            'esc-1-1', 'esc-1-2', 'esc-1-3',
+        ]
+
+    def test_a_second_run_appends_nothing(self, tmp_path: Path):
+        self._seed(tmp_path)
+        sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        before = _disk_snapshot(tmp_path / 'by-task')
+        assert before, 'the first run must have written the index'
+
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert report.index_backfilled == 0
+        assert _disk_snapshot(tmp_path / 'by-task') == before
+
+    def test_dry_run_writes_nothing_under_by_task(self, tmp_path: Path):
+        self._seed(tmp_path)
+        report = sweep.run_startup_sweep(tmp_path, apply=False, now=self._NOW)
+        assert report.index_backfilled == 0
+        assert not (tmp_path / 'by-task').exists()
+
+    def test_summary_line_carries_the_backfilled_count(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        with caplog.at_level(logging.INFO, logger='escalation.sweep'):
+            sweep.run_startup_sweep(tmp_path, now=self._NOW)
+        infos = [
+            r.getMessage() for r in caplog.records
+            if r.name == 'escalation.sweep' and r.levelno == logging.INFO
+        ]
+        assert len(infos) == 1, infos
+        assert 'index_backfilled=3' in infos[0], infos[0]
+
+    def test_a_json_non_object_record_does_not_abort_the_sweep(self, tmp_path: Path):
+        stale = tmp_path / 'archive' / '2026-01-01'
+        stale.mkdir(parents=True)
+        (stale / 'esc-1-1.json').write_text('[]')
+        (tmp_path / 'esc-1-2.json').write_text('null')
+
+        report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert not stale.exists(), 'pass 3 must still prune the stale dir'
+        assert (report.pruned_dirs, report.pruned_unparseable) == (1, 1)
+        assert report.sweep.skipped_unparsable == 1
+        assert (tmp_path / 'esc-1-2.json').exists()
+
+    def test_a_record_a_line_cannot_hold_is_skipped_with_a_warning(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        good = _write_archive_esc(tmp_path, 'esc-1-4', self._RESOLVED_AT_RECENT, 'resolved')
+        bad = good.with_name('esc-1-5.json')
+        bad.write_text(json.dumps({**json.loads(good.read_text()), 'id': 'esc-1-5', 'level': '1'}))
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            report = sweep.run_startup_sweep(tmp_path, now=self._NOW)
+
+        assert report.index_backfilled == 4
+        assert sorted(e.id for e in landing_index_for(tmp_path).read('1').entries) == [
+            'esc-1-1', 'esc-1-2', 'esc-1-3', 'esc-1-4',
+        ]
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any(str(bad) in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+
+    def test_steady_state_parses_no_record(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue = EscalationQueue(queue_dir)
+        queue.submit(Escalation(
+            id='esc-1-1', task_id='1', agent_role='test', severity='info',
+            category='cleanup_needed', summary='indexed at submit',
+        ))
+        queue.submit(Escalation(
+            id='esc-1-2', task_id='1', agent_role='test', severity='info',
+            category='cleanup_needed', summary='indexed at submit',
+        ))
+        queue.resolve('esc-1-2', 'archived and indexed')
+        unindexed = tmp_path / 'control'
+        unindexed.mkdir()
+        _write_archive_esc(unindexed, 'esc-1-3', self._RESOLVED_AT_RECENT, 'resolved')
+
+        with self._parse_contexts() as control:
+            control_report = sweep.run_startup_sweep(unindexed, now=self._NOW)
+        assert control_report.index_backfilled == 1
+        assert 'backfill_landing_index' in control, (
+            'the spy must see pass 0 parse an unindexed record, or the zero below proves nothing'
+        )
+
+        with self._parse_contexts() as contexts:
+            report = sweep.run_startup_sweep(queue_dir, now=self._NOW)
+        assert report.index_backfilled == 0
+        assert 'backfill_landing_index' not in contexts, contexts
+
+    def test_an_unreadable_index_ends_the_pass_with_a_warning(self, tmp_path: Path, caplog):
+        self._seed(tmp_path)
+        unreadable = landing_index_for(tmp_path).path_for('1')
+        unreadable.mkdir(parents=True)  # reading it raises IsADirectoryError, an OSError
+
+        with caplog.at_level(logging.WARNING, logger='escalation.sweep'):
+            appended = sweep.backfill_landing_index(tmp_path)
+
+        assert appended == 0
+        assert [p.name for p in (tmp_path / 'by-task').iterdir()] == [unreadable.name]
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any('backfill_landing_index' in r.getMessage() for r in warnings), [
+            r.getMessage() for r in warnings
+        ]
+
+    def test_a_failed_append_stops_the_pass_and_returns_the_partial_count(
+        self, tmp_path: Path, caplog,
+    ):
+        self._seed(tmp_path)
+        original = LandingIndex.append_entry
+        attempted: list[str] = []
+
+        def second_fails(self: LandingIndex, entry: IndexEntry) -> None:
+            attempted.append(entry.id)
+            if len(attempted) == 2:
+                raise OSError(28, 'No space left on device')
+            original(self, entry)
+
+        with (
+            caplog.at_level(logging.WARNING, logger='escalation.sweep'),
+            patch.object(LandingIndex, 'append_entry', second_fails),
+        ):
+            appended = sweep.backfill_landing_index(tmp_path)
+
+        assert appended == 1
+        assert len(attempted) == 2, 'the pass must stop at the failed append'
+        assert landing_index_for(tmp_path).indexed_ids() == {attempted[0]}
+        warnings = [r for r in caplog.records if r.name == 'escalation.sweep' and r.levelno == logging.WARNING]
+        assert any(attempted[1] in r.getMessage() for r in warnings), [r.getMessage() for r in warnings]
+        assert sweep.backfill_landing_index(tmp_path) == 2, 'the next run indexes the rest'
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _parse_contexts() -> Iterator[list[str]]:
+        """Yield the ``context`` of every ``read_escalation_for_scan`` call the sweep makes."""
+        contexts: list[str] = []
+        original = sweep.read_escalation_for_scan
+
+        def spy(path: Path, *, context: str, **kwargs: Any) -> Any:
+            contexts.append(context)
+            return original(path, context=context, **kwargs)
+
+        with patch.object(sweep, 'read_escalation_for_scan', spy):
+            yield contexts
+
+
+#: Pass 0's clock: the "recent" records are inside retention, the "stale" ones past it.
+_PASS0_NOW = datetime(2026, 6, 4, tzinfo=UTC)
+_RECENT_RESOLVED_AT = '2026-05-20T10:00:00+00:00'
+_STALE_RESOLVED_AT = '2026-01-01T00:00:00+00:00'
+
+
+class TestStartupSweepPassZero:
+    """``run_startup_sweep``'s pass 0 indexes every record on disk that has no filed line (rows 12b, 13)."""
+
+    def test_hand_dropped_records_are_indexed_once_and_found(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        write_raw_record(queue_dir, task_record('esc-9177-1'))
+        drop_archived(queue_dir, task_record('esc-9177-2'), _RECENT_RESOLVED_AT)
+        drop_archived(queue_dir, task_record('esc-9177-3', level=1), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        index = landing_index_for(queue_dir)
+        assert sorted(e.id for e in index.read('9177').entries) == [
+            'esc-9177-1', 'esc-9177-2', 'esc-9177-3',
+        ]
+        lines = index.path_for('9177').read_text().splitlines()
+        assert len(lines) == 3, lines
+        assert sorted(e.id for e in EscalationQueue(queue_dir).get_by_task('9177')) == [
+            'esc-9177-1', 'esc-9177-2', 'esc-9177-3',
+        ]
+
+    def test_a_divergent_id_record_is_found_by_its_task_id(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        drop_archived(queue_dir, task_record('esc-curator-1', task_id='task-curator'), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        found = EscalationQueue(queue_dir).get_by_task('task-curator')
+        assert [e.id for e in found] == ['esc-curator-1']
+
+    def test_a_path_traversing_task_id_is_indexed_inside_by_task(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        task_id = '../../escape/..'
+        drop_archived(queue_dir, task_record('esc-escape-1', task_id=task_id), _RECENT_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        path = landing_index_for(queue_dir).path_for(task_id)
+        assert path.exists()
+        assert path.resolve().parent == (queue_dir / 'by-task').resolve()
+        assert [p.name for p in (queue_dir / 'by-task').iterdir()] == [path.name]
+        assert [e.id for e in EscalationQueue(queue_dir).get_by_task(task_id)] == ['esc-escape-1']
+
+    def test_a_record_with_no_task_id_is_not_indexed(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        drop_archived(queue_dir, task_record('esc-orphan-1', task_id=None), _RECENT_RESOLVED_AT)
+        drop_archived(queue_dir, task_record('esc-9177-1'), _RECENT_RESOLVED_AT)
+
+        report = sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        assert landing_index_for(queue_dir).indexed_ids() == {'esc-9177-1'}
+        assert report.index_backfilled == 1
+
+    def test_an_index_unaware_writers_pending_record_is_indexed(self, tmp_path: Path):
+        """Row 12b, second half: the next pass 0 indexes it."""
+        queue = EscalationQueue(tmp_path / 'queue')
+        esc = task_record('esc-9177-1', level=1)
+        write_raw_record(queue.queue_dir, esc)
+        assert index_of(queue).read('9177').entries == ()
+
+        sweep.run_startup_sweep(queue.queue_dir, now=_PASS0_NOW)
+
+        assert index_of(queue).read('9177').entries == (IndexEntry.of(esc),)
+        assert queue.has_open_l1('9177')
+
+    def test_a_record_past_retention_is_indexed_then_tombstoned_in_one_run(self, tmp_path: Path):
+        queue_dir = tmp_path / 'queue'
+        queue_dir.mkdir()
+        stale = task_record('esc-9177-1', level=2, severity='critical')
+        drop_archived(queue_dir, stale, _STALE_RESOLVED_AT)
+
+        sweep.run_startup_sweep(queue_dir, now=_PASS0_NOW)
+
+        assert not (queue_dir / 'archive' / _STALE_RESOLVED_AT[:10]).exists()
+        index = landing_index_for(queue_dir)
+        assert [e.id for e in index.read('9177').entries] == ['esc-9177-1']
+        history = EscalationQueue(queue_dir).get_task_history('9177')
+        assert history.records == ()
+        assert [(t.id, t.level, t.severity) for t in history.pruned] == [
+            ('esc-9177-1', 2, 'critical'),
+        ]

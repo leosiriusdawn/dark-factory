@@ -1,4 +1,4 @@
-"""``metadata.trigger_chain``: the chain record's shape, registration, blessing and capabilities.
+"""``metadata.trigger_chain``: the chain record's shape, SLICES row, blessing and capabilities.
 
 PRD plans/completion-driven-triggers-prd.md C2. The model owns the shape (the
 role and skill vocabularies, the bare skill spelling, the run_id prefix); the
@@ -17,7 +17,7 @@ from shared.task_metadata import (
     TriggerChain,
     is_known_metadata_key,
     parse_metadata,
-    registered_metadata_submodel,
+    registered_slices,
 )
 
 SKILLS = ('review', 'hotspot-survey', 'review-all')
@@ -113,15 +113,15 @@ class TestTriggerChainModel:
             TriggerChain.model_validate(raw)
 
 
-class TestTriggerChainRegistration:
+class TestTriggerChainSlice:
     def test_key_spelling(self) -> None:
         assert TRIGGER_CHAIN_KEY == 'trigger_chain'
 
     def test_the_key_is_registered_to_the_model(self) -> None:
-        assert registered_metadata_submodel(TRIGGER_CHAIN_KEY) is TriggerChain
+        assert registered_slices()[TRIGGER_CHAIN_KEY].model is TriggerChain
 
     def test_an_unregistered_key_has_no_model(self) -> None:
-        assert registered_metadata_submodel('x_never_registered') is None
+        assert 'x_never_registered' not in registered_slices()
 
     def test_write_boundary_refuses_a_slashed_skill(self) -> None:
         with pytest.raises(ValidationError, match='no leading slash'):
@@ -170,4 +170,4 @@ class TestCapabilities:
                 assert head == 'before_done', capability
                 assert field in BeforeDone.model_fields, capability
             else:
-                assert registered_metadata_submodel(capability) is not None, capability
+                assert capability in registered_slices(), capability

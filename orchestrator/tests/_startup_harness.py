@@ -17,18 +17,20 @@ from typing import Any, Protocol
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _git_fixtures import seed_repo
-from _merge_lane_fakes import branch_merge_request, lane_scene_config
+from _live_merge_worker import REAL_GIT_MERGE_RESULT_TIMEOUT, running_merge_worker
+from _merge_lane_fakes import FakeVerifier, branch_merge_request, lane_scene_config
+from _orch_helpers import wait_responsive
 from _task_store_session import AppliedWritesTaskStoreSession
 from escalation.categories import EscalationCategory
 from escalation.queue import EscalationQueue
 from shared.project_layout import scheduler_state_json
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 
 from orchestrator.config import GitConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.harness import Harness
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideStore
 from orchestrator.scheduler import Scheduler
 
 #: The stubbed table steps in run() order, as (step name, Harness attribute).
@@ -47,7 +49,9 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('1c1g', '_run_interactive_worktree_reaper_pass'),
     ('1c1h', '_run_leftover_verify_scope_reaper_pass'),
     ('1c1h-t3-sweep', '_sweep_t3_sessions'),
+    ('1c1h-archive-root', '_ensure_transcript_archive_root'),
     ('1c1i', '_ensure_project_slice_weight'),
+    ('1c1j-agent-cgroups', '_prepare_agent_cgroups'),
     ('2c', '_recover_crashed_tasks'),
     ('2c2', '_reconcile_lane_checkouts'),
     ('2c3-streak-alarms', '_inherit_pending_streak_alarms'),
@@ -57,7 +61,8 @@ STUBBED_STEPS: tuple[tuple[str, str], ...] = (
     ('2g', '_run_scheduled_deploy_settle_pass'),
 )
 SYNC_STEPS = frozenset({
-    '_close_settle_alarms', '_file_restored_pause_escalation', '_inherit_pending_streak_alarms',
+    '_close_settle_alarms', '_ensure_transcript_archive_root', '_file_restored_pause_escalation',
+    '_inherit_pending_streak_alarms',
 })
 #: Table steps the fixtures run for real against their mocked services.
 UNSTUBBED_STEPS = frozenset({'1b', '1b-crash-loop', '2c0-first-eligible-seed', '2f'})
@@ -84,12 +89,15 @@ def _kept_real(real_steps: frozenset[str]) -> frozenset[str]:
 
 def merge_lane_harness_factory(
     tmp_path: Path, *, real_steps: frozenset[str] = frozenset(),
+    merge_verifier: FakeVerifier | None = None,
 ) -> HarnessMaker:
     """Build Harnesses over ONE seeded repo, each running the real 1b and 1c0a.
 
     *real_steps* names further ``STUBBED_STEPS`` steps each Harness keeps real;
     one call may name its own instead. A later Harness sees the journal and
-    runs.db an earlier one left.
+    runs.db an earlier one left. *merge_verifier* is the verifier each
+    Harness's merge lane is built on; by default each Harness gets a fresh
+    passing ``FakeVerifier``, so no lane here runs the real verify.
     """
     factory_kept_real = _kept_real(real_steps)
     repo = seed_repo(tmp_path / 'repo')
@@ -99,7 +107,10 @@ def merge_lane_harness_factory(
         with patch('orchestrator.harness.McpLifecycle') as mock_mcp_cls, \
              patch('orchestrator.harness.Scheduler'), \
              patch('orchestrator.harness.BriefingAssembler'):
-            h = Harness(lane_scene_config(repo, _SCENE_GIT))
+            h = Harness(
+                lane_scene_config(repo, _SCENE_GIT),
+                merge_verifier=FakeVerifier() if merge_verifier is None else merge_verifier,
+            )
         mock_mcp_cls.return_value.start = AsyncMock()
         mock_mcp_cls.return_value.stop = AsyncMock()
 
@@ -257,6 +268,11 @@ async def recover_requests(h: Harness, *requests: SimpleNamespace) -> dict:
         return await h._recover_pending_merges()
 
 
+async def recovered_from_journal(h: Harness) -> list[QueuedRequest]:
+    """Run step 1c0a for real over *h*'s merge journal; the requests it queued."""
+    return (await h._recover_pending_merges())['requests']
+
+
 async def run_startup_steps(h: Harness, *steps: str) -> None:
     """Await *h*'s startup-table steps named *steps* (``STUBBED_STEPS`` names), in that order."""
     attrs = dict(STUBBED_STEPS)
@@ -290,6 +306,24 @@ async def drain_until_settled(h: Harness, *, rounds: int = 10) -> None:
     raise AssertionError(f'background work still pending after {rounds} drains: {pending}')
 
 
+async def merged_outcome(h: Harness, future: asyncio.Future[Any], *, label: str) -> Any:
+    """Run *h*'s real merge worker until *future* resolves, then settle; the outcome.
+
+    *future* is a queued request's outcome future, and *label* names the wait
+    in the message a give-up fails the test with. The background work the
+    outcome scheduled is settled both while the worker runs and after it stops.
+    """
+    worker = h._merge_worker
+    assert worker is not None
+    async with running_merge_worker(worker):
+        outcome = await wait_responsive(
+            asyncio.shield(future), timeout=REAL_GIT_MERGE_RESULT_TIMEOUT, label=label,
+        )
+        await drain_until_settled(h)
+    await drain_until_settled(h)
+    return outcome
+
+
 @dataclasses.dataclass(frozen=True)
 class RejoinScene:
     """One start of the merge-lane harness over a real Scheduler whose task store applies its writes.
@@ -321,13 +355,14 @@ class RejoinScene:
 
 async def rejoin_scene(
     tmp_path: Path, rows: list[dict], *, pinned: tuple[str, ...] = (),
-    real_steps: frozenset[str] = frozenset(),
+    real_steps: frozenset[str] = frozenset(), merge_verifier: FakeVerifier | None = None,
 ) -> RejoinScene:
     """A harness with a real merge worker over a task store holding *rows*; *pinned* are pinned.
 
-    *real_steps* names the ``STUBBED_STEPS`` steps the Harness keeps real.
+    *real_steps* names the ``STUBBED_STEPS`` steps the Harness keeps real;
+    *merge_verifier* is ``merge_lane_harness_factory``'s.
     """
-    make = merge_lane_harness_factory(tmp_path)
+    make = merge_lane_harness_factory(tmp_path, merge_verifier=merge_verifier)
     overrides = OverrideStore(tmp_path / 'overrides.db')
     session = AppliedWritesTaskStoreSession(rows)
     store = EventStore(tmp_path / 'runs.db', 'run-rejoin')

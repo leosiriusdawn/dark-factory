@@ -39,6 +39,7 @@ from _usage_gate_test_helpers import cap_banner
 
 from shared.account_state import (
     _LEGAL_TRANSITIONS,
+    ACCOUNT_POOL_BACKENDS,
     AccountPhase,
     AccountState,
     IllegalTransitionError,
@@ -481,13 +482,15 @@ _CLAUDE_CAP_HIT_RECORDS = [r for r in _CAP_HIT_RECORDS if r.get('backend', 'clau
 _STRICT_CLAUDE_CAP_HIT_RECORDS = [r for r in _CLAUDE_CAP_HIT_RECORDS if _is_strict_cap(r)]
 _STRICT_FALSE_ONLY_CAP_HIT_RECORDS = [r for r in _CLAUDE_CAP_HIT_RECORDS if not _is_strict_cap(r)]
 _BACKEND_WINDOW_CAP_HIT_RECORDS = [
-    r for r in _CAP_HIT_RECORDS if r.get('backend') in ('codex', 'gemini')
+    r for r in _CAP_HIT_RECORDS if r.get('backend', 'claude') not in ACCOUNT_POOL_BACKENDS
 ]
 
 
 def test_b3_cap_hit_partition_covers_every_record():
-    """A CapHit row for any other backend must be placed in a partition on
-    purpose: whether its cap is a Claude account's decides which side it asserts."""
+    """Every CapHit row is either a pool account's cap (claude) or a backend's
+    own window (any backend outside ACCOUNT_POOL_BACKENDS). A CapHit row for a
+    pool backend other than claude (pi) must be placed in a partition on
+    purpose: whether its cap is a pool account's decides which side it asserts."""
     assert len(_CLAUDE_CAP_HIT_RECORDS) + len(_BACKEND_WINDOW_CAP_HIT_RECORDS) == len(
         _CAP_HIT_RECORDS
     )
@@ -551,14 +554,15 @@ class TestB3StrictFalseOnlyCapIsReturned:
 
 @pytest.mark.asyncio
 class TestB3BackendWindowCapLeavesAccountAvailable:
-    """Consumer side (two-way): a codex or gemini CapHit record leaves every
-    Claude account AVAILABLE; the loop sleeps holding no pool account, then
-    succeeds.
+    """Consumer side (two-way): a CapHit record of any backend outside
+    ACCOUNT_POOL_BACKENDS leaves every pool account AVAILABLE; the loop sleeps
+    holding no pool account, then succeeds.
 
-    codex bills the ChatGPT login and gemini a Google account. Neither ever
-    spends the leased Claude token, so their cap is the backend's own window:
-    capping the Claude account for it would park a healthy account and fail
-    over to another that hits the very same window.
+    Such a backend bills its own login or plan: codex the ChatGPT login,
+    gemini a Google account, zcode the Z.ai Coding Plan, mimo its own key. It
+    never spends the leased pool token, so its cap is the backend's own
+    window: capping the pool account for it would park a healthy account and
+    fail over to another that hits the very same window.
     """
 
     @pytest.mark.parametrize(

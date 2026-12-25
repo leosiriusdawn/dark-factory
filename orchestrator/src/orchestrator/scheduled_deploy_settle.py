@@ -18,10 +18,11 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from typing import TYPE_CHECKING, Protocol
 
+from escalation.filing import EscalationFiler
 from pydantic import ValidationError
+from shared.task_metadata_wire import MetadataMode
 from shared.task_read import TaskAbsent, TaskRead, TaskReadFailed
 
 from orchestrator.deploy_state import (
@@ -34,9 +35,10 @@ from orchestrator.deploy_state import (
 from orchestrator.deterministic_runner import (
     DETERMINISTIC_AGENT_ROLE,
     SELF_RESTART_FAILURE_CATEGORY,
+    deploy_transition_sink,
     file_deterministic_escalation,
-    file_illegal_deploy_transition,
 )
+from orchestrator.task_write import MetadataWriteFailed
 
 if TYPE_CHECKING:
     from escalation.queue import EscalationQueue
@@ -142,7 +144,9 @@ class TaskLookup(Protocol):
 class TaskStore(Protocol):
     async def read_task(self, task_id: str, /) -> TaskRead: ...
 
-    async def update_task(self, task_id: str, metadata: dict, *, metadata_mode: str) -> bool: ...
+    async def update_task(
+        self, task_id: str, metadata: dict, *, metadata_mode: MetadataMode,
+    ) -> None: ...
 
 
 class ScheduledDeploySettler:
@@ -161,6 +165,7 @@ class ScheduledDeploySettler:
         self._store = store
         self._lookup = lookup
         self._queue = escalation_queue
+        self._filer = EscalationFiler(escalation_queue)
         self._process_started_at = process_started_at
         self._inspect = unit_inspector
         self._clock = clock or (lambda: datetime.now(UTC))
@@ -237,7 +242,7 @@ class ScheduledDeploySettler:
 
     async def _route_failure(self, task_id: str, state: DeployState, restart: ScheduledRestart) -> None:
         """FAILED -> ESCALATED: a deploy failure always routes to a born-at-L2 escalation (DS-2)."""
-        escalations = self._failure_escalations(task_id, restart) or self._file_failure(task_id, restart)
+        escalations = self._failure_escalations(task_id, restart) or await self._file_failure(task_id, restart)
         if await self._write(task_id, state, DeployPhase.ESCALATED, {'escalated_at': self._clock().isoformat()}):
             logger.info(
                 'scheduled-deploy settle: task %s failed restart routed to escalation(s) %s; '
@@ -307,10 +312,10 @@ class ScheduledDeploySettler:
             and _filed_at_or_after(record.timestamp, restart.scheduled_at)
         ]
 
-    def _file_failure(self, task_id: str, restart: ScheduledRestart) -> list[str]:
+    async def _file_failure(self, task_id: str, restart: ScheduledRestart) -> list[str]:
         """File the born-at-L2 the transient's RP-4 wrapper did not; its id, if filed."""
-        filed = file_deterministic_escalation(
-            self._queue,
+        filed = await file_deterministic_escalation(
+            self._filer,
             task_id,
             actor=_ACTOR,
             category=SELF_RESTART_FAILURE_CATEGORY,
@@ -327,18 +332,18 @@ class ScheduledDeploySettler:
     async def _write(
         self, task_id: str, state: DeployState, phase: DeployPhase, changes: Mapping[str, object],
     ) -> bool:
-        enforce_transition(
-            state.phase, phase, task_id=task_id,
-            escalation_sink=partial(file_illegal_deploy_transition, self._queue, actor=_ACTOR),
-        )
+        async with deploy_transition_sink(self._filer, actor=_ACTOR) as sink:
+            enforce_transition(state.phase, phase, task_id=task_id, escalation_sink=sink)
         new_state = state.model_copy(update={'phase': phase, **changes})
-        if await self._store.update_task(task_id, new_state.to_metadata(), metadata_mode='merge'):
-            return True
-        logger.warning(
-            'scheduled-deploy settle: task %s deploy_state.phase=%s write refused; '
-            'retried next pass', task_id, phase,
-        )
-        return False
+        try:
+            await self._store.update_task(task_id, new_state.to_metadata(), metadata_mode='merge')
+        except MetadataWriteFailed as exc:
+            logger.warning(
+                'scheduled-deploy settle: task %s deploy_state.phase=%s write refused (%s); '
+                'retried next pass', task_id, phase, exc.reason,
+            )
+            return False
+        return True
 
     def _log_settled(
         self, task_id: str, phase: DeployPhase, restart: ScheduledRestart, failures: list[str],

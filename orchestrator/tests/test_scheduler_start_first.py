@@ -18,6 +18,7 @@ from _scheduler_owner import Schedulers
 from _scheduler_owner import schedulers as schedulers
 from _task_store_session import AppliedWritesTaskStoreSession
 from shared.psi import PsiSample
+from shared.scheduler_overrides import OverrideStore
 from shared.scheduler_state import SchedulerStateSnapshot
 from shared.testing_reserve import (
     DEFAULT_RESERVE_BLOCK,
@@ -31,7 +32,6 @@ from orchestrator.config import OrchestratorConfig, PsiAdmissionConfig
 from orchestrator.event_store import EventStore
 from orchestrator.main_health_fix_owner import SIGNATURE_KEY
 from orchestrator.module_charter import derive_modules
-from orchestrator.overrides import OverrideStore
 from orchestrator.pause_policy import PauseClass
 from orchestrator.restored_hold import RestoredHoldKind
 from orchestrator.run_slots import DispatchScope

@@ -28,12 +28,11 @@ from fused_memory.config.schema import (
     FusedMemoryConfig,
 )
 from fused_memory.memory_metadata import (
-    CHILD_KINDS,
     RelatedNoteReference,
+    child_parent_id,
     stamp_declaration,
     stamp_related_note,
 )
-from fused_memory.middleware import dead_letter_escalator
 from fused_memory.models.enums import (
     CATEGORY_SOURCE_METADATA_KEY,
     MEM0_PRIMARY,
@@ -66,6 +65,7 @@ from fused_memory.reconciliation.flag_record_contract import (
 from fused_memory.routing.classifier import WriteClassifier
 from fused_memory.routing.router import ReadRouter
 from fused_memory.services import (
+    dead_letter_escalator,
     mem0_retry_backlog_alarm,
     mem0_write_retry,
     overreach_guard,
@@ -151,6 +151,7 @@ from fused_memory.services.queued_writes import (
     WriteEnvelope,
 )
 from fused_memory.services.write_journal import (
+    IntentAuthorization,
     Mem0IntentStatus,
     Mem0WriteMethod,
     decode_mem0_intent_metadata,
@@ -213,17 +214,10 @@ def _require_standalone_mem0_note(meta: dict[str, Any], *, write_mem0: bool) -> 
 
     Invariant (PRD write-triage-shadow §3): the reference rides on the NEW
     standalone note, so the write must reach Mem0 and must not be a child.
-    The child test restates ``server/grouped_read.py::child_parent_id``
-    because services must not import server. A non-``str`` ``kind`` means
-    "not a child" (task 6720's target rule), left for the kind validator to
-    refuse. Task 6720 replaces this body with ``memory_metadata.child_parent_id``.
+    A non-``str`` ``kind`` means "not a child", left for the kind validator to
+    refuse.
     """
-    kind = meta.get('kind')
-    parent_id = meta.get('parent_id')
-    is_child = (
-        isinstance(kind, str) and kind in CHILD_KINDS
-        and isinstance(parent_id, str) and bool(parent_id)
-    )
+    is_child = child_parent_id(meta) is not None
     if not write_mem0 or is_child:
         raise ValueError(
             'related_note needs a standalone Mem0 note: '
@@ -1214,6 +1208,7 @@ class MemoryService:
         defer_transient_mem0_failure: bool = True,
         write_op_id: str | None = None,
         related_note: RelatedNoteReference | None = None,
+        intent_authority: IntentAuthorization | None = None,
     ) -> AddMemoryResponse:
         """Classified write: the Graphiti-primary leg enqueues a full Graphiti extraction, the Mem0-primary leg writes Mem0 directly.
 
@@ -1250,6 +1245,13 @@ class MemoryService:
         is always discarded. It needs a Mem0 standalone to ride on, so a write
         that keeps no Mem0 note, or whose metadata makes it a child, raises
         ``ValueError`` before anything is written.
+
+        ``intent_authority`` gates the Mem0 intent (``WriteJournal.log_mem0_intent``):
+        the write reaches Mem0 only once the intent committed with its
+        authorization, else ``Mem0IntentNotCommitted`` propagates with nothing
+        stored. Only a Mem0-only write may be gated, since a Graphiti leg is
+        enqueued before the intent; a write with one raises ``ValueError``
+        before anything is written.
         """
         scope = Scope(project_id=project_id, agent_id=agent_id, session_id=session_id)
 
@@ -1294,6 +1296,12 @@ class MemoryService:
         write_mem0 = routes_to_mem0(resolved_category, dual_write=dual_write)
         if related_note is not None:
             _require_standalone_mem0_note(meta, write_mem0=write_mem0)
+        write_graphiti = routes_to_graphiti(resolved_category, dual_write=dual_write)
+        if intent_authority is not None and (write_graphiti or not write_mem0):
+            raise ValueError(
+                'intent_authority gates a Mem0-only write: '
+                f'reaches_mem0={write_mem0}, reaches_graphiti={write_graphiti}'
+            )
 
         await apply_memory_metadata_validation(
             meta,
@@ -1308,7 +1316,6 @@ class MemoryService:
             find_canonical=self.get_memories_by_metadata,
         )
 
-        write_graphiti = routes_to_graphiti(resolved_category, dual_write=dual_write)
         file_links_not_recorded = [] if write_mem0 else list(declaration.file_paths)
 
         # Before the journaled block and outside the enqueue's try, so an
@@ -1384,6 +1391,7 @@ class MemoryService:
                     write_op_id=op.write_op_id,
                     causation_id=causation_id,
                     defer_transient=defer_transient_mem0_failure,
+                    authorize=intent_authority,
                 )
                 memory_ids.extend(leg.outcome.memory_ids)
                 stores_written.extend(leg.outcome.stores_written)
@@ -1463,6 +1471,7 @@ class MemoryService:
         write_op_id: str,
         causation_id: str | None,
         defer_transient: bool,
+        authorize: IntentAuthorization | None = None,
     ) -> Mem0LegResult:
         """Write one Mem0 leg behind a write-ahead intent; defer a transient failure when asked.
 
@@ -1487,6 +1496,7 @@ class MemoryService:
                 content, project_id, agent_id, session_id, category, metadata
             ),
             write_method=write_method,
+            authorize=authorize,
         )
         try:
             outcome = await self._call_mem0_write(

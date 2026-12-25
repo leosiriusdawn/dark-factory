@@ -1,0 +1,24 @@
+{
+  "task_id": "14033",
+  "reason": "Review amendments add two guards: docs_landing._LandingHost drops its lease reference while the fallback waits for local, so a cancelled landing never releases a benched remote twice; post_merge_verify keeps a narrow spec too large for one remote ssh argument on the local host instead of failing E2BIG and benching a healthy host.",
+  "measures": [
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/docs_landing.py",
+      "baseline": 35,
+      "current": 37
+    },
+    {
+      "measure": "cognitive",
+      "key": "orchestrator/src/orchestrator/merge_lane/post_merge_verify.py",
+      "baseline": 65,
+      "current": 67
+    },
+    {
+      "measure": "total:cognitive",
+      "key": "<cluster>",
+      "baseline": 6989,
+      "current": 6993
+    }
+  ]
+}

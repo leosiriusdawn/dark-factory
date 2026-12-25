@@ -1,7 +1,7 @@
 /* tab_memory_evals.jsx — memory-eval monitoring section, rendered INSIDE the
    Memory tab (PRD DD3: not a thirteenth top-level tab, no Rail entry).
 
-   Render behaviour is covered by dashboard/tests/js/jsx_render.test.mjs.
+   Render behaviour is covered by dashboard/tests/js/render_memory_tabs.test.mjs.
    The pure, JSX-free logic that used to live here was moved to
    /static/redux/memory_evals_fmt.js (task 3481); WHY, in full, is in that
    file's header, which is the one place that account is kept.

@@ -8,7 +8,7 @@ These three hooks fire on *every* Claude Code session, including Leo's
 hand-launched ones — SessionStart is how a hand-launched session first gets
 captured into the session registry.
 
-This module imports the record contract from ``orchestrator.session_records``
+This module imports the record contract from ``shared.session.records``
 (PRD §6 G5: consumers import the shared record contract, they never re-derive it).
 
 A spawned session's hooks key its record on ``CLAUDE_SPAWN_SESSION_ID``, the
@@ -44,16 +44,18 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from orchestrator import session_records, session_registry, session_windows
+from orchestrator import session_registry
 from orchestrator.session_ownership_probes import EventProbes, ProcessTree
 from orchestrator.session_self_exit import SelfExit
 
-# session_records' import puts this checkout's shared/src on sys.path for the bare shell.
+# session_registry's import puts this checkout's shared/src on sys.path for the bare shell.
 # isort: split
 from shared.proc_liveness import pid_alive
 from shared.process_identity import Liveness
 from shared.project_layout import CheckoutRootError, main_checkout_of
-from shared.session_liveness import capture_for_record, judge
+from shared.session import records as session_records
+from shared.session import windows as session_windows
+from shared.session.liveness import capture_for_record, judge
 
 logger = logging.getLogger(__name__)
 

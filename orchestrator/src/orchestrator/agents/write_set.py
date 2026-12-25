@@ -21,10 +21,24 @@ Contract (PRD Sec Contract) — derived per-invocation from the worktree path:
      every sandboxed role write access to every other tool cache there
   9. ``~/.claude/fleet/`` (alpha1 FINAL-WRITABLE-LIST — see
      ``plans/os-sandbox-claude-home-writer-audit.md``)
-  9b. the main checkout's markup-guard journal dir (task 12150), where the
-      plan-tools and verdict-tools markup fact journal lands. It is the only
-      grant under the main checkout's ``data/``; ``data/escalations`` is not
-      granted (``plans/toolcall-markup-containment-prd.md`` D14)
+  9b. the markup-guard journal dir (task 12150) under the worktree's store
+      root (``shared/src/shared/project_layout.py::worktree_store_root``),
+      where the plan-tools and verdict-tools markup fact journal lands. The
+      store root is the main checkout for a task worktree and the eval
+      worktree root for an eval cell (task 15046). It is the only grant under
+      either root's ``data/``; ``data/escalations`` is not granted
+      (``plans/toolcall-markup-containment-prd.md`` D14)
+  9c. conditional, codex backend only: enumerated codex-home subpaths
+      (``CodexHomeGrants``), never the codex home itself — see
+      ``plans/os-sandbox-codex-home-writer-audit.md``. Codex's sqlite state
+      goes under ``<worktree>/.task`` instead, via
+      ``codex_sandbox_env.py::codex_sandbox_env``
+
+A read-only codex role under an OS sandbox gets this set narrowed after the
+fact: ``codex_sandbox_env.py::codex_read_only_cell`` drops row 1, every grant
+inside the common git dir and the module grants, and the backend builder
+still grants ``<worktree>/.task`` (audit doc §Read-only roles in a cell). A
+new row inside the worktree or the git dir is dropped there too.
   10-11. ``/tmp/``, ``/dev/``
   12-13. conditional: ``<project_root>/.git/`` plus the narrowest grant per
          declared docs path (a directory grant only inside a top-level docs
@@ -48,15 +62,75 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from shared.project_layout import markup_guard_journal_dir
+from shared.backends import Backend
+from shared.project_layout import markup_guard_journal_dir, worktree_store_root
 
+from orchestrator.agents.codex_login import chatgpt_login_present, codex_home
 from orchestrator.agents.docs_scope import docs_only_paths, is_in_docs_tree
+from orchestrator.agents.worktree_gitdir import admindir_common_dir, parse_gitdir
 from orchestrator.artifacts import TaskArtifacts
 
 logger = logging.getLogger(__name__)
+
+
+_CODEX_AUDIT_DOC = 'plans/os-sandbox-codex-home-writer-audit.md'
+
+
+def _strictly_inside(path: Path, root: Path) -> bool:
+    """Whether *path* lies beneath *root* and is not *root* itself: the one containment predicate here."""
+    return path != root and path.is_relative_to(root)
+
+
+@dataclass(frozen=True)
+class CodexAuthGrant:
+    """The credential dir auth.json resolves into, and the root's auth.lock (§Auth layout)."""
+
+    credential_dir: Path
+    lock: Path
+
+
+@dataclass(frozen=True)
+class CodexHomeGrants:
+    """The codex-home rows of a codex-backed dispatch; ``root`` itself is never granted.
+
+    Why each row, and why everything else stays read-only:
+    ``plans/os-sandbox-codex-home-writer-audit.md``.
+    """
+
+    root: Path
+    sessions: Path
+    tmp: Path
+    thread_writer_locks: Path
+    shell_snapshots: Path
+    installation_id: Path
+    auth: CodexAuthGrant | None = None
+
+    def __post_init__(self) -> None:
+        for name, path in self._named_rows():
+            if not _strictly_inside(path, self.root):
+                raise ValueError(
+                    f'CodexHomeGrants: row {name}={path} does not lie strictly inside '
+                    f'the codex home {self.root}'
+                )
+
+    def _named_rows(self) -> list[tuple[str, Path]]:
+        """The one enumeration of the granted rows, which both validation and ``paths()`` read."""
+        rows = [
+            ('sessions', self.sessions), ('tmp', self.tmp),
+            ('thread_writer_locks', self.thread_writer_locks),
+            ('shell_snapshots', self.shell_snapshots), ('installation_id', self.installation_id),
+        ]
+        if self.auth is not None:
+            rows += [('auth.credential_dir', self.auth.credential_dir), ('auth.lock', self.auth.lock)]
+        return rows
+
+    def paths(self) -> list[Path]:
+        """The granted rows in contract order, the auth pair last when present."""
+        return [path for _, path in self._named_rows()]
 
 
 @dataclass(frozen=True)
@@ -83,6 +157,7 @@ class WriteSet:
     dev: Path
     docs_main_git: Path | None = None
     docs_main_paths: tuple[Path, ...] = ()
+    codex_home: CodexHomeGrants | None = None
 
     def __post_init__(self) -> None:
         if bool(self.docs_main_paths) != (self.docs_main_git is not None):
@@ -114,6 +189,7 @@ class WriteSet:
             self.tree_sitter_cache,
             self.claude_fleet,
             self.markup_guard_journal,
+            *(self.codex_home.paths() if self.codex_home is not None else ()),
             self.tmp,
             self.dev,
         ]
@@ -158,42 +234,9 @@ class WriteSet:
         )
 
 
-_GITDIR_PREFIX = 'gitdir:'
-
-
-def _parse_gitdir(worktree: Path) -> Path:
-    """Read ``<worktree>/.git`` (a linked-worktree gitdir file) and return
-    the resolved admindir it points at.
-
-    Raises ``ValueError`` (naming the ``.git`` path) if it is missing, is a
-    directory (a non-linked/main repo), or lacks a well-formed ``gitdir:``
-    line with a non-empty value. A relative gitdir value is resolved
-    against ``worktree`` — not the process cwd — matching git's own
-    convention for relocatable worktrees.
-    """
-    git_path = worktree / '.git'
-    if not git_path.is_file():
-        raise ValueError(
-            f'compute_write_set: expected a linked-worktree gitdir file at '
-            f'{git_path}, but it is missing or not a regular file'
-        )
-    content = git_path.read_text()
-    if not content.startswith(_GITDIR_PREFIX):
-        raise ValueError(
-            f"compute_write_set: {git_path} does not start with 'gitdir:': {content!r}"
-        )
-    value = content[len(_GITDIR_PREFIX):].strip()
-    if not value:
-        raise ValueError(f'compute_write_set: {git_path} has an empty gitdir value')
-    admindir = Path(value)
-    if not admindir.is_absolute():
-        admindir = worktree / admindir
-    return admindir.resolve()
-
-
 def compute_write_set(
     worktree: Path, *, task_id: str, task_root: Path | None = None, home: Path | None = None,
-    declared_files: object = None,
+    declared_files: object = None, backend: Backend = Backend.CLAUDE,
 ) -> WriteSet:
     """Derive the full writable-path set for a sandboxed agent invocation
     of task *task_id* rooted at ``worktree``.
@@ -216,6 +259,13 @@ def compute_write_set(
     ``declared_files`` is the task's declared file scope. When every entry is
     a docs path, the main checkout's ``.git`` and those paths are granted too
     (contract rows 12-13); any other value grants nothing extra.
+
+    ``backend`` is the dispatch's parsed backend. Only ``Backend.CODEX``
+    derives the codex-home rows (row 9c), rooted at ``home / '.codex'`` when
+    ``home`` is injected, else at ``codex_login.codex_home``. It raises
+    ``ValueError`` on a refreshable ChatGPT login a sandboxed codex could not
+    commit a refresh for (``plans/os-sandbox-codex-home-writer-audit.md``
+    §Auth layout).
     """
     return _derive_write_set(
         worktree,
@@ -223,6 +273,7 @@ def compute_write_set(
         else TaskArtifacts.task_root_for(worktree.parent, task_id),
         home,
         declared_files,
+        backend=backend,
     )
 
 
@@ -238,11 +289,17 @@ def write_set_of(artifacts: TaskArtifacts, *, home: Path | None = None) -> Write
 
 def _derive_write_set(
     worktree: Path, task_root: Path, home: Path | None, declared_files: object = None,
+    *, backend: Backend = Backend.CLAUDE,
 ) -> WriteSet:
+    codex_grants = None
+    if backend is Backend.CODEX:
+        codex_grants = _codex_home_grants(
+            home / '.codex' if home is not None else codex_home(os.environ),
+        )
     home = home or Path.home()
 
-    admindir = _parse_gitdir(worktree)
-    main_git = admindir.parent.parent
+    admindir = parse_gitdir(worktree)
+    main_git = admindir_common_dir(admindir)
     resolved_worktree = worktree.resolve()
     # .resolve() walks EVERY intermediate path component (not just the
     # trailing one), so a symlinked lane base (e.g. reify's symlinked
@@ -267,12 +324,51 @@ def _derive_write_set(
         # parent, which would grant every other tool cache living there.
         tree_sitter_cache=(home / '.cache' / 'tree-sitter').resolve(),
         claude_fleet=(home / '.claude' / 'fleet').resolve(),
-        markup_guard_journal=markup_guard_journal_dir(main_git.parent).resolve(),
+        markup_guard_journal=markup_guard_journal_dir(
+            worktree_store_root(resolved_worktree, main_git.parent),
+        ).resolve(),
         tmp=Path('/tmp'),
         dev=Path('/dev'),
         docs_main_git=docs_main_git,
         docs_main_paths=docs_main_paths,
+        codex_home=codex_grants,
     )
+
+
+def _codex_home_grants(codex_root: Path) -> CodexHomeGrants:
+    root = codex_root.resolve()
+    return CodexHomeGrants(
+        root=root,
+        sessions=root / 'sessions',
+        tmp=root / 'tmp',
+        thread_writer_locks=root / 'thread-writer-locks',
+        shell_snapshots=root / 'shell_snapshots',
+        installation_id=root / 'installation_id',
+        auth=_codex_auth_grant(root),
+    )
+
+
+def _codex_auth_grant(root: Path) -> CodexAuthGrant | None:
+    """The one auth rule (``plans/os-sandbox-codex-home-writer-audit.md`` §Auth layout).
+
+    Only ``<root>/auth`` is ever granted as the credential dir: any other
+    subdirectory may be a prompt or code surface the audit denies (``skills/``,
+    ``rules/``, ``plugins/``), so a login resolving there is refused like a
+    regular-file one."""
+    auth_json = root / 'auth.json'
+    resolved = auth_json.resolve()
+    credential_dir = root / 'auth'
+    if auth_json.exists() and resolved.parent == credential_dir:
+        return CodexAuthGrant(credential_dir=credential_dir, lock=root / 'auth.lock')
+    if chatgpt_login_present({'CODEX_HOME': str(root)}):
+        raise ValueError(
+            f'compute_write_set: the codex ChatGPT login at {auth_json} (resolving to '
+            f'{resolved}) does not lie in the dedicated credential dir {credential_dir}. '
+            'A sandboxed codex can commit an OAuth refresh only beside a credential in that '
+            'directory, and a refresh it cannot commit spends the rotating refresh '
+            f'token. Migrate the layout: see {_CODEX_AUDIT_DOC} §Auth layout'
+        )
+    return None
 
 
 def _docs_refused_roots(main_git: Path, worktree: Path, task_meta: Path) -> tuple[Path, ...]:
@@ -284,13 +380,13 @@ def _docs_refused_roots(main_git: Path, worktree: Path, task_meta: Path) -> tupl
     lane in it already lies outside the root."""
     root = main_git.parent
     candidates = (main_git, (root / '.taskmaster').resolve(), worktree.parent, task_meta.parent)
-    return tuple(r for r in candidates if r == root or not root.is_relative_to(r))
+    return tuple(r for r in candidates if not _strictly_inside(root, r))
 
 
 def _docs_containment_refusal(
     root: Path, grant: Path, refused_roots: tuple[Path, ...],
 ) -> str | None:
-    if grant == root or not grant.is_relative_to(root):
+    if not _strictly_inside(grant, root):
         return f'it resolves to {grant}, not strictly inside {root}'
     for refused in refused_roots:
         if grant.is_relative_to(refused) or refused.is_relative_to(grant):
@@ -362,9 +458,19 @@ def _docs_shape_refusal(root: Path, target: Path, grant: Path) -> str | None:
     return None
 
 
+def ensure_codex_home(grants: CodexHomeGrants) -> None:
+    """Fail-loud pre-creation of the codex rows: a missing thread-writer-locks/tmp is fatal to codex
+    init, and a missing auth.lock re-opens the refresh-burn hazard (``plans/os-sandbox-codex-home-writer-audit.md``)."""
+    for path in (grants.sessions, grants.tmp, grants.thread_writer_locks, grants.shell_snapshots):
+        path.mkdir(parents=True, exist_ok=True)
+    if grants.auth is not None:
+        grants.auth.lock.touch(exist_ok=True)
+
+
 def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
-    """Best-effort, side-effecting pre-creation of every carve-out that must
-    exist before the sandbox is built. The tuple below is the one list of them.
+    """Side-effecting pre-creation of every carve-out that must exist before
+    the sandbox is built. The claude carve-outs are best-effort, and the tuple
+    below is the one list of them; the codex rows are fail-loud (last paragraph).
 
     ``compute_write_set`` is intentionally PURE (no makedirs — pinned by
     ``test_purity_no_makedirs_side_effect``), yet neither backend can grant a
@@ -373,7 +479,7 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     and landlock skips any other path
     (``shared/src/shared/sandbox/landlock_exec.py::_add_path``). Both merely warn and
     drop the grant. The agent cannot create these dirs from inside either,
-    because their parents ``~/.claude``, ``~/.cache`` and the main checkout's
+    because their parents ``~/.claude``, ``~/.cache`` and the store root's
     ``data/`` (for ``markup_guard_journal``) are read-only under both
     backends. So the orchestrator materializes them OUTSIDE the sandbox,
     once, before dispatch. Kept SEPARATE from the pure derivation but
@@ -389,7 +495,12 @@ def ensure_sandbox_dirs(write_set: WriteSet) -> list[Path]:
     path is attempted independently, so one failure never suppresses the
     rest. Does no logging: the caller (``TaskWorkflow._ensure_sandbox_dirs``)
     owns the operator-facing warning and the ``task_id`` triage context.
+
+    The codex rows, when present, are created first by ``ensure_codex_home``
+    and are fail-loud: its ``OSError`` propagates instead of being returned.
     """
+    if write_set.codex_home is not None:
+        ensure_codex_home(write_set.codex_home)
     failed: list[Path] = []
     for path in (
         write_set.claude_fleet, write_set.tree_sitter_cache, write_set.markup_guard_journal,

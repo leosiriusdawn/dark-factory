@@ -8,13 +8,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { openWindow, panelTitled, statTile } from './_render_helpers.mjs';
+import { assertRefusesToLoad, openWindow, panelTitled, statTile, view } from './_render_helpers.mjs';
 import { seedDashboardData } from './dom_harness.mjs';
 import {
   mergeActiveRow,
   mergeQueueBlock,
   mergeRecentRow,
+  mergeTrainEvent,
+  mergeVerifyRow,
   receiptsFor,
+  recentVerifiesValue,
   servingEndpoint,
   verifyRow,
   verifyingNowValue,
@@ -90,6 +93,35 @@ test('tabs.jsx::MergeTab counts a measured window\'s attempts with attemptCount'
   for (const prefix of ['Outcomes', 'Throughput']) {
     assert.notEqual(panelTitled(container, prefix).querySelector('svg'), null, `${prefix} draws no chart over a measured window`);
   }
+});
+
+// ── A retired outcome in the Outcomes legend (redux_api.py::_shape_outcomes families) ──
+// A recorded code no OutcomeKind member names is served the family 'retired',
+// and its legend row says so; a member's row carries no such mark.
+
+function outcomeLegendRow(container, label) {
+  const panel = panelTitled(container, 'Outcomes');
+  const cell = [...panel.querySelectorAll('span')].find(span => span.firstChild?.nodeValue === label);
+  assert.ok(cell, `no Outcomes legend entry reads ${label}`);
+  return cell.parentElement;
+}
+
+test('tabs.jsx::MergeTab marks a retired outcome\'s legend row retired, and a member\'s not at all', t => {
+  const block = mergeQueueBlock({
+    bucketMinutes: 60,
+    outcomes: { done: 3, superseded: 1 },
+    outcomeFamilies: { done: 'terminal_success', superseded: 'retired' },
+  });
+  const { container } = mountMergeTab(t, block);
+  const { labels, families } = block.attempts.value.outcomes;
+
+  const retired = labels[families.indexOf('retired')];
+  const retiredMark = outcomeLegendRow(container, retired).querySelector('.outcome-family-mark');
+  assert.ok(retiredMark, `the legend row of ${retired} carries no retired mark`);
+  assert.equal(retiredMark.textContent, families[labels.indexOf(retired)]);
+
+  const member = labels[families.indexOf('terminal_success')];
+  assert.equal(outcomeLegendRow(container, member).querySelector('.outcome-family-mark'), null);
 });
 
 // ── The headline totals over several projects (merge_queue.js::totalHint) ──
@@ -485,3 +517,95 @@ for (const queued of [true, false]) {
     }
   });
 }
+
+// ── "Recent verifies" (merge_verifies.jsx::RecentVerifiesPanel) ──
+// MergeTab reads each project's served verifies Datum once, through
+// merge_queue.js::projectVerifies, and mounts one panel per project after
+// Recent merges.
+
+function panelsTitled(container, title) {
+  return [...container.querySelectorAll('.panel-head > .title')]
+    .filter(head => head.textContent === title)
+    .map(head => head.closest('.panel'));
+}
+
+test('tabs.jsx::MergeTab renders one Recent verifies panel per project, after Recent merges, drawing projectVerifies\' rows', t => {
+  const harness = openWindow(t);
+  seedDashboardData(harness.window, {
+    MERGE_QUEUE: {
+      [PROJECT]: mergeQueueBlock({
+        bucketMinutes: 60,
+        verifies: recentVerifiesValue({ rows: [mergeVerifyRow({ taskId: '41' }), mergeVerifyRow({ taskId: '42' })] }),
+      }),
+      hive: mergeQueueBlock({ bucketMinutes: 60, verifies: recentVerifiesValue({ rows: [mergeVerifyRow({ taskId: '51' })] }) }),
+    },
+    __receipt: receiptsFor(harness.window.DF_DATA_LOADER, ['MERGE_QUEUE']),
+  });
+  const { container } = harness.mount(harness.window.DF_TABS.MergeTab, { projectFilter: [] });
+  const { projectVerifies, recentVerifyRows } = harness.window.DF_MERGE_QUEUE;
+
+  const panels = panelsTitled(container, 'Recent verifies');
+  const merges = panelsTitled(container, 'Recent merges');
+  assert.equal(panels.length, 2, 'one Recent verifies panel per project');
+  [PROJECT, 'hive'].forEach((pid, i) => {
+    assert.ok(panels[i].parentElement === merges[i].parentElement, `${pid}'s Recent verifies must sit in its project grid`);
+    assert.ok(
+      merges[i].compareDocumentPosition(panels[i]) & harness.window.Node.DOCUMENT_POSITION_FOLLOWING,
+      `${pid}'s Recent verifies must come after its Recent merges`,
+    );
+    const expected = recentVerifyRows(projectVerifies(harness.window.DF_DATA, pid)).map(row => row.taskId);
+    const drawn = [...panels[i].querySelectorAll('tr[data-testid="recent-verify-row"]')]
+      .map(row => row.querySelector('td').textContent);
+    assert.deepEqual(drawn, expected);
+  });
+  assert.deepEqual(
+    recentVerifyRows(projectVerifies(harness.window.DF_DATA, 'hive')).map(row => row.taskId), ['51'],
+  );
+});
+
+test('tabs.jsx::MergeTab reads an unread runs.db\'s Recent verifies as unknown', t => {
+  const { harness, container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, unread: true }));
+  const { projectVerifies, verifiesReading } = harness.window.DF_MERGE_QUEUE;
+  const { EM_DASH } = harness.window.DF_DATUM;
+
+  const panel = panelTitled(container, 'Recent verifies');
+  const expected = view(harness.window, projectVerifies(harness.window.DF_DATA, PROJECT), verifiesReading);
+  assert.equal(expected.text, EM_DASH);
+  assert.equal(panel.querySelector('.panel-head > .meta span').textContent, expected.text);
+  assert.equal(panel.querySelectorAll('tr[data-testid="recent-verify-row"]').length, 0);
+});
+
+test('tabs.jsx refuses to load without DF_MERGE_VERIFIES', () => {
+  assertRefusesToLoad('tabs.jsx', 'DF_MERGE_VERIFIES');
+});
+
+// ── The Train events table (data/merge_queue.py::recent_train_events) ──
+// The server decides each row's badge and detail, so the table draws them as
+// served and spells no event type: a type no tabs.jsx branch names still gets
+// its served badge.
+
+function trainEventRows(container) {
+  return [...panelTitled(container, 'Train events').querySelectorAll('tbody tr')];
+}
+
+test('tabs.jsx::MergeTab draws each train event with its served badge, type and detail', t => {
+  const long = `verify failed: ${'x'.repeat(200)}`;
+  const served = [
+    mergeTrainEvent({ eventType: 'train_future', badge: 'warn', detail: 'members: 4, 5', taskId: '5' }),
+    mergeTrainEvent({ eventType: 'train_future', badge: 'bad', detail: long, taskId: '6' }),
+  ];
+  const { container } = mountMergeTab(t, mergeQueueBlock({ bucketMinutes: 60, trainEvents: served }));
+
+  const rows = trainEventRows(container);
+  assert.equal(rows.length, served.length);
+  rows.forEach((row, i) => {
+    const [eventCell, , , detailCell] = row.querySelectorAll('td');
+    const badge = eventCell.querySelector('span');
+    assert.equal(badge.className, `badge ${served[i].badge}`);
+    assert.equal(badge.textContent, served[i].event_type);
+    assert.equal(detailCell.title, served[i].detail);
+  });
+  const [short, truncated] = rows.map(row => row.querySelectorAll('td')[3].textContent);
+  assert.equal(short, served[0].detail);
+  assert.equal(truncated, `${served[1].detail.slice(0, 120)}…`);
+});

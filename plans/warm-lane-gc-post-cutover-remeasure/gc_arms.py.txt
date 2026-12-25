@@ -1,0 +1,238 @@
+# Task 7866, section "GC arms": resets, freed share, CPU, pass length.
+# One-off evidence. Run: python3 -I gc_arms.py.txt
+# Inputs: /tmp/7866-orch-{pre,post}.log, /tmp/7866-timer.log, /tmp/7866-syslog-all.log,
+#         load-samples.db (read-only URI). Output: stdout, and /tmp/7866-gc.json for later scripts.
+import re, json, math, sqlite3, collections, statistics as st, datetime as dt
+
+U = dt.timezone.utc
+def T(s): return dt.datetime.fromisoformat(s).astimezone(U).timestamp()
+def iso(t): return dt.datetime.fromtimestamp(t, U).strftime('%Y-%m-%dT%H:%M:%SZ')
+PRE0 = T('2026-12-08T16:57:15+00:00'); POST0 = T('2026-12-15T19:55:28+00:00')
+WIN = {'PRE': (PRE0, PRE0 + 7 * 86400), 'POST': (POST0, POST0 + 7 * 86400)}
+DAYS = 7.0
+SNAP = T('2026-12-23T10:26:59+00:00')
+def win_of(t):
+    for w, (a, b) in WIN.items():
+        if a <= t < b: return w
+    return None
+def pct(xs, q):
+    xs = sorted(xs)
+    if not xs: return float('nan')
+    k = q * (len(xs) - 1); f = int(k); c = min(f + 1, len(xs) - 1)
+    return xs[f] + (xs[c] - xs[f]) * (k - f)
+def union_secs(iv, a, b):
+    iv = sorted((max(s, a), min(e, b)) for s, e in iv if e > a and s < b)
+    tot = 0.0; cs = ce = None
+    for s, e in iv:
+        if cs is None or s > ce:
+            if cs is not None: tot += ce - cs
+            cs, ce = s, e
+        else: ce = max(ce, e)
+    if cs is not None: tot += ce - cs
+    return tot
+
+def ols(X, y):
+    # normal equations; returns coef, se
+    k = len(X[0]); n = len(y)
+    XtX = [[sum(X[r][i] * X[r][j] for r in range(n)) for j in range(k)] for i in range(k)]
+    Xty = [sum(X[r][i] * y[r] for r in range(n)) for i in range(k)]
+    A = [row[:] + [Xty[i]] + [1.0 if i == j else 0.0 for j in range(k)] for i, row in enumerate(XtX)]
+    for c in range(k):
+        p = max(range(c, k), key=lambda r: abs(A[r][c])); A[c], A[p] = A[p], A[c]
+        piv = A[c][c]
+        if abs(piv) < 1e-12: return None, None
+        A[c] = [v / piv for v in A[c]]
+        for r in range(k):
+            if r != c:
+                fct = A[r][c]; A[r] = [vr - fct * vc for vr, vc in zip(A[r], A[c])]
+    beta = [A[i][k] for i in range(k)]; inv = [A[i][k + 1:] for i in range(k)]
+    res = [y[r] - sum(beta[i] * X[r][i] for i in range(k)) for r in range(n)]
+    s2 = sum(e * e for e in res) / max(n - k, 1)
+    return beta, [math.sqrt(max(s2 * inv[i][i], 0)) for i in range(k)]
+LINE = re.compile(r'^(\S+) \S+ (\S+?)\[(\d+)\]: (.*)$')
+TOK = re.compile(r'([a-z][a-z0-9_]*)=([0-9]+)')   # warm_lane_gc_summary.py::_TOKEN grammar
+
+# ---------------- orchestrator arm (journal -u orchestrator-reify only) ----------------
+passes = []      # dicts: end, dur, start, origin, fields
+failed = []      # (t, rc) from the summary module's non-zero WARNING
+nonzero_tick = []
+deferred = []    # (t, cause)
+last_cause = {}  # pid -> last _run_warm_lane_gc_reclaim line text that is not a pass/resolve
+for f in ('/tmp/7866-orch-pre.log', '/tmp/7866-orch-post.log'):
+    for raw in open(f, errors='replace'):
+        m = LINE.match(raw.rstrip('\n'))
+        if not m: continue
+        t = T(m.group(1)); pid = m.group(3); msg = m.group(4)
+        if '_run_warm_lane_gc_reclaim: reclaim pass origin=' in msg:
+            body = msg.split('reclaim pass ', 1)[1]
+            origin = re.search(r'origin=(\S+)', body).group(1)
+            dur = float(re.search(r'duration_s=([0-9.]+)', body).group(1))
+            rest = body.split('duration_s=', 1)[1].split(' ', 1)[1]
+            fields = {k: int(v) for k, v in TOK.findall(rest)}
+            passes.append(dict(end=t, dur=dur, start=t - dur, origin=origin, fields=fields))
+            continue
+        if '[orchestrator.warm_lane_gc_summary] _run_warm_lane_gc_reclaim: script exited' in msg:
+            failed.append((t, int(re.search(r'script exited (-?\d+)', msg).group(1))))
+            continue
+        if 'Warm-lane GC reclaim pass: non-zero rc=' in msg:
+            nonzero_tick.append((t, int(re.search(r'rc=(-?\d+)', msg).group(1)))); continue
+        if 'Warm-lane GC reclaim pass: no reclaim ran this tick' in msg:
+            deferred.append((t, last_cause.get(pid, '<no preceding line>'))); continue
+        if '_run_warm_lane_gc_reclaim:' in msg and 'resolved warm-lane-gc.sh' not in msg:
+            c = msg.split('_run_warm_lane_gc_reclaim:', 1)[1].strip()
+            last_cause[pid] = re.sub(r'\d+', 'N', c)[:90]
+
+print('== orchestrator arm (journal -u orchestrator-reify) ==')
+OR = {}
+for w, (a, b) in WIN.items():
+    P = [p for p in passes if a <= p['end'] < b]
+    fieldsets = collections.Counter(tuple(sorted(p['fields'])) for p in P)
+    origins = collections.Counter(p['origin'] for p in P)
+    sums = collections.Counter()
+    for p in P: sums.update(p['fields'])
+    du = [p['dur'] for p in P]
+    busy = union_secs([(p['start'], p['end']) for p in P], a, b)
+    F = [x for x in failed if a <= x[0] < b]; NZ = [x for x in nonzero_tick if a <= x[0] < b]
+    D = [x for x in deferred if a <= x[0] < b]
+    OR[w] = dict(n=len(P), resets=sums['reset'], sums=dict(sums), busy=busy, dur=du)
+    print(f'{w}: passes {len(P)} ({len(P)/DAYS:.1f}/day), origins {dict(origins)}')
+    print(f'  field sets: {[(",".join(k), v) for k, v in fieldsets.items()]}')
+    print(f'  resets {sums["reset"]} ({sums["reset"]/DAYS:.1f}/day), removed {sums["removed"]}')
+    for k in ('reset', 'skipped_unchanged', 'preserved_assigned', 'downgraded_assigned', 'reset_cold', 'preserved', 'preserved_live_ref'):
+        have = [p['fields'][k] for p in P if k in p['fields']]
+        if have: print(f'  per-pass {k}: mean {st.mean(have):.2f} (n={len(have)}, max {max(have)}, sum {sum(have)})')
+        else: print(f'  per-pass {k}: field absent in every pass')
+    if du:
+        print(f'  duration_s p50 {pct(du,.5):.0f} p90 {pct(du,.9):.0f} max {max(du):.0f} mean {st.mean(du):.0f}; total {sum(du)/3600:.1f} h')
+    print(f'  busy (union of pass intervals) {busy/3600:.1f} h = {100*busy/(b-a):.1f}%')
+    print(f'  failed passes (summary WARNING, rc!=0): {len(F)} {[(iso(t), rc) for t, rc in F]}')
+    print(f'  harness non-zero rc ticks: {len(NZ)} {[(iso(t), rc) for t, rc in NZ]}')
+    print(f'  deferred ticks (rc=127): {len(D)} ({len(D)/DAYS:.1f}/day) by cause {collections.Counter(c for _, c in D).most_common()}')
+    resets_with = [p['fields']['reset'] for p in P]
+    print(f'  passes with reset>0: {sum(1 for r in resets_with if r > 0)}; reset per pass p50 {pct(resets_with,.5) if resets_with else "-"} max {max(resets_with) if resets_with else "-"}')
+
+# ---------------- timer arm (journal -u reify-warm-lane-gc.service) ----------------
+runs = []; cur = None; cons = []; summ = []; lane_resets = []; modes = []; dp = []
+CONS = re.compile(r'Consumed (?:(\d+)h )?(?:(\d+)min )?([\d.]+)s CPU time')
+for raw in open('/tmp/7866-timer.log', errors='replace'):
+    m = LINE.match(raw.rstrip('\n'))
+    if not m: continue
+    t = T(m.group(1)); src = m.group(2); msg = m.group(4)
+    if src == 'systemd':
+        if msg.startswith('Starting reify-warm-lane-gc.service'): cur = t; continue
+        if msg.startswith('Finished reify-warm-lane-gc.service') or 'reify-warm-lane-gc.service: Failed' in msg:
+            if cur is not None: runs.append([cur, t, None, None])
+            cur = None; continue
+        c = CONS.search(msg)
+        if c and 'reify-warm-lane-gc.service' in msg:
+            cons.append((t, int(c.group(1) or 0) * 3600 + int(c.group(2) or 0) * 60 + float(c.group(3))))
+        continue
+    if '[seed]' in msg: continue
+    s = re.match(r'reclaim: (.*)$', msg)   # the stdout summary line; not '[ok] reclaim complete', not 'gc.sh reclaim: worktrees_dir='
+    if s:
+        summ.append((t, {k: int(v) for k, v in TOK.findall(s.group(1))})); continue
+    if re.search(r'\[ok\]\s+reset lane(?: \(disk-pressure\))?: ', msg):
+        lane_resets.append((t, msg.split(': ')[-1].strip(), 'disk-pressure' in msg)); continue
+    if 'trash-and-emergency' in msg or 'not invoked' in msg:
+        modes.append((t, re.sub(r'\d+', 'N', msg)[:160]))
+    if 'disk-pressure' in msg and 'running:' in msg: dp.append((t, msg))
+for r in runs:
+    r[2] = next((c for tc, c in cons if r[1] - 5 <= tc <= r[1] + 5), None)
+    r[3] = next((s for ts, s in summ if r[0] <= ts <= r[1] + 1), None)
+
+print('\n== timer arm (journal -u reify-warm-lane-gc.service) ==')
+TM = {}
+for w, (a, b) in WIN.items():
+    R = [r for r in runs if a <= r[1] < b]
+    S = [s for ts, s in summ if a <= ts < b]
+    resets = sum(s.get('reset', 0) for s in S)
+    LR = [x for x in lane_resets if a <= x[0] < b]
+    cpu = sum(c for tc, c in cons if a <= tc < b)
+    rl = [r[1] - r[0] for r in R]
+    busy = union_secs([(r[0], r[1]) for r in R], a, b)
+    TM[w] = dict(n=len(R), resets=resets, cpu=cpu, busy=busy)
+    print(f'{w}: runs {len(R)} ({len(R)/DAYS:.1f}/day), summaries {len(S)}, summed reset {resets} ({resets/DAYS:.1f}/day), per-lane [ok] reset lines {len(LR)} (disk-pressure {sum(1 for x in LR if x[2])})')
+    if S:
+        for k in sorted({k for s in S for k in s}):
+            v = [s.get(k, 0) for s in S]; print(f'  per-run {k}: mean {st.mean(v):.2f} sum {sum(v)}')
+    if rl: print(f'  run length s p50 {pct(rl,.5):.0f} p90 {pct(rl,.9):.0f} max {max(rl):.0f}; busy {busy/3600:.1f} h = {100*busy/(b-a):.1f}%')
+    print(f'  Consumed CPU {cpu/3600:.2f} h = {cpu/3600/DAYS:.2f} CPU-h/day (n={sum(1 for tc,_ in cons if a<=tc<b)})')
+    if resets: print(f'  CPU-s per reset {cpu/resets:.1f}')
+    M = [x for x in modes if a <= x[0] < b]
+    print(f'  mode lines {len(M)}: {collections.Counter(x[1] for x in M).most_common(4)}')
+post_after = [x for x in modes if x[0] >= WIN['POST'][1]]
+print(f'timer mode lines after POST to snapshot: {len(post_after)}; runs after POST: {sum(1 for r in runs if r[1] >= WIN["POST"][1])}')
+print(f'timer: any summary in POST or after: {[(iso(t), s) for t, s in summ if t >= WIN["POST"][0]][:5]}')
+print(f'timer: last summary {iso(summ[-1][0]) if summ else None} {summ[-1][1] if summ else None}')
+
+# kernel-accounted cross-check of the timer's CPU (consumer recording, task 10456)
+db = sqlite3.connect('file:/home/leo/src/dark-factory/data/load-samples.db?mode=ro', uri=True)
+for w, (a, b) in WIN.items():
+    for leaf in ('shared@reify-warm-lane-gc.service', 'service@df-reify.slice'):
+        n, s = db.execute("select count(*), sum(value) from samples where metric='consumer_cpu_usec' and leaf=? and ts>=? and ts<?", (leaf, int(a), int(b))).fetchone()
+        print(f'consumer_cpu_usec {w} {leaf}: n={n} {((s or 0)/3.6e9):.2f} CPU-h = {((s or 0)/3.6e9/DAYS):.2f} CPU-h/day')
+
+# timer arm POST from syslog, where the unit journal lost 49 runs' lines
+sw = [l for l in open('/tmp/7866-syslog-sweep.log', errors='replace')]
+for w, (a, b) in WIN.items():
+    L = [l for l in sw if a <= T(l.split(' ', 1)[0]) < b]
+    print(f'syslog sweep lines {w}: not-invoked {sum("not invoked" in l for l in L)}, '
+          f'reaped-trash {sum("reaped stale" in l for l in L)}, running-gc {sum("INFO:  running:" in l for l in L)}, '
+          f'disk-pressure {sum("disk-pressure" in l for l in L)}')
+
+# orchestrator-arm CPU, inferred [i], two models from the timer arm's PRE runs (same script family)
+cpr = TM['PRE']['cpu'] / TM['PRE']['resets'] if TM['PRE']['resets'] else float('nan')
+for w in WIN:
+    print(f'[i] model 1 (CPU per reset) orchestrator arm CPU {w}: {OR[w]["resets"]} resets x {cpr:.1f} CPU-s/reset = {OR[w]["resets"]*cpr/3600/DAYS:.2f} CPU-h/day')
+# A fixed-plus-per-reset fit is not usable: PRE timer runs all reset about 55-60 lanes, so the
+# reset count has no leverage (the fit gives a negative slope). Model 2 scales by wall time instead.
+pre_runs = [r for r in runs if WIN['PRE'][0] <= r[1] < WIN['PRE'][1] and r[2] is not None]
+cpu_per_wall = sum(r[2] for r in pre_runs) / sum(r[1] - r[0] for r in pre_runs)
+print(f'timer PRE CPU-s per wall-s of run = {cpu_per_wall:.3f} (n={len(pre_runs)} runs)')
+for w in WIN:
+    wall = sum(OR[w]['dur'])
+    print(f'[i] model 2 (CPU per busy wall-hour) orchestrator arm CPU {w}: {wall/3600:.1f} pass-hours x {cpu_per_wall:.3f} = {wall*cpu_per_wall/3600/DAYS:.2f} CPU-h/day')
+
+# ---------------- freed share: Δfree around each pass/run vs resets ----------------
+free = []
+for raw in open('/tmp/7866-syslog-all.log', errors='replace'):
+    if 'reify-pool-health-alert.sh' not in raw: continue
+    m = re.match(r'^(\S+) ', raw); f = re.search(r'free=(\d+)GiB', raw)
+    if m and f:
+        t = T(m.group(1))
+        if t <= SNAP: free.append((t, int(f.group(1))))
+free.sort()
+FT = [t for t, _ in free]
+import bisect
+def bracket(s, e):
+    i = bisect.bisect_right(FT, s) - 1; j = bisect.bisect_left(FT, e)
+    if i < 0 or j >= len(FT): return None
+    if FT[j] - FT[i] > (e - s) + 900: return None  # a sample gap > 15 min beyond the pass
+    return free[j][1] - free[i][1], FT[j] - FT[i]
+print('\n== freed bytes: regression of Δfree (GiB, + = freed) on resets per pass ==')
+for name, items in (('orchestrator', [(p['start'], p['end'], p['fields']['reset']) for p in passes]),
+                    ('timer', [(r[0], r[1], r[3].get('reset', 0)) for r in runs if r[3] is not None])):
+    for w, (a, b) in WIN.items():
+        rows = []
+        for s, e, n in items:
+            if not (a <= e < b): continue
+            br = bracket(s, e)
+            if br: rows.append((n, br[0], br[1] / 3600))
+        if len(rows) < 3:
+            print(f'{name} {w}: n={len(rows)} too few'); continue
+        y = [r[1] for r in rows]
+        b1, se1 = ols([[1.0, r[0]] for r in rows], y)
+        b2, se2 = ols([[1.0, r[0], r[2]] for r in rows], y)
+        zero = [r[1] for r in rows if r[0] == 0]
+        print(f'{name} {w}: n={len(rows)} passes, resets in them {sum(r[0] for r in rows)}; '
+              f'Δfree = {b1[0]:+.2f} + {b1[1]:+.3f}·reset (SE {se1[1]:.3f}); with bracket-hours: '
+              f'{b2[0]:+.2f} + {b2[1]:+.3f}·reset (SE {se2[1]:.3f}) {b2[2]:+.2f}·h (SE {se2[2]:.2f}); '
+              f'reset=0 passes n={len(zero)} mean Δfree {st.mean(zero) if zero else float("nan"):+.2f}')
+
+json.dump({
+    'passes': [dict(p, start_iso=iso(p['start']), end_iso=iso(p['end'])) for p in passes],
+    'timer_runs': [dict(start=r[0], end=r[1], cpu=r[2], summary=r[3]) for r in runs],
+    'timer_lane_resets': lane_resets,
+    'free': free, 'deferred': deferred, 'failed': failed, 'cpu_per_reset_pre': cpr,
+}, open('/tmp/7866-gc.json', 'w'))
+print('\nwrote /tmp/7866-gc.json; free samples', len(free), iso(free[0][0]), iso(free[-1][0]))

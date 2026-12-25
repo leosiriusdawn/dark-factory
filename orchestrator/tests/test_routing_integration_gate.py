@@ -1025,7 +1025,7 @@ class TestCeilingFallbackDoesNotBlockDispatch:
 
     Seeds a REAL ``shared.cost_store.CostStore`` on a tmp runs.db with an
     actual completed 'opus' invocation row via the store's own write API, so
-    the ``>= ceiling`` comparison in ``routing.py::_model_rejection_reason``
+    the ``>= ceiling`` comparison in ``routing.py::model_rejection_reason``
     reads a genuine ``CostStore.model_cost_in_window`` result rather than a
     stubbed number -- exercising ``routing_dispatch.py::ceiling_spend_by_model``'s
     trailing-24h window query as one wired path. ``cost_store`` is a plain
@@ -1034,7 +1034,7 @@ class TestCeilingFallbackDoesNotBlockDispatch:
 
     Uses 'opus' rather than ``claude-fable-5``: fable is deliberately absent
     from the stock ``allowed_models`` until xi admits it, so pinning fable
-    would reject on the allowlist FIRST (``_model_rejection_reason`` checks
+    would reject on the allowlist FIRST (``model_rejection_reason`` checks
     allowlist -> ceiling -> capacity) and this suite would silently assert
     the wrong rejection mechanism.
 

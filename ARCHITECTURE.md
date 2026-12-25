@@ -207,11 +207,13 @@ for the whole fleet. Entry: `fused-memory/src/fused_memory/server/main.py`
   separate staleness pass *intends* at most one fleet-wide redeploy per 8
   hours (shared clock file `data/orchestrator/last_redeploy_orchestrator.json`,
   plus an in-flight lease), delegating to
-  `scripts/restart-all-orchestrators.sh --drain`, a two-stage drain that,
-  as the sweep reaches each unit, halts its merge admission and holds its
-  restart while one of its merge verifies is in flight, until it ends or
-  passes its own deadline (a per-unit cap and a sweep-wide ceiling bound the
-  wait; units on pre-5371 code keep the old merge-idle gate). Full
+  `scripts/restart-all-orchestrators.sh --drain`, a two-stage drain whose
+  per-unit gates run concurrently: each halts its unit's merge admission and
+  holds its restart while one of its merge verifies is in flight, until it
+  ends or passes its own deadline (a per-unit cap and a sweep-wide ceiling
+  bound the wait; units on pre-5371 code keep the old merge-idle gate).
+  Restarts run at most `ORCH_RESTART_CONCURRENCY` (default 2) at a time, and
+  dark-factory is gated and restarted last. Full
   redeploy story (liveness vs. staleness vs. coordinator) in
   [OPERATIONS.md](OPERATIONS.md).
 
@@ -507,13 +509,24 @@ For a normal task, `TaskWorkflow._drive()`
    (historically several specialists, since consolidated) — reads the diff
    read-only and submits a verdict via a stdio verdict-tools MCP. Blocking
    issues trigger a bounded replan/amendment cycle (`max_review_cycles`/
-   `max_amendment_rounds`). Independently, every `review.interval` merges
-   (default 40), a `ReviewCheckpoint` runs `deep_reviewer` across
-   recently-merged modules for cross-task integration issues, filing its own
-   tasks/escalations if it finds any. The merge count lives in the
-   orchestrator process's memory
-   (`orchestrator/src/orchestrator/review_checkpoint.py::ReviewCheckpoint.should_trigger`),
-   so a restart resets it; task 5343 tracks deriving it from run events.
+   `max_amendment_rounds`). Independently, a `ReviewCheckpoint` runs
+   `deep_reviewer` for cross-task integration issues. Its prompt tells it to
+   file at most three coalesced tasks per review, to amend an open task that
+   already carries a finding rather than file it again, and to escalate the
+   overflow or drop it if minor. That cap is an instruction, not a hard
+   limit: `tasks_filed` and `tasks_amended` on the review's
+   `review_checkpoint_run` row measure what it did. A focused review, over
+   the modules those landings changed, is due every `review.interval`
+   landings (default 40): `merge_finalized` events whose request advanced main
+   (state `done` or `done_wip_recovery`) since the last
+   `review_checkpoint_run`. A full review is due once
+   `review.full_review_min_tasks` landings and
+   `review.full_review_min_interval_secs` have both passed since the last
+   full run. The check fires from the merge worker's `on_merge_landed` hook
+   (`orchestrator/src/orchestrator/review_trigger.py::ReviewTrigger`), and the
+   count is read from run events
+   (`orchestrator/src/orchestrator/review_cadence.py::read_review_backlog`),
+   so restarts do not reset it.
    Before its Phase 1 verification the checkpoint runs any project-declared
    `review.pre_test_commands` (e.g. rebuilding the frontend bundles e2e
    tests serve) in the main checkout,
@@ -856,6 +869,7 @@ most for reasoning about safety:
 | `debugger` | VERIFY failure loop | Fixes test/lint/typecheck failures with minimal changes; sandboxed | sonnet / xhigh / $5 / 50 |
 | `reviewer_comprehensive` | REVIEW | Sole reviewer: test quality, reuse, architecture, performance, robustness; read-only; sandboxed | opus / xhigh / $12 / 90 (config resolves `reviewer_comprehensive` → the `reviewer` config key) |
 | `resettled_adjudicator` (defined in `agents/resettled_adjudicator.py`, outside `ROLES`) | REVIEW amendment rounds while `suppress_resettled_review_suggestions` is on (shipped default true); `workflow.py::TaskWorkflow._adjudicate_resettled` | Classification only, no tools: per current-round review suggestion, whether it re-flags one a prior round resolved; fails safe to emitting it | sonnet / high / $2 / 30 / 1200s (no `defaults.yaml` models/effort/budgets/max_turns row: its `AgentRole` literals, copied from the reviewer builder, plus workflow's role-default effort; timeout from `timeouts.resettled_adjudicator`) |
+| `blocker_severity_checker` (defined in `agents/blocker_severity_checker.py`, outside `ROLES`) | REVIEW, once per review with at least one blocking finding, while `review_blocker_severity_check` is on (fleet default false; true for dark_factory); `workflow.py::TaskWorkflow._check_blocker_severity` | Read-only verifier of the merged review's findings: demotes a blocker judged `not_real` or suggestion-worthy to a suggestion, never drops one, and fails safe to keeping every blocker | claude-fable-5-2 / high / $8 / 60 / 1200s (no `defaults.yaml` models/effort/budgets/max_turns row: its `AgentRole` literals plus workflow's role-default effort; timeout from `timeouts.blocker_severity_checker`). The role default is admission-checked against `routing.allowed_models`, `per_model_daily_ceiling_usd` and the scope-capacity snapshot through `routing.py::model_rejection_reason` before dispatch |
 | `judge` | Post-EXECUTE-iteration, evals only (never in production) | Read-only completion verdict on the diff vs. the plan; sandboxed | sonnet / medium / $0.50 / 15 |
 | `merger` | Merge-conflict resolution | Conservative conflict resolution with a drop-aware protocol | opus / xhigh / $5 / 50 |
 | `steward` | ESCALATED (persistent, per task) | L0 escalation handling; the only role that may set task status | opus / high / $5 / 100 |
@@ -1167,10 +1181,10 @@ flowchart LR
   its branch shape, instead of leaving it to the stranded sweep.
 
   A level cap prevents the watcher's own MCP connection from resolving
-  anything at L2 (`level_forbidden`) — except a narrow, evidence-gated
-  `close_only` carve-out for three specific classes
-  (`superseded_main_sweep`, `self_cleared_infra`, `stale_task_scoped`),
-  itself denylisted for human-judgment-only categories like
+  anything at L2 (`level_forbidden`) — except a narrow `close_only`
+  carve-out for three specific classes, gated by quoted evidence
+  (`superseded_main_sweep`, `self_cleared_infra`) or by the server's own
+  task-store read (`stale_task_scoped`), itself denylisted for human-judgment-only categories like
   `design_concern` and `milestone_gate`. An unauthenticated human caller is
   never restricted by level.
 
@@ -1219,6 +1233,7 @@ design is in [RECONCILIATION_PLAN.md](RECONCILIATION_PLAN.md).
 | Cost ledger | same DB, tables `invocations`/`account_events` | Per-LLM-call cost, tokens, role, account; `model` is the routing lineage alias (`opus`), `model_id` the exact CLI-served version (`claude-opus-5`, NULL when unknown); `capped`/`capped_reason` record which ceiling ended a run (`shared/src/shared/cost_store.py::CapReason`). Enforces daily cost ceilings |
 | Merge queue (live) | `mcp__escalation__get_merge_queue` | In-flight/queued requests, conflict graph, frozen prefix, metrics — the blind spot the event store alone misses |
 | Task runtime snapshot | `mcp__escalation__get_task_runtime_state` | Live per-task phase/loop/attempt projection |
+| Warm-lane pool (live) | `mcp__escalation__get_warm_lane_status` | Pool census (free / dispatched / pinned non-dispatched / unknown / quarantined) plus per-lane in-memory state, assigned task and its dispatch status beside the durable `.lane-state` record (`orchestrator/src/orchestrator/warm_lane_status.py::read_warm_lane_status`) |
 | Escalations | `data/escalations/` + `get_pending_escalations`/`get_escalation` | Open L0/L1/L2 escalations, categories, resolution history |
 | Reconciliation findings | `data/reconciliation/`, consumed via `/recon-escalation-watcher` | Integrity findings from the `:8103` queue |
 | Dashboard | `dashboard/src/dashboard/data/*.py` (read-only pool over the same SQLite DBs) | Web UI: active tasks, merge queue, halt state, escalation analytics, task runtime, scheduler state, costs, burndown, recon status |

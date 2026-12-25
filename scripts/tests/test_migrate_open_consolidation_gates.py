@@ -154,6 +154,11 @@ def gate_row(
     }
 
 
+# Every stored human gate carries these (shared/src/shared/gate_declaration.py::GateDeclaration);
+# the rows below vary only the key each one is about.
+_HUMAN_GATE = {'execution_class': 'operational', 'task_kind': 'deterministic', 'always_escalates': True}
+
+
 def drive(root: Path, fake: FakeMemoryService, capsys, *extra: str) -> tuple[int, dict]:
     argv = ['--project-root', str(root), '--project-id', PROJECT_ID, '--json', *extra]
     code = asyncio.run(mod.run(mod.build_parser().parse_args(argv), memory=fake))
@@ -183,17 +188,22 @@ class TestEnumeration:
         seed_tasks([
             gate_row(11, 'a-b-c', title='Consolidation gate: topic a-b-c'),
             gate_row(12, 'd-e-f', title='Human gate: consolidate something else'),
-            {'id': 13, 'status': 'blocked', 'metadata': {'operational_mode': 'gate'}},
+            {'id': 13, 'status': 'blocked', 'metadata': dict(_HUMAN_GATE, operational_mode='gate')},
             gate_row(14, 'g-h-i', status='done'),
             {
                 'id': 15,
                 'status': 'pending',
-                'metadata': {'operational_mode': 'llm', GATE_METADATA_KEY: {'topic': 'j-k-l'}},
+                'metadata': {
+                    **_HUMAN_GATE,
+                    'operational_mode': 'llm',
+                    GATE_METADATA_KEY: {'topic': 'j-k-l'},
+                },
             },
             {
                 'id': 16,
                 'status': 'blocked',
                 'metadata': {
+                    **_HUMAN_GATE,
                     'operational_mode': 'gate',
                     GATE_METADATA_KEY: {'topic': 'Not A Slug'},
                 },

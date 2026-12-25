@@ -665,7 +665,7 @@ def _leg_pytest_argv(module_configs: dict[str, ModuleConfig], prefix: str) -> li
     label = f'{prefix}/orchestrator.yaml test_command'
     assert prefix in module_configs, (
         f'{prefix}/orchestrator.yaml is not discovered by the production '
-        'config._discover_module_configs walk, so there is no '
+        'config.discover_module_configs walk, so there is no '
         f'{prefix} verify leg to assert about. Discovered: '
         f'{sorted(module_configs)}'
     )
@@ -979,7 +979,7 @@ def _pyright_argv(
     """
     assert prefix in module_configs, (
         f'{prefix}/orchestrator.yaml is not discovered by the production '
-        f'config._discover_module_configs walk. Discovered: {sorted(module_configs)}'
+        f'config.discover_module_configs walk. Discovered: {sorted(module_configs)}'
     )
     command = module_configs[prefix].type_check_command
     assert command, (

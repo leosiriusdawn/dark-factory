@@ -23,9 +23,9 @@ from _process_identity_variants import own_identity
 from _process_tree_fakes import claude_process_tree, counting_walks
 from _shared_host_fixtures import REQUIRES_PROC, running_shared_host
 from shared.process_identity import ProcessIdentity
+from shared.session import records as session_records
 
 from orchestrator import session_hooks as sh
-from orchestrator import session_records
 from orchestrator.session_ownership_probes import ProcessTree
 from orchestrator.session_self_exit import SelfExit, SelfExitRefusal
 

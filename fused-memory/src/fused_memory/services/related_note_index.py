@@ -6,17 +6,14 @@ note's Mem0 intent COMPLETED under exactly one stored id, so it is keyed on the
 actual standalone id. ``server/related_notes.py`` reads it and validates every
 row against the live records at read time.
 
-This module holds the vocabulary, the DDL, the SQL, the row codecs and the
-reads and writes over the journal's connection, and imports nothing from
-``write_journal`` (the ``services/rejected_writes.py`` partition).
-``WriteJournal``'s related-note methods are one-line delegates to it.
+This module holds the vocabulary, the DDL, the SQL, the row codecs and
+:class:`RelatedNoteIndexStore`, the reads and writes over the journal's
+connection, and imports nothing from ``write_journal`` (the
+``services/rejected_writes.py`` partition). ``WriteJournal`` builds the store and
+hands it out through ``related_note_index_store()``.
 
-``memory_metadata`` is imported inside the two functions that need it, never at
-module scope: ``write_journal`` imports this module, and ``memory_metadata``
-loads ``backends.mem0_client`` with mem0 and qdrant_client (about 140 more
-modules, measured 2026-12-20), a cost the offline scripts that import only the
-journal (``scripts/telemetry_query.py``, ``scripts/replay_failed_mem0_intents.py``)
-should not pay.
+``memory_metadata`` is imported lazily, so the journal's import closure, which
+the offline scripts load, stays free of mem0 and qdrant.
 """
 
 from __future__ import annotations
@@ -110,7 +107,7 @@ _ROW_COLUMNS = (
 )
 
 
-#: What stamps a row's ``indexed_at`` or an incident's ``opened_at``; ``WriteJournal`` takes one.
+#: What stamps a row's ``indexed_at`` or an incident's ``opened_at``; :class:`RelatedNoteIndexStore` takes one.
 IndexClock = Callable[[], datetime]
 
 
@@ -236,94 +233,98 @@ def incidents_query(*, limit: int) -> tuple[str, tuple[int]]:
     )
 
 
-# ---------------------------------------------------------------------------
-# Reads and writes over the journal's connection; WriteJournal delegates here.
-# ---------------------------------------------------------------------------
+class RelatedNoteIndexStore:
+    """The related-note index's reads and writes over the journal's connection.
 
-
-async def index_reference(
-    db: aiosqlite.Connection,
-    metadata: Mapping[str, Any],
-    *,
-    intent_id: str,
-    source_id: str,
-    project_id: str,
-    indexed_at: datetime,
-) -> None:
-    """Index the reference in a completed intent's *metadata*, inside the caller's transaction.
-
-    Nothing is written when *metadata* carries no reference. A malformed one, or
-    one scoped to another project than the intent's, is logged and not indexed.
+    Satisfies ``server/related_notes.py::RelatedNoteIndex``. *access* is
+    resolved on every call, so a store taken before the journal initializes, or
+    across a close and reopen, fails or recovers exactly as the journal does.
+    *clock* stamps every index row and incident.
     """
-    from fused_memory.memory_metadata import (  # see the module docstring
-        RELATED_NOTE,
-        related_note_reference,
-    )
 
-    if RELATED_NOTE not in metadata:
-        return
-    reference = related_note_reference(metadata, on_malformed=lambda _problem: None)
-    if reference is None or reference.scope != project_id:
-        logger.warning(
-            'related-note reference not indexed (malformed or out of scope): '
-            'intent=%s source=%s', intent_id, source_id,
+    def __init__(
+        self, access: Callable[[], AtomicConnection], *, clock: IndexClock = index_clock,
+    ) -> None:
+        self._access = access
+        self._clock = clock
+
+    async def index_reference(
+        self,
+        db: aiosqlite.Connection,
+        metadata: Mapping[str, Any],
+        *,
+        intent_id: str,
+        source_id: str,
+        project_id: str,
+    ) -> None:
+        """Index the reference in a completed intent's *metadata*, inside the caller's transaction *db*.
+
+        Nothing is written when *metadata* carries no reference. A malformed one, or
+        one scoped to another project than the intent's, is logged and not indexed.
+        """
+        from fused_memory.memory_metadata import (  # see the module docstring
+            RELATED_NOTE,
+            related_note_reference,
         )
-        return
-    await db.execute(INSERT_RELATED_NOTE_SQL, encode_related_note(
-        source_id=source_id, project_id=project_id, reference=reference,
-        intent_id=intent_id, indexed_at=indexed_at,
-    ))
 
+        if RELATED_NOTE not in metadata:
+            return
+        reference = related_note_reference(metadata, on_malformed=lambda _problem: None)
+        if reference is None or reference.scope != project_id:
+            logger.warning(
+                'related-note reference not indexed (malformed or out of scope): '
+                'intent=%s source=%s', intent_id, source_id,
+            )
+            return
+        await db.execute(INSERT_RELATED_NOTE_SQL, encode_related_note(
+            source_id=source_id, project_id=project_id, reference=reference,
+            intent_id=intent_id, indexed_at=self._clock(),
+        ))
 
-async def read_related_note_sources(
-    access: AtomicConnection, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
-) -> Mapping[str, tuple[IndexedRelatedNote, ...]]:
-    """At most *per_earlier* indexed sources per earlier id in *project_id*, newest first.
+    async def related_note_sources(
+        self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
+    ) -> Mapping[str, tuple[IndexedRelatedNote, ...]]:
+        """At most *per_earlier* indexed sources per earlier id in *project_id*, newest first.
 
-    Only earlier ids with rows appear. Raises on failure, and ``ValueError`` as
-    :func:`related_note_sources_query` does.
-    """
-    if not earlier_ids:
-        return {}
-    sql, params = related_note_sources_query(project_id, earlier_ids, per_earlier=per_earlier)
-    found: dict[str, list[IndexedRelatedNote]] = {}
-    for row in await access.read_all(sql, params):
-        note = decode_related_note(row)
-        found.setdefault(note.reference.earlier_id, []).append(note)
-    return {earlier_id: tuple(notes) for earlier_id, notes in found.items()}
+        Only earlier ids with rows appear. Raises on failure, and ``ValueError`` as
+        :func:`related_note_sources_query` does.
+        """
+        if not earlier_ids:
+            return {}
+        sql, params = related_note_sources_query(project_id, earlier_ids, per_earlier=per_earlier)
+        found: dict[str, list[IndexedRelatedNote]] = {}
+        for row in await self._access().read_all(sql, params):
+            note = decode_related_note(row)
+            found.setdefault(note.reference.earlier_id, []).append(note)
+        return {earlier_id: tuple(notes) for earlier_id, notes in found.items()}
 
+    async def related_note_index_page(
+        self, *, after: int, limit: int,
+    ) -> tuple[IndexedRelatedNote, ...]:
+        """The index rows past rowid *after*, at most *limit*, in rowid order; raises on failure."""
+        sql, params = index_page_query(after=after, limit=limit)
+        return tuple(decode_related_note(row) for row in await self._access().read_all(sql, params))
 
-async def read_index_page(
-    access: AtomicConnection, *, after: int, limit: int,
-) -> tuple[IndexedRelatedNote, ...]:
-    """The index rows past rowid *after*, at most *limit*, in rowid order; raises on failure."""
-    sql, params = index_page_query(after=after, limit=limit)
-    return tuple(decode_related_note(row) for row in await access.read_all(sql, params))
+    async def erase_related_notes(self, source_ids: Sequence[str]) -> int:
+        """Erase the index rows of *source_ids*; returns the rows erased."""
+        if not source_ids:
+            return 0
+        sql, params = erase_related_notes_query(source_ids)
+        async with self._access().write() as db:
+            cursor = await db.execute(sql, params)
+            return cursor.rowcount
 
+    async def open_related_note_incidents(self, incidents: Sequence[RelatedNoteIncident]) -> int:
+        """Open each incident not already open for its source; returns the incidents opened."""
+        opened_at = self._clock()
+        opened = 0
+        async with self._access().write() as db:
+            for incident in incidents:
+                cursor = await db.execute(INSERT_INCIDENT_SQL, encode_incident(incident, opened_at=opened_at))
+                opened += cursor.rowcount
+        return opened
 
-async def erase_related_notes(access: AtomicConnection, source_ids: Sequence[str]) -> int:
-    """Erase the index rows of *source_ids*; returns the rows erased."""
-    if not source_ids:
-        return 0
-    sql, params = erase_related_notes_query(source_ids)
-    async with access.write() as db:
-        cursor = await db.execute(sql, params)
-        return cursor.rowcount
-
-
-async def open_incidents(
-    access: AtomicConnection, incidents: Sequence[RelatedNoteIncident], *, opened_at: datetime,
-) -> int:
-    """Open each incident not already open for its source; returns the incidents opened."""
-    opened = 0
-    async with access.write() as db:
-        for incident in incidents:
-            cursor = await db.execute(INSERT_INCIDENT_SQL, encode_incident(incident, opened_at=opened_at))
-            opened += cursor.rowcount
-    return opened
-
-
-async def read_incidents(access: AtomicConnection, *, limit: int) -> tuple[RelatedNoteIncident, ...]:
-    """The open incidents, oldest first, at most *limit*; raises on failure."""
-    sql, params = incidents_query(limit=limit)
-    return tuple(decode_incident(row) for row in await access.read_all(sql, params))
+    async def related_note_incidents(self, *, limit: int) -> tuple[RelatedNoteIncident, ...]:
+        """The open incidents, oldest first, at most *limit*; raises on failure."""
+        sql, params = incidents_query(limit=limit)
+        return tuple(decode_incident(row) for row in await self._access().read_all(sql, params))

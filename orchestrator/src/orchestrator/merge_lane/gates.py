@@ -47,7 +47,7 @@ from orchestrator.merge_lane.branch_range import (
 )
 from orchestrator.merge_lane.disposition import MergeFailureDisposition, SkewEvidence
 from orchestrator.merge_lane.git_read import GitReadFailed, resolve_commit_or_none_in
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence
+from orchestrator.merge_lane.outcome_facts import ConflictEvidence, conflict_event_payload
 from orchestrator.merge_lane.reverify_gate_decision import (
     MAX_LOGGED_OVERLAP_PATHS,
     GateClearance,
@@ -365,8 +365,7 @@ def _emit_merge_attempt(
                 # Recorded unconditionally: a reader never has to know the cap
                 # to tell a short citation from a truncated one.
                 data[f'{key}_total'] = len(items)
-        if conflict_evidence is not None:
-            data.update(conflict_evidence.to_event_payload())
+        data.update(conflict_event_payload(conflict_evidence))
         event_store.emit(
             EventType.merge_attempt, task_id=task_id, phase='merge',
             data=data, duration_ms=duration_ms,

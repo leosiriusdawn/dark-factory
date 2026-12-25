@@ -21,6 +21,7 @@ import pytest
 import pytest_asyncio
 from _fm_polling import poll_until
 from shared.milestone_rearm import rearmed_milestone
+from shared.task_transitions import ActorClass
 
 from fused_memory.backends import sqlite_task_backend
 from fused_memory.backends.sqlite_task_backend import SqliteTaskBackend
@@ -564,7 +565,7 @@ async def test_cancelled_mint_logs_the_failure_and_reraises(
 ):
     interceptor = TaskInterceptor(gated_backend, None, event_buffer)
     pid = await _seed_carrier(interceptor, gated_backend, root)
-    await gated_backend.set_task_status(pid, 'done', root)
+    await gated_backend.set_task_status(pid, 'done', root, actor=ActorClass.HUMAN)
     mint = asyncio.create_task(mint_successor(
         gated_backend, write_lock=asyncio.Lock(), predecessor_id=pid, project_root=root, tag=None,
     ))
@@ -615,7 +616,7 @@ async def _done_without_mint(
     backend: SqliteTaskBackend, task_id: str, project_root: str, tag: str | None = None,
 ) -> None:
     """Commit ``done`` straight through the store, as a process that died before minting."""
-    await backend.set_task_status(task_id, 'done', project_root, tag)
+    await backend.set_task_status(task_id, 'done', project_root, tag, actor=ActorClass.HUMAN)
 
 
 @pytest.mark.asyncio
@@ -797,7 +798,7 @@ async def test_sweep_repairs_a_broken_chain_in_its_own_non_default_tag(
 @pytest.mark.asyncio
 async def test_sweep_ignores_done_tasks_outside_any_chain(interceptor, backend, root):
     added = await backend.add_task(project_root=root, title='plain task')
-    await backend.set_task_status(str(added['id']), 'done', root)
+    await backend.set_task_status(str(added['id']), 'done', root, actor=ActorClass.HUMAN)
     count_before = len(await _all_tasks(backend, root))
 
     assert await interceptor.remint_broken_recurrence_chains(root) == ()

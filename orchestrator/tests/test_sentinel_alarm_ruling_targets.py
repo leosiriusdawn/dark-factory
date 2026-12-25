@@ -8,7 +8,7 @@ resolve_issue on a real escalation server rules on it.
 from __future__ import annotations
 
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,11 +42,11 @@ pytestmark = pytest.mark.medium
 class _Filer:
     name: str
     #: Files one alarm for the task id onto the queue; returns the sentinel it was filed under.
-    file: Callable[[EscalationQueue, str], str]
+    file: Callable[[EscalationQueue, str], Awaitable[str]]
 
 
-def _file_zero_progress(queue: EscalationQueue, task_id: str) -> str:
-    filed = emit_zero_progress_requeue_alert(
+async def _file_zero_progress(queue: EscalationQueue, task_id: str) -> str:
+    filed = await emit_zero_progress_requeue_alert(
         escalation_queue=queue,
         event_store=None,
         task_id=task_id,
@@ -65,7 +65,7 @@ ZERO_PROGRESS = _Filer('zero_progress', _file_zero_progress)
 
 
 
-def _file_recovery_veto_streak(queue: EscalationQueue, task_id: str) -> str:
+async def _file_recovery_veto_streak(queue: EscalationQueue, task_id: str) -> str:
     filed = emit_recovery_veto_streak_escalation(
         escalation_queue=queue,
         task_id=task_id,
@@ -88,7 +88,7 @@ RECOVERY_VETO_STREAK = _Filer('recovery_veto_streak', _file_recovery_veto_streak
 
 
 
-def _file_storm_escape(queue: EscalationQueue, task_id: str) -> str:
+async def _file_storm_escape(queue: EscalationQueue, task_id: str) -> str:
     file_sentinel_l1(queue, storm_escape_l1(task_id, 3))
     return storm_escape_sentinel(task_id)
 
@@ -108,8 +108,8 @@ def queue(tmp_path: Path) -> EscalationQueue:
     return EscalationQueue(tmp_path / 'esc')
 
 
-def _filed(queue: EscalationQueue, filer: _Filer, task_id: str) -> Escalation:
-    sentinel = filer.file(queue, task_id)
+async def _filed(queue: EscalationQueue, filer: _Filer, task_id: str) -> Escalation:
+    sentinel = await filer.file(queue, task_id)
     pending = queue.get_by_task(sentinel, status='pending')
     assert len(pending) == 1, pending
     return pending[0]
@@ -133,9 +133,10 @@ async def _rule(
     return result.structured_content
 
 
+@pytest.mark.asyncio
 @pytest.mark.defect('explore:20261217T212553:2')
-def test_the_filed_alarm_targets_its_real_task(queue, filer):
-    sentinel = filer.file(queue, '42')
+async def test_the_filed_alarm_targets_its_real_task(queue, filer):
+    sentinel = await filer.file(queue, '42')
     [rec] = queue.get_by_task(sentinel, status='pending')
 
     assert rec.task_id == sentinel
@@ -147,7 +148,7 @@ def test_the_filed_alarm_targets_its_real_task(queue, filer):
 @pytest.mark.defect('explore:20261217T212553:2')
 @pytest.mark.asyncio
 async def test_a_restart_ruled_on_it_is_applied(queue, filer):
-    rec = _filed(queue, filer, '42')
+    rec = await _filed(queue, filer, '42')
 
     result = await _rule(queue, rec.id, 'restart')
 
@@ -159,7 +160,7 @@ async def test_a_restart_ruled_on_it_is_applied(queue, filer):
 @pytest.mark.defect('explore:20261217T212553:2')
 @pytest.mark.asyncio
 async def test_an_abandon_ruled_on_it_reaches_the_real_task(queue, filer):
-    rec = _filed(queue, filer, '42')
+    rec = await _filed(queue, filer, '42')
     probed: list[tuple[str, ...]] = []
 
     def probe(task_ids: Sequence[str], dispositions: AbandonDispositions) -> Clear:
@@ -177,8 +178,8 @@ async def test_an_abandon_ruled_on_it_reaches_the_real_task(queue, filer):
 @pytest.mark.defect('explore:20261217T212553:2')
 @pytest.mark.asyncio
 async def test_a_restart_on_an_l2_over_two_alarms_is_applied(queue, filer):
-    first = _filed(queue, filer, '42')
-    second = _filed(queue, filer, '43')
+    first = await _filed(queue, filer, '42')
+    second = await _filed(queue, filer, '43')
     # promote_to_l2 mints the head under the first sentinel: every member is
     # filed under a role in escalation.authority.PROMOTE_SENTINEL_BOUND_ROLES.
     server = create_server(queue, startup_sweep=False)

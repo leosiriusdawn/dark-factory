@@ -27,6 +27,10 @@ max_amendment_rounds: 1
 # re-flagging of suggestions already settled in a prior amendment round.
 # Opt-out; default on.
 suppress_resettled_review_suggestions: true
+# Blocker severity check (task 12182): one claude-fable-5-2 call per review
+# with a blocking finding demotes needless blockers to suggestions. Off by
+# default: only a project that admits the model should turn it on.
+review_blocker_severity_check: false
 
 # Merge conflict reduction
 max_advance_attempts: 3
@@ -222,6 +226,7 @@ timeouts:
   steward: 1800
   judge: 300
   resettled_adjudicator: 1200
+  blocker_severity_checker: 1200
   # Dedicated per-role knob, deliberately decoupled from invocation_timeout
   # above (see that field's comment) — byte-equivalent at stock config.
   simple_task: 7200.0
@@ -552,6 +557,10 @@ config_key_census:
 #                    idle_only_secs keeps its name as this gate's age floor.
 #   - park_blocked — the task's live park has a module held by another task
 #                    for park_blocked_age_secs.  Takes precedence; never pins.
+#   - heal_blocked_by_merge_waiter — a main-health fix's live park waits on a
+#                    task whose merge request waits in a halted merge lane, for
+#                    heal_blocked_by_merge_waiter_age_secs (default 0: at once;
+#                    task 12013).  Precedes park_blocked; never pins.
 # The age is measured from a DURABLE anchor stamped at first dispatch
 # candidacy (data/orchestrator/scheduler_eligibility.db).  It survives
 # restarts and transient candidacy gaps, so a restart no longer stamps the
@@ -595,6 +604,7 @@ starvation_watchdog:
   idle_secs: 259200.0
   idle_only_secs: 259200.0
   park_blocked_age_secs: 14400.0
+  heal_blocked_by_merge_waiter_age_secs: 0.0
   auto_pin_max_concurrent: 3
   auto_pin_ttl_secs: 86400.0
 
@@ -968,13 +978,11 @@ backfill_max_park_age_secs: 3600.0
 #
 # Invocation knobs (per rotation):
 # watcher_model: LLM backend model (default 'sonnet', task 2629). The
-#   top-level rotation is cheap mechanical triage/orchestration; hard or
-#   investigation-class items are delegated to an opus subagent via the Task
-#   tool instead of running the whole rotation on opus (see SKILL.md).
+#   top-level rotation is cheap mechanical triage/orchestration; a hard or
+#   investigation-class item it cannot confirm is promoted to L2 with what it
+#   has (see SKILL.md).
 # watcher_rotation_budget_usd: per-rotation budget ($); retained at its
-#   opus-era sizing — sonnet/high is ~5x cheaper, so the ceiling now doubles
-#   as headroom for opus subagents spawned within a rotation. Must be sized
-#   for a full rotation — invoke_agent default $5 would exhaust within
+#   opus-era sizing. Must be sized for a full rotation — invoke_agent default $5 would exhaust within
 #   minutes of a 4h rotation and falsely trip the crashloop guard (default 40.0).
 # watcher_max_turns: max agent turns per rotation (default 400).
 # watcher_effort: effort level for the agent (default 'high').
@@ -1099,6 +1107,11 @@ merge_verify_breadth: full
 #   600 s (10 min) is the default — calibrated to close the 1.5-day-silent
 #   incident that motivated this task.
 #
+# verify_host_low_disk_escalate_after_secs: file one verify_host_low_disk L1
+#   once a host benched below its disk floor (the roster's min_free_disk_gib)
+#   has stayed below it this long, evaluated on the reprobe cadence; resolved
+#   when the host is readmitted.  0 = never alarm (task 7038).
+#
 # verify_host_reprobe_interval_s: the _reprobe_loop checks quarantined remote
 #   hosts for reachability (ssh BatchMode health probe) every this many
 #   seconds.  On recovery the host is immediately cleared back into the live
@@ -1118,6 +1131,7 @@ merge_verify_breadth: full
 #   guard — set that cadence deliberately before flipping this knob.
 verify_host_unreachable_escalate_after_n: 3
 verify_host_unreachable_escalate_after_secs: 600.0
+verify_host_low_disk_escalate_after_secs: 1800.0
 verify_host_policy: prefer_local
 verify_host_reprobe_interval_s: 120.0
 

@@ -37,9 +37,9 @@ from pathlib import Path
 import pytest
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-# shared/src bootstrap, same idiom and same precedence argument as
-# scripts/scan_task_toolcall_leaks.py:113-115. Needed HERE, independently of
-# the script under test, so the sentinel-bridge test below pins this file's
+# shared/src bootstrap: resolved from __file__ and inserted at sys.path[0], so
+# sys.path ORDER makes this checkout's `shared` win. Needed HERE, independently
+# of the script under test, so the sentinel-bridge test below pins this file's
 # spellings against the enumeration's OWNER rather than against the script's
 # re-export of it. conftest.py appends the repo root, which only makes `shared`
 # resolve as a namespace package — `shared.toolcall_markup` lives one level
@@ -2661,3 +2661,513 @@ def test_an_orphaned_link_and_its_meta_root_target_dedupe_to_one(meta_plans_root
 
     summary, _ = sweep.run_sweep(meta_plans_root, lane='all', apply=True)
     assert summary.repaired == 1, 'one repair, not two passes over one file'
+
+
+# ---------------------------------------------------------------------------
+# μ (task 6767) — per-file classifier and the one accumulator
+# ---------------------------------------------------------------------------
+#
+# The first block is a CHARACTERIZATION GATE: every row passed against the
+# run_sweep loop as it stood before the classifier/accumulator split, and the
+# split must keep it green unedited. Values were measured, not derived.
+
+
+def _summary_dict(**overrides) -> dict:
+    """A whole ``Summary.as_dict()`` literal: every counter 0 unless overridden."""
+    base = {
+        'files_scanned': 0,
+        'strings_detected': 0,
+        'repaired': 0,
+        'leak_unrepaired': 0,
+        'quoted_only': 0,
+        'skipped': {},
+        'failed': 0,
+        'pending': 0,
+        'repaired_not_written': 0,
+        'did_not_converge': 0,
+        'skipped_with_markup': 0,
+        'skipped_did_not_converge': 0,
+    }
+    base.update(overrides)
+    return base
+
+
+_SWEEP_ROOT_SUMMARY = _summary_dict(
+    files_scanned=6,
+    strings_detected=4,
+    repaired=4,
+    skipped={sweep.REASON_NON_TERMINAL: 1, sweep.REASON_NOT_AN_ESCALATION_RECORD: 1},
+    pending=3,
+)
+_META_PLANS_SUMMARY = _summary_dict(
+    files_scanned=3,
+    strings_detected=2,
+    repaired=1,
+    skipped={sweep.REASON_LIVE_LANE_PRESENT: 1},
+    pending=1,
+    skipped_with_markup=1,
+)
+
+
+@pytest.mark.parametrize(
+    ('fixture_name', 'apply', 'expected', 'exit_code', 'n_diffs'),
+    [
+        ('sweep_root', False, _SWEEP_ROOT_SUMMARY, sweep.EXIT_REPAIRABLE_REMAINS, 3),
+        ('sweep_root', True, {**_SWEEP_ROOT_SUMMARY, 'pending': 0}, sweep.EXIT_CLEAN, 0),
+        ('meta_plans_root', False, _META_PLANS_SUMMARY, sweep.EXIT_REPAIRABLE_REMAINS, 1),
+        ('meta_plans_root', True, {**_META_PLANS_SUMMARY, 'pending': 0}, sweep.EXIT_CLEAN, 0),
+    ],
+    ids=['sweep_root-dry', 'sweep_root-apply', 'meta_plans-dry', 'meta_plans-apply'],
+)
+def test_the_fixture_summaries_are_pinned_whole(
+    request, fixture_name, apply, expected, exit_code, n_diffs
+):
+    """Every counter of a whole run, pinned at once, on both fixture trees.
+
+    Each row gets its own fixture instance, because ``apply=True`` rewrites the
+    tree it runs on.
+    """
+    root = request.getfixturevalue(fixture_name)
+
+    summary, diffs = sweep.run_sweep(root, apply=apply)
+
+    assert summary.as_dict() == expected
+    assert summary.exit_code() == exit_code
+    assert len(diffs) == n_diffs
+
+
+def test_the_printed_summary_block_is_pinned(meta_plans_root, capsys):
+    """The operator-facing text block of the documented periodic CHECK."""
+    code = sweep.main(['--root', str(meta_plans_root), '--lane', 'meta-plans'])
+
+    assert code == sweep.EXIT_REPAIRABLE_REMAINS
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-11:] == [
+        'files scanned      : 3',
+        'strings detected   : 2',
+        'repaired           : 1',
+        'leak (unrepaired)  : 0',
+        'quoted only        : 0',
+        'write failures     : 0',
+        'repairs not written: 0',
+        'did not converge   : 0',
+        'skipped w/ markup  : 1',
+        'skipped/no converge: 0',
+        'skipped/live-lane-present: 1',
+    ]
+
+
+def _mu_dirty_record() -> dict:
+    """A terminal escalation record carrying TWO repairable strings."""
+    return make_escalation(
+        'esc-7-1',
+        'resolved',
+        _swallowed('The detail.', 'detail', 'suggested_action', 'Do the thing.'),
+        summary=_swallowed('The summary.', 'summary', 'root_cause', 'The cause.'),
+    )
+
+
+def _mu_dirty_plan() -> dict:
+    """A plan carrying TWO repairable (truncate-only) rationales."""
+    return make_plan(
+        '7002', [_truncated('First.', 'rationale'), _truncated('Second.', 'rationale')]
+    )
+
+
+def _mu_link(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(str(target), str(link))
+
+
+def _mu_escalation_path(root: Path) -> Path:
+    return root / 'data' / 'escalations' / 'esc-7-1.json'
+
+
+def _mu_write_indent4(path: Path, obj: dict) -> Path:
+    """Write *obj* in a format neither real writer produces (round-trip fails)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(obj, indent=4), encoding='utf-8')
+    return path
+
+
+def _gate_never_touch(tmp_path: Path) -> Path:
+    root = tmp_path / 'root'
+    evidence = write_escalation(root / INVENTORY_REL, _mu_dirty_record())
+    _mu_link(_mu_escalation_path(root), evidence)
+    return root
+
+
+def _gate_unsanctioned_escalation(tmp_path: Path) -> Path:
+    root = tmp_path / 'root'
+    outside = write_escalation(tmp_path / 'elsewhere' / 'esc-7-1.json', _mu_dirty_record())
+    _mu_link(_mu_escalation_path(root), outside)
+    return root
+
+
+def _gate_unsanctioned_plan(tmp_path: Path) -> Path:
+    root = tmp_path / 'root'
+    outside = write_plan(tmp_path / 'elsewhere' / 'plan.json', _mu_dirty_plan())
+    _mu_link(_meta_plan(root, '7005'), outside)
+    return root
+
+
+def _gate_live_lane(tmp_path: Path) -> Path:
+    root = tmp_path / 'root'
+    write_plan(_meta_plan(root, '7002'), _mu_dirty_plan())
+    (root / '.worktrees' / '7002').mkdir(parents=True, exist_ok=True)
+    return root
+
+
+def _gate_format_not_reproducible(tmp_path: Path) -> Path:
+    root = tmp_path / 'root'
+    _mu_write_indent4(_mu_escalation_path(root), _mu_dirty_record())
+    return root
+
+
+def _gate_never_touch_and_unreproducible(tmp_path: Path) -> Path:
+    """Fails BOTH write gates; the first gate's reason must be the only one banked."""
+    root = tmp_path / 'root'
+    evidence = _mu_write_indent4(root / INVENTORY_REL, _mu_dirty_record())
+    _mu_link(_mu_escalation_path(root), evidence)
+    return root
+
+
+_MU_GATE_ROWS = [
+    pytest.param(_gate_never_touch, sweep.REASON_NEVER_TOUCH, id='never-touch'),
+    pytest.param(
+        _gate_unsanctioned_escalation,
+        sweep.REASON_UNSANCTIONED_ESCALATION_LOCATION,
+        id='unsanctioned-escalation',
+    ),
+    pytest.param(
+        _gate_unsanctioned_plan,
+        sweep.REASON_UNSANCTIONED_PLAN_LOCATION,
+        id='unsanctioned-plan',
+    ),
+    pytest.param(_gate_live_lane, sweep.REASON_LIVE_LANE_PRESENT, id='live-lane'),
+    pytest.param(
+        _gate_format_not_reproducible,
+        sweep.REASON_FORMAT_NOT_REPRODUCIBLE,
+        id='format-not-reproducible',
+    ),
+    pytest.param(
+        _gate_never_touch_and_unreproducible,
+        sweep.REASON_NEVER_TOUCH,
+        id='both-gates-first-wins',
+    ),
+]
+
+
+@pytest.mark.parametrize('apply', [False, True], ids=['dry', 'apply'])
+@pytest.mark.parametrize(('build', 'reason'), _MU_GATE_ROWS)
+def test_a_dirty_document_refused_by_each_write_gate_is_banked_once(
+    tmp_path, build, reason, apply
+):
+    """A loaded, dirty document refused by a write gate: seen, banked once, never written.
+
+    DANGLING_SYMLINK has no row: a dangling link cannot be read, so load_target
+    refuses it as REASON_UNPARSEABLE before any write gate runs.
+    """
+    root = build(tmp_path)
+    before = _fingerprint(tmp_path)
+
+    summary, diffs = sweep.run_sweep(root, apply=apply)
+
+    assert summary.skipped == {reason: 1}
+    assert summary.skipped_with_markup == 1, 'two strings, but the file counts once'
+    assert summary.strings_detected == 2, 'the scan still sees them'
+    assert summary.repaired == 0
+    assert summary.pending == 0
+    assert summary.failed == 0
+    assert summary.did_not_converge == 0
+    assert summary.skipped_did_not_converge == 0
+    assert diffs == []
+    assert summary.exit_code() == sweep.EXIT_CLEAN
+    assert _fingerprint(tmp_path) == before, 'a refused file is never written'
+
+
+def test_the_gate_rows_dirty_document_is_repairable_when_nothing_refuses_it(tmp_path):
+    """Positive control: the refusal rows above are not passing on an inert document."""
+    root = tmp_path / 'root'
+    write_escalation(_mu_escalation_path(root), _mu_dirty_record())
+
+    summary, diffs = sweep.run_sweep(root)
+
+    assert summary.skipped == {}
+    assert summary.repaired == 2
+    assert summary.pending == 1
+    assert len(diffs) == 1
+    assert summary.exit_code() == sweep.EXIT_REPAIRABLE_REMAINS
+
+
+@pytest.mark.parametrize(('build', 'reason'), _MU_GATE_ROWS)
+def test_a_stall_on_a_file_refused_by_any_write_gate_cannot_redden_the_status(
+    tmp_path, monkeypatch, build, reason
+):
+    """Every write gate routes a stall to the report-only counter, not the status."""
+    root = build(tmp_path)
+    monkeypatch.setattr(sweep, 'repair', _never_converges)
+
+    summary, _diffs = sweep.run_sweep(root)
+
+    assert summary.skipped == {reason: 1}
+    assert summary.skipped_did_not_converge == 1
+    assert summary.did_not_converge == 0
+    assert summary.exit_code() == sweep.EXIT_CLEAN
+
+
+# --- the pure per-file classifier ------------------------------------------
+
+
+def _mu_escalation_target(path: Path) -> 'sweep.Target':
+    return sweep.Target(path=path, lane=sweep.LANE_ESCALATIONS)
+
+
+def _mu_archived(root: Path, name: str) -> Path:
+    return root / 'data' / 'escalations' / 'archive' / '2026-08-08' / name
+
+
+def test_classify_file_reports_a_load_gate_refusal_with_nothing_scanned(sweep_root):
+    """A load refusal is never scanned, so its verdict carries zero counts."""
+    target = _mu_escalation_target(sweep_root / 'data' / 'escalations' / 'esc-1-1.json')
+
+    verdict = sweep.classify_file(target, sweep_root)
+
+    assert verdict.refusal_reason == sweep.REASON_NON_TERMINAL
+    assert verdict.strings_detected == 0
+    assert verdict.repairs == 0
+    assert verdict.stalls == 0
+    assert verdict.leak_unrepaired == 0
+    assert verdict.quoted_only == 0
+    assert verdict.rewrite is None
+    assert verdict.diff() == ''
+
+
+def test_classify_file_reports_a_write_gate_refusal_with_its_scan(meta_plans_root):
+    target = sweep.Target(path=_meta_plan(meta_plans_root, '7002'), lane=sweep.LANE_META_PLANS)
+
+    verdict = sweep.classify_file(target, meta_plans_root)
+
+    assert verdict.refusal_reason == sweep.REASON_LIVE_LANE_PRESENT
+    assert verdict.repairs == 1
+    assert verdict.strings_detected == 1
+    assert verdict.rewrite is None
+    assert verdict.diff() == ''
+
+
+def test_classify_file_clears_a_dirty_writable_file_for_rewrite(sweep_root):
+    path = _mu_archived(sweep_root, 'esc-2-1.json')
+
+    verdict = sweep.classify_file(_mu_escalation_target(path), sweep_root)
+
+    assert verdict.refusal_reason is None
+    assert verdict.repairs == 1
+    assert verdict.rewrite is not None
+    assert isinstance(verdict.rewrite.target, sweep.ResolvedTarget)
+    assert verdict.rewrite.target.write_path == Path(os.path.realpath(path))
+    assert verdict.rewrite.raw == path.read_text(encoding='utf-8')
+    diff = verdict.diff()
+    assert '@@' in diff
+    assert str(path) in diff
+    assert str(path) + ' (repaired)' in diff
+
+    link = sweep_root / '.worktrees-orphaned' / '9002-2026' / '.task' / 'plan.json'
+    linked = sweep.classify_file(sweep.Target(path=link, lane=sweep.LANE_PLANS), sweep_root)
+    assert linked.rewrite is not None
+    assert linked.rewrite.target.write_path == Path(
+        os.path.realpath(_meta_plan(sweep_root, '9002'))
+    )
+
+
+def test_classify_file_gives_a_clean_writable_file_no_rewrite(sweep_root):
+    path = _mu_archived(sweep_root, 'esc-3-1.json')
+
+    verdict = sweep.classify_file(_mu_escalation_target(path), sweep_root)
+
+    assert verdict.refusal_reason is None
+    assert verdict.repairs == 0
+    assert verdict.rewrite is None
+    assert verdict.diff() == ''
+
+
+def test_classify_file_counts_residue(tmp_path):
+    escalations = tmp_path / 'data' / 'escalations'
+    quote = write_escalation(
+        escalations / 'esc-quote.json',
+        make_escalation(
+            'esc-quote', 'resolved',
+            'The agent emitted ' + _closer('description') + ' and lost an argument.',
+        ),
+    )
+    leak = write_escalation(
+        escalations / 'esc-leak.json',
+        make_escalation('esc-leak', 'resolved', _swallowed('D.', 'detail', 'evidence', 'x')),
+    )
+
+    quoted = sweep.classify_file(_mu_escalation_target(quote), tmp_path)
+    leaked = sweep.classify_file(_mu_escalation_target(leak), tmp_path)
+
+    assert quoted.quoted_only == 1
+    assert quoted.strings_detected == 1
+    assert quoted.repairs == 0
+    assert leaked.leak_unrepaired == 1
+
+
+def test_classify_file_counts_stalls(meta_plans_root, monkeypatch):
+    monkeypatch.setattr(sweep, 'repair', _never_converges)
+    target = sweep.Target(path=_meta_plan(meta_plans_root, '7001'), lane=sweep.LANE_META_PLANS)
+
+    verdict = sweep.classify_file(target, meta_plans_root)
+
+    assert verdict.refusal_reason is None
+    assert verdict.stalls == 1
+
+
+def test_classify_file_writes_nothing(sweep_root):
+    before = _fingerprint(sweep_root)
+
+    for target in sweep.discover_targets(sweep_root):
+        sweep.classify_file(target, sweep_root)
+
+    assert _fingerprint(sweep_root) == before
+
+
+def _mu_rewrite() -> 'sweep.Rewrite':
+    """A Rewrite built without touching the filesystem."""
+    return sweep.Rewrite(
+        target=sweep.ResolvedTarget(path=Path('p'), lane=sweep.LANE_PLANS, write_path=Path('p')),
+        raw='{}',
+        new_obj={},
+    )
+
+
+@pytest.mark.parametrize(
+    ('refusal_reason', 'repairs', 'with_rewrite'),
+    [
+        # A refused file carrying a rewrite would be written.
+        (sweep.REASON_LIVE_LANE_PRESENT, 1, True),
+        # Repairable work silently dropped.
+        (None, 1, False),
+        # A rewrite with nothing repaired.
+        (None, 0, True),
+    ],
+    ids=['refused-with-rewrite', 'repairs-without-rewrite', 'rewrite-without-repairs'],
+)
+def test_a_file_verdict_refuses_an_inconsistent_rewrite(refusal_reason, repairs, with_rewrite):
+    rewrite = _mu_rewrite() if with_rewrite else None
+
+    with pytest.raises(ValueError) as excinfo:
+        sweep.FileVerdict(refusal_reason=refusal_reason, repairs=repairs, rewrite=rewrite)
+
+    message = str(excinfo.value)
+    assert f'refusal_reason={refusal_reason!r}' in message
+    assert f'repairs={repairs!r}' in message
+    assert 'rewrite=' + ('present' if with_rewrite else 'None') in message
+
+
+# --- the one accumulator: Summary.with_file --------------------------------
+
+
+def _refused(reason=sweep.REASON_LIVE_LANE_PRESENT, **counts) -> 'sweep.FileVerdict':
+    return sweep.FileVerdict(refusal_reason=reason, **counts)
+
+
+def _writable(repairs: int = 3, **counts) -> 'sweep.FileVerdict':
+    return sweep.FileVerdict(
+        refusal_reason=None, repairs=repairs, rewrite=_mu_rewrite() if repairs else None, **counts
+    )
+
+
+def test_an_empty_summary_is_all_zero_and_clean():
+    summary = sweep.Summary.empty()
+
+    assert summary.as_dict() == _summary_dict()
+    assert summary.exit_code() == sweep.EXIT_CLEAN
+
+
+def test_a_refused_file_feeds_only_report_only_counters():
+    verdict = _refused(strings_detected=2, leak_unrepaired=0, quoted_only=0, repairs=2, stalls=1)
+
+    summary = sweep.Summary.empty().with_file(verdict, sweep.Landing.NO_REWRITE)
+
+    assert summary.as_dict() == _summary_dict(
+        files_scanned=1,
+        strings_detected=2,
+        skipped={sweep.REASON_LIVE_LANE_PRESENT: 1},
+        skipped_with_markup=1,
+        skipped_did_not_converge=1,
+    )
+    assert summary.exit_code() == sweep.EXIT_CLEAN
+
+
+def test_a_clean_refused_file_is_not_banked_with_markup():
+    once = sweep.Summary.empty().with_file(_refused(), sweep.Landing.NO_REWRITE)
+    twice = once.with_file(_refused(), sweep.Landing.NO_REWRITE)
+
+    assert once.skipped_with_markup == 0
+    assert twice.skipped == {sweep.REASON_LIVE_LANE_PRESENT: 2}
+
+
+def test_a_pending_rewrite_counts_as_repaired_and_pending():
+    summary = sweep.Summary.empty().with_file(_writable(3), sweep.Landing.PENDING)
+
+    assert summary.repaired == 3
+    assert summary.pending == 1
+    assert summary.exit_code() == sweep.EXIT_REPAIRABLE_REMAINS
+
+
+def test_a_written_rewrite_counts_as_repaired_only():
+    summary = sweep.Summary.empty().with_file(_writable(3), sweep.Landing.WRITTEN)
+
+    assert summary.repaired == 3
+    assert summary.pending == 0
+    assert summary.exit_code() == sweep.EXIT_CLEAN
+
+
+def test_a_failed_write_counts_its_repairs_as_not_written():
+    summary = sweep.Summary.empty().with_file(_writable(3), sweep.Landing.WRITE_FAILED)
+
+    assert summary.failed == 1
+    assert summary.pending == 1
+    assert summary.repaired_not_written == 3
+    assert summary.repaired == 0
+    assert summary.exit_code() == sweep.EXIT_WRITE_FAILED
+
+
+def test_a_writable_stall_reddens_the_status():
+    summary = sweep.Summary.empty().with_file(
+        _writable(0, stalls=1), sweep.Landing.NO_REWRITE
+    )
+
+    assert summary.did_not_converge == 1
+    assert summary.skipped_did_not_converge == 0
+    assert summary.exit_code() == sweep.EXIT_DID_NOT_CONVERGE
+
+
+def test_with_file_returns_a_new_summary_and_leaves_the_receiver_alone():
+    s0 = sweep.Summary.empty()
+
+    s0.with_file(_refused(repairs=1), sweep.Landing.NO_REWRITE)
+
+    assert s0.skipped == {}
+    assert s0.files_scanned == 0
+
+
+@pytest.mark.parametrize(
+    ('make_verdict', 'landing'),
+    [
+        (_refused, sweep.Landing.WRITTEN),
+        (lambda: _writable(0), sweep.Landing.PENDING),
+        (lambda: _writable(3), sweep.Landing.NO_REWRITE),
+    ],
+    ids=['refused-written', 'clean-pending', 'rewrite-no-rewrite'],
+)
+def test_with_file_refuses_a_landing_that_contradicts_the_verdict(make_verdict, landing):
+    verdict = make_verdict()
+
+    with pytest.raises(ValueError) as excinfo:
+        sweep.Summary.empty().with_file(verdict, landing)
+
+    message = str(excinfo.value)
+    assert f'landing={landing!r}' in message
+    assert 'rewrite=' + ('present' if verdict.rewrite is not None else 'None') in message

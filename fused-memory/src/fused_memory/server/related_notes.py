@@ -24,11 +24,10 @@ from enum import StrEnum
 from typing import Any, Protocol
 
 from fused_memory.maintenance.link_heal_store import text_sha256
-from fused_memory.memory_metadata import related_note_reference
+from fused_memory.memory_metadata import child_parent_id, related_note_reference
 from fused_memory.models.enums import SourceStore
 from fused_memory.server.grouped_read import (
     amendment_clip,
-    child_parent_id,
     nested_entry_metadata,
     represented_child_ids,
     require_positive_text_cap,
@@ -236,7 +235,7 @@ def project_related_notes(
 # ---------------------------------------------------------------------------
 
 class RelatedNoteIndex(Protocol):
-    """The index calls this module makes; ``services/write_journal.py::WriteJournal`` answers them."""
+    """The index calls this module makes; ``services/related_note_index.py::RelatedNoteIndexStore`` answers them."""
 
     async def related_note_sources(
         self, project_id: str, earlier_ids: Sequence[str], *, per_earlier: int,
@@ -260,7 +259,7 @@ class RelatedNoteStore(Protocol):
 
 
 #: The most record ids (sources plus their earlier records) one reply hydrates.
-#: Candidate rows past it are counted as capacity, never read.
+#: Candidate rows past it are counted as ``hydration_overflow`` and never read.
 HYDRATION_CAP = 32
 
 #: The index rows considered per earlier record: deliberately more than
@@ -359,6 +358,9 @@ def incident_for(
 class Decoration:
     """One decorated reply: its new *entries* and what validation and the limits left out.
 
+    *capacity_suppressed* counts only valid notes the display limits left out,
+    as :class:`Projection` does. *hydration_overflow* counts the candidate rows
+    past :data:`HYDRATION_CAP`, never hydrated and so never validated.
     *window_exhausted* counts the earlier records with more than
     :data:`CANDIDATES_PER_EARLIER` index rows, whose oldest rows were not considered.
     """
@@ -368,6 +370,7 @@ class Decoration:
     capacity_suppressed: int
     incidents: tuple[RelatedNoteIncident, ...]
     window_exhausted: int = 0
+    hydration_overflow: int = 0
 
 
 async def decorate_related_notes(
@@ -384,12 +387,13 @@ async def decorate_related_notes(
     One index lookup for the reply's earlier ids, considering at most
     :data:`CANDIDATES_PER_EARLIER` rows each, newest first; when it finds no
     row, nothing else is read. Otherwise one batched hydration of the candidate
-    sources and their earlier records, a flat validation of each row
-    (:func:`validate`), and :func:`project_related_notes` over the valid notes,
-    which alone applies the display limits. So a stale row takes a valid note's
-    slot only when one earlier record has more than :data:`CANDIDATES_PER_EARLIER`
-    rows, and such a record is counted in ``window_exhausted``.
-    Any fault propagates: :class:`RelatedNotes` contains it.
+    sources and their earlier records, at most :data:`HYDRATION_CAP` ids (rows
+    past it are counted in ``hydration_overflow``), a flat validation of each
+    row (:func:`validate`), and :func:`project_related_notes` over the valid
+    notes, which alone applies the display limits. So a stale row takes a valid
+    note's slot only when one earlier record has more than
+    :data:`CANDIDATES_PER_EARLIER` rows, and such a record is counted in
+    ``window_exhausted``. Any fault propagates: :class:`RelatedNotes` contains it.
     """
     earlier_ids = earlier_candidates(entries, surface)
     rows_by_earlier = (
@@ -409,7 +413,14 @@ async def decorate_related_notes(
         if row.source_id not in shown_ids
     ]
     if not rows:
-        return Decoration([dict(entry) for entry in entries], {}, 0, (), window_exhausted)
+        return Decoration(
+            entries=[dict(entry) for entry in entries],
+            stale={},
+            capacity_suppressed=0,
+            incidents=(),
+            window_exhausted=window_exhausted,
+            hydration_overflow=0,
+        )
 
     candidates: list[IndexedRelatedNote] = []
     wanted: dict[str, None] = {}
@@ -441,9 +452,10 @@ async def decorate_related_notes(
     return Decoration(
         entries=projection.entries,
         stale=stale,
-        capacity_suppressed=projection.capacity_suppressed + overflow,
+        capacity_suppressed=projection.capacity_suppressed,
         incidents=tuple(incidents),
         window_exhausted=window_exhausted,
+        hydration_overflow=overflow,
     )
 
 
@@ -461,6 +473,7 @@ class RelatedNoteStatus:
 
     stale: Mapping[RelatedNoteStaleness, int] = field(default_factory=dict)
     capacity_suppressed: int = 0
+    hydration_overflow: int = 0
     window_exhausted: int = 0
     previews_shown: int = 0
     faults: int = 0
@@ -494,7 +507,8 @@ KNOWN_OPEN_INCIDENTS_CAP = 4096
 class RelatedNotes:
     """The live decoration: the read switch, fault containment, durable incidents and counters.
 
-    *index* is the ``WriteJournal`` and *store* the ``MemoryService``.
+    *index* is the journal's ``WriteJournal.related_note_index_store()`` and
+    *store* the ``MemoryService``.
     *reads_suppressed* is the emergency read switch: while it answers True no
     lookup runs and replies are left as they are. A fault anywhere in the
     decoration leaves the reply's entries unchanged and is reported as
@@ -518,6 +532,7 @@ class RelatedNotes:
         self._known_open: OrderedDict[str, None] = OrderedDict()
         self._stale: dict[RelatedNoteStaleness, int] = dict.fromkeys(RelatedNoteStaleness, 0)
         self._capacity_suppressed = 0
+        self._hydration_overflow = 0
         self._window_exhausted = 0
         self._previews_shown = 0
         self._faults = 0
@@ -530,6 +545,7 @@ class RelatedNotes:
         return RelatedNoteStatus(
             stale=dict(self._stale),
             capacity_suppressed=self._capacity_suppressed,
+            hydration_overflow=self._hydration_overflow,
             window_exhausted=self._window_exhausted,
             previews_shown=self._previews_shown,
             faults=self._faults,
@@ -569,6 +585,7 @@ class RelatedNotes:
         for reason, count in decoration.stale.items():
             self._stale[reason] += count
         self._capacity_suppressed += decoration.capacity_suppressed
+        self._hydration_overflow += decoration.hydration_overflow
         self._window_exhausted += decoration.window_exhausted
         self._previews_shown += sum(
             len(entry.get(RELATED_NOTES_KEY) or ()) for entry in decoration.entries

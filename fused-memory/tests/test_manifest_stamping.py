@@ -21,11 +21,11 @@ import pytest
 import yaml
 from _manifest_stamping_envelope import sole_sidecar_report
 from shared.capability_manifest import (
-    DeliveredCheckMeta,
     checks_digest,
     load_capability_manifest,
     mechanical_check_entries,
 )
+from shared.delivered_check import DeliveredCheckMeta
 
 from fused_memory.server.manifest_stamping import (
     stamp_capability_manifests,
@@ -262,7 +262,7 @@ async def test_happy_path_stamps_file_and_copies_mechanical_checks(tmp_path):
     assert call.args[0] == '101'
     assert call.args[1] == str(tmp_path)
     assert call.kwargs['agent_id'] == 'claude-test'
-    assert 'metadata_mode' not in call.kwargs
+    assert call.kwargs['metadata_mode'] == 'merge'
     assert 'append' not in call.kwargs
 
     payload = json.loads(call.kwargs['metadata'])
@@ -826,7 +826,11 @@ async def test_containment_refuses_traversal_prd_path(tmp_path, caplog, traversa
         f'{[r.getMessage() for r in warning_records]}'
     )
     message = warning_records[0].getMessage()
-    assert f'resolve outside the sidecar root {project_root.resolve()}' in message
+    assert (
+        'refused by shared.capability_manifest.sidecar_for (not a str, unresolvable, '
+        f'or outside the sidecar root {project_root.resolve()})'
+    ) in message
+    assert "'task 1: " in message
     assert 'evil-prd.capability-manifest.yaml' in message
 
 
@@ -882,8 +886,11 @@ async def test_containment_refusal_is_reported_when_a_safe_sidecar_also_exists(t
     assert 'sidecar_not_found' not in report
 
     (error_entry,) = report['errors']
-    assert f'resolved outside the sidecar root {project_root.resolve()}, refused' in error_entry
-    assert '../outside/evil-prd.capability-manifest.yaml' in error_entry
+    assert error_entry == (
+        'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+        f'unresolvable, or outside the sidecar root {project_root.resolve()}): '
+        'task 1: ../outside/evil-prd.capability-manifest.yaml'
+    )
 
     # The escaping file was never read or written back...
     assert evil_path.read_text(encoding='utf-8') == evil_text
@@ -1949,10 +1956,109 @@ async def test_refused_and_absent_sidecars_with_none_existing_still_report(tmp_p
             'root': str(root), 'paths': ['plans/gone-prd.capability-manifest.yaml'],
         },
     }
-    assert f'resolved outside the sidecar root {root}, refused' in refusal
-    assert '../outside/evil-prd.capability-manifest.yaml' in refusal
+    assert refusal == (
+        'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+        f'unresolvable, or outside the sidecar root {root}): '
+        'task 7501: ../outside/evil-prd.capability-manifest.yaml'
+    )
     assert stamping_action_required(report) == [f'stamping error — {refusal}']
     task_interceptor.update_task.assert_not_called()
+
+
+# A prd_path shared.capability_manifest.sidecar_for refuses although it is
+# truthy: a non-str value, and a str carrying a NUL that Path.resolve rejects.
+# Each row carries, as a literal, how the stamper names the refused value.
+_UNADMITTABLE_PRD_PATHS = [
+    pytest.param(7, '7', id='int'),
+    pytest.param(['plans/x-prd.md'], "['plans/x-prd.md']", id='list'),
+    pytest.param(
+        'plans/a\x00b-prd.md', 'plans/a\x00b-prd.capability-manifest.yaml', id='nul',
+    ),
+]
+
+
+def _refusal_cause(root):
+    return (
+        'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+        f'unresolvable, or outside the sidecar root {root.resolve()})'
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:6764:bc4f32dba38f')
+@pytest.mark.parametrize(('bad_prd_path', 'refused_name'), _UNADMITTABLE_PRD_PATHS)
+async def test_an_unadmittable_prd_path_is_refused_and_its_siblings_still_stamp(
+    tmp_path, bad_prd_path, refused_name,
+):
+    """One batch task whose prd_path sidecar_for refuses costs only that task.
+
+    The good sidecar beside it is stamped and copied, and the bad task is named
+    once in the envelope's refusal entry, never through the never-raise
+    backstop's 'unexpected error'.
+    """
+    _write_sidecar(tmp_path, 'good', ['beta'])
+
+    report, task_interceptor = await _stamp_batch(
+        tmp_path,
+        [
+            ('8101', {'prd_path': bad_prd_path, 'prd_task_label': 'alpha'}),
+            ('8102', {'prd_path': 'plans/good-prd.md', 'prd_task_label': 'beta'}),
+        ],
+    )
+
+    assert report is not None
+    (good,) = report['sidecars']
+    assert good['path'] == 'plans/good-prd.capability-manifest.yaml'
+    assert good['stamped'] == ['beta']
+    assert good['errors'] == []
+    task_interceptor.update_task.assert_called_once()
+    assert task_interceptor.update_task.call_args.args[0] == '8102'
+    (refusal,) = report['errors']
+    assert refusal == f'{_refusal_cause(tmp_path)}: task 8101: {refused_name}'
+
+
+@pytest.mark.asyncio
+@pytest.mark.defect('review:6764:bc4f32dba38f')
+@pytest.mark.parametrize(('bad_prd_path', 'refused_name'), _UNADMITTABLE_PRD_PATHS)
+async def test_a_batch_of_only_unadmittable_prd_paths_is_the_none_no_op(
+    tmp_path, caplog, bad_prd_path, refused_name,
+):
+    """Alone in its batch, such a task admits no sidecar: None, plus one WARNING naming it."""
+    with caplog.at_level(logging.WARNING, logger='fused_memory.server.manifest_stamping'):
+        report, task_interceptor = await _stamp_batch(
+            tmp_path, [('8103', {'prd_path': bad_prd_path, 'prd_task_label': 'alpha'})],
+        )
+
+    assert report is None
+    task_interceptor.update_task.assert_not_called()
+    warnings = [
+        r for r in caplog.records
+        if r.levelname == 'WARNING' and r.name == 'fused_memory.server.manifest_stamping'
+    ]
+    assert len(warnings) == 1, [r.getMessage() for r in warnings]
+    assert warnings[0].getMessage() == (
+        f'stamp_capability_manifests: {_refusal_cause(tmp_path)}, refusing to '
+        f"read/write: {[f'task 8103: {refused_name}']!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_two_spellings_of_one_prd_path_stamp_one_sidecar_once(tmp_path):
+    """'./plans/x-prd.md' and 'plans/x-prd.md' name one sidecar: one report, under
+    its normalized path, stamping both labels in sidecar order."""
+    _write_sidecar(tmp_path, 'x', ['α', 'β'])
+
+    report, _task_interceptor = await _stamp_batch(
+        tmp_path,
+        [
+            ('8104', {'prd_path': './plans/x-prd.md', 'prd_task_label': 'α'}),
+            ('8105', {'prd_path': 'plans/x-prd.md', 'prd_task_label': 'β'}),
+        ],
+    )
+
+    sidecar_report = sole_sidecar_report(report)
+    assert sidecar_report['path'] == 'plans/x-prd.capability-manifest.yaml'
+    assert sidecar_report['stamped'] == ['α', 'β']
 
 
 _CLEAN_SIDECAR_REPORT = {
@@ -2018,7 +2124,10 @@ def test_action_required_has_one_line_per_non_clean_entry():
                 'unlabeled_tasks': ['7105'],
             },
         ],
-        'errors': ['sidecar path(s) resolved outside the sidecar root /r, refused: ../evil'],
+        'errors': [
+            'prd_path(s) refused by shared.capability_manifest.sidecar_for (not a str, '
+            'unresolvable, or outside the sidecar root /r): task 7009: ../evil'
+        ],
     }
 
     lines = stamping_action_required(report)
@@ -2035,7 +2144,7 @@ def test_action_required_has_one_line_per_non_clean_entry():
         assert 'prd_task_label' in line
     assert all(line.startswith(f'{x_rel}: ') for line in lines[:7])
     assert lines[7].startswith(f'{y_rel}: ')
-    (batch_line,) = naming('refused: ../evil')
+    (batch_line,) = naming('task 7009: ../evil')
     assert batch_line == lines[8]
 
 

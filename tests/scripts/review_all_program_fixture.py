@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from shared.session import records as session_records
+
 REPO_ROOT = Path(__file__).parents[2]
 PROGRAM_DIR = REPO_ROOT / 'skills' / 'review-all' / 'scripts' / 'program'
 FIXTURE_DIR = PROGRAM_DIR / 'fixture'
@@ -28,8 +30,6 @@ STATE_PATH = PROGRAM_DIR / 'state.py'
 STATE_MODULE_NAME = 'review_all_program_state'
 FAKE_STORE_PATH = FIXTURE_DIR / 'fake_store.py'
 FAKE_STORE_START_TIMEOUT_SECS = 30
-SESSION_RECORDS_PATH = REPO_ROOT / 'orchestrator' / 'src' / 'orchestrator' / 'session_records.py'
-SESSION_RECORDS_MODULE_NAME = 'review_all_program_session_records'
 
 
 def load_state() -> types.ModuleType:
@@ -52,18 +52,14 @@ def load_state() -> types.ModuleType:
 
 
 def load_session_records() -> types.ModuleType:
-    """This checkout's ``orchestrator/session_records.py``, loaded by path once and cached.
+    """``shared.session.records``, the record vocabulary the program scripts import.
 
-    Loaded by path so a suite takes the record vocabulary from this checkout,
-    not from whichever ``orchestrator`` the venv resolves.
+    A plain import, not a by-path load: ``gen_brief.py`` and ``watch_sessions.py``
+    import ``shared.session.records`` themselves, so a suite reads the same module
+    object, and the same ``SessionRecord``/``Status`` classes, as the script under test.
     """
-    if SESSION_RECORDS_MODULE_NAME not in sys.modules:
-        spec = importlib.util.spec_from_file_location(SESSION_RECORDS_MODULE_NAME, SESSION_RECORDS_PATH)
-        assert spec is not None and spec.loader is not None, SESSION_RECORDS_PATH
-        module = importlib.util.module_from_spec(spec)
-        sys.modules[SESSION_RECORDS_MODULE_NAME] = module
-        spec.loader.exec_module(module)
-    return sys.modules[SESSION_RECORDS_MODULE_NAME]
+    return session_records
+
 
 @dataclass(frozen=True)
 class FakeStore:

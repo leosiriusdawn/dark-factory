@@ -18,8 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
-from orchestrator import session_leases
+from shared.session import leases as session_leases
 
 _START_TS = datetime(2026, 7, 7, 12, 0, 0, tzinfo=UTC).isoformat()
 _HOLDER_SLUG = 'watcher-df-100'

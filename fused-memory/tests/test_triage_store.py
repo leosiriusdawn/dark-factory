@@ -29,6 +29,8 @@ from fused_memory.services.triage_evidence import (
     ArmRequest,
     EpochChange,
     EpochState,
+    EvaluatedCursor,
+    EvaluatedTrial,
     FrozenReport,
     GapReason,
     JournalAudit,
@@ -132,6 +134,11 @@ async def _opens(data_dir: Path) -> bool:
     finally:
         await store.close()
     return True
+
+
+@pytest.mark.parametrize('reason', list(UnavailableReason))
+def test_only_busy_and_timeout_are_transient(reason: UnavailableReason):
+    assert reason.transient is (reason in {UnavailableReason.BUSY, UnavailableReason.TIMEOUT})
 
 
 class TestOpeningAndAvailability:
@@ -1746,17 +1753,18 @@ class TestObservationEvidence:
             assert await second.trial_evidence('op-wk-s') == before
 
     @pytest.mark.asyncio
-    async def test_a_version_1_file_is_refused(self, tmp_path: Path):
+    @pytest.mark.parametrize('older', [1, 2, 3])
+    async def test_an_older_version_file_is_refused(self, tmp_path: Path, older: int):
         first = _store(tmp_path)
         await first.open()
         await first.close()
         with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
-            raw.execute('PRAGMA user_version = 1')
+            raw.execute(f'PRAGMA user_version = {older}')
             raw.commit()
 
         refusal = await _refused(_store(tmp_path))
 
-        assert SCHEMA_VERSION == 2
+        assert SCHEMA_VERSION == 4
         assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
 
     @pytest.mark.asyncio
@@ -1877,3 +1885,338 @@ class TestUnenrolledOffers:
             SettleOutcome.UNKNOWN_WRITE_OP, None,
         )
         assert await store.record_unenrolled(epoch.epoch_id, GapReason.HANDOFF_FULL, [], _minutes(0)) == 0
+
+
+# ---------------------------------------------------------------------------
+# The audit's paged read of an epoch's evaluated trials (task 14599, PRD leaf epsilon)
+# ---------------------------------------------------------------------------
+
+
+async def _settled_with(
+    store: TriageStore, epoch: EpochState, write_key: str, minute: float, *,
+    verdict: ShadowVerdict | None = None, pair: TrialPair | None = None,
+) -> TrialRecord:
+    """A trial offered with measures and *pair*, settled linking the pair's parent, finished with *verdict* if given."""
+    frozen = _pair(tag=f' [{write_key}]') if pair is None else pair
+    trial = await _enrolled(store, _measured_offer(epoch, write_key, _minutes(minute), pair=frozen))
+    settled = await store.settle(_linked(
+        f'op-{write_key}', _minutes(minute + 0.5), frozen.parent_id, ids=(f'm-{write_key}',),
+    ))
+    assert settled.trial is not None
+    if verdict is not None:
+        await store.finish_work(trial.key, verdict=verdict)
+    return settled.trial
+
+
+async def _all_evaluated(store: TriageStore, epoch_id: str, limit: int) -> list[EvaluatedTrial]:
+    rows: list[EvaluatedTrial] = []
+    after: EvaluatedCursor | None = None
+    while page := await store.evaluated_trials(epoch_id, after=after, limit=limit):
+        rows.extend(page)
+        after = page[-1].cursor
+    return rows
+
+
+class TestEvaluatedTrials:
+    @pytest.mark.asyncio
+    async def test_a_settled_trial_comes_back_with_its_measures_verdict_and_pair(
+        self, roomy_store: TriageStore,
+    ):
+        epoch = await _shadow(roomy_store)
+        pair = _pair(tag=' [wk-e]')
+        verdict = _verdict(action=ObservedAction.STANDALONE, keep_reason=None, keep_check=None)
+        trial = await _settled_with(roomy_store, epoch, 'wk-e', 0, verdict=verdict, pair=pair)
+
+        (row,) = await roomy_store.evaluated_trials(epoch.epoch_id, limit=10)
+
+        assert trial.settled_at is not None
+        assert row.evidence.record == dataclasses.replace(trial, work=WorkState.DONE)
+        assert row.evidence.measures == _measures()
+        assert row.evidence.verdict == verdict
+        assert row.pair == pair
+        assert row.cursor == EvaluatedCursor(trial.settled_at, 'wk-e', 1)
+
+    @pytest.mark.asyncio
+    async def test_pending_work_shows_with_no_verdict_and_unsettled_trials_are_left_out(
+        self, roomy_store: TriageStore,
+    ):
+        epoch = await _shadow(roomy_store)
+        await _settled_with(roomy_store, epoch, 'wk-pending', 0)
+        await _enrolled(roomy_store, _offer(epoch, 'wk-expired', _minutes(1), pair=_pair(tag=' [x]')))
+        await _enrolled(roomy_store, _offer(epoch, 'wk-offered', _minutes(180), pair=_pair(tag=' [o]')))
+        await roomy_store.purge_expired(_minutes(1) + timedelta(hours=73), limit=10)
+        expired = await roomy_store.trial_evidence('op-wk-expired')
+        offered = await roomy_store.trial_evidence('op-wk-offered')
+        assert expired is not None and expired.record.state is TrialState.EXPIRED
+        assert offered is not None and offered.record.state is TrialState.OFFERED
+
+        rows = await roomy_store.evaluated_trials(epoch.epoch_id, limit=10)
+
+        assert [row.evidence.record.key.write_key for row in rows] == ['wk-pending']
+        assert rows[0].evidence.verdict is None
+        assert rows[0].evidence.record.work is WorkState.PENDING
+
+    @pytest.mark.asyncio
+    async def test_another_epochs_trials_are_left_out(self, roomy_store: TriageStore):
+        first = await _shadow(roomy_store)
+        await _settled_with(roomy_store, first, 'wk-first', 0, verdict=_verdict())
+        stopped = await roomy_store.stop(first.epoch_id, cause=TransitionCause.OPERATOR_STOP, at=_minutes(5))
+        assert stopped.applied
+        second = await _advanced(roomy_store, await _armed(roomy_store, 'rel-2', first.epoch_id), Phase.SHADOW)
+        await _settled_with(roomy_store, second, 'wk-second', 10, verdict=_verdict())
+
+        first_rows = await roomy_store.evaluated_trials(first.epoch_id, limit=10)
+        second_rows = await roomy_store.evaluated_trials(second.epoch_id, limit=10)
+
+        assert [r.evidence.record.key.write_key for r in first_rows] == ['wk-first']
+        assert [r.evidence.record.key.write_key for r in second_rows] == ['wk-second']
+        assert await roomy_store.evaluated_trials('epoch-unknown', limit=10) == ()
+
+    @pytest.mark.asyncio
+    async def test_purged_or_erased_pair_text_shows_as_no_pair(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        await _settled_with(roomy_store, epoch, 'wk-purged', 0, verdict=_verdict())
+        await _settled_with(roomy_store, epoch, 'wk-erased', 1, verdict=_verdict())
+        await _settled_with(roomy_store, epoch, 'wk-kept', 60 * 24 * 40, verdict=_verdict())
+        await roomy_store.erase_memory('m-wk-erased', at=_minutes(2))
+        await roomy_store.purge_expired(_minutes(60 * 24 * 36), limit=10)
+
+        rows = await roomy_store.evaluated_trials(epoch.epoch_id, limit=10)
+
+        pairs = {row.evidence.record.key.write_key: row.pair for row in rows}
+        assert pairs['wk-purged'] is None
+        assert pairs['wk-erased'] is None
+        assert pairs['wk-kept'] is not None
+        assert all(row.evidence.verdict == _verdict() for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_an_erasure_that_dropped_the_pair_text_is_marked_and_a_purge_is_not(
+        self, roomy_store: TriageStore,
+    ):
+        store = roomy_store
+        epoch = await _shadow(store)
+        # Erased after it settled with a verdict: the pair goes when its stored id is erased.
+        await _settled_with(store, epoch, 'wk-after', 0, verdict=_verdict())
+        await store.erase_memory('m-wk-after', at=_minutes(1))
+        # Erased before its receipt: the settle that names the erased id drops the pair.
+        before = _pair('mem-before-parent', tag=' [wk-before]')
+        await _enrolled(store, _measured_offer(epoch, 'wk-before', _minutes(2), pair=before))
+        await store.erase_memory('m-wk-before', at=_minutes(3))
+        settled = await store.settle(
+            _linked('op-wk-before', _minutes(4), before.parent_id, ids=('m-wk-before',)),
+        )
+        assert settled.outcome is SettleOutcome.SETTLED
+        # The parent erased before the offer: the pair text is never stored.
+        await store.erase_memory('mem-gone', at=_minutes(5))
+        gone = _pair('mem-gone', tag=' [wk-gone]')
+        await _enrolled(store, _measured_offer(epoch, 'wk-gone', _minutes(6), pair=gone))
+        settled = await store.settle(_linked('op-wk-gone', _minutes(7), gone.parent_id, ids=('m-wk-gone',)))
+        assert settled.outcome is SettleOutcome.SETTLED
+        # Purged at retention, which also forgets the erasures' tombstones, and kept.
+        await _settled_with(store, epoch, 'wk-purged', 8, verdict=_verdict())
+        await _settled_with(store, epoch, 'wk-kept', 60 * 24 * 40, verdict=_verdict())
+        await store.purge_expired(_minutes(60 * 24 * 36), limit=10)
+        expected = {'wk-after': True, 'wk-before': True, 'wk-gone': True, 'wk-purged': False, 'wk-kept': False}
+
+        rows = await store.evaluated_trials(epoch.epoch_id, limit=10)
+
+        assert {row.evidence.record.key.write_key: row.pair_erased for row in rows} == expected
+        pairs = {row.evidence.record.key.write_key: row.pair for row in rows}
+        assert [key for key, erased in expected.items() if erased and pairs[key] is not None] == []
+        assert pairs['wk-purged'] is None and pairs['wk-kept'] is not None
+        async with _restarted(store) as second:
+            again = await second.evaluated_trials(epoch.epoch_id, limit=10)
+            assert {row.evidence.record.key.write_key: row.pair_erased for row in again} == expected
+
+    @pytest.mark.asyncio
+    async def test_the_cursor_resumes_without_repeats_or_gaps_across_a_restart(
+        self, roomy_store: TriageStore, tmp_path: Path,
+    ):
+        epoch = await _shadow(roomy_store)
+        # Settle order differs from offer order and from write_key order.
+        for key, minute in [('wk-c', 3), ('wk-a', 5), ('wk-d', 1), ('wk-b', 4), ('wk-e', 2)]:
+            await _settled_with(roomy_store, epoch, key, minute, verdict=_verdict())
+        first_page = await roomy_store.evaluated_trials(epoch.epoch_id, limit=2)
+
+        restarted = _store(tmp_path, limits=TriageLimits(pending_capacity=50))
+        await restarted.open()
+        try:
+            every = await _all_evaluated(restarted, epoch.epoch_id, limit=2)
+            resumed = await restarted.evaluated_trials(
+                epoch.epoch_id, after=first_page[-1].cursor, limit=MAX_PAGE,
+            )
+        finally:
+            await restarted.close()
+
+        assert list(first_page) == every[:2]
+        assert list(resumed) == every[2:]
+        order = [row.evidence.record.key.write_key for row in (*first_page, *resumed)]
+        assert order == ['wk-d', 'wk-e', 'wk-c', 'wk-b', 'wk-a']
+
+    @pytest.mark.asyncio
+    async def test_a_page_above_max_page_is_refused(self, store: TriageStore):
+        epoch = await _shadow(store)
+        with pytest.raises(ValueError, match=str(MAX_PAGE)):
+            await store.evaluated_trials(epoch.epoch_id, limit=MAX_PAGE + 1)
+        with pytest.raises(ValueError):
+            await store.evaluated_trials(epoch.epoch_id, limit=0)
+
+
+class TestRelatedNoteReference:
+    """A settled trial stores the earlier record its stored note's related-note reference names."""
+
+    @pytest.mark.asyncio
+    async def test_a_settled_receipt_stores_its_earlier_id(self, roomy_store: TriageStore):
+        epoch = await _shadow(roomy_store)
+        pair = _pair(tag=' [wk-r]')
+        await _enrolled(roomy_store, _measured_offer(epoch, 'wk-r', _minutes(0), pair=pair))
+        receipt = dataclasses.replace(
+            _linked('op-wk-r', _minutes(1), None, ids=('m-wk-r',)), related_earlier_id=pair.parent_id,
+        )
+
+        settled = await roomy_store.settle(receipt)
+
+        assert settled.trial is not None
+        assert settled.trial.related_earlier_id == pair.parent_id
+        evidence = await roomy_store.trial_evidence('op-wk-r')
+        assert evidence is not None
+        assert evidence.record.related_earlier_id == pair.parent_id
+        (row,) = await roomy_store.evaluated_trials(epoch.epoch_id, limit=10)
+        assert row.evidence.record.related_earlier_id == pair.parent_id
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('state', [ReceiptState.FAILED, ReceiptState.DURABLE])
+    async def test_a_failed_or_ambiguous_ending_stores_none(
+        self, roomy_store: TriageStore, state: ReceiptState,
+    ):
+        epoch = await _shadow(roomy_store)
+        await _enrolled(roomy_store, _measured_offer(epoch, 'wk-f', _minutes(0), pair=_pair()))
+        receipt = Receipt(
+            write_op_id='op-wk-f', state=state, stored_ids=(), at=_minutes(1),
+            related_earlier_id=PAIR_PARENT,
+        )
+
+        settled = await roomy_store.settle(receipt)
+
+        assert settled.outcome is not SettleOutcome.SETTLED
+        evidence = await roomy_store.trial_evidence('op-wk-f')
+        assert evidence is not None
+        assert evidence.record.related_earlier_id is None
+
+    @pytest.mark.asyncio
+    async def test_a_v3_file_is_refused(self, tmp_path: Path):
+        first = _store(tmp_path)
+        await first.open()
+        await first.close()
+        with closing(sqlite3.connect(tmp_path / STORE_FILENAME)) as raw:
+            raw.execute('ALTER TABLE trials DROP COLUMN related_earlier_id')
+            raw.execute('PRAGMA user_version = 3')
+            raw.commit()
+
+        refusal = await _refused(_store(tmp_path))
+
+        assert refusal.reason is UnavailableReason.SCHEMA_MISMATCH
+
+
+class TestVerdictBeforeSettle:
+    """A live verdict recorded while the trial is OFFERED sticks, and its pair stays where it can be evaluated."""
+
+    _SEPARATED = {'action': ObservedAction.STANDALONE, 'keep_reason': None, 'keep_check': None}
+
+    async def _offered(self, store: TriageStore, write_key: str) -> tuple[EpochState, TrialRecord, TrialPair]:
+        epoch = await _shadow(store)
+        pair = _pair(tag=f' [{write_key}]')
+        trial = await _enrolled(store, _measured_offer(epoch, write_key, _minutes(0), pair=pair))
+        return epoch, trial, pair
+
+    async def _row(self, store: TriageStore, epoch: EpochState) -> EvaluatedTrial:
+        (row,) = await store.evaluated_trials(epoch.epoch_id, limit=10)
+        return row
+
+    @pytest.mark.asyncio
+    async def test_a_verdict_recorded_while_offered_sticks(self, roomy_store: TriageStore):
+        _, trial, _ = await self._offered(roomy_store, 'wk-v')
+        before = await roomy_store.pending_count()
+
+        await roomy_store.finish_work(trial.key, verdict=_verdict())
+
+        evidence = await roomy_store.trial_evidence('op-wk-v')
+        assert evidence is not None
+        assert evidence.verdict == _verdict()
+        assert (evidence.record.state, evidence.record.work) == (TrialState.OFFERED, WorkState.DONE)
+        assert await roomy_store.pending_count() == before - 1
+
+    @pytest.mark.asyncio
+    async def test_a_kept_link_keeps_its_pair_bound_to_the_stored_id(self, roomy_store: TriageStore):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-k')
+        await roomy_store.finish_work(trial.key, verdict=_verdict())
+
+        settled = await roomy_store.settle(_linked('op-wk-k', _minutes(1), pair.parent_id, ids=('m-wk-k',)))
+
+        assert settled.outcome is SettleOutcome.SETTLED
+        row = await self._row(roomy_store, epoch)
+        assert row.pair == pair
+        assert row.evidence.verdict == _verdict()
+        await roomy_store.erase_memory('m-wk-k', at=_minutes(2))
+        row = await self._row(roomy_store, epoch)
+        assert row.pair is None and row.pair_erased
+
+    @pytest.mark.asyncio
+    async def test_a_separation_with_a_standalone_receipt_keeps_its_pair(self, roomy_store: TriageStore):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-s')
+        verdict = _verdict(**self._SEPARATED)
+        await roomy_store.finish_work(trial.key, verdict=verdict)
+
+        await roomy_store.settle(_linked('op-wk-s', _minutes(1), None, ids=('m-wk-s',)))
+
+        row = await self._row(roomy_store, epoch)
+        assert row.pair == pair
+        assert row.evidence.verdict == verdict
+        await roomy_store.erase_memory('m-wk-s', at=_minutes(2))
+        assert (await self._row(roomy_store, epoch)).pair is None
+
+    @pytest.mark.asyncio
+    async def test_work_ended_without_a_verdict_drops_the_pair(self, roomy_store: TriageStore):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-n')
+        await roomy_store.finish_work(trial.key)
+
+        await roomy_store.settle(_linked('op-wk-n', _minutes(1), pair.parent_id, ids=('m-wk-n',)))
+
+        row = await self._row(roomy_store, epoch)
+        assert row.pair is None and not row.pair_erased
+
+    @pytest.mark.asyncio
+    async def test_a_keep_verdict_with_a_standalone_receipt_drops_the_pair(self, roomy_store: TriageStore):
+        epoch, trial, _ = await self._offered(roomy_store, 'wk-ks')
+        await roomy_store.finish_work(trial.key, verdict=_verdict())
+
+        await roomy_store.settle(_linked('op-wk-ks', _minutes(1), None, ids=('m-wk-ks',)))
+
+        assert (await self._row(roomy_store, epoch)).pair is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('separated', [False, True])
+    async def test_an_erased_stored_id_drops_the_pair(self, roomy_store: TriageStore, separated: bool):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-e')
+        verdict = _verdict(**self._SEPARATED) if separated else _verdict()
+        await roomy_store.finish_work(trial.key, verdict=verdict)
+        await roomy_store.erase_memory('m-wk-e', at=_minutes(1))
+
+        parent = None if separated else pair.parent_id
+        await roomy_store.settle(_linked('op-wk-e', _minutes(2), parent, ids=('m-wk-e',)))
+
+        row = await self._row(roomy_store, epoch)
+        assert row.pair is None and row.pair_erased
+        assert row.evidence.verdict == verdict
+
+    @pytest.mark.asyncio
+    async def test_the_shadow_path_is_unchanged(self, roomy_store: TriageStore):
+        epoch, trial, pair = await self._offered(roomy_store, 'wk-sh')
+
+        await roomy_store.settle(_linked('op-wk-sh', _minutes(1), pair.parent_id, ids=('m-wk-sh',)))
+        assert (await self._row(roomy_store, epoch)).pair == pair
+        await roomy_store.finish_work(trial.key, verdict=_verdict())
+
+        row = await self._row(roomy_store, epoch)
+        assert row.pair == pair
+        assert row.evidence.verdict == _verdict()

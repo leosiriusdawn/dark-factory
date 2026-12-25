@@ -22,6 +22,7 @@ from orchestrator.git_ops import GitOps
 from orchestrator.merge_lane.lane_assignment import assign_queue_lane, lane_assigned_by
 from orchestrator.merge_lane.liveness import INFLIGHT_MERGE_WORKTREE_LIVENESS_SECS
 from orchestrator.merge_lane.ports import MergeFinalizedSink
+from orchestrator.merge_lane.suspension import resolved_with_shutdown
 from orchestrator.merge_lane.tip_relation import (
     C3SubmitAction,
     TipRelation,
@@ -180,12 +181,17 @@ async def enqueue_merge_request(
     ``_emit_merge_attempt``).
 
     Registers a single ``req.result.add_done_callback`` that, when the future
-    reaches its terminal state (resolved, cancelled, or exception), emits a
-    ``merge_finalized`` event and records the outcome into *retention* (when
-    provided).  The callback is fire-and-forget: any exception is logged as a
-    warning and never propagates.
+    settles (resolved, cancelled, or exception), emits a ``merge_finalized``
+    event and records the outcome into *retention* (when provided).  The one
+    exception is the merge worker's shutdown outcome
+    (``orchestrator/src/orchestrator/merge_lane/suspension.py::resolved_with_shutdown``,
+    task 6310): the journal keeps that request and the next start re-enqueues
+    it under the same request_id, so it is suspended, not terminal, and the
+    callback emits ``merge_suspended`` and records nothing.  The callback is
+    fire-and-forget: any exception, its classification's included, is logged
+    as a warning and never propagates.
 
-    That row's ``absorbed_request_ids`` lists the requests that resolve to this
+    Either row's ``absorbed_request_ids`` lists the requests that resolve to this
     one's outcome without a row of their own: the waiters and door-deduplicated
     ids of the *registry* slot *req* owns at enqueue time, else ``[]``
     (PRD plans/merge-status-durable-non-landed-prd.md D7).
@@ -207,48 +213,10 @@ async def enqueue_merge_request(
     queued_at = time.monotonic()
 
     def _on_finalized(fut: asyncio.Future) -> None:
-        try:
-            record = _terminal_record(req, fut)
-        except Exception:
-            logger.warning(
-                'enqueue_merge_request: _on_finalized could not derive terminal '
-                'state for request_id=%s task_id=%s',
-                req.request_id, req.task_id, exc_info=True,
-            )
+        if _is_suspended(req, fut):
+            _emit_merge_suspended(event_store, req, fut.result().reason, absorbing=absorbing)
             return
-        # --- in-memory hot tier (recorded before durable tier so a DB failure
-        #     does not also degrade the O(1) lookup ring) --------------------
-        if retention is not None:
-            try:
-                retention.record(record)
-            except Exception:
-                logger.warning(
-                    'enqueue_merge_request: _on_finalized retention.record failed '
-                    'for request_id=%s task_id=%s',
-                    req.request_id, req.task_id, exc_info=True,
-                )
-        # --- durable tier ----------------------------------------------------
-        if event_store is not None:
-            try:
-                event_store.emit(
-                    EventType.merge_finalized,
-                    task_id=req.task_id,
-                    phase='merge',
-                    data=record.merge_finalized_data(
-                        absorbed_request_ids=(
-                            list(absorbing.absorbed_request_ids())
-                            if absorbing is not None
-                            else []
-                        ),
-                        queue_to_land_secs=round(time.monotonic() - queued_at, 3),
-                    ),
-                )
-            except Exception:
-                logger.warning(
-                    'enqueue_merge_request: _on_finalized event_store.emit failed '
-                    'for request_id=%s task_id=%s',
-                    req.request_id, req.task_id, exc_info=True,
-                )
+        _record_terminal(req, fut, event_store, retention, absorbing=absorbing, queued_at=queued_at)
 
     req.result.add_done_callback(_on_finalized)
     receipt = await _put_holding(queue, req, hold)
@@ -361,6 +329,121 @@ async def _assign_lane(req: MergeRequest) -> None:
         req.lane = 'normal'
 
 
+def _is_suspended(req: MergeRequest, fut: asyncio.Future) -> bool:
+    """Whether *fut* settled *req* with the merge worker's shutdown outcome.
+
+    Fail-open: a classification error is logged as a warning and taken as
+    not suspended, so the request takes the terminal path.
+    """
+    try:
+        return resolved_with_shutdown(fut)
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: could not classify the settle of '
+            'request_id=%s task_id=%s as suspended or terminal',
+            req.request_id, req.task_id, exc_info=True,
+        )
+        return False
+
+
+def _absorbed_ids(absorbing: _InFlightEntry | None) -> list[str]:
+    """The ids the registry slot *absorbing* resolves, or ``[]`` without one."""
+    return list(absorbing.absorbed_request_ids()) if absorbing is not None else []
+
+
+def _emit_merge_suspended(
+    event_store: EventStore | None,
+    req: MergeRequest,
+    reason: str | None,
+    *,
+    absorbing: _InFlightEntry | None,
+) -> None:
+    """Emit a merge_suspended event for *req*.  No-op when *event_store* is None.
+
+    *absorbing* is the registry slot *req* owned at enqueue, whose absorbed
+    ids the row lists: the journal keeps no waiters, so this row is their
+    only durable trace across the restart.
+
+    Fail-open: an emit error is logged as a warning and never propagates.
+    """
+    if event_store is None:
+        return
+    try:
+        event_store.emit(
+            EventType.merge_suspended,
+            task_id=req.task_id,
+            phase='merge',
+            data={
+                'request_id': req.request_id,
+                'branch': req.branch.bare_id,
+                'reason': reason,
+                'absorbed_request_ids': _absorbed_ids(absorbing),
+            },
+        )
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: merge_suspended emit failed '
+            'for request_id=%s task_id=%s',
+            req.request_id, req.task_id, exc_info=True,
+        )
+
+
+def _record_terminal(
+    req: MergeRequest,
+    fut: asyncio.Future,
+    event_store: EventStore | None,
+    retention: TerminalOutcomeRetention | None,
+    *,
+    absorbing: _InFlightEntry | None,
+    queued_at: float,
+) -> None:
+    """Record *req*'s terminal outcome in *retention* and emit its merge_finalized row.
+
+    *absorbing* is the registry slot *req* owned at enqueue, whose absorbed
+    ids the row lists; *queued_at* is the monotonic time of that enqueue.
+
+    Each tier is fail-open: an error is logged as a warning and never propagates.
+    """
+    try:
+        record = _terminal_record(req, fut)
+    except Exception:
+        logger.warning(
+            'enqueue_merge_request: _on_finalized could not derive terminal '
+            'state for request_id=%s task_id=%s',
+            req.request_id, req.task_id, exc_info=True,
+        )
+        return
+    # --- in-memory hot tier (recorded before durable tier so a DB failure
+    #     does not also degrade the O(1) lookup ring) --------------------
+    if retention is not None:
+        try:
+            retention.record(record)
+        except Exception:
+            logger.warning(
+                'enqueue_merge_request: _on_finalized retention.record failed '
+                'for request_id=%s task_id=%s',
+                req.request_id, req.task_id, exc_info=True,
+            )
+    # --- durable tier ----------------------------------------------------
+    if event_store is not None:
+        try:
+            event_store.emit(
+                EventType.merge_finalized,
+                task_id=req.task_id,
+                phase='merge',
+                data=record.merge_finalized_data(
+                    absorbed_request_ids=_absorbed_ids(absorbing),
+                    queue_to_land_secs=round(time.monotonic() - queued_at, 3),
+                ),
+            )
+        except Exception:
+            logger.warning(
+                'enqueue_merge_request: _on_finalized event_store.emit failed '
+                'for request_id=%s task_id=%s',
+                req.request_id, req.task_id, exc_info=True,
+            )
+
+
 def notify_merge_finalized(sink: MergeFinalizedSink, req: MergeRequest, fut: asyncio.Future) -> None:
     """Tell *sink* how *req* settled, in the ``merge_finalized`` event's own payload shape."""
     record = _terminal_record(req, fut)
@@ -417,6 +500,54 @@ async def _enqueue_holding_slot(
             registry.release(branch)
         raise
 
+
+@dataclasses.dataclass(frozen=True)
+class _SlotHolder:
+    """The request holding a branch's in-flight slot, frozen at the acquire that lost to it."""
+
+    request_id: str | None
+    task_id: str
+    source: str
+    snapshot_tip: str | None
+
+
+def _other_holder(registry: InFlightMergeRegistry | None, req: MergeRequest) -> _SlotHolder | None:
+    """The request other than *req* holding *req*'s branch slot, or None."""
+    entry = registry.entry(req.branch.bare_id) if registry is not None else None
+    if entry is None or entry.request_id == req.request_id:
+        return None
+    return _SlotHolder(entry.request_id, entry.task_id, entry.source, entry.snapshot_tip)
+
+
+def _report_twin_enqueued(
+    event_store: EventStore | None, req: MergeRequest, holder: _SlotHolder,
+) -> None:
+    """Log and emit merge_twin_enqueued: *req* is now queued beside *holder*.  None-safe."""
+    branch = req.branch.bare_id
+    logger.warning(
+        'Task %s: merge request %s for branch %s enqueued beside live request %s '
+        '(task %s, source %s); tips new=%r holder=%r',
+        req.task_id, req.request_id, branch, holder.request_id,
+        holder.task_id, holder.source, req.snapshot_tip, holder.snapshot_tip,
+    )
+    if event_store is None:
+        return
+    event_store.emit(
+        EventType.merge_twin_enqueued,
+        task_id=req.task_id,
+        phase='merge',
+        data={
+            'branch': branch,
+            'request_id': req.request_id,
+            'snapshot_tip': req.snapshot_tip,
+            'holder_request_id': holder.request_id,
+            'holder_task_id': holder.task_id,
+            'holder_source': holder.source,
+            'holder_snapshot_tip': holder.snapshot_tip,
+        },
+    )
+
+
 async def register_and_enqueue_merge_request(
     queue: asyncio.Queue,
     req: MergeRequest,
@@ -453,16 +584,24 @@ async def register_and_enqueue_merge_request(
     Returns True if the registry slot was newly acquired (caller's branch was
     free); False if the slot was already held by another task or *registry* is
     None.  The return value is informational — the request is always enqueued.
+
+    A request enqueued while a different request holds its branch's slot is a
+    twin: once its enqueue succeeds it is logged at WARNING and recorded as a
+    ``merge_twin_enqueued`` event naming both requests (task 10116).
     """
     acquired = (
         registry.acquire(req.branch.bare_id, req.task_id, req.result, request_id=req.request_id)
         if registry is not None
         else False
     )
+    # Frozen before any await: the holder may release while the enqueue awaits.
+    holder = None if acquired else _other_holder(registry, req)
     await _enqueue_holding_slot(
         queue, req, event_store, registry, retention, task_priority,
         pipeline_depth=pipeline_depth,
     )
+    if holder is not None:
+        _report_twin_enqueued(event_store, req, holder)
     return acquired
 
 

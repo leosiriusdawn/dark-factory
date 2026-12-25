@@ -56,7 +56,7 @@ class TestAssemblePayloadKeepsCountSnapshots:
         assert _BENIGN_LINE_A in result
         assert _BENIGN_LINE_B in result
         stage.memory.list_memories.assert_awaited_once_with(
-            project_id=stage.project_id, limit=stage.memory_limit,
+            project_id=stage.project_id, limit=stage.inputs.memory_limit,
         )
 
     @pytest.mark.asyncio

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from _iteration_log_fixtures import disk_lines
 from _replanning_review_stub import ReplanningReviewStub
 from _shared_baseline import SharedOutcome
 from _workflow_helpers import (
@@ -36,14 +37,20 @@ from _workflow_helpers import (
 )
 from escalation.queue import EscalationQueue
 from shared.account_state import SessionBudgetExhausted
+from shared.invocation_outcome import Failure, classify_invocation
+from shared.session import records as session_records
 from shared.task_statuses import TaskStatus
 from shared.task_transitions import outcome_allows_status
 
-from orchestrator import session_records
 from orchestrator.agents.invoke import AgentResult
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, JUDGE, MERGER
 from orchestrator.architect_phase_verdict import read_exit_reports
-from orchestrator.artifacts import TaskArtifacts
+from orchestrator.artifacts import (
+    ImplementerIteration,
+    IterationEntry,
+    JudgeEarlyExit,
+    TaskArtifacts,
+)
 from orchestrator.config import (
     CpuGovernConfig,
     CpuPriorityConfig,
@@ -250,7 +257,7 @@ class _HappyPathFacts:
     session_id: str
     plan: dict
     plan_at_cleanup: dict
-    iteration_log_at_cleanup: list
+    iteration_log_at_cleanup: list[IterationEntry]
     plan_locked_at_cleanup: tuple[bool, ...]
 
 
@@ -278,7 +285,7 @@ async def _happy_path_facts(config, git_ops, task_assignment, monkeypatch) -> _H
         )
 
         plan_at_cleanup: dict = {}
-        iteration_log_at_cleanup: list = []
+        iteration_log_at_cleanup: list[IterationEntry] = []
         plan_locked_at_cleanup: list[bool] = []
         original_cleanup = git_ops.cleanup_worktree
 
@@ -286,7 +293,7 @@ async def _happy_path_facts(config, git_ops, task_assignment, monkeypatch) -> _H
             nonlocal plan_at_cleanup, iteration_log_at_cleanup
             artifacts = TaskArtifacts(worktree)
             plan_at_cleanup = artifacts.read_plan()
-            iteration_log_at_cleanup, _ = artifacts.read_iteration_log()
+            iteration_log_at_cleanup, _ = artifacts.read_iteration_entries()
             plan_locked_at_cleanup.append(artifacts.is_plan_locked())
             await original_cleanup(worktree, branch)
 
@@ -514,11 +521,12 @@ class TestCompletionJudge:
         await workflow.run()
 
         assert workflow.artifacts is not None
-        entries, _ = workflow.artifacts.read_iteration_log()
-        [early_exit] = [
-            e for e in entries if e.get('agent') == 'judge' and e.get('event') == 'early_exit'
-        ]
-        assert early_exit['summary'] == reasoning
+        entries, _ = workflow.artifacts.read_iteration_entries()
+        [early_exit] = [e for e in entries if isinstance(e, JudgeEarlyExit)]
+        assert early_exit.summary == reasoning
+        assert early_exit.is_work is True
+        [line] = disk_lines(workflow.artifacts, 'judge_early_exit')
+        assert (line['is_work'], line['substantive_work']) == (True, True)
 
     async def test_execute_iterations_rejects_judge_complete_when_substantive_work_false(
         self, config, git_ops, task_assignment, monkeypatch
@@ -892,14 +900,18 @@ class TestVerifyDebugfixLoop:
 
 
 class _RefusedDebuggerStub(AgentStub):
-    """The debugger is refused by its provider with an HTTP 429."""
+    """The debugger is refused by its provider with an HTTP 400 rejection.
+
+    The refusal is not a cap, so invoke_with_cap_retry returns it rather
+    than waiting it out.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.refusal = AgentResult(
             success=False,
-            output='API Error: Request rejected (429) · [1308][Usage limit reached for 5 hour]',
-            api_error_status=429,
+            output='API Error: Request rejected (400) · [1214][Invalid request]',
+            api_error_status=400,
         )
 
     async def _debugger(self, cwd: Path) -> AgentResult:
@@ -935,9 +947,17 @@ class TestFailedInvocationsAreRecorded:
     async def test_a_refused_debugger_is_recorded_on_the_backend_it_ran_on(
         self, config, git_ops, task_assignment, monkeypatch
     ):
-        stub = _RefusedDebuggerStub()
         # Not the default, so the record must come from the backend _invoke resolved.
-        monkeypatch.setattr(config.backends, 'debugger', 'zcode')
+        backend = 'zcode'
+        stub = _RefusedDebuggerStub()
+        assert isinstance(
+            classify_invocation(stub.refusal, strict_confirm=True, backend=backend),
+            Failure,
+        ), (
+            'the refusal must be a non-cap Failure: a cap is waited out, never '
+            'returned (task 14766), so only a non-cap refusal reaches failed_invocations'
+        )
+        monkeypatch.setattr(config.backends, 'debugger', backend)
         workflow, _ = _build_workflow(config, git_ops, task_assignment, stub)
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', stub.invoke_agent)
         monkeypatch.setattr(
@@ -949,7 +969,7 @@ class TestFailedInvocationsAreRecorded:
         failures = workflow.metrics.failed_invocations
         assert failures
         assert [f.role for f in failures] == ['debugger'] * stub.calls.count('debugger')
-        assert all(f.backend == 'zcode' for f in failures)
+        assert all(f.backend == backend for f in failures)
         assert all(f.result is stub.refusal for f in failures)
 
     async def test_a_run_without_failures_records_none(
@@ -1260,9 +1280,11 @@ class TestArtifactsIntegrity:
         iteration_log = facts.iteration_log_at_cleanup
 
         assert len(iteration_log) >= 1
-        assert iteration_log[0]['agent'] == 'implementer'
-        assert iteration_log[0]['source'] == 'orchestrator'
-        assert len(iteration_log[0]['steps_completed']) > 0
+        first = iteration_log[0]
+        assert isinstance(first, ImplementerIteration)
+        assert first.source == 'orchestrator'
+        assert len(first.steps_completed) > 0
+        assert first.is_work is True
 
 
 # ---------------------------------------------------------------------------
@@ -2401,6 +2423,7 @@ class TestGhostLoopGuard:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
 
@@ -4141,14 +4164,17 @@ class TestRecoverIfAlreadyMerged:
             _json.dumps({'task_id': task_assignment.task_id, 'base_commit': base_sha})
         )
 
-        # steps_completed must be non-empty: the task 2372 Layer A classifier
-        # (_iteration_entry_is_work) excludes implementer entries with no
-        # steps_completed as the zero-work signature, so a genuine-prior-work
-        # fixture must carry real steps_completed to be classified as work.
+        # steps_completed must be non-empty: an ImplementerIteration with no
+        # steps_completed is the task 2372 Layer A zero-work signature and
+        # derives is_work=False, so a genuine-prior-work fixture must carry
+        # real steps_completed. It must also carry the orchestrator's
+        # 'source' stamp: an unstamped line parses as AgentAuthored and is
+        # never work (task 9178).
         (task_dir / 'iterations.jsonl').write_text(
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
 
@@ -4740,7 +4766,7 @@ class TestRecoverIfAlreadyMerged:
         """Artifacts-layer exception must log DISTINCTLY from git-layer exceptions.
 
         Set up a worktree where wt_head is an ancestor of main (is_ancestor=True
-        so the git layer passes), then force workflow.artifacts.read_iteration_log
+        so the git layer passes), then force workflow.artifacts.read_iteration_entries
         to raise RuntimeError.  The artifacts-layer try/except must catch it,
         log a WARNING containing 'artifacts read failed during merge-check'
         (distinct from the git-layer 'merge-check failed' message), and return None.
@@ -4764,11 +4790,11 @@ class TestRecoverIfAlreadyMerged:
         workflow.worktree = wt
         workflow.artifacts = TaskArtifacts(wt)
 
-        # 3. Force read_iteration_log to raise — simulates corrupted iterations.jsonl
+        # 3. Force read_iteration_entries to raise — simulates corrupted iterations.jsonl
         def _raise_artifacts():
             raise RuntimeError('simulated artifacts failure')
 
-        workflow.artifacts.read_iteration_log = _raise_artifacts  # type: ignore[method-assign]
+        workflow.artifacts.read_iteration_entries = _raise_artifacts
 
         # 4. Call _recover_if_already_merged, capturing WARNING logs
         with caplog.at_level(logging.WARNING, logger='orchestrator.workflow'):
@@ -4838,6 +4864,7 @@ class TestRecoverIfAlreadyMerged:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
         (wt / 'provenance_check.py').write_text('def impl():\n    return 1\n')
@@ -4944,7 +4971,7 @@ class TestRecoverBeforeExecuteGhostLoop:
         signature behind the task 2125 false-DONE recurrence.
 
         Seeding goes through the real ``TaskArtifacts`` object (``.init()`` /
-        ``.append_iteration_log()``) rather than hand-written files under
+        ``.append_iteration_entry()``) rather than hand-written files under
         ``wt/.task`` — this file's autouse ``_derive_meta_root_like_production``
         fixture redirects ``TaskArtifacts(wt)`` to the sibling
         ``.task-meta/<name>`` root, so hand-written legacy-path files would be
@@ -4967,13 +4994,11 @@ class TestRecoverBeforeExecuteGhostLoop:
             task_assignment.task['description'], base_commit=base_sha,
         )
 
-        # 3. Seed the EXACT task-2125 poison entry: zero-work implementer,
-        #    no 'source' key.
-        workflow.artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer',
-            'steps_attempted': [], 'steps_completed': [],
-            'commit': base_sha, 'summary': 'No new steps completed',
-        })
+        # 3. Seed the EXACT task-2125 poison entry: a zero-work implementer
+        #    round.
+        workflow.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, commit=base_sha, summary='No new steps completed',
+        ))
 
         # 4. Call _recover_before_execute directly.
         outcome = await workflow._recover_before_execute()
@@ -5024,11 +5049,10 @@ class TestRecoverBeforeExecuteGhostLoop:
         #    survives from a prior, orphaned worktree for this same task id.
         #    This entry legitimately classifies as work under Layer A; only
         #    the branch-diff gate can catch it on THIS fresh worktree.
-        workflow.artifacts.append_iteration_log({
-            'iteration': 3, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['s1'], 'steps_completed': ['s1'],
-            'commit': 'orphaned-worktree-sha', 'summary': 'Implemented step 1',
-        })
+        workflow.artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=3, steps_attempted=('s1',), steps_completed=('s1',),
+            commit='orphaned-worktree-sha', summary='Implemented step 1',
+        ))
 
         # 4. Call _recover_before_execute directly.
         outcome = await workflow._recover_before_execute()
@@ -5173,11 +5197,9 @@ class TestRedispatchIterationLogHygiene:
             task_assignment.task_id, task_assignment.task['title'],
             task_assignment.task['description'], base_commit=old_base,
         )
-        stale_artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': [], 'steps_completed': [],
-            'commit': old_base, 'summary': 'No new steps completed',
-        })
+        stale_artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, commit=old_base, summary='No new steps completed',
+        ))
         stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
         stale_artifacts.write_blocking_dependency('202', 'needs it', old_base)
 
@@ -5200,7 +5222,7 @@ class TestRedispatchIterationLogHygiene:
         # 4. The stale log must be gone — not merely unread, but wiped, so
         #    a subsequent append starts from a clean slate.
         assert workflow.artifacts is not None
-        entries, corrupted = workflow.artifacts.read_iteration_log()
+        entries, corrupted = workflow.artifacts.read_iteration_entries()
         assert entries == [] and corrupted == [], (
             f'Expected iterations.jsonl to be wiped on re-dispatch onto a new '
             f'base, but found entries={entries!r} corrupted={corrupted!r}'
@@ -5226,11 +5248,10 @@ class TestRedispatchIterationLogHygiene:
             task_assignment.task_id, task_assignment.task['title'],
             task_assignment.task['description'], base_commit=main_sha,
         )
-        stale_artifacts.append_iteration_log({
-            'iteration': 1, 'agent': 'implementer', 'source': 'orchestrator',
-            'steps_attempted': ['step-1'], 'steps_completed': ['step-1'],
-            'commit': main_sha, 'summary': 'Completed step-1',
-        })
+        stale_artifacts.append_iteration_entry(ImplementerIteration(
+            iteration=1, steps_attempted=('step-1',), steps_completed=('step-1',),
+            commit=main_sha, summary='Completed step-1',
+        ))
         stale_artifacts.write_false_premise('false', 'the premise', 'ev', 'respec')
 
         # 2. Build a workflow with worktree=None so _setup_worktree_and_artifacts
@@ -5248,13 +5269,14 @@ class TestRedispatchIterationLogHygiene:
 
         # 4. The in-flight log must survive untouched.
         assert workflow.artifacts is not None
-        entries, corrupted = workflow.artifacts.read_iteration_log()
+        entries, corrupted = workflow.artifacts.read_iteration_entries()
         assert corrupted == []
         assert len(entries) == 1, (
             f'Expected the seeded entry to survive a same-base re-dispatch, '
             f'got entries={entries!r}'
         )
-        assert entries[0]['steps_completed'] == ['step-1']
+        assert isinstance(entries[0], ImplementerIteration)
+        assert entries[0].steps_completed == ('step-1',)
         assert workflow.artifacts.read_false_premise() is not None
 
 
@@ -5338,6 +5360,7 @@ class TestRunPrePlanRecovery:
             _json.dumps({
                 'agent': 'implementer', 'iteration': 1,
                 'steps_attempted': ['s1'], 'steps_completed': ['s1'],
+                'source': 'orchestrator',
             }) + '\n'
         )
         (wt / 'pre_plan_recovery.py').write_text('def work():\n    return 42\n')

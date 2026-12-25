@@ -19,7 +19,12 @@ from _mem0_intent_fixtures import (
 
 from fused_memory.backends.llm_token_usage import LlmTokenUsage
 from fused_memory.config.schema import WriteJournalConfig
-from fused_memory.server.grouped_read import PARENT_ID_KEY
+from fused_memory.memory_metadata import (
+    PARENT_ID_KEY,
+    RELATED_NOTE,
+    RelatedNoteReference,
+    stamp_related_note,
+)
 from fused_memory.services.write_journal import (
     OPERATOR_TELEMETRY_QUERY,
     JournaledAdd,
@@ -2962,6 +2967,38 @@ class TestMem0WriteReceipt:
         assert caught.value.write_op_id == 'op-bad'
         assert 'secret body' not in str(caught.value)
         assert isinstance(caught.value, ValueError)
+
+    async def test_a_related_note_reference_reads_back_as_its_earlier_id(self, journal):
+        earlier = str(uuid.uuid4())
+        meta: dict[str, Any] = {}
+        stamp_related_note(meta, RelatedNoteReference(
+            earlier_id=earlier, scope='proj', source_digest='a' * 64,
+            earlier_digest='b' * 64, policy_version='p1',
+        ))
+        intent_id = await seed_mem0_intent(journal, write_op_id='op-ref', metadata=meta)
+        assert await journal.resolve_mem0_intent(
+            intent_id, Mem0IntentStatus.COMPLETED, memory_ids=['m-ref'],
+        )
+
+        receipt = await journal.mem0_receipt('op-ref')
+
+        assert receipt.intents[0].related_earlier_id == earlier
+
+    async def test_an_intent_without_a_reference_reads_none(self, journal):
+        await seed_mem0_intent(journal, write_op_id='op-noref')
+        receipt = await journal.mem0_receipt('op-noref')
+        assert receipt.intents[0].related_earlier_id is None
+
+    async def test_a_malformed_reference_reads_none_and_does_not_raise(self, journal):
+        intent_id = await seed_mem0_intent(
+            journal, write_op_id='op-badref', metadata={RELATED_NOTE: {'earlier_id': 'x'}},
+        )
+        assert await journal.resolve_mem0_intent(
+            intent_id, Mem0IntentStatus.COMPLETED, memory_ids=['m-b'],
+        )
+        receipt = await journal.mem0_receipt('op-badref')
+        assert receipt.intents[0].related_earlier_id is None
+        assert receipt.intents[0].memory_ids == ('m-b',)
 
     async def test_a_receipt_read_on_a_closed_journal_raises(self, tmp_path):
         """Unlike the fire-and-forget writers, an unreadable receipt is not "absent"."""

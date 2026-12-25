@@ -17,7 +17,7 @@ import pytest
 from _invocation_ledger import invocation_rows
 from _invocation_tokens import agent_result_with_tokens
 from shared.account_reserve import WorkClass, WorkKind
-from shared.cli_invoke import invoke_with_cap_retry
+from shared.cli_invoke import AllAccountsCappedException, invoke_with_cap_retry
 from shared.cli_result import AgentResult
 from shared.cost_store import CostStore
 from shared.testing_reserve import ReserveClock, reserve_gate
@@ -281,18 +281,75 @@ class TestIdentity:
 
 
 class FakeInvoke:
-    """Stands in for invoke_with_cap_retry: records each call's kwargs, answers *result*."""
+    """Stands in for invoke_with_cap_retry: records each call's kwargs, answers or raises *result*."""
 
-    def __init__(self, result: AgentResult) -> None:
+    def __init__(self, result: AgentResult | Exception) -> None:
         self.calls: list[dict[str, Any]] = []
         self._result = result
 
     async def __call__(self, **kwargs: Any) -> AgentResult:
         self.calls.append(kwargs)
+        if isinstance(self._result, Exception):
+            raise self._result
         return self._result
 
 
 _ONE_HOLDS = {'verdicts': [{'id': 'c1', 'verdict': 'holds', 'sentence': 'It holds.'}]}
+
+
+def _capped() -> AllAccountsCappedException:
+    return AllAccountsCappedException(
+        retries=3, elapsed_secs=14 * 86400.0, label='overtaken-claim-adjudicator',
+    )
+
+
+class TestACapIsWaitedOutNeverAFailedShard:
+    """Task 14768, Leo's rule (shared/src/shared/cli_invoke.py): a usage cap is
+    waited out by invoke_with_cap_retry with its default patience and is never
+    a failed shard or a ledgered failed judgment; only the 14-day sanity bound
+    ends the run, by propagating."""
+
+    @pytest.mark.asyncio
+    async def test_the_asker_narrows_no_cap_patience(self):
+        invoke = FakeInvoke(AgentResult(success=True, output='', structured_output=_ONE_HOLDS))
+
+        await ClaudeClaimAsker(brief_text='Judge each claim.', invoke=invoke)(
+            ClaimShard(model='opus', items=()),
+        )
+
+        (call,) = invoke.calls
+        assert 'cap_wait_sanity_secs' not in call
+
+    @pytest.mark.asyncio
+    async def test_the_configured_asker_narrows_no_cap_patience(self):
+        invoke = FakeInvoke(AgentResult(success=True, output='', structured_output=_ONE_HOLDS))
+        adjudicator = configured_claim_adjudicator(
+            OvertakenClaimsConfig(shard_size=1), brief_text='Judge each claim.', invoke=invoke,
+        )
+
+        await adjudicator([_task_input(1)])
+
+        (call,) = invoke.calls
+        assert 'cap_wait_sanity_secs' not in call
+
+    @pytest.mark.asyncio
+    async def test_a_cap_propagates_out_of_the_asker(self):
+        ask = ClaudeClaimAsker(brief_text='Judge each claim.', invoke=FakeInvoke(_capped()))
+
+        with pytest.raises(AllAccountsCappedException):
+            await ask(ClaimShard(model='opus', items=()))
+
+    @pytest.mark.asyncio
+    async def test_a_cap_propagates_out_of_the_run_and_raises_no_storm(self):
+        storms: list[dict[str, Any]] = []
+
+        with pytest.raises(AllAccountsCappedException):
+            await _judge(
+                [_task_input(1), _task_input(2)], ScriptedAsker(_capped()),
+                shard_size=1, failure_streak=1, storms=storms,
+            )
+
+        assert storms == []
 
 
 class TestClaudeClaimAsker:

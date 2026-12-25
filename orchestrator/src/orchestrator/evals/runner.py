@@ -584,9 +584,13 @@ async def run_architect_eval(
     ``invoke_architect`` → ``read_reference_diff`` → ``classify_attempt`` →
     ``judge_plan`` (only when judged) → ``assemble_metrics``, over *deps*
     (production defaults, persisting into *store*, or
-    :meth:`ResultStore.packaged` when neither is given). Rationale:
-    docs/plan-scoring-and-judge.md, "The architect cell: invoke, classify,
-    assemble (task 6737)".
+    :meth:`ResultStore.packaged` when neither is given). The cell's one
+    usage gate (*usage_gate*, or one built from *deps*' factory and torn
+    down here) spans the architect and the plan judge, so both ride it.
+    Building it is outside the architect call's harness-error handling, so
+    a ``deps.gate_factory`` that raises propagates and persists no cell.
+    Rationale: docs/plan-scoring-and-judge.md, "The architect cell: invoke,
+    classify, assemble (task 6737)".
 
     The cell's config is built once, by *profile*'s builder (``None``: the
     corpus profile), before a worktree is cut, so a builder's refusal stops
@@ -610,18 +614,21 @@ async def run_architect_eval(
     label = cell_label(task, config)
     logger.info(f'Starting architect eval: {label} (trial {trial})')
     start_ms = int(time.monotonic() * 1000)
-    attempt = await invoke_architect(
-        task, config, deps,
-        build_orch_config=lambda: orch_config,
-        usage_gate=usage_gate,
-        timeout_minutes=timeout_minutes,
-    )
-    reference_diff = await read_reference_diff(task, deps)
-    scoring = classify_attempt(attempt)
-    judgement = (
-        await judge_plan(attempt.plan, reference_diff, task, deps)
-        if scoring is PlanScoring.JUDGE else None
-    )
+    async with owned_usage_gate(
+        usage_gate, orch_config, factory=deps.gate_factory, label=label,
+    ) as gate:
+        attempt = await invoke_architect(
+            task, config, deps,
+            build_orch_config=lambda: orch_config,
+            usage_gate=gate,
+            timeout_minutes=timeout_minutes,
+        )
+        reference_diff = await read_reference_diff(task, deps)
+        scoring = classify_attempt(attempt)
+        judgement = (
+            await judge_plan(attempt.plan, reference_diff, task, deps, usage_gate=gate)
+            if scoring is PlanScoring.JUDGE else None
+        )
     metrics = assemble_metrics(attempt, scoring, judgement)
     wall_clock_ms = int(time.monotonic() * 1000) - start_ms
     result = EvalResult(
@@ -1692,7 +1699,9 @@ class _EvalMcpStub:
     def __init__(self, url: str):
         self.url = url
 
-    def mcp_config_json(self, escalation_url: str | None = None) -> dict:
+    def mcp_config_json(
+        self, escalation_url: str | None = None, *, escalation_identity: str | None = None,
+    ) -> dict:
         return {}
 
 

@@ -38,7 +38,7 @@ _REWRITE = {
     'title': 'Harden the src/app request path',
     'description': 'The request-path follow-ups as one task.',
     'details': '- retry timeout\n- tenant cache key\n- lock release',
-    'files_to_modify': list(_AREA_FILES),
+    'files': list(_AREA_FILES),
     'priority': 'low',
 }
 
@@ -660,7 +660,7 @@ async def test_row_14b_setting_trigger_met_on_the_holder_is_refused(gate: tuple[
     stack, _llm = gate
     _parent, _bundle, holder = await _scenario_one(stack)
 
-    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True})
+    answer = await stack.call('update_task', id=holder, metadata={'trigger_met': True}, metadata_mode='merge')
 
     assert answer.get('error_type') == 'FollowupHolderProtectedError', answer
     metadata = await stack.metadata(holder)

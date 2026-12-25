@@ -26,14 +26,14 @@ from _injected_backends import injected_backends
 from _queued_write_fixtures import insert_raw_row, queued
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
-from fused_memory.middleware import dead_letter_escalator
-from fused_memory.middleware.dead_letter_escalator import (
-    _REPORTED_TO_CALLER,
-    _REPORTED_TO_CALLER_DEFAULT,
-)
 from fused_memory.models.enums import SourceStore
 from fused_memory.models.memory import Mem0WriteState, render_add_memory_message
 from fused_memory.reconciliation.stage_stats import derive_stage_stats
+from fused_memory.services import dead_letter_escalator
+from fused_memory.services.dead_letter_escalator import (
+    _REPORTED_TO_CALLER,
+    _REPORTED_TO_CALLER_DEFAULT,
+)
 from fused_memory.services.overreach_shadow import SIDECAR_FILENAME
 from fused_memory.services.queued_writes import QueueOperation
 from fused_memory.services.write_journal import WriteJournal

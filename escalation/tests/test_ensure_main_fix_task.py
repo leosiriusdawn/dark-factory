@@ -3,7 +3,7 @@
 Task 8795.  The tool is a thin wrapper over ``Harness.ensure_main_fix_task``,
 which routes through the orchestrator's MainFixTaskFiler (its behaviour is
 pinned in orchestrator/tests/test_main_health_fix_owner.py).  Exercised
-through the FastMCP tool registry, as test_clear_verify_host_quarantine.py does.
+through the FastMCP tool registry.
 """
 
 from __future__ import annotations

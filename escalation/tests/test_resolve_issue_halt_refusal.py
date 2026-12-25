@@ -9,18 +9,17 @@ the record itself, used to archive it and unhalt the queue with no human ruling.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Unpack
 
 import pytest
 from _close_refusal_http import (
     STALE,
-    WATCHER_HEADERS,
     level_and_status,
     promote_l2,
     resolve,
     served_queue,
 )
-from _escalation_http import escalation_http_call
+from _escalation_http import WATCHER_CAPABILITY, CapabilityKwargs, escalation_http_call
 from _escalation_seed import seed_cancel_children_residue, seed_escalation
 
 from escalation.authority import COORDINATOR_IDENTITY, EXECUTOR_IDENTITY, ClassSwitch
@@ -56,9 +55,9 @@ async def _promote_alone(base_url: str, member: Escalation, category: str) -> st
 
 
 async def _resolve(
-    base_url: str, escalation_id: str, *, action: str = 'close_only', **headers: str | None,
+    base_url: str, escalation_id: str, *, action: str = 'close_only', **capability: Unpack[CapabilityKwargs],
 ) -> dict[str, Any]:
-    return await resolve(base_url, escalation_id, resolution=_DONE, action=action, **headers)
+    return await resolve(base_url, escalation_id, resolution=_DONE, action=action, **capability)
 
 
 @pytest.mark.defect('followup:4838:halt-owner-l2-autoclose')
@@ -69,7 +68,7 @@ async def test_the_watcher_cannot_stale_close_the_l2_holding_a_halt_record(serve
     halt = _seed_halt(queue)
     l2_id = await _promote_alone(base_url, halt, l2_category)
 
-    result = await _resolve(base_url, l2_id, **WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_CAPABILITY)
 
     assert result.get('code') == _REFUSED, result
     # A halt-category L2 is itself a halt record, so it is named ahead of its cascade member.
@@ -97,7 +96,7 @@ async def test_the_watcher_cannot_archive_the_halt_record_itself(served, action,
     base_url, queue = served
     halt = _seed_halt(queue, category)
 
-    result = await _resolve(base_url, halt.id, action=action, **WATCHER_HEADERS)
+    result = await _resolve(base_url, halt.id, action=action, **WATCHER_CAPABILITY)
 
     assert result.get('code') == _REFUSED, result
     assert level_and_status(queue, halt.id) == (1, 'pending')
@@ -151,7 +150,7 @@ async def test_the_watcher_may_still_park_a_halt_record(served):
     base_url, queue = served
     halt = _seed_halt(queue)
 
-    result = await _resolve(base_url, halt.id, action='park', **WATCHER_HEADERS)
+    result = await _resolve(base_url, halt.id, action='park', **WATCHER_CAPABILITY)
 
     assert 'error' not in result, result
     assert level_and_status(queue, halt.id) == (2, 'pending')
@@ -175,7 +174,7 @@ async def test_the_gate_keys_on_the_halt_categories(served, category):
     ordinary = _seed_halt(queue, category)
     l2_id = await _promote_alone(base_url, ordinary, 'task_failure')
 
-    result = await _resolve(base_url, l2_id, **WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_CAPABILITY)
 
     assert 'error' not in result, result
     assert level_and_status(queue, l2_id)[1] != 'pending'
@@ -188,7 +187,7 @@ async def test_an_already_closed_halt_record_no_longer_blocks_its_l2(served):
     closed = await _resolve(base_url, halt.id)
     assert 'error' not in closed, closed
 
-    result = await _resolve(base_url, l2_id, **WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_CAPABILITY)
 
     assert 'error' not in result, result
     assert level_and_status(queue, l2_id)[1] != 'pending'
@@ -206,7 +205,7 @@ async def test_a_residue_member_is_refused_ahead_of_a_halt_member(served):
         summary='stale subjects: tasks 91001 and 4838',
     )
 
-    result = await _resolve(base_url, l2_id, **WATCHER_HEADERS)
+    result = await _resolve(base_url, l2_id, **WATCHER_CAPABILITY)
 
     assert result.get('code') == _RESIDUE_REFUSED, result
     assert result['cancel_children_residue'] == [{'escalation_id': residue.id, 'task_id': '91001'}]

@@ -157,8 +157,8 @@ class TestWireContract:
         assert wire == {s.value for s in AttemptState}
 
     def test_view_values_validate_into_the_wire_model(self):
-        """No ValidationError is the whole claim; the escalation suite drives the real projection
-        (escalation/tests/test_task_runtime_state_tool.py::TestQueuedWorkFacet)."""
+        """No ValidationError is the whole claim; the ops-tools suite drives the real projection
+        (orchestrator/tests/test_ops_tools.py::TestQueuedWorkFacet)."""
         scene = _Scene()
         view = scene.view()
         assert view is not None

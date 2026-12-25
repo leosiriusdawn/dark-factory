@@ -16,17 +16,20 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import pytest_asyncio
 from _orch_helpers import claimant_row, wire_scheduler_liveness_mock
+from escalation.authority import COORDINATOR_IDENTITY
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
 from orchestrator.fm_retry import FM_NULL_SENTINEL_URL
 from orchestrator.harness import Harness
+from orchestrator.recut_ruling import ruling_on_record, ruling_patch
 
 
 class _StopComposition(Exception):
@@ -139,3 +142,76 @@ async def test_on_loop_resolve_wakes_the_workflow_before_returning(wired):
     queue.resolve(esc.id, 'done')
 
     assert event.is_set()
+
+
+async def _drain(harness: Harness) -> None:
+    while harness._background_tasks:
+        await asyncio.gather(*list(harness._background_tasks))
+
+
+def _cluster(queue: EscalationQueue) -> tuple[Escalation, list[Escalation]]:
+    members = []
+    for task_id in ('M1', 'M2'):
+        member = _l0(queue, task_id)
+        member.level = 1
+        queue.submit(member)
+        members.append(member)
+    l2 = _l0(queue, 'L2')
+    l2.level = 2
+    l2.members = [m.id for m in members]
+    queue.submit(l2)
+    return l2, members
+
+
+def _never_reads(queue: EscalationQueue, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Make ``queue.get`` raise, recording each id the harness tried to read."""
+    reads: list[str] = []
+
+    def raiser(esc_id: str, *_args, **_kwargs):
+        reads.append(esc_id)
+        raise AssertionError(f'the harness read {esc_id} back from the queue')
+
+    monkeypatch.setattr(queue, 'get', raiser)
+    return reads
+
+
+class TestTheHarnessActsOnTheEventAlone:
+    """Boundary row 11: a cascade member is torn down from its event, never a parent read."""
+
+    @pytest.mark.asyncio
+    async def test_members_of_a_parked_l2_are_blocked(self, wired, monkeypatch):
+        harness, queue = wired
+        l2, members = _cluster(queue)
+        reads = _never_reads(queue, monkeypatch)
+
+        queue.park(l2.id, 'held for a human', resolved_by=COORDINATOR_IDENTITY)
+        await _drain(harness)
+
+        for member in members:
+            harness.scheduler.set_task_status.assert_any_await(member.task_id, 'blocked')
+        assert reads == []
+
+    @pytest.mark.asyncio
+    async def test_members_of_a_restart_recut_l2_are_recut_from_the_event(
+        self, wired, monkeypatch,
+    ):
+        harness, queue = wired
+        l2, members = _cluster(queue)
+        reads = _never_reads(queue, monkeypatch)
+
+        stored_l2 = queue.resolve(
+            l2.id, 'cluster ruled: re-cut', resolved_by=COORDINATOR_IDENTITY,
+            resolution_class='actionable', resolution_action='restart', recut=True,
+        )
+        await _drain(harness)
+
+        assert stored_l2 is not None and stored_l2.resolved_at is not None
+        patch = ruling_patch(
+            ruling_on_record(stored_l2.id, stored_l2.resolved_at, now=datetime.now(UTC)),
+        )
+        for member in members:
+            harness.scheduler.update_task.assert_any_await(
+                member.task_id, patch, metadata_mode='merge',
+            )
+            harness.scheduler.set_task_status.assert_any_await(member.task_id, 'pending')
+        assert reads == []

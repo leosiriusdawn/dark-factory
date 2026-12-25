@@ -437,8 +437,7 @@ def test_default_constants_match_orchestrator_config():
     silently diverge from the canonical
     orchestrator.config.{TranscriptArchiveConfig,RetentionConfig} defaults — a
     divergence here would prune against the wrong root/caps. Value equality
-    (not docstring/introspection), mirroring
-    test_drain_check.test_default_fleet_dir_matches_orchestrator_fleet_heartbeat.
+    (not docstring/introspection).
     """
     from orchestrator.config import RetentionConfig, TranscriptArchiveConfig
     from shared.project_layout import agent_transcripts_dir

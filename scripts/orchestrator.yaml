@@ -477,7 +477,7 @@ type_check_command: "uv run --project shared pyright scripts/"
 #
 # Any green run of this form is therefore at least 5562s, so
 # min_budget(S) >= 11100, past the 7200 that ruling D17 caps a leg budget at
-# (tests/scripts/test_module_verify_budgets.py::CENSUS_FLOOR_REFUSAL_CEILING).
+# (scripts/verify_budget_policy.py::CENSUS_FLOOR_REFUSAL_CEILING).
 # No value of this key can cover it, so W and the key below are NOT raised.
 # OPEN GAP, owned by task 13829 (a bound of its own for the serial recovery
 # leg, fleet-wide): until task 13829 lands, ENV_TRANSIENT serial recovery of

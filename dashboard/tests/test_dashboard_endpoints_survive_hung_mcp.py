@@ -121,6 +121,7 @@ def hung_mcp(request, monkeypatch, tmp_path, client):
         task_lookup,
         task_snapshot,
     )
+    from dashboard.data.ttl_cache import CachePolicy, CacheRegistry, install_caches
 
     reached = _hang_task_reads(monkeypatch)
 
@@ -157,7 +158,8 @@ def hung_mcp(request, monkeypatch, tmp_path, client):
         # /prds reads the lineage index of every configured root; the client has one.
         '/api/v2/dashboard/prds': frozenset({(_LINEAGE, config_root)}),
     }
-    monkeypatch.setattr(task_snapshot, 'SNAPSHOT_TTL_SECONDS', 3600.0)
+    # Installed now, after the client's lifespan installed its own registry.
+    install_caches(CacheRegistry.build({'task_snapshot': CachePolicy(ttl_seconds=3600.0)}))
     assert client.portal is not None, 'the warm-up runs inside a live TestClient'
     client.portal.call(
         _warm_snapshot_units,

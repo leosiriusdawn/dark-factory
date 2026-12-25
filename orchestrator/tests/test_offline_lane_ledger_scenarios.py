@@ -233,6 +233,20 @@ async def test_scenario_25_the_legacy_numeric_leg_is_recorded(tmp_path: Path):
         (UNKNOWN_TEST_ID, 'unconfirmable', NUMERIC_UNNAMED_CLEAR),
         (UNKNOWN_TEST_ID, 'unconfirmable', 'numeric_exit'),
     ]
+    assert [_detail(r)['command'] for r in _rows(lane)] == [LEGACY_NUMERIC_COMMAND] * 3
+
+
+@pytest.mark.asyncio
+async def test_scenario_25_every_generic_row_names_its_command(tmp_path: Path):
+    lane = Lane(tmp_path)
+    await lane.red(reproduced=(A,), cleared=(B,))
+    lane.clock.advance(minutes=30)
+
+    await lane.unconfirmable()
+
+    rows = _rows(lane)
+    assert sorted(r.test_id for r in rows) == sorted([A, B, UNKNOWN_TEST_ID])
+    assert [_detail(r)['command'] for r in rows] == [COMMAND] * 3
 
 
 @pytest.mark.asyncio
@@ -333,6 +347,63 @@ async def test_the_lanes_rows_leave_the_merge_gates_report_counters_unchanged(tm
     assert 'offline_lane' in after.call_sites_written
     assert (before.gate_blind_by_call_site['offline_lane'].total, after.gate_blind_by_call_site['offline_lane'].total) == (0, 3)
     assert after.systemic_by_call_site['offline_lane'].peak_distinct_tests == 1
+
+
+# --- a command that names no test tells the ledger nothing (task 14537) ------------------
+
+
+REPORT = LANE_COMMAND.model_copy(update={'names_tests': False})
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_writes_no_row_and_still_files_its_fix_task(tmp_path: Path):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    await lane.unconfirmable()
+    lane.clock.advance(minutes=30)
+
+    effect = await lane.unconfirmable()
+
+    assert _rows(lane) == []
+    assert len(effect.tasks_filed) == 1
+    assert lane.lane_metadata()['nodes'] == [unconfirmable_node(COMMAND)]
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_owes_no_debt_for_a_clear_or_a_recovery(tmp_path: Path):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    effects = [await lane.red(reproduced=(), cleared=(A,))]
+    lane.clock.advance(minutes=30)
+    effects.append(await lane.red())
+    lane.clock.advance(minutes=10)
+
+    effects.append(await lane.green())
+
+    assert _rows(lane) == []
+    assert _due(lane) == []
+    assert [effect.debts_offered for effect in effects] == [()] * 3
+
+
+def _contradictions(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records
+        if r.levelno == logging.WARNING and 'names_tests: false' in r.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_command_naming_no_test_that_names_one_anyway_warns_of_the_contradiction(tmp_path: Path, caplog):
+    lane = Lane(tmp_path, lane_command=REPORT)
+    named_none = Unconfirmable(UnconfirmableReason.DETECT_RED_NAMED_NO_TEST, '1')
+    with caplog.at_level(logging.WARNING, logger='orchestrator.offline_lane_episodes'):
+        await lane.pass_with(HEAD1, named_none, _run('detect', HEAD1, lane.clock(), returncode=1), None)
+        assert _contradictions(caplog) == []
+        lane.clock.advance(minutes=30)
+
+        await lane.red(reproduced=(A,), cleared=(B,))
+
+    (message,) = _contradictions(caplog)
+    assert COMMAND in message and A in message and B in message
+    assert _rows(lane) == []
 
 
 # --- a cleared test owes debt unless an open fix task covers it ---------------------------

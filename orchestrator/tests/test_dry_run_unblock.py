@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from _agent_result_fakes import make_agent_result as _make_agent_result
+from _dispatch_argv import assert_uncalled_builtins_denied
 from _orch_helpers import (
     pydantic_spec,
     skip_role_config_layer,
@@ -29,21 +30,25 @@ from _packaged_defaults import load_packaged_defaults
 from shared.account_reserve import WorkClass, WorkKind, resolve_work_class
 from shared.agent_failure import AgentFailureKind, classify_agent_failure
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import AllAccountsCappedException
+from shared.cli_invoke import DEFAULT_CAP_WAIT_SANITY_SECS, AllAccountsCappedException, RetryClock
 from shared.cli_result import AgentResult, SubprocessResult
 from shared.config_dir import TaskConfigDir
 from shared.invocation_outcome import CapHit
+from shared.mcp_tool_catalogue import MCP_TOOL_CATALOGUE
 from shared.process_cost import ProcessCostBasis
 from shared.testing import make_gate_mock
 from shared.testing_elision import ends_in_elided
+from shared.testing_retry_clock import fake_retry_clock
 from shared.usage_gate import AccountVerdict, Decision
 
 from orchestrator.agents import sandbox_dispatch
 from orchestrator.agents.invoke import invoke_agent
 from orchestrator.agents.lane_task_guidance import UNLINKED_TASK_STATE_GUIDANCE
+from orchestrator.agents.tool_surface import named_surfaces
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import OrchestratorConfig, TranscriptArchiveConfig
 from orchestrator.dry_run_unblock import _TASK_EMPTY_STATE, _TASK_UNAVAILABLE_STATE
+from orchestrator.mcp_lifecycle import ESCALATION_IDENTITY_ENV
 from orchestrator.scheduler import Scheduler
 from orchestrator.task_priority import TaskPriority
 from orchestrator.triage_text import PASSAGE_CHARS
@@ -188,22 +193,22 @@ def _init_git_repo(path) -> str:
 
 
 def _assert_one_proposal_persist(scheduler) -> None:
-    """Assert exactly one dry_run_proposals persist (``append=True``) update_task.
+    """Assert exactly one dry_run_proposals persist (``metadata_mode='additive'``) update_task.
 
     task η: run_dry_run_unblock now resolves its route through
     resolve_and_record_route, which mirrors ``metadata.routing`` via a SECOND
     ``scheduler.update_task(metadata_mode='merge')`` call at resolution time —
     so ``update_task`` is no longer awaited exactly once.  These tests pin that
-    the proposal was persisted exactly once; filter to the ``append=True``
+    the proposal was persisted exactly once; filter to the ``'additive'``
     persist call rather than asserting a single total await (the routing-mirror
     call is exercised in test_out_of_band_routing.py).
     """
     persist_calls = [
         c for c in scheduler.update_task.call_args_list
-        if c.kwargs.get('append') is True
+        if c.kwargs.get('metadata_mode') == 'additive'
     ]
     assert len(persist_calls) == 1, (
-        f'expected exactly one dry_run_proposals persist (append=True) '
+        f"expected exactly one dry_run_proposals persist (metadata_mode='additive') "
         f'update_task call; got {len(persist_calls)} '
         f'(all: {scheduler.update_task.call_args_list})'
     )
@@ -242,12 +247,12 @@ class TestHappyPath:
                 config=_make_config(),
             )
 
-        # scheduler.update_task called once with append=True
+        # scheduler.update_task called once with metadata_mode='additive'
         _assert_one_proposal_persist(scheduler)
         call_args = scheduler.update_task.call_args
         assert call_args.args[0] == '42'
         metadata_arg = call_args.args[1]
-        assert call_args.kwargs.get('append') is True
+        assert call_args.kwargs.get('metadata_mode') == 'additive'
 
         # entry shape
         proposals = metadata_arg['dry_run_proposals']
@@ -273,9 +278,13 @@ class TestHappyPath:
         assert 'mcp__fused-memory__update_task' in disallowed
 
 
-class TestDryRunSkillDenied:
+class TestDryRunSkillNotGranted:
+    """Skill is never pre-granted; its deny rides on the spawn argv
+    (TestInvestigationPermissionEnvelope), since invoke_agent denies the
+    uncalled built-ins for every spawn (task 14135)."""
+
     @pytest.mark.asyncio
-    async def test_dry_run_invocation_denies_skill_tool(self, tmp_path):
+    async def test_dry_run_invocation_never_grants_skill_tool(self, tmp_path):
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
         agent_result = _make_agent_result(structured_output={
@@ -299,7 +308,6 @@ class TestDryRunSkillDenied:
             )
 
         invoke_kwargs = mock_invoke.call_args.kwargs
-        assert 'Skill' in invoke_kwargs['disallowed_tools']
         granted = [
             t for t in invoke_kwargs['allowed_tools']
             if t == 'Skill' or t.startswith('Skill(')
@@ -692,10 +700,10 @@ class TestShaStamping:
                 config=_make_config(),
             )
 
-        # Find the append=True call (forward-compatible: step-6 adds append=False trim call)
+        # Find the 'additive' persist call (the 'merge' trim write follows it)
         append_call = next(
             c for c in scheduler.update_task.call_args_list
-            if c.kwargs.get('append') is True
+            if c.kwargs.get('metadata_mode') == 'additive'
         )
         entry = append_call.args[1]['dry_run_proposals'][0]
 
@@ -736,7 +744,7 @@ class TestShaStamping:
 
         append_call = next(
             c for c in scheduler.update_task.call_args_list
-            if c.kwargs.get('append') is True
+            if c.kwargs.get('metadata_mode') == 'additive'
         )
         entry = append_call.args[1]['dry_run_proposals'][0]
 
@@ -913,11 +921,9 @@ class _RecordingScheduler:
     Mirrors the #1827 metadata_mode contract:
     - metadata_mode='additive': recursive list-union, dict-recursive, scalar OLD-wins.
       Extends dry_run_proposals list and updates other keys.
-    - metadata_mode='merge' (default/no-append): shallow last-write-wins.
+    - metadata_mode='merge': shallow last-write-wins.
       Supplied keys overwrite wholesale; omitted keys are preserved.
     - metadata_mode='replace': whole-blob overwrite.
-
-    Legacy append kwarg accepted for back-compat: append=True → additive behaviour.
 
     get_task: returns {'metadata': <current blob>}.
     Tracks all update_task calls for assertion.
@@ -927,29 +933,20 @@ class _RecordingScheduler:
         self._meta: dict = dict(initial_metadata)
         self.update_task_calls: list[dict] = []
 
-    async def update_task(self, task_id, metadata, *, append=False, metadata_mode=None):
+    async def update_task(self, task_id, metadata, *, metadata_mode):
         self.update_task_calls.append({
             'task_id': task_id,
             'metadata': metadata,
-            'append': append,
             'metadata_mode': metadata_mode,
         })
-        # Resolve effective mode: metadata_mode > append True→additive > default merge
-        if metadata_mode is not None:
-            effective = metadata_mode
-        elif append:
-            effective = 'additive'
-        else:
-            effective = 'merge'
-
-        if effective == 'additive':
+        if metadata_mode == 'additive':
             # List-union, scalar overwrite (simplified — fake only needs list-union)
             for key, value in metadata.items():
                 if key in self._meta and isinstance(self._meta[key], list) and isinstance(value, list):
                     self._meta[key] = self._meta[key] + value
                 else:
                     self._meta[key] = value
-        elif effective == 'replace':
+        elif metadata_mode == 'replace':
             self._meta = dict(metadata)
         else:
             # merge: shallow last-write-wins (supplied keys overwrite, omitted preserved)
@@ -1025,10 +1022,10 @@ class TestKeepLastNTrim:
             'files sibling key must survive trim'
         )
 
-        # At least one update_task call was made with append=False (the RMW trim write)
-        rmw_calls = [c for c in scheduler.update_task_calls if not c['append']]
+        # At least one update_task call was a 'merge' write (the RMW trim write)
+        rmw_calls = [c for c in scheduler.update_task_calls if c['metadata_mode'] == 'merge']
         assert len(rmw_calls) >= 1, (
-            'Expected at least one update_task(append=False) trim write, got none'
+            "Expected at least one update_task(metadata_mode='merge') trim write, got none"
         )
         # The trim write must carry the full blob (including sibling keys)
         trim_call = rmw_calls[-1]
@@ -1050,10 +1047,6 @@ class TestDryRunWireMode:
 
     Uses a REAL Scheduler with monkeypatched mcp_call so we capture the raw
     MCP arguments exactly as they'll be received by fused-memory.
-
-    RED today: proposal call forwards 'append' key instead of metadata_mode;
-    trim call forwards nothing (no metadata_mode).
-    GREEN after step-5 impl (scheduler.py update_task gains metadata_mode).
     """
 
     @pytest.mark.asyncio
@@ -1146,7 +1139,7 @@ class TestDryRunWireMode:
             f'(all calls: {[p.get("name") for p in captured_payloads]})'
         )
 
-        # First update_task call is the proposal persist (append=True → additive).
+        # First update_task call is the proposal persist ('additive').
         proposal_args = update_calls[0]['arguments']
         assert proposal_args.get('metadata_mode') == 'additive', (
             f"Proposal persist must forward metadata_mode='additive'; got: {proposal_args}"
@@ -1155,7 +1148,7 @@ class TestDryRunWireMode:
             f"'append' must not appear on the wire for proposal persist; got: {proposal_args}"
         )
 
-        # Second update_task call is the trim write (append=False/omitted → merge).
+        # Second update_task call is the trim write ('merge').
         trim_args = update_calls[1]['arguments']
         assert trim_args.get('metadata_mode') == 'merge', (
             f"Trim write must forward metadata_mode='merge'; got: {trim_args}"
@@ -1580,8 +1573,9 @@ class TestDryRunResilienceScaffolding:
     @pytest.mark.asyncio
     async def test_cap_policy_wiring_forwards_usage_gate_and_cost_store(self, tmp_path):
         """invoke_with_cap_retry receives usage_gate/cost_store, a
-        TaskConfigDir, the 1800s cap-wait sanity override, role='unblock_auto',
-        invoke_fn=invoke_agent, and a session_id kwarg.
+        TaskConfigDir, role='unblock_auto', invoke_fn=invoke_agent and a
+        session_id kwarg, and no cap-wait override: the investigation takes the
+        shared default cap patience (task 14772).
         """
         from orchestrator.dry_run_unblock import invoke_agent as real_invoke_agent
         from orchestrator.dry_run_unblock import run_dry_run_unblock
@@ -1620,11 +1614,44 @@ class TestDryRunResilienceScaffolding:
         assert call_kwargs.get('usage_gate') is usage_gate_sentinel
         assert call_kwargs.get('cost_store') is cost_store_sentinel
         assert isinstance(call_kwargs.get('config_dir'), TaskConfigDir)
-        assert call_kwargs.get('cap_wait_sanity_secs') == 1800
+        assert 'cap_wait_sanity_secs' not in call_kwargs
         assert call_kwargs.get('role') == 'unblock_auto'
         assert call_kwargs.get('invoke_fn') is real_invoke_agent
         session_id_arg = call_kwargs.get('session_id')
         assert isinstance(session_id_arg, str) and session_id_arg
+
+    @pytest.mark.asyncio
+    async def test_env_names_its_escalation_identity_beside_the_investigation_keys(self, tmp_path):
+        """The dry run builds no escalation entry, but its worktree's ambient
+        .mcp.json does, so its env names the investigator (task 9817, row 26a)."""
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        agent_result = _make_agent_result(structured_output={
+            'proposal_text': 'Rebase on main and rerun verify',
+            'risk_label': 'low',
+            'files_referenced': [],
+        })
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+
+        with patch(
+            'orchestrator.dry_run_unblock.invoke_with_cap_retry',
+            new=AsyncMock(return_value=agent_result),
+        ) as mock_cap_retry:
+            await run_dry_run_unblock(
+                task_id='2101',
+                worktree=str(tmp_path),
+                reason='verify exhausted',
+                detail='',
+                scheduler=scheduler,
+                mcp=MagicMock(),
+                config=_make_config(),
+            )
+
+        env = mock_cap_retry.call_args.kwargs['env_overrides']
+        assert env[ESCALATION_IDENTITY_ENV] == 'claude-task-2101-unblock_auto'
+        assert env['CLAUDE_CODE_FORCE_SESSION_PERSISTENCE'] == '1'
+        assert env['DISABLE_AUTO_COMPACT'] == '1'
 
 
 # ---------------------------------------------------------------------------
@@ -1794,8 +1821,8 @@ class TestDryRunFreshRetry:
 # ---------------------------------------------------------------------------
 
 class TestDryRunCapExhaustion:
-    """AllAccountsCappedException (raised by invoke_with_cap_retry when the
-    1800s cap-wait sanity bound is exceeded) is caught and converted into a
+    """AllAccountsCappedException (raised by invoke_with_cap_retry when its
+    cap patience is spent) is caught and converted into a
     retryable 'infra_failure' proposal entry — it must NOT propagate out of
     run_dry_run_unblock, and must NOT be written as the terminal
     'investigation_failed' shape (which would disable B3 auto-retry).
@@ -1928,7 +1955,7 @@ class TestDryRunConfigDirPreserve:
 
 
 # ---------------------------------------------------------------------------
-# task 2021 amendment: pin the 1800s cap-wait bound to REAL loop behavior
+# task 2021 amendment: a spent shared default cap patience, through the REAL loop
 # ---------------------------------------------------------------------------
 
 class _ForcedCapSlot:
@@ -1977,36 +2004,26 @@ class _ForcedCapUsageGate:
 class TestDryRunCapExhaustionRealLoop:
     """End-to-end: a fake usage_gate that always reports a cap hit drives the
     real invoke_with_cap_retry cap-wait loop, which raises
-    AllAccountsCappedException once elapsed time exceeds the sanity bound.
-    Pins _DRY_RUN_CAP_WAIT_SANITY_SECS to actual loop behavior rather than a
-    patched sentinel (TestDryRunCapExhaustion covers the entry-shape
-    conversion in isolation).
+    AllAccountsCappedException once the shared default cap patience is spent
+    (TestDryRunCapExhaustion covers the entry-shape conversion in isolation).
     """
 
     @pytest.mark.asyncio
-    async def test_forced_cap_hit_raises_and_converts_to_infra_failure(
-        self, tmp_path, monkeypatch,
-    ):
-        from orchestrator import dry_run_unblock
+    async def test_forced_cap_hit_raises_and_converts_to_infra_failure(self, tmp_path):
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
-        # A negative sanity bound guarantees `elapsed > cap_wait_sanity_secs`
-        # trips on the very first cap hit regardless of actual wall-clock
-        # jitter, so the test doesn't need to wait out the real 1800s (or
-        # even the 5s base cooldown — the sanity check raises before the
-        # loop ever reaches `await asyncio.sleep(cooldown)`).
-        monkeypatch.setattr(dry_run_unblock, '_DRY_RUN_CAP_WAIT_SANITY_SECS', -1.0)
-
+        fake, clock = fake_retry_clock()
         agent_result = _make_agent_result(success=False, subtype='error_rate_limit')
+
+        async def outlasting_the_patience(**_kwargs):
+            fake.advance(DEFAULT_CAP_WAIT_SANITY_SECS + 1)
+            return agent_result
 
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
 
         gate = _ForcedCapUsageGate()
-        with patch(
-            'orchestrator.dry_run_unblock.invoke_agent',
-            new=AsyncMock(return_value=agent_result),
-        ):
+        with patch('orchestrator.dry_run_unblock.invoke_agent', new=outlasting_the_patience):
             await run_dry_run_unblock(
                 task_id='2400',
                 worktree=str(tmp_path),
@@ -2016,6 +2033,7 @@ class TestDryRunCapExhaustionRealLoop:
                 mcp=MagicMock(),
                 config=_make_config(),
                 usage_gate=gate,
+                retry_clock=clock,
             )
 
         assert gate.work_classes
@@ -2102,26 +2120,39 @@ class TestReserveWorkClass:
         assert (declared.kind, declared.tier) == (WorkKind.TASK, 'medium')
 
 
-class TestFrozenPoolInvestigationIsBounded:
-    """A pool frozen BEFORE the investigation starts used to park it in the
-    gate until a reset, out of reach of ``_DRY_RUN_CAP_WAIT_SANITY_SECS``."""
+def _patience_spent_after_the_first_reading() -> RetryClock:
+    """A retry clock whose first reading starts the patience and every later one is past it.
+
+    invoke_with_cap_retry reads it once at its start, then hands the gate
+    ``max_wait_secs = deadline - now``, which this clock makes 0.
+    """
+    readings = iter([0.0])
+
+    def monotonic() -> float:
+        return next(readings, DEFAULT_CAP_WAIT_SANITY_SECS + 1)
+
+    fake, _ = fake_retry_clock()
+    return RetryClock(monotonic=monotonic, sleep=fake.async_sleep)
+
+
+class TestSpentParkNamesTheFrozenPool:
+    """A patience spent parked on a frozen pool names which accounts froze it."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(('freezing_outcome', 'named', 'unnamed'), [
         pytest.param('cap', 'capped: only', 'auth-failed: only', id='capped'),
         pytest.param('auth', 'auth-failed: only', 'all accounts capped', id='auth_failed'),
     ])
-    async def test_a_pool_frozen_at_spawn_writes_infra_failure_within_the_bound(
-        self, tmp_path, monkeypatch, freezing_outcome, named, unnamed,
+    async def test_a_spent_park_writes_infra_failure_naming_the_frozen_accounts(
+        self, tmp_path, freezing_outcome, named, unnamed,
     ):
-        from datetime import UTC, datetime, timedelta
+        from datetime import UTC, timedelta
 
         from _orch_helpers import build_usage_gate
         from shared.account_state import AccountPhase
         from shared.config_models import AccountConfig
         from shared.testing import drive_to
 
-        from orchestrator import dry_run_unblock
         from orchestrator.dry_run_unblock import run_dry_run_unblock
 
         gate = build_usage_gate(
@@ -2133,25 +2164,22 @@ class TestFrozenPoolInvestigationIsBounded:
         else:
             drive_to(gate, 'only', AccountPhase.AUTH_FAILED)
         assert gate.is_paused, 'fixture must freeze the pool before the investigation starts'
-        monkeypatch.setattr(dry_run_unblock, '_DRY_RUN_CAP_WAIT_SANITY_SECS', 0.2)
         scheduler = MagicMock()
         scheduler.update_task = AsyncMock(return_value=True)
         mock_invoke = AsyncMock(return_value=_make_agent_result())
 
         try:
             with patch('orchestrator.dry_run_unblock.invoke_agent', new=mock_invoke):
-                await asyncio.wait_for(
-                    run_dry_run_unblock(
-                        task_id='4002',
-                        worktree=str(tmp_path),
-                        reason='verify exhausted',
-                        detail='',
-                        scheduler=scheduler,
-                        mcp=MagicMock(),
-                        config=_make_config(),
-                        usage_gate=gate,
-                    ),
-                    5.0,
+                await run_dry_run_unblock(
+                    task_id='4002',
+                    worktree=str(tmp_path),
+                    reason='verify exhausted',
+                    detail='',
+                    scheduler=scheduler,
+                    mcp=MagicMock(),
+                    config=_make_config(),
+                    usage_gate=gate,
+                    retry_clock=_patience_spent_after_the_first_reading(),
                 )
         finally:
             await gate.shutdown()
@@ -2163,6 +2191,58 @@ class TestFrozenPoolInvestigationIsBounded:
         assert entry['risk_label'] == 'human-review-required', entry
         assert named in entry['proposal_text'], entry
         assert unnamed not in entry['proposal_text'].lower(), entry
+
+
+class TestCapStormIsWaitedOut:
+    """Leo's 2026-12-20 rule (task 14766): a cap is waited out, never recorded
+    as a failure, so a cap storm ends in the investigation's real proposal."""
+
+    @pytest.mark.asyncio
+    async def test_a_cap_storm_longer_than_thirty_minutes_ends_in_the_real_proposal(
+        self, tmp_path,
+    ):
+        from orchestrator.dry_run_unblock import run_dry_run_unblock
+
+        fake, clock = fake_retry_clock()
+        gate = make_gate_mock(
+            account_count=1,
+            verdicts=[AccountVerdict.CAPPED] * 13 + [AccountVerdict.SERVED],
+        )
+        capped = [
+            _make_agent_result(success=False, output=REAL_CLI_CAP_HIT_MESSAGES[0])
+            for _ in range(13)
+        ]
+        proposal = _make_agent_result(structured_output={
+            'proposal_text': 'Rebase on main', 'risk_label': 'low', 'files_referenced': [],
+        })
+        scheduler = MagicMock()
+        scheduler.update_task = AsyncMock(return_value=True)
+
+        with patch(
+            'orchestrator.dry_run_unblock.invoke_agent',
+            new=AsyncMock(side_effect=[*capped, proposal]),
+        ):
+            await run_dry_run_unblock(
+                task_id='4003',
+                worktree=str(tmp_path),
+                reason='verify exhausted',
+                detail='',
+                scheduler=scheduler,
+                mcp=MagicMock(),
+                config=_make_config(),
+                usage_gate=gate,
+                retry_clock=clock,
+            )
+
+        assert sum(fake.sleeps) > 1800, (
+            f'precondition: the storm must outlast the old 1800 s bound; '
+            f'slept {sum(fake.sleeps)} s'
+        )
+        _assert_one_proposal_persist(scheduler)
+        entry = scheduler.update_task.call_args.args[1]['dry_run_proposals'][0]
+        assert entry.get('status') != 'infra_failure', entry
+        assert entry['risk_label'] == 'low', entry
+        assert entry['proposal_text'] == 'Rebase on main', entry
 
 
 class TestCapHitRetriesFresh:
@@ -2455,7 +2535,7 @@ def _archive_enc_of(path: Path, archive_root: Path):
     installed nowhere and is not on orchestrator's pytest pythonpath, so reuse
     the guarded sys.path insertion idiom of the other cross-package consumers
     (shared/tests/toolcall_markup_corpus_extract.py:86-94). No layering cycle:
-    inventory.py is stdlib-only and imports nothing first-party.
+    inventory.py imports only the stdlib and stdlib-only shared leaves.
     """
     import sys
 
@@ -3060,7 +3140,7 @@ class TestPromptCarriesTaskContext:
 # ---------------------------------------------------------------------------
 
 def _persisted_entry(scheduler):
-    """The proposal entry from the ``append=True`` persist call.
+    """The proposal entry from the ``metadata_mode='additive'`` persist call.
 
     Filtered rather than read off the last call: route resolution mirrors
     ``metadata.routing`` through a SECOND ``update_task``, and the trim write
@@ -3068,7 +3148,7 @@ def _persisted_entry(scheduler):
     """
     persists = [
         c for c in scheduler.update_task.call_args_list
-        if c.kwargs.get('append') is True
+        if c.kwargs.get('metadata_mode') == 'additive'
     ]
     assert len(persists) == 1, (
         f'expected exactly one persist call; got {scheduler.update_task.call_args_list}'
@@ -3466,6 +3546,35 @@ class TestInvestigationPermissionEnvelope:
         assert argv[argv.index('--permission-mode') + 1] == 'dontAsk', argv
 
     @pytest.mark.asyncio
+    async def test_the_uncalled_builtins_are_denied_but_glob_is_granted(self, tmp_path):
+        """PRD plans/tool-surface-slimming-prd.md §5 'Investigator spawn': the
+        six uncalled built-ins are denied together, and Glob stays usable
+        (83 of 305 investigator sessions called it)."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+
+        assert_uncalled_builtins_denied(argv, 'unblock_auto')
+        assert 'Glob' not in _flag_values(argv, '--disallowed-tools')
+        assert 'Glob' in _flag_values(argv, '--allowed-tools')
+
+    @pytest.mark.asyncio
+    async def test_every_catalogue_tool_outside_the_allow_list_is_denied(self, tmp_path):
+        """Task 14137: the investigator's allow list is its visible set."""
+        argv, _ = await _capture_investigation_spawn(tmp_path)
+        denied = set(_flag_values(argv, '--disallowed-tools'))
+
+        visible = named_surfaces()['investigator']
+        expected = {t for t in MCP_TOOL_CATALOGUE.tool_ids if t not in visible}
+        missing = sorted(expected - denied)
+        assert not missing, f'investigator spawn does not deny {missing}'
+        assert 'mcp__fused-memory__list_tickets' in denied
+        assert 'mcp__escalation__resolve_issue' in denied
+        for kept in (
+            'mcp__fused-memory__search', 'mcp__fused-memory__get_task',
+            'mcp__fused-memory__get_tasks', 'Glob',
+        ):
+            assert kept not in denied, kept
+
+    @pytest.mark.asyncio
     async def test_every_builtin_file_writing_tool_is_denied(self, tmp_path):
         argv, _ = await _capture_investigation_spawn(tmp_path)
 
@@ -3857,12 +3966,12 @@ class _ReaffirmRejectingScheduler(_RecordingScheduler):
 
     reject_reaffirm = False
 
-    async def update_task(self, task_id, metadata, *, append=False, metadata_mode=None):
-        is_rewrite = metadata_mode is None and not append and 'dry_run_proposals' in metadata
+    async def update_task(self, task_id, metadata, *, metadata_mode):
+        is_rewrite = metadata_mode == 'merge' and 'dry_run_proposals' in metadata
         if self.reject_reaffirm and is_rewrite:
             raise RuntimeError('scheduler rejected the re-stamp')
-        return await super().update_task(
-            task_id, metadata, append=append, metadata_mode=metadata_mode,
+        await super().update_task(
+            task_id, metadata, metadata_mode=metadata_mode,
         )
 
 

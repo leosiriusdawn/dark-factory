@@ -17,7 +17,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from _curator_fake import FakeCurator
-from _merge_lane_fakes import lane_scene_config
+from _merge_lane_fakes import FakeVerifier, lane_scene_config
 from _workflow_helpers import (
     AgentStub,
     FakeBriefing,
@@ -201,7 +201,9 @@ class RouterRun:
         self._merge_queue: asyncio.Queue = merge_queue if merge_queue is not None else asyncio.Queue()
         self._merge_worker = None
         if merge_queue is None:
-            self._merge_worker = MergeLane(self._git_ops, self._merge_queue)
+            self._merge_worker = MergeLane(
+                self._git_ops, self._merge_queue, verifier=FakeVerifier(),
+            )
             asyncio.create_task(self._merge_worker.run(), name='test-merge-worker')
         self._monkeypatch = monkeypatch
         monkeypatch.setattr('orchestrator.workflow.invoke_agent', reviewer.invoke_agent)

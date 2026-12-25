@@ -16,13 +16,13 @@ import copy
 import dataclasses
 import json
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
-from _dashboard_helpers import mcp_init_response, mcp_notify_response, mcp_tool_response
+from _boundary_payloads import MERGE_QUEUE_CHAIN_REPLY
+from _dashboard_helpers import PerPortMcpHandler, escalation_urls
 
 from dashboard.data.datum import Datum, DatumState
 from dashboard.data.merge_chains import (
@@ -38,11 +38,7 @@ from dashboard.data.merge_queue import (
     resolve_verifying_now,
 )
 
-FIXTURE_PATH = (
-    Path(__file__).resolve().parents[2]
-    / 'shared' / 'tests' / 'fixtures' / 'merge_queue_snapshot_chain.json'
-)
-FIXTURE: dict[str, Any] = json.loads(FIXTURE_PATH.read_text())
+FIXTURE: dict[str, Any] = MERGE_QUEUE_CHAIN_REPLY
 
 
 def _reply() -> dict[str, Any]:
@@ -328,49 +324,23 @@ class TestToWire:
 NOW = datetime(2026, 12, 20, 7, 47, 30, tzinfo=UTC)
 
 
-class _PerPortHandler:
-    """Mock MCP server per port: *replies* answers get_merge_queue, *fail_ports* refuse."""
-
-    def __init__(self, replies: dict[int, dict], *, fail_ports: frozenset[int] = frozenset()):
-        self.replies = replies
-        self.fail_ports = fail_ports
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        port = request.url.port
-        assert port is not None
-        if port in self.fail_ports:
-            raise httpx.ConnectError('refused')
-        body = json.loads(request.content)
-        method = body.get('method', '')
-        request_id = body.get('id', 1)
-        if method == 'initialize':
-            return mcp_init_response(request_id)
-        if method.startswith('notifications/'):
-            return mcp_notify_response()
-        return mcp_tool_response(self.replies[port], request_id)
-
-
 @pytest.fixture()
 def _clean_sessions():
-    from dashboard.data.memory import reset_sessions
+    from dashboard.data.mcp_client import reset_sessions
     reset_sessions()
     yield
     reset_sessions()
 
 
-def _urls(*ports: int) -> dict[str, str]:
-    return {f'proj{port}': f'http://127.0.0.1:{port}/mcp' for port in ports}
-
-
-async def _probe(handler: _PerPortHandler, *ports: int) -> dict[str, dict]:
+async def _probe(handler: PerPortMcpHandler, *ports: int) -> dict[str, dict]:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        return await fetch_live_merge_queues(client, _urls(*ports), now=NOW)
+        return await fetch_live_merge_queues(client, escalation_urls(*ports), now=NOW)
 
 
 @pytest.mark.usefixtures('_clean_sessions')
 class TestTheProbeStampsTheReading:
     async def test_a_reachable_reply_is_fresh_at_the_passed_instant(self):
-        result = await _probe(_PerPortHandler({8611: _reply()}), 8611)
+        result = await _probe(PerPortMcpHandler(replies={8611: _reply()}), 8611)
 
         assert result['proj8611']['verifying_now'] == Datum(
             project_verifying_now(FIXTURE), NOW, DatumState.FRESH, None,
@@ -379,7 +349,7 @@ class TestTheProbeStampsTheReading:
 
     async def test_a_refused_probe_is_unknown_with_its_error(self):
         """L4, probe half: the probe's own error is the reason."""
-        result = await _probe(_PerPortHandler({}, fail_ports=frozenset({8612})), 8612)
+        result = await _probe(PerPortMcpHandler(fail_ports={8612}), 8612)
 
         live = result['proj8612']
         datum = live['verifying_now']
@@ -391,7 +361,7 @@ class TestTheProbeStampsTheReading:
 
     async def test_a_tool_error_is_unknown_with_that_error(self):
         result = await _probe(
-            _PerPortHandler({8613: {'error': 'no merge worker attached'}}), 8613,
+            PerPortMcpHandler(replies={8613: {'error': 'no merge worker attached'}}), 8613,
         )
 
         datum = result['proj8613']['verifying_now']
@@ -403,7 +373,7 @@ class TestTheProbeStampsTheReading:
         reply = _reply()
         del reply['restart_drain']
 
-        result = await _probe(_PerPortHandler({8614: reply}), 8614)
+        result = await _probe(PerPortMcpHandler(replies={8614: reply}), 8614)
 
         live = result['proj8614']
         assert live['reachable'] is True
@@ -415,7 +385,7 @@ class TestTheProbeStampsTheReading:
         reply = _reply()
         _verify_wire(reply)['started_ts'] = 'x'
 
-        result = await _probe(_PerPortHandler({8615: reply}), 8615)
+        result = await _probe(PerPortMcpHandler(replies={8615: reply}), 8615)
 
         live = result['proj8615']
         assert live['reachable'] is True
@@ -428,7 +398,7 @@ class TestTheProbeStampsTheReading:
     async def test_one_label_refused_and_one_answering(self):
         """L8, probe half: each label reads its own probe."""
         result = await _probe(
-            _PerPortHandler({8617: _reply()}, fail_ports=frozenset({8616})), 8616, 8617,
+            PerPortMcpHandler(replies={8617: _reply()}, fail_ports=frozenset({8616})), 8616, 8617,
         )
 
         refused, answering = result['proj8616'], result['proj8617']
@@ -441,7 +411,7 @@ class TestTheProbeStampsTheReading:
 @pytest.mark.usefixtures('_clean_sessions')
 class TestResolveVerifyingNow:
     async def test_a_label_with_no_probe_is_unknown_naming_it(self):
-        live_map = await _probe(_PerPortHandler({8618: _reply()}), 8618)
+        live_map = await _probe(PerPortMcpHandler(replies={8618: _reply()}), 8618)
 
         datum = resolve_verifying_now('nolabel', live_map)
 
@@ -451,14 +421,14 @@ class TestResolveVerifyingNow:
 
     async def test_no_probe_reads_as_the_in_queue_count_reads_it(self):
         # One absent probe, one wording: both readings of it say the same.
-        live_map = await _probe(_PerPortHandler({8618: _reply()}), 8618)
+        live_map = await _probe(PerPortMcpHandler(replies={8618: _reply()}), 8618)
 
         in_queue = resolve_active('nolabel', live_map, {}, now=NOW).in_queue
 
         assert resolve_verifying_now('nolabel', live_map).reason == in_queue.reason
 
     async def test_a_probed_label_reads_its_probe(self):
-        live_map = await _probe(_PerPortHandler({8619: _reply()}), 8619)
+        live_map = await _probe(PerPortMcpHandler(replies={8619: _reply()}), 8619)
 
         assert resolve_verifying_now('proj8619', live_map) is live_map['proj8619']['verifying_now']
 
@@ -470,23 +440,15 @@ class TestResolveVerifyingNow:
 _REFUSED_PORT, _ANSWERING_PORT = 8621, 8622
 
 
-async def _route_handler(request: httpx.Request) -> httpx.Response:
+def _route_handler() -> PerPortMcpHandler:
     """p1 refuses; p2 answers get_merge_queue with the fixture and its halt status."""
-    if request.url.port != _ANSWERING_PORT:
-        raise httpx.ConnectError('refused')
-    body = json.loads(request.content)
-    method = body.get('method', '')
-    request_id = body.get('id', 1)
-    if method == 'initialize':
-        return mcp_init_response(request_id)
-    if method.startswith('notifications/'):
-        return mcp_notify_response()
-    tool = body['params']['name']
-    if tool == 'get_merge_queue':
-        return mcp_tool_response(_reply(), request_id)
-    if tool == 'get_merge_halt_status':
-        return mcp_tool_response({'wired': True, 'halted': False}, request_id)
-    raise httpx.ConnectError(f'refused: unexpected tool {tool!r}')
+    return PerPortMcpHandler(
+        tool_replies={
+            (_ANSWERING_PORT, 'get_merge_queue'): _reply(),
+            (_ANSWERING_PORT, 'get_merge_halt_status'): {'wired': True, 'halted': False},
+        },
+        fail_ports={_REFUSED_PORT},
+    )
 
 
 @pytest.mark.usefixtures('_clean_sessions')
@@ -501,7 +463,7 @@ def test_the_route_serves_each_labels_own_reading(client, tmp_path, monkeypatch)
         label_a: f'http://127.0.0.1:{_REFUSED_PORT}/mcp',
         label_b: f'http://127.0.0.1:{_ANSWERING_PORT}/mcp',
     })
-    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_route_handler))
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_route_handler()))
     monkeypatch.setattr(client.app.state, 'http_client', mock_client)
     try:
         with patch('dashboard.api.merge_queue.lookup_tasks', new=AsyncMock(return_value={})):

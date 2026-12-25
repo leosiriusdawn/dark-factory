@@ -45,8 +45,10 @@ from _process_tree_fakes import claude_process_tree
 from _t3_catalogue import CODEX_PROVIDER, NEON_LEVELS, NON_CLAUDE_EFFORT_PROVIDERS
 from _t3_host_isolation import path_without_t3, write_server_runtime
 from shared.process_identity import ProcessIdentity
+from shared.session import reaper as session_reaper
+from shared.session import records as session_records
 
-from orchestrator import session_hooks, session_reaper, session_records, t3_mcp_client
+from orchestrator import session_hooks, t3_mcp_client
 from orchestrator import spawn_t3_lane as lane
 from orchestrator.session_ownership_probes import ProcessTree
 
@@ -316,7 +318,7 @@ def sweep_line_levels(caplog: pytest.LogCaptureFixture) -> list[int]:
     return [
         record.levelno
         for record in caplog.records
-        if record.name == 'orchestrator.session_reaper'
+        if record.name == 'shared.session.reaper'
         and record.getMessage().startswith('mark_t3_sessions_exited: marked')
     ]
 
@@ -791,7 +793,7 @@ class TestLaunch:
         capsys: pytest.CaptureFixture[str],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+        with caplog.at_level(logging.DEBUG, logger='shared.session.reaper'):
             launch_line(capsys, tmp_path, env.project)
 
         assert sweep_line_levels(caplog) == [logging.INFO]
@@ -1280,7 +1282,7 @@ class TestSweepT3Sessions:
         stale_dir = stale_t3_record(env)
         t3.tool_replies['t3_thread_read'] = ToolFailure('thread_not_found', 'Thread th-vanished was not found.')
 
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+        with caplog.at_level(logging.DEBUG, logger='shared.session.reaper'):
             verdict = lane.sweep_t3_sessions(os.environ)
 
         assert verdict == f'swept environment_id={ENVIRONMENT_ID} marked=1'
@@ -1940,7 +1942,7 @@ class TestWait:
     ) -> None:
         t3.tool_replies['t3_thread_read'] = thread_read(archived=True)
 
-        with caplog.at_level(logging.DEBUG, logger='orchestrator.session_reaper'):
+        with caplog.at_level(logging.DEBUG, logger='shared.session.reaper'):
             assert wait_for(env, '', FakeClock()) == 'finished code=0'
 
         assert sweep_line_levels(caplog) == [logging.DEBUG]

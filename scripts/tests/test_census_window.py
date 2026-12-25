@@ -13,13 +13,13 @@ from legibility import (
     census_window,
     coder,
     config,
-    inventory,
     sampling,
     session_ledger,
     trickle_state,
 )
 from legibility.census_window import MiningWindow
 from legibility.session_ledger import CodedBy, LedgerRow, LedgerState, Outcome
+from shared.session.records import encode_cwd
 
 _NOW = datetime(2026, 10, 6, 15, 0, tzinfo=UTC)
 _START = datetime(2026, 9, 6, tzinfo=UTC)
@@ -132,13 +132,13 @@ class _Fixture:
         )
 
     def session(self, sid, *, days_ago=3, signal=True):
-        directory = self.projects_root / inventory.encode_cwd(self.cwd)
+        directory = self.projects_root / encode_cwd(self.cwd)
         return _write_session(directory, self.cwd, sid, day=_days_ago(days_ago), signal=signal)
 
     def archived_session(self, sid, *, days_ago=3):
         directory = (
             self.root / _ARCHIVE_ROOT / '6397'
-            / inventory.encode_cwd(f'{self.cwd}/.worktrees/6397')
+            / encode_cwd(f'{self.cwd}/.worktrees/6397')
         )
         return _write_session(
             directory, f'{self.cwd}/.worktrees/6397', sid, day=_days_ago(days_ago),

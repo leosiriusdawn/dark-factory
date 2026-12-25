@@ -276,6 +276,9 @@ class FlakeSuppression:
     # including on a wire payload from an older producer.
     failing_host: str | None = None
     rerun_host: str | None = None
+    # The offline-lane command whose pass observed this, written into each row's
+    # detail; None at every other call site.
+    command: str | None = None
 
 
 def _coerce_test_ids(value: object, *, context: str, warn: bool = True) -> tuple[str, ...]:
@@ -714,7 +717,7 @@ def _occurrence_rows(
             merge_sha,
             task_id,
             s.psi_cpu_some10,  # bound directly, so None becomes SQL NULL, never 0.0
-            _row_detail(s.unconfirmable_reason, evidence.get(test_id)),
+            _row_detail(s.unconfirmable_reason, s.command, evidence.get(test_id)),
             s.failing_host,
             s.rerun_host,
         )
@@ -746,9 +749,14 @@ def _evidence_by_test(s: FlakeSuppression) -> Mapping[str, FailureEvidence]:
         return {}
 
 
-def _row_detail(reason: str | None, evidence: FailureEvidence | None) -> str:
-    """One row's ``detail`` JSON.  A row with no evidence keeps the bytes it always had."""
+def _row_detail(
+    reason: str | None, command: str | None, evidence: FailureEvidence | None,
+) -> str:
+    """One row's ``detail`` JSON.  A row with no command and no evidence keeps the bytes
+    it always had."""
     detail: dict[str, Any] = {'unconfirmable_reason': reason} if reason else {}
+    if isinstance(command, str) and command:
+        detail['command'] = command
     if evidence is not None:
         detail['evidence'] = {
             'kind': EvidenceKind(evidence.kind).value,

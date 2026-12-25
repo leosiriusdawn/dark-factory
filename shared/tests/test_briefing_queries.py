@@ -60,10 +60,17 @@ class TestBriefingScopeFromTask:
     def test_non_dict_metadata_is_tolerated(self):
         assert BriefingScope.from_task({'metadata': 'not-a-dict'}).files == ()
 
-    def test_a_bare_string_files_value_yields_no_files(self):
-        """A string is iterable, so a permissive ``tuple(...)`` would shred it
+    def test_a_bare_string_files_value_is_one_path(self):
+        """A str ``files`` value is one declared path (``shared.declared_files``).
+
+        A string is iterable, so a permissive ``tuple(...)`` would shred it
         into single characters and ask memory about the letter ``s``."""
-        assert BriefingScope.from_task({'metadata': {'files': 'a/b.py'}}).files == ()
+        assert BriefingScope.from_task({'metadata': {'files': 'a/b.py'}}).files == ('a/b.py',)
+
+    def test_the_retired_files_to_modify_key_contributes_no_files(self):
+        scope = BriefingScope.from_task({'metadata': {'files_to_modify': ['a.py']}})
+
+        assert scope.files == ()
 
     def test_non_string_file_entries_are_dropped(self):
         scope = BriefingScope.from_task({'metadata': {'files': ['a/b.py', None, 7]}})

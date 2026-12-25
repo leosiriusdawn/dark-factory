@@ -9,7 +9,9 @@ structured ``ValidationError`` before any persistence happens.
 ## Contract (task 2231/W5-ξ)
 
 Enforcement is scoped to recon-stage callers only: ``agent_id`` must satisfy
-``isinstance(agent_id, str) and agent_id.startswith('recon-stage-')``. Every
+``parse_agent_identity(agent_id).is_recon_stage``
+(``shared/agent_identity.py::AgentIdentity.is_recon_stage``, either the
+``recon-stage-`` or the ``reconciliation-stage`` spelling). Every
 other caller (human, ``claude-interactive``, an absent agent_id, ...) is
 entirely unaffected — ``premise_lint_error`` returns ``None`` immediately.
 
@@ -72,6 +74,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from shared.agent_identity import parse_agent_identity
+
 from fused_memory.recon_state.recon_self_model import Violation, premise_lint
 
 __all__ = [
@@ -99,14 +103,15 @@ def premise_lint_error(
         description: Task description text. ``None`` is treated as empty
             (never matches any premise rule).
         agent_id: The resolved caller identity. Enforcement fires only when
-            this is a string starting with ``'recon-stage-'``.
+            this names a recon stage in either spelling
+            (``shared/agent_identity.py::AgentIdentity.is_recon_stage``).
         project_root: Absolute path to the project root. Unused — kept to
             mirror ``execution_class_error``'s signature (PRD §8.5).
         prompt: Task ``prompt`` text. ``None`` is treated as empty.
         title: Task ``title`` text. ``None`` is treated as empty.
         details: Task ``details`` text. ``None`` is treated as empty.
     """
-    if not (isinstance(agent_id, str) and agent_id.startswith('recon-stage-')):
+    if not parse_agent_identity(agent_id).is_recon_stage:
         return None
 
     violations: list[Violation] = []

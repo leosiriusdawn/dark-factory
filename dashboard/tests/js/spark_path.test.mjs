@@ -13,7 +13,7 @@
 // — which proves nothing about whether the replacement is correct. Moving that
 // arithmetic into a plain-JS sibling puts the entire defect surface somewhere
 // this suite can execute it with real assertions. charts.jsx keeps only JSX
-// plus a one-line delegation, pinned by dashboard/tests/test_charts_null_samples.py.
+// plus a one-line delegation, pinned by dashboard/tests/js/render_burndown_charts.test.mjs.
 //
 // THE DEFECT BEING FIXED — the pre-fix expressions were
 // `Math.max(...values, 1)` / `Math.min(...values, 0)` and
@@ -134,7 +134,7 @@ function ys(d) {
 // Transcribed verbatim from charts.jsx:44-54 (Sparkline) and :68-92
 // (StepSpark) as they stood before task 3436. These are deliberately FROZEN
 // COPIES, not a live mirror of charts.jsx — charts.jsx no longer contains this
-// code at all (test_charts_null_samples.py asserts its absence). Their only
+// code at all (render_burndown_charts.test.mjs renders the hole as nothing). Their only
 // job is to answer, permanently and by exact string comparison, the question
 // reviewers and operators actually care about: "did this refactor quietly move
 // every existing chart?" Identical arithmetic produces identical doubles
@@ -1204,10 +1204,9 @@ test('barFractions: does not mutate its input array', () => {
 // ONE case, deliberately. The hole/mutation/legacy-arithmetic behaviour of both
 // builders is already covered above and does not become new coverage by being
 // re-entered through a `rows.map(...)`; and everything 3681 changed lives in
-// charts.jsx, which is CDN-Babel JSX with no node_modules, so nothing in this
-// repo can render it. 3681's RED signal is in test_charts_null_samples.py's
-// source assertions, which freeze the pre-fix HBarChart body verbatim. Do not
-// weaken spark_path.js to manufacture a failure here.
+// charts.jsx, which this suite does not render. 3681's RED signal is in
+// render_burndown_charts.test.mjs, which renders HBarChart's holes through
+// charts.jsx itself. Do not weaken spark_path.js to manufacture a failure here.
 // ---------------------------------------------------------------------------
 
 test('row projection: segments hole only the keys their row lacks', () => {

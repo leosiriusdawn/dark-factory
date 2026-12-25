@@ -16,6 +16,7 @@ import pytest
 from orchestrator.agents.roles import ARCHITECT, DEBUGGER, IMPLEMENTER, SIMPLE_TASK
 from orchestrator.artifacts import TaskArtifacts
 from orchestrator.mcp import plan_tools
+from orchestrator.mcp.markup_sink import MarkupChannels
 
 _TOOL = 'report_missing_plan_file'
 _GRANT = f'mcp__plan-tools__{_TOOL}'
@@ -35,6 +36,6 @@ def test_roles_without_a_boundary_do_not(role):
 async def test_granted_name_resolves_to_a_registered_tool(tmp_path: Path):
     artifacts = TaskArtifacts(tmp_path)
     artifacts.init('42', 'X', 'desc', base_commit='base')
-    server = plan_tools.create_server(artifacts)
+    server = plan_tools.create_server(artifacts, channels=MarkupChannels.production())
 
     assert await server.get_tool(_TOOL) is not None

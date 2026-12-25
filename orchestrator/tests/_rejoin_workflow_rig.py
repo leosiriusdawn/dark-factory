@@ -31,6 +31,7 @@ from orchestrator.artifacts import TaskArtifacts
 from orchestrator.config import GitConfig, OrchestratorConfig
 from orchestrator.event_store import EventType
 from orchestrator.git_ops import GitOps
+from orchestrator.merge_lane import MergeOutcome
 from orchestrator.workflow import WorkflowOutcome
 
 MERGE_SHA = 'c' * 40
@@ -142,9 +143,8 @@ class RejoinWorkflowRig:
                 if not self.requests:
                     self.writes_before_submit = list(self.f.update_task.call_args_list)
                 self.requests.append(req)
-                req.result.set_result(self.answers.pop(0) if self.answers else SimpleNamespace(
+                req.result.set_result(self.answers.pop(0) if self.answers else MergeOutcome(
                     status='done', merge_sha=self._landed(req),
-                    superseded_by=None, reason='', landed_via_chain=None, vouched_by=None,
                 ))
 
         worker = asyncio.create_task(_merge_worker())

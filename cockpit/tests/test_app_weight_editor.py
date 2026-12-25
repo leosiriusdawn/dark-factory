@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 import pytest
-from orchestrator import decision_registry as dr
+from shared.session import decisions as dr
 
 from cockpit.app import CockpitApp
 
@@ -172,7 +172,7 @@ class TestPrioritiesPathResolution:
         """
         from dataclasses import replace
 
-        from orchestrator.fleet_files import fleet_root as resolve_fleet_root
+        from shared.session.fleet_files import fleet_root as resolve_fleet_root
 
         from cockpit.priority import Priorities, save_priorities
 

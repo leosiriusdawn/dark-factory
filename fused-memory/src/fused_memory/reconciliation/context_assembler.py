@@ -34,6 +34,7 @@ from fused_memory.services.read_telemetry import (
 )
 from fused_memory.utils.async_utils import gather_collect
 from fused_memory.utils.clip_disclosure import elide_text
+from fused_memory.utils.token_estimate import estimate_tokens
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -64,11 +65,6 @@ _MEMORY_BODY_CHARS = 2_000
 #: Cap on a failed fetch's error text, which Stage 1 reads verbatim: a handler
 #: exception can carry a whole JSON or stderr body.
 _FETCH_ERROR_CHARS = 300
-
-
-def estimate_tokens(text: str) -> int:
-    """Rough token estimate: ~4 chars per token for mixed English/JSON."""
-    return len(text) // 4
 
 
 def format_event(event: ReconciliationEvent) -> str:

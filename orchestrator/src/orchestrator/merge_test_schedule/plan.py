@@ -9,8 +9,8 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 
@@ -24,7 +24,7 @@ from orchestrator.merge_test_schedule.model import (
     require_aware,
     value,
 )
-from orchestrator.verify_plan import is_collectable_test_file
+from orchestrator.verify_plan import VerifyPlan, is_collectable_test_file
 
 
 @dataclass(frozen=True)
@@ -52,6 +52,7 @@ class ScheduleSnapshot:
     must_run: frozenset[str]
     full_breadth: bool
     taken_at: datetime
+    tree_helper_changed_modules: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         require_aware('ScheduleSnapshot.taken_at', self.taken_at)
@@ -83,6 +84,8 @@ class FileDecision:
     run: RunReason | None
     value: float
     seconds: float
+    bound_due: bool = False
+    rotation_turn: bool = False
 
 
 @dataclass(frozen=True)
@@ -101,6 +104,15 @@ class MergeTestSelection:
     @property
     def complete(self) -> bool:
         return not self.excluded
+
+    @property
+    def left_out_seconds(self) -> Mapping[str, float]:
+        """Each left-out file's seconds, the order a too-long ``--ignore`` list is trimmed in."""
+        return {decision.path: decision.seconds for decision in self.decisions if decision.run is None}
+
+    def with_trimmed(self, plan: VerifyPlan) -> MergeTestSelection:
+        """This selection counting the left-out files *plan* dropped so its commands fit."""
+        return replace(self, trimmed=sum(run.trimmed_exclusions for run in plan.runs))
 
 
 def enumerate_test_files(tree_paths: Iterable[str]) -> tuple[str, ...]:
@@ -167,11 +179,21 @@ def _decide(state: FileState, snapshot: ScheduleSnapshot, fit: ModelFit, params:
         return decided(RunReason.NO_COVERAGE)
     flake_rate = None if fit.flake_rate is None else fit.flake_rate.get(state.path)
     worth = value(cls, seconds, flake_rate, snapshot.new_members, state.uncovered_members, fit, params.prices)
+    bound_due = is_bound_due(state.uncovered_moves, params.bound_main_moves)
+    rotation_turn = is_rotation_turn(state.path, snapshot.cursor, params.bound_main_moves)
     if worth >= 0:
-        return decided(RunReason.VALUE, worth)
-    if is_bound_due(state.uncovered_moves, params.bound_main_moves):
+        return FileDecision(
+            path=state.path,
+            cls=cls,
+            run=RunReason.VALUE,
+            value=worth,
+            seconds=seconds,
+            bound_due=bound_due,
+            rotation_turn=rotation_turn,
+        )
+    if bound_due:
         return decided(RunReason.BOUND, worth)
-    if is_rotation_turn(state.path, snapshot.cursor, params.bound_main_moves):
+    if rotation_turn:
         return decided(RunReason.ROTATION, worth)
     return decided(None, worth)
 
@@ -180,6 +202,59 @@ def is_under_module(path: str, module_prefix: str) -> bool:
     """True when *path* sits under the module *module_prefix*; the root module holds every path."""
     prefix = module_prefix.strip('/')
     return prefix in ('', '.') or path.startswith(prefix + '/')
+
+
+def owning_module(path: str, prefixes: frozenset[str]) -> str | None:
+    """The deepest module prefix holding *path*; the root module when no deeper one does."""
+    parts = path.split('/')
+    for depth in range(len(parts) - 1, 0, -1):
+        candidate = '/'.join(parts[:depth])
+        if candidate in prefixes:
+            return candidate
+    return next((root for root in ('.', '') if root in prefixes), None)
+
+
+class TestFileIndex:
+    """Which enumerated test files a failing test id names, answered by lookup rather than a scan per id.
+
+    A junit id names its file as a dotted classname (``verify.py::_junit_dotted_path``), possibly followed
+    by a class; a pytest node id names it as a path. Either is relative to the module's root, and an empty
+    module reads the id repo-relative. Build one per verdict: each module's index is built once, on first
+    use, so mapping K ids over N files costs O(N + K x the id's dotted depth), not O(K x N) (INV-8).
+    """
+
+    __test__ = False
+
+    def __init__(self, enumeration: Iterable[str]) -> None:
+        self._enumeration = tuple(enumeration)
+        self._modules: dict[str, tuple[dict[str, list[int]], dict[str, list[int]]]] = {}
+
+    def files_of(self, test_id: str, module: str) -> list[str]:
+        """Each enumerated file under *module* that *test_id* names, in enumeration order."""
+        by_relative, by_dotted = self._module_index(module)
+        owner = test_id.split('::', 1)[0]
+        found: set[int] = set(by_relative.get(owner, ())) | set(by_dotted.get(owner, ()))
+        parts = owner.split('.')
+        for depth in range(len(parts) - 1, 0, -1):
+            found.update(by_dotted.get('.'.join(parts[:depth]), ()))
+        return [self._enumeration[position] for position in sorted(found)]
+
+    def _module_index(self, module: str) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
+        key = module.strip('/')
+        if key == '.':
+            key = ''
+        index = self._modules.get(key)
+        if index is None:
+            by_relative: dict[str, list[int]] = {}
+            by_dotted: dict[str, list[int]] = {}
+            for position, path in enumerate(self._enumeration):
+                if not is_under_module(path, key):
+                    continue
+                relative = path[len(key) + 1:] if key else path
+                by_relative.setdefault(relative, []).append(position)
+                by_dotted.setdefault(relative.removesuffix('.py').replace('/', '.'), []).append(position)
+            index = self._modules[key] = (by_relative, by_dotted)
+        return index
 
 
 def excluded_bits(selection: MergeTestSelection) -> str:

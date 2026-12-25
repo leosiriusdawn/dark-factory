@@ -139,6 +139,7 @@ from escalation.dedupe import gate_backlog_fingerprint_key
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue, escalation_id_lock
 from shared.cli_boundary import LoudArgumentParser, reset_stdout_failure_state, run_cli
+from shared.project_layout import reconciliation_escalation_queue_dir
 
 from fused_memory.reconciliation.stage1_stall_detector import (
     STAGE1_GATE_BACKLOG_STALL_THRESHOLD_SECS,
@@ -651,8 +652,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         '--queue-dir',
-        default='./data/reconciliation/escalations',
-        help='Path to the escalation queue directory (default: ./data/reconciliation/escalations).',
+        default=reconciliation_escalation_queue_dir('.'),
+        help='Path to the escalation queue directory (default: %(default)s).',
     )
     parser.add_argument(
         '--apply',

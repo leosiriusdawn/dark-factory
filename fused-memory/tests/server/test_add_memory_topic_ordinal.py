@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from fused_memory.server.grouped_read import PARENT_ID_KEY
+from fused_memory.memory_metadata import PARENT_ID_KEY
 from fused_memory.server.tools import create_mcp_server
 from fused_memory.server.topic_ordinal import (
     TOPIC_ORDINAL_ACK_KEY,

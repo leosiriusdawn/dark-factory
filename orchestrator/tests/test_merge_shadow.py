@@ -591,8 +591,10 @@ def test_did_not_pass_subset_all_pass_is_empty() -> None:
 #     cargo nextest list -E 'test(=mymod::mytest)'          -> MATCHES
 #     cargo nextest list -E 'test(=nxprobe mymod::mytest)'  -> MATCHES NOTHING
 #
-# reify wraps each filter-file line as `test(=<line>)` (verify.sh
-# emit_nextest_pass), so shipping full parse keys yields a file that is
+# reify wraps each filter-file line as `test(=<line>)`
+# (scripts/reify_verify/render.py::_filter_fragments, for the pass
+# scripts/reify_verify/nextest.py::emit_pass builds), so shipping full parse
+# keys yields a file that is
 # non-empty — reify's "retry refused: no subset" loud fallback therefore never
 # fires — and that matches ZERO tests: a narrowed retry that runs nothing and
 # reports PASS.  A latent FALSE GREEN, not mere inertness.
@@ -891,9 +893,9 @@ def test_parse_failed_run_all_members_human_summary_not_double_counted() -> None
 def test_parse_failed_run_all_members_no_marker_is_empty() -> None:
     """No marker line -> [] — NOT an error.
 
-    An empty subset means reify runs the FULL run_all suite
-    (verify.sh:2545 gates on `[ -n "${REIFY_RUN_ALL_MEMBER_SUBSET:-}" ]`), which
-    is the safe direction.
+    An empty subset means reify runs the FULL run_all suite (run_all.sh's
+    member-subset branch engages only on a non-empty `_ra_member_subset` set),
+    which is the safe direction.
     """
     from orchestrator.merge_lane.shadow import parse_failed_run_all_members
 
@@ -967,9 +969,9 @@ def test_parse_failed_run_all_members_partial_marker_without_names_refuses() -> 
        expands to nothing and the bare line is `FAILED (partial)`.
     2. A parser that returns the sentinel as a member name yields
        `['(partial)']` — NON-EMPTY.
-    3. DF then sets `REIFY_RUN_ALL_MEMBER_SUBSET='(partial)'`, so verify.sh's
-       `[ -n "${REIFY_RUN_ALL_MEMBER_SUBSET:-}" ]` gate PASSES and the safe
-       full-suite fallback never fires.
+    3. DF then sets `REIFY_RUN_ALL_MEMBER_SUBSET='(partial)'`, so run_all.sh's
+       member-subset branch ENGAGES on its non-empty `_ra_member_subset` set
+       and the safe full-suite fallback never fires.
     4. run_all.sh:1327 warns `REIFY_RUN_ALL_MEMBER_SUBSET member '(partial)' not
        found in $INFRA_DIR (ignored)` and runs ZERO members — reporting green
        with no coverage at all.

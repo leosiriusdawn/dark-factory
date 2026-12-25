@@ -23,7 +23,8 @@ from legibility import account_pool
 from orchestrator.agents import sandbox_dispatch
 from shared.account_reserve import WorkKind
 from shared.cap_markers import REAL_CLI_CAP_HIT_MESSAGES
-from shared.cli_invoke import CAP_HIT_RESUME_PROMPT, build_claude_argv, resolve_claude_binary
+from shared.claude_argv import build_claude_argv, resolve_claude_binary
+from shared.cli_invoke import CAP_HIT_RESUME_PROMPT
 from shared.sandbox import bwrap, landlock
 from shared.testing import make_gate_mock
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT

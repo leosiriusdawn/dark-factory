@@ -26,8 +26,10 @@ import pytest
 from _fm_helpers import load_script_module
 from escalation.models import RESOLUTION_CLASSES, Escalation
 from escalation.queue import EscalationQueue
+from shared.project_layout import tasks_db
 from shared.testing_ceiling_anchors import WHOLE_TREE_SCAN_TEST_TIMEOUT
 
+from fused_memory.backends.task_backend_errors import StatusCensusUnavailable
 from fused_memory.backends.task_backend_protocol import TaskBackendProtocol
 from fused_memory.reconciliation.orphaned_recon_escalation_sweep import (
     classify_orphan,
@@ -86,13 +88,21 @@ def _submit(
     return esc
 
 
-def _make_taskmaster(censuses_by_root):
-    """A ``TaskBackendProtocol`` double: ``{project_root: {tag: {id: status}}}``."""
+def _make_taskmaster(censuses_by_root, *, unavailable_roots=None):
+    """A ``TaskBackendProtocol`` double: ``{project_root: {tag: {id: status}}}``.
+
+    ``unavailable_roots``: roots whose ``get_statuses_fresh`` raises
+    ``StatusCensusUnavailable(root, tasks_db(root), 'read_failed')``, the
+    production backend's failure shape.
+    """
+    unavailable_roots = set(unavailable_roots or ())
 
     async def _list_tags(project_root):
         return list(censuses_by_root.get(project_root, {}))
 
     async def _get_statuses_fresh(project_root, ids=None, tag=None):
+        if project_root in unavailable_roots:
+            raise StatusCensusUnavailable(project_root, tasks_db(project_root), 'read_failed')
         by_tag = censuses_by_root.get(project_root, {})
         if tag is None:
             merged: dict[str, str] = {}
@@ -253,19 +263,18 @@ class TestDeriveOrphanedReconEscalations:
         assert report['missing'] == 0
 
     @pytest.mark.asyncio
-    async def test_a_fail_open_census_reaps_nothing_under_apply(self, seeded_queue):
-        """THE IRREVERSIBLE PATH — an empty census must close nothing.
+    async def test_an_unavailable_census_reaps_nothing_under_apply(self, seeded_queue):
+        """THE IRREVERSIBLE PATH — an unavailable census must close nothing.
 
-        ``backends/sqlite_task_backend.py::get_statuses_fresh`` "fails open to
-        ``{}`` on any error" and never raises, so an unreadable store arrives
-        here as a clean empty census.  Unguarded, ``classify_orphan`` renders
-        every pending record ``'missing'`` and ``--apply`` closes the entire
-        queue — irreversibly, against no evidence at all.  ``list_tags`` is
-        ``SELECT DISTINCT tag FROM tasks``, so the tag it just returned has at
-        least one row and this emptiness is provably a failed read.
+        ``backends/sqlite_task_backend.py::SqliteTaskBackend.get_statuses_fresh``
+        raises ``StatusCensusUnavailable`` for an unreadable store.  It is
+        tallied into ``errors`` and classifies nothing, so ``--apply`` closes
+        no record against a census it never had.
         """
         _, queue_dir, _ = seeded_queue
-        taskmaster = _make_taskmaster({DARK_ROOT: {'master': {}}})
+        taskmaster = _make_taskmaster(
+            {DARK_ROOT: {'master': {'650': 'done'}}}, unavailable_roots={DARK_ROOT},
+        )
         before_pending = {e.id for e in EscalationQueue(queue_dir).get_pending()}
 
         report = await _mod.run(

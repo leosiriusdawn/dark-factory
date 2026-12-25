@@ -39,8 +39,10 @@ from dashboard.data.datum import (
 )
 from dashboard.data.escalation_corpus import EscalationView
 from dashboard.data.label_spans import label_spans
+from dashboard.data.memory import GRAPHITI_NODES, MEM0_MEMORIES, StoreCount
 from dashboard.data.merge_queue import LandingRateSeries, MergeAttempts
-from dashboard.data.outcome_colors import assign_outcome_colors
+from dashboard.data.merge_verifies import verifies_wire
+from dashboard.data.outcome_colors import assign_outcome_colors, served_family
 from dashboard.data.performance import EMPTY_HISTORY, PerformanceHistory, PerformanceListing
 from dashboard.data.reconciliation import AgentActivity
 from dashboard.data.scheduler_wire import CompactionMemo
@@ -154,10 +156,6 @@ def shape_orchestrators(
 _EMPTY_SERIES: dict[str, list] = {'labels': [], 'values': []}
 
 
-def _empty_series_dict() -> dict[str, list]:
-    return {'labels': [], 'values': []}
-
-
 def _queue_block(
     queue: object, queue_spark: Mapping[str, list] | None, served_at: datetime,
 ) -> dict[str, Any]:
@@ -172,10 +170,47 @@ def _queue_block(
     }
 
 
+_STORE_TOTAL_KEYS: Mapping[StoreCount, str] = {
+    GRAPHITI_NODES: 'node_count',
+    MEM0_MEMORIES: 'memory_count',
+}
+"""The key each store's total is served under, in the block its ``store`` names."""
+
+
+def _store_block(
+    status: Mapping[str, Any],
+    count: StoreCount,
+    total: object,
+    *,
+    sparks: Mapping[str, Mapping[str, list]],
+    served_at: datetime,
+) -> dict[str, Any]:
+    """The block of *count*'s store: get_status's block passed through, *total* served as a Datum, its spark.
+
+    A get_status block that is not an object is read as an empty one: that
+    store's connectivity went unreported. The spark is the series of
+    *count*'s per-project field.
+    """
+    served_block = status.get(count.store)
+    passed: dict[str, Any] = dict(served_block) if isinstance(served_block, Mapping) else {}
+    total_key = _STORE_TOTAL_KEYS[count]
+    spark = sparks.get(count.project_field) or _EMPTY_SERIES
+    return {
+        **passed,
+        'connected': passed.get('connected'),
+        total_key: _wire_served(total, f'MEMORY_STATUS {count.store}.{total_key}', served_at),
+        'spark': {
+            'labels': list(spark.get('labels') or []),
+            'values': list(spark.get('values') or []),
+        },
+    }
+
+
 def shape_memory(
     status: Mapping[str, Any],
     queue: Datum[dict[str, Any]],
     *,
+    store_totals: Mapping[StoreCount, Datum[int]],
     plan_route: Datum[dict[str, Any]],
     served_at: datetime,
     sparks: Mapping[str, Mapping[str, list]] | None = None,
@@ -198,9 +233,27 @@ def shape_memory(
 
     graphiti/mem0 ``connected`` is served as ``get_status`` measured it, and
     null when unmeasured: an absent flag, or fused-memory itself unreachable.
+    ``store_totals`` holds exactly one total per served store
+    (``memory.py::store_total_datum``), keyed by its ``StoreCount``; each is
+    served as a Datum in its store's block, under the key
+    ``_STORE_TOTAL_KEYS`` gives it, in both branches. Nothing measures edges
+    or episodes, so neither is served.
     """
-    spark_g = (sparks or {}).get('graphiti_nodes') or _EMPTY_SERIES
-    spark_m = (sparks or {}).get('mem0_memories') or _EMPTY_SERIES
+    if store_totals.keys() != _STORE_TOTAL_KEYS.keys():
+        raise ValueError(
+            'shape_memory serves one total per store: expected '
+            f'{sorted(count.store for count in _STORE_TOTAL_KEYS)}, '
+            f'got {sorted(count.store for count in store_totals)}'
+        )
+    offline = bool(status.get('offline'))
+    store_status: Mapping[str, Any] = {} if offline else status
+    store_sparks: Mapping[str, Mapping[str, list]] = {} if offline else (sparks or {})
+    stores = {
+        count.store: _store_block(
+            store_status, count, store_totals[count], sparks=store_sparks, served_at=served_at,
+        )
+        for count in _STORE_TOTAL_KEYS
+    }
     delta_map = delta_24h or {}
     queue_block = _queue_block(queue, queue_spark, served_at)
     plan_route_block = _wire_served(plan_route, 'MEMORY_STATUS plan_route', served_at)
@@ -213,11 +266,9 @@ def shape_memory(
             'mem0_memories_24h_ago': before.get('mem0_memories'),
         }
 
-    if status.get('offline'):
+    if offline:
         return {'MEMORY_STATUS': {
-            'graphiti': {'connected': None, 'node_count': 0, 'edge_count': 0, 'episode_count': 0,
-                         'spark': _empty_series_dict()},
-            'mem0': {'connected': None, 'memory_count': 0, 'spark': _empty_series_dict()},
+            **stores,
             'queue': queue_block,
             'plan_route': plan_route_block,
             'projects': {},
@@ -228,29 +279,13 @@ def shape_memory(
             'started_at': None,
         }, 'served_at': served_at.isoformat()}
 
-    graphiti = dict(status.get('graphiti') or {})
-    graphiti['connected'] = graphiti.get('connected')
-    for _key in ('node_count', 'edge_count', 'episode_count'):
-        graphiti.setdefault(_key, 0)
-    graphiti['spark'] = {
-        'labels': list(spark_g.get('labels') or []),
-        'values': list(spark_g.get('values') or []),
-    }
-    mem0 = dict(status.get('mem0') or {})
-    mem0['connected'] = mem0.get('connected')
-    mem0.setdefault('memory_count', 0)
-    mem0['spark'] = {
-        'labels': list(spark_m.get('labels') or []),
-        'values': list(spark_m.get('values') or []),
-    }
     raw_projects = dict(status.get('projects') or {})
     enriched_projects = {pid: _project_block(pid, payload) for pid, payload in raw_projects.items()}
 
     wal_block = _shape_wal_status(wal)
 
     return {'MEMORY_STATUS': {
-        'graphiti': graphiti,
-        'mem0': mem0,
+        **stores,
         'queue': queue_block,
         'plan_route': plan_route_block,
         'projects': enriched_projects,
@@ -533,11 +568,19 @@ def _wire_views(
 
 
 def _shape_outcomes(chart: ChartData) -> dict[str, Any]:
-    """An outcome chart's ``{labels, values}`` plus a parallel ``colors`` list.
+    """An outcome chart's ``{labels, values}`` plus parallel ``colors`` and ``families`` lists.
 
     The colors come from :func:`~dashboard.data.outcome_colors.assign_outcome_colors`.
+    Each label's family is its
+    :func:`~dashboard.data.outcome_colors.served_family`, which the Outcomes
+    legend marks when it is the retired family.
     """
-    return {**chart, 'colors': assign_outcome_colors(chart['labels'])}
+    labels = chart['labels']
+    return {
+        **chart,
+        'colors': assign_outcome_colors(labels),
+        'families': [served_family(label) for label in labels],
+    }
 
 
 def _shape_attempts(attempts: MergeAttempts) -> dict[str, Any]:
@@ -603,8 +646,10 @@ def shape_merge_queue(
     (``dashboard/project_labels.py::ProjectLabels``) so the React side can
     match against ``PROJECTS[].name``.  Per project: ``depth`` (renamed from
     ``depth_timeseries``, its value shaped by :func:`_shape_depth`),
-    ``attempts`` (one value ``{outcomes, latency}``, whose latency's
-    ``with_duration`` and ``without_duration`` sum to the outcomes total),
+    ``attempts`` (one value ``{outcomes, latency}``, its outcomes shaped by
+    :func:`_shape_outcomes` with parallel ``colors`` and ``families``, and
+    whose latency's ``with_duration`` and ``without_duration`` sum to the
+    outcomes total),
     ``recent``, ``recent_total`` (how many merges the window holds;
     ``recent`` is capped), ``active`` (the live probe's
     entries), ``in_queue``, ``live_probe_configured`` (false keeps the
@@ -614,16 +659,18 @@ def shape_merge_queue(
     ``train_throughput``, ``landing_rate`` (landings per day, its value
     shaped by :func:`_shape_landing_rate`), ``chains`` (the window's deep
     merge-ahead chains, its value shaped by :func:`_shape_chains`),
+    ``verifies`` (the Recent verifies list, its value projected by
+    ``dashboard/src/dashboard/data/merge_verifies.py::verifies_wire``),
     ``verifying_now`` (the live probe's "Verifying now" reading,
     ``dashboard/src/dashboard/data/merge_chains.py::project_verifying_now``,
     rendered by its own ``to_wire``). ``depth``,
     ``attempts``, ``in_queue``, ``recent_total``,
-    ``train_throughput``, ``landing_rate``, ``chains``, ``verifying_now``,
+    ``train_throughput``, ``landing_rate``, ``chains``, ``verifies``, ``verifying_now``,
     ``live_probe_configured`` and ``runs_db_present`` are required: the route
     resolves them for every project.
 
     ``depth``, ``attempts``, ``in_queue``, ``recent_total``,
-    ``train_throughput``, ``landing_rate``, ``chains``, ``verifying_now`` and every
+    ``train_throughput``, ``landing_rate``, ``chains``, ``verifies``, ``verifying_now`` and every
     ``recent``/``active`` row's ``title`` are Datums the route resolved, each aged to *served_at*, validated against it
     and rendered to the wire. A field that is not a Datum, or a Datum that
     breaks its contract there, is a wiring or shaper bug, and the
@@ -676,6 +723,7 @@ def shape_merge_queue(
                 data.get('landing_rate'), f'{label}.landing_rate', project=_shape_landing_rate,
             ),
             'chains': _served(data.get('chains'), f'{label}.chains', project=_shape_chains),
+            'verifies': _served(data.get('verifies'), f'{label}.verifies', project=verifies_wire),
             'verifying_now': _served(data.get('verifying_now'), f'{label}.verifying_now'),
             # ι=1894: live retries-per-landing + drift-at-detection metrics
             'metrics': dict(data.get('live_metrics') or {}),

@@ -106,20 +106,20 @@ class TestItsPrice:
 class TestItsCredentialGate:
     def test_an_empty_signin_home_has_no_credentials(self, tmp_path, monkeypatch):
         monkeypatch.setenv('ORCH_ANTIGRAVITY_HOME', str(tmp_path))
-        assert candidate_has_credentials(_arm()) is False
+        assert candidate_has_credentials(_arm(), chatgpt_login=True) is False
 
     def test_a_provisioned_signin_file_is_credentials(self, tmp_path, monkeypatch):
         provision_agy_signin(monkeypatch, tmp_path)
-        assert candidate_has_credentials(_arm()) is True
+        assert candidate_has_credentials(_arm(), chatgpt_login=True) is True
 
     def test_the_signin_leaves_every_other_candidates_verdict_alone(self, tmp_path, monkeypatch):
         others = [c for c in registered_configs() if c.backend != 'gemini']
         assert others
 
         monkeypatch.setenv('ORCH_ANTIGRAVITY_HOME', str(tmp_path / 'unprovisioned'))
-        without = {c.name: candidate_has_credentials(c) for c in others}
+        without = {c.name: candidate_has_credentials(c, chatgpt_login=True) for c in others}
         provision_agy_signin(monkeypatch, tmp_path / 'provisioned')
-        with_signin = {c.name: candidate_has_credentials(c) for c in others}
+        with_signin = {c.name: candidate_has_credentials(c, chatgpt_login=True) for c in others}
 
         assert with_signin == without
 
@@ -131,7 +131,7 @@ class TestItsCredentialGate:
             monkeypatch.setenv('ORCH_ANTIGRAVITY_HOME', str(tmp_path))
         control = get_config_by_name('implementer-opus-xhigh-control')
         assert control is not None
-        assert candidate_has_credentials(control) is True
+        assert candidate_has_credentials(control, chatgpt_login=True) is True
 
 
 def _subscription_request(candidate: EvalConfig) -> CellRequest:

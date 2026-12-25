@@ -553,7 +553,7 @@ def _filed(harness: Harness) -> list:
 
 def _streak(harness: Harness) -> int:
     """The current run of genuine session-resume failures."""
-    return harness._session_resume_fallback_streak
+    return harness._session_resume_failures.value(None)
 
 
 # ── B1: clean SIGTERM mid-implementer, warm lane ─────────────────────────────
@@ -1719,7 +1719,7 @@ async def test_b4c_foreign_config_dir_is_signalled_not_silently_stashed(
     assert 'no_transcript' in kwargs['data']['reasons']
 
     # ── D7 end-to-end: the boot-time signal never feeds the dispatch streak ──
-    assert harness._session_resume_fallback_streak == 0
+    assert harness._session_resume_failures.value(None) == 0
     filed_under = [
         c.args[0].task_id for c in queue.submit.call_args_list
     ]

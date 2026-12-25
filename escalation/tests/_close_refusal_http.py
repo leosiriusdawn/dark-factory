@@ -13,20 +13,32 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Unpack
 
-from _escalation_http import escalation_http_call
+from _escalation_http import WATCHER_CAPABILITY, CapabilityKwargs, escalation_http_call
 
 from escalation.models import Escalation
 from escalation.queue import EscalationQueue
 
-WATCHER_HEADERS = {'levels': '0,1', 'identity': 'orchestrator-escalation-watcher-auto'}
 STALE = 'stale_task_scoped'
 
 
+async def _every_task_done(_task_id: str) -> str | None:
+    return 'done'
+
+
 def served_queue(tmp_path: Path, serve_escalation_mcp: Any) -> tuple[str, EscalationQueue]:
-    """The base URL of a served escalation MCP and the queue it serves."""
-    base_url, _port, queue = serve_escalation_mcp(tmp_path / 'escalations')
+    """The base URL of a served escalation MCP and the queue it serves.
+
+    The server's task-status lookup reads every task done. Since task 9765 a
+    ``stale_task_scoped`` close is authorised only by the task store's read
+    (``escalation/src/escalation/authority.py::corroboration_refusal``), so without it
+    every stale close here would be refused ``level_forbidden`` before the seat-close
+    policy these suites pin is ever asked.
+    """
+    base_url, _port, queue = serve_escalation_mcp(
+        tmp_path / 'escalations', task_status_lookup=_every_task_done,
+    )
     return base_url, queue
 
 
@@ -42,7 +54,7 @@ async def promote_l2(
 ) -> str:
     """The id of the watcher's L2 of *category* holding *members*, filed under the first one's task."""
     result = await escalation_http_call(
-        base_url, 'promote_to_l2', **WATCHER_HEADERS,
+        base_url, 'promote_to_l2', **WATCHER_CAPABILITY,
         task_id=members[0].task_id, agent_role='escalation-watcher-auto',
         member_ids=[member.id for member in members],
         root_cause=root_cause, evidence=evidence, options=options, summary=summary,
@@ -58,11 +70,11 @@ async def resolve(
     *,
     resolution: str,
     action: str = 'close_only',
-    **headers: str | None,
+    **capability: Unpack[CapabilityKwargs],
 ) -> dict[str, Any]:
-    """``resolve_issue`` on *escalation_id* as the seat *headers* name, classed ``benign``."""
+    """``resolve_issue`` on *escalation_id* as the seat *capability* names, classed ``benign``."""
     return await escalation_http_call(
-        base_url, 'resolve_issue', **headers,
+        base_url, 'resolve_issue', **capability,
         escalation_id=escalation_id, action=action, resolution=resolution,
         resolution_class='benign',
     )

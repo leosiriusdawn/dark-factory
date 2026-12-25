@@ -5,9 +5,9 @@ payloads (task 3188, PRD ε of plans/deep-merge-ahead-prd.md).  The fields it
 reads are defined by the payload contracts on
 shared/src/shared/run_events.py::EventType (``merge_verify`` and
 ``merge_finalized``); this module consumes them and does not restate them.
-Windowing and I/O belong to each caller:
-orchestrator/src/orchestrator/digest.py::chain_telemetry_in_window and
-dashboard/src/dashboard/data/merge_queue.py::chains_in_window.
+Windowing and I/O belong to the read model's one windowed reader,
+shared/src/shared/runs_read/merge_lane.py::chain_telemetry_in_window, which
+the operator digest and the dashboard's chains panel both run.
 """
 
 from __future__ import annotations
@@ -48,12 +48,17 @@ def _usable_positive_int(value: object) -> int | None:
     return value if type(value) is int and value >= 1 else None
 
 
-def _usable_chain_items(data: Mapping[str, Any]) -> int | None:
+def usable_chain_items(data: Mapping[str, Any]) -> int | None:
     """``chain_items`` when it honours its emitter contract, else None.
 
     The single producer is orchestrator/src/orchestrator/verify_runner.py::VerifyRunner.dispatch.
     """
     return _usable_positive_int(data.get('chain_items'))
+
+
+def is_deep_chain(chain_items: int | None) -> bool:
+    """True when a verify exercised a deep chain (``chain_items >= 2``)."""
+    return chain_items is not None and chain_items >= _DEEP_CHAIN_ITEMS
 
 
 def _is_legacy_deep_label(data: Mapping[str, Any]) -> bool:
@@ -63,10 +68,10 @@ def _is_legacy_deep_label(data: Mapping[str, Any]) -> bool:
     foreign or legacy runs.db rows; the merge_verify producer emits an int.
     """
     depth = data.get('depth')
-    if _usable_chain_items(data) is not None or not isinstance(depth, (int, str)):
+    if usable_chain_items(data) is not None or not isinstance(depth, (int, str)):
         return False
     try:
-        return int(depth) >= _DEEP_CHAIN_ITEMS
+        return is_deep_chain(int(depth))
     except ValueError:
         return False
 
@@ -107,7 +112,7 @@ def summarize_chain_telemetry(
     excluded_legacy_depth = 0
     for data in merge_verify_data:
         excluded_legacy_depth += _is_legacy_deep_label(data)
-        chain_items = _usable_chain_items(data)
+        chain_items = usable_chain_items(data)
         if chain_items is None:
             continue
         bucket = counts.setdefault(chain_items, [0, 0])
@@ -123,8 +128,7 @@ def summarize_chain_telemetry(
         for chain_items, (passed, total) in sorted(counts.items())
     }
     deep_buckets = [
-        bucket for chain_items, bucket in histogram.items()
-        if chain_items >= _DEEP_CHAIN_ITEMS
+        bucket for chain_items, bucket in histogram.items() if is_deep_chain(chain_items)
     ]
     deep_verifies = sum(bucket.total for bucket in deep_buckets)
     deep_failures = sum(bucket.total - bucket.passed for bucket in deep_buckets)

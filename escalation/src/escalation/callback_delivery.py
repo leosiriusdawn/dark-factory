@@ -24,30 +24,31 @@ import asyncio
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-
-from escalation.models import Escalation
+from typing import Generic, TypeVar
 
 logger = logging.getLogger(__name__)
 
+_Payload = TypeVar('_Payload')
+
 
 @dataclass(frozen=True)
-class Subscription:
+class Subscription(Generic[_Payload]):
     """A registered callback and the loop it is delivered on, if any."""
 
-    callback: Callable[[Escalation], None]
+    callback: Callable[[_Payload], None]
     deliver_on: asyncio.AbstractEventLoop | None = None
 
 
-def _qualname(callback: Callable[[Escalation], None]) -> str:
+def _qualname(callback: Callable[..., None]) -> str:
     return getattr(callback, '__qualname__', repr(callback))
 
 
-def _invoke(callback: Callable[[Escalation], None], escalation: Escalation) -> None:
+def _invoke(callback: Callable[[_Payload], None], payload: _Payload, record_id: str) -> None:
     try:
-        callback(escalation)
+        callback(payload)
     except Exception as e:
         logger.warning(
-            'Escalation callback %s failed for %s: %s', _qualname(callback), escalation.id, e,
+            'Escalation callback %s failed for %s: %s', _qualname(callback), record_id, e,
         )
 
 
@@ -58,21 +59,21 @@ def _running_loop() -> asyncio.AbstractEventLoop | None:
         return None
 
 
-def deliver(subscription: Subscription, escalation: Escalation) -> bool:
-    """Deliver *escalation* to *subscription* per the module contract.
+def deliver(subscription: Subscription[_Payload], payload: _Payload, *, record_id: str) -> bool:
+    """Deliver *payload*, about record *record_id*, to *subscription* per the module contract.
 
     Returns False only when the delivery was dropped (a closed loop).
     """
     loop = subscription.deliver_on
     if loop is None or _running_loop() is loop:
-        _invoke(subscription.callback, escalation)
+        _invoke(subscription.callback, payload, record_id)
         return True
     try:
-        loop.call_soon_threadsafe(_invoke, subscription.callback, escalation)
+        loop.call_soon_threadsafe(_invoke, subscription.callback, payload, record_id)
     except RuntimeError as e:
         logger.warning(
             'Dropped escalation callback %s for %s: its loop cannot take it (%s)',
-            _qualname(subscription.callback), escalation.id, e,
+            _qualname(subscription.callback), record_id, e,
         )
         return False
     return True
