@@ -6,6 +6,7 @@ orchestrator/tests/_agent_cgroup_tree.py.
 
 from __future__ import annotations
 
+import gc
 import os
 import re
 import shutil
@@ -153,6 +154,38 @@ def _placement(manager: AgentCgroups, *, task_id: str = '42', role: str = 'imple
     placement = manager.placement_for(task_id=task_id, role=role)
     assert placement is not None
     return placement
+
+
+def _manager(tmp_path: Path, config: OrchestratorConfig) -> AgentCgroups:
+    return AgentCgroups(config, cgroup_root=tmp_path, remove_child=remove_tree)
+
+
+class TestServiceClaim:
+    def test_a_second_manager_of_a_claimed_service_is_refused_and_never_sweeps(self, tmp_path, config):
+        service_dir, own = split_service_tree(tmp_path)
+        owner = _manager(tmp_path, config)
+        assert isinstance(owner.prepare('test', own), SplitService)
+        seed_attempt(service_dir / 'agent-unread', cpu_usec=1, memory_peak=1, populated=False)
+        second = _manager(tmp_path, config)
+
+        refusal = second.prepare('test', own)
+
+        assert isinstance(refusal, SplitRefusal)
+        assert f'already owns the agent cgroups of {service_dir}' in refusal.reason
+        assert second.sweep() is None
+        assert (service_dir / 'agent-unread').is_dir()
+        with pytest.raises(AgentCgroupUnavailable, match='already owns'):
+            _placement(second).before_spawn()
+        assert owner.sweep() == SweepOutcome(removed=1, lingering=0, failed=0)
+
+    def test_a_dropped_manager_frees_its_service_for_the_next(self, tmp_path, config):
+        service_dir, own = split_service_tree(tmp_path)
+        owner = _manager(tmp_path, config)
+        assert isinstance(owner.prepare('test', own), SplitService)
+        del owner
+        gc.collect()
+
+        assert _manager(tmp_path, config).prepare('test', own) == SplitService(service_dir)
 
 
 class TestPlacementFor:

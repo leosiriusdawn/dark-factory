@@ -7,12 +7,14 @@ is docs/cgroup-slice-topology.md §Agent cgroups.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import logging
 import os
 import re
 import secrets
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -120,6 +122,23 @@ def _enable_memory(subtree_control: Path) -> None:
         raise _Refused(
             f'writing {_ENABLE_MEMORY} to {subtree_control} failed: {type(exc).__name__}: {exc}'
         ) from exc
+
+
+def _claim_service(service_dir: Path) -> int:
+    """Lock *service_dir* for this manager alone, so no second manager sweeps its children; returns the lock's fd."""
+    try:
+        fd = os.open(service_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError as exc:
+        raise _Refused(f'cannot open {service_dir} to claim it: {type(exc).__name__}: {exc}') from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        os.close(fd)
+        raise _Refused(f'another manager already owns the agent cgroups of {service_dir}') from exc
+    except OSError as exc:
+        os.close(fd)
+        raise _Refused(f'cannot lock {service_dir}: {type(exc).__name__}: {exc}') from exc
+    return fd
 
 
 class PlacementKwargs(TypedDict, total=False):
@@ -292,8 +311,10 @@ class AgentCgroups:
         self._live = _LiveChildren()
 
     def prepare(self, project_id: str, own_cgroup_path: str) -> SplitService | SplitRefusal:
-        """Split the service, then sweep it; synchronous, never raises."""
+        """Split and claim the service, then sweep it; once per manager, synchronous, never raises."""
         split = prepare_service_split(project_id, own_cgroup_path, cgroup_root=self._cgroup_root)
+        if isinstance(split, SplitService):
+            split = self._claimed(split)
         self._split = split
         if isinstance(split, SplitRefusal):
             logger.warning(
@@ -302,6 +323,14 @@ class AgentCgroups:
             return split
         logger.info('agent cgroups: enabled +memory for the children of %s', split.service_dir)
         self.sweep()
+        return split
+
+    def _claimed(self, split: SplitService) -> SplitService | SplitRefusal:
+        try:
+            fd = _claim_service(split.service_dir)
+        except _Refused as refused:
+            return SplitRefusal(str(refused))
+        weakref.finalize(self, os.close, fd)
         return split
 
     def placement_for(self, *, task_id: str, role: str) -> CgroupPlacement | None:

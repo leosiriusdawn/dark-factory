@@ -97,6 +97,13 @@ are `orchestrator/src/orchestrator/agent_cgroups.py` and
 - **Opt-in.** The step acts only on `Harness.run(split_agent_cgroups=True)`,
   which only `orchestrator/src/orchestrator/cli.py::run` passes, for the
   reason given in §Slice weight (i).
+- **One owner.** After the split, the step takes an exclusive `flock` on the
+  service's cgroup directory and holds it for the daemon's lifetime. Any other
+  process whose own cgroup passes the same check is refused and never sweeps,
+  such as an `orchestrator run` started by an agent that stays in `daemon/`.
+  Its rows record `unavailable`. Writing `+memory` a second time first changes
+  nothing. The lock is advisory, so a process that removes `agent-*` children
+  without going through `agent_cgroups.py` is not stopped by it.
 - **Switch.** One child is made per spawn only while `agent_cgroups.enabled`
   is on and `cpu_governance.exec_path` is empty. The switch defaults to on, is
   reloadable, and a reload affects new spawns only.
