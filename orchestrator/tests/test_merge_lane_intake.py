@@ -40,7 +40,7 @@ from orchestrator.merge_lane.intake import (
     dedupe_merge_request,
     register_and_enqueue_merge_request,
 )
-from orchestrator.merge_lane.outcome_facts import ConflictEvidence
+from orchestrator.merge_lane.outcome_facts import ConflictBase, ConflictEvidence
 from orchestrator.merge_lane.queue_store import (
     JournaledMergeQueue,
     MergeQueueStore,
@@ -61,6 +61,7 @@ from orchestrator.merge_lane.types import (
     WaiterRecord,
 )
 from orchestrator.merge_lane.vouching_verdict import LandingAttribution
+from orchestrator.merge_verify_facts import BaseRelation
 from orchestrator.task_priority import TaskPriority
 
 pytestmark = pytest.mark.medium
@@ -1205,7 +1206,10 @@ async def test_a_twin_whose_enqueue_fails_is_not_recorded(
 # (I) A conflicted request's merge_finalized row names its paths (task 5733)
 # ---------------------------------------------------------------------------
 
-_CONFLICT_KEYS = {'conflicted_paths', 'conflicted_paths_total', 'counterpart_task_ids'}
+_CONFLICT_KEYS = {
+    'conflicted_paths', 'conflicted_paths_total', 'counterpart_task_ids',
+    'conflict_base_sha', 'conflict_base_relation', 'conflict_base_depth',
+}
 
 
 async def finalized_row(
@@ -1267,6 +1271,39 @@ async def test_a_row_without_evidence_carries_no_conflict_keys(
     )
 
     assert _CONFLICT_KEYS.isdisjoint(row), row
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_row_records_its_base(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    outcome = MergeOutcome.conflicted(
+        details='d',
+        evidence=ConflictEvidence(conflicted_paths=('a.py', 'b.py')),
+        base=ConflictBase('c' * 40, BaseRelation.STACKED, 2),
+    )
+
+    row = await finalized_row(config, events, outcome, 'mr-conflict-base')
+
+    assert row['conflict_base_sha'] == 'c' * 40
+    assert row['conflict_base_relation'] == 'stacked'
+    assert row['conflict_base_depth'] == 2
+    assert row['conflicted_paths'] == ['a.py', 'b.py']
+    assert row['reason'] == outcome.reason
+
+
+@pytest.mark.asyncio
+async def test_a_conflict_base_of_unknown_relation_records_it_null(
+    config: OrchestratorConfig, events: RecordingEvents,
+) -> None:
+    outcome = MergeOutcome.conflicted(
+        details='d', evidence=None, base=ConflictBase('d' * 40, None, 0),
+    )
+
+    row = await finalized_row(config, events, outcome, 'mr-conflict-unrelated')
+
+    assert 'conflict_base_relation' in row, row
+    assert row['conflict_base_relation'] is None
 
 
 # ---------------------------------------------------------------------------
