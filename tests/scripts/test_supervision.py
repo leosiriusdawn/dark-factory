@@ -513,9 +513,11 @@ class TestStormEscape:
         for _ in range(2):
             dash_tick(spec, host, 503)
         revived_at = host.now()
+        assert dash_tick(spec, host, 503).kind is UnitOutcome.REVIVED
+        second_at = host.now()
         fail_streak(spec, host)
 
-        assert dash_state(host).revive_epochs == (revived_at,)
+        assert dash_state(host).revive_epochs == (revived_at, second_at + 60)
 
     def test_a_raising_revive_still_records_its_epoch(self) -> None:
         spec, host = http_ok_spec(storm_escape=ESCAPE), dash_host()

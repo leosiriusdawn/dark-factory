@@ -32,6 +32,8 @@ from shared.fleet_coordination import FleetFile, Lease, LeaseReading, LeaseState
 SKIP_LOG_INTERVAL_SECS = 1800
 LEASE_OVERRUN_PAGE_INTERVAL_SECS = 3600
 LEASE_OVERRUN_AGENT_ROLE = "orchestrator-watchdog"
+PAGE_SEVERITY = "critical"
+PAGE_CATEGORY = "infra_issue"
 
 _START_MONOTONIC = "ExecMainStartTimestampMonotonic"
 
@@ -119,11 +121,19 @@ class ReviveCap:
 
 @dataclass(frozen=True)
 class StormEscape:
+    """max_revives revives inside window_secs open an episode that pages; with stop_reviving it also halts revives until a healthy check."""
+
     max_revives: int
     window_secs: int
     stop_reviving: bool
     page_sentinel: str
     agent_role: str
+
+    def __post_init__(self) -> None:
+        if self.max_revives < 1:
+            raise ValueError(f"StormEscape max_revives must be at least 1, got {self.max_revives}")
+        if self.window_secs < 1:
+            raise ValueError(f"StormEscape window_secs must be at least 1, got {self.window_secs}")
 
 
 @dataclass(frozen=True)
@@ -242,6 +252,7 @@ class Gate(StrEnum):
     LEASE = "lease"
     PROBE = "probe"
     STREAK = "streak"
+    STORM_ESCAPE = "storm-escape"
     REVIVE_CAP = "revive-cap"
     REVIVE = "revive"
     LEASE_OVERRUN = "lease-overrun"
@@ -330,7 +341,9 @@ class UnitState:
     the streak was counted against; *streak_updated* is the epoch of its
     latest failing check; *last_revive* is the revive cap's clock;
     *quiet_logged* maps a bucketed outcome to the epoch it was last journaled;
-    *restart_history* is the crash-loop gate's NRestarts samples and page epochs.
+    *restart_history* is the crash-loop gate's NRestarts samples and page epochs;
+    *revive_epochs* are the storm escape's revives, *escape_open* whether its
+    episode is open, and *last_page* maps a page sentinel to its last attempt.
     """
 
     streak: int = 0
@@ -339,9 +352,14 @@ class UnitState:
     last_revive: float | None = None
     quiet_logged: Mapping[str, float] = _EMPTY
     restart_history: UnitRestartHistory = UnitRestartHistory()
+    revive_epochs: tuple[float, ...] = ()
+    escape_open: bool = False
+    last_page: Mapping[str, float] = _EMPTY
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "quiet_logged", _frozen(self.quiet_logged))
+        object.__setattr__(self, "revive_epochs", tuple(self.revive_epochs))
+        object.__setattr__(self, "last_page", _frozen(self.last_page))
 
 
 @dataclass(frozen=True)
@@ -398,8 +416,6 @@ def unsupported(spec: TierSpec) -> tuple[str, ...]:
         probe = spec.liveness.probe
         if isinstance(probe, PortAndActiveState) and isinstance(spec.units, StaticUnits):
             found.append("PortAndActiveState over StaticUnits, which carry no socket port")
-        if spec.liveness.storm_escape is not None:
-            found.append("StormEscape")
     return tuple(found)
 
 
@@ -647,8 +663,18 @@ class _UnitCheck:
         reading = read_probe(self.policy.probe, self.target, self.host)
         if reading.verdict is Verdict.HEALTHY:
             self.state = _cleared(self.state)
+            if self.state.escape_open:
+                self._close_episode()
             return self.decision(UnitOutcome.HEALTHY, "probe answered")
         return self._unhealthy(reading, _instance_of(show))
+
+    def _close_episode(self) -> None:
+        self.state = replace(self.state, escape_open=False)
+        closed = UnitDecision(
+            self.spec.name, self.unit, UnitOutcome.HEALTHY, Gate.STORM_ESCAPE,
+            "probe answered; the storm escape episode is closed and revives may resume",
+        )
+        self.host.log(render_unit_decision(closed))
 
     def _crash_loop(self, policy: CrashLoopPolicy) -> UnitDecision | None:
         """Sample the restart status, page a crash loop, and hold a start-limit-hit unit down."""
@@ -721,16 +747,24 @@ class _UnitCheck:
         )
 
     def _unhealthy(self, reading: ProbeReading, instance: int | None) -> UnitDecision:
+        escape = self.policy.storm_escape
+        evidence = f" ({reading.evidence})" if reading.evidence else ""
+        if escape is not None and escape.stop_reviving and self.state.escape_open:
+            return self._episode_held(escape, f"verdict {reading.verdict.value}{evidence}")
         self.gate = Gate.STREAK
         threshold = self.policy.streak.threshold
         count = _continued_streak(self.policy.streak, self.state, instance, self.now)
         self.state = replace(
             self.state, streak=count, streak_instance=instance, streak_updated=self.now
         )
-        evidence = f" ({reading.evidence})" if reading.evidence else ""
         observed = f"verdict {reading.verdict.value}{evidence}, streak {count}/{threshold}"
         if count < threshold:
             return self.decision(UnitOutcome.STREAK_PENDING, f"{observed}; not reviving yet")
+        if escape is not None:
+            self.gate = Gate.STORM_ESCAPE
+            opened = self._storm_escape(escape, observed)
+            if opened is not None:
+                return opened
         self.gate = Gate.REVIVE_CAP
         cap = self.policy.revive_cap
         if cap is not None:
@@ -748,9 +782,100 @@ class _UnitCheck:
                 self.unit, no_block=revive.no_block, reset_socket=revive.reset_socket
             )
         finally:
-            self.state = replace(_cleared(self.state), last_revive=self.now)
+            epochs = self.state.revive_epochs
+            if self.policy.storm_escape is not None:
+                epochs = (*epochs, self.now)
+            self.state = replace(
+                _cleared(self.state), last_revive=self.now, revive_epochs=epochs
+            )
             self.revive_attempted = True
         return self.decision(UnitOutcome.REVIVED, f"{observed}; {outcome.describe()}")
+
+    def _episode_held(self, escape: StormEscape, observed: str) -> UnitDecision:
+        """An open stop_reviving episode: no streak is banked and nothing is revived."""
+        self.gate = Gate.STORM_ESCAPE
+        self.state = _cleared(self.state)
+        last = self.state.last_page.get(escape.page_sentinel)
+        paged = (
+            "no page attempt is recorded" if last is None
+            else f"page {escape.page_sentinel} was last attempted {_age(last, self.now)} ago"
+        )
+        return self.decision(
+            UnitOutcome.ESCAPE_OPEN,
+            f"{observed}; the storm escape episode is open ({paged}); not reviving until a "
+            "healthy check closes it",
+        )
+
+    def _storm_escape(self, escape: StormEscape, observed: str) -> UnitDecision | None:
+        """Open the episode once the window holds max_revives revives; the decision when it stops this revive, else None."""
+        epochs = tuple(e for e in self.state.revive_epochs if self.now - e < escape.window_secs)
+        self.state = replace(self.state, revive_epochs=epochs)
+        if self.state.escape_open or len(epochs) < escape.max_revives:
+            return None
+        self.state = replace(self.state, escape_open=True)
+        paged = self._page_escape(escape, len(epochs))
+        if not escape.stop_reviving:
+            return None
+        self.state = _cleared(self.state)
+        return self.decision(
+            UnitOutcome.ESCAPE_OPEN,
+            f"{observed}; {len(epochs)} revives inside the {escape.window_secs}s window reach "
+            f"the ceiling of {escape.max_revives}, so the storm escape episode opens and "
+            f"nothing is revived until a healthy check closes it; page {escape.page_sentinel} {paged}",
+        )
+
+    def _page_escape(self, escape: StormEscape, count: int) -> str:
+        """Attempt the episode's page at most once per window, stamped on attempt; the outcome."""
+        sentinel = escape.page_sentinel
+        label = f"{self.spec.name}: {self.unit} storm-escape page {sentinel}"
+        hold = _clock_hold(escape.window_secs, self.state.last_page.get(sentinel), self.now)
+        if hold is not None:
+            outcome = (
+                f"held: last attempted {hold.age_secs:.0f}s ago, inside the "
+                f"{escape.window_secs}s window"
+            )
+            self.host.log(f"{label} {outcome}; not re-filing")
+            return outcome
+        self.state = replace(self.state, last_page={**self.state.last_page, sentinel: self.now})
+        self.page_attempted = True
+        filed = self.host.file_page(
+            _storm_escape_page(self.spec, self.policy, escape, self.target, count)
+        )
+        outcome = (
+            "filed" if filed
+            else f"NOT filed; the next attempt is after the {escape.window_secs}s window"
+        )
+        self.host.log(f"{label} {outcome}")
+        return outcome
+
+
+def _storm_escape_page(
+    spec: TierSpec, policy: LivenessPolicy, escape: StormEscape, target: UnitTarget, count: int
+) -> Page:
+    unit = target.unit
+    revives = (
+        "revives stop until a healthy check" if escape.stop_reviving else "revives continue"
+    )
+    return Page(
+        sentinel=escape.page_sentinel,
+        severity=PAGE_SEVERITY,
+        category=PAGE_CATEGORY,
+        agent_role=escape.agent_role,
+        summary=(
+            f"{spec.name} watchdog: {unit} was revived {count} times inside "
+            f"{escape.window_secs}s, reaching its storm-escape ceiling of "
+            f"{escape.max_revives}; {revives}"
+        ),
+        detail=(
+            f"The {spec.name} watchdog's liveness probe ({_probe_label(policy.probe, target)}) "
+            f"failed {policy.streak.threshold} consecutive checks again after {count} revives "
+            f"of {unit} inside {escape.window_secs}s, which reaches the ceiling of "
+            f"{escape.max_revives}. A storm escape episode is open, so {revives}; the episode "
+            f"closes at the first healthy check. Read the unit's journal with "
+            f"`journalctl --user -u {unit}`; the watchdog's state is in "
+            f"{spec.state_file.relpath}."
+        ),
+    )
 
 
 def _restarting_lease(reading: LeaseReading | None, unit: str) -> Lease | None:
@@ -798,9 +923,11 @@ def liveness_pass(spec: TierSpec, host: Host) -> tuple[UnitDecision, ...]:
 
     Gate order per unit: the crash-loop sample and page when the policy has
     one (a start-limit-hit unit stops there), enabled, startup grace (resets
-    the streak), the held lease's current units, probe, streak, revive cap,
-    revive. The cap clock is
-    recorded and the streak consumed even when the revive raises. A state read
+    the streak), the held lease's current units, probe, an open stop_reviving
+    storm escape (held before the streak advances; the first healthy check
+    closes it), streak, the storm escape's opening and page, revive cap,
+    revive. The cap clock and the storm escape's revive epoch are recorded
+    and the streak consumed even when the revive raises. A state read
     that raises is an error at gate state for every unit, and a unit
     enumeration that raises is one error at gate units; both act on nothing.
     A socket enumeration that finds nothing journals one WARNING naming its glob.
@@ -870,6 +997,8 @@ def _newest_epoch(state: UnitState) -> float | None:
         state.last_revive,
         history.last_escalation_epoch,
         *state.quiet_logged.values(),
+        *state.revive_epochs,
+        *state.last_page.values(),
         *(epoch for epoch, _count in history.samples),
     )
     return max((epoch for epoch in epochs if epoch is not None), default=None)
@@ -897,7 +1026,7 @@ def _say_unarmed(spec: TierSpec, host: Host, results: Sequence[_UnitResult]) -> 
             )
         if result.page_attempted:
             host.log(
-                f"{spec.name}: {unit} crash-loop page spacing is unarmed: {unwritten}, so "
+                f"{spec.name}: {unit} page spacing is unarmed: {unwritten}, so "
                 "the next tick can page again at once"
             )
 
@@ -1256,8 +1385,8 @@ class _StalenessCheck:
         filed = self.host.file_page(
             Page(
                 sentinel=sentinel,
-                severity="critical",
-                category="infra_issue",
+                severity=PAGE_SEVERITY,
+                category=PAGE_CATEGORY,
                 agent_role=LEASE_OVERRUN_AGENT_ROLE,
                 summary=f"the {self.spec.name} restart sweep has held its lease past the tier's max age",
                 detail=(
